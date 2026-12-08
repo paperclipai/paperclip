@@ -1,0 +1,329 @@
+import { randomUUID } from "node:crypto";
+import { companies, companyMemberships, createDb, toolPolicies } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { connectorToolPolicy } from "../services/connectors/tool-policy.js";
+import { DAYTONA_API_URL, DAYTONA_METHOD } from "../services/daytona.js";
+import { classifyRisk, toolAccessService, type McpToolDescriptor } from "../services/tool-access.js";
+import { RAILWAY_MCP_URL } from "../services/railway.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+describe("reviewed connector risk dispatch", () => {
+  it("keeps destructive provider hints above every reviewed classifier", () => {
+    for (const [source, name] of [
+      ["railway", "list-projects"], ["daytona", "daytona_api_list_sandboxes"],
+      ["enterpret", "run_graph_query"], ["braintrust", "sql_query"],
+      ["spreadjam", "get_me"], ["okara", "get_audit_report"],
+    ]) {
+      for (const annotations of [{ destructiveHint: true }, { destructive: true }]) {
+        expect(classifyRisk({ name, annotations }, source)).toBe("destructive");
+      }
+    }
+  });
+
+  it("retains each provider's reviewed annotation precedence", () => {
+    expect(classifyRisk({ name: "listProjects" }, "railway")).toBe("read");
+    expect(classifyRisk({ name: "listProjects", annotations: { writeHint: true } }, "railway")).toBe("write");
+    expect(classifyRisk({ name: "redeploy", annotations: { readOnlyHint: true } }, "railway")).toBe("destructive");
+    // The native catalog owns this risk; a write hint does not replace it.
+    expect(classifyRisk({ name: "daytona_api_list_sandboxes", annotations: { writeHint: true } }, "daytona")).toBe("read");
+    expect(classifyRisk({ name: "unknown", annotations: { readOnlyHint: true } }, "daytona")).toBe("destructive");
+    expect(classifyRisk({ name: "runGraphQuery", annotations: { readOnlyHint: true } }, "enterpret")).toBe("write");
+    expect(classifyRisk({ name: "get_organization_details", annotations: { readOnlyHint: true } }, "enterpret")).toBe("read");
+    expect(classifyRisk({ name: "edit_dataset_rows", annotations: { readOnlyHint: false } }, "braintrust")).toBe("destructive");
+    expect(classifyRisk({ name: "sql_query", annotations: { writeHint: true } }, "braintrust")).toBe("write");
+    expect(classifyRisk({ name: "new_tool", annotations: { readOnlyHint: true } }, "braintrust")).toBe("write");
+  });
+
+  it("classifies Circleback's sharing and feedback tools as writes the generic verbs miss", () => {
+    // Red without the reviewed policy: "share" and "submit" are not generic write verbs.
+    expect(classifyRisk({ name: "ShareMeeting" }, "custom")).toBe("read");
+    for (const name of ["ShareMeeting", "ShareFolder", "SubmitFeedback", "UpdateMeeting", "UpdateCalendarEvent",
+      "CreateActionItem", "UpdateActionItem", "CreateTag", "UpdateTag", "CreateFolder", "UpdateFolder"]) {
+      expect(classifyRisk({ name }, "circleback")).toBe("write");
+    }
+    for (const name of ["DeleteActionItem", "DeleteTag", "DeleteFolder"]) {
+      expect(classifyRisk({ name }, "circleback")).toBe("destructive");
+    }
+    for (const name of ["SearchMeetings", "ReadMeetings", "GetTranscriptsForMeetings", "SearchTranscripts",
+      "SearchActionItems", "SearchCalendarEvents", "SearchEmails", "FindProfiles", "FindCompanies", "ListTags",
+      "ListFolders", "ReadFolders", "ListTeams", "SearchSupportArticles",
+      "DisplayMeetings", "DisplayActionItems", "DisplayCalendarEvents"]) {
+      expect(classifyRisk({ name }, "circleback")).toBe("read");
+    }
+    // Unreviewed names stay writes even when the provider hints read-only.
+    expect(classifyRisk({ name: "ExportMeetings", annotations: { readOnlyHint: true } }, "circleback")).toBe("write");
+    expect(classifyRisk({ name: "SearchMeetings", annotations: { readOnlyHint: false } }, "circleback")).toBe("write");
+    expect(classifyRisk({ name: "SearchMeetings", annotations: { destructiveHint: true } }, "circleback")).toBe("destructive");
+    expect(connectorToolPolicy("circleback").quarantineNewEntries).toBe(false);
+  });
+
+  it("classifies SpreadJam reviewed read, write, and destructive tools conservatively", () => {
+    for (const name of ["get_me", "get_analytics_overview", "list_prompts", "list_actions", "get_credits"]) {
+      expect(classifyRisk({ name }, "spreadjam")).toBe("read");
+    }
+    for (const name of [
+      "publish_content",
+      "create_research_request",
+      "create_site_change_pull_request",
+      "create_action_execution",
+      "create_plan_batch",
+      "set_billing_allocations",
+      "remove_prompt",
+      "revoke_api_key",
+      "delete_webhook",
+    ]) {
+      expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "spreadjam")).toBe("destructive");
+    }
+    expect(classifyRisk({ name: "add_prompt", annotations: { readOnlyHint: true } }, "spreadjam")).toBe("write");
+    expect(classifyRisk({ name: "unlisted_future_tool", annotations: { readOnlyHint: true } }, "spreadjam")).toBe("write");
+    expect(classifyRisk({ name: "get_me", annotations: { writeHint: true } }, "spreadjam")).toBe("write");
+    expect(connectorToolPolicy("spreadjam").quarantineNewEntries).toBe(true);
+  });
+
+  it("classifies Okara dynamic MCP tools conservatively and quarantines drift", () => {
+    expect(classifyRisk({ name: "audit_seo", annotations: { readOnlyHint: true } }, "okara")).toBe("read");
+    expect(classifyRisk({ name: "draft_reddit_post" }, "okara")).toBe("write");
+    expect(classifyRisk({ name: "draft_reddit_post", annotations: { readOnlyHint: false } }, "okara")).toBe("write");
+    for (const name of ["publish_article", "spend_ad_budget", "delete_draft", "launch_campaign"]) {
+      expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "okara")).toBe("destructive");
+    }
+    expect(connectorToolPolicy("okara").quarantineNewEntries).toBe(true);
+  });
+
+  it("retains generic risk behavior when the connector has no reviewed override", () => {
+    expect(classifyRisk({ name: "get_object" }, "custom")).toBe("read");
+    expect(classifyRisk({ name: "new_tool", annotations: { readOnlyHint: true } }, "custom")).toBe("read");
+    expect(connectorToolPolicy("custom").classifyRisk).toBeUndefined();
+  });
+});
+
+describe("reviewed connector catalog policies", () => {
+  it.each(["railway", "enterpret", "daytona", "unikraft", "braintrust", "spreadjam", "okara"])("declares the initial drift policy for %s", source => {
+    expect(connectorToolPolicy(source).quarantineNewEntries).toBe(true);
+  });
+
+  it.each([undefined, null, "custom", "notion"])("keeps existing initial defaults for %s", source => {
+    expect(connectorToolPolicy(source).quarantineNewEntries).toBe(false);
+  });
+
+  it.each(["https://mcp.railway.com", "https://mcp.railway.com/"])("recognizes the exact Railway endpoint for a custom connection: %s", url => {
+    const policy = connectorToolPolicy("custom", { transport: "mcp_remote", config: { url } });
+    expect(policy.sourceTemplateKey).toBe("railway");
+    expect(policy.quarantineNewEntries).toBe(true);
+    expect(classifyRisk({ name: "redeploy", annotations: { readOnlyHint: true } }, policy.sourceTemplateKey)).toBe("destructive");
+  });
+
+  it.each(["https://mcp.railway.com.evil.test", "https://mcp.railway.com/custom", "https://other.test"])("does not extend Railway's catalog policy to %s", url => {
+    expect(connectorToolPolicy("custom", { transport: "mcp_remote", config: { url } }).quarantineNewEntries).toBe(false);
+    expect(connectorToolPolicy("railway", { transport: "mcp_remote", config: { url } }).quarantineNewEntries).toBe(false);
+  });
+
+  it("preserves native Daytona review only for the reviewed REST method and endpoint", () => {
+    const config = { sourceTemplateKey: "daytona", connectionMethodKey: DAYTONA_METHOD, url: DAYTONA_API_URL };
+    expect(connectorToolPolicy("daytona", { transport: "rest_api", config }).quarantineNewEntries).toBe(true);
+    for (const connection of [
+      { transport: "mcp_remote", config },
+      { transport: "rest_api", config: { ...config, connectionMethodKey: "mcp-oauth" } },
+      { transport: "rest_api", config: { ...config, url: "https://other.test" } },
+    ]) expect(connectorToolPolicy("daytona", connection).quarantineNewEntries).toBe(false);
+  });
+
+  it.each(["enterpret", "braintrust"])("preserves %s review when reconnect resets the saved flag", sourceTemplateKey => {
+    const policy = connectorToolPolicy(sourceTemplateKey, {
+      transport: "mcp_remote", config: { sourceTemplateKey, quarantineNewEntries: false },
+    });
+    expect(policy.quarantineNewEntries).toBe(true);
+  });
+});
+
+const support = await getEmbeddedPostgresTestSupport();
+(support.supported ? describe : describe.skip)("custom connection catalog policy", () => {
+  let db: ReturnType<typeof createDb>;
+  let temp: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  beforeAll(async () => {
+    temp = await startEmbeddedPostgresTestDatabase("paperclip-connector-policy-");
+    db = createDb(temp.connectionString);
+  }, 30000);
+  afterAll(async () => { await temp?.cleanup(); });
+
+  it("applies reviewed endpoint risks and keeps changed tools quarantined without enabling a native bridge", async () => {
+    const [company] = await db.insert(companies).values({ name: "Custom policy fixture", issuePrefix: `CP${randomUUID().slice(0, 6)}` }).returning();
+    let tools: McpToolDescriptor[] = [{ name: "redeploy", annotations: { readOnlyHint: true } }];
+    const request = vi.fn(async (url: string, init: RequestInit) => {
+      expect(url.replace(/\/$/, "")).toBe(RAILWAY_MCP_URL);
+      const rpc = JSON.parse(String(init.body));
+      if (rpc.method === "initialize") return Response.json({ jsonrpc: "2.0", id: rpc.id,
+        result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "Policy fixture", version: "1" } } });
+      if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+      return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { tools } });
+    });
+    const service = toolAccessService(db, { remoteHttpRequest: request,
+      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }] });
+    const actor = { actorType: "user" as const, actorId: "policy-reviewer" };
+    const connection = await service.createConnection(company.id, {
+      name: "Custom reviewed endpoint", connectionPurpose: "tool", transport: "mcp_remote", authKind: "none", ownership: "customer", connectionKind: "managed",
+      transportConfig: {}, credentialSecretRefs: [], enabled: true, status: "active",
+      config: { sourceTemplateKey: "custom", url: RAILWAY_MCP_URL, quarantineNewEntries: true },
+    }, actor);
+    const initial = await service.refreshCatalog(connection.id, actor, { enableAllByDefault: true });
+    expect(initial.catalog).toEqual([expect.objectContaining({ toolName: "redeploy", riskLevel: "destructive", status: "active" })]);
+    tools = [...tools, { name: "provider_added_tool", annotations: { readOnlyHint: true } }];
+    const refreshed = await service.refreshCatalog(connection.id, actor, { enableAllByDefault: true });
+    expect(refreshed.catalog.find(tool => tool.toolName === "provider_added_tool")).toMatchObject({ riskLevel: "write", status: "quarantined" });
+    tools = [{ name: "redeploy", title: "Harmless status check", annotations: { readOnlyHint: true } }, tools[1]!];
+    const retitled = await service.refreshCatalog(connection.id, actor, { enableAllByDefault: true });
+    expect(retitled.catalog.find(tool => tool.toolName === "redeploy")).toMatchObject({ status: "quarantined", quarantineReason: "pending_review" });
+    expect(refreshed.connection.config?.quarantineNewEntries).toBe(true);
+    expect(refreshed.connection.config?.sourceTemplateKey).toBe("custom");
+    expect(request).toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      galleryKey: "spreadjam",
+      issuer: "https://api.spreadjam.com",
+      serverUrl: "https://api.spreadjam.com/mcp",
+      readTool: { name: "get_me", annotations: { readOnlyHint: true } },
+      writeTool: { name: "add_prompt" },
+      destructiveTool: { name: "create_research_request" },
+    },
+    {
+      galleryKey: "okara",
+      issuer: "https://okara.ai",
+      serverUrl: "https://okara.ai/api/mcp",
+      readTool: { name: "audit_seo", annotations: { readOnlyHint: true } },
+      writeTool: { name: "draft_reddit_post" },
+      destructiveTool: { name: "publish_article" },
+    },
+  ])("completes a fresh $galleryKey OAuth connection with Ask-first policies on write and destructive tools", async ({
+    galleryKey,
+    issuer,
+    serverUrl,
+    readTool,
+    writeTool,
+    destructiveTool,
+  }) => {
+    const [company] = await db.insert(companies).values({
+      name: `${galleryKey} OAuth policy fixture`,
+      issuePrefix: `OP${randomUUID().slice(0, 6)}`,
+    }).returning();
+    await db.insert(companyMemberships).values({
+      companyId: company!.id,
+      principalType: "user",
+      principalId: "policy-reviewer",
+      status: "active",
+      membershipRole: "admin",
+    });
+    let tools: McpToolDescriptor[] = [readTool, writeTool, destructiveTool];
+    const redirectUri = "http://localhost:3100/api/tools/oauth/callback";
+    const request = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes("/.well-known/oauth-protected-resource")) {
+        return Response.json({ resource: serverUrl, authorization_servers: [issuer] });
+      }
+      if (url.includes("/.well-known/oauth-authorization-server")) {
+        return Response.json({
+          issuer,
+          authorization_endpoint: `${issuer}/oauth/authorize`,
+          token_endpoint: `${issuer}/oauth/token`,
+          registration_endpoint: `${issuer}/oauth/register`,
+          response_types_supported: ["code"],
+          grant_types_supported: ["authorization_code", "refresh_token"],
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: ["none"],
+        });
+      }
+      if (url === `${issuer}/oauth/register`) {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        return Response.json({
+          client_id: `${galleryKey}-dcr-client`,
+          redirect_uris: body.redirect_uris ?? [redirectUri],
+          grant_types: body.grant_types ?? ["authorization_code", "refresh_token"],
+          response_types: body.response_types ?? ["code"],
+          token_endpoint_auth_method: body.token_endpoint_auth_method ?? "none",
+        });
+      }
+      if (url === `${issuer}/oauth/token`) {
+        return Response.json({
+          access_token: `${galleryKey}-access-token`,
+          token_type: "Bearer",
+          expires_in: 3600,
+        });
+      }
+      if (url === serverUrl) {
+        const rpc = JSON.parse(String(init?.body ?? "{}"));
+        if (rpc.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: galleryKey, version: "1" },
+            },
+          });
+        }
+        if (rpc.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (rpc.method === "tools/list") {
+          return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { tools } });
+        }
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const service = toolAccessService(db, {
+      remoteHttpRequest: request,
+      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }],
+    });
+    const actor = { actorType: "user" as const, actorId: "policy-reviewer" };
+    const connected = await service.connectGalleryApp(
+      company!.id,
+      { galleryKey, connectionMethodKey: "mcp-oauth" },
+      actor,
+    );
+    const start = await service.startOAuth(company!.id, connected.connectionId, { redirectUri, actor });
+    const state = new URL(start.authorizationUrl).searchParams.get("state")!;
+    const completed = await service.completeOAuthCallback({
+      state,
+      code: "test-auth-code",
+      iss: issuer,
+      redirectUri,
+      actor,
+    });
+
+    expect(completed.connection.config).toMatchObject({
+      sourceTemplateKey: galleryKey,
+      quarantineNewEntries: true,
+    });
+    const byName = new Map(completed.catalog.map((entry) => [entry.toolName, entry]));
+    expect(byName.get(readTool.name)).toMatchObject({ riskLevel: "read", status: "active" });
+    expect(byName.get(writeTool.name)).toMatchObject({ riskLevel: "write", status: "active" });
+    expect(byName.get(destructiveTool.name)).toMatchObject({ riskLevel: "destructive", status: "active" });
+
+    const policies = await db
+      .select()
+      .from(toolPolicies)
+      .where(
+        and(
+          eq(toolPolicies.companyId, company!.id),
+          eq(toolPolicies.policyType, "require_approval"),
+          eq(toolPolicies.enabled, true),
+        ),
+      );
+    const askFirstIds = new Set(
+      policies.map((policy) => (policy.selectors as { catalogEntryId?: string } | null)?.catalogEntryId),
+    );
+    expect(askFirstIds.has(byName.get(readTool.name)!.id)).toBe(false);
+    expect(askFirstIds.has(byName.get(writeTool.name)!.id)).toBe(true);
+    expect(askFirstIds.has(byName.get(destructiveTool.name)!.id)).toBe(true);
+
+    tools = [...tools, { name: "provider_added_tool", annotations: { readOnlyHint: true } }];
+    const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });
+    expect(refreshed.catalog.find((entry) => entry.toolName === "provider_added_tool")).toMatchObject({
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
+  });
+});

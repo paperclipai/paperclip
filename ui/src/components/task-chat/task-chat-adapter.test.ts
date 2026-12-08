@@ -172,7 +172,9 @@ describe("commentsToTaskChatItems", () => {
     expect(agent.presentation).toBeUndefined();
     expect(agent.metadata).toBeUndefined();
     expect(agent.runAgentId).toBeUndefined();
-    expect(agent.createdAtIso).toBeUndefined();
+    // All durable messages retain their source time for the Coordinator
+    // relative footer; the classic preformatted timestamp remains unchanged.
+    expect(agent.createdAtIso).toBe("2026-08-07T09:01:00.000Z");
   });
 
   it("keeps the regular comment time for a causally repositioned steered follow-up", () => {
@@ -332,5 +334,83 @@ describe("commentsToTaskChatItems", () => {
     if (item.kind !== "message") throw new Error("expected message item");
     expect(item.presentation).toBeUndefined();
     expect(item.metadata).toBeUndefined();
+  });
+
+  it("renders fast_response acknowledgements as agent messages instead of New session markers", () => {
+    const items = commentsToTaskChatItems([
+      {
+        id: "fast-gen-0",
+        body: "Sure, I’ll pull the latest information for you right away.",
+        authorType: "agent",
+        authorAgentId: "agent-1",
+        origin: "fast_response",
+        conversationSessionGeneration: 0,
+        createdAt: "2026-09-02T13:01:00.000Z",
+      } as unknown as IssueChatComment,
+      {
+        id: "session-reset-1",
+        body: "/new",
+        authorType: "user",
+        authorUserId: "user-1",
+        authorAgentId: null,
+        origin: "comment",
+        conversationSessionGeneration: 1,
+        createdAt: "2026-09-02T13:02:00.000Z",
+      } as unknown as IssueChatComment,
+      {
+        id: "fast-gen-1",
+        body: "On it, checking now.",
+        authorType: "agent",
+        authorAgentId: "agent-1",
+        origin: "fast_response",
+        conversationSessionGeneration: 1,
+        createdAt: "2026-09-02T13:03:00.000Z",
+      } as unknown as IssueChatComment,
+    ]);
+
+    expect(items).toHaveLength(3);
+    expect(items[0]).toMatchObject({
+      id: "fast-gen-0",
+      kind: "message",
+      author: "agent",
+      origin: "fast_response",
+      text: "Sure, I’ll pull the latest information for you right away.",
+    });
+    expect(items[1]).toMatchObject({
+      id: "session-reset-1",
+      kind: "marker",
+      variant: "session_start",
+      label: "New session",
+      detail: "Earlier messages and files are still available.",
+    });
+    expect(items[2]).toMatchObject({
+      id: "fast-gen-1",
+      kind: "message",
+      author: "agent",
+      origin: "fast_response",
+      text: "On it, checking now.",
+    });
+  });
+
+  it("does not render a generation-0 comment as a New session marker", () => {
+    const [item] = commentsToTaskChatItems([
+      {
+        id: "comment-gen-0",
+        body: "Still in the initial session.",
+        authorType: "user",
+        authorUserId: "user-1",
+        authorAgentId: null,
+        origin: "comment",
+        conversationSessionGeneration: 0,
+        createdAt: "2026-09-02T13:04:00.000Z",
+      } as unknown as IssueChatComment,
+    ]);
+
+    expect(item).toMatchObject({
+      id: "comment-gen-0",
+      kind: "message",
+      author: "human",
+      text: "Still in the initial session.",
+    });
   });
 });

@@ -13,6 +13,13 @@
       ]
     },
     {
+      "slug": "1password",
+      "provider": "1Password",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/1password.svg",
+      "darkAsset": "/brands/apps/1password-dark.svg"
+    },
+    {
       "slug": "agentmail",
       "provider": "AgentMail",
       "catalogVisible": true,
@@ -32,6 +39,16 @@
       "darkAsset": "/brands/apps/anthropic-dark.svg"
     },
     {
+      "slug": "antigravity",
+      "provider": "Antigravity",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/antigravity.svg",
+      "aliases": [
+        "google antigravity",
+        "google antigravity and gemini"
+      ]
+    },
+    {
       "slug": "arcade",
       "provider": "Arcade",
       "catalogVisible": true,
@@ -42,6 +59,13 @@
       "provider": "Asana",
       "catalogVisible": true,
       "localAsset": "/brands/apps/asana.svg"
+    },
+    {
+      "slug": "aws",
+      "provider": "Amazon Web Services",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/aws.svg",
+      "darkAsset": "/brands/apps/aws-dark.svg"
     },
     {
       "slug": "bedrock",
@@ -68,6 +92,13 @@
       "localAsset": "/brands/apps/box.svg"
     },
     {
+      "slug": "braintrust",
+      "provider": "Braintrust",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/braintrust.png",
+      "darkAsset": "/brands/apps/braintrust-dark.png"
+    },
+    {
       "slug": "brex",
       "provider": "Brex",
       "catalogVisible": false,
@@ -79,6 +110,12 @@
       "provider": "Candid",
       "catalogVisible": false,
       "localAsset": "/brands/apps/candid.png"
+    },
+    {
+      "slug": "circleback",
+      "provider": "Circleback",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/circleback.png"
     },
     {
       "slug": "clickhouse",
@@ -128,6 +165,12 @@
       "darkAsset": "/brands/apps/discord-dark.svg"
     },
     {
+      "slug": "ditto",
+      "provider": "Ditto",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/ditto.png"
+    },
+    {
       "slug": "egnyte",
       "provider": "Egnyte",
       "catalogVisible": false,
@@ -172,6 +215,13 @@
       "darkAsset": "/brands/apps/github-dark.svg"
     },
     {
+      "slug": "github-copilot",
+      "provider": "GitHub Copilot",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/github-copilot.svg",
+      "darkAsset": "/brands/apps/github-copilot-dark.svg"
+    },
+    {
       "slug": "gmail",
       "provider": "Gmail",
       "catalogVisible": true,
@@ -186,7 +236,7 @@
     {
       "slug": "google",
       "provider": "Google",
-      "catalogVisible": true,
+      "catalogVisible": false,
       "localAsset": "/brands/apps/google.svg"
     },
     {
@@ -241,6 +291,16 @@
       ]
     },
     {
+      "slug": "google-workspace",
+      "provider": "Google Workspace",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/google-people.svg",
+      "aliases": [
+        "google suite",
+        "g suite"
+      ]
+    },
+    {
       "slug": "hugging-face",
       "provider": "Hugging Face",
       "catalogVisible": true,
@@ -262,11 +322,23 @@
       "localAsset": "/brands/apps/kernel.svg"
     },
     {
+      "slug": "kitful",
+      "provider": "Kitful",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/kitful.svg"
+    },
+    {
       "slug": "linear",
       "provider": "Linear",
       "catalogVisible": true,
       "localAsset": "/brands/apps/linear.svg",
       "darkAsset": "/brands/apps/linear-dark.svg"
+    },
+    {
+      "slug": "linkedin",
+      "provider": "LinkedIn",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/linkedin.svg"
     },
     {
       "slug": "local-falcon",
@@ -467,7 +539,7 @@
     {
       "slug": "vercel",
       "provider": "Vercel",
-      "catalogVisible": false,
+      "catalogVisible": true,
       "localAsset": "/brands/apps/vercel.svg",
       "darkAsset": "/brands/apps/vercel-dark.svg"
     },
@@ -683,6 +755,38 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/daytona.svg",
       "darkAsset": "/brands/apps/daytona-dark.svg"
+    },
+    {
+      "slug": "paperclip-notebook",
+      "provider": "Paperclip Notebook",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/paperclip-notebook.svg",
+      "darkAsset": "/brands/apps/paperclip-notebook-dark.svg"
+    },
+    {
+      "slug": "unikraft",
+      "provider": "Unikraft",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/unikraft.svg"
+    },
+    {
+      "slug": "tailscale",
+      "provider": "Tailscale",
+      "catalogVisible": false,
+      "localAsset": "/brands/apps/tailscale.png"
+    },
+    {
+      "slug": "spreadjam",
+      "provider": "SpreadJam",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/spreadjam.svg"
+    },
+    {
+      "slug": "okara",
+      "provider": "Okara",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/okara.svg",
+      "darkAsset": "/brands/apps/okara-dark.svg"
     }
   ]
 }

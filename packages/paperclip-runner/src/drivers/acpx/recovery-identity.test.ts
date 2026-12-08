@@ -5,7 +5,7 @@ import { join, parse } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
+import { QUALIFIED_ACPX_PROFILES, resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
 import {
   ACPX_IDENTITY_RECORD_SCHEMA,
   acpxRuntimeSessionDirectoryName,
@@ -26,30 +26,30 @@ afterEach(async () => {
 });
 
 describe("ACPX recovery identity", () => {
+  // The last source-bound identities, the current versions with a changed
+  // upstream release digest, and retained Cursor declarations.
+  const changedDigest = `sha256:${"1".repeat(64)}`;
   it.each([
+    ["copilot", { agentProfileVersion: 91, commandDigest: "sha256:e4383c48ad21898dfe38609fdc8c0fa9a76dfcb8582a64b5415f107846904aa9" }],
+    ["grok", { agentProfileVersion: 19, commandDigest: "sha256:5205c2197b94cfbd3e62fbeea027f2e80d092f736ca52656dda2f7044ba9a5ca" }],
+    ["pi", { agentProfileVersion: 36, commandDigest: "sha256:faafb66c09c1efc7eb4eda6baaa5813c975e8a992f9cd333687695aa5522d7dc" }],
+    ["copilot", { agentProfileVersion: QUALIFIED_ACPX_PROFILES.copilot.agentProfileVersion, commandDigest: changedDigest }],
+    ["grok", { agentProfileVersion: QUALIFIED_ACPX_PROFILES.grok.agentProfileVersion, commandDigest: changedDigest }],
+    ["pi", { agentProfileVersion: QUALIFIED_ACPX_PROFILES.pi.agentProfileVersion, commandDigest: changedDigest }],
     ["cursor", "../../../test/fixtures/cursor-acp/profile-v10-identity.json"],
-    ["copilot", "../../../test/fixtures/copilot-profile-v14-identity.json"],
-    ["pi", "../../../test-fixtures/pi-acp/profile-v13-identity.json"],
-    ["pi", "../../../test-fixtures/pi-acp/profile-v14-identity.json"],
-    ["pi", "../../../test-fixtures/pi-acp/profile-v22-identity.json"],
     ["cursor", "../../../test/fixtures/cursor-acp/profile-v7-identity.json"],
     ["cursor", "../../../test/fixtures/cursor-acp/profile-v8-identity.json"],
     ["cursor", "../../../test/fixtures/cursor-acp/profile-v9-identity.json"],
-    ["copilot", "../../../test/fixtures/copilot-profile-v7-identity.json"],
-    ["copilot", "../../../test/fixtures/copilot-profile-v8-identity.json"],
-    ["copilot", "../../../test/fixtures/copilot-profile-v9-identity.json"],
-    ["copilot", "../../../test/fixtures/copilot-profile-v10-identity.json"],
-    ["copilot", "../../../test/fixtures/copilot-profile-v11-identity.json"],
-    ["copilot", "../../../test/fixtures/copilot-profile-v12-identity.json"],
-    ["pi", "../../../test-fixtures/pi-acp/profile-v9-identity.json"],
-  ] as const)("rejects retained %s sessions after the execution identity changes", async (agent, path) => {
+  ] as const)("rejects retained %s sessions after the execution identity changes", async (agent, source) => {
     const fixture = await recoveryFixture();
-    const historical = JSON.parse(await readFile(new URL(path, import.meta.url), "utf8"));
+    const historical = typeof source === "string"
+      ? (({ declaration, commandDigest }) => ({ agentProfileVersion: declaration.agentProfileVersion, commandDigest }))(JSON.parse(await readFile(new URL(source, import.meta.url), "utf8")))
+      : source;
     const current = resolveQualifiedAcpxProfile(agent, agent === "pi" ? "openrouter/deepseek/deepseek-v4-flash-0731" : fixture.input.requestedModel);
     const input = { ...fixture.input, requestedModel: current.qualificationModel, profile: current, ...(agent === "pi" ? { piThinkingLevel: "low" as const } : {}), ...(agent === "cursor" ? { mode: "agent" } : {}) };
     const next = await createAcpxRecoveryBinding(input);
     const prior = await createAcpxRecoveryBinding({ ...input, profile: { ...current,
-      agentProfileVersion: historical.declaration.agentProfileVersion, commandDigest: historical.commandDigest } });
+      agentProfileVersion: historical.agentProfileVersion, commandDigest: historical.commandDigest } });
     const priorExpected = { ...fixture.expected, profileDigest: prior.commandDigest,
       requestedModel: prior.requestedModel, effectiveModel: prior.effectiveModel,
       ...(agent === "cursor" ? { mode: "agent" as const } : {}), ...(agent === "pi" ? { piThinkingLevel: "low" as const } : {}) };
@@ -57,6 +57,20 @@ describe("ACPX recovery identity", () => {
     expect(next.profileDigest).not.toBe(prior.profileDigest);
     expect(next.profileSessionKey).not.toBe(prior.profileSessionKey);
     expect(() => verifyExpectedAcpxIdentity({ ...priorExpected, profileDigest: next.commandDigest }, next, record)).toThrow(/persisted runtime record/);
+  });
+
+  it("keeps a session saved under ACPX 0.13.1 after the ACPX upgrade", async () => {
+    const fixture = await recoveryFixture();
+    const current = await createAcpxRecoveryBinding(fixture.input);
+    const previous = await createAcpxRecoveryBinding({ ...fixture.input,
+      profile: { ...fixture.input.profile, acpxVersion: "0.13.1" as never } });
+    // The same session key finds the saved ACPX record, and its persisted
+    // identity record still verifies.
+    expect(current.profileSessionKey).toBe(previous.profileSessionKey);
+    expect(current.profileDigest).toBe(previous.profileDigest);
+    const expected = { ...fixture.expected, profileDigest: previous.commandDigest };
+    const record = createAcpxIdentityRecord(expected, previous);
+    expect(acpxProviderSessionIdentity(record, current).acpxRecordId).toBe(record.acpxRecordId);
   });
 
   it("binds Cursor mode on recovery and rejects missing or changed persisted mode", async () => {
@@ -74,6 +88,48 @@ describe("ACPX recovery identity", () => {
     expect(() => verifyExpectedAcpxIdentity(expected, plan, { ...record, mode: undefined })).toThrow(/persisted runtime record/);
     const customMode = await createAcpxRecoveryBinding({ ...fixture.input, mode: "provider-custom-mode" });
     expect(customMode.mode).toBe("provider-custom-mode");
+  });
+
+  it("binds Claude effort to recovery and rejects changed or omitted effort", async () => {
+    const fixture = await recoveryFixture();
+    const profile = resolveQualifiedAcpxProfile("claude", "claude-opus-5-5");
+    const input = { ...fixture.input, profile, requestedModel: profile.qualificationModel, claudeEffort: "high" as const };
+    const high = await createAcpxRecoveryBinding(input);
+    const low = await createAcpxRecoveryBinding({ ...input, claudeEffort: "low" });
+    expect(low.profileSessionKey).not.toBe(high.profileSessionKey);
+    const expected = { ...fixture.expected, profileDigest: high.commandDigest, requestedModel: high.requestedModel, effectiveModel: high.effectiveModel, claudeEffort: "high" as const };
+    const saved = createAcpxIdentityRecord(expected, high);
+    expect(acpxProviderSessionIdentity(saved, high).claudeEffort).toBe("high");
+    expect(() => verifyExpectedAcpxIdentity({ ...expected, claudeEffort: undefined }, high, saved)).toThrow("immutable");
+    expect(() => verifyExpectedAcpxIdentity(expected, high, { ...saved, claudeEffort: undefined })).toThrow("persisted");
+    expect(() => verifyExpectedAcpxIdentity(expected, low, saved)).toThrow("immutable");
+  });
+  it("binds Grok effort to recovery and rejects changed or omitted effort", async () => {
+    const fixture = await recoveryFixture();
+    const profile = resolveQualifiedAcpxProfile("grok", "grok-4.7");
+    const input = { ...fixture.input, profile, requestedModel: profile.qualificationModel, grokEffort: "high" as const };
+    const high = await createAcpxRecoveryBinding(input);
+    const low = await createAcpxRecoveryBinding({ ...input, grokEffort: "low" });
+    expect(low.profileSessionKey).not.toBe(high.profileSessionKey);
+    const expected = { ...fixture.expected, profileDigest: high.commandDigest, requestedModel: high.requestedModel, effectiveModel: high.effectiveModel, grokEffort: "high" as const };
+    const saved = createAcpxIdentityRecord(expected, high);
+    expect(acpxProviderSessionIdentity(saved, high).grokEffort).toBe("high");
+    expect(() => verifyExpectedAcpxIdentity({ ...expected, grokEffort: undefined }, high, saved)).toThrow("immutable");
+    expect(() => verifyExpectedAcpxIdentity(expected, high, { ...saved, grokEffort: undefined })).toThrow("persisted");
+    expect(() => verifyExpectedAcpxIdentity(expected, low, saved)).toThrow("immutable");
+  });
+
+  it("fences changed or omitted Grok search policy across recovery", async () => {
+    const fixture = await recoveryFixture();
+    const profile = resolveQualifiedAcpxProfile("grok", "grok-4.7");
+    const input = { ...fixture.input, profile, requestedModel: "grok-4.7", grokDisableWebSearch: true };
+    const disabled = await createAcpxRecoveryBinding(input);
+    const enabled = await createAcpxRecoveryBinding({ ...input, grokDisableWebSearch: false });
+    expect(enabled.profileSessionKey).not.toBe(disabled.profileSessionKey);
+    const expected = { ...fixture.expected, profileDigest: disabled.commandDigest, requestedModel: "grok-4.7", effectiveModel: "grok-4.7", grokDisableWebSearch: true };
+    const saved = createAcpxIdentityRecord(expected, disabled);
+    expect(() => verifyExpectedAcpxIdentity(expected, disabled, { ...saved, grokDisableWebSearch: undefined })).toThrow("persisted");
+    expect(() => verifyExpectedAcpxIdentity(expected, enabled, saved)).toThrow("immutable");
   });
 
   it("binds Pi thinking mode and rejects old or mismatched warm identities", async () => {
@@ -105,6 +161,42 @@ describe("ACPX recovery identity", () => {
     expect(first.profileSessionKey).not.toBe(isolated.profileSessionKey);
     expect(first.profileSessionKey).not.toBe(other.profileSessionKey);
     expect(first.runtimeRoot).toBe(isolated.runtimeRoot);
+  });
+
+  it("keeps the conversation key across cache moves and binds the other home directories", async () => {
+    const { input } = await recoveryFixture();
+    const home = { HOME: "/home/worker" };
+    const bind = (homeBinding: Record<string, string>) => createAcpxRecoveryBinding({ ...input, homeBinding });
+    const original = await bind(home);
+    for (const cache of ["/home/worker/.cache", "/volume/old", "/volume/new"]) {
+      expect(await bind({ ...home, XDG_CACHE_HOME: cache })).toEqual(original);
+    }
+    for (const key of ["HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"]) {
+      expect((await bind({ ...home, [key]: "/other/path" })).profileSessionKey).not.toBe(original.profileSessionKey);
+    }
+  });
+
+  it.each([
+    ["/home/worker/.cache", "7497054b56a2296d343c868fac8cdfef30c5a05e85180d21fea19884ae88a238"],
+    ["/volume/provider-cache", "79b6ad0260fe854c511b7a03c23b4f604839c500d289f2e29b566590293721bd"],
+  ])("recovers a checkpoint written by the old runner with cache %s", async (cache, hash) => {
+    const { input, binding } = await recoveryFixture();
+    const profile = { ...input.profile, agentProfileVersion: 1, agentServerVersion: "0.73.0",
+      agentRuntimeVersion: "0.3.328", commandDigest: "sha256:9d73d1f0f121fb96cc8badb28c22d5bff02d8582eb2e40360a81c189e1b9422a" };
+    const home = { HOME: "/home/worker", CLAUDE_CONFIG_DIR: "/task/home/.claude" };
+    const profileDigest = `sha256:${hash}`;
+    const expectedRecordId = digest(JSON.stringify({
+      normalizedSessionId: input.normalizedSessionId, permissionMode: input.permissionMode, profileDigest,
+      requestedModel: input.requestedModel, workspaceDigest: binding.workspaceDigest, workspacePath: binding.workspacePath,
+    })).replace("sha256:", "paperclip-");
+    const restore = (homeBinding: Record<string, string>) => createAcpxRecoveryBinding({ ...input, profile, homeBinding, expectedRecordId });
+    const recorded = { profileDigest, profileSessionKey: expectedRecordId };
+    expect(await restore({ ...home, XDG_CACHE_HOME: cache })).toMatchObject(recorded);
+    const moved = await restore({ ...home, XDG_CACHE_HOME: "/new/cache" });
+    if (cache === "/home/worker/.cache") expect(moved).toMatchObject(recorded);
+    else expect(moved.profileSessionKey).not.toBe(expectedRecordId);
+    expect((await restore({ ...home, XDG_CACHE_HOME: cache, CLAUDE_CONFIG_DIR: "/other/account" })).profileSessionKey)
+      .not.toBe(expectedRecordId);
   });
 
   it("derives one stable, filesystem-safe runtime directory name", () => {
@@ -226,7 +318,7 @@ describe("ACPX recovery identity", () => {
     ]) {
       expect(() =>
         verifyExpectedAcpxIdentity(changed, fixture.binding, null),
-      ).toThrow(/immutable session configuration/);
+      ).toThrow(expect.objectContaining({ code: "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH" }));
     }
   });
 
