@@ -113,7 +113,11 @@ export function TaskChatPlanPreviewCard({
   if (artifactsV1 && source.kind === "saved" && rowHref) {
     const base = document ? subjectFromIssueDocument(document) : { kind: "document" as const, title: content.title, isTaskDocument: true };
     const subject = { ...base, title: content.title === "Plan" ? base.title : content.title, filename: null };
-    return <ArtifactRow subject={subject} {...(rowHref.startsWith("/") ? { to: rowHref } : { href: rowHref })} testId={testId} className={className} />;
+    const rowLabel = `Open ${subject.title}${revision == null ? "" : ` revision ${revision}`}${coordinator ? " in task sidebar" : ""}`;
+    const controlProps = coordinator
+      ? { "aria-label": ariaLabel ?? rowLabel, "data-sidebar-document-link": "" }
+      : { "aria-label": ariaLabel ?? rowLabel, "data-plan-expand": "" };
+    return <ArtifactRow subject={subject} {...(rowHref.startsWith("/") ? { to: rowHref } : { href: rowHref })} controlProps={controlProps} testId={testId} className={className} />;
   }
   if (coordinator) {
     const targetHref = sidebarHref;

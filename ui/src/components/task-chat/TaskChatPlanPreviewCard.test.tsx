@@ -43,8 +43,10 @@ describe("TaskChatPlanPreviewCard with Artifacts V1", () => {
     const html = render();
     expect(html).toContain('data-testid="task-chat-plan-preview"');
     expect(html).toContain("data-artifact-row");
-    expect(html).toContain('aria-label="Open Hourly pull request follow-up"');
+    expect(html).toContain('aria-label="Open Hourly pull request follow-up revision 3"');
     expect(html).toContain('href="#document-plan"');
+    expect(html).toContain("data-plan-expand");
+    expect(html).not.toContain("data-sidebar-document-link");
     expect(html).not.toContain("plan.md");
   });
 
@@ -54,12 +56,15 @@ describe("TaskChatPlanPreviewCard with Artifacts V1", () => {
     expect(html).toContain("data-artifact-row");
     expect(html).toContain('href="/issues/issue-1#document-plan');
     expect(html).toContain('data-quicklook="off"');
+    expect(html).toContain("data-sidebar-document-link");
+    expect(html).toContain('aria-label="Open Hourly pull request follow-up revision 3 in task sidebar"');
+    expect(html).not.toContain("data-plan-expand");
     expect(html).not.toContain("in the sidebar");
   });
 
   it("names an untitled plan after its document", () => {
     const html = renderToStaticMarkup(<TaskChatPlanPreviewCard source={{ kind: "saved", document: { ...plan, body: "- Check open pull requests" } }} />);
-    expect(html).toContain('aria-label="Open Plan"');
+    expect(html).toContain('aria-label="Open Plan revision 3"');
   });
 
   it("keeps the plan card while Artifacts V1 is off", () => {
