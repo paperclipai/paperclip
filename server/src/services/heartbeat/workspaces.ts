@@ -925,6 +925,12 @@ async function hasGitPushRemote(cwd: string | null | undefined) {
   return false;
 }
 
+function isIsolatedAttemptDirectory(cwd: string | null | undefined): boolean {
+  if (!cwd) return false;
+  const relative = path.relative(resolvePaperclipInstanceRoot(), path.resolve(cwd));
+  return !path.isAbsolute(relative) && relative.split(path.sep)[0] === "isolated-workspace-attempts";
+}
+
 export async function assertGitWorktreeBaseWorkspaceReady(input: {
   requestedExecutionWorkspaceMode: ReturnType<
     typeof resolveExecutionWorkspaceMode
@@ -3671,7 +3677,8 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
 
     const sessionCwd = readNonEmptyString(previousSessionParams?.cwd);
     const sessionCwdLooksUnsafe = isUnsafeSessionWorkspaceCwd(sessionCwd);
-    if (!forceTaskDirectory && sessionCwd && !sessionCwdLooksUnsafe) {
+    const sessionCwdIsAttempt = isIsolatedAttemptDirectory(sessionCwd);
+    if (!forceTaskDirectory && sessionCwd && !sessionCwdLooksUnsafe && !sessionCwdIsAttempt) {
       const sessionCwdExists = await fs
         .stat(sessionCwd)
         .then((stats) => stats.isDirectory())
@@ -3702,7 +3709,11 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
     await retainCurrentWorkspaceSource(cwd);
     await fs.mkdir(cwd, { recursive: true });
     const warnings: string[] = [];
-    if (sessionCwd && sessionCwdLooksUnsafe) {
+    if (sessionCwd && sessionCwdIsAttempt) {
+      warnings.push(
+        `Saved session workspace "${sessionCwd}" is a previous attempt directory and is not reused. Using workspace "${cwd}" for this run.`,
+      );
+    } else if (sessionCwd && sessionCwdLooksUnsafe) {
       warnings.push(
         `Saved session workspace "${sessionCwd}" points at a system temp root and was rejected as untrusted. Using fallback workspace "${cwd}" for this run.`,
       );

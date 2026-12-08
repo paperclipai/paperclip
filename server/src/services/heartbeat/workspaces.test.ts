@@ -9,7 +9,7 @@ import {
   ensureManagedProjectWorkspace as legacyEnsureManagedProjectWorkspace,
   WorkspaceValidationFailure as LegacyWorkspaceValidationFailure,
 } from "../heartbeat.js";
-import { resolveDefaultAgentWorkspaceDir } from "../../home-paths.js";
+import { resolveDefaultAgentWorkspaceDir, resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import {
   createHeartbeatWorkspaceResolver,
   ensureManagedProjectWorkspace,
@@ -201,6 +201,18 @@ describe("heartbeat workspace module", () => {
     expect(fallback.warnings).toEqual([expect.stringContaining("is not available")]);
     expect((await fs.stat(fallback.cwd)).isDirectory()).toBe(true);
     expect(database.select).not.toHaveBeenCalled();
+  });
+
+  it("does not resume a previous attempt directory as the base and uses the configured checkout", async () => {
+    const attemptCwd = path.join(resolvePaperclipInstanceRoot(), "isolated-workspace-attempts", "company-one", "issue-one", "run-one");
+    await fs.mkdir(attemptCwd, { recursive: true });
+    const checkout = await createRepository("project-checkout", "project");
+    const database = databaseWithResults();
+    const resolver = createHeartbeatWorkspaceResolver(database.db);
+    const configured = { ...agent(), adapterConfig: { cwd: checkout } } as ReturnType<typeof agent>;
+    const result = await resolver.resolveWorkspaceForRun(configured, {}, { cwd: attemptCwd });
+    expect(result.cwd).toBe(path.resolve(checkout));
+    expect(result.warnings).toEqual([expect.stringContaining("previous attempt")]);
   });
 
   it("shares one in-flight checkout across legacy and direct module callers", async () => {
