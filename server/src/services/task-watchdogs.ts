@@ -1455,35 +1455,47 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
     // (version 3), so no schema migration is needed. A reader that knows only
     // version 2 treats the envelope as absent and keeps using
     // lastReviewedFingerprint.
-    const previousHistory = reviewedStopHistoryForWatchdog(watchdog);
-    const existingEntry = previousHistory.find((entry) => entry.fingerprint === reviewedFingerprint);
-    const nextEntry: TaskWatchdogReviewedStopEntry = {
-      fingerprint: reviewedFingerprint,
-      snapshot: reviewedStopSnapshot ?? existingEntry?.snapshot ?? null,
-      reviewedAt: new Date().toISOString(),
-    };
-    const nextHistory = previousHistory
-      .filter((entry) => entry.fingerprint !== reviewedFingerprint)
-      .concat(nextEntry)
-      .slice(-TASK_WATCHDOG_REVIEWED_HISTORY_LIMIT);
-    const historyUnchanged = previousHistory.length === nextHistory.length &&
-      previousHistory.some((entry) =>
-        entry.fingerprint === reviewedFingerprint &&
-        canonicalJson(entry.snapshot) === canonicalJson(nextEntry.snapshot));
-    if (
-      watchdog.lastReviewedFingerprint === reviewedFingerprint &&
-      historyUnchanged
-    ) return watchdog;
-    const [updated] = await db
-      .update(issueWatchdogs)
-      .set({
-        lastReviewedFingerprint: reviewedFingerprint,
-        lastReviewedStopSnapshot: buildReviewedStopHistoryValue(nextHistory),
-        lastCompletedAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(eq(issueWatchdogs.id, watchdog.id))
-      .returning();
+    const saved = await db.transaction(async (tx) => {
+      const current = await tx
+        .select()
+        .from(issueWatchdogs)
+        .where(eq(issueWatchdogs.id, watchdog.id))
+        .for("update")
+        .then((rows) => rows[0] ?? null);
+      if (!current) return null;
+      const previousHistory = reviewedStopHistoryForWatchdog(current);
+      const existingEntry = previousHistory.find((entry) => entry.fingerprint === reviewedFingerprint);
+      const nextEntry: TaskWatchdogReviewedStopEntry = {
+        fingerprint: reviewedFingerprint,
+        snapshot: reviewedStopSnapshot ?? existingEntry?.snapshot ?? null,
+        reviewedAt: new Date().toISOString(),
+      };
+      const nextHistory = previousHistory
+        .filter((entry) => entry.fingerprint !== reviewedFingerprint)
+        .concat(nextEntry)
+        .slice(-TASK_WATCHDOG_REVIEWED_HISTORY_LIMIT);
+      const historyUnchanged = previousHistory.length === nextHistory.length &&
+        previousHistory.some((entry) =>
+          entry.fingerprint === reviewedFingerprint &&
+          canonicalJson(entry.snapshot) === canonicalJson(nextEntry.snapshot));
+      if (
+        current.lastReviewedFingerprint === reviewedFingerprint &&
+        historyUnchanged
+      ) return { row: current, nextHistory: null };
+      const [updated] = await tx
+        .update(issueWatchdogs)
+        .set({
+          lastReviewedFingerprint: reviewedFingerprint,
+          lastReviewedStopSnapshot: buildReviewedStopHistoryValue(nextHistory),
+          lastCompletedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(eq(issueWatchdogs.id, watchdog.id))
+        .returning();
+      return { row: updated ?? current, nextHistory };
+    });
+    if (!saved) return watchdog;
+    if (!saved.nextHistory) return saved.row;
     await logActivity(db, {
       companyId: watchdog.companyId,
       actorType: "system",
@@ -1500,11 +1512,11 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         reviewedFingerprint,
         lastObservedFingerprint: watchdog.lastObservedFingerprint,
         reviewedStopSnapshot,
-        reviewedHistoryCount: nextHistory.length,
+        reviewedHistoryCount: saved.nextHistory.length,
         watchdogIssueStatus: watchdogIssue.status,
       },
     });
-    return updated ?? watchdog;
+    return saved.row;
   }
 
   async function ensureReusableWatchdogIssue(input: {
