@@ -54,6 +54,53 @@ export function canonicalIssueActivityLogFilter(companyId: string): SQL {
  */
 const PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD = 3000;
 
+function archiveReactivationInteractionPredicate(
+  companyId: string,
+  userId: string,
+  statusExpr: SQL,
+) {
+  return sql`(
+    ${issueThreadInteractions.kind} IN (
+      'suggest_tasks',
+      'ask_user_questions',
+      'request_confirmation'
+    )
+    OR (
+      ${statusExpr} NOT IN ('done', 'cancelled')
+      AND ${pendingUserRequestInteractionCondition(companyId, userId)}
+    )
+  )`;
+}
+
+function archiveReactivationStatusLogFilter(companyId: string) {
+  return sql`${activityLog.companyId} = ${companyId}
+    AND ${activityLog.entityType} = 'issue'
+    AND ${activityLog.action} = 'issue.updated'
+    AND (${activityLog.details}->>'status') IN ('in_review', 'blocked', 'done')
+    AND (${activityLog.details}->'_previous'->>'status')
+      IS DISTINCT FROM (${activityLog.details}->>'status')`;
+}
+
+function archiveReactivationDoneAllowedCondition(archivedAtExpr: SQL, completedAtExpr: SQL) {
+  return sql`(${completedAtExpr} IS NULL OR ${archivedAtExpr} < ${completedAtExpr})`;
+}
+
+function archiveReactivationOtherHumanCommentFilter(companyId: string, userId: string) {
+  return sql`${issueComments.companyId} = ${companyId}
+    AND ${issueComments.deletedAt} IS NULL
+    AND ${issueComments.authorUserId} IS NOT NULL
+    AND ${issueComments.authorUserId} <> ${userId}
+    AND ${issueComments.authorAgentId} IS NULL
+    AND ${issueComments.derivedAuthorAgentId} IS NULL`;
+}
+
+function archiveReactivationUserMentionFilter(companyId: string, userId: string) {
+  return sql`${issueComments.companyId} = ${companyId}
+    AND ${issueComments.deletedAt} IS NULL
+    AND POSITION('](user://' IN ${issueComments.body}) > 0
+    AND POSITION(${`](user://${userId})`} IN ${issueComments.body}) > 0`;
+}
+
 export function inboxArchiveReactivatedCondition(
   companyId: string,
   userId: string,
@@ -66,56 +113,32 @@ export function inboxArchiveReactivatedCondition(
       WHERE ${issueThreadInteractions.issueId} = ${ref.issueId}
         AND ${issueThreadInteractions.companyId} = ${companyId}
         AND ${issueThreadInteractions.createdAt} > ${ref.archivedAt}
-        AND (
-          ${issueThreadInteractions.kind} IN (
-            'suggest_tasks',
-            'ask_user_questions',
-            'request_confirmation'
-          )
-          OR (
-            ${ref.status} NOT IN ('done', 'cancelled')
-            AND ${pendingUserRequestInteractionCondition(companyId, userId)}
-          )
-        )
+        AND ${archiveReactivationInteractionPredicate(companyId, userId, ref.status)}
     )
     OR EXISTS (
       SELECT 1
       FROM ${activityLog}
-      WHERE ${activityLog.companyId} = ${companyId}
-        AND ${activityLog.entityType} = 'issue'
+      WHERE ${archiveReactivationStatusLogFilter(companyId)}
         AND ${activityLog.entityId} = ${ref.issueId}::text
-        AND ${activityLog.action} = 'issue.updated'
         AND ${activityLog.createdAt} > ${ref.archivedAt}
-        AND ${activityLog.details}->>'status' IN ('in_review', 'blocked', 'done')
-        AND ${activityLog.details}->'_previous'->>'status'
-          IS DISTINCT FROM ${activityLog.details}->>'status'
-        AND NOT (
-          ${activityLog.details}->>'status' = 'done'
-          AND ${ref.completedAt} IS NOT NULL
-          AND ${ref.archivedAt} >= ${ref.completedAt}
+        AND (
+          (${activityLog.details}->>'status') <> 'done'
+          OR ${archiveReactivationDoneAllowedCondition(ref.archivedAt, ref.completedAt)}
         )
     )
     OR EXISTS (
       SELECT 1
       FROM ${issueComments}
-      WHERE ${issueComments.issueId} = ${ref.issueId}
-        AND ${issueComments.companyId} = ${companyId}
+      WHERE ${archiveReactivationOtherHumanCommentFilter(companyId, userId)}
+        AND ${issueComments.issueId} = ${ref.issueId}
         AND ${issueComments.createdAt} > ${ref.archivedAt}
-        AND ${issueComments.deletedAt} IS NULL
-        AND ${issueComments.authorUserId} IS NOT NULL
-        AND ${issueComments.authorUserId} <> ${userId}
-        AND ${issueComments.authorAgentId} IS NULL
-        AND ${issueComments.derivedAuthorAgentId} IS NULL
     )
     OR EXISTS (
       SELECT 1
       FROM ${issueComments}
-      WHERE ${issueComments.issueId} = ${ref.issueId}
-        AND ${issueComments.companyId} = ${companyId}
+      WHERE ${archiveReactivationUserMentionFilter(companyId, userId)}
+        AND ${issueComments.issueId} = ${ref.issueId}
         AND ${issueComments.createdAt} > ${ref.archivedAt}
-        AND ${issueComments.deletedAt} IS NULL
-        AND POSITION('](user://' IN ${issueComments.body}) > 0
-        AND POSITION(${`](user://${userId})`} IN ${issueComments.body}) > 0
     )
   )`;
 }
@@ -429,13 +452,8 @@ export async function selectParticipationCandidates(
           (${activityLog.details}->>'status') AS status
         FROM ${activityLog}
         WHERE EXISTS (SELECT 1 FROM early_archived)
-          AND ${activityLog.companyId} = ${companyId}
-          AND ${activityLog.entityType} = 'issue'
+          AND ${archiveReactivationStatusLogFilter(companyId)}
           AND ${activityLog.entityId} = ANY(ARRAY(SELECT id::text FROM early_archived))
-          AND ${activityLog.action} = 'issue.updated'
-          AND (${activityLog.details}->>'status') IN ('in_review', 'blocked', 'done')
-          AND (${activityLog.details}->'_previous'->>'status')
-            IS DISTINCT FROM (${activityLog.details}->>'status')
       ),
       early_other_human_comments AS MATERIALIZED (
         SELECT
@@ -443,23 +461,15 @@ export async function selectParticipationCandidates(
           ${issueComments.createdAt} AS created_at
         FROM ${issueComments}
         WHERE EXISTS (SELECT 1 FROM early_archived)
-          AND ${issueComments.companyId} = ${companyId}
+          AND ${archiveReactivationOtherHumanCommentFilter(companyId, inboxArchivedByUserId)}
           AND ${issueComments.issueId} = ANY(ARRAY(SELECT id FROM early_archived))
-          AND ${issueComments.deletedAt} IS NULL
-          AND ${issueComments.authorUserId} IS NOT NULL
-          AND ${issueComments.authorUserId} <> ${inboxArchivedByUserId}
-          AND ${issueComments.authorAgentId} IS NULL
-          AND ${issueComments.derivedAuthorAgentId} IS NULL
       ),
       early_user_mentions AS MATERIALIZED (
         SELECT ${issueComments.issueId} AS issue_id, ${issueComments.createdAt} AS created_at
         FROM ${issueComments}
         WHERE EXISTS (SELECT 1 FROM early_archived)
-          AND ${issueComments.companyId} = ${companyId}
+          AND ${archiveReactivationUserMentionFilter(companyId, inboxArchivedByUserId)}
           AND ${issueComments.issueId} = ANY(ARRAY(SELECT id FROM early_archived))
-          AND ${issueComments.deletedAt} IS NULL
-          AND POSITION('](user://' IN ${issueComments.body}) > 0
-          AND POSITION(${`](user://${inboxArchivedByUserId})`} IN ${issueComments.body}) > 0
       ),
       early_reactivated AS MATERIALIZED (
         SELECT ea.id
@@ -470,17 +480,7 @@ export async function selectParticipationCandidates(
           WHERE ${issueThreadInteractions.companyId} = ${companyId}
             AND ${issueThreadInteractions.issueId} = ea.id
             AND ${issueThreadInteractions.createdAt} > ea.archived_at
-            AND (
-              ${issueThreadInteractions.kind} IN (
-                'suggest_tasks',
-                'ask_user_questions',
-                'request_confirmation'
-              )
-              OR (
-                ea.status NOT IN ('done', 'cancelled')
-                AND ${pendingUserRequestInteractionCondition(companyId, inboxArchivedByUserId)}
-              )
-            )
+            AND ${archiveReactivationInteractionPredicate(companyId, inboxArchivedByUserId, sql`ea.status`)}
         )
         UNION
         -- Combine archived rows with status logs, other-human comments, and user
@@ -530,7 +530,7 @@ export async function selectParticipationCandidates(
             MAX(u.event_at) > MAX(u.archived_at)
             OR (
               MAX(u.done_log_at) > MAX(u.archived_at)
-              AND (MAX(u.completed_at) IS NULL OR MAX(u.archived_at) < MAX(u.completed_at))
+              AND ${archiveReactivationDoneAllowedCondition(sql`MAX(u.archived_at)`, sql`MAX(u.completed_at)`)}
             )
           )
       )`
