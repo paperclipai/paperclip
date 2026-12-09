@@ -368,8 +368,13 @@ function Setup({
   const pendingAntigravity = unreleasedAntigravity && !antigravityCandidate;
   useEffect(() => { if (antigravityCandidate) setModel(current => current || antigravityCandidate.model); }, [antigravityCandidate?.model]);
   const defaultRunner = adapters.data?.find(adapter => adapter.type === adapterType)?.defaultRunner;
+  const defaultCodexModel = brandType === "codex_local" ? resolveCodexLocalDefaultModelForPlan(codexPlanType) : "";
+  const effortModel = model || defaultCodexModel;
   const efforts = brandType === "pi_local" && (runner === "paperclip" || (runner === "auto" && defaultRunner === "paperclip"))
-    ? ["off", "low", "high", "max"] : isRunner ? [] : setupEfforts(adapterType, model);
+    ? ["off", "low", "high", "max"] : isRunner ? [] : setupEfforts(adapterType, effortModel);
+  useEffect(() => {
+    if (effort && efforts.length > 0 && !efforts.includes(effort)) setEffort("");
+  }, [effort, efforts.join(",")]);
   useEffect(() => {
     const transition = qualificationTransition.current;
     if (transition?.run === generation.current && transition.companyId === companyId
@@ -491,17 +496,23 @@ function Setup({
     options?: { allowIncompleteModel?: boolean; planType?: string | null },
   ): Record<string, unknown> {
     const effectiveModel = resolveSetupModel(model, (runtimeAiBinding ?? nextConnection?.aiConnection)?.method);
+    const resolvedModel =
+      effectiveModel
+      || (brandType === "codex_local"
+        ? resolveCodexLocalDefaultModelForPlan(options?.planType ?? codexPlanType)
+        : "");
+    const allowedEfforts = brandType === "codex_local" ? setupEfforts(adapterType, resolvedModel) : [];
+    const resolvedEffort =
+      effort && allowedEfforts.length > 0 && !allowedEfforts.includes(effort)
+        ? ""
+        : effort;
     const values = {
       ...defaultCreateValues,
       adapterType,
       runner,
       resolvedRunner: runner === "auto" ? setupRunner ?? defaultRunner : runner,
-      model:
-        effectiveModel
-        || (brandType === "codex_local"
-          ? resolveCodexLocalDefaultModelForPlan(options?.planType ?? codexPlanType)
-          : ""),
-      thinkingEffort: effort,
+      model: resolvedModel,
+      thinkingEffort: resolvedEffort,
       dangerouslyBypassSandbox: adapterType === "codex_local" && runner === "legacy",
       envBindings: nextConnection?.env ?? {},
       ...(isRunner
@@ -1293,7 +1304,7 @@ function Setup({
                                   setModel(connectionModels?.resolveModel(value) ?? value);
                                   if (
                                     effort &&
-                                    !setupEfforts(adapterType, value).includes(
+                                    !setupEfforts(adapterType, value || defaultCodexModel).includes(
                                       effort,
                                     )
                                   )
