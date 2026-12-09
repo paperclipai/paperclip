@@ -1,14 +1,19 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { NavLink } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
+import {
+  getCachedAppBrandManifest,
+  loadAppBrandManifest,
+  resolveLocalAppBrandAssets,
+  type AppBrandManifest,
+  type LocalAppBrandAssets,
+} from "@/lib/app-brand-assets";
 import { cn } from "@/lib/utils";
 
 export interface ConnectAppsLogoItem {
   readonly id: string;
   readonly label: string;
-  readonly lightSrc: string;
-  readonly darkSrc?: string;
 }
 
 export type ConnectAppsLogoGroup = readonly [
@@ -18,74 +23,90 @@ export type ConnectAppsLogoGroup = readonly [
 ];
 
 /**
- * Curated trios of bundled app marks (`ui/public/brands/apps/*.svg`) that
- * quietly rotate in the pinned sidebar footer CTA. Every mark here has an
- * explicit SVG viewBox and a dark-mode asset when its light artwork is dark.
+ * Curated trios of bundled app providers whose artwork is resolved from the
+ * shared app brand manifest (`ui/public/brands/apps/manifest.json`) via
+ * `@/lib/app-brand-assets`.
  */
 export const CONNECT_APPS_LOGO_GROUPS: readonly ConnectAppsLogoGroup[] = [
   [
-    { id: "slack", label: "Slack", lightSrc: "/brands/apps/slack.svg" },
-    { id: "gmail", label: "Gmail", lightSrc: "/brands/apps/gmail.svg" },
-    {
-      id: "notion",
-      label: "Notion",
-      lightSrc: "/brands/apps/notion.svg",
-      darkSrc: "/brands/apps/notion-dark.svg",
-    },
+    { id: "slack", label: "Slack" },
+    { id: "gmail", label: "Gmail" },
+    { id: "notion", label: "Notion" },
   ],
   [
-    {
-      id: "github",
-      label: "GitHub",
-      lightSrc: "/brands/apps/github.svg",
-      darkSrc: "/brands/apps/github-dark.svg",
-    },
-    {
-      id: "linear",
-      label: "Linear",
-      lightSrc: "/brands/apps/linear.svg",
-      darkSrc: "/brands/apps/linear-dark.svg",
-    },
-    {
-      id: "jira",
-      label: "Jira",
-      lightSrc: "/brands/apps/jira.svg",
-      darkSrc: "/brands/apps/jira-dark.svg",
-    },
+    { id: "github", label: "GitHub" },
+    { id: "linear", label: "Linear" },
+    { id: "jira", label: "Jira" },
   ],
   [
-    { id: "google-docs", label: "Google Docs", lightSrc: "/brands/apps/google-docs.svg" },
-    { id: "stripe", label: "Stripe", lightSrc: "/brands/apps/stripe.svg" },
-    { id: "supabase", label: "Supabase", lightSrc: "/brands/apps/supabase.svg" },
+    { id: "google-docs", label: "Google Docs" },
+    { id: "stripe", label: "Stripe" },
+    { id: "supabase", label: "Supabase" },
   ],
   [
-    {
-      id: "vercel",
-      label: "Vercel",
-      lightSrc: "/brands/apps/vercel.svg",
-      darkSrc: "/brands/apps/vercel-dark.svg",
-    },
-    {
-      id: "sentry",
-      label: "Sentry",
-      lightSrc: "/brands/apps/sentry.svg",
-      darkSrc: "/brands/apps/sentry-dark.svg",
-    },
-    {
-      id: "discord",
-      label: "Discord",
-      lightSrc: "/brands/apps/discord.svg",
-      darkSrc: "/brands/apps/discord-dark.svg",
-    },
+    { id: "vercel", label: "Vercel" },
+    { id: "sentry", label: "Sentry" },
+    { id: "discord", label: "Discord" },
   ],
 ] as const;
 
 const DEFAULT_CYCLE_INTERVAL_MS = 3800;
-const TRANSITION_CLEANUP_MS = 680;
+const DEFAULT_ENTER_DURATION_MS = 340;
+const DEFAULT_EXIT_DURATION_MS = 220;
+const DEFAULT_STAGGER_MS = 90;
+const TRANSITION_CLEANUP_BUFFER_MS = 160;
+const ENTER_ANIMATION_NAME = "connect-apps-logo-in";
 
 function normalizeGroupIndex(index: number, count: number): number {
   if (count <= 0) return 0;
   return ((index % count) + count) % count;
+}
+
+export function parseCssTimeMs(value: string): number | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const match = /^(-?\d+(?:\.\d+)?|\.\d+)(ms|s)$/i.exec(trimmed);
+  if (!match) return null;
+  const amount = Number.parseFloat(match[1]!);
+  if (!Number.isFinite(amount) || amount < 0) return null;
+  return match[2]!.toLowerCase() === "s" ? amount * 1000 : amount;
+}
+
+/**
+ * Computes the fallback cleanup timeout from the live `--motion-connect-apps-*`
+ * CSS custom properties so raising CSS durations or stagger delays cannot cause
+ * the fallback timer to clip the incoming wave.
+ */
+export function resolveTransitionCleanupMs(
+  element: Element | null,
+  slotCount: number,
+): number {
+  let enterMs = DEFAULT_ENTER_DURATION_MS;
+  let exitMs = DEFAULT_EXIT_DURATION_MS;
+  let staggerMs = DEFAULT_STAGGER_MS;
+
+  if (
+    element &&
+    typeof window !== "undefined" &&
+    typeof window.getComputedStyle === "function"
+  ) {
+    const styles = window.getComputedStyle(element);
+    const parsedEnter = parseCssTimeMs(
+      styles.getPropertyValue("--motion-connect-apps-enter"),
+    );
+    const parsedExit = parseCssTimeMs(
+      styles.getPropertyValue("--motion-connect-apps-exit"),
+    );
+    const parsedStagger = parseCssTimeMs(
+      styles.getPropertyValue("--motion-connect-apps-stagger"),
+    );
+    if (parsedEnter !== null) enterMs = parsedEnter;
+    if (parsedExit !== null) exitMs = parsedExit;
+    if (parsedStagger !== null) staggerMs = parsedStagger;
+  }
+
+  const maxSlotDelayMs = staggerMs * Math.max(0, slotCount - 1);
+  return Math.max(enterMs, exitMs) + maxSlotDelayMs + TRANSITION_CLEANUP_BUFFER_MS;
 }
 
 function useDocumentVisible(): boolean {
@@ -105,46 +126,165 @@ function useDocumentVisible(): boolean {
   return visible;
 }
 
-function BrandMark({ item }: { item: ConnectAppsLogoItem }) {
-  if (item.darkSrc) {
+function useAppBrandManifest(): {
+  manifest: AppBrandManifest | null;
+  loaded: boolean;
+} {
+  const [state, setState] = useState<{
+    manifest: AppBrandManifest | null;
+    loaded: boolean;
+  }>(() => {
+    const cached = getCachedAppBrandManifest();
+    return { manifest: cached, loaded: cached !== null };
+  });
+
+  useEffect(() => {
+    if (state.loaded) return;
+    let active = true;
+    void loadAppBrandManifest()
+      .then((manifest) => {
+        if (active) setState({ manifest, loaded: true });
+      })
+      .catch(() => {
+        if (active) setState({ manifest: null, loaded: true });
+      });
+    return () => {
+      active = false;
+    };
+  }, [state.loaded]);
+
+  return state;
+}
+
+function FallbackGlyph({
+  label,
+  className,
+}: {
+  label: string;
+  className?: string;
+}) {
+  const initial = (label.trim()[0] ?? "?").toUpperCase();
+  return (
+    <span
+      className={cn("sidebar-connect-apps-fallback", className)}
+      data-slot="sidebar-connect-apps-fallback"
+      aria-hidden="true"
+    >
+      {initial}
+    </span>
+  );
+}
+
+function BrandMark({
+  item,
+  assets,
+  manifestLoaded,
+  failedUrls,
+  onImageError,
+}: {
+  item: ConnectAppsLogoItem;
+  assets: LocalAppBrandAssets | null;
+  manifestLoaded: boolean;
+  failedUrls: ReadonlySet<string>;
+  onImageError: (url: string) => void;
+}) {
+  if (!manifestLoaded) {
+    return null;
+  }
+
+  const lightSrc =
+    assets?.light && !failedUrls.has(assets.light) ? assets.light : null;
+  const rawDarkSrc =
+    assets?.dark && assets.dark !== assets.light ? assets.dark : null;
+  const darkSrc =
+    rawDarkSrc && !failedUrls.has(rawDarkSrc) ? rawDarkSrc : null;
+
+  if (rawDarkSrc) {
+    if (lightSrc && darkSrc) {
+      return (
+        <>
+          <img
+            src={lightSrc}
+            alt=""
+            aria-hidden="true"
+            width={12}
+            height={12}
+            draggable={false}
+            decoding="async"
+            className="sidebar-connect-apps-mark dark:hidden"
+            onError={() => onImageError(lightSrc)}
+          />
+          <img
+            src={darkSrc}
+            alt=""
+            aria-hidden="true"
+            width={12}
+            height={12}
+            draggable={false}
+            decoding="async"
+            className="sidebar-connect-apps-mark hidden dark:block"
+            onError={() => onImageError(darkSrc)}
+          />
+        </>
+      );
+    }
+
+    if (lightSrc) {
+      // Dark variant failed to load; reuse the working light asset across themes.
+      return (
+        <img
+          src={lightSrc}
+          alt=""
+          aria-hidden="true"
+          width={12}
+          height={12}
+          draggable={false}
+          decoding="async"
+          className="sidebar-connect-apps-mark"
+          onError={() => onImageError(lightSrc)}
+        />
+      );
+    }
+
+    if (darkSrc) {
+      return (
+        <>
+          <FallbackGlyph label={item.label} className="dark:hidden" />
+          <img
+            src={darkSrc}
+            alt=""
+            aria-hidden="true"
+            width={12}
+            height={12}
+            draggable={false}
+            decoding="async"
+            className="sidebar-connect-apps-mark hidden dark:block"
+            onError={() => onImageError(darkSrc)}
+          />
+        </>
+      );
+    }
+
+    return <FallbackGlyph label={item.label} />;
+  }
+
+  if (lightSrc) {
     return (
-      <>
-        <img
-          src={item.lightSrc}
-          alt=""
-          aria-hidden="true"
-          width={12}
-          height={12}
-          draggable={false}
-          decoding="async"
-          className="sidebar-connect-apps-mark dark:hidden"
-        />
-        <img
-          src={item.darkSrc}
-          alt=""
-          aria-hidden="true"
-          width={12}
-          height={12}
-          draggable={false}
-          decoding="async"
-          className="sidebar-connect-apps-mark hidden dark:block"
-        />
-      </>
+      <img
+        src={lightSrc}
+        alt=""
+        aria-hidden="true"
+        width={12}
+        height={12}
+        draggable={false}
+        decoding="async"
+        className="sidebar-connect-apps-mark"
+        onError={() => onImageError(lightSrc)}
+      />
     );
   }
 
-  return (
-    <img
-      src={item.lightSrc}
-      alt=""
-      aria-hidden="true"
-      width={12}
-      height={12}
-      draggable={false}
-      decoding="async"
-      className="sidebar-connect-apps-mark"
-    />
-  );
+  return <FallbackGlyph label={item.label} />;
 }
 
 export interface SidebarConnectAppsProps {
@@ -181,13 +321,27 @@ export function SidebarConnectApps({
   const { isMobile, setSidebarOpen } = useSidebar();
   const prefersReducedMotion = usePrefersReducedMotion();
   const documentVisible = useDocumentVisible();
+  const { manifest, loaded: manifestLoaded } = useAppBrandManifest();
+  const stackRef = useRef<HTMLSpanElement | null>(null);
   const [isHovered, setIsHovered] = useState(false);
   const [isFocused, setIsFocused] = useState(false);
+  const [failedUrls, setFailedUrls] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [cycleState, setCycleState] = useState<LogoCycleState>({
     index: 0,
     fromIndex: null,
     generation: 0,
   });
+
+  const handleImageError = useCallback((url: string) => {
+    setFailedUrls((current) => {
+      if (current.has(url)) return current;
+      const next = new Set(current);
+      next.add(url);
+      return next;
+    });
+  }, []);
 
   const groupCount = CONNECT_APPS_LOGO_GROUPS.length;
   const isControlled = activeGroupIndex !== undefined;
@@ -218,20 +372,25 @@ export function SidebarConnectApps({
     return () => window.clearInterval(intervalId);
   }, [shouldCycle, cycleIntervalMs, groupCount]);
 
+  const currentGroup = CONNECT_APPS_LOGO_GROUPS[displayedIndex]!;
+
   useEffect(() => {
     if (cycleState.fromIndex === null) return;
     const activeGeneration = cycleState.generation;
+    const cleanupDelayMs = resolveTransitionCleanupMs(
+      stackRef.current,
+      currentGroup.length,
+    );
     const timeoutId = window.setTimeout(() => {
       setCycleState((current) =>
         current.generation === activeGeneration
           ? { ...current, fromIndex: null }
           : current,
       );
-    }, TRANSITION_CLEANUP_MS);
+    }, cleanupDelayMs);
     return () => window.clearTimeout(timeoutId);
-  }, [cycleState.fromIndex, cycleState.generation]);
+  }, [cycleState.fromIndex, cycleState.generation, currentGroup.length]);
 
-  const currentGroup = CONNECT_APPS_LOGO_GROUPS[displayedIndex]!;
   const outgoingGroup =
     !isControlled &&
     !prefersReducedMotion &&
@@ -277,6 +436,7 @@ export function SidebarConnectApps({
         >
           <span className="min-w-0 truncate">Connect apps</span>
           <span
+            ref={stackRef}
             className="sidebar-connect-apps-stack"
             aria-hidden="true"
             data-slot="sidebar-connect-apps-logos"
@@ -284,6 +444,13 @@ export function SidebarConnectApps({
           >
             {currentGroup.map((item, slotIndex) => {
               const outgoingItem = outgoingGroup?.[slotIndex] ?? null;
+              const currentAssets = manifest
+                ? resolveLocalAppBrandAssets(manifest, item.id)
+                : null;
+              const outgoingAssets =
+                manifest && outgoingItem
+                  ? resolveLocalAppBrandAssets(manifest, outgoingItem.id)
+                  : null;
               return (
                 <span
                   key={slotIndex}
@@ -295,7 +462,13 @@ export function SidebarConnectApps({
                       key={`out-${cycleState.generation}-${outgoingItem.id}`}
                       className="sidebar-connect-apps-glyph sidebar-connect-apps-glyph-out"
                     >
-                      <BrandMark item={outgoingItem} />
+                      <BrandMark
+                        item={outgoingItem}
+                        assets={outgoingAssets}
+                        manifestLoaded={manifestLoaded}
+                        failedUrls={failedUrls}
+                        onImageError={handleImageError}
+                      />
                     </span>
                   ) : null}
                   <span
@@ -311,11 +484,26 @@ export function SidebarConnectApps({
                     data-app-id={item.id}
                     onAnimationEnd={
                       outgoingItem && slotIndex === currentGroup.length - 1
-                        ? () => finishTransition(cycleState.generation)
+                        ? (event) => {
+                            if (event.target !== event.currentTarget) return;
+                            if (
+                              event.animationName &&
+                              event.animationName !== ENTER_ANIMATION_NAME
+                            ) {
+                              return;
+                            }
+                            finishTransition(cycleState.generation);
+                          }
                         : undefined
                     }
                   >
-                    <BrandMark item={item} />
+                    <BrandMark
+                      item={item}
+                      assets={currentAssets}
+                      manifestLoaded={manifestLoaded}
+                      failedUrls={failedUrls}
+                      onImageError={handleImageError}
+                    />
                   </span>
                 </span>
               );

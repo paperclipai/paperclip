@@ -6398,6 +6398,19 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
   object-fit: contain;
 }
 
+.sidebar-connect-apps-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--connect-apps-tile-icon-size);
+  height: var(--connect-apps-tile-icon-size);
+  font-size: var(--text-nano);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1;
+  color: var(--muted-foreground);
+  user-select: none;
+}
+
 .sidebar-connect-apps-glyph-out {
   will-change: transform, opacity, filter;
   animation: connect-apps-logo-out var(--motion-connect-apps-exit) var(--motion-ease-connect-apps-out) var(--connect-apps-slot-delay) both;
