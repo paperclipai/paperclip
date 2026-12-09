@@ -39,7 +39,7 @@ import { QueryClientContext } from "@tanstack/react-query";
 import { prefetchInboxMineIssues } from "./hooks/useInboxMineIssues";
 import { useDialogActions, useDialogState } from "./context/DialogContext";
 import { loadLastInboxTab } from "./lib/inbox";
-import { ORGANIZATION_SCOPED_PARAMS, TASK_VIEW_PARAM, taskViewForInboxTab, type TaskViewKey } from "./lib/task-views";
+import { isLikelyMineRoute, TASK_VIEW_PARAM, taskViewForInboxTab, type TaskViewKey } from "./lib/task-views";
 import {
   isOnboardingWizardActive,
   onboardingStepForCompany,
@@ -784,16 +784,6 @@ function NoCompaniesStartPage() {
   );
 }
 
-function isLikelyMineRoute(pathname: string, search: string): boolean {
-  if (/^\/[^/]+\/inbox(?:\/mine)?\/?$/.test(pathname)) return true;
-  if (!/^\/[^/]+\/(issues|tasks)\/?$/.test(pathname)) return false;
-  const params = new URLSearchParams(search);
-  const view = params.get(TASK_VIEW_PARAM);
-  if (view === "mine" || view === "inbox") return true;
-  if (view !== null) return false;
-  return !ORGANIZATION_SCOPED_PARAMS.some((param) => (params.get(param) ?? "").length > 0);
-}
-
 export function App() {
   const { pathname, search } = useLocation();
   const queryClient = useContext(QueryClientContext);
@@ -814,7 +804,7 @@ export function App() {
     // without waiting for ShellConfigurationGate (workspace preferences) to settle.
     if (!queryClient || !selectedCompanyId || !userId) return;
     if (isLikelyMineRoute(pathname, search)) {
-      void prefetchInboxMineIssues(queryClient, selectedCompanyId, userId);
+      void prefetchInboxMineIssues(queryClient, selectedCompanyId, userId, { includeAuxiliary: true });
     }
   }, [pathname, queryClient, search, selectedCompanyId, userId]);
 

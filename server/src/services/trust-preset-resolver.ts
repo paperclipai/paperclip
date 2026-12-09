@@ -39,13 +39,19 @@ export type ResolveCoreTrustPresetInput = {
   } | null;
 };
 
-export type TrustPresetDenyReason =
-  | "unsupported_trust_preset"
-  | "invalid_authorization_policy"
-  | "invalid_low_trust_boundary"
-  | "cross_company_boundary"
-  | "conflicting_low_trust_boundary"
-  | "missing_low_trust_boundary_scope";
+export const TRUST_PRESET_DENY_REASONS = [
+  "unsupported_trust_preset",
+  "invalid_authorization_policy",
+  "invalid_low_trust_boundary",
+  "cross_company_boundary",
+  "conflicting_low_trust_boundary",
+  "missing_low_trust_boundary_scope",
+] as const;
+
+export type TrustPresetDenyReason = (typeof TRUST_PRESET_DENY_REASONS)[number];
+
+export const MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL =
+  "Low-trust review requires a concrete project, root issue, or issue-id boundary.";
 
 export type TrustPresetResolution =
   | {
@@ -336,7 +342,7 @@ export function resolveCoreTrustPreset(input: ResolveCoreTrustPresetInput): Trus
     return deny(
       "missing_low_trust_boundary_scope",
       null,
-      "Low-trust review requires a concrete project, root issue, or issue-id boundary.",
+      MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL,
       sourcePresets,
     );
   }

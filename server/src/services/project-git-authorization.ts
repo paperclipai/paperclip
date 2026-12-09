@@ -11,6 +11,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { ProjectGitAuthorization } from "@paperclipai/shared";
+import type { PluginHostCallRefusalReason } from "@paperclipai/plugin-sdk";
 import { forbidden, notFound } from "../errors.js";
 import { resolveManagedGitHubCredential } from "./git-credentials.js";
 import { resolveGitHubOperationCredentials } from "./github-operation-credentials.js";
@@ -22,6 +23,15 @@ import { assertTaskWorkspaceExecutionAccess, assertTaskWorkspaceSourceProjectAcc
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { isCurrentCloudOwnerInstanceAdmin, loadCurrentCloudOwnerAuthority } from "./cloud-tenant-authority.js";
+
+/**
+ * A background refusal that only a person can clear by authorizing or reconnecting
+ * the project's GitHub connection. A storage plugin reads the closed reason (not
+ * this text) to stop waiting for storage that cannot be provisioned until then.
+ */
+function gitAuthorizationRequired(message: string) {
+  return Object.assign(forbidden(message), { hostCallRefusalReason: "git_authorization_required" satisfies PluginHostCallRefusalReason });
+}
 
 function transientGitToken(token: string | undefined): string {
   if (!token || token.length > 4096 || /[\0\r\n]/.test(token) || token.startsWith("secret://")) {
@@ -216,14 +226,14 @@ export function projectGitAuthorizationService(db: Db) {
       }
       if (!isPrivate) return null;
       if (!row.gitAuthorizationGrantId)
-        throw forbidden("Authorize this project's GitHub connection before provisioning private repositories");
+        throw gitAuthorizationRequired("Authorize this project's GitHub connection before provisioning private repositories");
       const selected =
         row.gitAuthorizedByUserId &&
         (await eligible(input.companyId, row.gitAuthorizedByUserId)).find(
           ({ grant }) => grant.id === row.gitAuthorizationGrantId,
         );
       if (!row.gitAuthorizedByUserId || !selected)
-        throw forbidden("Project GitHub authorization is unavailable; reconnect or select an authorization");
+        throw gitAuthorizationRequired("Project GitHub authorization is unavailable; reconnect or select an authorization");
       const cloud = isCloudManagedInstance();
       const isInstanceAdmin = cloud && await isCurrentCloudOwnerInstanceAdmin(db, row.gitAuthorizedByUserId,
         await loadCurrentCloudOwnerAuthority(row.gitAuthorizedByUserId));
@@ -238,15 +248,19 @@ export function projectGitAuthorizationService(db: Db) {
           (r) => r.fullName.toLowerCase() === repo.fullName.toLowerCase(),
         )
       ) {
-        throw forbidden("Project GitHub authorization does not include this repository; refresh Connector access");
+        throw gitAuthorizationRequired("Project GitHub authorization does not include this repository; refresh Connector access");
       }
       const resolved = await resolveManagedGitHubCredential(db, secretService(db), input.companyId, {
         responsibleUserId: row.gitAuthorizedByUserId,
         explicitGrantId: row.gitAuthorizationGrantId,
         allowStandingDelegation: false,
       });
+      // A failed lookup leaves the authorization valid, so the caller may retry; only
+      // a missing or unusable credential needs a person to reconnect.
+      if (!resolved.credential && resolved.temporary)
+        throw forbidden("Project GitHub credential is temporarily unavailable; retry shortly");
       if (!resolved.credential || resolved.credential.grantId !== row.gitAuthorizationGrantId)
-        throw forbidden("Project GitHub credential unavailable; reconnect the selected authorization");
+        throw gitAuthorizationRequired("Project GitHub credential unavailable; reconnect the selected authorization");
       return transientGitToken(resolved.credential.token);
     },
   };

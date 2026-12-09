@@ -84,9 +84,9 @@ export async function readUserCommentStatsForIssues(
     async (issueIdChunk) => {
       const unread = buildUnreadCondition(
         {
-          lastCommentAt: sql`cs.last_comment_at`,
+          lastCommentAt: sql`mc.last_comment_at`,
           lastReadAt: sql`rs.last_read_at`,
-          lastExternalCommentAt: sql`cs.last_external_comment_at`,
+          lastExternalCommentAt: sql`ext_c.last_external_comment_at`,
         },
         {
           scopedIssueIds: issueIdChunk,
@@ -100,28 +100,35 @@ export async function readUserCommentStatsForIssues(
         myLastReadAt: Date | string | null;
         isUnreadForMe: boolean;
       }>`
-        WITH comment_stats AS MATERIALIZED (
+        WITH my_direct_comments AS MATERIALIZED (
           SELECT
             ${issueComments.issueId} AS id,
-            MAX(CASE WHEN ${issueComments.authorUserId} = ${userId}
-                AND ${directHumanCommentCondition({ scopedIssueIds: issueIdChunk })}
-              THEN ${issueComments.createdAt} END) AS last_comment_at,
-            MAX(CASE WHEN ${issueComments.deletedAt} IS NULL
-                AND (${issueComments.authorUserId} IS NULL OR ${issueComments.authorUserId} <> ${userId})
-              THEN ${issueComments.createdAt} END) AS last_external_comment_at
+            MAX(${issueComments.createdAt}) AS last_comment_at
           FROM ${issueComments}
           WHERE ${issueComments.companyId} = ${companyId}
+            AND ${issueComments.authorUserId} = ${userId}
             AND ${issueComments.issueId} = ANY(${sql.param(issueIdChunk)}::uuid[])
+            AND ${directHumanCommentCondition({ scopedIssueIds: issueIdChunk })}
           GROUP BY ${issueComments.issueId}
         )
         SELECT
           ${issues.id}::text AS "issueId",
-          cs.last_comment_at AS "myLastCommentAt",
-          cs.last_external_comment_at AS "lastExternalCommentAt",
+          mc.last_comment_at AS "myLastCommentAt",
+          ext_c.last_external_comment_at AS "lastExternalCommentAt",
           rs.last_read_at AS "myLastReadAt",
           COALESCE(${unread}, false) AS "isUnreadForMe"
         FROM ${issues}
-        LEFT JOIN comment_stats cs ON cs.id = ${issues.id}
+        LEFT JOIN my_direct_comments mc ON mc.id = ${issues.id}
+        LEFT JOIN LATERAL (
+          SELECT ${issueComments.createdAt} AS last_external_comment_at
+          FROM ${issueComments}
+          WHERE ${issueComments.companyId} = ${companyId}
+            AND ${issueComments.issueId} = ${issues.id}
+            AND ${issueComments.deletedAt} IS NULL
+            AND (${issueComments.authorUserId} IS NULL OR ${issueComments.authorUserId} <> ${userId})
+          ORDER BY ${issueComments.createdAt} DESC
+          LIMIT 1
+        ) ext_c ON TRUE
         LEFT JOIN ${issueReadStates} rs
           ON rs.company_id = ${companyId}
           AND rs.issue_id = ${issues.id}
