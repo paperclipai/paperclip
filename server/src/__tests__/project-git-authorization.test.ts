@@ -119,6 +119,27 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       await f.service.set(f.input.companyId, f.project.id, "A", null);
       await expect(f.service.resolve(f.request, f.scope)).rejects.toThrow("Authorize this project");
     });
+    // A storage plugin reconciling a new private project reads only this closed
+    // reason, so it can ask for authorization instead of waiting.
+    it("marks background refusals that need a person to authorize or reconnect GitHub, and no others", async () => {
+      const refusal = (promise: Promise<unknown>) => promise.then(() => { throw new Error("expected a refusal"); }, (error: unknown) => error);
+      const f = await projectAuthorizationFixture();
+      expect(await refusal(f.service.resolve(f.request, f.scope))).toMatchObject({
+        status: 403, message: expect.stringContaining("Authorize this project"), hostCallRefusalReason: "git_authorization_required" });
+      await f.service.set(f.input.companyId, f.project.id, "A", f.selected.id);
+      const [workspace] = await db.insert(projectWorkspaces).values({ companyId: f.input.companyId, projectId: f.project.id,
+        name: "Added repository", repoUrl: "https://github.com/fixture/added",
+        metadata: { githubRepositoryUrl: "https://github.com/fixture/added", githubRepositoryPrivate: true } }).returning();
+      expect(await refusal(f.service.resolve({ ...f.request, workspaceId: workspace.id }, f.scope))).toMatchObject({
+        message: expect.stringContaining("does not include this repository"), hostCallRefusalReason: "git_authorization_required" });
+      await db.update(projectWorkspaces).set({ metadata: { githubRepositoryUrl: "https://github.com/fixture/project",
+        githubRepositoryPrivate: true } }).where(eq(projectWorkspaces.id, f.workspace.id));
+      await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, f.selected.id));
+      expect(await refusal(f.service.resolve(f.request, f.scope))).toMatchObject({
+        message: expect.stringContaining("reconnect or select an authorization"), hostCallRefusalReason: "git_authorization_required" });
+      // A refused scope is not a missing authorization: the plugin keeps treating it as a failure.
+      expect(await refusal(f.service.resolve(f.request, { projectId: randomUUID() }))).not.toHaveProperty("hostCallRefusalReason");
+    });
     it("rechecks the consenting user's project access before background credential export", async () => {
       const f = await projectAuthorizationFixture();
       await f.service.set(f.input.companyId, f.project.id, "A", f.selected.id);
@@ -180,7 +201,10 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         mode: LOW_TRUST_REVIEW_PRESET, companyId: f.input.companyId, projectIds: [f.project.id],
       } } } }).where(eq(projects.id, f.project.id));
       vault.resolveUserSecretValue.mockClear();
-      await expect(f.service.resolve(f.request, f.scope)).rejects.toThrow("low-trust");
+      const lowTrust = await f.service.resolve(f.request, f.scope).catch((error: unknown) => error);
+      expect(lowTrust).toMatchObject({ message: expect.stringContaining("low-trust") });
+      // Reconnecting GitHub cannot fix a trust boundary, so this refusal carries no authorization reason.
+      expect(lowTrust).not.toHaveProperty("hostCallRefusalReason");
       expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
     });
     it("uses the connection's current repository access for sources added after project authorization", async () => {
@@ -339,6 +363,20 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       await f.service.set(f.input.companyId, f.project.id, "A", f.selected.id);
       vault.resolveUserSecretValue.mockResolvedValueOnce({ value: token });
       await expect(f.service.resolve(f.request, f.scope)).rejects.toThrow("credential unavailable");
+    });
+    // A plugin stops waiting only when a person must act. A failed credential lookup
+    // (refresh in progress, vault outage) leaves the authorization valid, so it stays retryable.
+    it("asks for a reconnect only when the selected credential is missing, not when its lookup fails", async () => {
+      const f = await projectAuthorizationFixture();
+      await f.service.set(f.input.companyId, f.project.id, "A", f.selected.id);
+      vault.resolveUserSecretValue.mockRejectedValueOnce(new Error("vault unavailable"));
+      const transient = await f.service.resolve(f.request, f.scope).catch((error: unknown) => error);
+      expect(transient).toMatchObject({ status: 403, message: expect.stringContaining("temporarily unavailable") });
+      expect(transient).not.toHaveProperty("hostCallRefusalReason");
+      vault.resolveUserSecretValue.mockResolvedValueOnce(null as never);
+      expect(await f.service.resolve(f.request, f.scope).catch((error: unknown) => error)).toMatchObject({
+        message: expect.stringContaining("reconnect the selected authorization"), hostCallRefusalReason: "git_authorization_required" });
+      expect(await f.service.resolve(f.request, f.scope)).toBe("test-token-A");
     });
     it.each(["task", "source"])("checks access to the %s project before exporting foreground credentials", async privateProject => {
       const f = await projectAuthorizationFixture();
