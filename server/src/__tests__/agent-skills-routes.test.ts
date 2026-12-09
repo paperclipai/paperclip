@@ -1,4 +1,5 @@
 import express from "express";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import request from "supertest";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1538,6 +1539,74 @@ describe("agent skill routes", () => {
       }),
     );
     expect(approvalInput?.payload?.adapterConfig?.promptTemplate).toBeUndefined();
+  });
+
+  it("records the digest of the supplied instructions bundle in the hire approval", async () => {
+    const res = await request(await createApp(createDb(true)))
+      .post("/api/companies/company-1/agent-hires")
+      .send({
+        name: "QA Agent",
+        role: "engineer",
+        adapterType: "claude_local",
+        runner: "legacy",
+        adapterConfig: {},
+        instructionsBundle: { files: { "AGENTS.md": "You are QA.", "notes.md": "Notes." } },
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const payload = mockApprovalService.create.mock.calls.at(-1)?.[1]?.payload as Record<string, unknown>;
+    expect(payload.instructionsDigest).toEqual({
+      entryFile: "AGENTS.md",
+      files: {
+        "AGENTS.md": createHash("sha256").update("You are QA.", "utf8").digest("hex"),
+        "notes.md": createHash("sha256").update("Notes.", "utf8").digest("hex"),
+      },
+    });
+    expect(payload.requestedRunner).toBe("legacy");
+  });
+
+  it("records a null requested runner when the hire leaves runner selection to the server", async () => {
+    const res = await request(await createApp(createDb(true)))
+      .post("/api/companies/company-1/agent-hires")
+      .send({ name: "QA Agent", role: "engineer", adapterType: "process", adapterConfig: {} });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const payload = mockApprovalService.create.mock.calls.at(-1)?.[1]?.payload as Record<string, unknown>;
+    expect(payload).toHaveProperty("requestedRunner", null);
+    expect(payload).toHaveProperty("instructionsDigest", null);
+  });
+
+  it("records the digest of the default instructions when the hire supplies none", async () => {
+    const res = await request(await createApp(createDb(true)))
+      .post("/api/companies/company-1/agent-hires")
+      .send({ name: "QA Agent", role: "engineer", adapterType: "claude_local", runner: "legacy", adapterConfig: {} });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const files = mockAgentInstructionsService.materializeManagedBundle.mock.calls.at(-1)?.[1] as Record<string, string>;
+    const payload = mockApprovalService.create.mock.calls.at(-1)?.[1]?.payload as Record<string, unknown>;
+    expect(payload.instructionsDigest).toEqual({
+      entryFile: "AGENTS.md",
+      files: Object.fromEntries(
+        Object.keys(files).sort().map((name) => [name, createHash("sha256").update(files[name]!, "utf8").digest("hex")]),
+      ),
+    });
+  });
+
+  it("records a null digest when the hire points at an existing instructions path", async () => {
+    const res = await request(await createApp(createDb(true)))
+      .post("/api/companies/company-1/agent-hires")
+      .send({
+        name: "QA Agent",
+        role: "engineer",
+        adapterType: "claude_local",
+        runner: "legacy",
+        adapterConfig: { instructionsFilePath: "/tmp/existing/AGENTS.md" },
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(mockAgentInstructionsService.materializeManagedBundle).not.toHaveBeenCalled();
+    const payload = mockApprovalService.create.mock.calls.at(-1)?.[1]?.payload as Record<string, unknown>;
+    expect(payload).toHaveProperty("instructionsDigest", null);
   });
 
   it("rejects legacy prompt templates for hire approval payloads", async () => {
