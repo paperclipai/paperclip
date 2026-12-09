@@ -2140,7 +2140,7 @@ export function TaskChatCompactInteractionCard({
           mentions={mentions}
         />
       ) : interaction.kind === "request_confirmation" && interaction.payload.projectGitAuthorization ? (
-        <ProjectGitAuthorizationRequestCard interaction={interaction}
+        <ProjectGitAuthorizationRequestCard interaction={interaction} externalReferences={externalReferences}
           onAccept={onAcceptInteraction ? grantId => onAcceptInteraction(interaction, undefined, [grantId]) : undefined}
           onReject={onRejectInteraction ? () => onRejectInteraction(interaction) : undefined} />
       ) : interaction.kind === "request_confirmation" ? (

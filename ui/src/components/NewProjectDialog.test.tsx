@@ -15,8 +15,8 @@ vi.mock("@/features/connections/ConnectionSetupFlow", () => ({ ConnectionSetupFl
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 afterEach(() => vi.clearAllMocks());
 
-it("asks for existing GitHub access alongside a private repository and submits consent with project creation", async () => {
-  vi.mocked(projectsApi.environmentOptions).mockResolvedValue({ groups: [{ storageProviderPluginId: "storage", environments: [{ id: "environment", name: "Managed" }] }],
+it.each([true, false])("asks for private repository access only when the provider requires it: %s", async requiresGitAuthorization => {
+  vi.mocked(projectsApi.environmentOptions).mockResolvedValue({ groups: [{ storageProviderPluginId: "storage", requiresGitAuthorization, environments: [{ id: "environment", name: "Managed" }] }],
     defaultEnvironmentId: "environment", error: null } as never);
   vi.mocked(projectsApi.gitAuthorizationOptions).mockResolvedValue([{ grantId: "grant", login: "octo", connectionName: "GitHub", repositoryIds: ["1"] }]);
   vi.mocked(projectsApi.create).mockResolvedValue({ id: "project" } as never);
@@ -30,13 +30,24 @@ it("asks for existing GitHub access alongside a private repository and submits c
     const button = (text: string) => [...document.querySelectorAll("button")].find(button => button.textContent === text)!;
     await act(async () => button("Choose private repo").click());
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-    expect(button("Create project").disabled).toBe(true);
-    expect(document.body.textContent).toContain("until you revoke access");
-    const select = document.querySelector<HTMLSelectElement>('select[aria-label="GitHub account for project"]')!;
-    await act(async () => { select.value = "grant"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    if (requiresGitAuthorization) {
+      expect(button("Create project").disabled).toBe(true);
+      expect(document.body.textContent).toContain("until you revoke access");
+      await vi.waitFor(async () => {
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+        expect(document.querySelector('option[value="grant"]')).not.toBeNull();
+      });
+      const select = document.querySelector<HTMLSelectElement>('select[aria-label="GitHub account for project"]')!;
+      await act(async () => { select.value = "grant"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    } else {
+      expect(projectsApi.gitAuthorizationOptions).not.toHaveBeenCalled();
+      expect(document.querySelector('select[aria-label="GitHub account for project"]')).toBeNull();
+    }
     expect(button("Create project").disabled).toBe(false);
     await act(async () => button("Create project").click());
-    expect(projectsApi.create).toHaveBeenCalledWith("company", expect.objectContaining({ name: "Source project", repositoryIds: ["1"], gitAuthorizationGrantId: "grant" }));
+    expect(projectsApi.create).toHaveBeenCalledWith("company", expect.objectContaining({ name: "Source project", repositoryIds: ["1"],
+      ...(requiresGitAuthorization ? { gitAuthorizationGrantId: "grant" } : {}) }));
+    if (!requiresGitAuthorization) expect(vi.mocked(projectsApi.create).mock.calls[0]?.[1]).not.toHaveProperty("gitAuthorizationGrantId");
     expect(close).toHaveBeenCalledOnce();
   } finally { await act(async () => root.unmount()); container.remove(); client.clear(); }
 });

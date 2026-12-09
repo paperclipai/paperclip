@@ -4682,7 +4682,7 @@ export function IssueThreadInteractionCard({
               externalReferences={externalReferences}
             />
           ) : interaction.kind === "request_confirmation" && interaction.payload.projectGitAuthorization ? (
-            <ProjectGitAuthorizationRequestCard interaction={interaction} footerSlot={footerSlot}
+            <ProjectGitAuthorizationRequestCard interaction={interaction} footerSlot={footerSlot} externalReferences={externalReferences}
               onAccept={onAcceptInteraction ? grantId => onAcceptInteraction(interaction, undefined, [grantId]) : undefined}
               onReject={onRejectInteraction ? () => onRejectInteraction(interaction) : undefined} />
           ) : connectionAuthorization

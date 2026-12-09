@@ -10,6 +10,7 @@ import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow"
 import { ProjectRepositoryInput, repositoryOptionsKey } from "./ProjectRepositoryInput";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { Button } from "./ui/button";
+import { QueryErrorState, QueryPlaceholder, useQueryView } from "./QueryView";
 
 export function ProjectRepositories({ project }: { project: Project }) {
   const client = useQueryClient();
@@ -20,10 +21,14 @@ export function ProjectRepositories({ project }: { project: Project }) {
   const [draft, setDraft] = useState<ProjectRepository[] | null>(null);
   const [gitGrantId, setGitGrantId] = useState("");
   const hasPrivateRepo = (draft ?? saved).some(repo => repo.private);
-  const needsBackgroundAccess = hasPrivateRepo && Boolean(project.executionWorkspacePolicy?.storageProviderPluginId);
+  const needsBackgroundAccess = hasPrivateRepo && project.workspaceProvider?.requiresGitAuthorization === true;
   const authorization = useQuery({ queryKey: ["project-git-authorization", project.companyId, project.id],
     queryFn: () => projectsApi.gitAuthorization(project.id), enabled: needsBackgroundAccess });
-  const needsGitConsent = needsBackgroundAccess && authorization.isSuccess && !authorization.data.grantId;
+  const authorizationView = useQueryView(authorization);
+  const authorizationReady = authorizationView.data !== undefined && authorizationView.kind !== "error";
+  const savedGrantCoversRepositories = Boolean(authorizationView.data?.grantId) && (draft ?? saved)
+    .filter(repo => repo.private).every(repo => authorizationView.data?.authorizedRepositoryIds?.includes(repo.id));
+  const needsGitConsent = needsBackgroundAccess && authorizationReady && !savedGrantCoversRepositories;
   const [connecting, setConnecting] = useState(false);
   const save = useMutation({
     mutationFn: () => projectsApi.setRepositories(project.id, (draft ?? saved).map((repo) => repo.id), needsGitConsent ? gitGrantId : undefined),
@@ -41,8 +46,8 @@ export function ProjectRepositories({ project }: { project: Project }) {
   });
   return <section aria-label="Repositories" className="flex min-w-0 flex-col gap-4 py-4">
     <ProjectRepositoryInput companyId={project.companyId} selected={draft ?? saved} onChange={(repos) => { setDraft(repos); setGitGrantId(""); save.reset(); }} onConnect={() => setConnecting(true)} disabled={save.isPending} />
-    {draft && needsBackgroundAccess && authorization.isPending && <p role="status" className="text-sm text-muted-foreground">Checking GitHub access…</p>}
-    {draft && needsBackgroundAccess && authorization.isError && <p role="alert" className="text-sm text-destructive">Could not check GitHub access. <Button type="button" variant="link" onClick={() => void authorization.refetch()}>Try again</Button></p>}
+    {draft && needsBackgroundAccess && (authorizationView.kind === "loading" || authorizationView.kind === "reconnecting") && <QueryPlaceholder size="inline" label="Checking GitHub access" />}
+    {draft && needsBackgroundAccess && authorizationView.kind === "error" && <QueryErrorState size="inline" error={authorizationView.error} action="check GitHub access" onRetry={authorizationView.retry} retrying={authorizationView.isFetching} />}
     {draft && needsGitConsent && <ProjectGitConnectionChoice companyId={project.companyId} value={gitGrantId} onChange={setGitGrantId} onConnect={() => setConnecting(true)}
       repositoryIds={draft.filter(repo => repo.private).map(repo => repo.id)} disabled={save.isPending} />}
     {project.workspaces.filter((workspace) => workspace.repoUrl && !workspace.metadata?.githubRepositoryId).map((workspace) => <LegacyProjectRepository key={workspace.id} workspace={workspace} projectRef={project.urlKey} />)}
@@ -50,7 +55,7 @@ export function ProjectRepositories({ project }: { project: Project }) {
       {save.status === "error" && <p role="alert" className="mr-auto text-sm text-destructive">{describeError(save.error).body}</p>}
       {save.isSuccess && <span role="status" className="mr-auto text-sm text-muted-foreground">Changes saved</span>}
       {draft && <Button type="button" variant="ghost" disabled={save.isPending} onClick={() => { setDraft(null); save.reset(); }}>Discard changes</Button>}
-      <Button type="button" disabled={!draft || save.isPending || (needsBackgroundAccess && !authorization.isSuccess) || (needsGitConsent && !gitGrantId)} onClick={() => save.mutate()}>{save.isPending ? "Saving…" : "Save changes"}</Button>
+      <Button type="button" disabled={!draft || save.isPending || (needsBackgroundAccess && !authorizationReady) || (needsGitConsent && !gitGrantId)} onClick={() => save.mutate()}>{save.isPending ? "Saving…" : "Save changes"}</Button>
     </div>
     <Dialog open={connecting} onOpenChange={setConnecting}><DialogContent showCloseButton={false} aria-describedby={undefined} className="max-h-(--sz-calc-18) overflow-y-auto sm:max-w-2xl">
       <DialogTitle className="sr-only">Connect GitHub</DialogTitle>

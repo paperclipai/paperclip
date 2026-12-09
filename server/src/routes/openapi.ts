@@ -5476,6 +5476,7 @@ registry.registerPath({
     200: r.ok(z.object({
       groups: z.array(z.object({
         storageProviderPluginId: z.string().uuid().nullable(),
+        requiresGitAuthorization: z.boolean().optional(),
         environments: z.array(z.object({ id: z.string().uuid(), name: z.string() })),
       })),
       defaultEnvironmentId: z.string().uuid().nullable(),
@@ -5517,6 +5518,7 @@ registry.registerPath({
 const projectGitAuthorizationResponse = z.object({
   grantId: z.string().uuid().nullable(),
   authorizedByUserId: z.string().nullable(),
+  authorizedRepositoryIds: z.array(z.string()).optional(),
   options: z.array(z.object({ grantId: z.string().uuid(), connectionName: z.string(), login: z.string(), repositoryIds: z.array(z.string()).optional() })),
 });
 registry.registerPath({

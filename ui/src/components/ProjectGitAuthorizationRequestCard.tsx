@@ -6,12 +6,14 @@ import type { RequestConfirmationInteraction } from "@paperclipai/shared";
 import { describeError } from "@/api/errors";
 import { Button } from "./ui/button";
 import { ProjectGitConnectionChoice } from "./ProjectGitConnectionChoice";
+import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody";
 
-export function ProjectGitAuthorizationRequestCard({ interaction, onAccept, onReject, footerSlot }: {
+export function ProjectGitAuthorizationRequestCard({ interaction, onAccept, onReject, footerSlot, externalReferences }: {
   interaction: RequestConfirmationInteraction;
   onAccept?: (grantId: string) => Promise<void> | void;
   onReject?: () => Promise<void> | void;
   footerSlot?: ReactNode;
+  externalReferences?: MarkdownExternalReferenceMap;
 }) {
   const client = useQueryClient();
   const [connecting, setConnecting] = useState(false);
@@ -28,8 +30,8 @@ export function ProjectGitAuthorizationRequestCard({ interaction, onAccept, onRe
       : "GitHub access was not authorized."}
   </p>;
   return <div className="space-y-4">
-    <p className="text-sm">{interaction.payload.prompt}</p>
-    {onAccept ? <ProjectGitConnectionChoice companyId={interaction.companyId} value={selected} onChange={setSelected} disabled={pending} onConnect={() => setConnecting(true)} />
+    <MarkdownBody externalReferences={externalReferences}>{interaction.payload.prompt}</MarkdownBody>
+    {onAccept ? <ProjectGitConnectionChoice companyId={interaction.companyId} projectId={interaction.payload.projectGitAuthorization?.projectId} value={selected} onChange={setSelected} disabled={pending} onConnect={() => setConnecting(true)} />
       : <p className="text-sm text-muted-foreground">Waiting for a project editor to authorize their GitHub connection.</p>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     <div className="flex items-center justify-between gap-2">

@@ -14,7 +14,7 @@ import type { ProjectGitAuthorization } from "@paperclipai/shared";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { authorizationService } from "./authorization.js";
-import { forbidden, notFound } from "../errors.js";
+import { forbidden, HttpError, notFound } from "../errors.js";
 import { resolveManagedGitHubCredential } from "./git-credentials.js";
 import { resolveGitHubOperationCredentials } from "./github-operation-credentials.js";
 import { normalizeProjectRepositoryUrl, projectRepositoryIsPrivate } from "./project-repositories.js";
@@ -98,8 +98,31 @@ export function projectGitAuthorizationService(db: Db) {
   }
   async function read(companyId: string, projectId: string, userId: string): Promise<ProjectGitAuthorization> {
     const row = await project(companyId, projectId, true);
+    const own = await eligible(companyId, userId);
+    const selected = row.gitAuthorizedByUserId && row.gitAuthorizationGrantId
+      ? (row.gitAuthorizedByUserId === userId ? own : await eligible(companyId, row.gitAuthorizedByUserId))
+        .find(({ grant }) => grant.id === row.gitAuthorizationGrantId) : undefined;
+    const sources = await db.select().from(projectWorkspaces)
+      .where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, projectId)));
+    const sourceNames = new Set<string>();
+    const privateNames: string[] = [];
+    for (const source of sources) {
+      if (!source.repoUrl) continue;
+      const name = normalizeProjectRepositoryUrl(source.repoUrl).fullName.toLowerCase();
+      sourceNames.add(name);
+      let isPrivate = true;
+      try { isPrivate = await projectRepositoryIsPrivate(db, companyId, source); }
+      catch (error) { if (!(error instanceof HttpError) || error.status !== 422) throw error; }
+      if (isPrivate) privateNames.push(name);
+    }
+    const visibleIds = new Set(own.flatMap(({ grant }) => grant.providerTenant?.github?.repositories?.map(repo => repo.id) ?? []));
     return { grantId: row.gitAuthorizationGrantId, authorizedByUserId: row.gitAuthorizedByUserId,
-      options: await options(companyId, userId) };
+      authorizedRepositoryIds: selected?.grant.providerTenant?.github?.repositories
+        ?.filter(repo => visibleIds.has(repo.id) || sourceNames.has(repo.fullName.toLowerCase())).map(repo => repo.id) ?? [],
+      options: own.filter(({ grant }) => privateNames.every(name =>
+        grant.providerTenant?.github?.repositories?.some(repo => repo.fullName.toLowerCase() === name)))
+        .map(({ grant, connection }) => ({ grantId: grant.id, connectionName: connection.name,
+          login: grant.providerTenant!.github!.login, repositoryIds: grant.providerTenant?.github?.repositories?.map(repo => repo.id) ?? [] })) };
   }
   async function setInTransaction(companyId: string, projectId: string, userId: string, grantId: string | null) {
     const [row] = await db.select().from(projects)

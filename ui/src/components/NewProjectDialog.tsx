@@ -43,7 +43,7 @@ export function NewProjectForm({ companyId, onClose, onCreated }: { companyId: s
   const selectedGroup = groupOf(environmentId);
   const environmentReady = Boolean(environmentView.kind !== "error" && options && (!options.error || selectedGroup) && (!options.groups.length || selectedGroup));
 
-  const needsGitConsent = Boolean(selectedGroup?.storageProviderPluginId) && repos.some(repo => repo.private);
+  const needsGitConsent = selectedGroup?.requiresGitAuthorization === true && repos.some(repo => repo.private);
   const ready = environmentReady && (!needsGitConsent || Boolean(gitGrantId));
   const create = useMutation({
     mutationFn: () => projectsApi.create(companyId, { name: name.trim(), color, status: "planned", repositoryIds: repos.map((repo) => repo.id), ...(needsGitConsent ? { gitAuthorizationGrantId: gitGrantId } : {}), ...(selectedGroup ? { environmentId, expectedStorageProviderPluginId: selectedGroup.storageProviderPluginId } : {}) }),

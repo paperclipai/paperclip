@@ -122,6 +122,43 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       await f.service.set(f.input.companyId, f.project.id, "A", null);
       await expect(f.service.resolve(f.request, f.scope)).rejects.toThrow("Authorize this project");
     });
+    it("offers only the viewer's connections that cover all private project sources", async () => {
+      const f = await projectAuthorizationFixture();
+      const alternate = await grant(f.input, "A");
+      const [saved] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, alternate.id));
+      await db.insert(toolConnectionInstalls).values({ companyId: f.input.companyId, connectionId: alternate.connectionId,
+        targetType: "company", targetId: f.input.companyId });
+      await db.update(connectionGrants).set({ providerTenant: { ...saved.providerTenant, github: { ...saved.providerTenant!.github!,
+        lastAccessRefreshAt: "2020-01-01T00:00:00Z", repositories: [
+          { id: "1", fullName: "fixture/project", installationId: "1", private: true },
+          { id: "2", fullName: "fixture/second", installationId: "1", private: true },
+        ] } } }).where(eq(connectionGrants.id, alternate.id));
+      await db.insert(projectWorkspaces).values({ companyId: f.input.companyId, projectId: f.project.id,
+        name: "Second", repoUrl: "https://github.com/fixture/second.git" });
+      expect((await f.service.options(f.input.companyId, "A")).map(option => option.grantId)).toHaveLength(2);
+      expect((await f.service.read(f.input.companyId, f.project.id, "A")).options.map(option => option.grantId)).toEqual([alternate.id]);
+    });
+    it("limits saved coverage to project sources and repositories visible to the viewer", async () => {
+      const f = await projectAuthorizationFixture();
+      const [saved] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, f.selected.id));
+      await db.update(connectionGrants).set({ providerTenant: { ...saved.providerTenant, github: { ...saved.providerTenant!.github!,
+        repositories: [
+          { id: "1", fullName: "fixture/project", installationId: "1", private: true },
+          { id: "2", fullName: "fixture/new-source", installationId: "1", private: true },
+          { id: "3", fullName: "fixture/hidden", installationId: "1", private: true },
+        ] } } }).where(eq(connectionGrants.id, f.selected.id));
+      await f.service.set(f.input.companyId, f.project.id, "A", f.selected.id);
+      expect((await f.service.read(f.input.companyId, f.project.id, "B")).authorizedRepositoryIds).toEqual(["1"]);
+      const viewerGrant = await grant(f.input, "B");
+      const [viewer] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, viewerGrant.id));
+      await db.insert(toolConnectionInstalls).values({ companyId: f.input.companyId, connectionId: viewerGrant.connectionId,
+        targetType: "company", targetId: f.input.companyId });
+      await db.update(connectionGrants).set({ providerTenant: { ...viewer.providerTenant, github: { ...viewer.providerTenant!.github!,
+        repositories: [{ id: "2", fullName: "fixture/new-source", installationId: "1", private: true }] } } }).where(eq(connectionGrants.id, viewerGrant.id));
+      expect((await f.service.read(f.input.companyId, f.project.id, "B")).authorizedRepositoryIds).toEqual(["1", "2"]);
+      await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, f.selected.id));
+      expect((await f.service.read(f.input.companyId, f.project.id, "B")).authorizedRepositoryIds).toEqual([]);
+    });
     it("rechecks the consenting user's project access before background credential export", async () => {
       const f = await projectAuthorizationFixture();
       await f.service.set(f.input.companyId, f.project.id, "A", f.selected.id);

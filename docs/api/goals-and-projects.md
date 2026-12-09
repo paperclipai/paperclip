@@ -91,7 +91,9 @@ Notes:
   and it does not change where runs execute.
 - `expectedStorageProviderPluginId` optionally guards the observed storage owner.
   Use `GET /api/companies/{companyId}/project-environments` to discover compatible
-  groups and the creator's default. Unknown or changed storage is rejected.
+  groups and the creator's default. A group's `requiresGitAuthorization` is true
+  only when its provider declares `projects.git-credentials`. Private sources
+  require standing consent only for these providers. Unknown or changed storage is rejected.
 - `workspace` is optional. If present, the project is created and seeded with that workspace.
 - A workspace must include at least one of `cwd` or `repoUrl`.
 - For repo-only projects, omit `cwd` and provide `repoUrl`.
@@ -114,6 +116,14 @@ with `POST /api/companies/{companyId}/projects`, or with
 `PUT /api/projects/{projectId}/repositories` alongside `repositoryIds`. Consent
 and repository setup commit together. Agents cannot set this standing consent.
 Use `{"grantId": null}` on the authorization endpoint to revoke it.
+
+The project endpoint filters choices to connections that cover every private
+source. Its `authorizedRepositoryIds` lists repositories covered by the saved,
+active grant, limited to current project sources and repositories visible to the
+viewer through their own eligible connections. Repository editors use this list
+to request replacement consent when draft sources exceed saved access. The
+project's `workspaceProvider.requiresGitAuthorization` reports the same provider
+capability used during creation.
 
 A task blocked on missing authorization shows a connection chooser. Accepting
 it records consent and resumes preparation. An agent can request the same card
