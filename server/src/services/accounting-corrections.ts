@@ -6,6 +6,7 @@ import { receiptFingerprint } from "./receipt-fingerprint.js";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { preserveTokenAccounting } from "./token-usage-provenance.js";
 
 export interface CostCorrectionInput {
   companyId: string;
@@ -77,7 +78,7 @@ export async function applyCostCorrectionInTransaction(tx: Db, publications: Act
       inputTokens: event.event.inputTokens, cachedInputTokens: event.event.cachedInputTokens,
       outputTokens: event.event.outputTokens, providerRequestId: event.event.providerRequestId,
     } } : {}),
-    costStatus: input.costStatus ?? (input.pricing.source === "rate_card" ? "estimated" : "reported"), pricingProvenance: input.pricing,
+    costStatus: input.costStatus ?? (input.pricing.source === "rate_card" ? "estimated" : "reported"), pricingProvenance: preserveTokenAccounting(input.pricing, event.event.pricingProvenance),
   }).where(and(eq(costEvents.id, eventId), eq(costEvents.companyId, companyId))).returning();
   await queueBudgetEvaluation(tx, { companyId, agentId: updated.agentId, projectId: updated.projectId });
   await logActivity(tx, { companyId, actorType: input.actorId === "cost_accounting" ? "system" : "user", actorId: input.actorId,

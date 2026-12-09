@@ -10,6 +10,7 @@ import { logActivity, type LogActivityInput, type ActivityPublication } from "./
 import { withAccountingReadSnapshot, withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
+import { tokenAccountingProvenance, usageKnown } from "./token-usage-provenance.js";
 
 import { resolveCostDateRange, type CostDateRange } from "./cost-date-range.js";
 export type { CostDateRange } from "./cost-date-range.js";
@@ -106,9 +107,11 @@ export async function createCostEventInTransaction(db: Db, companyId: string, da
     if (row.companyId !== companyId) throw unprocessable(`${label} does not belong to company`);
   }
   let subscriptionId: string | null = null;
+  let tokenAccounting: ReturnType<typeof tokenAccountingProvenance>;
   if (values.heartbeatRunId) {
-    const [run] = await db.select({ agentId: heartbeatRuns.agentId, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, values.heartbeatRunId));
+    const [run] = await db.select({ agentId: heartbeatRuns.agentId, context: heartbeatRuns.contextSnapshot, usage: heartbeatRuns.usageJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, values.heartbeatRunId));
     if (run.agentId !== values.agentId) throw unprocessable("Heartbeat run does not belong to agent");
+    if (values.idempotencyKey?.startsWith(`heartbeat:${values.heartbeatRunId}:`)) tokenAccounting = tokenAccountingProvenance(run.usage);
     const attribution = run.context?.aiConnection as { subscriptionId?: unknown; provider?: unknown } | undefined;
     if (SUBSCRIPTION_BILLING_TYPES.includes(values.billingType as typeof SUBSCRIPTION_BILLING_TYPES[number]) && attribution?.provider === values.provider && typeof attribution.subscriptionId === "string" && isUuidLike(attribution.subscriptionId)) {
       const [account] = await db.select({ id: aiSubscriptions.id }).from(aiSubscriptions).where(and(eq(aiSubscriptions.id, attribution.subscriptionId), eq(aiSubscriptions.companyId, companyId), eq(aiSubscriptions.provider, values.provider)));
@@ -117,7 +120,8 @@ export async function createCostEventInTransaction(db: Db, companyId: string, da
   }
   // Server-derived attribution stays outside the immutable receipt fingerprint;
   // replaying a receipt must not depend on later account metadata changes.
-  const [inserted] = await db.insert(costEvents).values({ ...values, subscriptionId, costCents: sql`${values.costCents}::numeric`, reportedCostCents: values.costCents, id: data.id, companyId, receiptHash })
+  const pricingProvenance = tokenAccounting ? { ...values.pricingProvenance, tokenAccounting } : values.pricingProvenance;
+  const [inserted] = await db.insert(costEvents).values({ ...values, pricingProvenance, subscriptionId, costCents: sql`${values.costCents}::numeric`, reportedCostCents: values.costCents, id: data.id, companyId, receiptHash })
     .onConflictDoNothing().returning();
   if (!inserted) {
     const [winner] = values.idempotencyKey ? await db.select().from(costEvents).where(and(
@@ -305,6 +309,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             inputTokens: sumAsNumber(ordinaryInputTokens),
             cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
             outputTokens: sumAsNumber(costEvents.outputTokens),
+            usageKnown,
           })
           .from(issues)
           .leftJoin(
@@ -338,6 +343,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         inputTokens: Number(costRow?.inputTokens ?? 0),
         cachedInputTokens: Number(costRow?.cachedInputTokens ?? 0),
         outputTokens: Number(costRow?.outputTokens ?? 0),
+        usageKnown: costRow?.usageKnown ?? true,
         runCount: Number(runRow?.runCount ?? 0),
         runtimeMs: Number(runRow?.runtimeMs ?? 0),
       };
@@ -374,6 +380,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         inputTokens: sumAsNumber(ordinaryInputTokens),
         cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
         outputTokens: sumAsNumber(costEvents.outputTokens),
+        usageKnown,
         runCount: sql<number>`count(distinct ${heartbeatRuns.id})::int`,
       }).from(costEvents)
         .leftJoin(heartbeatRuns, and(
@@ -408,7 +415,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           userId: member.userId, userName: member.userName ?? "Unknown user", userImage: member.userImage,
           eventCount: 0, estimatedEventCount: 0, unpricedEventCount: 0,
           costCents: 0, costCentsExact: "0.0000000",
-          inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, runCount: 0,
+          inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, usageKnown: true, runCount: 0,
         });
       }
       return { activeUserCount, rows };
@@ -434,6 +441,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           inputTokens: sumAsNumber(ordinaryInputTokens),
           cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
           outputTokens: sumAsNumber(costEvents.outputTokens),
+          usageKnown,
           apiRunCount:
             sql<number>`count(distinct case when ${costEvents.billingType} = ${METERED_BILLING_TYPE} then ${costEvents.heartbeatRunId} end)::int`,
           subscriptionRunCount:
@@ -476,6 +484,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           inputTokens: sumAsNumber(ordinaryInputTokens),
           cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
           outputTokens: sumAsNumber(costEvents.outputTokens),
+          usageKnown,
           apiRunCount:
             sql<number>`count(distinct case when ${costEvents.billingType} = ${METERED_BILLING_TYPE} then ${costEvents.heartbeatRunId} end)::int`,
           subscriptionRunCount:
@@ -510,6 +519,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           inputTokens: sumAsNumber(ordinaryInputTokens),
           cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
           outputTokens: sumAsNumber(costEvents.outputTokens),
+          usageKnown,
           apiRunCount:
             sql<number>`count(distinct case when ${costEvents.billingType} = ${METERED_BILLING_TYPE} then ${costEvents.heartbeatRunId} end)::int`,
           subscriptionRunCount:
@@ -554,6 +564,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
               inputTokens: sumAsNumber(ordinaryInputTokens),
               cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
               outputTokens: sumAsNumber(costEvents.outputTokens),
+              usageKnown,
             })
             .from(costEvents)
             .where(
@@ -576,6 +587,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             inputTokens: row.inputTokens,
             cachedInputTokens: row.cachedInputTokens,
             outputTokens: row.outputTokens,
+            usageKnown: row.usageKnown,
           }));
         }),
       );
@@ -610,6 +622,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           inputTokens: sumAsNumber(ordinaryInputTokens),
           cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
           outputTokens: sumAsNumber(costEvents.outputTokens),
+          usageKnown,
         })
         .from(costEvents)
         .leftJoin(agents, eq(costEvents.agentId, agents.id))
@@ -677,6 +690,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           inputTokens: sumAsNumber(ordinaryInputTokens),
           cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
           outputTokens: sumAsNumber(costEvents.outputTokens),
+          usageKnown,
         })
         .from(costEvents)
         .leftJoin(runProjectLinks, eq(costEvents.heartbeatRunId, runProjectLinks.runId))

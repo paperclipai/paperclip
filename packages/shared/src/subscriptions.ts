@@ -70,6 +70,7 @@ export interface SubscriptionUsage {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+  usageKnown?: boolean;
   costCents: string;
   eventCount: number;
   estimatedEventCount: number;

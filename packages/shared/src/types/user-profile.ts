@@ -24,6 +24,7 @@ export interface UserProfileWindowStats {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+  usageKnown?: boolean;
   costEventCount: number;
 }
 
@@ -35,6 +36,7 @@ export interface UserProfileDailyPoint {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+  usageKnown?: boolean;
 }
 
 export interface UserProfileIssueSummary {
@@ -66,6 +68,7 @@ export interface UserProfileAgentUsage {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+  usageKnown?: boolean;
 }
 
 export interface UserProfileProviderUsage {
@@ -76,6 +79,7 @@ export interface UserProfileProviderUsage {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+  usageKnown?: boolean;
 }
 
 export interface UserProfileResponse {

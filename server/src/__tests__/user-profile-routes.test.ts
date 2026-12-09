@@ -208,6 +208,7 @@ describeEmbeddedPostgres("GET /companies/:companyId/users/:userSlug/profile", ()
       inputTokens: 120,
       cachedInputTokens: 30,
       outputTokens: 40,
+      usageKnown: false,
       costEventCount: 1,
     });
     expect(response.body.recentIssues.map((issue: { identifier: string }) => issue.identifier)).toEqual(["USR-1", "USR-2"]);
