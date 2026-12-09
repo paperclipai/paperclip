@@ -962,7 +962,6 @@ export interface PluginProjectsClient {
    * Requires the `projects.read` capability.
    */
   get(projectId: string, companyId: string): Promise<Project | null>;
-  /** Read the project lead with the same access rules as `get`. Requires `projects.read`. */
   getRoutingIdentity(projectId: string, companyId: string): Promise<PluginProjectRoutingIdentity | null>;
 
   /**
@@ -1854,7 +1853,6 @@ export interface PluginAgentsClient {
   getRuntime(agentId: string, companyId: string, environmentId?: string, installEnvironmentSkills?: boolean): Promise<PluginAgentRuntimeState | null>;
   list(input: { companyId: string; status?: Agent["status"]; limit?: number; offset?: number }): Promise<Agent[]>;
   get(agentId: string, companyId: string): Promise<Agent | null>;
-  /** Read the reporting relationship with the same access rules as `get`. Requires `agents.read`. */
   getRoutingIdentity(agentId: string, companyId: string): Promise<PluginAgentRoutingIdentity | null>;
   /** Pause an agent. Throws if agent is terminated or not found. Requires `agents.pause`. */
   pause(agentId: string, companyId: string): Promise<Agent>;
