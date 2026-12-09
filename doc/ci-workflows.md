@@ -9,6 +9,8 @@ image workflows, and the application Docker base use that version. The Docker
 base also pins the official multi-platform image digest. `pnpm check:node-version`
 rejects a floating CI version, a Docker mismatch, and changes to the separate
 Runner artifact toolchain. Metadata-only workflows can still use Node 24.
+The policy runs before dependency installation. Keep runtime setup in explicit
+block jobs and steps; aliases and flow-style setup steps fail the bootstrap check.
 The compiled Runner producer and its packaged interpreter retain their own
 reviewed pins; they are not the application runtime.
 

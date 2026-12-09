@@ -1,5 +1,3 @@
-import YAML from "yaml";
-
 export const applicationNodeWorkflows = [
   ".github/workflows/pr-trusted.yml",
   ".github/workflows/release-verify.yml",
@@ -8,6 +6,18 @@ export const applicationNodeWorkflows = [
   ".github/workflows/merge-queue-checks.yml",
   ".github/workflows/macos-runner-runtime.yml",
 ];
+
+export function workflowJobBlocks(source) {
+  const jobs = source.split(/^jobs:\s*\n/m)[1] ?? "";
+  return [...jobs.matchAll(/^  ([\w-]+):\s*\n([\s\S]*?)(?=^  [\w-]+:\s*\n|(?![\s\S]))/gm)]
+    .map(([, name, body]) => [name, body]);
+}
+
+const scalar = (source, key) => {
+  const value = new RegExp(`^          ${key}:\\s*([^\\n]+)`, "m").exec(source)?.[1]
+    .replace(/\s+#.*$/, "").trim();
+  return value?.replace(/^(["'])(.*)\1$/, "$2");
+};
 
 export function applicationNodePolicy({ version, dockerfile, workflows }) {
   const failures = [];
@@ -19,25 +29,41 @@ export function applicationNodePolicy({ version, dockerfile, workflows }) {
     failures.push("Dockerfile application base must match .nvmrc and pin its multi-platform digest");
   }
   for (const [file, source] of Object.entries(workflows)) {
-    let workflow;
-    try { workflow = YAML.parse(source); }
-    catch { failures.push(`${file}: invalid workflow YAML`); continue; }
-    for (const [job, spec] of Object.entries(workflow?.jobs ?? {})) {
-      for (const [index, step] of (spec.steps ?? []).entries()) {
-        if (!step.uses?.startsWith("actions/setup-node@")) continue;
+    if (!/^jobs:\s*\n/m.test(source) || /^\s*(?:-\s*|[\w-]+:\s*|<<:\s*)[&*][A-Za-z_]/m.test(source)) {
+      failures.push(`${file}: runtime policy requires block jobs and steps without YAML aliases`);
+      continue;
+    }
+    let selections = 0;
+    for (const [job, body] of workflowJobBlocks(source)) {
+      let checkedOut = false;
+      const steps = body.match(/^      - [\s\S]*?(?=^      - |(?![\s\S]))/gm);
+      for (const step of steps ?? []) {
+        const uses = /^(?:      - |        )uses:\s*["']?([^\s"']+)/m.exec(step)?.[1];
+        if (uses?.startsWith("actions/checkout@")) checkedOut = true;
+        if (!uses?.startsWith("actions/setup-node@")) continue;
+        selections += 1;
+        const inputs = /^(?:      - |        )with:[ \t]*\n([\s\S]*?)(?=^        [\w-]+:|(?![\s\S]))/m.exec(step)?.[1] ?? "";
+        const version = scalar(inputs, "node-version"), pin = scalar(inputs, "node-version-file");
+        const fields = [...step.matchAll(/^[ ]{10}["']?node-version(?:-file)?["']?:/gm)].length;
+        if (fields !== Number(version !== undefined) + Number(pin !== undefined)) {
+          failures.push(`${file}: ${job} has an ambiguous Node version setting`);
+        }
         const toolchain = (file === ".github/workflows/release-verify.yml" && job === "runner_binaries")
           || (file === ".github/workflows/macos-runner-runtime.yml" && job === "build");
         if (toolchain) {
-          if (step.with?.["node-version"] !== "24.21.0" || step.with?.["node-version-file"] !== undefined) {
+          if (version !== "24.21.0" || pin !== undefined) {
             failures.push(`${file}: ${job} must preserve its Node 24.21.0 artifact toolchain`);
           }
-        } else if (step.with?.["node-version-file"] !== ".nvmrc" || step.with?.["node-version"] !== undefined) {
+        } else if (pin !== ".nvmrc" || version !== undefined) {
           failures.push(`${file}: ${job} must use node-version-file: .nvmrc without an overriding version`);
         }
-        if (!spec.steps.slice(0, index).some(previous => previous.uses?.startsWith("actions/checkout@"))) {
+        if (!checkedOut) {
           failures.push(`${file}: ${job} must check out its source before selecting Node`);
         }
       }
+    }
+    if (selections !== [...source.matchAll(/actions\/setup-node@/g)].length) {
+      failures.push(`${file}: unsupported setup-node syntax; use explicit block steps`);
     }
   }
   return failures;

@@ -1,15 +1,45 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
-import YAML from "yaml";
 import { applicationNodePolicy, applicationNodeWorkflows } from "./application-node-policy.mjs";
 
 const version = "24.24.0";
-const workflow = options => YAML.stringify({ jobs: { tests: { steps: [
-  { uses: "actions/checkout@fixture" }, { uses: "actions/setup-node@fixture", with: options },
-] } } });
+const workflow = options => `jobs:\n  tests:\n    steps:\n      - uses: actions/checkout@fixture\n      - uses: actions/setup-node@fixture\n        with:\n${Object.entries(options).map(([key, value]) => `          ${key}: ${value}`).join("\n")}\n`;
 const fixture = () => ({ version, dockerfile: `FROM node:${version}-trixie-slim@sha256:${"a".repeat(64)} AS base`,
   workflows: { ".github/workflows/pr-trusted.yml": workflow({ "node-version-file": ".nvmrc" }) } });
+
+test("the Node policy runs before dependencies are installed", () => {
+  const root = new URL("../", import.meta.url);
+  const directory = mkdtempSync(path.join(tmpdir(), "paperclip-node-policy-"));
+  try {
+    const checker = readFileSync(new URL("scripts/check-node-version-policy.mjs", root), "utf8");
+    const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8" }).split("\0");
+    const files = new Set([
+      ...tracked.filter(file => path.basename(file) === "package.json" || path.basename(file).startsWith("Dockerfile")
+        || /^\.github\/workflows\/.+\.ya?ml$/.test(file)),
+      ...[...checker.matchAll(/^\s*\["([^"]+)",/gm)].map(match => match[1]),
+      "scripts/check-node-version-policy.mjs", "scripts/application-node-policy.mjs", "scripts/node-image-policy.mjs",
+      "scripts/__tests__/merge-queue-checks-workflow.test.mjs",
+    ]);
+    for (const file of files) {
+      const target = path.join(directory, file);
+      mkdirSync(path.dirname(target), { recursive: true });
+      copyFileSync(new URL(file, root), target);
+    }
+    const result = spawnSync(process.execPath, ["scripts/check-node-version-policy.mjs"], {
+      cwd: directory, env: { ...process.env, NODE_PATH: "" }, encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Node version policy check passed/);
+    const workflowTests = spawnSync(process.execPath, ["--test", "scripts/__tests__/merge-queue-checks-workflow.test.mjs"], {
+      cwd: directory, env: { ...process.env, NODE_PATH: "" }, encoding: "utf8",
+    });
+    assert.equal(workflowTests.status, 0, workflowTests.stdout + workflowTests.stderr);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
 
 test("application CI and Docker consume the exact reviewed Node release", () => {
   assert.deepEqual(applicationNodePolicy(fixture()), []);
@@ -35,18 +65,26 @@ test("a cached-major setup or an override cannot silently replace the pin", () =
 });
 
 test("only the separate Runner producer retains its artifact toolchain", () => {
-  const source = YAML.parse(workflow({ "node-version": "24.21.0" }));
-  source.jobs.runner_binaries = source.jobs.tests;
-  delete source.jobs.tests;
+  const source = workflow({ "node-version": "24.21.0" }).replace("  tests:", "  runner_binaries:");
   assert.deepEqual(applicationNodePolicy({ ...fixture(), workflows: {
-    ".github/workflows/release-verify.yml": YAML.stringify(source),
+    ".github/workflows/release-verify.yml": source,
   } }), []);
-  assert.ok(applicationNodePolicy({ ...fixture(), workflows: { other: YAML.stringify(source) } }).length > 0);
+  assert.ok(applicationNodePolicy({ ...fixture(), workflows: { other: source } }).length > 0);
 });
 
 test("pin readers require a checkout and valid workflow syntax", () => {
-  const source = YAML.parse(workflow({ "node-version-file": ".nvmrc" }));
-  source.jobs.tests.steps.shift();
-  assert.ok(applicationNodePolicy({ ...fixture(), workflows: { fixture: YAML.stringify(source) } }).length > 0);
+  const source = workflow({ "node-version-file": ".nvmrc" }).replace("      - uses: actions/checkout@fixture\n", "");
+  assert.ok(applicationNodePolicy({ ...fixture(), workflows: { fixture: source } }).length > 0);
   assert.ok(applicationNodePolicy({ ...fixture(), workflows: { fixture: "jobs: [" } }).length > 0);
+});
+
+test("aliases, flow steps and ambiguous version fields cannot bypass the bootstrap policy", () => {
+  const valid = workflow({ "node-version-file": ".nvmrc" });
+  for (const source of [
+    valid.replace("        with:", "        env:"),
+    valid.replace("      - uses: actions/setup-node@fixture", "      - &node\n        uses: actions/setup-node@fixture"),
+    valid.replace("      - uses: actions/setup-node@fixture", "      - { uses: actions/setup-node@fixture }"),
+    valid.replace("          node-version-file: .nvmrc", '          node-version-file: .nvmrc\n          "node-version": 24'),
+    valid.replace("          node-version-file: .nvmrc", "          node-version-file: .nvmrc\n          node-version-file: other"),
+  ]) assert.ok(applicationNodePolicy({ ...fixture(), workflows: { fixture: source } }).length > 0);
 });
