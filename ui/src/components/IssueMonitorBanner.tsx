@@ -130,6 +130,21 @@ export function buildMonitorSurfaceCopy(
     };
   }
 
+  if (
+    derived.source === "scheduled-retry" &&
+    (scheduledRetryReason === "runtime_update_wait" || scheduledRetryReason === "runner_revision_wait")
+  ) {
+    return {
+      bannerTitle: "Computer is updating",
+      stripTitle: "Computer is updating",
+      bannerMeta: ["Work will start automatically when the update finishes."],
+      stripMeta: ["Work will start automatically when the update finishes."],
+      stripHint: "You can keep sending instructions while the computer updates.",
+      tone: "info",
+      workspaceWait: true,
+    };
+  }
+
   const eta = formatMonitorEta(derived.nextCheckAt, now); // "in 2h 12m" | "due now" | "overdue by 18m"
   const absolute = formatMonitorAbsolute(derived.nextCheckAt, {}, now); // local time, e.g. "Today, 4:08 PM"
   const awaitingPullRequestReview = derived.source === "monitor" && derived.serviceName?.toLowerCase() === "github" && pendingPullRequestReviews > 0;

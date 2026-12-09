@@ -13,7 +13,7 @@ import { resolvePaperclipRunnerProviderProfile } from "./provider-profile.js";
 import { resolveAcpxQualification } from "./acpx-qualification.js";
 import { antigravityConnectionRefusal } from "./antigravity-connection-policy.js";
 import { antigravityReleasePending } from "./antigravity-release.js";
-import { isRunnerRevisionMismatch, runnerRevisionMismatchTestResult } from "../runner-revision-mismatch.js";
+import { computerUpdatingTestResult, isComputerUpdating, isRunnerRevisionMismatch, runnerRevisionMismatchTestResult } from "../runner-revision-mismatch.js";
 import { setupProbeFailure } from "./setup-probe-failure.js";
 
 /** Core verifies a real Runner; providers only implement their task API. */
@@ -100,6 +100,7 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
   } catch (error) {
     if (error instanceof NativeEnvironmentProbeCleanupError) throw error;
     if (isRunnerRevisionMismatch(error)) return runnerRevisionMismatchTestResult("paperclip_runner", testedAt);
+    if (isComputerUpdating(error)) return computerUpdatingTestResult("paperclip_runner", testedAt);
     // Provider failures may contain credentials or private addressing.
     return { adapterType: "paperclip_runner", status: "fail", testedAt,
       checks: [setupProbeFailure(error)] };

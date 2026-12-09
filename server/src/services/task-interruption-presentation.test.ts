@@ -582,6 +582,26 @@ describe("scheduled resource wait presentation", () => {
       .toMatchObject({ state: "working", canRetry: false });
   });
 
+  it.each(["runtime_update_wait", "runner_revision_wait"] as const)(
+    "returns calm upgrade-wait status text for %s",
+    (reason) => {
+      expect(
+        projectTaskInterruption(
+          issue,
+          { run: { ...waiting, scheduledRetryReason: reason }, agent, paused: false, approval: false },
+          now,
+        ),
+      ).toMatchObject({
+        state: "working",
+        canRetry: false,
+        retryWait: {
+          reason,
+          message: "Computer is updating — this task will start automatically when the update finishes.",
+        },
+      });
+    },
+  );
+
   it("keeps failure retries, user gates and failed Retry preparation authoritative", () => {
     expect(projectTaskInterruption(issue, { run: { ...waiting, scheduledRetryReason: "transient_failure",
       scheduledRetryAt: new Date(now - 10 * 60_000) }, agent, paused: false, approval: false }, now))

@@ -1759,9 +1759,26 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         agentName: meta.agentName || agentMap?.get(meta.agentId)?.name,
       } : undefined, currentUserId, userLabelMap);
       const historical = statusRelevance.isHistoricalRun(source.id);
-      // A workspace admission attempt never started provider work. Its live
-      // successor owns the waiting indicator; retain this attempt in the run log.
-      if (source.status === "cancelled" && (meta?.errorCode === "workspace_busy" || meta?.errorCode === "agent_directory_busy")) {
+      // A workspace contention or expected control-plane pre-turn deferral never
+      // started provider work. Its live successor owns the waiting indicator;
+      // retain this attempt in the run log.
+      const cancellation =
+        meta?.resultJson?.cancellation &&
+        typeof meta.resultJson.cancellation === "object" &&
+        !Array.isArray(meta.resultJson.cancellation)
+          ? (meta.resultJson.cancellation as Record<string, unknown>)
+          : null;
+      const isExpectedControlPlaneDeferral =
+        source.status === "cancelled" &&
+        cancellation?.source === "control_plane" &&
+        cancellation?.expected === true &&
+        entries.length === 0;
+      if (
+        source.status === "cancelled" &&
+        (meta?.errorCode === "workspace_busy" ||
+          meta?.errorCode === "agent_directory_busy" ||
+          isExpectedControlPlaneDeferral)
+      ) {
         settledRunIds.add(source.id);
         continue;
       }

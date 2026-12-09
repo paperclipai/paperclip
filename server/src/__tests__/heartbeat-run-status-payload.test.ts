@@ -82,4 +82,23 @@ describe("buildHeartbeatRunStatusLiveEventPayload", () => {
       buildHeartbeatRunStatusLiveEventPayload(projection).contextSource,
     ).toBeNull();
   });
+
+  it("includes expected control-plane cancellation metadata without leaking other resultJson fields", () => {
+    const deferred = buildHeartbeatRunStatusLiveEventPayload(
+      run("cancelled", {
+        cancellation: { source: "control_plane", expected: true, reason: "Computer is updating — waiting to start" },
+        privateField: "do-not-expose",
+      }),
+    );
+    expect(deferred).toMatchObject({
+      status: "cancelled",
+      cancellation: { source: "control_plane", expected: true },
+    });
+    expect(JSON.stringify(deferred)).not.toContain("do-not-expose");
+
+    const ordinary = buildHeartbeatRunStatusLiveEventPayload(
+      run("cancelled", { cancellation: { source: "operator", expected: false } }),
+    );
+    expect(ordinary).not.toHaveProperty("cancellation");
+  });
 });

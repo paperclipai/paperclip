@@ -638,6 +638,24 @@ export function isEnvironmentTaskRunnerRevisionMismatch(error: unknown): boolean
   return false;
 }
 
+export function isEnvironmentTaskUpgradeWait(error: unknown): boolean {
+  for (
+    let current = error, depth = 0;
+    current && depth < 5;
+    current = ownDescriptorValue(current, "cause"), depth += 1
+  ) {
+    const data = ownDescriptorValue(current, "data");
+    const code = ownDescriptorValue(data, "errorCode");
+    if (
+      ownDescriptorValue(data, "schema") === "paperclip/environment-task-error-code/v1" &&
+      (code === "runner_revision_mismatch" || code === "computer_updating")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Reads the closed class of an authenticated runner command failure, or of a
  * typed source-reconciliation refusal. Never derived from message text. */
 export function runnerRecoveryFailureClass(

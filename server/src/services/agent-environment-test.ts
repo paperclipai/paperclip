@@ -17,7 +17,7 @@ import { environmentService } from "./environments.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
 import { resolveEnvironmentExecutionTarget } from "./environment-execution-target.js";
 import { prepareManagedAiRuntime, assertManagedAiProjectAuth } from "./ai-connection-runtime.js";
-import { isRunnerRevisionMismatch, runnerRevisionMismatchTestResult } from "./runner-revision-mismatch.js";
+import { computerUpdatingTestResult, isComputerUpdating, isRunnerRevisionMismatch, runnerRevisionMismatchTestResult } from "./runner-revision-mismatch.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { isAiKeyVerificationFailureCode } from "./ai-api-key-failures.js";
 import { validateAiApiKey } from "./ai-api-key-test.js";
@@ -597,6 +597,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     try { await assertManagedAiProjectAuth(context.config, binding.provider, target); }
     catch (error) {
       if (isRunnerRevisionMismatch(error)) return runnerRevisionMismatchTestResult(adapterType);
+      if (isComputerUpdating(error)) return computerUpdatingTestResult(adapterType);
       if (error instanceof HttpError || target?.kind !== "remote" || target.transport !== "sandbox" || !target.runnerTask) throw error;
       return { adapterType, status: "fail", testedAt: new Date().toISOString(), checks: [{ code: "runner_environment_unavailable", level: "error", retryable: true,
         message: "The selected plugin environment could not describe its Runner. Check the environment's computer and plugin status, then retry." }] };

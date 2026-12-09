@@ -68,6 +68,7 @@ const PLATFORM_FAILURE_CODES = new Set<string>([
   "remote_workspace_restore_failed",
   "workspace_busy",
   "runner_revision_mismatch",
+  "computer_updating",
   "storage_unavailable",
   "native_execution_ownership_unverified",
   "lease_released_before_terminal",

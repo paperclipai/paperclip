@@ -21,6 +21,19 @@ function timestamp(value: Date | string | null | undefined): number {
 }
 
 function isAdmissionWait(run: StatusRun): boolean {
+  const cancellation =
+    run.resultJson?.cancellation &&
+    typeof run.resultJson.cancellation === "object" &&
+    !Array.isArray(run.resultJson.cancellation)
+      ? (run.resultJson.cancellation as Record<string, unknown>)
+      : null;
+  if (
+    run.status === "cancelled" &&
+    cancellation?.source === "control_plane" &&
+    cancellation?.expected === true
+  ) {
+    return true;
+  }
   return run.status === "cancelled" && !run.startedAt
     && ["execution_reconciliation_required", "workspace_busy", "issue_not_in_progress", "issue_terminal_status"].includes(run.errorCode ?? "");
 }

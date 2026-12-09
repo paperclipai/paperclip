@@ -2814,6 +2814,10 @@ export function IssueProperties({
           <PropertyRow label="Sandbox">
             <span className="text-sm text-muted-foreground">Waiting for the provider</span>
           </PropertyRow>
+        ) : showScheduledRetryRow && (scheduledRetry?.scheduledRetryReason === "runtime_update_wait" || scheduledRetry?.scheduledRetryReason === "runner_revision_wait") ? (
+          <PropertyRow label="Computer">
+            <span className="text-sm text-muted-foreground">Updating…</span>
+          </PropertyRow>
         ) : showScheduledRetryRow && scheduledRetryContent ? (
           <PropertyPicker
             inline={inline}

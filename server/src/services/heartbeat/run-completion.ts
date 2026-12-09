@@ -3,7 +3,7 @@ import { isContextCompactionRun } from "../context-compaction.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD, failureCauseFromAdapterResult, failureCauseFromError,
   isNativePreDispatchTransientFailure } from "./run-failure-cause.js";
-import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
+import { executionRetryAttemptCount, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { PREDECESSOR_RETIREMENT_FALLBACK_KEY, readPredecessorRetirementFallback, type PredecessorRetirementFallback } from "../native-runtime/predecessor-retirement.js";
 import { releaseUnchangedFallbackWorkspace } from "./predecessor-retirement-fallback.js";
 import { hasNativeExecutionStartEvidence } from "../native-runtime/native-restart-recovery.js";
@@ -42,7 +42,16 @@ import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailab
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
   WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
-import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
+import {
+  COMPUTER_UPDATING_CODE,
+  COMPUTER_UPDATING_RETRY,
+  isComputerUpdating,
+  isRunnerRevisionMismatch,
+  RUNNER_REVISION_MISMATCH_CODE,
+  RUNNER_REVISION_MISMATCH_RETRY,
+  UPGRADE_WAIT_CALM_MESSAGE,
+  upgradeWaitRetryForErrorCode,
+} from "../runner-revision-mismatch.js";
 import { readPluginTaskError } from "../environment-task-runtime.js";
 import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY, storageUnavailableHeldMessage, storageUnavailableMessage } from "../../storage/storage-unavailable.js";
 import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType } from "./run-state.js";
@@ -1392,6 +1401,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       : null;
     const storageUnavailable = isStorageUnavailableError(err);
     const runnerRevisionMismatch = nativeTerminalFailureCode === null && isRunnerRevisionMismatch(err);
+    const computerUpdating = nativeTerminalFailureCode === null && isComputerUpdating(err);
     const remoteWorkspacePreparationTimeout = !legacyAdapterEntered && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && err instanceof RemoteWorkspacePreparationTimeoutError
       ? err : null;
@@ -1403,6 +1413,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       nativeTerminalFailureCode ??
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
       (runnerRevisionMismatch ? RUNNER_REVISION_MISMATCH_CODE : null) ??
+      (computerUpdating ? COMPUTER_UPDATING_CODE : null) ??
       remoteWorkspacePreparationTimeout?.code ??
       "adapter_failed";
     // Only a `storage_unavailable` run gets a storage wait. Under any other code
@@ -1450,9 +1461,41 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const stoppedDuringFailure = signal.aborted;
     const stopSnapshot = stoppedDuringFailure ? await getRun(run.id) : null;
     const failureOutcome = stoppedDuringFailure ? "cancelled" : "failed";
-    // A Runner host that is still updating is reported only when no runner_revision_wait owns it.
-    const deferRunnerRevisionReport = !stoppedDuringFailure && failureErrorCode === RUNNER_REVISION_MISMATCH_CODE;
     const pluginTaskError = !stoppedDuringFailure ? readPluginTaskError(err) : null;
+    const executeUpgradeWaitRetry = !stoppedDuringFailure
+      && (nativeTerminalFailureCode === null
+        || nativeTerminalFailureCode === RUNNER_REVISION_MISMATCH_CODE
+        || nativeTerminalFailureCode === COMPUTER_UPDATING_CODE)
+      ? upgradeWaitRetryForErrorCode(failureErrorCode)
+      : null;
+    if (
+      executeUpgradeWaitRetry &&
+      !(await pendingCaseHandoffForRun(db, run.id, run.companyId).catch(() => false))
+    ) {
+      const deferred = await deferPreTurnUpgradeWait({
+        run,
+        agent,
+        errorCode: failureErrorCode,
+        retryConfig: executeUpgradeWaitRetry,
+        extraResultJson: {
+          ...parseObject(stopSnapshot?.resultJson),
+          ...(pluginTaskError ? { pluginTaskError } : {}),
+        },
+        logPatch: {
+          stdoutExcerpt: output.stdoutExcerpt,
+          stderrExcerpt: output.stderrExcerpt,
+          logBytes: logSummary?.bytes,
+          logSha256: logSummary?.sha256,
+          logCompressed: logSummary?.compressed ?? false,
+        },
+      });
+      if (deferred) {
+        return;
+      }
+    }
+    // A Runner host that is still updating is reported only when no upgrade wait owns it.
+    const deferRunnerRevisionReport = !stoppedDuringFailure
+      && (failureErrorCode === RUNNER_REVISION_MISMATCH_CODE || failureErrorCode === COMPUTER_UPDATING_CODE);
     const nativePreDispatchFailure = !stoppedDuringFailure && nativeTerminalFailureCode === null
       ? await nativePreDispatchFailureResult(run.id, nativeDispatchMayHaveStarted) : null;
     const failedRunWrite = await measureRunPhase("completion.terminal_write", () => setRunStatusIfRunning(run.id, failureOutcome, {
@@ -1518,8 +1561,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // The terminal write deferred this report: send it once, with the wait decision.
     // The native projection can commit a pre-turn Runner mismatch's failed status
     // first; it leaves that report to this decision too (`reportRunFailure`).
-    const nativeRunnerRevisionTerminal = nativeTerminalFailureCode === RUNNER_REVISION_MISMATCH_CODE
-      && failedRun?.status === "failed";
+    const nativeRunnerRevisionTerminal =
+      (nativeTerminalFailureCode === RUNNER_REVISION_MISMATCH_CODE ||
+        nativeTerminalFailureCode === COMPUTER_UPDATING_CODE) &&
+      failedRun?.status === "failed";
     let runnerRevisionReportRun = deferRunnerRevisionReport && (failedRunWrite.updated || nativeRunnerRevisionTerminal)
       ? failedRun : null;
     const reportRunnerRevisionDecision = (decision: "scheduled" | "not_scheduled") => {
@@ -1583,10 +1628,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           })
           : null;
         const runnerRevisionWait = storageWait !== null ? null
-          : livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE
-            && (nativeTerminalFailureCode === null || nativeTerminalFailureCode === RUNNER_REVISION_MISMATCH_CODE)
-            ? await scheduleBoundedRetryForRun(livenessRun, agent, RUNNER_REVISION_MISMATCH_RETRY).catch((retryError) => {
-              logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule a runner revision wait after a Runner mismatch");
+          : (livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE || livenessRun.errorCode === COMPUTER_UPDATING_CODE)
+            && (nativeTerminalFailureCode === null || nativeTerminalFailureCode === livenessRun.errorCode)
+            ? await scheduleBoundedRetryForRun(
+              livenessRun,
+              agent,
+              livenessRun.errorCode === COMPUTER_UPDATING_CODE ? COMPUTER_UPDATING_RETRY : RUNNER_REVISION_MISMATCH_RETRY,
+            ).catch((retryError) => {
+              logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule an upgrade wait after a Runner mismatch or computer update");
               return null;
             })
             : null;
@@ -1672,7 +1721,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       failedRun?.runtimeMode === "native" &&
       nativeTerminalFailureCode !== null &&
       !(
-        nativeTerminalFailureCode === RUNNER_REVISION_MISMATCH_CODE &&
+        (nativeTerminalFailureCode === RUNNER_REVISION_MISMATCH_CODE
+          || nativeTerminalFailureCode === COMPUTER_UPDATING_CODE) &&
         (runnerRevisionWaitOutcome === "scheduled" || runnerRevisionWaitOutcome === "retry_exhausted")
       )
     ) {
@@ -1704,6 +1754,119 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         eq(heartbeatRunEvents.eventType, "error"),
         inArray(heartbeatRunEvents.message, [STORAGE_UNAVAILABLE_MESSAGE, STORAGE_CREDENTIALS_REJECTED_MESSAGE])))
       .catch((writeError: unknown) => logger.warn({ err: writeError, runId: run.id }, "failed to correct the storage failure event"));
+  }
+
+  async function deferPreTurnUpgradeWait(input: {
+    run: typeof heartbeatRuns.$inferSelect;
+    agent: typeof agents.$inferSelect;
+    errorCode: string;
+    retryConfig: typeof RUNNER_REVISION_MISMATCH_RETRY | typeof WORKSPACE_RUNTIME_UPDATING_RETRY;
+    extraResultJson?: Record<string, unknown>;
+    logPatch?: {
+      stdoutExcerpt?: string;
+      stderrExcerpt?: string;
+      logBytes?: number | null;
+      logSha256?: string | null;
+      logCompressed?: boolean;
+    };
+  }): Promise<boolean> {
+    const { run, agent, errorCode, retryConfig, extraResultJson, logPatch } = input;
+    const consumedAttempts = executionRetryAttemptCount(run, retryConfig.retryReason);
+    if (consumedAttempts >= retryConfig.maxAttempts) {
+      return false;
+    }
+    const now = new Date();
+    const cancelWrite = await setRunStatusIfRunning(run.id, "cancelled", {
+      error: UPGRADE_WAIT_CALM_MESSAGE,
+      errorCode,
+      finishedAt: now,
+      resultJson: {
+        ...extraResultJson,
+        executionRecovery: {
+          kind: "bootstrap",
+          providerWorkStarted: false,
+        },
+        cancellation: {
+          source: "control_plane",
+          expected: true,
+          initiator: { type: "system" },
+          reason: UPGRADE_WAIT_CALM_MESSAGE,
+          recordedAt: now.toISOString(),
+        },
+      },
+      ...logPatch,
+    });
+    if (!cancelWrite.updated) {
+      // If the native projection already committed this pre-turn upgrade wait as
+      // `failed`, let the caller fall through so it schedules the retry and
+      // settles the deferred Sentry decision report.
+      if (
+        cancelWrite.run?.status === "failed" &&
+        (cancelWrite.run.errorCode === RUNNER_REVISION_MISMATCH_CODE ||
+          cancelWrite.run.errorCode === COMPUTER_UPDATING_CODE)
+      ) {
+        return false;
+      }
+      logger.info(
+        { runId: run.id, errorCode, currentStatus: cancelWrite.run?.status ?? null },
+        "skipping upgrade-wait deferral finalization because the run already left running state",
+      );
+      return true;
+    }
+    await setWakeupStatus(run.wakeupRequestId, "cancelled", {
+      finishedAt: now,
+      error: UPGRADE_WAIT_CALM_MESSAGE,
+    }).catch(() => undefined);
+
+    const cancelledRun = cancelWrite.run ?? (await getRun(run.id).catch(() => null));
+    let scheduleOutcome: string | null = null;
+    if (cancelledRun) {
+      const scheduleResult = await scheduleBoundedRetryForRun(
+        cancelledRun,
+        agent,
+        retryConfig,
+      ).catch((retryError) => {
+        logger.warn(
+          { err: retryError, runId: cancelledRun.id, errorCode },
+          "failed to schedule bounded upgrade-wait retry after deferral",
+        );
+        return null;
+      });
+      scheduleOutcome = scheduleResult?.outcome ?? null;
+
+      await appendRunEvent(cancelledRun, {
+        eventType: "lifecycle",
+        stream: "system",
+        level: "info",
+        message:
+          scheduleOutcome === "scheduled"
+            ? `Deferred: ${UPGRADE_WAIT_CALM_MESSAGE}. Retry ${consumedAttempts + 1} of ${retryConfig.maxAttempts} scheduled.`
+            : `Deferred: ${UPGRADE_WAIT_CALM_MESSAGE}. No retry could be scheduled; releasing the task.`,
+        payload: {
+          errorCode,
+          retryReason: retryConfig.retryReason,
+          attempt: consumedAttempts + 1,
+          maxAttempts: retryConfig.maxAttempts,
+          retryScheduled: scheduleOutcome === "scheduled",
+        },
+      }).catch(() => undefined);
+
+      if (scheduleOutcome !== "scheduled") {
+        await releaseIssueExecutionAndPromote(cancelledRun, {
+          suppressImmediateRecovery: true,
+        }).catch((releaseError) => {
+          logger.error(
+            { err: releaseError, runId: cancelledRun.id, errorCode },
+            "failed to release issue execution after upgrade-wait deferral",
+          );
+        });
+      }
+    }
+
+    await finalizeAgentStatus(agent.id, "cancelled", null, {
+      wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
+    }).catch(() => undefined);
+    return true;
   }
 
   async function failRunSetup(input: FailHeartbeatRunSetupInput) {
@@ -1798,6 +1961,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ? outerErr : null;
     const runnerRevisionMismatch = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && isRunnerRevisionMismatch(outerErr);
+    const computerUpdating = !providerDispatchStarted && run.runtimeMode === "legacy"
+      && run.nativeSessionId === null && run.runnerInstanceId === null && isComputerUpdating(outerErr);
     const sandboxDiskFull = !storageUnavailable
       && (isSandboxProviderDiskFullError(outerErr) || isRemoteWorkspaceSandboxDiskFullError(outerErr));
     // A lease lost while AI selection rejected the account does not make the
@@ -1818,6 +1983,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       repositoryCatalogUnavailable?.code ??
       reviewedChatBindingNotReady?.code ??
       (runnerRevisionMismatch ? RUNNER_REVISION_MISMATCH_CODE : null) ??
+      (computerUpdating ? COMPUTER_UPDATING_CODE : null) ??
       workspaceGitScanFailure?.code ??
       workspaceValidationSetupFailure?.code ??
       configurationIncompleteSetupFailure?.code ??
@@ -1837,8 +2003,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // Retryable pre-dispatch workspace storage failures are reported only when no bounded retry owns them.
     const workspaceStorageRetry = WORKSPACE_STORAGE_RETRY_CODES.has(setupFailureErrorCode);
     const repositoryCatalogRetry = setupFailureErrorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE;
-    // A Runner host that is still updating is reported only when no runner_revision_wait owns it.
-    const runnerRevisionRetry = setupFailureErrorCode === RUNNER_REVISION_MISMATCH_CODE;
+    // A Runner host that is still updating is reported only when no upgrade wait owns it.
+    const runnerRevisionRetry = setupFailureErrorCode === RUNNER_REVISION_MISMATCH_CODE
+      || setupFailureErrorCode === COMPUTER_UPDATING_CODE;
     // Bounded kind and reason only: a workspace provider's own text never crosses into Core.
     const workspaceProviderFailure = findWorkspaceProviderFailure(outerErr)?.summary() ?? null;
     // A wrapped query error hides its driver cause (for example
@@ -1852,6 +2019,26 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       "heartbeat execution setup failed",
     );
     const setupFailureAgent = await getAgent(run.agentId).catch(() => null);
+    const connectionFailure = readGitConnectionFailure(outerErr);
+    const pluginTaskError = readPluginTaskError(outerErr);
+    const setupUpgradeWaitRetry = setupFailureAgent
+      ? upgradeWaitRetryForErrorCode(setupFailureErrorCode)
+      : null;
+    if (setupUpgradeWaitRetry && setupFailureAgent) {
+      const deferred = await deferPreTurnUpgradeWait({
+        run,
+        agent: setupFailureAgent,
+        errorCode: setupFailureErrorCode,
+        retryConfig: setupUpgradeWaitRetry,
+        extraResultJson: {
+          ...(pluginTaskError ? { pluginTaskError } : {}),
+          ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}),
+        },
+      });
+      if (deferred) {
+        return;
+      }
+    }
     // The structured failure payload drives the recovery notice and next
     // action, so it is persisted even when the agent lookup failed and the
     // agent-scoped stop metadata cannot be merged in.
@@ -1879,8 +2066,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             sandboxProviderPluginNotReadySetupFailure,
           )
         : null);
-    const connectionFailure = readGitConnectionFailure(outerErr);
-    const pluginTaskError = readPluginTaskError(outerErr);
     const setupFailureResultJson = {
       ...setupFailureDetails,
       ...(failureCause ? { failureCause } : {}),
@@ -2028,7 +2213,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               ? scheduleBoundedRetryForRun(livenessRun, failedAgent, RUNNER_REVISION_MISMATCH_RETRY)
               : livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
                 ? scheduleBoundedRetryForRun(livenessRun, failedAgent, STORAGE_UNAVAILABLE_RETRY)
-                : livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
+                : livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE || livenessRun.errorCode === COMPUTER_UPDATING_CODE
                   ? scheduleBoundedRetryForRun(livenessRun, failedAgent, WORKSPACE_RUNTIME_UPDATING_RETRY)
                   : scheduleBoundedRetryForRun(livenessRun, failedAgent)
             : scheduleNativePreDispatchRetry(livenessRun, failedAgent).then(nativeRetry => nativeRetry

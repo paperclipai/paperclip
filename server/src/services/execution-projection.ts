@@ -557,6 +557,11 @@ export function projectExecution(
     projection.nextAction = "Waiting for the live workspace holder to finish; the scheduled check will revalidate ownership.";
     return set("retry_scheduled", "Waiting for workspace");
   }
+  if (run.status === "scheduled_retry"
+      && (run.scheduledRetryReason === "runtime_update_wait" || run.scheduledRetryReason === "runner_revision_wait")) {
+    projection.nextAction = "Computer is updating — this task will start automatically when the update finishes.";
+    return set("retry_scheduled", "Computer is updating");
+  }
   // Cleanup can fail before a finalization coordinator exists. The missing
   // row must not turn a quarantined native session into an ordinary Retry.
   const cleanupQuarantined = run.runtimeMode === "native" &&

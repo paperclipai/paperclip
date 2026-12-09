@@ -2154,6 +2154,28 @@ describe("LiveUpdatesProvider run lifecycle toasts", () => {
     }, () => "Assistant")).toBeNull();
   });
 
+  it.each([
+    ["runner_revision_mismatch", "cancelled"],
+    ["runner_revision_mismatch", "failed"],
+    ["computer_updating", "cancelled"],
+    ["computer_updating", "failed"],
+    ["workspace_runtime_updating", "cancelled"],
+    ["workspace_runtime_updating", "failed"],
+  ] as const)("suppresses %s %s toasts during computer updates", (errorCode, status) => {
+    expect(__liveUpdatesTestUtils.buildRunStatusToast({
+      runId: "upgrade-wait-run", agentId: "agent-1", status,
+      errorCode, error: "Computer is updating — waiting to start",
+    }, () => "Assistant")).toBeNull();
+  });
+
+  it("suppresses toasts for expected control-plane deferrals regardless of errorCode", () => {
+    expect(__liveUpdatesTestUtils.buildRunStatusToast({
+      runId: "deferred-run", agentId: "agent-1", status: "cancelled",
+      errorCode: "custom_deferral", error: "Waiting to start",
+      cancellation: { source: "control_plane", expected: true },
+    }, () => "Assistant")).toBeNull();
+  });
+
   it("still builds failure toasts for agent errors and failed runs", () => {
     const queryClient = {
       getQueryCache: () => ({ findAll: () => [] }),

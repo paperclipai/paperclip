@@ -34,10 +34,15 @@ export function readEnvironmentTaskErrorDiagnostic(error: unknown): PluginEnviro
   return sanitize(field(diagnostic, "httpStatus"), field(diagnostic, "errorCode"), field(diagnostic, "reason"));
 }
 
-export const ENVIRONMENT_TASK_ERROR_CODES = ["runner_revision_mismatch"] as const;
+export const ENVIRONMENT_TASK_ERROR_CODES = ["runner_revision_mismatch", "computer_updating"] as const;
 export type PluginEnvironmentTaskErrorCode = typeof ENVIRONMENT_TASK_ERROR_CODES[number];
 
 const CODE_SCHEMA = "paperclip/environment-task-error-code/v1";
+
+const ERROR_MESSAGES: Record<PluginEnvironmentTaskErrorCode, string> = {
+  runner_revision_mismatch: "The installed Runner does not match the expected revision",
+  computer_updating: "The agent computer is currently updating",
+};
 
 function ownField(value: unknown, name: string): unknown {
   if (!value || typeof value !== "object") return undefined;
@@ -56,7 +61,7 @@ export class PluginEnvironmentTaskError extends Error {
   constructor(errorCode: PluginEnvironmentTaskErrorCode) {
     const safe = validateCode(errorCode);
     if (!safe) throw new TypeError("Unknown environment task error code");
-    super("The installed Runner does not match the expected revision");
+    super(ERROR_MESSAGES[safe]);
     this.name = "PluginEnvironmentTaskError";
     this.errorCode = safe;
   }

@@ -1394,8 +1394,30 @@ function buildRunStatusToast(
   // feedback; the terminal event must not announce a cancelled/failed run.
   if (errorCode === "operator_interrupted") return null;
   if (status === "cancelled" && errorCode === "provider_limit_wait") return null;
-  // Workspace contention is ordinary scheduling, not a failed user action.
-  if (errorCode === "workspace_busy" || errorCode === "agent_directory_busy") return null;
+  // Expected control-plane deferrals (such as blocking computer updates or
+  // workspace contention) are calm waits, not failed user actions.
+  const cancellation =
+    payload.cancellation &&
+    typeof payload.cancellation === "object" &&
+    !Array.isArray(payload.cancellation)
+      ? (payload.cancellation as Record<string, unknown>)
+      : null;
+  if (
+    status === "cancelled" &&
+    cancellation?.source === "control_plane" &&
+    cancellation?.expected === true
+  ) {
+    return null;
+  }
+  if (
+    errorCode === "workspace_busy" ||
+    errorCode === "agent_directory_busy" ||
+    errorCode === "runner_revision_mismatch" ||
+    errorCode === "computer_updating" ||
+    errorCode === "workspace_runtime_updating"
+  ) {
+    return null;
+  }
   const contextSource = readString(payload.contextSource);
   const triggerDetail = readString(payload.triggerDetail);
   const name = nameOf(agentId) ?? "Agent";
