@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { getConnectableAppDefinition } from "@paperclipai/shared";
+import { DEFAULT_OWNERSHIP_AVAILABILITY, getConnectableAppDefinition } from "@paperclipai/shared";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -85,6 +85,10 @@ vi.mock("@/api/tools", () => ({
   toolsApi: {
     listGallery: vi.fn().mockResolvedValue({ apps: [] }),
     listConnections: vi.fn().mockResolvedValue({ connections: [] }),
+    getCloudConnectorEnrollment: vi.fn().mockResolvedValue({
+      configured: true,
+      status: "active",
+    }),
   },
 }));
 
@@ -160,9 +164,15 @@ describe("AppsConnect Antigravity routing and branding", () => {
     expect(host.textContent).not.toContain("Connect Google");
   });
 
-  it("defaults Buffer setup to API key (avoiding DCR allowlist failure on hosted origins) and omits the agent instructions editor", async () => {
-    const buffer = getConnectableAppDefinition("buffer")!;
-    vi.mocked(toolsApi.listGallery).mockResolvedValueOnce({
+  it("defaults Buffer setup to managed Cloud OAuth when buffer.mcp is advertised and omits the agent instructions editor", async () => {
+    const buffer = {
+      ...getConnectableAppDefinition("buffer")!,
+      ownershipAvailability: {
+        ...DEFAULT_OWNERSHIP_AVAILABILITY,
+        platform_shared: true,
+      },
+    };
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
       apps: [buffer],
       capabilities: {
         canCreateOrganizationGrant: true,
@@ -174,6 +184,47 @@ describe("AppsConnect Antigravity routing and branding", () => {
 
     await vi.waitFor(() => {
       expect(host.textContent).toContain("Connect Buffer");
+      expect(host.textContent).toContain("Continue to sign in");
+    });
+    expect(host.querySelector('input[type="password"][aria-label="Your Buffer key"]')).toBeNull();
+    expect(host.querySelector('section[aria-label="Agent instructions"]')).toBeNull();
+    expect(host.textContent).not.toContain("Tell agents to use Buffer");
+  });
+
+  it("offers Use a Buffer API key when managed buffer.mcp is unavailable and omits the agent instructions editor", async () => {
+    const baseBuffer = getConnectableAppDefinition("buffer")!;
+    const bufferWithoutManaged = {
+      ...baseBuffer,
+      methods: baseBuffer.methods.filter((method) => method.key !== "managed"),
+      ownershipAvailability: {
+        ...DEFAULT_OWNERSHIP_AVAILABILITY,
+        platform_shared: false,
+      },
+    };
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: [bufferWithoutManaged],
+      capabilities: {
+        canCreateOrganizationGrant: true,
+        canSetCompanyInstall: true,
+      },
+    } as never);
+    mocks.searchParams = new URLSearchParams({ source: "buffer" });
+    renderAppsConnect();
+
+    let apiKeyButton: HTMLButtonElement | undefined;
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("Buffer sign-in is unavailable");
+      apiKeyButton = Array.from(host.querySelectorAll("button")).find(
+        (button) => button.textContent?.trim() === "Use a Buffer API key",
+      );
+      expect(apiKeyButton).toBeDefined();
+    });
+
+    flushSync(() => {
+      apiKeyButton!.click();
+    });
+
+    await vi.waitFor(() => {
       expect(host.querySelector('input[type="password"][aria-label="Your Buffer key"]')).not.toBeNull();
     });
     expect(host.querySelector('a[href="https://publish.buffer.com/settings/api"]')).not.toBeNull();

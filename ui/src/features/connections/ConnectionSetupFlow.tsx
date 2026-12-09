@@ -1311,12 +1311,25 @@ function StandardConnectionSetupFlow({
     connectionMethodAcceptsCustomerOAuthClient(candidate)
     && !connectionMethodSupportsAutomaticOAuth(candidate),
   );
-  const selectedCustomOAuth = Boolean(customOAuthMethod && connectionMethodKey === customOAuthMethod.key);
+  const alternateApiKeyMethod = customOAuthMethod
+    ? undefined
+    : fullRequestedDefinition?.methods.find((candidate) =>
+        candidate.auth === "api_key"
+        && candidate.transport !== "runtime_auth"
+        && candidate.purpose !== "ai"
+        && candidate.purpose !== "channel",
+      );
+  const fallbackNonManagedMethod = customOAuthMethod ?? alternateApiKeyMethod;
+  const activeMethodKey = connectionMethodKey || requestedMethodKey;
+  const selectedCustomOAuth = Boolean(customOAuthMethod && activeMethodKey === customOAuthMethod.key);
+  const selectedAlternateNonManaged = Boolean(
+    fallbackNonManagedMethod && activeMethodKey === fallbackNonManagedMethod.key,
+  );
   const selectedRuntimeAuth = Boolean(fullRequestedDefinition?.methods.some(candidate =>
     candidate.transport === "runtime_auth" && candidate.ai
-    && candidate.key === (connectionMethodKey || requestedMethodKey),
+    && candidate.key === activeMethodKey,
   ));
-  const requestedDefinitionUsesManagedConnector = !selectedCustomOAuth && !selectedRuntimeAuth && Boolean(
+  const requestedDefinitionUsesManagedConnector = !selectedCustomOAuth && !selectedAlternateNonManaged && !selectedRuntimeAuth && Boolean(
     fullRequestedDefinition?.methods.some((candidate) =>
       candidate.oauthStrategy === "paperclip_cloud_connector"
       || candidate.oauthStrategy === "paperclip_id_connector"
@@ -3065,9 +3078,11 @@ function StandardConnectionSetupFlow({
               ? `${entry.name} sign-in through Paperclip Cloud isn’t set up on this instance. Ask your instance administrator to finish the Paperclip Cloud settings.`
               : `This instance is connected to Paperclip, but ${entry.name} sign-in is not currently available. Try again shortly or contact your instance administrator.`}
           </p>
-          {customOAuthMethod ? (
-            <Button type="button" variant="link" className="mt-4 h-auto p-0 text-xs" onClick={() => setConnectionMethodKey(customOAuthMethod.key)}>
-              Use your own {entry.name} OAuth app
+          {fallbackNonManagedMethod ? (
+            <Button type="button" variant="link" className="mt-4 h-auto p-0 text-xs" onClick={() => setConnectionMethodKey(fallbackNonManagedMethod.key)}>
+              {customOAuthMethod
+                ? `Use your own ${entry.name} OAuth app`
+                : fallbackNonManagedMethod.label ?? `Use a ${entry.name} API key`}
             </Button>
           ) : null}
           <div className="mt-6 flex items-center justify-between gap-3">
@@ -3102,9 +3117,11 @@ function StandardConnectionSetupFlow({
               </div>
             </div>
 
-            {customOAuthMethod ? (
-              <Button type="button" variant="link" className="mt-4 h-auto p-0 text-xs" onClick={() => setConnectionMethodKey(customOAuthMethod.key)}>
-                Use your own {entry.name} OAuth app
+            {fallbackNonManagedMethod ? (
+              <Button type="button" variant="link" className="mt-4 h-auto p-0 text-xs" onClick={() => setConnectionMethodKey(fallbackNonManagedMethod.key)}>
+                {customOAuthMethod
+                  ? `Use your own ${entry.name} OAuth app`
+                  : fallbackNonManagedMethod.label ?? `Use a ${entry.name} API key`}
               </Button>
             ) : null}
 

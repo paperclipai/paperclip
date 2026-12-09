@@ -375,6 +375,7 @@ export * from "./google-workspace-connectors.js";
 export * from "./google-sign-in-deployment.js";
 export * from "./github-connectors.js";
 export * from "./asana-connectors.js";
+export * from "./buffer-connectors.js";
 export * from "./linkedin-connectors.js";
 export {
   BLOCKED_MCP_PROVIDERS,

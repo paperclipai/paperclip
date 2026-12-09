@@ -1899,14 +1899,50 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     );
     expect(getAppDefinitionForUrl("https://mcp.buffer.com/mcp")?.slug).toBe("buffer");
     expect(getAppDefinitionForUrl("https://publish.buffer.com/settings/api")?.slug).toBe("buffer");
-    // Buffer's DCR endpoint enforces a redirect-URI allowlist and rejects
-    // non-allowlisted HTTPS origins (such as hosted Paperclip deployments), so
-    // mcp-api-key must be listed first and chosen as the default method.
+    // Buffer's managed Cloud OAuth profile (buffer.mcp) is preferred when
+    // advertised by Paperclip Cloud; when unavailable, mcp-api-key comes next
+    // so hosted deployments avoid Buffer's DCR redirect-URI allowlist.
     expect(buffer!.methods.map((method) => method.key)).toEqual([
+      "managed",
       "mcp-api-key",
       "mcp-oauth",
     ]);
-    expect(getRecommendedConnectionMethod(buffer!.methods)?.key).toBe("mcp-api-key");
+    expect(getRecommendedConnectionMethod(buffer!.methods)?.key).toBe("managed");
+    expect(
+      getRecommendedConnectionMethod(
+        buffer!.methods.filter((method) => method.key !== "managed"),
+      )?.key,
+    ).toBe("mcp-api-key");
+
+    const managed = buffer!.methods.find((method) => method.key === "managed");
+    expect(managed).toMatchObject({
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["platform_shared"],
+      oauthStrategy: "paperclip_cloud_connector",
+      connectorProfile: "buffer.mcp",
+      capabilityProfile: {
+        key: "write",
+        label: "Read, draft, and schedule",
+      },
+      defaults: {
+        serverUrl: "https://mcp.buffer.com/mcp",
+        scopesHint: [
+          "account:read",
+          "posts:read",
+          "posts:write",
+          "ideas:read",
+          "ideas:write",
+          "offline_access",
+        ],
+      },
+      riskTier: "S4",
+    });
+    expect(managed!.defaults?.scopesHint).not.toContain("insights:read");
+    expect(recommendedDefaultsForApp(buffer!, "managed")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: [],
+    });
 
     const oauth = buffer!.methods.find((method) => method.key === "mcp-oauth");
     expect(oauth).toMatchObject({
