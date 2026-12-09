@@ -52,6 +52,20 @@ import {
 } from "@paperclipai/shared";
 import { aiConnectionService } from "./ai-connections.js";
 import type { PreparedCloudTrialFastResponse } from "./cloud-trial-proxy.js";
+import { isCloudManagedInstance, type CloudInstanceEnv } from "./cloud-instance.js";
+import {
+  CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
+  getDefaultCloudFastResponseKeyStore,
+  type CloudFastResponseKeyStore,
+  type PreparedCloudSponsoredFastResponse,
+} from "./cloud-fast-response-key-store.js";
+import { logger } from "../middleware/logger.js";
+import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
+import { firstTurnClaimedCommentIds } from "./native-runtime/first-turn-queued-input.js";
+
+function isCloudSponsoredProvider(provider: string | null | undefined): boolean {
+  return provider === CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER;
+}
 
 async function getCloudTrialController() {
   const { getDefaultCloudTrialInferenceController } = await import("./cloud-trial-inference.js");
@@ -110,6 +124,31 @@ export type FastResponseExternalAuthorization = (
   request: Request,
 ) => Promise<FastResponsePromptInput>;
 
+function runClaimsComment(
+  run: {
+    id: string;
+    status?: string | null;
+    context: Record<string, unknown> | null | undefined;
+  },
+  commentId: string,
+): boolean {
+  const wakeCommentId =
+    typeof run.context?.wakeCommentId === "string"
+      ? run.context.wakeCommentId
+      : typeof run.context?.commentId === "string"
+        ? run.context.commentId
+        : null;
+  return (
+    wakeCommentId === commentId ||
+    queuedCommentIdsFromRunContext(run.context).includes(commentId) ||
+    firstTurnClaimedCommentIds({
+      id: run.id,
+      status: run.status,
+      contextSnapshot: run.context,
+    }).has(commentId)
+  );
+}
+
 /** A run created for this turn is not older work that this turn is waiting on. */
 export async function fastResponseTurnQueued(
   db: Db,
@@ -121,6 +160,7 @@ export async function fastResponseTurnQueued(
   if (!request.agentId) return false;
   const runs = await db
     .select({
+      id: heartbeatRuns.id,
       status: heartbeatRuns.status,
       createdAt: heartbeatRuns.createdAt,
       context: heartbeatRuns.contextSnapshot,
@@ -134,16 +174,96 @@ export async function fastResponseTurnQueued(
       ),
     );
   return runs.some((run) => {
-    const sourceCommentId =
-      run.context?.wakeCommentId ?? run.context?.commentId;
     const ownsTurn =
       run.context?.issueId === request.issueId &&
       (request.sourceCommentId
-        ? sourceCommentId === request.sourceCommentId
+        ? runClaimsComment(run, request.sourceCommentId)
         : run.createdAt >= request.acceptedAt);
     return (
       run.status === "queued" ||
       (!ownsTurn && run.createdAt < request.acceptedAt)
+    );
+  });
+}
+
+/**
+ * Web-UI follow-up comments (`!endpointId && agentId && sourceCommentId`)
+ * submitted while another run is already running (or queued earlier) on the
+ * same issue go into the bottom queued-message tray rather than starting
+ * immediately. Suppress their fast responses so they neither inject premature
+ * acknowledgements into an active turn nor leave orphaned receipts if edited
+ * or discarded in the tray. Board chat (`agentId == null`) streams without a
+ * heartbeat run and stays exempt.
+ */
+async function isQueuedBehindActiveIssueRun(
+  db: Db,
+  request: Pick<
+    FastResponseSource,
+    "companyId" | "issueId" | "agentId" | "sourceCommentId" | "endpointId" | "acceptedAt"
+  >,
+  knownExecutionRunId?: string | null,
+): Promise<boolean> {
+  if (
+    !request.issueId ||
+    !request.agentId ||
+    !request.sourceCommentId ||
+    request.endpointId
+  ) {
+    return false;
+  }
+  const executionRunId =
+    knownExecutionRunId !== undefined
+      ? knownExecutionRunId
+      : (
+          await db
+            .select({ executionRunId: issues.executionRunId })
+            .from(issues)
+            .where(
+              and(
+                eq(issues.companyId, request.companyId),
+                eq(issues.id, request.issueId),
+              ),
+            )
+            .limit(1)
+        )[0]?.executionRunId ?? null;
+  const issueMatch = executionRunId
+    ? or(
+        eq(heartbeatRuns.id, executionRunId),
+        and(
+          eq(heartbeatRuns.agentId, request.agentId),
+          or(
+            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${request.issueId}`,
+            sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${request.issueId}`,
+          ),
+        ),
+      )
+    : and(
+        eq(heartbeatRuns.agentId, request.agentId),
+        or(
+          sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${request.issueId}`,
+          sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${request.issueId}`,
+        ),
+      );
+  const runs = await db
+    .select({
+      id: heartbeatRuns.id,
+      status: heartbeatRuns.status,
+      createdAt: heartbeatRuns.createdAt,
+      context: heartbeatRuns.contextSnapshot,
+    })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, request.companyId),
+        inArray(heartbeatRuns.status, ["running", "queued"]),
+        issueMatch,
+      ),
+    );
+  return runs.some((run) => {
+    if (runClaimsComment(run, request.sourceCommentId!)) return false;
+    return (
+      run.status === "running" ||
+      (run.status === "queued" && run.createdAt < request.acceptedAt)
     );
   });
 }
@@ -171,65 +291,112 @@ export async function supersedeFastResponse(
     );
 }
 
-/** Called only at an authenticated, accepted human-turn boundary, on its transaction. */
-export async function enqueueFastResponse(tx: Db, source: FastResponseSource) {
-  if (!source.issueId || (!source.agentId && !source.sourceKey.startsWith("board:")))
-    return;
-  const experimentalEnabled = (await instanceSettingsService(tx).getExperimental()).enableFastResponses;
-  const [config] = await tx
-    .select({ enabled: companyFastResponses.enabled })
-    .from(companyFastResponses)
-    .where(eq(companyFastResponses.companyId, source.companyId));
-  if (config) {
-    if (!experimentalEnabled || !config.enabled) return;
-  } else {
-    if (
-      source.sponsored ||
-      !(await (await getCloudTrialController()).isCloudTrialFastResponseEligible(
-        tx,
-        source.companyId,
-      ))
-    ) {
+/** Called only at an authenticated, accepted human-turn boundary, on its transaction. Never throws. */
+export async function enqueueFastResponse(
+  tx: Db,
+  source: FastResponseSource,
+  options: {
+    env?: CloudInstanceEnv;
+    cloudFastResponseKeyStore?: CloudFastResponseKeyStore;
+  } = {},
+) {
+  try {
+    if (!source.issueId || (!source.agentId && !source.sourceKey.startsWith("board:")))
       return;
-    }
-  }
-  const [comment] = source.sourceCommentId
-    ? await tx
-        .select()
-        .from(issueComments)
-        .where(
-          and(
-            eq(issueComments.companyId, source.companyId),
-            eq(issueComments.id, source.sourceCommentId),
+    const env = options.env ?? process.env;
+    const keyStore =
+      options.cloudFastResponseKeyStore ?? getDefaultCloudFastResponseKeyStore();
+    const run = async (dbTx: Db) => {
+      const experimentalEnabled = (await instanceSettingsService(dbTx).getExperimental()).enableFastResponses;
+      const cloudSponsored = isCloudManagedInstance(env) && experimentalEnabled;
+      if (cloudSponsored) {
+        if (keyStore.isInCooldown()) return;
+        if (source.sponsored && (source.responsibleUserId || !source.endpointId)) return;
+      } else {
+        const [config] = await dbTx
+          .select({ enabled: companyFastResponses.enabled })
+          .from(companyFastResponses)
+          .where(eq(companyFastResponses.companyId, source.companyId));
+        if (config) {
+          if (!experimentalEnabled || !config.enabled) return;
+        } else {
+          if (
+            source.sponsored ||
+            !(await (await getCloudTrialController()).isCloudTrialFastResponseEligible(
+              dbTx,
+              source.companyId,
+            ))
+          ) {
+            return;
+          }
+        }
+      }
+      const [comment] = source.sourceCommentId
+        ? await dbTx
+            .select()
+            .from(issueComments)
+            .where(
+              and(
+                eq(issueComments.companyId, source.companyId),
+                eq(issueComments.id, source.sourceCommentId),
+              ),
+            )
+        : [];
+      if (
+        comment &&
+        (comment.origin === "fast_response" ||
+          /^\s*\//.test(comment.body) ||
+          comment.deletedAt)
+      )
+        return;
+      if (source.acceptedAt.getTime() + FAST_RESPONSE_DEADLINE_MS <= Date.now())
+        return;
+      if (await isQueuedBehindActiveIssueRun(dbTx, source))
+        return;
+      await notifyDeliveryWork(dbTx, DELIVERY_QUEUES.fastResponse);
+      if (source.endpointId && source.deliveryId) {
+        await notifyChatResponseAvailability(dbTx, {
+          companyId: source.companyId,
+          deliveryId: source.deliveryId,
+        });
+      }
+      await dbTx
+        .insert(fastResponseRequests)
+        .values({
+          ...source,
+          expiresAt: new Date(
+            source.acceptedAt.getTime() + FAST_RESPONSE_DEADLINE_MS,
           ),
-        )
-    : [];
-  if (
-    comment &&
-    (comment.origin === "fast_response" ||
-      /^\s*\//.test(comment.body) ||
-      comment.deletedAt)
-  )
-    return;
-  if (source.acceptedAt.getTime() + FAST_RESPONSE_DEADLINE_MS <= Date.now())
-    return;
-  await notifyDeliveryWork(tx, DELIVERY_QUEUES.fastResponse);
-  if (source.endpointId && source.deliveryId) await notifyChatResponseAvailability(tx, { companyId: source.companyId, deliveryId: source.deliveryId });
-  await tx
-    .insert(fastResponseRequests)
-    .values({
-      ...source,
-      expiresAt: new Date(
-        source.acceptedAt.getTime() + FAST_RESPONSE_DEADLINE_MS,
-      ),
-    })
-    .onConflictDoNothing();
+        })
+        .onConflictDoNothing();
+    };
+    // Isolate any DB hiccup inside a nested savepoint so fast-response
+    // admission can never abort the caller's task/comment/chat transaction.
+    if (typeof tx.transaction === "function") {
+      await tx.transaction((nestedTx) => run(nestedTx as unknown as Db));
+    } else {
+      await run(tx);
+    }
+  } catch (err) {
+    logger.warn(
+      { err, companyId: source.companyId, issueId: source.issueId },
+      "Fast response enqueue failed silently",
+    );
+  }
 }
 
 /** Shared with external transport admission. Caller already checks destination authority. */
-export async function fastResponseSourceCurrent(tx: Db, request: Request) {
+export async function fastResponseSourceCurrent(
+  tx: Db,
+  request: Request,
+  env: CloudInstanceEnv = process.env,
+) {
   const experimentalEnabled = (await instanceSettingsService(tx).getExperimental()).enableFastResponses;
-  if (!experimentalEnabled) {
+  const cloudSponsored = isCloudManagedInstance(env) && experimentalEnabled;
+  if (cloudSponsored) {
+    if (request.connectionId || request.grantId) return false;
+  } else if (!experimentalEnabled) {
+    if (isCloudSponsoredProvider(request.provider)) return false;
     const [config] = await tx
       .select({ companyId: companyFastResponses.companyId })
       .from(companyFastResponses)
@@ -294,6 +461,8 @@ export async function fastResponseSourceCurrent(tx: Db, request: Request) {
       request.issueId,
     )
   )
+    return false;
+  if (await isQueuedBehindActiveIssueRun(tx, request, issue.executionRunId))
     return false;
   const [source] = request.sourceCommentId
     ? await tx
@@ -372,16 +541,53 @@ export function fastResponseService(
       commentId: string,
       text: string,
     ) => Promise<boolean>;
+    cloudFastResponseKeyStore?: CloudFastResponseKeyStore;
+    env?: CloudInstanceEnv;
   } = {},
 ) {
   const providerCall = options.provider ?? runFastResponseProvider;
+  const env = options.env ?? globalThis.process.env;
+  const cloudFastResponseKeyStore =
+    options.cloudFastResponseKeyStore ?? getDefaultCloudFastResponseKeyStore();
   async function settings(companyId: string): Promise<FastResponseSettings> {
-    const [row] = await db
-      .select()
-      .from(companyFastResponses)
-      .where(eq(companyFastResponses.companyId, companyId));
-    if (row) {
-      return { ...row, provider: row.provider as AiProvider };
+    if (isCloudManagedInstance(env)) {
+      const experimentalEnabled = (await instanceSettingsService(db).getExperimental()).enableFastResponses;
+      if (experimentalEnabled) {
+        return {
+          companyId,
+          enabled: true,
+          connectionId: null,
+          grantId: null,
+          provider: "openrouter",
+          model: cloudFastResponseKeyStore.getCachedModel(),
+          allowSponsored: true,
+          managedByCloud: true,
+        };
+      }
+      const [legacyRow] = await db
+        .select({ companyId: companyFastResponses.companyId })
+        .from(companyFastResponses)
+        .where(eq(companyFastResponses.companyId, companyId));
+      if (legacyRow) {
+        return {
+          companyId,
+          enabled: false,
+          connectionId: null,
+          grantId: null,
+          provider: null,
+          model: null,
+          allowSponsored: true,
+          managedByCloud: true,
+        };
+      }
+    } else {
+      const [row] = await db
+        .select()
+        .from(companyFastResponses)
+        .where(eq(companyFastResponses.companyId, companyId));
+      if (row) {
+        return { ...row, provider: row.provider as AiProvider };
+      }
     }
     const cloudTrialController = await getCloudTrialController();
     const cloudTrialEligible = await cloudTrialController.isCloudTrialFastResponseEligible(
@@ -486,60 +692,75 @@ export function fastResponseService(
       | "sponsored"
       | "endpointId"
     > &
-      Partial<Pick<Request, "connectionId" | "grantId" | "model">>,
+      Partial<Pick<Request, "connectionId" | "grantId" | "model" | "provider">>,
     lockConfiguration = false,
   ) {
     const experimentalEnabled = (await instanceSettingsService(tx).getExperimental()).enableFastResponses;
-    const configQuery = tx
-      .select()
-      .from(companyFastResponses)
-      .where(eq(companyFastResponses.companyId, request.companyId));
-    const [config] = await (lockConfiguration ? configQuery.for("share") : configQuery);
-    const usingCloudTrial = !config;
+    const usingCloudSponsored = isCloudManagedInstance(env) && experimentalEnabled;
+    let config: typeof companyFastResponses.$inferSelect | undefined;
+    let usingCloudTrial = false;
     let cloudTrialModel: string | null = null;
-    if (usingCloudTrial) {
+    if (usingCloudSponsored) {
       if (request.connectionId || request.grantId) {
         throw forbidden("configuration_changed");
       }
-      if (request.sponsored) {
+      if (request.sponsored && (request.responsibleUserId || !request.endpointId)) {
         throw forbidden("sponsorship_disabled");
-      }
-      const cloudTrialController = await getCloudTrialController();
-      cloudTrialModel = cloudTrialController.getFastResponseModel();
-      if (request.model && request.model !== cloudTrialModel) {
-        throw forbidden("configuration_changed");
-      }
-      const eligible = await cloudTrialController.isCloudTrialFastResponseEligible(
-        tx,
-        request.companyId,
-        { checkHeldIssues: true, allowRemoteFetch: !lockConfiguration },
-      );
-      if (!eligible) {
-        throw unprocessable("disabled");
       }
     } else {
-      if (
-        !experimentalEnabled ||
-        !config.enabled ||
-        !config.connectionId ||
-        !config.grantId ||
-        !config.model
-      )
+      if (isCloudSponsoredProvider(request.provider)) {
         throw unprocessable("disabled");
-      if (
-        request.connectionId &&
-        (request.connectionId !== config.connectionId ||
-          request.grantId !== config.grantId ||
-          request.model !== config.model)
-      )
-        throw forbidden("configuration_changed");
-      if (
-        request.sponsored &&
-        (!config.allowSponsored ||
-          request.responsibleUserId ||
-          !request.endpointId)
-      )
-        throw forbidden("sponsorship_disabled");
+      }
+      const configQuery = tx
+        .select()
+        .from(companyFastResponses)
+        .where(eq(companyFastResponses.companyId, request.companyId));
+      [config] = await (lockConfiguration ? configQuery.for("share") : configQuery);
+      usingCloudTrial = !config;
+      if (usingCloudTrial) {
+        if (request.connectionId || request.grantId) {
+          throw forbidden("configuration_changed");
+        }
+        if (request.sponsored) {
+          throw forbidden("sponsorship_disabled");
+        }
+        const cloudTrialController = await getCloudTrialController();
+        cloudTrialModel = cloudTrialController.getFastResponseModel();
+        if (request.model && request.model !== cloudTrialModel) {
+          throw forbidden("configuration_changed");
+        }
+        const eligible = await cloudTrialController.isCloudTrialFastResponseEligible(
+          tx,
+          request.companyId,
+          { checkHeldIssues: true, allowRemoteFetch: !lockConfiguration },
+        );
+        if (!eligible) {
+          throw unprocessable("disabled");
+        }
+      } else {
+        if (
+          !experimentalEnabled ||
+          !config!.enabled ||
+          !config!.connectionId ||
+          !config!.grantId ||
+          !config!.model
+        )
+          throw unprocessable("disabled");
+        if (
+          request.connectionId &&
+          (request.connectionId !== config!.connectionId ||
+            request.grantId !== config!.grantId ||
+            request.model !== config!.model)
+        )
+          throw forbidden("configuration_changed");
+        if (
+          request.sponsored &&
+          (!config!.allowSponsored ||
+            request.responsibleUserId ||
+            !request.endpointId)
+        )
+          throw forbidden("sponsorship_disabled");
+      }
     }
     const memberships = request.responsibleUserId
       ? await tx
@@ -602,6 +823,14 @@ export function fastResponseService(
       )
         throw forbidden();
     }
+    if (usingCloudSponsored) {
+      return {
+        mode: "cloud_sponsored" as const,
+        model: request.model ?? cloudFastResponseKeyStore.getCachedModel(),
+        provider: CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
+        issue,
+      };
+    }
     if (usingCloudTrial) {
       return {
         mode: "cloud_trial" as const,
@@ -612,17 +841,17 @@ export function fastResponseService(
     }
     const connection = await aiConnectionService(tx).selectFastResponse({
       companyId: request.companyId,
-      connectionId: config.connectionId!,
-      grantId: config.grantId!,
+      connectionId: config!.connectionId!,
+      grantId: config!.grantId!,
       userId: request.responsibleUserId,
       agentId: request.agentId,
       sponsoredBackground: request.sponsored,
     });
-    return { mode: "connection" as const, config, connection, issue };
+    return { mode: "connection" as const, config: config!, connection, issue };
   }
   async function availability(companyId: string, userId: string) {
     try {
-      await resolve(db, {
+      const resolved = await resolve(db, {
         companyId,
         responsibleUserId: userId,
         issueId: null,
@@ -630,6 +859,12 @@ export function fastResponseService(
         sponsored: false,
         endpointId: null,
       });
+      if (
+        resolved.mode === "cloud_sponsored" &&
+        cloudFastResponseKeyStore.isInCooldown()
+      ) {
+        return { available: false as const, reason: "disabled" };
+      }
       return { available: true as const };
     } catch (error) {
       if (error instanceof Error && error.message === "disabled") {
@@ -639,26 +874,81 @@ export function fastResponseService(
     }
   }
   async function skip(request: Request, reason: string) {
-    await db.transaction(async tx => {
-      if (request.deliveryId) await notifyChatResponseAvailability(tx, { companyId: request.companyId, deliveryId: request.deliveryId });
-      await tx
-        .update(fastResponseRequests)
-        .set({
-          status: "skipped",
-          publicationStatus: "suppressed",
-          errorCode: reason,
-          finishedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(fastResponseRequests.id, request.id),
-            eq(fastResponseRequests.companyId, request.companyId),
-            eq(fastResponseRequests.status, "pending"),
-          ),
-        );
-    });
+    try {
+      await db.transaction(async tx => {
+        if (request.deliveryId) await notifyChatResponseAvailability(tx, { companyId: request.companyId, deliveryId: request.deliveryId });
+        await tx
+          .update(fastResponseRequests)
+          .set({
+            status: "skipped",
+            publicationStatus: "suppressed",
+            errorCode: reason,
+            finishedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(fastResponseRequests.id, request.id),
+              eq(fastResponseRequests.companyId, request.companyId),
+              eq(fastResponseRequests.status, "pending"),
+            ),
+          );
+      });
+    } catch (err) {
+      logger.warn(
+        { err, companyId: request.companyId, requestId: request.id },
+        "Fast response skip failed silently",
+      );
+    }
   }
   async function settle(request: Request, outcome: FastResponseOutcome) {
+    if (isCloudSponsoredProvider(request.provider)) {
+      // Platform-sponsored fast responses never hold customer budget
+      // reservations or record customer cost events.
+      await db.transaction(async (tx) => {
+        const [current] = await tx
+          .select()
+          .from(fastResponseRequests)
+          .where(
+            and(
+              eq(fastResponseRequests.companyId, request.companyId),
+              eq(fastResponseRequests.id, request.id),
+            ),
+          )
+          .for("update");
+        if (!current || current.status !== "running") return;
+        const finishedAt = new Date();
+        if (request.deliveryId) {
+          await notifyChatResponseAvailability(tx as unknown as Db, {
+            companyId: request.companyId,
+            deliveryId: request.deliveryId,
+          });
+        }
+        await tx
+          .update(fastResponseRequests)
+          .set({
+            status: outcome.text ? "succeeded" : "failed",
+            errorCode: outcome.errorCode ?? null,
+            costEventId: null,
+            providerRequestId:
+              outcome.receipt.providerRequestId ?? current.providerRequestId,
+            inputTokens: outcome.receipt.inputTokens ?? current.inputTokens,
+            outputTokens: outcome.receipt.outputTokens ?? current.outputTokens,
+            finishedAt,
+            durationMs: Math.max(
+              0,
+              finishedAt.getTime() - request.acceptedAt.getTime(),
+            ),
+            ...(outcome.text ? {} : { publicationStatus: "suppressed" }),
+          })
+          .where(
+            and(
+              eq(fastResponseRequests.companyId, request.companyId),
+              eq(fastResponseRequests.id, request.id),
+            ),
+          );
+      });
+      return;
+    }
     await withBudgetSpan("budget.accounting.settlement", () => withOperationAccountingTransaction(
       db,
       request.companyId,
@@ -799,6 +1089,7 @@ export function fastResponseService(
       prompt: string,
       metadata: AiConnectionMetadata;
     let cloudTrial: PreparedCloudTrialFastResponse | null = null;
+    let cloudSponsored: PreparedCloudSponsoredFastResponse | null = null;
     let secretId: string | undefined,
       secret: typeof companySecrets.$inferSelect | undefined;
     try {
@@ -888,7 +1179,15 @@ export function fastResponseService(
           agentName: "Assistant",
           message: "Fix the border around the settings panel.",
         });
-      if (selected.mode === "cloud_trial") {
+      if (selected.mode === "cloud_sponsored") {
+        cloudSponsored = await cloudFastResponseKeyStore.prepareFastResponse();
+        if (!cloudSponsored) {
+          await skip(request, "cloud_fast_response_unavailable");
+          return { status: "unavailable", reason: "cloud_fast_response_unavailable" };
+        }
+        credential = cloudSponsored.credential;
+        metadata = cloudSponsored.metadata;
+      } else if (selected.mode === "cloud_trial") {
         cloudTrial = await (await getCloudTrialController()).prepareCloudTrialFastResponse(
           db,
           {
@@ -937,84 +1236,85 @@ export function fastResponseService(
     }
     let admitted: Request | null = null;
     try {
-      admitted = await withOperationAccountingTransaction(
-        db,
-        request.companyId,
-        async (tx) => {
-          if (request.expiresAt.getTime() <= Date.now() || signal?.aborted)
+      const runAdmission = async (tx: Db): Promise<Request | null> => {
+        if (request.expiresAt.getTime() <= Date.now() || signal?.aborted)
+          return null;
+        const [company] = await tx.select({ status: companies.status }).from(companies)
+          .where(eq(companies.id, request.companyId)).for("share");
+        if (!company || company.status !== "active") return null;
+        if (selected.issue?.projectId) {
+          const [project] = await tx.select({ id: projects.id }).from(projects).where(and(
+            eq(projects.companyId, request.companyId), eq(projects.id, selected.issue.projectId),
+          )).for("share");
+          if (!project) return null;
+        }
+        const current = await resolve(tx, request, true);
+        if (current.issue?.projectId !== selected.issue?.projectId) return null;
+        if (selected.mode === "connection") {
+          if (
+            current.mode !== "connection" ||
+            current.config.updatedAt.getTime() !==
+              selected.config.updatedAt.getTime() ||
+            current.config.connectionId !== selected.config.connectionId ||
+            current.config.grantId !== selected.config.grantId ||
+            current.config.model !== selected.config.model ||
+            current.connection.grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")?.secretId !== secretId ||
+            current.connection.connection.updatedAt.getTime() !==
+              selected.connection.connection.updatedAt.getTime() ||
+            current.connection.grant.updatedAt.getTime() !==
+              selected.connection.grant.updatedAt.getTime()
+          )
             return null;
-          const [company] = await tx.select({ status: companies.status }).from(companies)
-            .where(eq(companies.id, request.companyId)).for("share");
-          if (!company || company.status !== "active") return null;
-          if (selected.issue?.projectId) {
-            const [project] = await tx.select({ id: projects.id }).from(projects).where(and(
-              eq(projects.companyId, request.companyId), eq(projects.id, selected.issue.projectId),
-            )).for("share");
-            if (!project) return null;
-          }
-          const current = await resolve(tx, request, true);
-          if (current.issue?.projectId !== selected.issue?.projectId) return null;
-          if (selected.mode === "connection") {
+          if (secretId) {
+            const [now] = await tx
+              .select()
+              .from(companySecrets)
+              .where(eq(companySecrets.id, secretId))
+              .for("share");
             if (
-              current.mode !== "connection" ||
-              current.config.updatedAt.getTime() !==
-                selected.config.updatedAt.getTime() ||
-              current.config.connectionId !== selected.config.connectionId ||
-              current.config.grantId !== selected.config.grantId ||
-              current.config.model !== selected.config.model ||
-              current.connection.grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")?.secretId !== secretId ||
-              current.connection.connection.updatedAt.getTime() !==
-                selected.connection.connection.updatedAt.getTime() ||
-              current.connection.grant.updatedAt.getTime() !==
-                selected.connection.grant.updatedAt.getTime()
+              !now ||
+              now.status !== "active" ||
+              now.latestVersion !== secret?.latestVersion
             )
               return null;
-            if (secretId) {
-              const [now] = await tx
-                .select()
-                .from(companySecrets)
-                .where(eq(companySecrets.id, secretId))
-                .for("share");
-              if (
-                !now ||
-                now.status !== "active" ||
-                now.latestVersion !== secret?.latestVersion
-              )
-                return null;
-            }
-          } else if (
-            current.mode !== "cloud_trial" ||
-            current.model !== cloudTrial?.model
-          ) {
-            return null;
           }
-          if (
-            request.issueId &&
-            !(await fastResponseSourceCurrent(tx, request))
-          )
-            return null;
-          if (request.endpointId) await options.authorizeExternal!(tx, request);
-          const [agent] = request.agentId
-            ? await tx
-                .select()
-                .from(agents)
-                .where(
-                  and(
-                    eq(agents.id, request.agentId),
-                    eq(agents.companyId, request.companyId),
-                  ),
-                ).for("share")
-            : [];
-          if (
-            company?.status !== "active" ||
-            (request.agentId &&
-              (!agent || ["paused", "terminated"].includes(agent.status)))
-          )
-            return null;
+        } else if (selected.mode === "cloud_sponsored") {
+          if (current.mode !== "cloud_sponsored") return null;
+        } else if (
+          current.mode !== "cloud_trial" ||
+          current.model !== cloudTrial?.model
+        ) {
+          return null;
+        }
+        if (
+          request.issueId &&
+          !(await fastResponseSourceCurrent(tx, request, env))
+        )
+          return null;
+        if (request.endpointId) await options.authorizeExternal!(tx, request);
+        const [agent] = request.agentId
+          ? await tx
+              .select()
+              .from(agents)
+              .where(
+                and(
+                  eq(agents.id, request.agentId),
+                  eq(agents.companyId, request.companyId),
+                ),
+              ).for("share")
+          : [];
+        if (
+          company?.status !== "active" ||
+          (request.agentId &&
+            (!agent || ["paused", "terminated"].includes(agent.status)))
+        )
+          return null;
+        let amount = 0n;
+        if (current.mode !== "cloud_sponsored") {
           const { block, policies, observations } = await budgetServiceInTransaction(tx, []).evaluateAdmission(
             request.companyId, request.agentId, { projectId: current.issue?.projectId });
           if (block) return null;
-          const amount = policies.reduce((max, p) => {
+          amount = policies.reduce((max, p) => {
             const n = centsToUnits(p.reservationCents);
             return n > max ? n : max;
           }, 0n);
@@ -1026,32 +1326,39 @@ export function fastResponseService(
             )
               return null;
           }
-          const [claimed] = await tx
-            .update(fastResponseRequests)
-            .set({
-              status: "running",
-              startedAt: new Date(),
-              connectionId: current.mode === "connection" ? current.config.connectionId : null,
-              grantId: current.mode === "connection" ? current.config.grantId : null,
-              model: current.mode === "connection" ? current.config.model : current.model,
-              provider:
-                current.mode === "connection"
-                  ? aiConnectionCatalogSlug(
-                      current.connection.provider,
-                      metadata.routing,
-                    )
-                  : current.provider,
-              projectId: current.issue?.projectId ?? null,
-            })
-            .where(
-              and(
-                eq(fastResponseRequests.id, request.id),
-                eq(fastResponseRequests.companyId, request.companyId),
-                eq(fastResponseRequests.status, "pending"),
-              ),
-            )
-            .returning();
-          if (!claimed) return null;
+        }
+        const [claimed] = await tx
+          .update(fastResponseRequests)
+          .set({
+            status: "running",
+            startedAt: new Date(),
+            connectionId: current.mode === "connection" ? current.config.connectionId : null,
+            grantId: current.mode === "connection" ? current.config.grantId : null,
+            model:
+              current.mode === "connection"
+                ? current.config.model
+                : current.mode === "cloud_sponsored"
+                  ? cloudSponsored!.model
+                  : current.model,
+            provider:
+              current.mode === "connection"
+                ? aiConnectionCatalogSlug(
+                    current.connection.provider,
+                    metadata.routing,
+                  )
+                : current.provider,
+            projectId: current.issue?.projectId ?? null,
+          })
+          .where(
+            and(
+              eq(fastResponseRequests.id, request.id),
+              eq(fastResponseRequests.companyId, request.companyId),
+              eq(fastResponseRequests.status, "pending"),
+            ),
+          )
+          .returning();
+        if (!claimed) return null;
+        if (current.mode !== "cloud_sponsored") {
           await tx.insert(budgetReservations).values({
             companyId: request.companyId,
             fastResponseRequestId: request.id,
@@ -1061,9 +1368,17 @@ export function fastResponseService(
             providerStartedAt: claimed.startedAt,
           });
           await queueBudgetEvaluation(tx, { companyId: request.companyId, agentId: request.agentId, projectId: current.issue?.projectId });
-          return claimed;
-        },
-      );
+        }
+        return claimed;
+      };
+      admitted =
+        selected.mode === "cloud_sponsored"
+          ? await db.transaction((tx) => runAdmission(tx as unknown as Db))
+          : await withOperationAccountingTransaction(
+              db,
+              request.companyId,
+              runAdmission,
+            );
     } catch {
       /* An optional receipt must never fail the accepted turn. */
     }
@@ -1083,9 +1398,11 @@ export function fastResponseService(
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     };
     try {
-      outcome = cloudTrial
-        ? await providerCall(providerInput, { fetch: cloudTrial.fetch })
-        : await providerCall(providerInput);
+      outcome = cloudSponsored
+        ? await providerCall(providerInput, { fetch: cloudSponsored.fetch })
+        : cloudTrial
+          ? await providerCall(providerInput, { fetch: cloudTrial.fetch })
+          : await providerCall(providerInput);
     } catch {
       outcome = {
         errorCode: "provider_failed",
@@ -1102,7 +1419,7 @@ export function fastResponseService(
       try {
         const publications: ActivityPublication[] = [];
         await db.transaction(async (tx) => {
-          if (!(await fastResponseSourceCurrent(tx as unknown as Db, request)))
+          if (!(await fastResponseSourceCurrent(tx as unknown as Db, admitted!, env)))
             return;
           await resolve(tx as unknown as Db, admitted!);
           if (request.endpointId)
@@ -1194,17 +1511,24 @@ export function fastResponseService(
         /* Never substitute an unsafe or obsolete acknowledgement. */
       }
     }
-    await settle(admitted, outcome);
-    await db
-      .update(fastResponseRequests)
-      .set({ publicationStatus: request.issueId ? "suppressed" : "test" })
-      .where(
-        and(
-          eq(fastResponseRequests.id, request.id),
-          eq(fastResponseRequests.companyId, request.companyId),
-          isNull(fastResponseRequests.commentId),
-        ),
+    try {
+      await settle(admitted, outcome);
+      await db
+        .update(fastResponseRequests)
+        .set({ publicationStatus: request.issueId ? "suppressed" : "test" })
+        .where(
+          and(
+            eq(fastResponseRequests.id, request.id),
+            eq(fastResponseRequests.companyId, request.companyId),
+            isNull(fastResponseRequests.commentId),
+          ),
+        );
+    } catch (err) {
+      logger.warn(
+        { err, companyId: request.companyId, requestId: request.id },
+        "Fast response settlement failed silently",
       );
+    }
     return outcome.text
       ? {
           status: "succeeded",
@@ -1244,11 +1568,19 @@ export function fastResponseService(
         ),
       )
       .limit(50);
-    for (const row of stale)
-      await settle(row, {
-        errorCode: "interrupted",
-        receipt: fastResponseReceipt(),
-      });
+    for (const row of stale) {
+      try {
+        await settle(row, {
+          errorCode: "interrupted",
+          receipt: fastResponseReceipt(),
+        });
+      } catch (err) {
+        logger.warn(
+          { err, companyId: row.companyId, requestId: row.id },
+          "Fast response stale settlement failed silently",
+        );
+      }
+    }
     await db
       .update(fastResponseRequests)
       .set({
@@ -1402,9 +1734,11 @@ export function fastResponseService(
             status: r.status,
             connectionName:
               connectionName ??
-              (!r.connectionId && r.provider === "openrouter"
-                ? "Paperclip Starter Inference"
-                : null),
+              (!r.connectionId && r.provider === CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER
+                ? "Paperclip Cloud"
+                : !r.connectionId && r.provider === "openrouter"
+                  ? "Paperclip Starter Inference"
+                  : null),
             publicationStatus: publicationState ?? r.publicationStatus,
             errorCode: r.errorCode,
             startedAt: r.acceptedAt.toISOString(),

@@ -1,4 +1,4 @@
-import type { IssueCommentMetadata, IssueCommentPresentation } from "@paperclipai/shared";
+import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
@@ -83,6 +83,8 @@ const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string
   remote_workspace_restore_failed: { title: "Saved workspace could not be restored", nextAction: REMOTE_WORKSPACE_RESTORE_NEXT_ACTION },
   plugin_worker_unavailable: { title: "Environment plugin was not running", nextAction: "The plugin that starts this agent's sandbox was not running, so no agent work started. Press Retry once it is running again." },
   workspace_storage_pending: { title: "Project storage was still being prepared", nextAction: "The project's workspace storage was not ready yet, so no agent work started. Press Retry once the project's storage is ready." },
+  workspace_storage_incomplete: { title: "Workspace storage operation did not finish", nextAction: "Preparing the task's workspace storage did not finish, so no agent work started. Press Retry to try the same workspace again." },
+  workspace_runtime_updating: { title: "Agent computer was still updating", nextAction: "The agent computer was applying an update and did not accept new work, so no agent work started. Paperclip waited up to an hour for the update. Press Retry once the computer has finished updating." },
   environment_provider_unavailable: { title: "Environment provider was temporarily unavailable", nextAction: "Paperclip kept retrying automatically for 30 minutes, but the provider was still unavailable. No agent work started. Retry the task once the provider is available." },
   reusable_sandbox_resume_failed: { title: "Saved sandbox could not be resumed", nextAction: "The sandbox service did not start the saved sandbox in time. "
     + "The saved sandbox and its files were kept, and no agent work started. Paperclip tries again automatically." },
@@ -183,6 +185,42 @@ export const DOT_CONFIGURATION_INCOMPLETE_REASONS = new Set([
   "dot_disabled",
   "dot_config_invalid",
 ]);
+
+/** Recognize an old dangling company secret without echoing run diagnostics. */
+export function describeUnavailableCompanySecret(configuration: unknown) {
+  if (!configuration || typeof configuration !== "object" ||
+      !("reason" in configuration) || configuration.reason !== "secret_binding_missing" ||
+      !("missingBindings" in configuration) || !Array.isArray(configuration.missingBindings)) return null;
+
+  const settings = new Set<string>();
+  let hasAdapterSetting = false;
+  let hasOtherMissingBindings = false;
+  for (const binding of configuration.missingBindings) {
+    if (binding?.bindingType !== "secret_ref" || binding.secretName !== null ||
+        typeof binding.envKey !== "string" || binding.envKey.length > 128 || !ENV_VAR_NAME_RE.test(binding.envKey)) {
+      hasOtherMissingBindings = true;
+      continue;
+    }
+    const scope = binding.consumerType;
+    if (!["agent", "project", "environment", "routine"].includes(scope)) {
+      hasOtherMissingBindings = true;
+      continue;
+    }
+    const adapterSetting = scope === "agent" && binding.configPath === binding.envKey;
+    hasAdapterSetting ||= adapterSetting;
+    settings.add(`${binding.envKey} (${adapterSetting ? "agent adapter configuration" : `${scope} environment variables`})`);
+  }
+  if (!settings.size) return null;
+  const names = [...settings].slice(0, 5).join(", ");
+  const more = settings.size > 5 ? ` and ${settings.size - 5} more` : "";
+  const setting = hasAdapterSetting ? "setting" : "environment variable";
+  const otherMissing = hasOtherMissingBindings ? " The run also reported other missing secret bindings." : "";
+  const otherRepairs = hasOtherMissingBindings ? " Fix the other missing bindings shown in the run details." : "";
+  return {
+    body: `The agent could not start because these settings reference an unavailable secret — ${names}${more}.${otherMissing}`,
+    nextAction: `Remove the affected ${setting} or replace its secret in the listed settings.${otherRepairs} Then press Retry.`,
+  };
+}
 
 export function buildConfigurationIncompleteRecoveryNoticeSeed(
   configurationIncomplete?: Record<string, unknown> | null,
@@ -314,6 +352,10 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
       title: "Configuration incomplete",
       tone: "danger",
     };
+  }
+  const unavailableSecret = describeUnavailableCompanySecret(configurationIncomplete);
+  if (unavailableSecret) {
+    return { ...unavailableSecret, title: "Configuration incomplete", tone: "danger" };
   }
   return {
     body:

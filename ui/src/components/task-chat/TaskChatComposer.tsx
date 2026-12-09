@@ -1,6 +1,7 @@
 import { createUuid } from "@/lib/uuid";
 import { useCurrentAccountGuard } from "@/hooks/useAccountBoundMutation";
 import { ComposerFileDropTarget } from "./ComposerFileDropTarget";
+import { ComposerStopButton } from "./ComposerStopButton";
 import { AgentAvatar } from "../AgentAvatar";
 import {
   useEffect,
@@ -18,6 +19,7 @@ import { cn } from "@/lib/utils";
 import { taskChatComposerSurfaceClasses } from "./composer-surface";
 import { useComposerStop } from "@/hooks/useComposerStop";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
+import { isSelectionInsideList } from "@/lib/list-editing";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import {
   DRAFT_DEBOUNCE_MS,
@@ -45,6 +47,7 @@ import {
   RotateCw,
   Square,
   ChevronDown,
+  ChevronUp,
   CircleHelp,
   Loader2,
   X,
@@ -66,7 +69,7 @@ import {
   type MarkdownEditorRef,
 } from "@/components/MarkdownEditor";
 import { nextWorkMode } from "@/lib/work-mode-meta";
-import { trackRecentAssignee, trackRecentAssigneeUser } from "@/lib/recent-assignees";
+import { trackRecentAssigneeSelection } from "@/lib/recent-assignees";
 import {
   InlineEntitySelector,
   type InlineEntityOption,
@@ -398,6 +401,7 @@ export function TaskChatComposer({
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [takeoverError, setTakeoverError] = useState<string | null>(null);
   const [takeoverHeaderClaimed, setTakeoverHeaderClaimed] = useState(false);
+  const [takeoverCollapsed, setTakeoverCollapsed] = useState(false);
   const [takeoverHeaderSlot, setTakeoverHeaderSlot] =
     useState<HTMLElement | null>(null);
   const [takeoverControlsSlot, setTakeoverControlsSlot] =
@@ -497,6 +501,7 @@ export function TaskChatComposer({
   useEffect(() => {
     setTakeoverBusy(false);
     setTakeoverError(null);
+    setTakeoverCollapsed(false);
   }, [takeover?.id]);
 
   useEffect(() => {
@@ -663,11 +668,6 @@ export function TaskChatComposer({
   };
 
   function updatePendingAssignee(value: string | null) {
-    if (!creation && value && companyId) {
-      const selection = parseAssigneeValue(value);
-      if (selection?.assigneeAgentId) trackRecentAssignee(selection.assigneeAgentId, companyId);
-      if (selection?.assigneeUserId) trackRecentAssigneeUser(selection.assigneeUserId, companyId);
-    }
     setPendingAssignee(value);
     onPendingAssigneeChange?.(value);
   }
@@ -857,12 +857,17 @@ export function TaskChatComposer({
   // Sending mid-upload would silently drop the pending file from the comment;
   // sending past a failed chip would discard the file the user selected and
   // clear its error state, so both hold submission until resolved or removed.
-  const showStop =
+  const canShowStop =
     !queuedEdit &&
-    !submitting &&
-    body.trim().length === 0 &&
-    attachments.length === 0 &&
     Boolean(onStop || stopControl.stopping);
+  const hasDraftContent =
+    body.trim().length > 0 || attachments.length > 0;
+  const showStop =
+    canShowStop &&
+    !submitting &&
+    !hasDraftContent;
+  const showSecondaryStop =
+    canShowStop && !showStop;
   const uploadPending = attachments.some((item) => item.status === "uploading");
   const uploadFailed = attachments.some((item) => item.status === "error");
   const takeoverVisible = Boolean(takeover && !pause);
@@ -1338,14 +1343,16 @@ export function TaskChatComposer({
           <div
             className={cn(
               "flex min-w-0 items-center gap-2",
-              takeover.hideLabel && takeover.pendingCount === 1
-                ? "absolute right-0 top-0 z-10"
-                : "mb-3",
+              takeoverCollapsed
+                ? null
+                : takeover.hideLabel && takeover.pendingCount === 1
+                  ? "absolute right-0 top-0 z-10"
+                  : "mb-3",
             )}
             data-testid="task-chat-composer-takeover-header"
           >
             <div className="min-w-0 flex-1">
-              {!takeoverHeaderClaimed && !takeover.hideLabel ? (
+              {!takeoverHeaderClaimed && (takeoverCollapsed || !takeover.hideLabel) ? (
                 <strong className="block truncate text-sm font-medium text-foreground">
                   {takeover.label}
                 </strong>
@@ -1362,14 +1369,20 @@ export function TaskChatComposer({
                   {takeover.pendingCount} pending
                 </Button>
               ) : null}
-              <div ref={setTakeoverControlsSlot} className="flex shrink-0 items-center" data-testid="task-chat-composer-takeover-controls-slot" />
+              <div ref={setTakeoverControlsSlot} className={cn("flex shrink-0 items-center", takeoverCollapsed && "hidden")} data-testid="task-chat-composer-takeover-controls-slot" />
+              <Button type="button" size="icon-xs" variant="ghost" className="text-muted-foreground hover:text-foreground"
+                aria-label={takeoverCollapsed ? `Expand ${takeover.label}` : `Collapse ${takeover.label}`}
+                aria-expanded={!takeoverCollapsed}
+                onClick={() => setTakeoverCollapsed(collapsed => !collapsed)}>
+                {takeoverCollapsed ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}
+              </Button>
               <Button type="button" size="icon-xs" variant="ghost" className="text-muted-foreground hover:text-foreground"
                 aria-label={`Dismiss ${takeover.label}`} disabled={takeoverBusy} onClick={takeover.onDismiss}>
                 <X aria-hidden />
               </Button>
             </div>
           </div>
-          <div className={takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1"}
+          <div className={cn(takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1", takeoverCollapsed && "hidden")}
             data-testid="task-chat-composer-takeover-body">
             <TaskChatComposerTakeoverActionsContext.Provider
               value={{
@@ -1383,8 +1396,8 @@ export function TaskChatComposer({
               {takeover.content}
             </TaskChatComposerTakeoverActionsContext.Provider>
           </div>
-          {takeoverError ? <p className="mt-2 text-sm text-destructive" role="alert">{takeoverError}</p> : null}
-          {!takeover.inlineSkip && !takeover.hideSkip ? (
+          {takeoverError && !takeoverCollapsed ? <p className="mt-2 text-sm text-destructive" role="alert">{takeoverError}</p> : null}
+          {!takeover.inlineSkip && !takeover.hideSkip && !takeoverCollapsed ? (
             <div className="mt-3 flex items-center justify-end gap-2">{takeoverSkipButton}</div>
           ) : null}
         </section>
@@ -1409,9 +1422,12 @@ export function TaskChatComposer({
         // `code` for Cmd+Period.
         if (disabled || queuedEdit) return;
         const isPeriod = e.key === "." || e.code === "Period";
+        const isShiftTab = e.key === "Tab" && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey;
+        // Let Shift+Tab dedent list items when the caret is inside a list;
+        // outside lists it continues to cycle the pending work mode.
         const isModeShortcut =
           (isPeriod && (e.metaKey || e.ctrlKey)) ||
-          (e.key === "Tab" && e.shiftKey);
+          (isShiftTab && !isSelectionInsideList(e.target));
         if (isModeShortcut) {
           e.preventDefault();
           e.stopPropagation();
@@ -1642,6 +1658,7 @@ export function TaskChatComposer({
                 agents={modelAgents}
                 overrides={assigneeAdapterOverrides}
                 settings={runSettings}
+                rememberTaskSettings={Boolean(creation)}
                 onSettingsChange={setRunSettings}
                 onAssigneeChange={updatePendingAssignee}
                 allowAssigneeChange={showAssignee && !conversationMode}
@@ -1666,7 +1683,10 @@ export function TaskChatComposer({
                 noneLabel="No assignee"
                 searchPlaceholder="Search assignees…"
                 emptyMessage="No matches."
-                onChange={updatePendingAssignee}
+                onChange={(value) => {
+                  if (value && companyId) trackRecentAssigneeSelection(value, companyId);
+                  updatePendingAssignee(value);
+                }}
                 disabled={disabled}
                 triggerTestId="task-chat-composer-assignee"
                 className="h-8 gap-1.5 border-0 bg-transparent px-2.5 text-xs shadow-none hover:bg-accent focus-visible:bg-accent focus-visible:ring-0"
@@ -1714,6 +1734,15 @@ export function TaskChatComposer({
               >
                 Cancel
               </button>
+            ) : null}
+            {showSecondaryStop ? (
+              <ComposerStopButton
+                stopping={stopControl.stopping}
+                disabled={disabled}
+                onStop={() => void stopControl.stop()}
+                variant="secondary"
+                testId="task-chat-composer-stop"
+              />
             ) : null}
             <button
               type="button"

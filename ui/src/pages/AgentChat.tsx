@@ -7,6 +7,7 @@ import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useCompany } from "@/context/CompanyContext";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { recordAgentChatVisit } from "@/lib/recent-agent-chats";
+import { startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation, useParams } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
@@ -44,20 +45,77 @@ export function AgentChat() {
       && !rosterAgent && isUuidLike(agentRef),
   });
   const agent = rosterAgent ?? (historyAgent.data?.companyId === selectedCompanyId ? historyAgent.data : undefined);
+  // Start resolving the chat by route ref immediately in parallel with the
+  // agent roster and session reads so cold opens avoid a serial waterfall.
+  // Seed the canonical detail cache entry instead of keeping a second live
+  // useQuery source that could diverge on invalidation.
+  useEffect(() => {
+    if (!enabled || !selectedCompanyId || !agentRef || (agent && session.isFetched)) return;
+    let cancelled = false;
+    const byRefKey = queryKeys.agentChats.byRef(selectedCompanyId, agentRef);
+    void client
+      .fetchQuery({
+        queryKey: byRefKey,
+        queryFn: () => agentChatsApi.get(selectedCompanyId, agentRef),
+        staleTime: 0,
+        gcTime: 0,
+      })
+      .then((prefetched) => {
+        if (cancelled || !prefetched || prefetched.companyId !== selectedCompanyId) return;
+        if (prefetched.id) {
+          startIssueChatBootstrap(client, selectedCompanyId, prefetched.id, [
+            prefetched.id,
+            prefetched.identifier,
+          ]);
+        }
+        if (prefetched.conversationAgentId) {
+          const detailKey = queryKeys.agentChats.detail(
+            selectedCompanyId,
+            prefetched.conversationUserId ?? null,
+            prefetched.conversationAgentId,
+          );
+          if (client.getQueryState(detailKey)?.data === undefined) {
+            client.setQueryData<Issue | null>(detailKey, prefetched);
+          }
+        }
+      })
+      .catch(() => {
+        // Ignore speculative prefetch errors; the canonical chat query handles
+        // error rendering and retries once agent + session settle.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled, selectedCompanyId, agentRef, agent, session.isFetched, client]);
   const chatKey = queryKeys.agentChats.detail(selectedCompanyId, userId, agent?.id);
   const chat = useQuery({
     queryKey: chatKey,
     queryFn: () => agentChatsApi.get(selectedCompanyId!, agent!.id),
-    initialData: () => enabled && agent && session.isSuccess
-      ? client.getQueryData<Issue[]>(queryKeys.agentChats.list(selectedCompanyId, userId))
-        ?.find(issue => issue.companyId === selectedCompanyId && issue.conversationAgentId === agent?.id)
-      : undefined,
+    initialData: () => {
+      if (!enabled || !agent || !session.isSuccess) return undefined;
+      return client.getQueryData<Issue[]>(queryKeys.agentChats.list(selectedCompanyId, userId))
+        ?.find(issue => issue.companyId === selectedCompanyId && issue.conversationAgentId === agent?.id);
+    },
     initialDataUpdatedAt: () => {
-      const state = client.getQueryState(queryKeys.agentChats.list(selectedCompanyId, userId));
-      return state?.isInvalidated ? 0 : state?.dataUpdatedAt;
+      const listState = client.getQueryState(queryKeys.agentChats.list(selectedCompanyId, userId));
+      return listState?.isInvalidated ? 0 : listState?.dataUpdatedAt;
     },
     enabled: enabled && !!agent && session.isFetched,
   });
+  // As soon as the conversation issue id is known, start the single
+  // chat-bootstrap request so TaskDetailSurface's first-frame reads share it
+  // instead of fanning out individually.
+  if (
+    enabled &&
+    selectedCompanyId &&
+    chat.data?.id &&
+    chat.data.companyId === selectedCompanyId
+  ) {
+    startIssueChatBootstrap(client, selectedCompanyId, chat.data.id, [
+      chat.data.id,
+      chat.data.identifier,
+    ]);
+  }
   const sessionView = useQueryView(session);
   const historyView = useQueryView(historyAgent);
   const chatView = useQueryView(chat);

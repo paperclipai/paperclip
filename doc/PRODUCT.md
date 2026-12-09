@@ -52,6 +52,8 @@ recent choices take precedence over the primary; Chat similarly reopens a valid
 recent conversation before falling back to the primary. Opening Chat does not
 start execution. This preference does not change the org chart or permissions.
 
+In the first agent’s welcome chat, choosing **Interview me about my goals** starts a public professional lookup using the signup name and email. The agent asks the person to confirm or correct a plausible match. It asks about daily apps, a concrete goal, and what would make the result useful. The person can continue from their own description when a match is unavailable. They review the proposed task before Paperclip creates it.
+
 ### Agent Execution
 
 New agents, including the first agent hired during onboarding, default to no
@@ -85,6 +87,11 @@ Paperclip supports several ways to run an agent's heartbeat:
 
 Agent runs can use project and execution workspaces, managed runtime services such as preview/dev servers, adapter-specific session state, and HTTP/webhook-style execution. We provide sensible defaults, but the adapter is still the boundary: if a runtime can be invoked, observed, and authorized, Paperclip can coordinate it.
 
+When an assignee changes environments within a Runner plugin, an ordinary follow-up
+on a projectless task can start in the new environment's default task directory.
+Files stay in the previous environment. Explicit workspace selections and saved
+recovery attempts keep their workspace binding.
+
 ### Task Management
 
 Task management is hierarchical. At any moment, every piece of work must trace back to the company's top-level goal through a chain of parent tasks:
@@ -101,6 +108,23 @@ I am researching the Facebook ads Granola uses (current task)
 Tasks have parentage. Every task exists in service of a parent task, all the way up to the company goal. This is what keeps autonomous agents aligned — they can always answer "why am I doing this?"
 
 The current issue model includes stable issue identifiers, parent/sub-issues, blockers, a single assignee, comments, issue documents, attachments and work products, and review/approval handoffs. That structure keeps work inspectable by both the board and agents while still allowing agents to decompose work into smaller tasks.
+
+A native agent that stops for a human decision must save an answerable request
+and cite its receipt in the blocker report. A comment that says “decision needed”
+does not create a question. The request must require a human response and resume
+the work after the answer. Agents can reuse a current request, linked approval,
+or open decision. Muse's first-party task catalog also supports these durable
+human-input requests. Answered, dismissed, expired, and unrelated requests do
+not justify another wait.
+
+Mixed task views show approvals that still need a decision. Resolved approvals
+are available through **Approval status → Resolved (history)** in Everything.
+Working views honor dismissed approvals and join requests until their source
+changes. History retains dismissed decisions. The Updated filter applies to
+every dated row. Task-specific filters, such as status, assignee, project, and
+labels, exclude approval, failed-run, and join-request rows because those records
+do not have the task fields. Company alerts are hidden while task or date filters
+are active. Old unanswered decisions remain visible without a date filter.
 
 Task lists load additional pages as you scroll, with a **Load more tasks** button
 available as well. This applies to personal views, including Mine, Recent, Unread,
@@ -120,10 +144,18 @@ The Tasks tab keeps the full relationship list and shows each task once. Project
 groups omit tasks already shown in the other sections and disappear when empty.
 
 Sidebar Recents and Classic Recent Tasks show tasks from the viewer’s own
-recent activity as a flat list. A subtask has its own row and its own unread
-marker. Tasks archived from the viewer’s inbox leave Recents. Canceled and
-completed tasks remain eligible. Opening a recent task moves its row to the top
-of Recents.
+recent activity as a flat list ordered by most recent activity. A subtask has
+its own row and its own unread marker. Tasks archived from the viewer’s inbox
+leave Recents. Canceled and completed tasks remain eligible. Clicking or opening
+an existing item in Recents does not move it to the top; items re-sort only
+when new activity occurs. Any task a person opens is eligible for their Recents,
+including routine, channel, and agent-created tasks. When a person runs a
+routine manually, the task that run creates goes to the top of their Recents at
+once, before they open it. Neither of these adds the task to Mine. The server
+keeps each person’s recent tasks per company (the newest 200), so every browser
+and device shows the same list in the same order, and a change on one client
+reaches the others through live updates. The first visit after this change
+imports the list that the browser kept locally.
 
 Standard Recents also shows recent chats and projects.
 The Coordinator sidebar pins **Plugins** above **More** by default. Users can
@@ -149,6 +181,9 @@ Tasks waiting between automatic checks show **Monitoring** with a blue clock.
 Task lists, board columns, filters, search, recent navigation and task properties
 use the same read-only display state. The task retains its execution lifecycle
 status, and the monitor banner shows when the next check is due.
+While a task-linked run is queued or running, hide its monitor banner and
+composer notice. Restore them after the run ends if a monitor is still scheduled.
+The saved schedule remains in place while work runs.
 
 Automatic monitor checks pause when a task is blocked. A person can use Check now
 to request one check of a retained monitor through normal execution admission.
@@ -188,6 +223,10 @@ When a task is assigned to the current human, the message composer defaults to
 the latest agent that assigned it to them. If no assignment is available, it uses
 the latest other commenter, or leaves the recipient empty. A manual recipient
 choice stays selected while task data refreshes.
+
+The composer assignee picker shows up to five recent choices for the company,
+most recent first. Remaining agents appear before the remaining people. Use
+**No assignee** at the end of the list or find it with search.
 
 Task reply and new-task composers submit with Enter by default; Shift+Enter
 adds a new line. Settings → Experimental → **Command/Ctrl+Enter to Submit**

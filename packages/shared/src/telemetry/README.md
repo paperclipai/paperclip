@@ -95,7 +95,13 @@ credentials, tool arguments, and tool results stay out of those events.
 `interaction.created` records the interaction kind and whether the create
 request used a deprecated resolver-policy alias. It does not record the prompt,
 title, options, questions, target identifier, creator identifier, or resolver
-identifier.
+identifier. It is sent after the writing transaction commits. On Cloud direct
+delivery only, it is attributed to the task's person (the task creator, else
+its responsible user) and carries the Cloud-only `task_id` (see "Cloud Direct
+Delivery"). Only that path reads the two user ids, with a primary-key lookup in
+a savepoint, so a failed read only drops the person and never rolls back the
+interaction. Self-hosted installs make no extra read, and their collector
+payload is unchanged.
 
 `interaction.resolved` records the low-cardinality interaction outcome defined
 in the generated contract. Its `legacy_inherited_restriction` dimension is
@@ -118,6 +124,10 @@ for their exact dimensions and optionality.
 `agent.task_run` records one terminal state for one agent run: `succeeded`,
 `interrupted`, `failed`, `cancelled`, or `timed_out`. Emit it once per run, at
 the run's terminal transition. Do not emit it for a run that is still active.
+Every path that writes a run into a terminal state — including legacy heartbeat
+finalization, native session failure settlement, native restart recovery,
+execution-control reconciliation, and operator-contained native owner release —
+must emit `agent.task_run` once after commit without blocking run settlement.
 
 The event's `task_id` dimension is optional and privacy-protected. Never emit
 the raw task id. Pass the raw id to `trackAgentTaskRun()` in `events.ts`. The
@@ -149,17 +159,19 @@ harness is missing from the contract. Add it to the telemetry-backend schema
 first, then copy the regenerated contract here.
 
 `agent.task_completed` records one task completion when an agent moves a task
-from a non-`done` status into `done`. Both the REST issue update route and the
-native status decision committer (`commitNativeStatusDecision` via
-`emitAgentTaskCompleted`) emit this event once per committed transition into
-`done`. Native completion starts the emit after the transaction commits without
-awaiting it, so telemetry lookups never block or fail run finalization. A
-rolled-back transaction, a replayed native decision (`replayed: true`), or a
-commit on a task that is already `done` (for example, already closed by the
-issue route) emits nothing. Native completion sends the same dimensions as the
-issue route, including `telemetryAdapterType()` for Paperclip runner harnesses
-and `withTelemetryActor()` / `resolveTelemetryPerson()` for Cloud company and
-person attribution.
+from a non-`done` status into `done`. The REST issue update route, the native
+status decision committer (`commitNativeStatusDecision` via
+`emitAgentTaskCompleted`), and agent-accepted `native_completion_review`
+interaction approvals (`issue-thread-interactions.ts`) emit this event once per
+committed transition into `done`. Native and interaction completion paths start
+the emit after the transaction commits without awaiting it, so telemetry lookups
+never block or fail run finalization. A rolled-back transaction, a replayed
+native decision (`replayed: true`), or a commit on a task that is already `done`
+(for example, already closed by the issue route) emits nothing. Native and
+interaction completion paths send the same dimensions as the issue route,
+including `telemetryAdapterType()` for Paperclip runner harnesses and
+`withTelemetryActor()` / `resolveTelemetryPerson()` for Cloud company and person
+attribution.
 
 ## Product Lifecycle Events
 
@@ -292,6 +304,15 @@ exposes the `TelemetryTransport` seam on `TelemetryClient`:
   event carries `attributed_via`: `request`, `task_creator`, `task_assigner`,
   `run_owner`, or `none`. The collector path never reads this scope, so the
   self-hosted envelope does not change.
+- `task_id` is a Cloud-only direct property, like `stack_id`. It is not in the
+  generated contract and is never a dimension. The emit sites for
+  `task.completed`, `task.blocked`, `plan.created`, `artifact.created`, and
+  `interaction.created` put the task's id in the same scope
+  (`withTelemetryActor({ companyId, person, taskId }, fn)`, through
+  `emitAfterCommit` in `server/src/services/product-telemetry.ts`).
+  `buildPostHogDirectEvent` adds it as the raw `task_id`, so a Cloud event can
+  be linked to its task. The collector path never reads it, so self-hosted
+  installs send no `task_id`, not even a hash.
 
 Cloud is Paperclip's own service under the Cloud terms, so its events carry
 real identifiers: raw agent and task ids, the stack id, and the company and
@@ -300,7 +321,8 @@ deterministic event uuid, and enum fallback normalization stay the same as the
 collector path, so existing insights keep working. Request headers from the
 browser SDK only link an event to a browser session. They never set identity
 or grant access. Do not use this path to send fields that are not in the
-generated contract.
+generated contract, other than the Cloud-only context properties described
+above (`stack_id`, `company_id`, `user_id`, `attributed_via`, `task_id`).
 
 On each start, a Cloud server with direct delivery also sends one
 `cloud.workspace_started` event and a workspace `$groupidentify`, straight

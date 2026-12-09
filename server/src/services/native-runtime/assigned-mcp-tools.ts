@@ -8,6 +8,7 @@ type WorkMode = "standard" | "planning" | "ask" | "skill_test";
 type ToolDefinition = Record<string, unknown>;
 
 const SEARCH_TOOL = "paperclip_search_assigned_tools";
+export const RUNNER_TOOL_DESCRIPTION_MAX_BYTES = 16 * 1024;
 const CALL_TOOL = "paperclip_call_assigned_tool";
 // A single valid runner schema can be 512 KiB. Leave room for its description
 // while keeping the complete result below the 768 KiB provider-result bound.
@@ -153,13 +154,22 @@ type AssignedCatalog = Readonly<{
 }>;
 type AssignedListingEntry = { name: string; tool: AssignedTool; raw: Record<string, unknown>; bytes: number; digest: string };
 type SharedCatalogEntry = { bytes: number; catalog: WeakRef<AssignedCatalog>; holders: number };
+type RetainedCatalogEntry = { bytes: number; catalog: AssignedCatalog; expiresAt: number; timer: ReturnType<typeof setTimeout> };
 
 export const ASSIGNED_CATALOG_CACHE_ENTRIES = 512;
 export const ASSIGNED_CATALOG_CACHE_BYTES = 256 * 1024 * 1024;
+export const ASSIGNED_CATALOG_RETAIN_ENTRIES = 64;
+export const ASSIGNED_CATALOG_RETAIN_BYTES = 32 * 1024 * 1024;
+export const ASSIGNED_CATALOG_RETAIN_TTL_MS = 60_000;
+export const ASSIGNED_CATALOG_WARNING_CACHE_ENTRIES = 512;
+export const ASSIGNED_CATALOG_WARNING_DEDUP_MS = 10 * 60_000;
 
 const sharedCatalogs = new Map<string, SharedCatalogEntry>();
+const retainedCatalogs = new Map<string, RetainedCatalogEntry>();
 const pendingCatalogs = new Map<string, Promise<AssignedCatalog>>();
+const loggedCatalogWarnings = new Map<string, number>();
 let sharedCatalogBytes = 0;
+let retainedCatalogBytes = 0;
 const collectedSessions = new FinalizationRegistry<() => void>(release => release());
 const collectedCatalogs = new FinalizationRegistry<{ key: string; catalog: WeakRef<AssignedCatalog> }>(({ key, catalog }) => {
   if (sharedCatalogs.get(key)?.catalog === catalog) forgetSharedCatalog(key);
@@ -170,10 +180,72 @@ function forgetSharedCatalog(key: string): void {
   if (!entry) return;
   sharedCatalogs.delete(key);
   sharedCatalogBytes -= entry.bytes;
+  const catalog = entry.catalog.deref();
+  if (catalog) collectedCatalogs.unregister(catalog);
+}
+
+function forgetRetainedCatalog(key: string): void {
+  const entry = retainedCatalogs.get(key);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  retainedCatalogs.delete(key);
+  retainedCatalogBytes -= entry.bytes;
+}
+
+function pruneRetainedCatalogs(now = Date.now()): void {
+  for (const [key, entry] of retainedCatalogs) {
+    if (entry.expiresAt <= now) forgetRetainedCatalog(key);
+  }
+}
+
+function takeRetainedCatalog(key: string, identity: string): AssignedCatalog | undefined {
+  pruneRetainedCatalogs(Date.now());
+  const entry = retainedCatalogs.get(key);
+  if (!entry || entry.catalog.identity !== identity) return undefined;
+  forgetRetainedCatalog(key);
+  return entry.catalog;
+}
+
+function retainAssignedCatalog(key: string, catalog: AssignedCatalog): void {
+  if (catalog.bytes > ASSIGNED_CATALOG_RETAIN_BYTES) return;
+  const now = Date.now();
+  pruneRetainedCatalogs(now);
+  forgetRetainedCatalog(key);
+  const timer = setTimeout(() => {
+    if (retainedCatalogs.get(key)?.timer === timer) forgetRetainedCatalog(key);
+  }, ASSIGNED_CATALOG_RETAIN_TTL_MS);
+  timer.unref?.();
+  retainedCatalogs.set(key, { bytes: catalog.bytes, catalog, expiresAt: now + ASSIGNED_CATALOG_RETAIN_TTL_MS, timer });
+  retainedCatalogBytes += catalog.bytes;
+  for (const oldest of retainedCatalogs.keys()) {
+    if (retainedCatalogs.size <= ASSIGNED_CATALOG_RETAIN_ENTRIES && retainedCatalogBytes <= ASSIGNED_CATALOG_RETAIN_BYTES) break;
+    forgetRetainedCatalog(oldest);
+  }
+}
+
+function shouldLogCatalogWarning(gatewayPublicId: string, catalogKey: string): boolean {
+  const now = Date.now();
+  const warningKey = JSON.stringify([gatewayPublicId, catalogKey]);
+  const previous = loggedCatalogWarnings.get(warningKey);
+  if (previous !== undefined && now >= previous && now - previous < ASSIGNED_CATALOG_WARNING_DEDUP_MS) {
+    loggedCatalogWarnings.delete(warningKey);
+    loggedCatalogWarnings.set(warningKey, previous);
+    return false;
+  }
+  loggedCatalogWarnings.delete(warningKey);
+  loggedCatalogWarnings.set(warningKey, now);
+  while (loggedCatalogWarnings.size > ASSIGNED_CATALOG_WARNING_CACHE_ENTRIES) {
+    loggedCatalogWarnings.delete(loggedCatalogWarnings.keys().next().value!);
+  }
+  return true;
 }
 
 export function assignedCatalogCacheStats(): { entries: number; bytes: number } {
   return { entries: sharedCatalogs.size, bytes: sharedCatalogBytes };
+}
+
+export function assignedRetainedCatalogCacheStats(): { entries: number; bytes: number } {
+  return { entries: retainedCatalogs.size, bytes: retainedCatalogBytes };
 }
 
 function deepFreeze<T>(value: T): T {
@@ -194,11 +266,43 @@ function runnerToolCode(code: string | undefined): string {
 }
 
 export const PAPERCLIP_REFUSAL_MAX_CHARACTERS = 2000;
+const STABLE_GATEWAY_REASON_CODE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,95}$/;
 
 export function toolReportedError(details: { toolCode?: string; retryable?: boolean; paperclipRefusal?: string }): ToolGatewayHttpError {
   const reason = details.paperclipRefusal?.slice(0, PAPERCLIP_REFUSAL_MAX_CHARACTERS) || "The connected tool reported an error.";
   return new ToolGatewayHttpError(details.retryable ? 429 : 422, `${runnerToolCode(details.toolCode)}: ${reason}`,
     "tool_error", details.retryable ? { retryable: true } : undefined);
+}
+
+/**
+ * Ensures 4xx Paperclip gateway refusals carry a stable code prefix on the
+ * error message so runner sidecars (such as ACPX, which require a separator
+ * in accepted error codes) surface the refusal code instead of collapsing it
+ * to a generic failure. Leaves 5xx errors and already-formatted tool_error
+ * responses unchanged, and preserves the original error stack.
+ */
+export function formatAssignedToolGatewayError(error: unknown): unknown {
+  if (
+    !(error instanceof ToolGatewayHttpError) ||
+    error.status < 400 ||
+    error.status >= 500 ||
+    error.reasonCode === "tool_error" ||
+    !STABLE_GATEWAY_REASON_CODE.test(error.reasonCode)
+  ) {
+    return error;
+  }
+  const code = /[_.-]/.test(error.reasonCode) ? error.reasonCode : `gateway_${error.reasonCode}`;
+  if (error.message === code || error.message.startsWith(`${code}:`)) {
+    return error;
+  }
+  const formatted = new ToolGatewayHttpError(
+    error.status,
+    `${code}: ${error.message}`,
+    error.reasonCode,
+    error.details,
+  );
+  if (error.stack) formatted.stack = error.stack;
+  return formatted;
 }
 
 async function buildAssignedCatalog(identity: string, listing: readonly AssignedListingEntry[]): Promise<AssignedCatalog> {
@@ -248,24 +352,61 @@ function sharedAssignedCatalog(key: string, identity: string): AssignedCatalog |
 }
 
 function shareAssignedCatalog(key: string, catalog: AssignedCatalog): void {
+  if (retainedCatalogs.has(key)) forgetRetainedCatalog(key);
   if (catalog.bytes > ASSIGNED_CATALOG_CACHE_BYTES) return;
   forgetSharedCatalog(key);
   const reference = new WeakRef(catalog);
   sharedCatalogs.set(key, { bytes: catalog.bytes, catalog: reference, holders: 0 });
   sharedCatalogBytes += catalog.bytes;
-  collectedCatalogs.register(catalog, { key, catalog: reference });
+  collectedCatalogs.unregister(catalog);
+  collectedCatalogs.register(catalog, { key, catalog: reference }, catalog);
   for (const oldest of sharedCatalogs.keys()) {
     if (sharedCatalogs.size <= ASSIGNED_CATALOG_CACHE_ENTRIES && sharedCatalogBytes <= ASSIGNED_CATALOG_CACHE_BYTES) break;
     forgetSharedCatalog(oldest);
   }
 }
 
+function createSessionRelease(key: string, holder: SharedCatalogEntry) {
+  let released = false;
+  return {
+    release: (retain: AssignedCatalog) => {
+      if (released) return;
+      released = true;
+      holder.holders -= 1;
+      if (holder.holders === 0 && sharedCatalogs.get(key) === holder) {
+        forgetSharedCatalog(key);
+        retainAssignedCatalog(key, retain);
+      }
+    },
+    drop: () => {
+      if (released) return;
+      released = true;
+      holder.holders -= 1;
+      if (holder.holders === 0 && sharedCatalogs.get(key) === holder) forgetSharedCatalog(key);
+    },
+  };
+}
+
 async function resolveAssignedCatalog(companyId: string | undefined, listing: readonly AssignedListingEntry[]) {
   const identity = JSON.stringify([companyId ?? null, listing.map(entry =>
     [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.digest])]);
-  if (!companyId) return { catalog: await buildAssignedCatalog(identity, listing), release: () => {} };
+  if (!companyId) {
+    return {
+      catalog: await buildAssignedCatalog(identity, listing),
+      key: undefined as string | undefined,
+      release: (_retain: AssignedCatalog) => {},
+      drop: () => {},
+    };
+  }
   const key = sha256(identity);
   let catalog = sharedAssignedCatalog(key, identity);
+  if (!catalog) {
+    const retained = takeRetainedCatalog(key, identity);
+    if (retained) {
+      catalog = retained;
+      shareAssignedCatalog(key, catalog);
+    }
+  }
   const pending = catalog ? undefined : pendingCatalogs.get(key);
   if (pending) {
     const joined = await pending;
@@ -279,21 +420,14 @@ async function resolveAssignedCatalog(companyId: string | undefined, listing: re
     } finally {
       if (pendingCatalogs.get(key) === building) pendingCatalogs.delete(key);
     }
-    if (sharedAssignedCatalog(key, identity) !== catalog) shareAssignedCatalog(key, catalog);
   }
+  if (sharedAssignedCatalog(key, identity) !== catalog) shareAssignedCatalog(key, catalog);
   const holder = sharedCatalogs.get(key);
-  if (!holder || holder.catalog.deref() !== catalog) return { catalog, release: () => {} };
+  if (!holder || holder.catalog.deref() !== catalog) {
+    return { catalog, key, release: (_retain: AssignedCatalog) => {}, drop: () => {} };
+  }
   holder.holders += 1;
-  let released = false;
-  return {
-    catalog,
-    release: () => {
-      if (released) return;
-      released = true;
-      holder.holders -= 1;
-      if (holder.holders === 0 && sharedCatalogs.get(key) === holder) forgetSharedCatalog(key);
-    },
-  };
+  return { catalog, key, ...createSessionRelease(key, holder) };
 }
 
 /** Server-owned MCP bindings projected into the runner's existing tool channel. */
@@ -328,17 +462,26 @@ export async function createAssignedMcpTools(input: {
       tool: Object.freeze({ name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk }),
     });
   }
-  const { catalog, release } = await resolveAssignedCatalog(input.companyId, listing);
+  const { catalog, key: catalogKey, release, drop } = await resolveAssignedCatalog(input.companyId, listing);
   const { tools, unavailable, unchecked } = catalog;
-  if (unavailable.length > 0) {
-    logger.warn({ gatewayPublicId: input.gatewayPublicId, unavailable },
-      "assigned MCP tools whose input schema the Runner cannot validate are not offered");
-  }
-  if (unchecked.length > 0) {
-    logger.warn({ gatewayPublicId: input.gatewayPublicId, unchecked },
-      "assigned MCP tools whose input schema is over the compile budget are offered only through assigned-tool search");
+  if ((unavailable.length > 0 || unchecked.length > 0) && shouldLogCatalogWarning(input.gatewayPublicId, catalogKey ?? sha256(catalog.identity))) {
+    if (unavailable.length > 0) {
+      logger.warn({ gatewayPublicId: input.gatewayPublicId, unavailable },
+        "assigned MCP tools whose input schema the Runner cannot validate are not offered");
+    }
+    if (unchecked.length > 0) {
+      logger.warn({ gatewayPublicId: input.gatewayPublicId, unchecked },
+        "assigned MCP tools whose input schema is over the compile budget are offered only through assigned-tool search");
+    }
   }
   const permits = (tool: Pick<ToolGatewayDescriptor, "risk">, mode: WorkMode = input.workMode ?? "standard") => mode === "standard" || tool.risk === "read";
+  const overlong = [...tools.values()]
+    .filter(entry => permits(entry.tool) && Buffer.byteLength(String(entry.definition.description ?? ""), "utf8") > RUNNER_TOOL_DESCRIPTION_MAX_BYTES)
+    .map(entry => entry.tool.name);
+  if (overlong.length > 0) {
+    logger.warn({ gatewayPublicId: input.gatewayPublicId, overlong },
+      "assigned MCP tools whose description is over the Runner limit are offered only through assigned-tool search");
+  }
   // OpenCode's HTTP bridge returns at most 64K JSON characters. Leave room
   // for the envelope and for JSON escaping when returning a schema chunk.
   // Other harnesses retain the larger PRP page and chunk budgets.
@@ -432,7 +575,7 @@ export async function createAssignedMcpTools(input: {
   const assigned = {
     definitions(fits?: (definitions: ToolDefinition[]) => boolean): ToolDefinition[] {
       const direct = [...((input.workMode ?? "standard") === "standard" ? catalog.definitions : catalog.readDefinitions)] as ToolDefinition[];
-      if (input.delivery !== "on_demand" && unchecked.length === 0 && (!fits || fits(direct))) return direct;
+      if (input.delivery !== "on_demand" && unchecked.length === 0 && overlong.length === 0 && (!fits || fits(direct))) return direct;
       const compact = structuredClone(ON_DEMAND_TOOLS);
       if (fits && !fits(compact)) throw new Error("assigned_mcp_tool_catalog_capacity_exceeded");
       return compact;
@@ -490,9 +633,9 @@ export async function createAssignedMcpTools(input: {
     },
     close(): void {
       collectedSessions.unregister(assigned);
-      release();
+      release(catalog);
     },
   };
-  collectedSessions.register(assigned, release, assigned);
+  collectedSessions.register(assigned, drop, assigned);
   return assigned;
 }

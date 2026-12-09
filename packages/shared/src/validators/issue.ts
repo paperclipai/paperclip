@@ -1109,6 +1109,15 @@ export const updateIssueSchema = objectWithoutDefaults(
   });
 
 export type UpdateIssue = z.infer<typeof updateIssueSchema>;
+
+export const updateIssueRequestSchema = z.union([
+  updateIssueSchema.omit({ expectedStatusVersion: true }).strict(),
+  z.strictObject({
+    status: z.literal("todo"),
+    expectedStatusVersion: updateIssueSchema.shape.expectedStatusVersion.unwrap(),
+  }),
+]);
+
 export type IssueExecutionWorkspaceSettings = z.infer<
   typeof issueExecutionWorkspaceSettingsSchema
 >;
@@ -1737,6 +1746,11 @@ export const askUserQuestionsAnswerSchema = z.object({
 });
 
 export const askUserQuestionsResultSchema = z.object({
+  workLookup: z.object({
+    sources: z.string().max(8000).nullable(),
+    name: z.string(),
+    domain: z.string(),
+  }).optional(),
   version: z.literal(1),
   outcome: z
     .enum(["skipped", "withdrawn", "issue_closed", "addressee_deleted"])
