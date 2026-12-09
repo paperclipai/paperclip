@@ -583,6 +583,40 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     expect(await fs.readFile(path.join(seed.worktreePath, "unsaved.txt"), "utf8")).toBe("keep this work\n");
   });
 
+  it("falls through to the normal archive rules when git cache expiration can never reclaim the worktree", async () => {
+    const seed = await seedTerminalWorkspace({ mergedPr: true });
+    await db.update(issues).set({ completedAt: new Date("2020-01-01") }).where(eq(issues.id, seed.sourceIssueId));
+    const service = executionWorkspaceService(db, {
+      workspaceReaperCooldownDays: 0,
+      gitCacheExpirationEnabled: true,
+      resolvePullRequestDetails: vi.fn(async (companyId, reference) =>
+        pullRequestDetailsByKey.get(`${companyId}:${reference.number}`)
+        ?? { state: "unknown" as const, headRef: null, headSha: null }
+      ),
+    });
+    // The seeded worktree's common dir is a plain temp repo, not a managed
+    // clone, so expiration always skips it with unproven_source_ownership.
+    // Without a fall-through the workspace would stay active forever.
+    expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 1 });
+    await expect(fs.access(seed.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("holds a dirty worktree under the normal archive rules after expiration defers to them", async () => {
+    const seed = await seedTerminalWorkspace({ mergedPr: true });
+    await db.update(issues).set({ completedAt: new Date("2020-01-01") }).where(eq(issues.id, seed.sourceIssueId));
+    await fs.writeFile(path.join(seed.worktreePath, "unpushed.txt"), "local only\n");
+    const service = executionWorkspaceService(db, {
+      workspaceReaperCooldownDays: 0,
+      gitCacheExpirationEnabled: true,
+      resolvePullRequestDetails: vi.fn(async (companyId, reference) =>
+        pullRequestDetailsByKey.get(`${companyId}:${reference.number}`)
+        ?? { state: "unknown" as const, headRef: null, headSha: null }
+      ),
+    });
+    expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 0 });
+    expect(await fs.readFile(path.join(seed.worktreePath, "unpushed.txt"), "utf8")).toBe("local only\n");
+  });
+
   it("shares compatible Git inspections within a batch while keeping branch and company decisions separate", async () => {
     const first = await seedTerminalWorkspace();
     const otherCompany = await seedTerminalWorkspace();

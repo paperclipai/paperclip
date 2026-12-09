@@ -87,6 +87,27 @@ const RESTORE_POINT_RELAXABLE = new Set(["dirty_or_untracked_files", "unique_ign
 const CHECKOUT_RESTORE_POINT_RELAXABLE = new Set(["dirty_or_untracked_files", "unpushed_managed_checkout", "unique_ignored_files",
   "unique_original_head", "unique_reflog_commits"]);
 
+// Skip reasons that describe the checkout's layout or ownership. Nothing can
+// change them for a terminal workspace, so retrying expiration can never
+// reclaim it; the workspace reaper falls through to its normal archive rules
+// instead. Content-preserving reasons (dirty files, unpushed or unique
+// commits) and reasons that a later sweep can resolve (locks, concurrent
+// changes, restore-point timing, remote verification, scan budgets) stay
+// transient so expiration keeps retrying them.
+export const UNRESOLVABLE_GIT_EXPIRATION_SKIP_REASONS = new Set([
+  "missing_source_issue", "not_linked_worktree", "custom_git_metadata", "isolated_remote",
+  "unproven_source_ownership", "unproven_workspace_ownership", "unproven_worktree_admin",
+  "unproven_managed_checkout", "unowned_nested_worktree_branch",
+  "uncommitted_git_message", "unsupported_commit_message", "unsupported_base_refs",
+  "unsupported_filesystem_entry", "unsupported_git_storage", "unsupported_index_flags",
+  "unsupported_local_git_config", "unsupported_local_git_state", "unsupported_managed_checkout_refs",
+  "unsupported_submodules", "unsupported_worktree_fetch_head",
+  "unknown_base_git_files", "unknown_base_trash", "unknown_git_storage_file", "unknown_managed_checkout",
+  "unknown_worktree_git_files", "unknown_worktree_git_logs", "unknown_worktree_trash",
+  "unsafe_base_trash", "unsafe_worktree_path",
+  "unreachable_base_objects", "unreachable_managed_checkout_objects",
+]);
+
 type CheckoutRestorePointNeed = { headOnRemote: boolean; path: string; repoUrl: string };
 
 async function restorePointBoundary(cwd: string, repoUrl: string, headOnRemote: boolean, auth: GitRemoteAuthProvider, signal?: AbortSignal) {

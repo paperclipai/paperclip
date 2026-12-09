@@ -15,7 +15,7 @@ import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAcces
 import { verifiedRecordedIsolatedRemoteSource, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
 import { workspaceSourceIdentities, retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
-import { expireReconstructableGitWorkspace, gitWorkspaceLastActivityAt, hasPendingGitExpiration, listIssuesUsingGitWorkspace } from "./git-workspace-expiration.js";
+import { expireReconstructableGitWorkspace, gitWorkspaceLastActivityAt, hasPendingGitExpiration, listIssuesUsingGitWorkspace, UNRESOLVABLE_GIT_EXPIRATION_SKIP_REASONS } from "./git-workspace-expiration.js";
 import { expireIsolatedTaskDirectory, hasPendingTaskDirectoryRetention, isIsolatedTaskDirectoryWorkspace, isRetryableTaskDirectorySkip,
   mayBeIsolatedTaskDirectoryWorkspace, readTaskDirectoryRetention, restoreIsolatedTaskDirectory, supersedeTaskDirectoryRestorePoint,
   sweepIsolatedTaskDirectories, inspectIsolatedTaskDirectoryFolders, taskDirectoryFoldersForHints, taskDirectoryCandidateFilter, TASK_DIRECTORY_RESTORE_POINT_EXPIRED_WARNING, TASK_DIRECTORY_RETENTION_KEY,
@@ -4111,7 +4111,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           logger.info({ event: "execution_workspace.git_cache_expiration", executionWorkspaceId: workspace.id,
             companyId: workspace.companyId, dryRun: opts.gitCacheExpirationDryRun ?? false, ...expiration },
           "Git workspace cache expiration inspected");
-          continue;
+          if (expiration.expired || !expiration.skipReason
+            || !UNRESOLVABLE_GIT_EXPIRATION_SKIP_REASONS.has(expiration.skipReason)) continue;
+          // Expiration can never reclaim this checkout: the skip reason
+          // describes the workspace's layout or ownership, which nothing
+          // changes on a closed tree. Fall through to the normal archive
+          // rules below, as when expiration is disabled, instead of
+          // re-inspecting it every hour forever.
         }
         if (workspaceReaperCooldownMs > 0 && latestTerminalAt + workspaceReaperCooldownMs > now().getTime()) {
           result.skippedCooldown += 1;
