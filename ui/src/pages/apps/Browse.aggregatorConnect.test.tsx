@@ -22,6 +22,7 @@ const fixtures = vi.hoisted(() => ({
   fullGallery: false,
   tailscaleConnections: { canManage: false, data: [] },
   connectorEnabled: () => true,
+  nativeConnectorYieldOverrides: undefined as Record<string, "native" | "yield"> | undefined,
 }));
 
 vi.mock("./chat/chat-plugin", { spy: true });
@@ -34,7 +35,10 @@ vi.mock("@/context/CompanyContext", () => ({
 }));
 
 vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => ({ managed: true }),
+  useCloudInstance: () => ({
+    managed: true,
+    nativeConnectorYieldOverrides: fixtures.nativeConnectorYieldOverrides,
+  }),
 }));
 
 vi.mock("@/hooks/useChatConnectorsEnabled", async (importOriginal) => {
@@ -66,7 +70,9 @@ vi.mock("@/hooks/useTailscaleConnections", () => ({
 vi.mock("@/api/tools", () => ({
   toolsApi: {
     listGallery: vi.fn(async () => ({
-      apps: fixtures.fullGallery ? APP_STORE_DEFINITIONS : [getConnectableAppDefinition("slack")!],
+      apps: fixtures.fullGallery
+        ? APP_STORE_DEFINITIONS
+        : [getConnectableAppDefinition("slack")!, getConnectableAppDefinition("slackbot")!],
     })),
     listApplications: vi.fn(async () => ({ applications: [] })),
     listConnections: vi.fn(async () => ({ connections: fixtures.connections })),
@@ -137,6 +143,7 @@ beforeEach(() => {
   fixtures.chatEndpoints = [];
   fixtures.chatEnabled = false;
   fixtures.fullGallery = false;
+  fixtures.nativeConnectorYieldOverrides = undefined;
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -166,6 +173,7 @@ async function renderBrowseAt(url: string) {
                   <Route path="/:companyPrefix/apps" element={<Browse />} />
                   <Route path="/:companyPrefix/apps/plugin/:pluginKey" element={<Browse />} />
                   <Route path="/:companyPrefix/apps/connect" element={<ConnectDestination />} />
+                  <Route path="/:companyPrefix/apps/chat/connect" element={<ConnectDestination />} />
                 </Routes>
               </BrowserRouter>
             </TooltipProvider>
@@ -267,29 +275,138 @@ describe("Browse aggregator connect dialog navigation", () => {
     expect(window.location.pathname).toBe(href);
   });
 
-  it("opens Slack from a gallery link when Cloud offers managed sign-in", async () => {
+  it("keeps native Slack and Slackbot on Cloud without yielding to Composio or showing an in-connector menu", async () => {
+    fixtures.chatEnabled = true;
+    await renderBrowseAt("/PAP/apps");
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('input[type="search"][aria-label="Search plugins"]')).not.toBeNull();
+    });
+    const search = host.querySelector<HTMLInputElement>('input[type="search"][aria-label="Search plugins"]')!;
+    const setNativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      setNativeValue.call(search, "slack");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await vi.waitFor(() => {
+      const slugs = [...host.querySelectorAll('[role="listitem"][data-app-slug]')].map((el) =>
+        el.getAttribute("data-app-slug"),
+      );
+      expect(slugs).toEqual(["slack", "slackbot"]);
+    });
+    const list = host.querySelector('[role="list"][aria-label="Connector list"]')!;
+    expect(list.textContent).not.toContain("Composio");
+    expect(list.textContent).not.toContain("Arcade");
+
+    await act(async () => {
+      findButton("Connect Slack", host)!.click();
+    });
+    expect(host.querySelector('[data-testid="connect-destination"]')?.textContent).toBe(
+      "/PAP/apps/connect?source=slack",
+    );
+  });
+
+  it("honors deployment-configured nativeConnectorYieldOverrides on Cloud", async () => {
+    fixtures.nativeConnectorYieldOverrides = { slack: "yield" };
+    await renderBrowseAt("/PAP/apps/plugin/aggregator%3Aslack");
+
+    await vi.waitFor(() => {
+      expect(findButton("Connect Slack", host)).toBeDefined();
+    });
+
+    await act(async () => {
+      findButton("Connect Slack", host)!.click();
+    });
+
+    expect(host.querySelector('[data-testid="connect-destination"]')?.textContent).toBe(
+      "/PAP/apps/connect?source=arcade&targetToolkit=slack",
+    );
+  });
+
+  it("connects native Slackbot directly to chat setup and groups saved Slack chat endpoints under Slackbot", async () => {
+    fixtures.chatEnabled = true;
+    fixtures.chatEndpoints = [{
+      id: "endpoint-slack-1",
+      companyId: "company-1",
+      provider: "slack",
+      assignedAgentId: "agent-1",
+      assignedAgentName: "Maya",
+      allowUnlinkedPeople: false,
+      status: "active",
+      setup: { step: "complete" },
+    }];
+    await renderBrowseAt("/PAP/apps/plugin/gallery%3Aslackbot");
+
+    await vi.waitFor(() => {
+      expect(host.querySelector("header")?.textContent).toContain("Slackbot");
+      expect(findButton("Maya · Chat", host)).toBeDefined();
+      expect(findButton("Add connection Slackbot", host)).toBeDefined();
+    });
+
+    await act(async () => {
+      findButton("Add connection Slackbot", host)!.click();
+    });
+    expect(`${window.location.pathname}${window.location.search}`).toBe(
+      "/PAP/apps/chat/connect?provider=slack&purpose=chat",
+    );
+  });
+
+  it("shows only native Slack on Cloud when chat connectors are disabled without Composio Slack or Slackbot", async () => {
+    fixtures.chatEnabled = false;
+    await renderBrowseAt("/PAP/apps");
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('input[type="search"][aria-label="Search plugins"]')).not.toBeNull();
+    });
+    const search = host.querySelector<HTMLInputElement>('input[type="search"][aria-label="Search plugins"]')!;
+    const setNativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      setNativeValue.call(search, "slack");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await vi.waitFor(() => {
+      const slugs = [...host.querySelectorAll('[role="listitem"][data-app-slug]')].map((el) =>
+        el.getAttribute("data-app-slug"),
+      );
+      expect(slugs).toEqual(["slack"]);
+    });
+    const list = host.querySelector('[role="list"][aria-label="Connector list"]')!;
+    expect(list.textContent).not.toContain("Composio");
+    expect(list.textContent).not.toContain("Slackbot");
+  });
+
+  it("opens native Slack directly from its gallery link on Cloud", async () => {
     await renderBrowseAt("/PAP/apps/plugin/gallery%3Aslack");
 
     await vi.waitFor(() => {
       expect(host.querySelector("header")?.textContent).toContain("Slack");
       expect(findButton("Connect Slack", host)).toBeDefined();
     });
+
+    await act(async () => {
+      findButton("Connect Slack", host)!.click();
+    });
+    expect(host.querySelector('[data-testid="connect-destination"]')?.textContent).toBe(
+      "/PAP/apps/connect?source=slack",
+    );
   });
 
-  it("navigates to Composio setup when clicking Composio from Plugins -> Slack -> Connect with no saved Composio gateway", async () => {
-    await renderBrowseAt("/PAP/apps/plugin/aggregator%3Aslack");
+  it("navigates to Composio setup when clicking Composio from Plugins -> HubSpot -> Connect with no saved Composio gateway", async () => {
+    await renderBrowseAt("/PAP/apps/plugin/aggregator%3Ahubspot");
 
     await vi.waitFor(() => {
-      expect(findButton("Connect Slack")).toBeDefined();
+      expect(findButton("Connect HubSpot")).toBeDefined();
     });
 
     await act(async () => {
-      findButton("Connect Slack")!.click();
+      findButton("Connect HubSpot")!.click();
     });
 
     await vi.waitFor(() => {
       const dialog = document.querySelector('[role="dialog"]');
-      expect(dialog?.textContent).toContain("Connect Slack");
+      expect(dialog?.textContent).toContain("Connect HubSpot");
       expect(findButton(/Composio/, dialog!)).toBeDefined();
     });
 
@@ -299,20 +416,20 @@ describe("Browse aggregator connect dialog navigation", () => {
     });
 
     expect(`${window.location.pathname}${window.location.search}`).toBe(
-      "/PAP/apps/connect?source=composio&targetToolkit=slack",
+      "/PAP/apps/connect?source=composio&targetToolkit=hubspot",
     );
     expect(host.querySelector('[data-testid="connect-destination"]')?.textContent).toBe(
-      "/PAP/apps/connect?source=composio&targetToolkit=slack",
+      "/PAP/apps/connect?source=composio&targetToolkit=hubspot",
     );
   });
 
   it("navigates to new Composio account setup instead of bouncing back to /apps when opened via ?source=composio", async () => {
     fixtures.connections = [activeComposioConnection()];
-    await renderBrowseAt("/PAP/apps?source=composio&targetToolkit=slack");
+    await renderBrowseAt("/PAP/apps?source=composio&targetToolkit=hubspot");
 
     await vi.waitFor(() => {
       expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
-        "Connect Slack through Composio",
+        "Connect HubSpot through Composio",
       );
     });
 
@@ -332,20 +449,20 @@ describe("Browse aggregator connect dialog navigation", () => {
     });
 
     expect(`${window.location.pathname}${window.location.search}`).toBe(
-      "/PAP/apps/connect?source=composio&targetToolkit=slack&new=1",
+      "/PAP/apps/connect?source=composio&targetToolkit=hubspot&new=1",
     );
     expect(host.querySelector('[data-testid="connect-destination"]')?.textContent).toBe(
-      "/PAP/apps/connect?source=composio&targetToolkit=slack&new=1",
+      "/PAP/apps/connect?source=composio&targetToolkit=hubspot&new=1",
     );
   });
 
   it("strips ?source=composio back to /apps when the dialog is dismissed without navigating", async () => {
     fixtures.connections = [activeComposioConnection()];
-    await renderBrowseAt("/PAP/apps?source=composio&targetToolkit=slack");
+    await renderBrowseAt("/PAP/apps?source=composio&targetToolkit=hubspot");
 
     await vi.waitFor(() => {
       expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
-        "Connect Slack through Composio",
+        "Connect HubSpot through Composio",
       );
     });
 
@@ -365,15 +482,15 @@ describe("Browse aggregator connect dialog navigation", () => {
     expect(`${window.location.pathname}${window.location.search}`).toBe("/PAP/apps");
   });
 
-  it("stays on the Slack plugin page when the connect dialog is cancelled", async () => {
-    await renderBrowseAt("/PAP/apps/plugin/aggregator%3Aslack");
+  it("stays on the HubSpot plugin page when the connect dialog is cancelled", async () => {
+    await renderBrowseAt("/PAP/apps/plugin/aggregator%3Ahubspot");
 
     await vi.waitFor(() => {
-      expect(findButton("Connect Slack")).toBeDefined();
+      expect(findButton("Connect HubSpot")).toBeDefined();
     });
 
     await act(async () => {
-      findButton("Connect Slack")!.click();
+      findButton("Connect HubSpot")!.click();
     });
     await vi.waitFor(() => {
       expect(findButton("Cancel")).toBeDefined();
@@ -386,7 +503,7 @@ describe("Browse aggregator connect dialog navigation", () => {
       expect(document.querySelector('[role="dialog"]')).toBeNull();
     });
     expect(`${window.location.pathname}${window.location.search}`).toBe(
-      "/PAP/apps/plugin/aggregator%3Aslack",
+      "/PAP/apps/plugin/aggregator%3Ahubspot",
     );
   });
 });
