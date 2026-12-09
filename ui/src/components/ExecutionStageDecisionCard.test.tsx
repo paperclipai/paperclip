@@ -10,6 +10,8 @@ import { ExecutionStageDecisionCard } from "./ExecutionStageDecisionCard";
 
 const STAGE_1_ID = "11111111-1111-4111-8111-111111111111";
 const STAGE_2_ID = "22222222-2222-4222-8222-222222222222";
+const ATTEMPT_1_ID = "44444444-4444-4444-8444-444444444444";
+const ATTEMPT_2_ID = "55555555-5555-4555-8555-555555555555";
 const AGENT_ID = "33333333-3333-4333-8333-333333333333";
 
 function makeIssue(overrides: Partial<Issue> = {}): Issue {
@@ -25,6 +27,7 @@ function makeIssue(overrides: Partial<Issue> = {}): Issue {
     executionState: {
       status: "pending",
       currentStageId: STAGE_1_ID,
+      currentStageAttemptId: ATTEMPT_1_ID,
       currentStageIndex: 0,
       currentStageType: "approval",
       currentParticipant: { type: "user", agentId: null, userId: "approver-1" },
@@ -115,6 +118,7 @@ describe("ExecutionStageDecisionCard", () => {
       status: "done",
       comment: "Approved for launch.",
       expectedExecutionStageId: STAGE_1_ID,
+      expectedExecutionStageAttemptId: ATTEMPT_1_ID,
     });
     expect(approveBtn?.disabled).toBe(true);
     expect(requestChangesBtn?.disabled).toBe(true);
@@ -183,6 +187,7 @@ describe("ExecutionStageDecisionCard", () => {
       status: "in_progress",
       comment: "Please tighten spacing.",
       expectedExecutionStageId: STAGE_1_ID,
+      expectedExecutionStageAttemptId: ATTEMPT_1_ID,
     });
   });
 
@@ -246,6 +251,47 @@ describe("ExecutionStageDecisionCard", () => {
     const nextTextarea = container.querySelector<HTMLTextAreaElement>('[data-testid="execution-stage-decision-note"]')!;
     expect(nextTextarea.value).toBe("");
     act(() => setTextareaValue(nextTextarea, "Stage 2 approved"));
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="execution-stage-approve"]')!.disabled).toBe(false);
+  });
+
+  it("clears the note and unlocks actions when the same stage enters a new pending attempt", async () => {
+    const onSubmit = vi.fn(async () => true);
+
+    act(() => {
+      root.render(
+        <ExecutionStageDecisionCard
+          issue={makeIssue()}
+          currentUserId="approver-1"
+          onSubmit={onSubmit}
+        />,
+      );
+    });
+
+    const textarea = container.querySelector<HTMLTextAreaElement>('[data-testid="execution-stage-decision-note"]')!;
+    act(() => setTextareaValue(textarea, "Round 1 changes requested"));
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="execution-stage-request-changes"]')!.click();
+    });
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="execution-stage-approve"]')!.disabled).toBe(true);
+
+    act(() => {
+      root.render(
+        <ExecutionStageDecisionCard
+          issue={makeIssue({
+            executionState: {
+              ...makeIssue().executionState!,
+              currentStageAttemptId: ATTEMPT_2_ID,
+            },
+          })}
+          currentUserId="approver-1"
+          onSubmit={onSubmit}
+        />,
+      );
+    });
+
+    const nextTextarea = container.querySelector<HTMLTextAreaElement>('[data-testid="execution-stage-decision-note"]')!;
+    expect(nextTextarea.value).toBe("");
+    act(() => setTextareaValue(nextTextarea, "Round 2 approved"));
     expect(container.querySelector<HTMLButtonElement>('[data-testid="execution-stage-approve"]')!.disabled).toBe(false);
   });
 });

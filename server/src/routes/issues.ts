@@ -15501,14 +15501,19 @@ export function issueRoutes(
         hiddenAt: hiddenAtRaw,
         expectedExecutionPolicy,
         expectedExecutionStageId,
+        expectedExecutionStageAttemptId,
         expectedStatusVersion,
         onBehalfOfUserId: _requestedOnBehalfOfUserId,
         ...updateFields
       } = req.body;
+      if (expectedExecutionStageAttemptId !== undefined && expectedExecutionStageId === undefined) {
+        throw unprocessable("expectedExecutionStageAttemptId requires expectedExecutionStageId");
+      }
       if (expectedExecutionStageId !== undefined) {
         assertExpectedExecutionStageMatch({
           executionState: existing.executionState,
           expectedStageId: expectedExecutionStageId,
+          expectedStageAttemptId: expectedExecutionStageAttemptId,
           actor: {
             agentId: actor.agentId ?? null,
             userId: actor.actorType === "user" ? actor.actorId : null,
@@ -16613,6 +16618,7 @@ export function issueRoutes(
             ? existing.executionPolicy ?? null
             : expectedExecutionPolicy,
         expectedExecutionStageId,
+        expectedExecutionStageAttemptId,
         expectedStatusVersion,
         ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
         actorAgentId: actor.agentId ?? null,

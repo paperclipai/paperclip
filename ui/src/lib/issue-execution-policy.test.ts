@@ -191,9 +191,11 @@ describe("buildExecutionPolicy", () => {
 });
 
 describe("getPendingExecutionStageForUser", () => {
+  const ATTEMPT_ID = "22222222-2222-4222-8222-222222222222";
   const baseExecutionState = {
     status: "pending" as const,
     currentStageId: STAGE_ID,
+    currentStageAttemptId: ATTEMPT_ID,
     currentStageIndex: 0,
     currentStageType: "approval" as const,
     currentParticipant: { type: "user" as const, agentId: null, userId: "board-approver" },
@@ -212,22 +214,25 @@ describe("getPendingExecutionStageForUser", () => {
       ),
     ).toEqual({
       stageId: STAGE_ID,
+      stageAttemptId: ATTEMPT_ID,
       stageType: "approval",
       canRequestChanges: true,
     });
   });
 
-  it("reports canRequestChanges=false when no return assignee is recorded", () => {
+  it("reports stageAttemptId=null for legacy pending states without currentStageAttemptId and canRequestChanges=false without return assignee", () => {
+    const { currentStageAttemptId: _omitted, ...legacyState } = baseExecutionState;
     expect(
       getPendingExecutionStageForUser(
         {
           status: "in_review",
-          executionState: { ...baseExecutionState, currentStageType: "review", returnAssignee: null },
+          executionState: { ...legacyState, currentStageType: "review", returnAssignee: null },
         },
         "board-approver",
       ),
     ).toEqual({
       stageId: STAGE_ID,
+      stageAttemptId: null,
       stageType: "review",
       canRequestChanges: false,
     });
@@ -277,10 +282,13 @@ describe("getPendingExecutionStageForUser", () => {
 });
 
 describe("buildExecutionStageDecisionUpdate", () => {
+  const ATTEMPT_ID = "22222222-2222-4222-8222-222222222222";
+
   it("builds a fenced approval update with status done and trimmed comment", () => {
     expect(
       buildExecutionStageDecisionUpdate({
         stageId: STAGE_ID,
+        stageAttemptId: ATTEMPT_ID,
         decision: "approve",
         comment: "  Approved for release.  ",
       }),
@@ -288,6 +296,7 @@ describe("buildExecutionStageDecisionUpdate", () => {
       status: "done",
       comment: "Approved for release.",
       expectedExecutionStageId: STAGE_ID,
+      expectedExecutionStageAttemptId: ATTEMPT_ID,
     });
   });
 
@@ -295,6 +304,7 @@ describe("buildExecutionStageDecisionUpdate", () => {
     expect(
       buildExecutionStageDecisionUpdate({
         stageId: STAGE_ID,
+        stageAttemptId: null,
         decision: "request_changes",
         comment: "  Please fix the layout spacing.  ",
       }),
@@ -302,13 +312,14 @@ describe("buildExecutionStageDecisionUpdate", () => {
       status: "in_progress",
       comment: "Please fix the layout spacing.",
       expectedExecutionStageId: STAGE_ID,
+      expectedExecutionStageAttemptId: null,
     });
   });
 });
 
 describe("statusRequiresExecutionStageDecision", () => {
-  const stageWithReturn = { stageId: STAGE_ID, stageType: "approval" as const, canRequestChanges: true };
-  const stageWithoutReturn = { stageId: STAGE_ID, stageType: "approval" as const, canRequestChanges: false };
+  const stageWithReturn = { stageId: STAGE_ID, stageAttemptId: null, stageType: "approval" as const, canRequestChanges: true };
+  const stageWithoutReturn = { stageId: STAGE_ID, stageAttemptId: null, stageType: "approval" as const, canRequestChanges: false };
 
   it("requires a decision for done, and for in_progress only when changes can be requested", () => {
     expect(statusRequiresExecutionStageDecision("done", stageWithReturn)).toBe(true);

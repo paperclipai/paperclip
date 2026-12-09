@@ -675,9 +675,12 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     const issueId = randomUUID();
     const stage1Id = randomUUID();
     const stage2Id = randomUUID();
+    const attempt1Id = randomUUID();
+    const attempt2Id = randomUUID();
     const pendingStage1 = {
       status: "pending" as const,
       currentStageId: stage1Id,
+      currentStageAttemptId: attempt1Id,
       currentStageIndex: 0,
       currentStageType: "approval" as const,
       currentParticipant: { type: "user" as const, agentId: null, userId: "approver-1" },
@@ -690,6 +693,7 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     const pendingStage2 = {
       ...pendingStage1,
       currentStageId: stage2Id,
+      currentStageAttemptId: attempt2Id,
       currentStageIndex: 1,
       currentParticipant: { type: "user" as const, agentId: null, userId: "approver-2" },
       completedStageIds: [stage1Id],
@@ -708,9 +712,20 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
         status: "done",
         executionState: null,
         expectedExecutionStageId: stage1Id,
+        expectedExecutionStageAttemptId: attempt1Id,
         actorUserId: "wrong-user",
       }),
     ).rejects.toMatchObject({ status: 409, details: { code: "execution_stage_participant_mismatch" } });
+
+    await expect(
+      svc.update(issueId, {
+        status: "done",
+        executionState: null,
+        expectedExecutionStageId: stage1Id,
+        expectedExecutionStageAttemptId: attempt2Id,
+        actorUserId: "approver-1",
+      }),
+    ).rejects.toMatchObject({ status: 409, details: { code: "execution_stage_changed" } });
 
     const results = await Promise.allSettled([
       svc.update(issueId, {
@@ -718,12 +733,14 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
         assigneeUserId: "approver-2",
         executionState: pendingStage2,
         expectedExecutionStageId: stage1Id,
+        expectedExecutionStageAttemptId: attempt1Id,
         actorUserId: "approver-1",
       }),
       svc.update(issueId, {
         status: "done",
         executionState: null,
         expectedExecutionStageId: stage1Id,
+        expectedExecutionStageAttemptId: attempt1Id,
         actorUserId: "approver-1",
       }),
     ]);

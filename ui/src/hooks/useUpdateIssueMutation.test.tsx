@@ -56,6 +56,7 @@ describe("isReplayableIssueUpdate", () => {
     expect(isReplayableIssueUpdate({ comment: "hi" })).toBe(false);
     expect(isReplayableIssueUpdate({ interrupt: true })).toBe(false);
     expect(isReplayableIssueUpdate({ status: "done", expectedExecutionStageId: "11111111-1111-4111-8111-111111111111" })).toBe(false);
+    expect(isReplayableIssueUpdate({ status: "done", expectedExecutionStageAttemptId: "22222222-2222-4222-8222-222222222222" })).toBe(false);
   });
 });
 

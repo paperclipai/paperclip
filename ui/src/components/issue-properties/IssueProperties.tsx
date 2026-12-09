@@ -218,8 +218,9 @@ interface IssuePropertiesProps {
   childIssues?: Issue[];
   issueLinkState?: unknown;
   onAddSubIssue?: () => void;
-  onUpdate: (data: Record<string, unknown>) => Promise<boolean> | boolean | void;
+  onUpdate: (data: Record<string, unknown>) => void;
   onFocusExecutionDecision?: () => void;
+  onSubmitExecutionDecision?: (data: Record<string, unknown>) => Promise<boolean>;
   inline?: boolean;
   /** Whether an agent run is currently in flight on this issue, so the assignee
    * picker can warn that reassigning will interrupt it. */
@@ -272,6 +273,7 @@ export function IssueProperties({
   onAddSubIssue,
   onUpdate,
   onFocusExecutionDecision,
+  onSubmitExecutionDecision,
   inline,
   hasActiveRun = false,
   externalObjects,
@@ -2411,11 +2413,13 @@ export function IssueProperties({
               if (statusRequiresExecutionStageDecision(status, pendingExecutionStage)) {
                 if (onFocusExecutionDecision) {
                   onFocusExecutionDecision();
-                } else {
+                  return;
+                }
+                if (onSubmitExecutionDecision) {
                   inlineExecutionDecisionNoteRef.current?.scrollIntoView?.({ block: "nearest" });
                   inlineExecutionDecisionNoteRef.current?.focus();
+                  return;
                 }
-                return;
               }
               onUpdate({ status });
             }}
@@ -2789,17 +2793,17 @@ export function IssueProperties({
                 Record decision
               </Button>
             </PropertyRow>
-          ) : (
+          ) : onSubmitExecutionDecision ? (
             <div className="pt-1.5">
               <ExecutionStageDecisionCard
                 issue={issue}
                 currentUserId={currentUserId}
-                onSubmit={async (data) => (await onUpdate(data)) !== false}
+                onSubmit={onSubmitExecutionDecision}
                 noteRef={inlineExecutionDecisionNoteRef}
                 variant="compact"
               />
             </div>
-          )
+          ) : null
         ) : null}
 
         {showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "workspace_busy" ? (

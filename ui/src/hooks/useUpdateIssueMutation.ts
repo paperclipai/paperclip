@@ -34,7 +34,14 @@ export interface UpdateIssueContext {
  * second comment or interrupt twice. Updates with any of these never resend
  * on their own.
  */
-const NON_REPLAYABLE_FIELDS = ["comment", "interrupt", "attachmentIds", "reopen", "expectedExecutionStageId"] as const;
+const NON_REPLAYABLE_FIELDS = [
+  "comment",
+  "interrupt",
+  "attachmentIds",
+  "reopen",
+  "expectedExecutionStageId",
+  "expectedExecutionStageAttemptId",
+] as const;
 
 /** True when sending this update twice has the same effect as once. */
 export function isReplayableIssueUpdate(data: Record<string, unknown>): boolean {
@@ -209,7 +216,9 @@ export function useUpdateIssueMutation(options: UseUpdateIssueMutationOptions): 
       return {
         refs,
         rollback:
-          data.status === "cancelled" || data.expectedExecutionStageId !== undefined
+          data.status === "cancelled" ||
+          data.expectedExecutionStageId !== undefined ||
+          data.expectedExecutionStageAttemptId !== undefined
             ? []
             : applyOptimisticIssueUpdate(queryClient, companyId, refs, data),
       };

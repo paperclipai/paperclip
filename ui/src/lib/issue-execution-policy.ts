@@ -12,6 +12,7 @@ type StageType = "review" | "approval";
 
 export interface PendingExecutionStageForUser {
   stageId: string;
+  stageAttemptId: string | null;
   stageType: StageType;
   canRequestChanges: boolean;
 }
@@ -31,6 +32,7 @@ export function getPendingExecutionStageForUser(
   }
   return {
     stageId: state.currentStageId,
+    stageAttemptId: state.currentStageAttemptId ?? null,
     stageType: state.currentStageType,
     canRequestChanges: Boolean(state.returnAssignee),
   };
@@ -46,17 +48,20 @@ export function statusRequiresExecutionStageDecision(
 
 export function buildExecutionStageDecisionUpdate(input: {
   stageId: string;
+  stageAttemptId?: string | null;
   decision: "approve" | "request_changes";
   comment: string;
 }): {
   status: "done" | "in_progress";
   comment: string;
   expectedExecutionStageId: string;
+  expectedExecutionStageAttemptId: string | null;
 } {
   return {
     status: input.decision === "approve" ? "done" : "in_progress",
     comment: input.comment.trim(),
     expectedExecutionStageId: input.stageId,
+    expectedExecutionStageAttemptId: input.stageAttemptId ?? null,
   };
 }
 const nullablePolicySchema = issueExecutionPolicySchema.nullable();

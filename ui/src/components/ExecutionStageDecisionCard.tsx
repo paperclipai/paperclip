@@ -34,7 +34,7 @@ export function ExecutionStageDecisionCard({
 }: ExecutionStageDecisionCardProps) {
   const pendingStage = getPendingExecutionStageForUser(issue, currentUserId);
   const stageKey = pendingStage
-    ? `${issue.id}:${pendingStage.stageId}:${currentUserId ?? ""}`
+    ? `${issue.id}:${pendingStage.stageId}:${pendingStage.stageAttemptId ?? ""}:${currentUserId ?? ""}`
     : null;
   const noteId = useId();
   const [note, setNote] = useState("");
@@ -70,6 +70,7 @@ export function ExecutionStageDecisionCard({
       const ok = await onSubmit(
         buildExecutionStageDecisionUpdate({
           stageId: pendingStage.stageId,
+          stageAttemptId: pendingStage.stageAttemptId,
           decision,
           comment: trimmedNote,
         }),
