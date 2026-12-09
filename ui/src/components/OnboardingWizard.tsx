@@ -239,7 +239,6 @@ type AdapterType = string;
 
 const ADVANCED_ONBOARDING_ADAPTER_TYPES = new Set([
   "gemini_local",
-  "grok_local",
   "opencode_local",
   "cursor",
 ]);
@@ -3796,6 +3795,9 @@ function OnboardingWizardInner({
                         id: opt.type,
                         label: CONNECT_SOURCE_NAMES[opt.type] ?? opt.label,
                         icon: <ModelSourceMark type={opt.type} Fallback={opt.icon} />,
+                        ...(ADVANCED_ONBOARDING_ADAPTER_TYPES.has(opt.type)
+                          ? { credentialMode: "api" as const }
+                          : {}),
                       }))}
                       mode={credentialMode}
                       selectedId={
