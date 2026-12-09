@@ -876,6 +876,42 @@ describe("MarkdownEditor", () => {
     });
   });
 
+  it("defers a quote into the fallback textarea until IME composition ends", async () => {
+    mdxEditorMockState.emitMountParseError = true;
+    const handleChange = vi.fn();
+    const editorRef = { current: null as MarkdownEditorRef | null };
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <MarkdownEditor ref={editorRef} value="Draft <= v1" onChange={handleChange} placeholder="Markdown body" />,
+      );
+    });
+
+    await flush();
+    await vi.waitFor(() => {
+      expect(container.querySelector("textarea")).not.toBeNull();
+    });
+    const textarea = container.querySelector("textarea")!;
+    const quote = { text: "quoted", href: "https://example.test/issues/1#comment-c1" };
+
+    await act(async () => {
+      textarea.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      editorRef.current!.insertQuote({ quote, current: () => true, atEnd: true });
+    });
+    expect(handleChange).not.toHaveBeenCalled();
+
+    await act(async () => {
+      textarea.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(handleChange).toHaveBeenLastCalledWith("Draft <= v1\n\n> quoted [Original comment](<https://example.test/issues/1#comment-c1>)");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
   it("falls back to a raw textarea when the rich editor crashes during render", async () => {
     mdxEditorMockState.throwOnRender = true;
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});

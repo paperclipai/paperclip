@@ -1,8 +1,7 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { authApi } from "@/api/auth";
-import { issuesApi } from "@/api/issues";
 import type { IssueComment } from "@paperclipai/shared";
+import { cn } from "@/lib/utils";
 import type { MarkdownEditorRef } from "./MarkdownEditor";
 
 const QuoteComposer = createContext<((editor: RefObject<MarkdownEditorRef | null>) => () => void) | null>(null);
@@ -35,8 +34,6 @@ function readSelection(root: HTMLElement) {
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (node.textContent && range.intersectsNode(node) && node.parentElement && !isVisible(node.parentElement, body)) return null;
   }
-  // Preserve rendered line and paragraph boundaries from the browser. The
-  // enclosing comment body, rather than the paragraph, is the selection scope.
   const text = selection.toString().replace(/\r\n?|[\u2028\u2029]/g, "\n").trim();
   if (!text) return null;
   const bounds = range.getBoundingClientRect();
@@ -65,10 +62,17 @@ export function SelectedCommentQuote({
 }) {
   const root = useRef<HTMLDivElement>(null);
   const composers = useRef(new Map<RefObject<MarkdownEditorRef | null>, object>());
+  const [composerCount, setComposerCount] = useState(0);
   const [register] = useState(() => (editor: RefObject<MarkdownEditorRef | null>) => {
     composers.current.set(editor, {});
-    return () => { composers.current.delete(editor); };
+    setComposerCount(composers.current.size);
+    return () => {
+      composers.current.delete(editor);
+      setComposerCount(composers.current.size);
+    };
   });
+  const button = useRef<HTMLButtonElement>(null);
+  const [place, setPlace] = useState<{ for: ReturnType<typeof readSelection>; below: boolean; x: number; y: number } | null>(null);
   const [selection, setSelection] = useState<ReturnType<typeof readSelection>>(null);
   const latest = useRef({ issueId, companyId, userId, enabled, comments });
   latest.current = { issueId, companyId, userId, enabled, comments };
@@ -99,7 +103,19 @@ export function SelectedCommentQuote({
 
   const comment = comments.find(row => row.id === selection?.id && row.issueId === issueId
     && row.companyId === companyId && !row.deletedAt && !("clientStatus" in row && row.clientStatus));
-  const canQuote = enabled && issueId && companyId && userId && selection && comment;
+  const canQuote = enabled && issueId && companyId && userId && selection && comment && composerCount === 1;
+  const placement = place && place.for === selection ? place : null;
+
+  useLayoutEffect(() => {
+    const element = button.current;
+    if (!selection || !element || place?.for === selection) return;
+    const box = element.getBoundingClientRect();
+    const below = box.top < 0;
+    const reach = selection.rect.top - box.top;
+    const y = below ? Math.min(0, window.innerHeight - selection.rect.bottom - reach) : 0;
+    const x = Math.max(-box.left, Math.min(0, window.innerWidth - box.right));
+    setPlace({ for: selection, below, x, y });
+  });
   function quote() {
     if (!canQuote || !root.current) return;
     const captured = readSelection(root.current);
@@ -122,20 +138,7 @@ export function SelectedCommentQuote({
     owner.insertQuote({
       current,
       atEnd: matchMedia("(pointer: coarse)").matches,
-      async validate() {
-        try {
-          const before = await authApi.getSession();
-          if ((before?.user?.id ?? before?.session?.userId) !== userId || !current()) return null;
-          const record = await issuesApi.getComment(issueId, comment.id);
-          if (record.id !== comment.id || record.issueId !== issueId || record.companyId !== companyId
-            || record.deletedAt || record.body !== comment.body) return null;
-          const session = await authApi.getSession();
-          if ((session?.user?.id ?? session?.session?.userId) !== userId || !current()) return null;
-          return { text: captured.text, href: `${window.location.origin}${pathname}#comment-${record.id}` };
-        } catch {
-          return null;
-        }
-      },
+      quote: { text: captured.text, href: `${window.location.origin}${pathname}#comment-${comment.id}` },
     });
     setSelection(null);
   }
@@ -144,16 +147,24 @@ export function SelectedCommentQuote({
     <QuoteComposer.Provider value={register}>
       <div className="contents" ref={root}>{children}</div>
       {canQuote ? createPortal(
-        <button
-          type="button"
-          className="fixed z-50 rounded-md border bg-popover px-3 py-1.5 text-sm text-popover-foreground shadow-md"
-          style={{ left: Math.min(selection.rect.left, Math.max(0, window.innerWidth - 84)),
-            top: Math.max(0, Math.min(window.innerHeight - 40, selection.rect.top > 44 ? selection.rect.top - 38 : selection.rect.bottom + 4)) }}
-          onPointerDown={event => event.preventDefault()}
-          onClick={quote}
+        <div
+          className="pointer-events-none fixed z-50"
+          style={{ left: selection.rect.left, top: selection.rect.top, width: selection.rect.width, height: selection.rect.height }}
         >
-          引用
-        </button>,
+          <button
+            ref={button}
+            type="button"
+            className={cn(
+              "pointer-events-auto absolute left-0 whitespace-nowrap rounded-md border bg-popover px-3 py-1.5 text-sm text-popover-foreground shadow-md",
+              placement?.below ? "top-full mt-1" : "bottom-full mb-1",
+            )}
+            style={placement && (placement.x || placement.y) ? { translate: `${placement.x}px ${placement.y}px` } : undefined}
+            onPointerDown={event => event.preventDefault()}
+            onClick={quote}
+          >
+            Quote
+          </button>
+        </div>,
         document.body,
       ) : null}
     </QuoteComposer.Provider>

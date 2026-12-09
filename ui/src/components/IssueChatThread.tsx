@@ -2612,7 +2612,7 @@ function IssueChatAssistantMessage({
               </div>
             ) : (
               <div className="min-w-0 max-w-full space-y-3">
-                <div className="contents" data-quote-comment={anchorId?.startsWith("comment-") ? anchorId.slice(8) : undefined}>
+                <div className="contents" data-quote-comment={commentId && anchorId === `comment-${commentId}` ? commentId : undefined}>
                   <IssueChatAssistantParts message={message} hasCoT={false} />
                 </div>
                 <StandaloneSchemaBlockList
