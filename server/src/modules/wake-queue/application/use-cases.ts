@@ -211,7 +211,7 @@ async function runReleaseDrain(
     }
 
     const ordinaryTaskComment = !candidate.authorizedFailedChatRetry && candidate.payload.mutation !== "interaction" &&
-      !candidate.preservesIndependentContinuation && candidate.queuedCommentIds.length > 0 &&
+      (!candidate.preservesIndependentContinuation || candidate.payload.mutation === "comment") && candidate.queuedCommentIds.length > 0 &&
       ["issue_commented", "issue_reopened_via_comment"].includes(candidate.wakeReason ?? candidate.reason ?? "");
     if (ordinaryTaskComment && candidate.agentId !== issue.assigneeAgentId) {
       if (input.resumeStrandedQueue || run.agentId !== issue.assigneeAgentId) {
