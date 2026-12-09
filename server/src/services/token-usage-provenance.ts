@@ -6,9 +6,13 @@ const PER_RUN_MARKER = { version: "per-run/v1", completeness: "complete" } as co
 export function tokenAccountingProvenance(usage: unknown): typeof PER_RUN_MARKER | undefined {
   if (!usage || typeof usage !== "object" || Array.isArray(usage)) return undefined;
   const row = usage as Record<string, unknown>;
-  return row.accountingVersion === "per-run/v1" && row.usageSource === "per_run"
-    && row.usageCompleteness === "complete" && row.accountingReceiptReady === true
-    ? PER_RUN_MARKER : undefined;
+  if (row.usageSource !== "per_run" || row.accountingReceiptReady !== true || row.accountingCaptureFailed === true) return undefined;
+  if (![row.inputTokens, row.cachedInputTokens, row.outputTokens]
+    .every(value => typeof value === "number" && Number.isFinite(value) && value >= 0)) return undefined;
+  const certified = row.accountingVersion !== undefined || row.usageCompleteness !== undefined
+    ? row.accountingVersion === "per-run/v1" && row.usageCompleteness === "complete"
+    : typeof row.accountingReceiptId === "string";
+  return certified ? PER_RUN_MARKER : undefined;
 }
 
 export function hasCompleteTokenAccounting(provenance: unknown): boolean {

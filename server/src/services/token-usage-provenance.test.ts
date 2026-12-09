@@ -3,7 +3,8 @@ import { adapterTokenAccounting } from "./adapter-token-certification.js";
 import { hasCompleteTokenAccounting, preserveTokenAccounting, tokenAccountingProvenance } from "./token-usage-provenance.js";
 
 describe("token usage provenance", () => {
-  const complete = { accountingVersion: "per-run/v1", usageSource: "per_run", usageCompleteness: "complete", accountingReceiptReady: true };
+  const complete = { accountingVersion: "per-run/v1", usageSource: "per_run", usageCompleteness: "complete", accountingReceiptReady: true,
+    inputTokens: 10, cachedInputTokens: 0, outputTokens: 2 };
 
   it("marks only complete per-run usage", () => {
     expect(tokenAccountingProvenance(complete)).toEqual({ version: "per-run/v1", completeness: "complete" });
@@ -12,6 +13,25 @@ describe("token usage provenance", () => {
     }
     expect(tokenAccountingProvenance(null)).toBeUndefined();
     expect(tokenAccountingProvenance([complete])).toBeUndefined();
+  });
+
+  it("marks a ready per-run receipt that the server saved for a native run", () => {
+    const receipt = { usageSource: "per_run", accountingReceiptReady: true, accountingReceiptId: "receipt-1",
+      inputTokens: 120, cachedInputTokens: 40, outputTokens: 12 };
+    expect(tokenAccountingProvenance(receipt)).toEqual({ version: "per-run/v1", completeness: "complete" });
+    for (const change of [
+      { accountingReceiptReady: false },
+      { usageSource: "session_cumulative" },
+      { usageSource: undefined },
+      { accountingReceiptId: undefined },
+      { accountingCaptureFailed: true },
+      { inputTokens: undefined },
+      { outputTokens: -1 },
+    ]) {
+      expect(tokenAccountingProvenance({ ...receipt, ...change })).toBeUndefined();
+    }
+    expect(tokenAccountingProvenance({ usageSource: "per_run", accountingReceiptReady: true,
+      inputTokens: 1, cachedInputTokens: 0, outputTokens: 1 })).toBeUndefined();
   });
 
   it("keeps the marker through a price correction", () => {

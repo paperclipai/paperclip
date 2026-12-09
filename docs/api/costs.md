@@ -80,7 +80,12 @@ It appears on:
 
 `usageKnown` is computed from cost events only. A run that recorded no cost event adds nothing to the totals and does not make the row `false`. A timeline span reads its own run's usage record instead: it is `true` only when that run has the per-run marker.
 
-The server sets the marker only for adapters with verified per-run token counts. No adapter has it yet, so rows that count any cost event are `false` for now.
+The server sets the marker on a run's cost events from the usage it saved for that run. The usage must have `usageSource: "per_run"`, `accountingReceiptReady: true` and numeric token counts, and one of:
+
+- a server accounting receipt (runs that report usage through accounting receipts, such as native runs);
+- for usage reported at run completion, an adapter on the server's verified per-run list. That list is empty for now, so such usage stays `false`.
+
+A receipt the adapter marks incomplete, such as session-delta usage whose baseline is missing, whose counter was reset, or whose value is a default 0, is not ready, so its events count as `false`. So does session-cumulative usage.
 
 ## Subscriptions and Provider Quota
 

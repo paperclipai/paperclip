@@ -15,7 +15,7 @@ import {
   issues,
   projects,
 } from "@paperclipai/db";
-import { costService } from "../services/costs.ts";
+import { costService, createCostEventInTransaction } from "../services/costs.ts";
 import { financeService } from "../services/finance.ts";
 import {
   getEmbeddedPostgresTestSupport,
@@ -515,6 +515,41 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     });
     expect(await costs.byBiller(companyId)).toEqual([expect.objectContaining({ inputTokens: 300, usageKnown: false })]);
     expect((await costs.byUser(companyId)).rows.every(row => typeof row.inputTokens === "number")).toBe(true);
+  });
+
+  it("reports usageKnown from the accounting receipt saved on a native run", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    const verified = { usageSource: "per_run", accountingReceiptReady: true, accountingReceiptId: "receipt-1",
+      inputTokens: 120, cachedInputTokens: 40, outputTokens: 12, provider: "acpx", costStatus: "reported", costUsd: 0.05 };
+    const cases = [
+      { name: "verified", usage: verified, known: true },
+      { name: "receipt not ready", usage: { ...verified, accountingReceiptReady: false }, known: false },
+      { name: "no receipt", usage: { inputTokens: 120, cachedInputTokens: 40, outputTokens: 12, accountingReceiptReady: true, usageSource: "per_run" }, known: false },
+      { name: "session cumulative", usage: { ...verified, usageSource: "session_cumulative", accountingReceiptReady: false }, known: false },
+    ];
+    for (const [index, item] of cases.entries()) {
+      const agentId = randomUUID();
+      const runId = randomUUID();
+      await db.insert(agents).values({ id: agentId, companyId, name: item.name, role: "engineer", status: "active",
+        adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "on_demand", status: "succeeded",
+        runtimeMode: "native", usageJson: item.usage, finishedAt: new Date() });
+      await db.transaction(async (tx) => createCostEventInTransaction(tx as unknown as typeof db, companyId, {
+        idempotencyKey: `heartbeat:${runId}:final`, agentId, heartbeatRunId: runId, provider: "acpx", biller: "acpx",
+        billingType: "metered_api", costStatus: "reported", model: "acpx-model",
+        inputTokens: 120, cachedInputTokens: 40, outputTokens: 12, costCents: 5, occurredAt: new Date(Date.now() - index),
+      }));
+    }
+    const rows = await costs.byAgent(companyId);
+    for (const item of cases) {
+      expect(rows.find(row => row.agentName === item.name), item.name).toMatchObject({ inputTokens: 120, usageKnown: item.known });
+    }
   });
 
   it("marks metered usage with no known price as unpriced in the agent, model and project reports", async () => {
