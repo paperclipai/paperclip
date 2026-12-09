@@ -136,7 +136,7 @@ import { createNativeToolTrace, type NativeToolTrace } from "./native-tool-trace
 import { createNativeProviderFailureObservation, nativeProviderUsageLimitFromEvent } from "./native-provider-failure.js";
 import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
-import { admitUnclaimedNativeBootstrapRetry } from "./native-bootstrap-retry.js";
+import { admitIncompletePluginBootstrapRetry, admitUnclaimedNativeBootstrapRetry } from "./native-bootstrap-retry.js";
 import { attemptLaunchesFreshBootstrap, RUNNERD_CONTROL_PLANE_STATE_SCHEMAS, runnerdStateIsIncompleteBootstrap,
   runnerdStateHasNoProviderTurn, runnerdStateIsOpenedSessionBeforeTurn, runnerdStateIsUnconnectedBootstrap } from "./native-bootstrap-proof.js";
 import { createNativeDeliverableTextObservation } from "./native-deliverable-text.js";
@@ -2865,7 +2865,7 @@ function retireFailedBeforeTurnSessionRoot(execution: NativeExecutionInput): voi
 
 function quarantineRunnerdStateRoot(
   root: string,
-  reason: "identity_indeterminate" | "identity_mismatch",
+  reason: "identity_indeterminate" | "identity_mismatch" | "bootstrap_retry_retired",
 ): string {
   const stateBase = resolve(runnerdStateBase());
   const resolvedRoot = resolve(root);
@@ -6721,7 +6721,7 @@ async function readAndSavePluginRunnerCheckpoint(
   savePluginRunnerCheckpoint(root, result.state, identity);
 }
 
-async function migrateRunnerdStateRootForExecution(
+export async function migrateRunnerdStateRootForExecution(
   input: Omit<Parameters<typeof migrateRunnerdStateRoot>[0], "onPluginCheckpointRetired">,
 ): Promise<{ binding?: VerifiedWarmTransitionBinding; pluginCheckpointRetired: boolean }> {
   let pluginCheckpointRetired = false;
@@ -6821,8 +6821,7 @@ async function migrateRunnerdStateRoot(input: {
     const taskTarget = input.runnerExecutionTarget;
     if (durableIdentityMatchesExecution(identity, input.execution)
       && taskTarget?.kind === "remote" && taskTarget.transport === "sandbox" && taskTarget.runnerTask && taskTarget.leaseId
-      && (input.restartRecovery?.kind === "resume_dead_runner"
-        || (!input.restartRecovery && identity.environmentLeaseId !== taskTarget.leaseId))) {
+      && input.restartRecovery?.kind === "resume_dead_runner") {
       const resumeFrom = taskTarget.sandboxLeaseAcquisition?.outcome === "resumed" ? undefined : await resolvePluginTaskResume(input.db, { companyId: input.execution.binding.companyId,
         leaseId: taskTarget.leaseId, priorIdentity: identity, inspectCheckpoint: true });
       await readAndSavePluginRunnerCheckpoint(scoped, taskTarget.runnerTask, identity, resumeFrom);
@@ -6885,14 +6884,40 @@ async function migrateRunnerdStateRoot(input: {
         && input.runnerExecutionTarget?.kind === "remote"
         && runnerdAuthorityLifecycle(scoped, identity) === "absent"
         && await admitUnclaimedNativeBootstrapRetry({ db: input.db, execution: input.execution,
-          leaseOwner: input.bootstrapRetryLeaseOwner, preparedExecutionAdmission: input.preparedExecutionAdmission,
+          leaseOwner: input.bootstrapRetryLeaseOwner, environmentLeaseId: identity.environmentLeaseId,
+          preparedExecutionAdmission: input.preparedExecutionAdmission,
           localStateContents: readBoundedNativeFile(resolve(scoped, "control-plane", "control-plane-state.json"),
-            8 * 1024 * 1024, "native_runner_checkpoint_invalid").toString("utf8") })) return;
+            8 * 1024 * 1024, "native_runner_checkpoint_invalid").toString("utf8") })) {
+        if (taskTarget?.kind === "remote" && taskTarget.transport === "sandbox" && taskTarget.runnerTask && taskTarget.leaseId
+          && identity.environmentLeaseId !== taskTarget.leaseId) {
+          quarantineRunnerdStateRoot(scoped, "bootstrap_retry_retired");
+        }
+        return;
+      }
       if (!input.restartRecovery
         && taskTarget?.kind === "remote" && taskTarget.transport === "sandbox" && taskTarget.runnerTask && taskTarget.leaseId
-        && identity.environmentLeaseId === taskTarget.leaseId
-        && runnerdAuthorityLifecycle(scoped, identity) === "absent") {
-        await readAndSavePluginRunnerCheckpoint(scoped, taskTarget.runnerTask, identity);
+        && (identity.environmentLeaseId !== taskTarget.leaseId || runnerdAuthorityLifecycle(scoped, identity) === "absent")) {
+        const resumeFrom = identity.environmentLeaseId !== taskTarget.leaseId
+          && taskTarget.sandboxLeaseAcquisition?.outcome !== "resumed"
+          ? await resolvePluginTaskResume(input.db, { companyId: input.execution.binding.companyId,
+              leaseId: taskTarget.leaseId, priorIdentity: identity, inspectCheckpoint: true })
+          : undefined;
+        try {
+          await readAndSavePluginRunnerCheckpoint(scoped, taskTarget.runnerTask, identity, resumeFrom);
+        } catch (error) {
+          if (!input.retainedWarmOwnerRunId && input.bootstrapRetryLeaseOwner
+            && isConfirmedStoppedUnavailablePluginCheckpoint(error)
+            && runnerdAuthorityLifecycle(scoped, identity) === "absent"
+            && runnerdStateProvesIncompleteBootstrap(scoped, { localProcesses: false })
+            && await admitIncompletePluginBootstrapRetry({ db: input.db, execution: input.execution,
+              leaseOwner: input.bootstrapRetryLeaseOwner, runnerInstanceId: identity.runnerInstanceId,
+              environmentLeaseId: identity.environmentLeaseId,
+              preparedExecutionAdmission: input.preparedExecutionAdmission })) {
+            quarantineRunnerdStateRoot(scoped, "bootstrap_retry_retired");
+            return;
+          }
+          throw error;
+        }
       }
       if (
         runnerdAuthorityLifecycleWithVerifiedBackup({
@@ -13751,7 +13776,14 @@ async function executePaperclipNativeSessionAttempt(
           ? {
               binding: input.execution.binding,
               identity: { runnerInstanceId: effectiveRunnerInstanceId,
-                environmentLeaseId: durableRunnerBinding?.environmentLeaseId ?? input.execution.binding.executionWorkspaceId,
+                environmentLeaseId:
+                  (input.runnerExecutionTarget?.kind === "remote"
+                    && input.runnerExecutionTarget.transport === "sandbox"
+                    && input.runnerExecutionTarget.runnerTask
+                    ? input.runnerExecutionTarget.leaseId
+                    : undefined)
+                  ?? durableRunnerBinding?.environmentLeaseId
+                  ?? input.execution.binding.executionWorkspaceId,
                 runId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
                 turnId: `turn-${input.execution.binding.runId}`, itemId: `item-${input.execution.binding.runId}` },
               transientIngressFailure: sourceFailureCode === "runner_ingress_acquisition_failed" && error instanceof NativeRunnerIngressAcquisitionError
