@@ -77,6 +77,19 @@ describe("sandboxed parser worker bootstrap in a secure context", () => {
     }
   });
 
+  it("also locks the prototype chain, so the original getters are not reachable", () => {
+    const { scope } = createSecureContextScope();
+    const proto = Object.getPrototypeOf(scope);
+    runBootstrap(scope);
+
+    for (const name of ["caches", "indexedDB"]) {
+      const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+      expect(descriptor).toMatchObject({ value: undefined, writable: false, configurable: false });
+      expect(descriptor?.get).toBeUndefined();
+      expect(proto[name]).toBeUndefined();
+    }
+  });
+
   it("fails closed when a global on the scope itself cannot be shadowed", () => {
     const { scope } = createSecureContextScope();
     Object.defineProperty(scope, "fetch", { value: () => undefined, configurable: false, writable: false });
