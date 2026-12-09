@@ -34,6 +34,23 @@ export interface AcpxRecoveryBinding {
   profileSessionKey: string;
 }
 
+export class AcpxRecoveryIdentityMismatch extends Error {
+  readonly code = "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH";
+
+  constructor(field: string) {
+    super(`ACPX recovery identity does not match the persisted runtime record (${field})`);
+  }
+}
+
+const sessionIdFields = ["acpxRecordId", "backendSessionId", "agentSessionId"] as const;
+type ProviderSessionIds = Pick<AcpxExpectedSessionIdentity, typeof sessionIdFields[number]>;
+
+export function assertAcpxProviderSessionIds(expected: ProviderSessionIds, observed: ProviderSessionIds): void {
+  for (const field of sessionIdFields) {
+    if (expected[field] !== observed[field]) throw new AcpxRecoveryIdentityMismatch(field);
+  }
+}
+
 export interface AcpxIdentityRecord {
   schema: typeof ACPX_IDENTITY_RECORD_SCHEMA;
   normalizedSessionId: string;
@@ -256,17 +273,14 @@ export function verifyExpectedAcpxIdentity(
     expected.claudeEffort !== binding.claudeEffort ||
     expected.grokEffort !== binding.grokEffort || expected.grokDisableWebSearch !== binding.grokDisableWebSearch
   ) {
-    throw new Error(
-      "ACPX recovery identity conflicts with the immutable session configuration",
-    );
+    throw new AcpxRecoveryIdentityMismatch("immutable session configuration");
   }
   if (persisted === null) return;
 
   const record = parsePersistedRecord(persisted);
+  assertAcpxProviderLifetimeFence(expected.providerLifetimeFenceCandidates, record.providerLifetimeFenceCandidates);
+  assertAcpxProviderSessionIds(expected, record);
   if (
-    record.acpxRecordId !== expected.acpxRecordId ||
-    record.backendSessionId !== expected.backendSessionId ||
-    record.agentSessionId !== expected.agentSessionId ||
     record.normalizedSessionId !== binding.normalizedSessionId ||
     record.profileDigest !== binding.profileDigest ||
     record.workspaceDigest !== binding.workspaceDigest ||
@@ -276,15 +290,9 @@ export function verifyExpectedAcpxIdentity(
     record.mode !== binding.mode ||
     record.piThinkingLevel !== binding.piThinkingLevel ||
     record.claudeEffort !== binding.claudeEffort ||
-    record.grokEffort !== binding.grokEffort || record.grokDisableWebSearch !== binding.grokDisableWebSearch ||
-    !sameFenceCandidates(
-      record.providerLifetimeFenceCandidates,
-      expected.providerLifetimeFenceCandidates,
-    )
+    record.grokEffort !== binding.grokEffort || record.grokDisableWebSearch !== binding.grokDisableWebSearch
   ) {
-    throw new Error(
-      "ACPX recovery identity does not match the persisted runtime record",
-    );
+    throw new AcpxRecoveryIdentityMismatch("session configuration");
   }
 }
 
@@ -386,11 +394,13 @@ function validateFenceCandidates(
   }
 }
 
-function sameFenceCandidates(
-  left: readonly [number, number, number],
-  right: readonly [number, number, number],
-): boolean {
-  return left.every((port, index) => port === right[index]);
+export function assertAcpxProviderLifetimeFence(
+  expected: readonly [number, number, number],
+  observed: readonly [number, number, number],
+): void {
+  if (!expected.every((port, index) => port === observed[index])) {
+    throw new AcpxRecoveryIdentityMismatch("providerLifetimeFenceCandidates");
+  }
 }
 
 async function resolveWorkspace(value: string): Promise<string> {

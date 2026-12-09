@@ -67,6 +67,7 @@ export interface UIAdapterModule extends TranscriptParserSource {
   ConfigFields: ComponentType<AdapterConfigFieldsProps>;
   buildAdapterConfig: (values: CreateConfigValues, context?: {
     candidateHarnesses?: readonly { agent: "antigravity"; model: string }[];
+    allowIncompleteModel?: boolean;
   }) => Record<string, unknown>;
   /**
    * Optional issue-chat transcript presentation hints. Shared rendering code

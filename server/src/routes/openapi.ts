@@ -107,7 +107,7 @@ import {
   // Issue
   createIssueSchema,
   setIssueTitleSchema,
-  updateIssueSchema,
+  updateIssueRequestSchema,
   stalledReviewDecisionSchema,
   createIssueLabelSchema,
   addIssueCommentSchema,
@@ -4649,6 +4649,16 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/companies/by-prefix/{companyPrefix}/inbox/mine",
+  tags: ["issues"],
+  summary: "Get the board user's initial Mine inbox by company issue prefix",
+  description: "Board-only presentation read equivalent to GET /api/companies/{companyId}/inbox/mine, resolving the company by its URL issuePrefix so cold browser loads can start the Mine snapshot in parallel with JS and session bootstrap. Returns 404 when the prefix does not match an accessible company.",
+  request: { params: z.object({ companyPrefix: z.string() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 429: r.tooManyRequests },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/companies/{companyId}/inbox/mine",
   tags: ["issues"],
   summary: "Get the board user's initial Mine inbox and required task context",
@@ -4769,10 +4779,10 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Update an issue",
   description:
-    "When posting a comment, attachmentIds selects up to 20 unique uploaded attachments from this exact task and company. The comment, attachment binding, and issue update commit atomically. attachmentIds without a comment is rejected; Markdown links alone do not bind uploads. For a prepared backlog task, send exactly status=todo and expectedStatusVersion from the task response. The locked promotion returns 409 if the status or assignment changed. Other mutation fields with this guard return 422.",
+    "Use the dedicated completion tool for your active task when available. For other authorized updates to status=done, omit expectedStatusVersion. For a prepared backlog task, send exactly status=todo and expectedStatusVersion from the task response. The locked promotion returns 409 if the status or assignment changed. Other mutation fields with this guard return 422. When posting a comment, attachmentIds selects up to 20 unique uploaded attachments from this exact task and company. The comment, attachment binding, and issue update commit atomically. attachmentIds without a comment is rejected; Markdown links alone do not bind uploads.",
   request: {
     params: z.object({ id: z.string() }),
-    body: jsonBody(updateIssueSchema.partial()),
+    body: jsonBody(updateIssueRequestSchema),
   },
   responses: {
     200: r.ok(),

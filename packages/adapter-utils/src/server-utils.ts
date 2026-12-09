@@ -15,6 +15,7 @@ import { redactCommandText } from "./command-redaction.js";
 import { paperclipChatFilePreparationDelivery } from "./chat-file-delivery.js";
 import { withoutModelHiddenRunIds } from "./model-facing-history.js";
 import {
+  PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL,
   PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES,
   resolvePaperclipRunnerModel,
   normalizeLegacyRunnerProvider,
@@ -4546,8 +4547,11 @@ export function normalizePaperclipRunnerAdapterConfig(
   }
   if (next.provider === "acpx") {
     next.acpxAgent ??= "claude";
-    if (next.acpxAgent !== "pi" && next.acpxAgent !== "kimi") {
+    if (next.acpxAgent === "claude") {
       next.model = resolvePaperclipRunnerModel("acpx", config.model);
+    } else if (next.acpxAgent === "grok") {
+      const configured = typeof config.model === "string" ? config.model.trim() : "";
+      next.model = configured || PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL;
     }
   }
   // No stored lifecycle means the product default for these providers; never

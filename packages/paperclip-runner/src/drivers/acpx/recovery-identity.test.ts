@@ -318,7 +318,7 @@ describe("ACPX recovery identity", () => {
     ]) {
       expect(() =>
         verifyExpectedAcpxIdentity(changed, fixture.binding, null),
-      ).toThrow(/immutable session configuration/);
+      ).toThrow(expect.objectContaining({ code: "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH" }));
     }
   });
 

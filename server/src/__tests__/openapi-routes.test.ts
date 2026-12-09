@@ -815,8 +815,16 @@ describe("openapi routes", () => {
   it("advertises the guarded prepared-task promotion contract to API clients", async () => {
     const res = await request(createApp()).get("/api/openapi.json");
     const patch = res.body.paths["/api/issues/{id}"].patch;
-    expect(patch.requestBody.content["application/json"].schema.properties.expectedStatusVersion)
-      .toMatchObject({ type: "integer", minimum: 0 });
+    const [ordinaryUpdate, promotion] = patch.requestBody.content["application/json"].schema.oneOf;
+    expect(ordinaryUpdate.properties).not.toHaveProperty("expectedStatusVersion");
+    expect(promotion).toMatchObject({
+      properties: {
+        status: { enum: ["todo"] },
+        expectedStatusVersion: { type: "integer", minimum: 0 },
+      },
+      required: ["status", "expectedStatusVersion"],
+      additionalProperties: false,
+    });
     expect(patch.responses["409"]).toBeDefined();
     expect(patch.description).toContain("send exactly status=todo and expectedStatusVersion");
   });
