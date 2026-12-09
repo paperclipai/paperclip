@@ -25,11 +25,11 @@ type Story = StoryObj<typeof meta>;
 export const DefaultJourney: Story = {
   name: "00 · Start here · Managed by default",
   args: { scenario: "choose" },
-  parameters: { initialEntries: ["/PAP/apps/chat/connect?provider=slack"] },
+  parameters: { initialEntries: [start] },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
+    await expect(canvas.queryByRole("heading", { name: "Choose how to connect" })).not.toBeInTheDocument();
     await expect(canvas.queryByText("App configuration access token")).not.toBeInTheDocument();
-    await userEvent.click(await canvas.findByRole("button", { name: /^Chat with an agent/ }));
     await userEvent.click(await canvas.findByRole("button", { name: "Choose an active agent" }));
     await userEvent.click(await within(document.body).findByRole("button", { name: "Select Maya" }));
     await waitFor(() => expect(canvas.getByRole("button", { name: "Continue" })).toBeEnabled());
@@ -122,7 +122,6 @@ export const BrokerUnavailable: Story = {
   args: { scenario: "choose", managedAvailable: false },
   play: async context => {
     const entry = within(context.canvasElement);
-    await userEvent.click(await entry.findByRole("button", { name: /^Chat with an agent/ }));
     await userEvent.click(await entry.findByRole("button", { name: "Choose an active agent" }));
     await userEvent.click(await within(document.body).findByRole("button", { name: "Select Maya" }));
     await userEvent.click(await entry.findByRole("button", { name: "Continue" }));
