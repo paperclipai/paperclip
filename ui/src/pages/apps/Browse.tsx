@@ -49,7 +49,7 @@ import {
   GOOGLE_WORKSPACE_CONNECTOR_PROFILES,
   CONNECTABLE_APP_DEFINITIONS,
   normalizeConnectionQuery,
-  nativeConnectorRequiresCustomerOAuthApp,
+  nativeConnectorYieldsToAggregators,
 } from "@paperclipai/shared";
 import { useLocation, useNavigate, useParams } from "@/lib/router";
 import { PLUGIN_CATEGORIES, PLUGIN_CATEGORY_ORDER, PLUGIN_GRID, PluginCategories, PluginShelf, PluginTile, isPluginCategoryId, pluginCategoryId, pluginCategorySectionId, type PluginCategoryId, type PluginTileState } from "./PluginMarketplace";
@@ -81,6 +81,8 @@ import {
   type ChatEndpoint,
   type ChatProvider,
 } from "@/api/chatEndpoints";
+import { chatPluginDefinition, chatPluginDefinitions } from "./chat/chat-plugin";
+import { appGalleryPluginKey, appPluginHref } from "./app-plugin-routes";
 import { agentsApi } from "@/api/agents";
 import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import { QueryErrorState, queryViewKind, useQueryView } from "@/components/QueryView";
@@ -153,6 +155,20 @@ export type ConnectorRowModel = {
   upstreamCatalogApp?: AggregatorAppCatalogEntry;
 };
 
+function createChatPluginRow(slug: string, definition?: AppGalleryDisplayEntry): ConnectorRowModel {
+  return {
+    key: appGalleryPluginKey(slug),
+    slug,
+    name: definition ? appDefinitionName(definition) : slug,
+    description: definition ? appDefinitionDescription(definition) : "Manage saved chat connections.",
+    brandKey: slug,
+    entry: null,
+    applications: [],
+    connections: [],
+    chatEndpoints: [],
+  };
+}
+
 export const CATALOG_PAGE_SIZE = 50;
 
 /** Hand-picked for the "New and noteworthy" shelf; the catalog has no added-on date to sort by. */
@@ -223,21 +239,12 @@ function chatProviderForSlug(slug: string): ChatProvider | null {
 
 function chatConnectHref(
   slug: string,
-  toolHref: string | null,
   agentId?: string | null,
 ): string | null {
   const definition = getAppStoreDefinition(slug);
   const provider = chatProviderForSlug(slug);
   if (!definition || !provider) return null;
-  const params = new URLSearchParams({ provider });
-  const hasToolMethod = definition.methods.some(
-    (method) => method.purpose === "tool" && method.transport !== "chat_sdk",
-  );
-  const effectiveToolHref = hasToolMethod
-    ? (toolHref ?? `/apps/connect?source=${slug}`)
-    : null;
-  if (effectiveToolHref) params.set("toolHref", effectiveToolHref);
-  else params.set("purpose", "chat");
+  const params = new URLSearchParams({ provider, purpose: "chat" });
   if (agentId) params.set("agentId", agentId);
   return `/apps/chat/connect?${params.toString()}`;
 }
@@ -383,11 +390,7 @@ function connectorAction(
   if (row.aggregatorApp && isInstalled(row)) return { label: "Manage", href: null };
   const applicationId = row.applications[0]?.id ?? null;
   const chatHref = (row.slug === "agentmail" || chatConnectorsEnabled)
-    ? chatConnectHref(
-        row.slug,
-        row.entry ? connectHrefFor(row.entry) : null,
-        agentId,
-      )
+    ? chatConnectHref(row.slug, agentId)
     : null;
   if (row.connections.length > 0 || row.chatEndpoints.length > 0) {
     if (chatHref) return { label: "Add connection", href: chatHref };
@@ -471,7 +474,9 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const { enabled: memoryConnectorsEnabled } = useMemoryConnectorsEnabled();
   const connectorAvailability = useConnectorAvailability();
   const googleWorkspaceConnectorEnabled = connectorAvailability.enabled(getConnectableAppDefinition("google-workspace"));
-  const cloudManaged = useCloudInstance()?.managed === true;
+  const cloudInstance = useCloudInstance();
+  const cloudManaged = cloudInstance?.managed === true;
+  const nativeConnectorYieldOverrides = cloudInstance?.nativeConnectorYieldOverrides;
   const { setBreadcrumbs } = useBreadcrumbs();
   const { status: connectivityStatus } = useConnectivity();
   const [query, setQuery] = useState("");
@@ -718,7 +723,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     for (const entry of gallery) {
       const slug = appDefinitionSlug(entry);
       rowsBySlug.set(slug, {
-        key: `gallery:${slug}`,
+        key: appGalleryPluginKey(slug),
         slug,
         name: appDefinitionName(entry),
         description:
@@ -734,53 +739,11 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         chatEndpoints: [],
       });
     }
-    const nativeChatApps = [
-      { slug: "speko", name: "Speko", description: "Talk with an agent using experimental browser voice." },
-      { slug: "agentmail", name: "AgentMail", description: "Give agents email inboxes and handle each conversation as a task." },
-      { slug: "imessage-photon", name: "iMessage Photon", description: "Message agents and share photos from Apple Messages with a dedicated Photon number." },
-      {
-        slug: "slack",
-        name: "Slack",
-        description:
-          "Chat with agents from Slack channels and direct messages.",
-      },
-      {
-        slug: "github-code-review-bot",
-        name: "GitHub Code Review Bot",
-        description:
-          "Have an agent review pull requests and respond to GitHub mentions.",
-      },
-      {
-        slug: "discord",
-        name: "Discord",
-        description:
-          "Chat with agents from Discord channels, threads, and direct messages.",
-      },
-      {
-        slug: "microsoft-teams",
-        name: "Microsoft Teams",
-        description: "Chat with agents from Teams channels and conversations.",
-      },
-      {
-        slug: "telegram",
-        name: "Telegram",
-        description:
-          "Chat with agents from Telegram direct messages, groups, and topics.",
-      },
-    ] as const;
-    for (const item of nativeChatApps.filter(item => chatProviderVisible(item.slug, chatConnectorsEnabled))) {
-      if (rowsBySlug.has(item.slug)) continue;
-      rowsBySlug.set(item.slug, {
-        key: `native-chat:${item.slug}`,
-        slug: item.slug,
-        name: item.name,
-        description: item.description,
-        brandKey: item.slug,
-        entry: null,
-        applications: [],
-        connections: [],
-        chatEndpoints: [],
-      });
+    for (const definition of chatPluginDefinitions) {
+      const { slug } = definition;
+      if (chatProviderVisible(slug, chatConnectorsEnabled) && !rowsBySlug.has(slug)) {
+        rowsBySlug.set(slug, createChatPluginRow(slug, definition));
+      }
     }
 
     const customRows: ConnectorRowModel[] = [];
@@ -857,43 +820,24 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       });
     }
 
-    for (const endpoint of (chatEndpointsQuery.data ?? []).filter(endpoint => chatProviderVisible(endpoint.provider, chatConnectorsEnabled))) {
-      if (endpoint.status === "archived") continue;
-      let target = [...rowsBySlug.values()].find(
-        (row) => chatProviderForSlug(row.slug) === endpoint.provider,
-      );
-      if (!target) {
-        const names = {
-          speko: "Speko",
-          slack: "Slack",
-          github: "GitHub",
-          discord: "Discord",
-          "microsoft-teams": "Microsoft Teams",
-          telegram: "Telegram",
-          "imessage-photon": "iMessage Photon",
-  agentmail: "AgentMail",
-        } as const;
-        target = {
-          key: `chat:${endpoint.provider}`,
-          slug: endpoint.provider,
-          name: names[endpoint.provider],
-          description: `Chat with agents through ${names[endpoint.provider]}.`,
-          brandKey: endpoint.provider,
-          entry: null,
-          applications: [],
-          connections: [],
-          chatEndpoints: [],
-        };
-        customRows.push(target);
+    for (const endpoint of chatEndpointsQuery.data ?? []) {
+      if (endpoint.status === "archived" || !chatProviderVisible(endpoint.provider, chatConnectorsEnabled)) continue;
+      const definition = chatPluginDefinition(endpoint.provider);
+      const slug = definition?.slug ?? endpoint.provider;
+      let row = rowsBySlug.get(slug);
+      if (!row) {
+        row = createChatPluginRow(slug, definition);
+        rowsBySlug.set(slug, row);
       }
-      target.chatEndpoints.push(endpoint);
+      row.chatEndpoints.push(endpoint);
     }
 
     // Native definitions take precedence even when temporarily hidden or unavailable.
     // Public metadata never creates an application, account, or installed status.
-    // On Cloud, a native connector whose every setup path needs a customer-created
-    // OAuth app (such as Slack without Chat connectors) yields new setup to the
-    // aggregators' managed sign-in. Saved native accounts keep their native row.
+    // On Cloud, eligible native connectors whose every setup path needs a
+    // customer-created OAuth app yield new setup to MCP aggregators unless the
+    // connector declares `preferNativeSetup` or the deployment overrides yield
+    // policy. Saved native accounts always keep their native row.
     // Rows hold their final connections and chat endpoints from here on, so each slug's
     // answer is fixed for this pass. Cache it: the checks below ask once per catalog app.
     const yieldDecisions = new Map<string, boolean>();
@@ -905,14 +849,25 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       if (row?.connections.length || row?.chatEndpoints.length) yields = false;
       else if (!googleWorkspaceConnectorEnabled && BUILT_IN_GOOGLE_CONNECTOR_SLUGS.has(slug)) yields = true;
       else {
-        // Decide from the declared methods: the gallery drops a Cloud managed method
+        // Decide from the declared definition: the gallery drops a Cloud managed method
         // whose broker profile is unavailable, and that must not change setup routes.
-        const declaredMethods = getAppStoreDefinition(slug)?.methods ?? row?.entry?.methods;
+        const declared = getAppStoreDefinition(slug);
+        const declaredMethods = declared?.methods ?? row?.entry?.methods;
         yields = cloudManaged && Boolean(row?.entry)
           && (managedCatalogIdentities.has(aggregatorAppIdentity(row!.slug)) || managedCatalogIdentities.has(aggregatorAppIdentity(row!.name)))
-          && nativeConnectorRequiresCustomerOAuthApp({ ...row!.entry!, methods: declaredMethods ?? [] }, {
-            enableChatConnectors: chatConnectorsEnabled,
-          });
+          && nativeConnectorYieldsToAggregators(
+            {
+              ...row!.entry!,
+              ...(declared?.preferNativeSetup !== undefined ? { preferNativeSetup: declared.preferNativeSetup } : {}),
+              methods: declaredMethods ?? [],
+            },
+            {
+              enableChatConnectors: chatConnectorsEnabled,
+            },
+            {
+              overrides: nativeConnectorYieldOverrides,
+            },
+          );
       }
       yieldDecisions.set(slug, yields);
       return yields;
@@ -984,12 +939,17 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     galleryQuery.data,
     googleWorkspaceConnectorEnabled,
     cloudManaged,
+    nativeConnectorYieldOverrides,
     managedCatalog,
     managedCatalogIdentities,
     upstreamAppsBySlug,
   ]);
 
-  const openRow = pluginKey ? rows.find((row) => row.key === pluginKey || row.slug === pluginKey) ?? null : null;
+  // A saved gallery link can outlive its row when a feature or setup method becomes unavailable.
+  const openRowSlug = pluginKey?.match(/^(?:gallery|native-chat):(.+)$/)?.[1] ?? pluginKey;
+  const openRow = pluginKey
+    ? rows.find((row) => row.key === pluginKey) ?? rows.find((row) => row.slug === openRowSlug)
+    : null;
   const openRowName = openRow?.name ?? null;
   useEffect(() => {
     setBreadcrumbs(pluginKey ? [{ label: "Plugins", href: "/apps" }, { label: openRowName ?? "Plugin" }]
@@ -1142,7 +1102,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         darkLogoUrl={row.darkLogoUrl}
         state={state}
         statusLabel={state === "attention" ? "Needs attention" : "Connected"}
-        onOpen={() => navigate(row.networkConnections ? "/apps/tailscale" : `/apps/plugin/${encodeURIComponent(row.key)}`)}
+        onOpen={() => navigate(row.networkConnections ? "/apps/tailscale" : appPluginHref(row.key))}
         action={tileAction(connectActionFor(row))}
       />
     );

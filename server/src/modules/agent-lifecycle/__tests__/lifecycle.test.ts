@@ -322,22 +322,34 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await current(setupId)).adapterConfig.env).toEqual({ SETUP_LABEL: { type: "plain", value: "saved-native-value" } });
   });
 
-  it("holds an incomplete Copilot setup but still requires a model at final hire", async () => {
-    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board", membershipRole: "owner" });
-    const app = express(); app.use(express.json());
-    app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "board", companyIds: [companyId] }; next(); });
-    app.use("/api", agentRoutes(db)); app.use(errorHandler);
-    const setupId = randomUUID();
-    const body = { name: "Copilot setup", adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "copilot" } };
-    const created = await request(app).post(`/api/companies/${companyId}/agents`).send({ ...body, setupId });
-    expect(created.status, JSON.stringify(created.body)).toBe(201);
-    expect(created.body).toMatchObject({ id: setupId, pauseReason: "setup", lifecycleState: "paused" });
-    const finished = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({ ...body, setupAgentId: setupId });
-    expect(finished.status, JSON.stringify(finished.body)).toBe(422);
-    expect(finished.body.details?.code ?? finished.body.code).toBe("paperclip_runner_acpx_model_required");
-    expect((await current(setupId)).lifecycleHolds).toContain("setup");
-    await request(app).post(`/api/companies/${companyId}/agents`).send(body).expect(422);
-  });
+  it.each(["copilot", "cursor", "antigravity"] as const)(
+    "holds an incomplete %s setup without stamping a default model and still requires a model at final hire",
+    async (acpxAgent) => {
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board", membershipRole: "owner" });
+      const app = express(); app.use(express.json());
+      app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "board", companyIds: [companyId] }; next(); });
+      app.use("/api", agentRoutes(db)); app.use(errorHandler);
+      const setupId = randomUUID();
+      const body = { name: `${acpxAgent} setup`, adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent } };
+      const created = await request(app).post(`/api/companies/${companyId}/agents`).send({ ...body, setupId });
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      expect(created.body).toMatchObject({ id: setupId, pauseReason: "setup", lifecycleState: "paused" });
+      expect(created.body.adapterConfig.model).toBeUndefined();
+      if (acpxAgent !== "copilot") {
+        const patched = await request(app).patch(`/api/agents/${setupId}`).send({
+          adapterType: "paperclip_runner",
+          adapterConfig: { provider: "acpx", acpxAgent },
+        });
+        expect(patched.status, JSON.stringify(patched.body)).toBe(200);
+        expect(patched.body.adapterConfig.model).toBeUndefined();
+      }
+      const finished = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({ ...body, setupAgentId: setupId });
+      expect(finished.status, JSON.stringify(finished.body)).toBe(422);
+      expect(finished.body.details?.code ?? finished.body.code).toBe("paperclip_runner_acpx_model_required");
+      expect((await current(setupId)).lifecycleHolds).toContain("setup");
+      await request(app).post(`/api/companies/${companyId}/agents`).send(body).expect(422);
+    },
+  );
 
   it("lets a held name-only record choose Copilot before connecting an account", async () => {
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board", membershipRole: "owner" });
@@ -349,7 +361,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const config = { provider: "acpx", acpxAgent: "copilot" };
     const saved = await request(app).patch(`/api/agents/${setupId}`).send({ adapterType: "paperclip_runner", adapterConfig: config, metadata: { setupAdapterPending: false } });
     expect(saved.status, JSON.stringify(saved.body)).toBe(200);
-    expect(saved.body).toMatchObject({ id: setupId, pauseReason: "setup", adapterConfig: config });
+    expect(saved.body).toMatchObject({ id: setupId, pauseReason: "setup", adapterConfig: { ...config, model: "" } });
     expect(saved.body.runtimeConfig.aiConnection).toBeUndefined();
     const finished = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({ setupAgentId: setupId, name: "Name-only Copilot", adapterType: "paperclip_runner", adapterConfig: { ...config, model: "gpt-5.6-luna" } });
     expect(finished.status, JSON.stringify(finished.body)).toBe(422);

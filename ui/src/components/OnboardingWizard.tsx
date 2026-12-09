@@ -112,7 +112,7 @@ function resolveOnboardingConnectCta(input: {
     return { label: "Submit code", icon: "arrow", disabled: false };
   }
   if (input.connectPhase === "waiting") {
-    return { label: input.adapterType === "codex_local" ? "Waiting for auth…" : "Waiting for code…", icon: "spinner", disabled: true };
+    return { label: input.adapterType === "codex_local" || input.adapterType === "grok_local" ? "Waiting for auth…" : "Waiting for code…", icon: "spinner", disabled: true };
   }
   if (input.connectPhase !== "ready") return { label: "Next", icon: "arrow", disabled: true };
   if (input.connectStepNeedsLogin) {
@@ -234,7 +234,7 @@ type Step = 0 | 1 | 2 | 3 | 4 | 5;
 // wizard's registry-driven approach rather than a fixed union.
 type AdapterType = string;
 
-const ONBOARDING_ADAPTER_TYPES = new Set(["claude_local", "codex_local"]);
+const ONBOARDING_ADAPTER_TYPES = new Set(["claude_local", "codex_local", "grok_local"]);
 
 function restoreOnboardingAdapterType(savedAdapterType: unknown, provider?: unknown, savedCopilot?: unknown): AdapterType {
   if (savedAdapterType === "paperclip_runner" && provider === "pi") return "pi_local";
@@ -281,6 +281,7 @@ function adapterConfigHasAnthropicApiKey(config: Record<string, unknown>): boole
 const API_KEY_ENV_KEYS: Record<string, string> = {
   claude_local: ANTHROPIC_API_KEY_ENV_KEY,
   codex_local: "OPENAI_API_KEY",
+  grok_local: "XAI_API_KEY",
 };
 
 function apiKeyEnvKeyFor(adapterType: string): string {
@@ -1455,28 +1456,20 @@ function OnboardingWizardInner({
     isLocalAdapterCaps ||
     adapterType === "claude_local" ||
     adapterType === "codex_local" ||
+    adapterType === "grok_local" ||
     adapterType === "gemini_local" ||
     adapterType === "kimi_local" ||
     adapterType === "opencode_local" ||
     adapterType === "pi_local" ||
     adapterType === "cursor";
-  // Build adapter grids dynamically from the UI registry + display metadata.
-  // External/plugin adapters automatically appear with generic defaults, and
-  // server-disabled types are filtered out.
-  const { recommendedAdapters, moreAdapters } = useMemo(() => {
-    const all = listUIAdapters()
-      .filter((a) =>
-        ONBOARDING_ADAPTER_TYPES.has(a.type) &&
-        !disabledTypes.has(a.type) &&
-        isVisualAdapterChoice(a.type)
-      )
-      .map((a) => ({ ...getAdapterDisplay(a.type), type: a.type }));
-
-    return {
-      recommendedAdapters: all.filter((a) => a.recommended),
-      moreAdapters: all.filter((a) => !a.recommended),
-    };
-  }, [disabledTypes]);
+  const recommendedAdapters = useMemo(() => listUIAdapters()
+    .filter((a) =>
+      ONBOARDING_ADAPTER_TYPES.has(a.type) &&
+      !disabledTypes.has(a.type) &&
+      isVisualAdapterChoice(a.type)
+    )
+    .map((a) => ({ ...getAdapterDisplay(a.type), type: a.type })), [disabledTypes]);
+  const offeredSourceTypes = useMemo(() => new Set(recommendedAdapters.map((a) => a.type)), [recommendedAdapters]);
 
   /**
    * A source chosen from the visible row. Read off the row rather than off
@@ -1766,7 +1759,7 @@ function OnboardingWizardInner({
     if (!effectiveOnboardingOpen || step !== 4 || connectPhase !== "ready" ||
         !connectStepReady || connectStepNeedsLogin || connectCredentialStored ||
         credentialMode !== "subscription" ||
-        (adapterType !== "claude_local" && adapterType !== "codex_local") ||
+        !ONBOARDING_ADAPTER_TYPES.has(adapterType) ||
         (!hasSavedSubscription && localLogin.status !== "ready" && authSignalStatus !== "present") ||
         loading || autoConnectStartedRef.current) return;
     autoConnectStartedRef.current = true;
@@ -1851,11 +1844,11 @@ function OnboardingWizardInner({
    * easing width so those changes read as one control rather than four.
    */
   const showApiAccountNote = credentialMode === "api" && !selectedApiKey && !hasGatewaySelection && !connectionModels &&
-    (adapterType === "claude_local" || adapterType === "codex_local");
+    ONBOARDING_ADAPTER_TYPES.has(adapterType);
   const showAdvancedSetup = sourceSelected && connectCardMounted && !connectProgress && credentialMode === "api" && createdCompanyId && (adapterType === "codex_local" || adapterType === "claude_local");
   const connectSourceLabel = CONNECT_SOURCE_NAMES[adapterType] ?? adapterType;
   const subscriptionSignIn = credentialMode === "subscription" &&
-    (adapterType === "claude_local" || adapterType === "codex_local");
+    ONBOARDING_ADAPTER_TYPES.has(adapterType);
   function prepareLocalLoginRetry() {
     setOpenedClaudeSessionId(null);
     autoConnectStartedRef.current = false;
@@ -2057,7 +2050,7 @@ function OnboardingWizardInner({
     // external adapter is indistinguishable from a disabled one - and snapping
     // would replace the customer's choice with a built-in and persist it.
     if (!adapterRegistryLoaded) return;
-    const visible = [...recommendedAdapters, ...moreAdapters].filter(
+    const visible = recommendedAdapters.filter(
       (a) => !a.comingSoon,
     );
     if (visible.length === 0) {
@@ -2087,7 +2080,7 @@ function OnboardingWizardInner({
       return;
     }
     setModel("");
-  }, [adapterRegistryLoaded, recommendedAdapters, moreAdapters, adapterType]);
+  }, [adapterRegistryLoaded, recommendedAdapters, adapterType]);
 
   const COMMAND_PLACEHOLDERS: Record<string, string> = {
     claude_local: "claude",
@@ -2095,6 +2088,7 @@ function OnboardingWizardInner({
     gemini_local: "gemini",
     kimi_local: "kimi",
     pi_local: "pi",
+    grok_local: "grok",
     cursor: "agent",
     opencode_local: "opencode",
   };
@@ -2737,7 +2731,7 @@ function OnboardingWizardInner({
           onQualifiedConfig?.(testedConfig, qualified.adapters, environmentId);
         }
         const automaticSubscription = credentialMode === "subscription"
-          && ["claude_local", "codex_local"].includes(adapterType);
+          && ONBOARDING_ADAPTER_TYPES.has(adapterType);
         const tested = await selectOnboardingModel({
           explicitModel: automaticSubscription && !createdAgentId ? undefined
             : typeof testedConfig.model === "string" ? testedConfig.model : undefined,
@@ -3660,7 +3654,7 @@ function OnboardingWizardInner({
 
                     {adapterRegistryLoaded && recommendedAdapters.length === 0 && (
                       <p role="status" className="text-sm text-muted-foreground">
-                        Claude and Codex are unavailable on this instance. Ask an administrator to enable one,
+                        Claude, Codex, and Grok are unavailable on this instance. Ask an administrator to enable one,
                         or exit setup and choose New Agent on the Agents page to use another provider.
                       </p>
                     )}
@@ -3780,6 +3774,7 @@ function OnboardingWizardInner({
                               setApiKey(value);
                             }}
                             onSubmit={() => handleConnectStepPrimary()}
+                            availableAdapterTypes={offeredSourceTypes}
                             onSwitchProvider={(targetAdapterType) => {
                               setAdapterType(targetAdapterType);
                               setRunner("auto");
@@ -4102,13 +4097,15 @@ function OnboardingWizardInner({
                                 ? `${effectiveAdapterCommand} -p "Respond with hello." --output-format stream-json`
                               : adapterType === "opencode_local"
                                 ? `${effectiveAdapterCommand} run --format json "Respond with hello."`
+                              : adapterType === "grok_local"
+                                ? `${effectiveAdapterCommand} --single "Respond with hello." --output-format streaming-json`
                               : `${effectiveAdapterCommand} --print - --output-format stream-json --verbose`}
                           </p>
                           <p className="text-muted-foreground">
                             Prompt:{" "}
                             <span className="font-mono">Respond with hello.</span>
                           </p>
-                          {adapterType === "claude_local" || adapterType === "codex_local" ? (
+                          {ONBOARDING_ADAPTER_TYPES.has(adapterType) ? (
                             <p className="text-muted-foreground">
                               If authentication fails, connect your subscription in the browser above or use an API key.
                             </p>

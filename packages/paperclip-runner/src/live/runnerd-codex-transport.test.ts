@@ -5,6 +5,7 @@ import {
   type RunnerProviderLaunchRequirements,
 } from "./runner-provider-launch.js";
 import { coldAdmissionTimeoutMs, describeRunnerCommandStall, revertUnattachedRelaunchRotation, RUNNER_MAX_STOPPED_CREDIT_MS, RUNNER_POST_STOP_GRACE_MS, RunnerStallLedger, waitForRunnerCommand } from "./runnerd-codex-transport.js";
+import { runnerRecoveryFailureClass } from "../contracts/harness-driver.js";
 import { configuredEnvironmentProjection } from "../configured-environment.js";
 import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
@@ -3979,6 +3980,36 @@ it("binds a durable semantic result to the active provider turn", () => {
   });
 });
 
+it("strips runnerFallback from rehydrated results and marks them with the process-local fallback symbol", () => {
+  const notification = rehydrateRunnerdResultNotification(
+    {
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "done",
+      runnerFallback: true,
+    },
+    "opened-thread-1",
+    "provider-turn-1",
+    "item-fallback-1",
+  );
+  expect(notification).toMatchObject({
+    threadId: "opened-thread-1",
+    turnId: "provider-turn-1",
+    itemId: "item-fallback-1",
+    result: {
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "done",
+    },
+  });
+  expect("runnerFallback" in (notification.result as Record<string, unknown>)).toBe(false);
+  expect(
+    Object.getOwnPropertySymbols(notification).some(
+      (sym) =>
+        sym.description === "paperclip.runnerd.synthesized-fallback"
+        && (notification as Record<PropertyKey, unknown>)[sym] === true,
+    ),
+  ).toBe(true);
+});
+
 it.each(["summary", "detail"])("preserves canonical reasoning %s deltas without publishing assistant text", (channel) => {
   // Exact shape emitted by the Rust ACPX projector, with synthetic private text.
   const payload = { provider: "acpx", itemId: "reason-1", kind: "reasoning", channel,
@@ -6050,6 +6081,29 @@ it.each(["RPC failed: Private provider explanation.", "failed to start ACPX prov
   // Runner composes the ACPX rejection from closed codes, so its classification stays reportable.
   if (message.startsWith("failed to start ACPX provider")) expect((failure as Error).message).toContain(message);
   else expect((failure as Error).message).toContain('"message":"Provider request failed"');
+});
+
+it.each([
+  ["ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH", "private sidecar detail", "provider_state_incompatible"],
+  ["ACPX_ADMISSION_IDENTITY", "ACPX recovery identity does not match the persisted runtime record", "provider_state_incompatible"],
+  ["ACPX_ADMISSION_IDENTITY", "private admission error", undefined],
+])("preserves the restore decision through provider failure redaction (%s, %s)", async (code, message, expected) => {
+  const providerFailure = { schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "startup",
+    category: "unknown", message: "private provider detail", retryability: "unknown" };
+  const result = { commandType: "run.attach", status: "failed", result: {
+    code: "command_execution_failed", message: providerFailure.message, providerFailure,
+    sidecarRejection: { command: "session.open", code, message },
+  } };
+  const failure: unknown = await waitForRunnerCommand({
+    type: "run.attach", deadline: Date.now() + 1000, abortOnClose: true,
+    isClosed: () => false, throwIfFailed: () => {}, command: () => ({ status: "failed", result }),
+    runnerHasExited: async () => false, failureCode: () => "startup_failed",
+  }).catch(error => error);
+  expect(runnerRecoveryFailureClass(failure)).toBe(expected);
+  expect(failure).toHaveProperty("message", `PRP command run.attach failed: ${JSON.stringify({
+    commandType: "run.attach", status: "failed",
+    result: { code: "command_execution_failed", classification: expected, message: "Provider request failed" },
+  })}`);
 });
 
 it("reports a generic failure when an ACPX rejection does not match Runner's closed text", async () => {

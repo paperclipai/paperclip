@@ -127,9 +127,11 @@ describe("app connect policy", () => {
     expect(canEnterAppsConnect(new URLSearchParams("source=github"))).toBe(true);
     expect(canEnterAppsConnect(new URLSearchParams("source=github-code-review-bot"))).toBe(true);
     expect(canEnterAppsConnect(new URLSearchParams("source=agentmail"))).toBe(true);
-    for (const source of ["discord", "telegram", "microsoft-teams", "speko"]) {
+    expect(canEnterAppsConnect(new URLSearchParams("source=slack"))).toBe(true);
+    for (const source of ["slackbot", "discord", "telegram", "microsoft-teams", "speko"]) {
       expect(canEnterAppsConnect(new URLSearchParams({ source })), source).toBe(false);
       expect(canEnterAppsConnect(new URLSearchParams({ source, reconnect: "connection-1" })), source).toBe(false);
+      expect(canEnterAppsConnect(new URLSearchParams({ source }), { chatConnectorsEnabled: true }), source).toBe(true);
     }
   });
 });
