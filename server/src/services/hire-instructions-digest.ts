@@ -14,8 +14,8 @@ export function hireInstructionsDigest(
 ): HireInstructionsDigest | null {
   if (!bundle) return null;
   const entryFile = bundle.entryFile ?? "AGENTS.md";
-  const files: Record<string, string> = {};
+  const files: Record<string, string> = Object.create(null);
   for (const name of Object.keys(bundle.files).sort()) files[name] = sha256(bundle.files[name] ?? "");
-  if (!(entryFile in files)) files[entryFile] = sha256("");
+  if (!Object.prototype.hasOwnProperty.call(files, entryFile)) files[entryFile] = sha256("");
   return { entryFile, files };
 }

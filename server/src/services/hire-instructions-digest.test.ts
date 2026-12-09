@@ -24,6 +24,16 @@ describe("hireInstructionsDigest", () => {
     });
   });
 
+  it("hashes an entry file whose name matches an inherited object property", () => {
+    expect(hireInstructionsDigest({ files: { "notes.md": "N" }, entryFile: "constructor" })).toEqual({
+      entryFile: "constructor",
+      files: { constructor: sha(""), "notes.md": sha("N") },
+    });
+    const digest = hireInstructionsDigest({ files: JSON.parse('{"__proto__":"P","AGENTS.md":"A"}') });
+    expect(Object.keys(digest!.files).sort()).toEqual(["AGENTS.md", "__proto__"]);
+    expect(Object.getOwnPropertyDescriptor(digest!.files, "__proto__")?.value).toBe(sha("P"));
+  });
+
   it("changes when any file content changes", () => {
     const before = hireInstructionsDigest({ files: { "AGENTS.md": "A" } });
     const after = hireInstructionsDigest({ files: { "AGENTS.md": "A " } });
