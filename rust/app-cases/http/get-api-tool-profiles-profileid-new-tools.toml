@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/tool-profiles/00000000-9fff-4828-8559-ce4e2ed6336d/new-tools"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

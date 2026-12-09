@@ -1,0 +1,17 @@
+[request]
+method = "POST"
+path = "/api/announcements/00000000-16de-4e5f-8a64-09090547a0af/dismiss"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+cache-control = "private, no-store"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

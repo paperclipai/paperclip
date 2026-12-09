@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/companies/00000000-0e9f-423d-8b84-dadbf540dfa8/skills/00000000-0e9f-423d-8b84-dadbf540dfa8/star"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

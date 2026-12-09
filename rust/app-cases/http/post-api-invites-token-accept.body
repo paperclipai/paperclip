@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"code":"invalid_value","values":["human","agent"],"path":["requestType"],"message":"Invalid option: expected one of \"human\"|\"agent\""}]}

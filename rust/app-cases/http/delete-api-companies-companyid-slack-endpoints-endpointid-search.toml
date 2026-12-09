@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/companies/00000000-1ab5-4e61-8d41-9e8e8ff9ea56/slack/endpoints/00000000-1ab5-4e61-8d41-9e8e8ff9ea56/search"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 403
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

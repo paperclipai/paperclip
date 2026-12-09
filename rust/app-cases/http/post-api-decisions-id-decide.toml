@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/decisions/00000000-f630-41b3-86e2-556503f7ec79/decide"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

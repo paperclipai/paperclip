@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"code":"invalid_union","errors":[],"note":"No matching discriminator","discriminator":"preset","options":["fit","default","phone","tablet","laptop","desktop"],"path":["preset"],"message":"Invalid discriminator value. Expected 'fit' | 'default' | 'phone' | 'tablet' | 'laptop' | 'desktop'"}]}

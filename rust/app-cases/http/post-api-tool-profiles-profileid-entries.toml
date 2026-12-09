@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/tool-profiles/00000000-ae8a-4116-85bd-2c012a5cc25a/entries"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

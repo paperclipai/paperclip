@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/companies/fe0a5b73-a5b0-42b2-ad1d-e57d7948044d/decision-triage/00000000-065d-4027-86ef-a0969714f9b6/00000000-065d-4027-86ef-a0969714f9b6"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/board-api-keys/00000000-9502-46bb-877a-02235f570a3c"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

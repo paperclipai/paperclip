@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/mcp/gateways/00000000-f10b-4b25-83dd-0dbea3e94c26"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 401
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

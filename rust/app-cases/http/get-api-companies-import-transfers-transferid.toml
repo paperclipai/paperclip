@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/companies/import/transfers/00000000-12c5-4db5-82d3-ccf974569d0a"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

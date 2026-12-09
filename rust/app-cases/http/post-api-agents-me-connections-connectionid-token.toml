@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/agents/me/connections/00000000-a652-4ae1-8e67-89310b344a30/token"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 401
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

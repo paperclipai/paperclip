@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/tool-connections/00000000-239e-47cf-8f96-f6bdeee5d14b/test-agents"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

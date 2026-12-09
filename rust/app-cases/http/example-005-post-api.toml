@@ -1,0 +1,15 @@
+[request]
+method = "POST"
+path = "/api/adapters"
+body = '{"packageName": "my-paperclip-adapter"}'
+
+[request.headers]
+Content-Type = "application/x-www-form-urlencoded"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

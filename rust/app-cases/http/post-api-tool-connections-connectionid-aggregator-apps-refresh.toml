@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/tool-connections/00000000-e4bb-4181-830b-0e1bcdb77326/aggregator/apps/refresh"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

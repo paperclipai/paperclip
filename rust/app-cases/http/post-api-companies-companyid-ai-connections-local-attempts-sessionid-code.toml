@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/companies/fe0a5b73-a5b0-42b2-ad1d-e57d7948044d/ai-connections/local/attempts/00000000-7563-4880-801b-14bba4e61ad7/code"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

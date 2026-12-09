@@ -1,0 +1,16 @@
+[request]
+method = "PUT"
+path = "/api/projects/f0e4294c-a042-410b-9e5e-40ac4cd45da8/git-authorization"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

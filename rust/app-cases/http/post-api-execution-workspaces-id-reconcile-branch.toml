@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/execution-workspaces/00000000-d804-450e-8868-87d23542afbd/reconcile-branch"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

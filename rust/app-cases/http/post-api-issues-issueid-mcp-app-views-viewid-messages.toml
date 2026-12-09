@@ -1,0 +1,17 @@
+[request]
+method = "POST"
+path = "/api/issues/ea1712a9-4a49-4bbd-a88b-d425c1b92f1a/mcp-app-views/00000000-c5a6-4107-8ab0-da7ed7035468/messages"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+cache-control = "no-store"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

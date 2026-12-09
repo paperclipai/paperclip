@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/tool-connections/00000000-28da-42ea-82e8-0aca94f70a94/machine-sign-in"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

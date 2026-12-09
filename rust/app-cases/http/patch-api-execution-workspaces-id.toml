@@ -1,0 +1,16 @@
+[request]
+method = "PATCH"
+path = "/api/execution-workspaces/00000000-189a-4a0e-8bb6-c2c10bac3ea5"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

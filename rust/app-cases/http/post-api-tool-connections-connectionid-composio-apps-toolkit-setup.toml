@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/tool-connections/00000000-7c59-4566-8743-cee3c7e9d333/composio/apps/00000000-7c59-4566-8743-cee3c7e9d333/setup"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

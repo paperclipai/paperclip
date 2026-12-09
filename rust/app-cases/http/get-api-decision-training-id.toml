@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/decision-training/00000000-35cb-48d4-8570-e1b6b6fc9d20"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

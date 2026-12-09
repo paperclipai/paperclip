@@ -1,0 +1,15 @@
+[request]
+method = "GET"
+path = "/api/agent-avatars/00000000-c07a-46c0-8652-e436b91956ba/00000000-c07a-46c0-8652-e436b91956ba/00000000-c07a-46c0-8652-e436b91956ba"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+cache-control = "no-store"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

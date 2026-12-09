@@ -1,0 +1,16 @@
+[request]
+method = "PATCH"
+path = "/api/status-cards/00000000-3286-43df-8a31-c08ee3fe9ee4"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/tool-gateway/runtime-slots/00000000-5eee-4fa3-8331-0cea05e2e8a6/stop"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

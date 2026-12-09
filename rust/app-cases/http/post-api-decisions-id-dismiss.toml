@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/decisions/00000000-768b-4558-86ed-7dee19e8c8da/dismiss"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

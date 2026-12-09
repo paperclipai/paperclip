@@ -1,0 +1,16 @@
+[request]
+method = "PATCH"
+path = "/api/environments/00000000-9923-480d-8c46-c4adb8263c11"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

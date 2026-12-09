@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/tool-connections/00000000-31ce-42fe-8695-036b15a71332/installs"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

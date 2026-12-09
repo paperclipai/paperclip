@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/environments/00000000-f6a8-4d95-8bfc-af7d9d7c8653/delete-blast-radius"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

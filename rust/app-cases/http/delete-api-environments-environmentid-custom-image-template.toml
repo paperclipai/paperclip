@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/environments/00000000-2e3b-47c4-89c1-809b95c42083/custom-image-template"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

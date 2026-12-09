@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/tool-profile-entries/00000000-d19e-480d-8d7d-c20210025b2a"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

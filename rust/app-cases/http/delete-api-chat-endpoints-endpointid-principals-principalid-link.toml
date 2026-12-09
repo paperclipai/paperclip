@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/chat-endpoints/00000000-69bd-4038-8763-307421b3b069/principals/00000000-69bd-4038-8763-307421b3b069/link"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

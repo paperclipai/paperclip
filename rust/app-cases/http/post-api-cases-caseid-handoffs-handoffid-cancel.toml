@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/cases/00000000-fc5f-4a6c-8fb1-8ef0893b1050/handoffs/00000000-fc5f-4a6c-8fb1-8ef0893b1050/cancel"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

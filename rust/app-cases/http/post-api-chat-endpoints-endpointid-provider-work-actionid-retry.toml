@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/chat-endpoints/00000000-2d1c-4416-883d-6cc23020a4dc/provider-work/00000000-2d1c-4416-883d-6cc23020a4dc/retry"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

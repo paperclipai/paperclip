@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/dot-mcp/requests/00000000-21d3-4d25-8ead-328215a94eac"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

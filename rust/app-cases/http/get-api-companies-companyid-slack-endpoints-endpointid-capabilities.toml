@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/companies/fe0a5b73-a5b0-42b2-ad1d-e57d7948044d/slack/endpoints/00000000-ca6b-4b7e-8958-5bfb129c5887/capabilities"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 403
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

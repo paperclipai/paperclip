@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/projects/00000000-96d3-4e42-8d89-d040d8900af8/access-members/00000000-96d3-4e42-8d89-d040d8900af8"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

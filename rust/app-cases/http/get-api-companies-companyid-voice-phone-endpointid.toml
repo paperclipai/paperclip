@@ -1,0 +1,15 @@
+[request]
+method = "GET"
+path = "/api/companies/fe0a5b73-a5b0-42b2-ad1d-e57d7948044d/voice-phone/00000000-643f-4116-8582-69e9b77f504b"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 403
+optional_headers = []
+
+[response.headers]
+cache-control = "no-store"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/agents/b7f3c6d4-2216-4a64-a891-7946b4c99594/config-revisions/00000000-6dd0-46b1-8407-59c67cc6770a"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

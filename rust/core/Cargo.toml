@@ -1,0 +1,20 @@
+[package]
+name = "clippy-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Clippy's server logic: data access and the services behind each route."
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+ryu-js = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+fancy-regex = "0.20"
+aes-gcm = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["chrono", "macros", "postgres", "runtime-tokio"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

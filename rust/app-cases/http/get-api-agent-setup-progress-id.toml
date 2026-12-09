@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/agent-setup-progress/00000000-f77c-49a5-8c1d-0a8d728e2ece"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

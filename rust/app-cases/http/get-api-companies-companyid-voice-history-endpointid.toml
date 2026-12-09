@@ -1,0 +1,15 @@
+[request]
+method = "GET"
+path = "/api/companies/fe0a5b73-a5b0-42b2-ad1d-e57d7948044d/voice-history/00000000-62a1-4375-882a-9b60f5ec6579"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+cache-control = "no-store"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

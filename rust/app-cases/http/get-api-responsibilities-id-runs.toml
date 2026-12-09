@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/responsibilities/00000000-c670-4aac-847d-193732730646/runs"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

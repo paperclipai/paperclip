@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/plugins/00000000-3189-476e-8008-e3838de7ba6e/health"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

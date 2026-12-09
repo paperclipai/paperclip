@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/responsibilities/00000000-ebd5-4707-8e26-1676fbbd9324/unfile"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

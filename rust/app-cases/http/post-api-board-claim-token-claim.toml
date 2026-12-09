@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/board-claim/00000000-07b1-4409-8a85-5fbf4ebf640b/claim"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

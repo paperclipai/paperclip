@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/plugins/00000000-e069-49f2-8ecf-7e2f56b4d2de/bridge/action"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

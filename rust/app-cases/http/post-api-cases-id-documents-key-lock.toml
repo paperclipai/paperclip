@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/cases/00000000-b23e-432d-86e8-78e8ffa2cf78/documents/00000000-b23e-432d-86e8-78e8ffa2cf78/lock"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 403
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

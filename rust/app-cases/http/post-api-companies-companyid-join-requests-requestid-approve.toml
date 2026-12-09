@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/companies/fe0a5b73-a5b0-42b2-ad1d-e57d7948044d/join-requests/00000000-a4c3-4a13-8bba-4c93b6532a4c/approve"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

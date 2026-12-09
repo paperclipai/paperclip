@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/tool-connections/00000000-5617-487d-8040-ad9682a09e30/stored-content"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

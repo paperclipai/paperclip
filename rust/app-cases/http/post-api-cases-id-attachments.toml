@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/cases/00000000-2e7c-491f-831f-d9977590db6c/attachments"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 403
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

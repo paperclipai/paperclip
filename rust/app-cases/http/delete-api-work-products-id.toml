@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/work-products/00000000-354a-4c31-81d5-13ee5364a506"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

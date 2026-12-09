@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/companies/fe0a5b73-a5b0-42b2-ad1d-e57d7948044d/tailscale-connections/00000000-0e3b-4cee-88c6-77aadafb32a8/pairing"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

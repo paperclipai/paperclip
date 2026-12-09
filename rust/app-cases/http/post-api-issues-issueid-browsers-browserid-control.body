@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"code":"invalid_value","values":["cancel","end","keep_open"],"path":["action"],"message":"Invalid option: expected one of \"cancel\"|\"end\"|\"keep_open\""}]}

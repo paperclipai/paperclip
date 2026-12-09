@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/tool-gateway/gateway-tokens/00000000-b368-4c59-88be-de9a41bc2936/revoke"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

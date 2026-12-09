@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/environment-custom-image-setup-sessions/00000000-450c-46f1-8dca-ad36633b1482/finish"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

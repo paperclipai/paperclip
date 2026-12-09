@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/plugins/00000000-8b58-46bd-897b-e90e41dca51d/companies/fe0a5b73-a5b0-42b2-ad1d-e57d7948044d/local-folders/00000000-8b58-46bd-897b-e90e41dca51d/status"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

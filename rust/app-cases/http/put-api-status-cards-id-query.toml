@@ -1,0 +1,16 @@
+[request]
+method = "PUT"
+path = "/api/status-cards/00000000-5b95-46cd-8288-dc71e28810e0/query"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

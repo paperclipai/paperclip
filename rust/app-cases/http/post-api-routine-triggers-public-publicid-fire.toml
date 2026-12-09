@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/routine-triggers/public/00000000-aa11-4f59-8eae-88e7560e7bbd/fire"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

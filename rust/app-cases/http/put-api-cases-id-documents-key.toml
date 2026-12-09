@@ -1,0 +1,16 @@
+[request]
+method = "PUT"
+path = "/api/cases/00000000-6783-4ede-8818-270f8a42c6fd/documents/00000000-6783-4ede-8818-270f8a42c6fd"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 403
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

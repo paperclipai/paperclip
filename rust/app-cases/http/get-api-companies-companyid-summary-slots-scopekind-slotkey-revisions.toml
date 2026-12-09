@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/companies/fe0a5b73-a5b0-42b2-ad1d-e57d7948044d/summary-slots/00000000-d7e2-44ec-8542-3bd759f33ad9/00000000-d7e2-44ec-8542-3bd759f33ad9/revisions"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

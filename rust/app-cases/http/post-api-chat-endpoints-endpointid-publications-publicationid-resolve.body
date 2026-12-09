@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"code":"invalid_value","values":["mark_delivered","retry_anyway","cancel"],"path":["action"],"message":"Invalid option: expected one of \"mark_delivered\"|\"retry_anyway\"|\"cancel\""}]}

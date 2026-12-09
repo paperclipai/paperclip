@@ -1,0 +1,1 @@
+{"error":"Invalid schema reference \"[..]\": expected <name>@<positive-integer> (e.g. security-finding@1)","code":"invalid_schema_ref","details":{"error":"invalid_schema_ref","code":"invalid_schema_ref","ref":"[..]"}}

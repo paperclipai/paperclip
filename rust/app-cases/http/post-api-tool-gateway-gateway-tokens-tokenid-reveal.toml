@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/tool-gateway/gateway-tokens/00000000-9e2d-4169-89ed-44066250b4c5/reveal"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

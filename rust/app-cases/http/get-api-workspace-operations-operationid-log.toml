@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/workspace-operations/00000000-b504-435b-8444-c7920f305e62/log"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

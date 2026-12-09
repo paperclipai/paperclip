@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"code":"invalid_value","values":["open","allowlist","disabled"],"path":["mode"],"message":"Invalid option: expected one of \"open\"|\"allowlist\"|\"disabled\""}]}

@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/agents/b7f3c6d4-2216-4a64-a891-7946b4c99594/config-revisions/00000000-1dd3-4c47-81cd-b7846ee95b09/rollback"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

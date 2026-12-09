@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/issues/00000000-6ef4-4d2e-8df2-be0bc4b1ecc5/inbox-archive"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

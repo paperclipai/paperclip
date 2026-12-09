@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"code":"invalid_value","values":["open_local_profiles","delegated_profiles","strict_agent_keys"],"path":["agentIdentityPolicy"],"message":"Invalid option: expected one of \"open_local_profiles\"|\"delegated_profiles\"|\"strict_agent_keys\""}]}

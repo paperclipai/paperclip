@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/issues/ea1712a9-4a49-4bbd-a88b-d425c1b92f1a/tree-holds/00000000-bd06-47b5-888d-295602a86ac5"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

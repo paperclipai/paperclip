@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"expected":"boolean","code":"invalid_type","path":["canCreateAgents"],"message":"Invalid input: expected boolean, received undefined"},{"expected":"boolean","code":"invalid_type","path":["canAssignTasks"],"message":"Invalid input: expected boolean, received undefined"}]}

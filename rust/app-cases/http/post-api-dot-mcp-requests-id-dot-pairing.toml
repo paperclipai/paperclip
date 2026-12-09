@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/dot-mcp/requests/00000000-41ae-4871-8e62-7d054199dc46/dot-pairing"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/companies/00000000-f13f-40d9-8bbe-53b2dd37fb76/agents/00000000-f13f-40d9-8bbe-53b2dd37fb76/dot-binding"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

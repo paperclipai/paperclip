@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/execution-workspaces/00000000-f961-4f51-8961-a5e0a7b091b5/close-readiness"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

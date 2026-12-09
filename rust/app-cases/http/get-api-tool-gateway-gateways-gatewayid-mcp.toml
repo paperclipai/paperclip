@@ -1,0 +1,13 @@
+[request]
+method = "GET"
+path = "/api/tool-gateway/gateways/00000000-8bee-4a2f-8f9f-004be9f7f267/mcp"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 405
+optional_headers = []
+
+[response.headers]
+allow = "POST"

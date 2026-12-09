@@ -1,0 +1,15 @@
+[request]
+method = "GET"
+path = "/api/announcements/00000000-4ec5-46e4-8894-e257f7526c76/image"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+cache-control = "private, no-store"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

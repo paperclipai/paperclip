@@ -1,0 +1,18 @@
+[request]
+method = "POST"
+path = "/api/invites/00000000-ca2c-425c-8a6b-da71375f8b9a/revoke"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+x-ratelimit-limit = "[..]"
+x-ratelimit-remaining = "[..]"

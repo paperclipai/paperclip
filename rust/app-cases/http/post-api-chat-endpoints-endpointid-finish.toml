@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/chat-endpoints/00000000-dce1-4e15-869b-40203fbe0904/finish"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

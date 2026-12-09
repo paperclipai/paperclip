@@ -1,0 +1,16 @@
+[request]
+method = "PATCH"
+path = "/api/tool-gateway/gateways/00000000-1524-4594-8875-ebcef22c8489"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

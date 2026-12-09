@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/chat-endpoints/00000000-ab1a-45f5-876e-ce12a6b53611/github/reviews"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

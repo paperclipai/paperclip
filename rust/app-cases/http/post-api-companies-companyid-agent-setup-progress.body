@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"code":"invalid_value","values":["aws_connection"],"path":["purpose"],"message":"Invalid input: expected \"aws_connection\""}]}

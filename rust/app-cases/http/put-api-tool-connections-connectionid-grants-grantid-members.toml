@@ -1,0 +1,16 @@
+[request]
+method = "PUT"
+path = "/api/tool-connections/00000000-2e7d-4856-849a-cbd402e86d24/grants/00000000-2e7d-4856-849a-cbd402e86d24/members"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

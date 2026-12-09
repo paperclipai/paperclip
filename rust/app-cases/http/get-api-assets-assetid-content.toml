@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/assets/00000000-f5ab-4cf3-8a6d-092943319b03/content"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

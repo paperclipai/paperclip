@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/tool-connections/00000000-f80b-43bf-8e7e-42a0bf1b798b/grants/00000000-f80b-43bf-8e7e-42a0bf1b798b"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

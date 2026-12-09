@@ -1,0 +1,16 @@
+[request]
+method = "PUT"
+path = "/api/tool-connections/00000000-b8e5-436f-81da-7de72107ef8f/grants/00000000-b8e5-436f-81da-7de72107ef8f/shared-agents"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"code":"invalid_union","errors":[],"note":"No matching discriminator","discriminator":"mode","options":["forward","override","quarantine_restore"],"path":["mode"],"message":"Invalid discriminator value. Expected 'forward' | 'override' | 'quarantine_restore'"}]}

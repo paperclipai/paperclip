@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/connection-intents/00000000-fb68-4c4e-8a8f-d48537760d65/setup-options"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

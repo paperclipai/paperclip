@@ -1,0 +1,1 @@
+{"user":{"id":"local-board","name":"Board","email":"local@[..].local"},"userId":"local-board","isInstanceAdmin":true,"companyIds":["[..]"],"memberships":[{"companyId":"[..]","membershipRole":"owner","status":"active"}],"source":"local_implicit","keyId":null}

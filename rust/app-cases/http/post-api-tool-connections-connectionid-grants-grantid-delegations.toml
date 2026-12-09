@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/tool-connections/00000000-3284-4033-88b2-9a7d32c77eb0/grants/00000000-3284-4033-88b2-9a7d32c77eb0/delegations"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/status-cards/00000000-d3b4-49e9-8f70-d6e036f7e49b/summary-revisions"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

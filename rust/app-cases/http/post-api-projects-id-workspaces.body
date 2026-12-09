@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"code":"custom","message":"Workspace requires at least one of cwd or repoUrl.","path":["cwd"]}]}

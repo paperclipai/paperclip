@@ -1,0 +1,20 @@
+[request]
+method = "POST"
+path = "/api/cli-auth/challenges"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+cache-control = "no-store"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+referrer-policy = "no-referrer"
+x-ratelimit-limit = "20"
+x-ratelimit-remaining = "19"

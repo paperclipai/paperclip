@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/environments/00000000-4e71-417b-8237-455e01ad34ef"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

@@ -1,0 +1,4 @@
+createdAt,action,actorType,actorId,agentId,runId,responsibleUserId,entityType,entityId,issueIdentifier,issueTitle,commentExcerpt,documentKey
+[..],environment.lease_released,agent,[..],[..],[..],local-board,environment_lease,[..],,,,
+[..],cost.reported,system,cost_accounting,[..],[..],local-board,cost_event,[..],,,,
+[..],environment.lease_acquired,agent,[..],[..],[..],local-board,environment_lease,[..],,,,

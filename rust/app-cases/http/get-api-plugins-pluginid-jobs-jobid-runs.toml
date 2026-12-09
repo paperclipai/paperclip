@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/plugins/00000000-9315-4cce-86d1-b50b5a4b1c11/jobs/00000000-9315-4cce-86d1-b50b5a4b1c11/runs"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

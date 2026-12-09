@@ -1,0 +1,16 @@
+[request]
+method = "GET"
+path = "/api/invites/00000000-6bce-41f5-87b4-400a6d0b26dc/onboarding.txt"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+x-ratelimit-limit = "20"
+x-ratelimit-remaining = "16"

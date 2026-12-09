@@ -1,0 +1,1 @@
+{"enabled":false,"onboardingVariant":"baseline","provider":"openrouter","status":"unavailable","reason":"feature_disabled","gateReason":null,"llmBlocked":false,"heldIssueIds":[],"heldIssues":[],"limitUsdCents":0,"spentUsdCents":0,"remainingUsdCents":0,"defaultModel":"openrouter/openai/gpt-6-luna","canMigrate":true,"trialAgentIds":[],"trialAgents":[],"blockedRun":null}

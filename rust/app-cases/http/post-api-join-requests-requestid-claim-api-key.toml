@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/join-requests/00000000-e007-4590-8202-8afcee3ce668/claim-api-key"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

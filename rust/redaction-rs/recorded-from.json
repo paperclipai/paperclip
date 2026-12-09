@@ -1,0 +1,15 @@
+{
+  "unit": "server/src/redaction.ts",
+  "files": 1,
+  "fingerprint": "ae7cdf45d41b4044",
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false
+  },
+  "cases": 1696,
+  "cases_hash": "1b22f572e55722c7",
+  "generated": 1696,
+  "dropped": 0,
+  "inapplicable": 0
+}

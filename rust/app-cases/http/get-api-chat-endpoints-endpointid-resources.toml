@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/chat-endpoints/00000000-90de-40c8-82fe-7962a93bdb62/resources"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

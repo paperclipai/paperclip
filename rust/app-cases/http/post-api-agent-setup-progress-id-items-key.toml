@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/agent-setup-progress/00000000-ddb4-4427-82e5-3d17c48ed7bd/items/00000000-ddb4-4427-82e5-3d17c48ed7bd"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

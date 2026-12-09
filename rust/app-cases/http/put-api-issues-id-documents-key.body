@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"code":"invalid_value","values":["markdown"],"path":["format"],"message":"Invalid input: expected \"markdown\""},{"expected":"string","code":"invalid_type","path":["body"],"message":"Invalid input: expected string, received undefined"}]}

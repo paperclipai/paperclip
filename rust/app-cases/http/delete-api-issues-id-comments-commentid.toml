@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/issues/00000000-7c61-421a-8762-55bfe43c5aac/comments/00000000-7c61-421a-8762-55bfe43c5aac"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

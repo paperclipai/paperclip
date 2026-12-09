@@ -1,0 +1,16 @@
+[request]
+method = "PATCH"
+path = "/api/tool-profiles/00000000-c234-4e2c-87fd-553d467edb5c"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

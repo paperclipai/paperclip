@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/agents/00000000-4a64-4c6a-8f9d-c1fc745c5e99/instructions-bundle/file"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

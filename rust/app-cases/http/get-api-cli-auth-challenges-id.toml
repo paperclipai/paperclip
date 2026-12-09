@@ -1,0 +1,18 @@
+[request]
+method = "GET"
+path = "/api/cli-auth/challenges/00000000-2601-4f5d-8e7d-d85b4e1060ac"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+cache-control = "no-store"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+referrer-policy = "no-referrer"
+x-ratelimit-limit = "120"
+x-ratelimit-remaining = "119"

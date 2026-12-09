@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/companies/fe0a5b73-a5b0-42b2-ad1d-e57d7948044d/tools/profiles/effective/agents/b7f3c6d4-2216-4a64-a891-7946b4c99594"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

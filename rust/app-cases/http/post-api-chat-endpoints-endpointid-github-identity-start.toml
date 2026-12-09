@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/chat-endpoints/00000000-57d6-47b2-8307-2fcf14e2835c/github/identity/start"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

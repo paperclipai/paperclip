@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/projects/f0e4294c-a042-410b-9e5e-40ac4cd45da8/workspaces/00000000-1340-4f02-8a53-a5f0ac8c5271/runtime-commands/00000000-1340-4f02-8a53-a5f0ac8c5271"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

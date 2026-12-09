@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"code":"invalid_value","values":["company","agent","project"],"path":["scopeType"],"message":"Invalid option: expected one of \"company\"|\"agent\"|\"project\""},{"expected":"string","code":"invalid_type","path":["scopeId"],"message":"Invalid input: expected string, received undefined"}]}

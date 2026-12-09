@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/issues/ea1712a9-4a49-4bbd-a88b-d425c1b92f1a/work-products/00000000-2f17-4ede-8275-399cb329621e/review-document"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

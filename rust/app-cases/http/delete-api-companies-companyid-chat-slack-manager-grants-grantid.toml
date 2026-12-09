@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/companies/00000000-f6d4-40fa-80d2-1ea2476d89a7/chat-slack/manager-grants/00000000-f6d4-40fa-80d2-1ea2476d89a7"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/status-cards/00000000-73be-4a74-83b1-47ad429b0123"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

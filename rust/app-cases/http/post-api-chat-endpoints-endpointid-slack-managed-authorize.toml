@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/chat-endpoints/00000000-cab0-44a6-8a82-2b083be6cec8/slack/managed/authorize"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/heartbeat-runs/00000000-f635-4dea-88b7-8bc85db9c829"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

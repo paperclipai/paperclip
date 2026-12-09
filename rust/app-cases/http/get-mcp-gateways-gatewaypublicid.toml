@@ -1,0 +1,13 @@
+[request]
+method = "GET"
+path = "/mcp/gateways/00000000-9791-4301-81d1-e3cf338685fb"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 405
+optional_headers = []
+
+[response.headers]
+allow = "POST"

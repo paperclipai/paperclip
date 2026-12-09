@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/environment-custom-image-setup-sessions/00000000-d2b7-43cb-80e8-9415472551fc/cancel"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

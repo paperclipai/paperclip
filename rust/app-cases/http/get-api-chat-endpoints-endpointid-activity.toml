@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/chat-endpoints/00000000-d818-4fb3-84a7-1052737ef24d/activity"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

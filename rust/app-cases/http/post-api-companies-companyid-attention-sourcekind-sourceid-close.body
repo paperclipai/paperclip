@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"code":"invalid_value","values":["withdraw","archive","snooze"],"path":["mode"],"message":"Invalid option: expected one of \"withdraw\"|\"archive\"|\"snooze\""}]}

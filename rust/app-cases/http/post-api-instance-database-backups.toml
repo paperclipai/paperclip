@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/instance/database-backups"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 201
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

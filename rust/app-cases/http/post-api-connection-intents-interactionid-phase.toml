@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/connection-intents/00000000-d0fa-48fb-815f-7eb002dc3fa2/phase"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/issues/00000000-547c-4fde-8dd4-8b10d53aaa99/queued-comments/00000000-547c-4fde-8dd4-8b10d53aaa99"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

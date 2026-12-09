@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/tool-profiles/00000000-c77b-4e3b-8050-6c6b5cf9a862/new-tools/review"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

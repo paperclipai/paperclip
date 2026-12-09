@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/responsibilities/00000000-306f-4ad0-8264-944b7e58df99/bar-conversation"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

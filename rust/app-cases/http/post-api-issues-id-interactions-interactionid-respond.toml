@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/issues/ea1712a9-4a49-4bbd-a88b-d425c1b92f1a/interactions/00000000-61c1-4d47-8491-6db44bf91c5a/respond"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

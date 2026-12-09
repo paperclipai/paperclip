@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/responsibility-areas/00000000-2b07-48b8-82d2-eb8e5c95977c"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

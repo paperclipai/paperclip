@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/instance/task-drain"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

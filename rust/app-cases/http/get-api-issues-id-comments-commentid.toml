@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/issues/ea1712a9-4a49-4bbd-a88b-d425c1b92f1a/comments/00000000-6e8d-458c-81b8-38eb4946f5ec"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

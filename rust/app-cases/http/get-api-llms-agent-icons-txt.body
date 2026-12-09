@@ -1,0 +1,47 @@
+# [..] Agent Icon Names
+
+Set the `icon` field on hire/create payloads to one of:
+- bot
+- cpu
+- brain
+- zap
+- rocket
+- code
+- terminal
+- shield
+- eye
+- search
+- wrench
+- hammer
+- lightbulb
+- sparkles
+- star
+- heart
+- flame
+- bug
+- cog
+- database
+- globe
+- lock
+- mail
+- message-square
+- file-code
+- git-branch
+- package
+- puzzle
+- target
+- wand
+- atom
+- circuit-board
+- radar
+- swords
+- telescope
+- microscope
+- crown
+- gem
+- hexagon
+- pentagon
+- fingerprint
+
+Example:
+{ "name": "SearchOps", "role": "researcher", "icon": "search" }

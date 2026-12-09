@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/responsibilities/00000000-d5d3-4466-8a05-a6f5b29030e3/status-report/request"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

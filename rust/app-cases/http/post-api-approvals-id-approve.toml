@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/approvals/00000000-6f01-4ff2-83eb-79368969ab41/approve"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

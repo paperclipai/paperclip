@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/board-claim/00000000-d77d-4ee2-82dc-60aeb3977af3"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

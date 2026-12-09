@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/adapters"
+body = '{"packageName": "my-paperclip-adapter"}'
+
+[request.headers]
+Authorization = "Bearer <token>"
+Content-Type = "application/json"
+
+[response]
+status = 401
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

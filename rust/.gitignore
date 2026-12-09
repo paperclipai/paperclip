@@ -1,0 +1,5 @@
+scratch/
+logs/
+app/target/
+redaction-rs/target/
+core/target/

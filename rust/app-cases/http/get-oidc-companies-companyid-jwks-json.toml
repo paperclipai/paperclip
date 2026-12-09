@@ -1,0 +1,15 @@
+[request]
+method = "GET"
+path = "/oidc/companies/fe0a5b73-a5b0-42b2-ad1d-e57d7948044d/jwks.json"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+cache-control = "public, max-age=60"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

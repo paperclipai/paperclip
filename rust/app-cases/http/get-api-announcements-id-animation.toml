@@ -1,0 +1,15 @@
+[request]
+method = "GET"
+path = "/api/announcements/00000000-e29b-410c-87fd-cfc8b82b6e5a/animation"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+cache-control = "private, no-store"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

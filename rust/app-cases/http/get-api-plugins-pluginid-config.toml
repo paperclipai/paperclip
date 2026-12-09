@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/plugins/00000000-802c-47d7-85d3-96561ee08658/config"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

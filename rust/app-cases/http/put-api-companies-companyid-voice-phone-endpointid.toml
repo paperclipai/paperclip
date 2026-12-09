@@ -1,0 +1,17 @@
+[request]
+method = "PUT"
+path = "/api/companies/fe0a5b73-a5b0-42b2-ad1d-e57d7948044d/voice-phone/00000000-5791-4144-80f6-b0562d243957"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+cache-control = "no-store"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

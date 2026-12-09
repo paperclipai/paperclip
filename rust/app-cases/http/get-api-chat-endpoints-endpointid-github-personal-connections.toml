@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/chat-endpoints/00000000-5f0e-40d1-8fec-e692d83b4cb4/github/personal-connections"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

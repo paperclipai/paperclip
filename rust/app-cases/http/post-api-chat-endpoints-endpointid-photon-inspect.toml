@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/chat-endpoints/00000000-93c1-4538-86a4-08c21f69b1ce/photon/inspect"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

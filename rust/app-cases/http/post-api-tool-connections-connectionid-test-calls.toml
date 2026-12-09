@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/tool-connections/00000000-f605-4d75-87a4-7e845a9f6957/test-calls"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

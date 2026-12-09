@@ -1,0 +1,1 @@
+{"error":"Workspace file availability request is invalid","code":"invalid_availability_request","details":{"code":"invalid_availability_request","issues":[{"expected":"array","code":"invalid_type","path":["queries"],"message":"Invalid input: expected array, received undefined"}]}}

@@ -1,0 +1,3 @@
+before_core_groups=1433 before_core_lines=260790
+core_files=369 core_lines=286932
+after_core_groups=194 after_core_lines=97928

@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/tool-gateway/gateways/00000000-32ab-458d-82ee-e05aed023da9/mcp"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 401
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

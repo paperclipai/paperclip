@@ -1,0 +1,28 @@
+[package]
+name = "clippy-app"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Clippy server and CLI entry point. Requests not yet handled in Rust go to the reference implementation."
+
+[[bin]]
+name = "clippy"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clippy-core = { path = "../core" }
+flate2 = "1"
+httparse = "1"
+hyper = { version = "1", features = ["http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+reqwest = { version = "0.12.4", default-features = false, features = ["json"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha1 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio"] }
+uuid = { version = "1", features = ["v4"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+
+[workspace]

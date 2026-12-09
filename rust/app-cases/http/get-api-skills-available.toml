@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/skills/available"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

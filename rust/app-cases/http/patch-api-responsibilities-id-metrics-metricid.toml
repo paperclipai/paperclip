@@ -1,0 +1,16 @@
+[request]
+method = "PATCH"
+path = "/api/responsibilities/00000000-7e16-46ed-8293-f52b2a9820b7/metrics/00000000-7e16-46ed-8293-f52b2a9820b7"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

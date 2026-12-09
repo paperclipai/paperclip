@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/cases/00000000-c32a-4312-8002-42797652d3a5/documents/00000000-c32a-4312-8002-42797652d3a5/annotations/00000000-c32a-4312-8002-42797652d3a5/comments/00000000-c32a-4312-8002-42797652d3a5/reactions/00000000-c32a-4312-8002-42797652d3a5"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 403
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

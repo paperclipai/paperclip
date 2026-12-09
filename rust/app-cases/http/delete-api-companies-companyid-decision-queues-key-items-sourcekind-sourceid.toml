@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/companies/00000000-e085-4f7d-8e90-71d61fb61ac0/decision-queues/00000000-e085-4f7d-8e90-71d61fb61ac0/items/00000000-e085-4f7d-8e90-71d61fb61ac0/00000000-e085-4f7d-8e90-71d61fb61ac0"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/environments/00000000-2d51-4790-833d-2340716e7304/custom-image-template/rollback"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 422
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

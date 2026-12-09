@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/goals/dd22db35-d0d0-4ed9-b46c-92bf73b337b5"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

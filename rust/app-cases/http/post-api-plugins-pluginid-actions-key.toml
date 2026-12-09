@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/plugins/00000000-1ab4-4ba8-8f1a-a5be1c3194a0/actions/00000000-1ab4-4ba8-8f1a-a5be1c3194a0"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

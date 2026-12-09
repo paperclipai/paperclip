@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/companies/fe0a5b73-a5b0-42b2-ad1d-e57d7948044d/tools/examples/00000000-c483-48a0-80a1-d21149eb926b/smoke"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

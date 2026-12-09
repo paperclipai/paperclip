@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/companies/import/jobs/00000000-8bd9-4d1d-849a-7388a8892f40"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/decisions/00000000-5945-4c91-8a73-a8096e0ef2c8"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

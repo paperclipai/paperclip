@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/tool-connections/00000000-49ab-4a86-847b-a9090f23a26c/machine-sign-in/rotate/complete"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

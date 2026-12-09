@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/tool-gateway/sessions/00000000-aa2b-4f9d-81e5-4a2200f5cda2/revoke"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/responsibilities/00000000-11a9-4ef3-8df2-dfa348bc501f/links/00000000-11a9-4ef3-8df2-dfa348bc501f"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

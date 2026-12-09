@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/plugins/00000000-1839-4702-83e5-b9b4c0b1e2c9/bridge/stream/00000000-1839-4702-83e5-b9b4c0b1e2c9"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 501
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

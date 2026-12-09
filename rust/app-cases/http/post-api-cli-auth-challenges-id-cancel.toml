@@ -1,0 +1,18 @@
+[request]
+method = "POST"
+path = "/api/cli-auth/challenges/00000000-14b9-40ab-89fc-ad4cd337c49c/cancel"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+cache-control = "no-store"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+referrer-policy = "no-referrer"

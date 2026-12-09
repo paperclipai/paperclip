@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"code":"invalid_union","errors":[],"note":"No matching discriminator","discriminator":"event","options":["onboarding_exposure","modal_shown"],"path":["event"],"message":"Invalid discriminator value. Expected 'onboarding_exposure' | 'modal_shown'"}]}

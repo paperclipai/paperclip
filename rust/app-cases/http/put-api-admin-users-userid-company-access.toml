@@ -1,0 +1,16 @@
+[request]
+method = "PUT"
+path = "/api/admin/users/00000000-7620-499b-8b8c-08934c467bc3/company-access"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

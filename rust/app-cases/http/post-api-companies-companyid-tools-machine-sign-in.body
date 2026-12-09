@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"expected":"string","code":"invalid_type","path":["link"],"message":"Invalid input: expected string, received undefined"},{"code":"invalid_value","values":["[..]_key","client_secret"],"path":["method"],"message":"Invalid option: expected one of \"[..]_key\"|\"client_secret\""}]}

@@ -1,0 +1,16 @@
+[request]
+method = "GET"
+path = "/api/invites/00000000-101f-4454-892c-bdd60e3137b7/test-resolution"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+x-ratelimit-limit = "20"
+x-ratelimit-remaining = "13"

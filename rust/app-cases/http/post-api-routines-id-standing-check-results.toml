@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/routines/eee6b99a-4b4e-4c3e-8d47-705642fbba55/standing-check-results"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

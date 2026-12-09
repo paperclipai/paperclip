@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/admin/users/00000000-ad1e-46b9-8413-380cea1fd0e4/promote-instance-admin"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 201
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

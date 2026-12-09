@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/plugins/00000000-fcf6-4112-8b7b-62e67056f80f/jobs/00000000-fcf6-4112-8b7b-62e67056f80f/trigger"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

@@ -1,0 +1,16 @@
+[request]
+method = "PATCH"
+path = "/api/routine-triggers/00000000-dbb1-4049-8a6e-b16d1139c54a"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

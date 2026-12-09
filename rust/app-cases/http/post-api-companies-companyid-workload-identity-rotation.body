@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"code":"invalid_value","values":["begin","complete","emergency"],"path":["step"],"message":"Invalid option: expected one of \"begin\"|\"complete\"|\"emergency\""}]}

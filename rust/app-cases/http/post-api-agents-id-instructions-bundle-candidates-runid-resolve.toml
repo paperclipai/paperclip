@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/agents/b7f3c6d4-2216-4a64-a891-7946b4c99594/instructions-bundle/candidates/00000000-0c3e-4ba9-8c5e-010967fa16e9/resolve"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

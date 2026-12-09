@@ -1,0 +1,85 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../..",
+  "unit": "server/src/redaction.ts",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "redaction-rs",
+  "exports": [
+    {
+      "name": "sanitizeRecord",
+      "file": "server/src/redaction.ts",
+      "line": 947,
+      "params": [
+        {
+          "name": "record",
+          "ts_type": "Record<string, unknown>",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "Record<string, unknown>",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "redactEventPayload",
+      "file": "server/src/redaction.ts",
+      "line": 1026,
+      "params": [
+        {
+          "name": "payload",
+          "ts_type": "Record<string, unknown> | null",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "Record<string, unknown> | null",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "redactAgentAdapterConfig",
+      "file": "server/src/redaction.ts",
+      "line": 1059,
+      "params": [
+        {
+          "name": "adapterConfig",
+          "ts_type": "Record<string, unknown>",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "Record<string, unknown>",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "redactSensitiveText",
+      "file": "server/src/redaction.ts",
+      "line": 1090,
+      "params": [
+        {
+          "name": "input",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": [],
+  "end_state": "replace"
+}

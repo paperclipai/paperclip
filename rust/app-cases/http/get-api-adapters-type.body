@@ -1,0 +1,1 @@
+{"type":"headless","label":"headless","source":"builtin","modelsCount":0,"modelCatalogRefreshable":false,"loaded":true,"disabled":false,"capabilities":{"supportsInstructionsBundle":false,"supportsSkills":false,"supportsLocalAgentJwt":false,"requiresMaterializedRuntimeSkills":false,"supportsAcp":false},"supportedRunners":["legacy"],"defaultRunner":"legacy"}

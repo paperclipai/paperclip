@@ -1,0 +1,16 @@
+[request]
+method = "PUT"
+path = "/api/companies/fe0a5b73-a5b0-42b2-ad1d-e57d7948044d/browser-use-cloud/grants/00000000-891a-495f-8108-4d94ed895aa8/settings"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 403
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

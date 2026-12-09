@@ -1,0 +1,16 @@
+[request]
+method = "GET"
+path = "/api/invites/00000000-c03b-4916-86d0-0f50778e9acc/skills/index"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+x-ratelimit-limit = "20"
+x-ratelimit-remaining = "15"

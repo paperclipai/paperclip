@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/environments/00000000-ab17-47bb-899d-fcdbc1d43d0d/custom-image-template"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 422
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

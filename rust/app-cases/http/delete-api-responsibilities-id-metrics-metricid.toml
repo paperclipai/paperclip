@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/responsibilities/00000000-626e-4313-839a-634c5858d2ae/metrics/00000000-626e-4313-839a-634c5858d2ae"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

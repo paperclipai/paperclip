@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/decision-training/00000000-0b4f-462c-868f-f38535981a2a"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

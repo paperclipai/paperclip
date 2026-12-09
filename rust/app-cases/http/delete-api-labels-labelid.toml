@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/labels/00000000-0c10-4fa1-885d-d87842f6c42e"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

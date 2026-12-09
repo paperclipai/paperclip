@@ -1,0 +1,16 @@
+[request]
+method = "PATCH"
+path = "/api/cases/00000000-cfbe-4dda-8869-b28639c3cddb/documents/00000000-cfbe-4dda-8869-b28639c3cddb/annotations/00000000-cfbe-4dda-8869-b28639c3cddb"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

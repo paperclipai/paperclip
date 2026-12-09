@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/status-cards/00000000-096e-41de-878c-882a5cdc906d"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

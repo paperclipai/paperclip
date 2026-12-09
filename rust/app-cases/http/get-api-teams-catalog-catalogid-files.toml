@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/teams/catalog/00000000-d140-4a67-8186-37bbf4bb4b0d/files"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

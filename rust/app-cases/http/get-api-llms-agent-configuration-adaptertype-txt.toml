@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/llms/agent-configuration/{adapterType}.txt"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "text/plain; charset=utf-8"
+etag = "[..]"

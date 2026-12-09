@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"expected":"string","code":"invalid_type","path":["acceptedPlanRevisionId"],"message":"Invalid input: expected string, received undefined"},{"expected":"array","code":"invalid_type","path":["children"],"message":"Invalid input: expected array, received undefined"}]}

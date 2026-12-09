@@ -1,0 +1,11 @@
+[request]
+method = "GET"
+path = "/api/companies"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

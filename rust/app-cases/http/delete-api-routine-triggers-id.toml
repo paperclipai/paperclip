@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/routine-triggers/00000000-1e18-4694-8c01-8f777d6dfa6b"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

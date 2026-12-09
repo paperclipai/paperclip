@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/cases/00000000-cce4-4d62-8aef-fb56e4f1921e/documents/00000000-cce4-4d62-8aef-fb56e4f1921e/annotations"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 403
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

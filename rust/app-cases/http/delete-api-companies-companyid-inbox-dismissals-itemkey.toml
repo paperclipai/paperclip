@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/companies/00000000-9c81-4dac-874b-3c06e2df3bcb/inbox-dismissals/00000000-9c81-4dac-874b-3c06e2df3bcb"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

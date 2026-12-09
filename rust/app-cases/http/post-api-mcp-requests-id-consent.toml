@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/mcp/requests/00000000-28dd-4a2d-8c2f-70a2a8c32535/consent"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

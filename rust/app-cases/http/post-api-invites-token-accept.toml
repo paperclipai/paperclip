@@ -1,0 +1,18 @@
+[request]
+method = "POST"
+path = "/api/invites/00000000-ea2d-4cbf-8006-f26f677edf2e/accept"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+x-ratelimit-limit = "[..]"
+x-ratelimit-remaining = "[..]"

@@ -1,0 +1,16 @@
+[request]
+method = "PUT"
+path = "/api/chat-endpoints/00000000-bd53-4236-8501-036e886b0b30/resources"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

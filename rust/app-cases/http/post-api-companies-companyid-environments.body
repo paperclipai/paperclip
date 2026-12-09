@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"expected":"string","code":"invalid_type","path":["name"],"message":"Invalid input: expected string, received undefined"},{"code":"invalid_value","values":["local","ssh","sandbox","plugin"],"path":["driver"],"message":"Invalid option: expected one of \"local\"|\"ssh\"|\"sandbox\"|\"plugin\""}]}

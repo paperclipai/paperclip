@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/feedback-traces/00000000-38b2-4b0d-8e89-d748c2be9bb6"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

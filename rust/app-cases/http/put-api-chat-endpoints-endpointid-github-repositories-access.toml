@@ -1,0 +1,16 @@
+[request]
+method = "PUT"
+path = "/api/chat-endpoints/00000000-8131-48b9-8f15-22b033d0b34f/github/repositories/access"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

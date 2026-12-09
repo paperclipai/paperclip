@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/feedback-traces/00000000-4912-4573-88b1-319adca9e486/bundle"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

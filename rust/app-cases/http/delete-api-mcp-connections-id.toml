@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/mcp/connections/00000000-f0c3-446c-8cc6-a3e91cc8823e"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

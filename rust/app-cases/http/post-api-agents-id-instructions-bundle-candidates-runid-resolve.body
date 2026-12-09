@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"expected":"string","code":"invalid_type","path":["baseRevisionId"],"message":"Invalid input: expected string, received undefined"},{"expected":"string","code":"invalid_type","path":["content"],"message":"Invalid input: expected string, received undefined"}]}

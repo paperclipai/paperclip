@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/projects/f0e4294c-a042-410b-9e5e-40ac4cd45da8"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

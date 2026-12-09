@@ -1,0 +1,14 @@
+[request]
+method = "DELETE"
+path = "/api/companies/00000000-cdbc-4d6f-82c0-ccae10c599d5/tailscale-connections/00000000-cdbc-4d6f-82c0-ccae10c599d5"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

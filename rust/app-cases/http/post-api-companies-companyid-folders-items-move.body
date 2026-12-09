@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"code":"invalid_value","values":["routine","skill"],"path":["kind"],"message":"Invalid option: expected one of \"routine\"|\"skill\""},{"expected":"string","code":"invalid_type","path":["itemId"],"message":"Invalid input: expected string, received undefined"}]}

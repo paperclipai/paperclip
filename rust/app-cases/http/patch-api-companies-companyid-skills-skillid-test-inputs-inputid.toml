@@ -1,0 +1,16 @@
+[request]
+method = "PATCH"
+path = "/api/companies/fe0a5b73-a5b0-42b2-ad1d-e57d7948044d/skills/00000000-8f7f-4861-889e-6c07100ad2a5/test-inputs/00000000-8f7f-4861-889e-6c07100ad2a5"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

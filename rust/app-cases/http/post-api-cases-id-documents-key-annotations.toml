@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/cases/00000000-e0d3-4681-8a4d-186751396f14/documents/00000000-e0d3-4681-8a4d-186751396f14/annotations"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

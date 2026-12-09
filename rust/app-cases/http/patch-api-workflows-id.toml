@@ -1,0 +1,16 @@
+[request]
+method = "PATCH"
+path = "/api/workflows/00000000-f7b8-44b0-8a5b-b3620f1f75db"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 403
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

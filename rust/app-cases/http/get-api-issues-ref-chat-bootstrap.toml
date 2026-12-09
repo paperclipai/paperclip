@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/issues/00000000-d0ff-4920-8239-833b3114d257/chat-bootstrap"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

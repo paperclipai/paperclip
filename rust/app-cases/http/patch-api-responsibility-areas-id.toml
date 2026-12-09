@@ -1,0 +1,16 @@
+[request]
+method = "PATCH"
+path = "/api/responsibility-areas/00000000-433e-4982-8f02-7dcd0fd1aa2d"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

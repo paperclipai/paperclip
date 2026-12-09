@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"code":"invalid_union","errors":[[{"expected":"number","code":"invalid_type","path":[],"message":"Invalid input: expected number, received undefined"}],[{"expected":"boolean","code":"invalid_type","path":[],"message":"Invalid input: expected boolean, received undefined"}]],"path":["value"],"message":"Invalid input"}]}

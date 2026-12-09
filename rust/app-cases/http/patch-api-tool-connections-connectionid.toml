@@ -1,0 +1,16 @@
+[request]
+method = "PATCH"
+path = "/api/tool-connections/00000000-b8a8-41e3-8271-b93bc1e784ad"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

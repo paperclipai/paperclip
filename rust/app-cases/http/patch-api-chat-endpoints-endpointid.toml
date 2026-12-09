@@ -1,0 +1,16 @@
+[request]
+method = "PATCH"
+path = "/api/chat-endpoints/00000000-e67c-42b0-8854-31043a851f96"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/attachments/00000000-5eec-4245-83e5-c1f630f9019b/content"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

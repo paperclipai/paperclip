@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/responsibilities/00000000-91ca-4ca2-85cf-cccebed653a6/bar-conversation"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

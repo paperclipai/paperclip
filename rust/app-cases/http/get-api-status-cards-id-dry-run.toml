@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/status-cards/00000000-fa8a-40cd-8fb0-2f354f1ff7a5/dry-run"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

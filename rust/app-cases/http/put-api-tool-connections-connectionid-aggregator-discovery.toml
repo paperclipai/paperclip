@@ -1,0 +1,16 @@
+[request]
+method = "PUT"
+path = "/api/tool-connections/00000000-283c-44af-8c6b-bdffac4313bc/aggregator/discovery"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

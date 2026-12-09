@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/api/responsibilities/00000000-e06d-4d91-8915-1256a3ca3c1f/metrics/00000000-e06d-4d91-8915-1256a3ca3c1f/readings"
+body = "{}"
+
+[request.headers]
+accept = "application/json"
+content-type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

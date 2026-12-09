@@ -1,0 +1,1 @@
+{"error":"Invalid gateway payload","issues":[{"expected":"string","code":"invalid_type","path":["name"],"message":"Invalid input: expected string, received undefined"},{"expected":"string","code":"invalid_type","path":["profileId"],"message":"Invalid input: expected string, received undefined"}]}

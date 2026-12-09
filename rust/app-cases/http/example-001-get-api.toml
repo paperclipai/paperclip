@@ -1,0 +1,11 @@
+[request]
+method = "GET"
+path = "/api/health"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

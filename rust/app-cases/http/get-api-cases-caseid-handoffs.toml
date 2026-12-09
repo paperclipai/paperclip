@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/cases/00000000-0fbf-42ee-8488-a8d1f1ed5530/handoffs"
+
+[request.headers]
+accept = "application/json"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"
+etag = "[..]"

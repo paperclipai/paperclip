@@ -1,0 +1,1 @@
+{"error":"Validation error","details":[{"code":"invalid_union","errors":[],"note":"No matching discriminator","discriminator":"kind","options":["schedule","webhook","api","heartbeat"],"path":["kind"],"message":"Invalid discriminator value. Expected 'schedule' | 'webhook' | 'api' | 'heartbeat'"}]}
