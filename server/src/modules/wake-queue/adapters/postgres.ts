@@ -22,7 +22,7 @@ import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runt
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
-import { and, asc, desc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
@@ -260,6 +260,43 @@ function buildHost(_tx: Db, deps: WakeQueuePostgresAdapterDeps): WakeQueueHost {
   };
 }
 
+function isAcknowledgedOperatorStop(run: ReleaseRun): boolean {
+  const cancellation = readRunCancellation(run.resultJson);
+  const queuedOperatorStop = run.runtimeMode === "legacy" && run.status === "cancelled" &&
+    run.runtimeModeResolvedAt === null && run.startedAt === null && run.processStartedAt === null &&
+    run.processPid === null && run.processGroupId === null &&
+    cancellation?.source === "operator" && cancellation.expected;
+  return run.status === "cancelled" &&
+    (queuedOperatorStop || parseObject(run.resultJson?.executionCancellation).state === "acknowledged" || isAcknowledgedNativeStop(run));
+}
+
+async function isHeldByEarlierStop(tx: Db, input: {
+  companyId: string;
+  issueId: string;
+  finishingRunId: string;
+  wake: typeof agentWakeupRequests.$inferSelect;
+  queuedCommentIds: string[];
+}): Promise<boolean> {
+  const { companyId, issueId, wake } = input;
+  const [latest] = await tx.select().from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.agentId, wake.agentId),
+    or(eq(heartbeatRuns.nativeIssueId, issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
+  )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  if (!latest || latest.id === input.finishingRunId || !isAcknowledgedOperatorStop(latest)) return false;
+  if (readNonEmptyString(latest.resultJson?.queuedCommentInterruptQueueId) === wake.id) return false;
+  const stoppedAt = latest.finishedAt ?? latest.updatedAt;
+  if (wake.requestedAt > stoppedAt) return false;
+  const commentIds = input.queuedCommentIds.filter((commentId) => isUuidLike(commentId));
+  if (commentIds.length === 0) return true;
+  const [later] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, companyId),
+    inArray(issueComments.id, commentIds),
+    gt(issueComments.createdAt, stoppedAt),
+  )).limit(1);
+  return !later;
+}
+
 function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun): WakeQueueTransaction {
   const treeControlSvc = issueTreeControlService(tx);
   const issuesSvc = issueService(tx);
@@ -280,8 +317,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         paused: !invokability.invokable && invokability.reason === "paused" };
     },
 
-    async findNextDeferredWake({ companyId, issueId, excludedWakeIds, excludedAgentId, preferredAgentId }) {
+    async findNextDeferredWake({ companyId, issueId, excludedWakeIds, excludedAgentId, preferredAgentId, skipAgentsWithLiveIssueRun }) {
+      const heldWakeIds: string[] = [];
       while (true) {
+        const skippedWakeIds = [...(excludedWakeIds ?? []), ...heldWakeIds];
         const row = await tx
           .select()
           .from(agentWakeupRequests)
@@ -289,8 +328,14 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             and(
               eq(agentWakeupRequests.companyId, companyId),
               eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
-              excludedWakeIds?.length ? notInArray(agentWakeupRequests.id, excludedWakeIds) : undefined,
+              skippedWakeIds.length ? notInArray(agentWakeupRequests.id, skippedWakeIds) : undefined,
               excludedAgentId ? ne(agentWakeupRequests.agentId, excludedAgentId) : undefined,
+              skipAgentsWithLiveIssueRun ? sql`not exists (select 1 from heartbeat_runs live_run
+                where live_run.company_id = ${companyId}
+                  and live_run.agent_id = ${agentWakeupRequests.agentId}
+                  and live_run.id <> ${run.id}
+                  and live_run.status in ('queued', 'running', 'scheduled_retry')
+                  and (live_run.native_issue_id = ${issueId} or live_run.context_snapshot->>'issueId' = ${issueId}))` : undefined,
               sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
               interruptQueueId ? eq(agentWakeupRequests.id, interruptQueueId) : undefined,
               interruptQueueId ? eq(agentWakeupRequests.agentId, run.agentId) : undefined,
@@ -304,6 +349,12 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
         const candidate = toDeferredWakeCandidate(row);
+        if (await isHeldByEarlierStop(tx, {
+          companyId, issueId, finishingRunId: run.id, wake: row, queuedCommentIds: candidate.queuedCommentIds,
+        })) {
+          heldWakeIds.push(row.id);
+          continue;
+        }
         // Upgrade repair: older code could merge two conversations into one
         // saved chat wake. Split it and read the queue again.
         const conversationId = readWakeChatConversationId(candidate.deferredContextSeed);
@@ -1550,11 +1601,6 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
               sql`${agentWakeupRequests.payload}->>'issueId' = ${issueRow.id}`,
             )).limit(1)
           : [];
-        const cancellation = readRunCancellation(run.resultJson);
-        const queuedOperatorStop = run.runtimeMode === "legacy" && run.status === "cancelled" &&
-          run.runtimeModeResolvedAt === null && run.startedAt === null && run.processStartedAt === null &&
-          run.processPid === null && run.processGroupId === null &&
-          cancellation?.source === "operator" && cancellation.expected;
         const preDrainFacts: PreDrainFacts = {
           issueRowPresent: issueRow !== null,
           executionRunIdMatchesRun: !issueRow || !issueRow.executionRunId || issueRow.executionRunId === run.id,
@@ -1569,10 +1615,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           // next explicit wake adopts those messages atomically when it
           // queues a run.
           executionCancellationAcknowledged:
-            isAcknowledgedNativeReassignmentStop(run) ||
-            (run.status === "cancelled" &&
-            (queuedOperatorStop || parseObject(run.resultJson?.executionCancellation).state === "acknowledged" || isAcknowledgedNativeStop(run)) &&
-            !interruptedQueue),
+            isAcknowledgedNativeReassignmentStop(run) || (isAcknowledgedOperatorStop(run) && !interruptedQueue),
         };
         const preDrain = decidePreDrain(preDrainFacts);
         const otherAgentsOnly = preDrain.kind === "drain_other_agents";

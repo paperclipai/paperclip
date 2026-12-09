@@ -160,7 +160,8 @@ async function runReleaseDrain(
       companyId: run.companyId, issueId: issue.id,
       ...(preservedWakeIds.length ? { excludedWakeIds: preservedWakeIds } : {}),
       ...(locked.otherAgentsOnly
-        ? { excludedAgentId: run.agentId, ...(issue.assigneeAgentId ? { preferredAgentId: issue.assigneeAgentId } : {}) }
+        ? { excludedAgentId: run.agentId, skipAgentsWithLiveIssueRun: true,
+          ...(issue.assigneeAgentId ? { preferredAgentId: issue.assigneeAgentId } : {}) }
         : {}),
     });
     if (!candidate) break;

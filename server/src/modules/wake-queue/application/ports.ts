@@ -118,6 +118,7 @@ export interface WakeQueueTransaction {
     excludedWakeIds?: string[];
     excludedAgentId?: string;
     preferredAgentId?: string;
+    skipAgentsWithLiveIssueRun?: boolean;
   }): Promise<DeferredWakeCandidate | null>;
   getQueuedCommentLiveness(input: {
     companyId: string;
