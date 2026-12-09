@@ -40,6 +40,15 @@ const richText = (text: unknown) => [
     ],
   },
 ];
+export function slackListCellValue(args: SlackObject) {
+  const hasText = typeof args.text === "string";
+  const hasCheckbox = typeof args.checkbox === "boolean";
+  if (hasText === hasCheckbox)
+    throw unprocessable("Supply exactly one of text or checkbox");
+  return hasCheckbox
+    ? { checkbox: args.checkbox }
+    : { rich_text: richText(args.text) };
+}
 export async function executeSlackWrite(
   db: Db,
   binding: SlackTaskBinding,
@@ -374,7 +383,7 @@ export async function executeSlackWrite(
           {
             row_id: args.row_id,
             column_id: args.column_id,
-            rich_text: richText(args.text),
+            ...slackListCellValue(args),
           },
         ],
       });
