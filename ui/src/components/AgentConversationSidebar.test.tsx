@@ -196,4 +196,14 @@ describe("AgentConversationSidebar row kebab menu", () => {
     expect(badge?.className).toContain("pointer-coarse:absolute");
     expect(badge?.className).toContain("pointer-coarse:pointer-events-none");
   });
+
+  it("renders pin errors outside the hover-only row action cluster", () => {
+    renderSidebar({
+      pinError: "Couldn't save pin preference.",
+    });
+
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert?.textContent).toBe("Couldn't save pin preference.");
+    expect(alert?.closest(".agent-contact-actions")).toBeNull();
+  });
 });

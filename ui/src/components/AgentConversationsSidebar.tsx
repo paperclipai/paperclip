@@ -85,6 +85,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     unreadAgentIds={unreadAgentIds}
     unreadMessageCounts={unreadMessageCounts}
     pinnedAgentIds={pinnedAgentIds}
+    pinError={agentChatPins.error}
     onReorderPins={ids => agentChatPins.reorder(ids.map(id => agentChatPinKey(companyId!, id)))}
     onCreateAgent={openNewAgent}
     onConfigureAgent={isMobile ? () => setSidebarOpen(false) : undefined}

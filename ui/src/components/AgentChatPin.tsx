@@ -14,8 +14,8 @@ export function useAgentChatPins() {
   return { ...navigation, orderedKeys: navigation.pins };
 }
 
-export function AgentChatPin({ agent, pins, className, inline = false }: {
-  agent: { id: string; companyId: string; name: string }; pins: ReturnType<typeof useAgentChatPins>; className?: string; inline?: boolean;
+export function AgentChatPin({ agent, pins, className, inline = false, showError = !inline }: {
+  agent: { id: string; companyId: string; name: string }; pins: ReturnType<typeof useAgentChatPins>; className?: string; inline?: boolean; showError?: boolean;
 }) {
   const key = agentChatPinKey(agent.companyId, agent.id);
   const pinned = pins.keys.has(key);
@@ -32,6 +32,6 @@ export function AgentChatPin({ agent, pins, className, inline = false }: {
       )}>
       <Icon aria-hidden className="size-4" />
     </button>
-    {pins.error && <span role="alert" className="text-xs text-destructive">{pins.error}</span>}
+    {showError && pins.error && <span role="alert" className="text-xs text-destructive">{pins.error}</span>}
   </>;
 }
