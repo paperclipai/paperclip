@@ -70,21 +70,19 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
     next();
   });
   const discoveryProfile = agentConnection ? "dot-mcp" : "personal-mcp";
-  let cachedDiscovery: { key: string; byPath: Map<string, Record<string, unknown>> } | null = null;
-  const discoveryByPath = () => {
+  let cachedDiscovery: { key: string; entries: ReturnType<typeof mcpDiscoveryDocuments>; byPath: Map<string, Record<string, unknown>> } | null = null;
+  const loadDiscovery = () => {
     const origin = oauth.config.origin;
     const authorizationOrigin = oauth.config.authorizationOrigin ?? origin;
     const key = `${origin}\0${authorizationOrigin}`;
-    if (cachedDiscovery?.key === key) return cachedDiscovery.byPath;
-    const byPath = new Map(
-      mcpDiscoveryDocuments({ origin, authorizationOrigin, profiles: [discoveryProfile] }).map((entry) => [entry.path, entry.document]),
-    );
-    cachedDiscovery = { key, byPath };
-    return byPath;
+    if (cachedDiscovery?.key === key) return cachedDiscovery;
+    const entries = mcpDiscoveryDocuments({ origin, authorizationOrigin, profiles: [discoveryProfile] });
+    cachedDiscovery = { key, entries, byPath: new Map(entries.map((entry) => [entry.path, entry.document])) };
+    return cachedDiscovery;
   };
-  for (const path of discoveryByPath().keys()) {
-    router.get(path, (_req, res) => {
-      const document = discoveryByPath().get(path);
+  for (const entry of loadDiscovery().entries) {
+    router.get(entry.path, (_req, res) => {
+      const document = loadDiscovery().byPath.get(entry.path);
       if (!document) { res.status(404).end(); return; }
       res.json(document);
     });
