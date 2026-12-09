@@ -1516,7 +1516,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
 
     const failedRun = failedRunWrite.run;
     // The terminal write deferred this report: send it once, with the wait decision.
-    let runnerRevisionReportRun = deferRunnerRevisionReport && failedRunWrite.updated ? failedRun : null;
+    // The native projection can commit a pre-turn Runner mismatch's failed status
+    // first; it leaves that report to this decision too (`reportRunFailure`).
+    const nativeRunnerRevisionTerminal = nativeTerminalFailureCode === RUNNER_REVISION_MISMATCH_CODE
+      && failedRun?.status === "failed";
+    let runnerRevisionReportRun = deferRunnerRevisionReport && (failedRunWrite.updated || nativeRunnerRevisionTerminal)
+      ? failedRun : null;
     const reportRunnerRevisionDecision = (decision: "scheduled" | "not_scheduled") => {
       if (!runnerRevisionReportRun) return;
       void reportRunFailure(db, runnerRevisionReportRun, { error: err, phase: "execute",

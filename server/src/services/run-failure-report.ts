@@ -405,6 +405,18 @@ function isScheduledRunnerRevisionRetry(run: HeartbeatRun, options: RunFailureRe
     options.runnerRevisionRetry === "scheduled";
 }
 
+/**
+ * A native pre-turn Runner mismatch with no wait decision yet. The native
+ * executor settles it as its coordinator's terminal failure and rethrows to the
+ * heartbeat boundary, which decides the `runner_revision_wait` and reports the
+ * run with that decision. The native projection can commit the failed status
+ * first; its undecided report stays local.
+ */
+function isUndecidedNativeRunnerRevisionMismatch(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
+  return run.status === "failed" && run.runtimeMode === "native" && run.errorCode === RUNNER_REVISION_MISMATCH_CODE
+    && options.runnerRevisionRetry === undefined;
+}
+
 const providerAuthErrorCodes = new Set(["claude_auth_required", "acpx_auth_required"]);
 
 /**
@@ -462,6 +474,7 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
   if (options.reviewedChatRetry === "pending" || options.sandboxResumeRetry === "pending"
     || options.workspaceStorageRetry === "pending" || options.repositoryCatalogRetry === "pending"
     || options.runnerRevisionRetry === "pending") return Promise.resolve();
+  if (isUndecidedNativeRunnerRevisionMismatch(run, options)) return Promise.resolve();
   if (mode === "unexpected" && (
     isMissingSecretConfigurationBlocker(run, options) ||
     isAiConnectionSelectionBlocker(run, options) ||
