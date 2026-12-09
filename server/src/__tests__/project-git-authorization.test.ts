@@ -1,8 +1,10 @@
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { beforeAll, afterAll, describe, expect, it, vi } from "vitest";
 import { createDb, agentWakeupRequests, authUsers, companyMemberships, connectionGrants, executionWorkspaces, heartbeatRuns, instanceUserRoles, issues, projectAccessMembers, projects, projectWorkspaces, resourceLifecycleEvents, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
@@ -57,6 +59,19 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       const service = projectGitAuthorizationService(db);
       const request = { companyId: input.companyId, projectId: project.id, workspaceId: workspace.id };
       return { input, selected, project, workspace, service, request, scope: { projectId: project.id } };
+    }
+    function configureCloudConsent(origin = "https://cloud.example.invalid") {
+      vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "fixture-tenant-token");
+      vi.stubEnv("PAPERCLIP_CLOUD_API_ORIGIN", origin);
+      vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", "fixture-stack");
+      vi.stubEnv("PAPERCLIP_STACK_SLUG", "fixture-stack");
+      const managed = (enabled: boolean) => {
+        vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", JSON.stringify({ v: 1, mode: "cloud", catalogVersion: "test",
+          features: { enableOwnerInstanceAdmin: enabled }, plugins: { autoInstall: [] } }));
+      };
+      managed(true);
+      setCloudRuntimeConfigSnapshot({ version: 1, revision: 0, config: null });
+      return managed;
     }
     it("uses project consent for private delivery checks and rechecks revocation without a task", async () => {
       const f = await projectAuthorizationFixture();
@@ -227,6 +242,12 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       const portfolio = (role = "owner", stackSlug = "fixture-stack") => Response.json({ stacks: [{ stackSlug, role, isCurrent: true }] });
       const fetch = vi.fn(async () => portfolio());
       vi.stubGlobal("fetch", fetch); managed(true);
+      const authorizationActor = { type: "board" as const, source, userId: "A", isInstanceAdmin: true };
+      const authorize = async () => {
+        const authority = await f.service.loadConsentAuthority("A", authorizationActor);
+        return db.transaction(tx => projectGitAuthorizationService(tx as unknown as typeof db)
+          .authorizeInteraction(f.input.companyId, f.project.id, "A", f.selected.id, authorizationActor, authority));
+      };
       try {
         const app = express(); app.use(express.json());
         app.use((req, _res, next) => { req.actor = { type: "board", source, userId: "A",
@@ -234,8 +255,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         app.use("/api", projectRoutes(db)); app.use(errorHandler);
         expect((await request(app).put(`/api/projects/${f.project.id}/git-authorization`).send({ grantId: f.selected.id })).status).toBe(200);
         expect(await f.service.resolve(f.request, f.scope)).toBe("test-token-A");
-        await db.transaction(tx => projectGitAuthorizationService(tx as unknown as typeof db)
-          .authorizeInteraction(f.input.companyId, f.project.id, "A", f.selected.id, { type: "board", source, userId: "A", isInstanceAdmin: true }));
+        await authorize();
         const cleanup = { ...f.scope, workspaceId: f.workspace.id, operation: "remove" as const };
         expect(await f.service.resolve(f.request, cleanup)).toBe("test-token-A");
         expect(fetch).toHaveBeenCalledWith(new URL("https://cloud.example.invalid/v1/tenant/portfolio"), expect.objectContaining({
@@ -249,8 +269,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
             : portfolio(denied === "role" ? "admin" : "owner", denied === "stack" ? "different-stack" : "fixture-stack"));
           vault.resolveUserSecretValue.mockClear();
           await expect(f.service.resolve(f.request, cleanup)).rejects.toThrow("private");
-          await expect(db.transaction(tx => projectGitAuthorizationService(tx as unknown as typeof db)
-            .authorizeInteraction(f.input.companyId, f.project.id, "A", f.selected.id, { type: "board", source, userId: "A", isInstanceAdmin: true }))).rejects.toThrow("private");
+          await expect(authorize()).rejects.toThrow("private");
           expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
         }
         await db.insert(projectAccessMembers).values({ companyId: f.input.companyId, projectId: f.project.id, subjectType: "user", subjectId: "A" });
@@ -633,6 +652,91 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       } finally {
         setCloudRuntimeConfigSnapshot(null);
         await db.delete(instanceUserRoles).where(eq(instanceUserRoles.userId, "A"));
+        vi.unstubAllGlobals(); vi.unstubAllEnvs();
+      }
+    });
+
+    it.each(["session", "board_key"] as const)("keeps task writes responsive while %s consent waits on Cloud", async source => {
+      const f = await projectAuthorizationFixture();
+      const card = await requestProjectGitAuthorization(db, { ...f.input, projectId: f.project.id });
+      await db.update(projects).set({ visibility: "private", privacyOwnerUserId: "B" }).where(eq(projects.id, f.project.id));
+      await db.insert(projectAccessMembers).values({ companyId: f.input.companyId, projectId: f.project.id,
+        subjectType: "user", subjectId: "A" });
+      await db.update(issues).set({ status: "in_progress", executionRunId: f.input.runId }).where(eq(issues.id, f.input.issueId));
+      let release!: () => void;
+      let arrived!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      const requested = new Promise<void>(resolve => { arrived = resolve; });
+      const paths: Array<string | undefined> = [];
+      const server = createServer((req, response) => {
+        paths.push(req.url);
+        arrived();
+        void held.then(() => { if (!response.destroyed) { response.writeHead(503); response.end(); } });
+      });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Expected a TCP listener");
+      configureCloudConsent(`http://127.0.0.1:${address.port}`);
+      const writer = createDb(external ?? database.connectionString, { maxConnections: 1 });
+      let settled = false;
+      const approval = issueThreadInteractionService(db).acceptInteraction({ id: f.input.issueId,
+        companyId: f.input.companyId, projectId: f.project.id, goalId: null }, card!.id,
+        { selectedOptionIds: [f.selected.id] }, { userId: "A", authorizationActor: { type: "board", source,
+          userId: "A", companyIds: [f.input.companyId], isInstanceAdmin: false } }).finally(() => { settled = true; });
+      try {
+        await Promise.race([requested, approval.then(() => { throw new Error("Approval finished before the dependency was held"); })]);
+        expect(paths).toEqual(["/v1/tenant/portfolio"]);
+        expect(settled).toBe(false);
+        await expect(writer.transaction(async tx => {
+          await tx.execute(sql`set local lock_timeout = '500ms'`);
+          return tx.update(issues).set({ executionRunId: null, updatedAt: new Date() })
+            .where(eq(issues.id, f.input.issueId)).returning({ executionRunId: issues.executionRunId });
+        })).resolves.toEqual([{ executionRunId: null }]);
+        expect(settled).toBe(false);
+        release();
+        expect((await approval).interaction.status).toBe("accepted");
+        expect((await db.select().from(issues).where(eq(issues.id, f.input.issueId)))[0].executionRunId).toBeNull();
+      } finally {
+        release();
+        await approval.catch(() => undefined);
+        const closed = once(server, "close");
+        server.close(); server.closeAllConnections(); await closed;
+        await writer.$client.end({ timeout: 1 });
+        setCloudRuntimeConfigSnapshot(null);
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it.each(["setting", "expired", "identity"] as const)("rechecks Cloud authority at approval apply after %s changes", async change => {
+      const f = await projectAuthorizationFixture();
+      const card = await requestProjectGitAuthorization(db, { ...f.input, projectId: f.project.id });
+      await db.update(projects).set({ visibility: "private", privacyOwnerUserId: "B" }).where(eq(projects.id, f.project.id));
+      await db.insert(instanceUserRoles).values({ userId: "A", role: "instance_admin" });
+      const managed = configureCloudConsent();
+      const fetch = vi.fn(async () => Response.json({ stacks: [{ stackSlug: "fixture-stack", role: "owner", isCurrent: true }] }));
+      vi.stubGlobal("fetch", fetch);
+      let restoreClock = () => {};
+      try {
+        await expect(issueThreadInteractionService(db).acceptInteraction({ id: f.input.issueId, companyId: f.input.companyId,
+          projectId: f.project.id, goalId: null }, card!.id, { selectedOptionIds: [f.selected.id] },
+          { userId: "A", authorizationActor: { type: "board", source: "session", userId: "A", isInstanceAdmin: true } }, {
+            beforeResolveInTransaction: async () => {
+              if (change === "setting") managed(false);
+              else if (change === "identity") vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "rotated-fixture-token");
+              else {
+                const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10_001);
+                restoreClock = () => clock.mockRestore();
+              }
+            },
+          })).rejects.toMatchObject({ status: 403 });
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect((await issueThreadInteractionService(db).getById(card!.id))?.status).toBe("pending");
+        expect((await f.service.read(f.input.companyId, f.project.id, "A")).grantId).toBeNull();
+      } finally {
+        restoreClock();
+        await db.delete(instanceUserRoles).where(eq(instanceUserRoles.userId, "A"));
+        setCloudRuntimeConfigSnapshot(null);
         vi.unstubAllGlobals(); vi.unstubAllEnvs();
       }
     });

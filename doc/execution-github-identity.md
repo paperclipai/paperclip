@@ -270,6 +270,9 @@ restrictions. On Cloud, consent requests and approval recheck current owner
 authority and the managed elevation setting for every authentication path.
 Cached flags and saved local admin roles cannot confer Cloud owner access;
 ordinary project permissions still apply when elevation is unavailable.
+The remote authority lookup finishes before approval opens its task transaction.
+The transaction rechecks the snapshot's identity and freshness and the managed
+setting; it does not refresh remote authority while holding the task lock.
 Failure settlement checks the accepted card and current repository
 coverage under the task lock, so approval can arrive before or after preparation
 fails. An early approval keeps its durable continuation and does not create a

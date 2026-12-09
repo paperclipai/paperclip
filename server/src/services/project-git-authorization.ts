@@ -26,7 +26,7 @@ import { secretService } from "./secrets.js";
 import { assertTaskWorkspaceExecutionAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
-import { isCurrentCloudOwnerInstanceAdmin, loadCurrentCloudOwnerAuthority } from "./cloud-tenant-authority.js";
+import { isCurrentCloudOwnerInstanceAdmin, loadCurrentCloudOwnerAuthority, type CurrentCloudOwnerAuthority } from "./cloud-tenant-authority.js";
 
 /**
  * A background refusal that only a person can clear by authorizing or reconnecting
@@ -101,14 +101,23 @@ export function projectGitAuthorizationService(db: Db) {
         grant.providerTenant.github.installationCount > 0,
     );
   }
-  async function currentConsentActor(userId: string, originalActor?: AuthorizationActor): Promise<AuthorizationActor> {
-    const cloud = isCloudManagedInstance() || originalActor?.source === "cloud_tenant";
+  function consentActor(userId: string, originalActor?: AuthorizationActor): AuthorizationActor {
     const actor: AuthorizationActor = originalActor ?? { type: "board", userId,
-      source: cloud ? "cloud_tenant" : "session", ignoreInstanceAdmin: true };
+      source: isCloudManagedInstance() ? "cloud_tenant" : "session", ignoreInstanceAdmin: true };
     if (actor.type !== "board" || actor.userId !== userId) throw forbidden("A person must choose their own GitHub connection");
-    if (!cloud) return actor;
+    return actor;
+  }
+  async function loadConsentAuthority(userId: string, originalActor?: AuthorizationActor): Promise<CurrentCloudOwnerAuthority | null> {
+    const actor = consentActor(userId, originalActor);
+    if ((!isCloudManagedInstance() && actor.source !== "cloud_tenant") || actor.ignoreInstanceAdmin || actor.source === "mcp_oauth") return null;
+    return loadCurrentCloudOwnerAuthority(userId);
+  }
+  async function currentConsentActor(userId: string, originalActor: AuthorizationActor | undefined,
+    cloudAuthority: CurrentCloudOwnerAuthority | null): Promise<AuthorizationActor> {
+    const actor = consentActor(userId, originalActor);
+    if (!isCloudManagedInstance() && actor.source !== "cloud_tenant") return actor;
     const isInstanceAdmin = !actor.ignoreInstanceAdmin && actor.source !== "mcp_oauth" &&
-      await isCurrentCloudOwnerInstanceAdmin(db, userId, await loadCurrentCloudOwnerAuthority(userId));
+      await isCurrentCloudOwnerInstanceAdmin(db, userId, cloudAuthority);
     return { ...actor, source: actor.source === "local_implicit" ? "session" : actor.source,
       isInstanceAdmin, ignoreInstanceAdmin: !isInstanceAdmin };
   }
@@ -191,7 +200,7 @@ export function projectGitAuthorizationService(db: Db) {
     return false;
   }
   return {
-    read, options, setInTransaction, requiresAuthorization,
+    read, options, setInTransaction, requiresAuthorization, loadConsentAuthority,
     async assertRequestAllowed(companyId: string, issueId: string, projectId: string,
       actor: { agentId?: string | null; runId?: string | null; userId?: string | null; systemId?: string | null; authorizationActor?: AuthorizationActor }) {
       await project(companyId, projectId);
@@ -207,7 +216,8 @@ export function projectGitAuthorizationService(db: Db) {
         return;
       }
       if (!actor.userId || actor.agentId) throw forbidden("Repository access request is unavailable");
-      const decision = await authorizationService(db).decide({ actor: await currentConsentActor(actor.userId, actor.authorizationActor), action: "project:read",
+      const cloudAuthority = await loadConsentAuthority(actor.userId, actor.authorizationActor);
+      const decision = await authorizationService(db).decide({ actor: await currentConsentActor(actor.userId, actor.authorizationActor, cloudAuthority), action: "project:read",
         resource: { type: "project", companyId, projectId } });
       if (!decision.allowed) throw forbidden(decision.explanation);
     },
@@ -243,8 +253,9 @@ export function projectGitAuthorizationService(db: Db) {
       return Boolean(await recovery.resolveActiveForIssue({ companyId, sourceIssueId: issueId, actionId: active.id,
         status: "resolved", outcome: "restored", resolutionNote: "The project editor authorized GitHub access. Resume workspace preparation." }));
     },
-    async authorizeInteraction(companyId: string, projectId: string, userId: string, grantId: string, originalActor?: AuthorizationActor) {
-      const currentActor = await currentConsentActor(userId, originalActor);
+    async authorizeInteraction(companyId: string, projectId: string, userId: string, grantId: string,
+      originalActor: AuthorizationActor | undefined, cloudAuthority: CurrentCloudOwnerAuthority | null) {
+      const currentActor = await currentConsentActor(userId, originalActor, cloudAuthority);
       for (const action of ["project:read", "project:write_workspace"] as const) {
         const decision = await authorizationService(db).decide({ actor: currentActor, action,
           resource: { type: action === "project:write_workspace" ? "issue" : "project", companyId, projectId, assigneeAgentId: null }, scope: { projectId, assigneeAgentId: null } });

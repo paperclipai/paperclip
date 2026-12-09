@@ -2932,6 +2932,13 @@ export function issueThreadInteractionService(
         result: expired.result,
       });
 
+    const cloudAuthority = args.current.kind === "request_confirmation" &&
+      "projectGitAuthorization" in args.current.payload && args.current.payload.projectGitAuthorization &&
+      args.actor.userId && !args.actor.agentId && !args.actor.relayedHumanUserId
+      ? await projectGitAuthorizationService(db).loadConsentAuthority(args.actor.userId, args.actor.authorizationActor)
+      : null;
+    args.signal?.throwIfAborted();
+
     const now = new Date();
     const postCommitActivityPublications: ActivityPublication[] = [];
     const postCommitBoardEvents: BoardEventView[] = [];
@@ -3021,7 +3028,7 @@ export function issueThreadInteractionService(
         const selected = args.input.selectedOptionIds;
         if (selected?.length !== 1) throw unprocessable("Choose one GitHub connection for this project");
         const publication = await projectGitAuthorizationService(tx as unknown as Db).authorizeInteraction(
-          args.issue.companyId, interaction.payload.projectGitAuthorization.projectId, args.actor.userId, selected[0]!, args.actor.authorizationActor);
+          args.issue.companyId, interaction.payload.projectGitAuthorization.projectId, args.actor.userId, selected[0]!, args.actor.authorizationActor, cloudAuthority);
         postCommitActivityPublications.push(publication);
       }
       const selectedOptionIds =
