@@ -166,7 +166,7 @@
     "packages/shared/src/app-definitions/planetscale.json": "96d64734ee4b5b918461c6169ce97e9027bdfdc1",
     "packages/shared/src/app-definitions/posthog.json": "6042a291a24354e3eaba2ca283ec59c9cc7a258e",
     "packages/shared/src/app-definitions/postman.json": "bcee846eabd7d8592342324b2f6c0a825a912e3f",
-    "packages/shared/src/app-definitions/qwencloud.json": "ee955519ae1c107fe3e20990bdd948b55a4120c0",
+    "packages/shared/src/app-definitions/qwencloud.json": "5768ace45f08a2abf82220bd2ef600adb68fc3d2",
     "packages/shared/src/app-definitions/railway.json": "11cd0177e4aac114875ebf8f70f48eb08596e9f5",
     "packages/shared/src/app-definitions/razorpay.json": "e2abe5d6f56864c2dae26b34c738c175307339d5",
     "packages/shared/src/app-definitions/resend.json": "38f7595265f9ff6afdc84b9bce18602cd2c6ebfa",
