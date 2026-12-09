@@ -75,6 +75,16 @@ describe("activity formatting", () => {
     expect(formatIssueActivityAction("issue.reviewers_updated", details, { agentMap })).toBe("updated reviewers");
   });
 
+  it("labels queued replacement activity and displays its explanation when present", () => {
+    const action = "issue.stalled_queued_replacement";
+    const message = "The replacement run is still queued after its agent started other work.";
+    expect(formatActivityVerb(action)).toBe("reported a replacement run still queued on");
+    expect(formatIssueActivityAction(action)).toBe("Replacement run still queued");
+    expect(formatActivityOutcome(action, { message })).toBe(message);
+    expect(formatActivityOutcome(action, { message: " " })).toBeNull();
+    expect(formatActivityOutcome("issue.updated", { message })).toBeNull();
+  });
+
   it("formats monitor activity with direct verbs", () => {
     expect(formatActivityVerb("issue.monitor_scheduled")).toBe("scheduled monitor on");
     expect(formatActivityVerb("issue.monitor_exhausted")).toBe("exhausted monitor on");
