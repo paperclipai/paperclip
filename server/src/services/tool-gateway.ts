@@ -11029,6 +11029,7 @@ export function createToolGatewayService(
   async function executeApprovedAgentInvocation(input: {
     actionRequest: typeof toolActionRequests.$inferSelect;
     invocation: typeof toolInvocations.$inferSelect;
+    consumeResultArtifact?: boolean;
   }) {
     const { actionRequest, invocation } = input;
     if (
@@ -11061,7 +11062,9 @@ export function createToolGatewayService(
         .where(eq(toolInvocations.id, invocation.id))
         .limit(1);
       if (settled?.status === "executed" && settledInvocation) {
-        return replayedInvocationResult(settledInvocation);
+        return input.consumeResultArtifact
+          ? replayedInvocationResult(settledInvocation)
+          : storedInvocationResult(settledInvocation);
       }
       if (settled?.status === "failed") {
         throw new ToolGatewayHttpError(
@@ -11624,6 +11627,7 @@ export function createToolGatewayService(
       const result = await executeApprovedAgentInvocation({
         actionRequest,
         invocation,
+        consumeResultArtifact: true,
       });
       return { matched: true as const, result, invocationId: invocation.id };
     }
