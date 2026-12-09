@@ -8,10 +8,11 @@ import {
 
 /**
  * One-method sign-in skips the access step. These providers' warnings (Railway
- * project scope, Circleback sharing outside the workspace) must still be read
- * before authorizing, so the sign-in screen repeats them.
+ * project scope, Circleback sharing outside the workspace, Shoplist search
+ * credits) must still be read before authorizing, so the sign-in screen
+ * repeats them.
  */
-export const SIGN_IN_GUIDANCE_SLUGS: ReadonlySet<string> = new Set(["railway", "circleback", "github"]);
+export const SIGN_IN_GUIDANCE_SLUGS: ReadonlySet<string> = new Set(["railway", "circleback", "github", "shoplist"]);
 
 export function availableToolConnectionMethods(entry: AppDefinition): ConnectionMethodDef[] {
   return getAvailableConnectionMethods(entry).filter((method) => (method.purpose ?? "tool") !== "channel");

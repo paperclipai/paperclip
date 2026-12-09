@@ -22,6 +22,7 @@ describe("isOneClickOAuthApp", () => {
   it("keeps the confirmation screen for connectors with warnings or choices", () => {
     expect(isOneClickOAuthApp(getAppStoreDefinition("github") as AppDefinition)).toBe(false);
     expect(isOneClickOAuthApp(getAppStoreDefinition("daytona") as AppDefinition)).toBe(false);
+    expect(isOneClickOAuthApp(getAppStoreDefinition("shoplist") as AppDefinition)).toBe(false);
     expect(isOneClickOAuthApp(null)).toBe(false);
   });
 });

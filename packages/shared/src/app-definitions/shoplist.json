@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "slug": "shoplist",
+  "name": "Shoplist",
+  "description": "Find the Shopify stores that run any app, see which stores installed or removed it, and research Shopify apps' rank, reviews, pricing and momentum.",
+  "categories": [
+    "commerce",
+    "analytics"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/shoplist.svg",
+    "darkLogoUrl": "/brands/apps/shoplist-dark.svg"
+  },
+  "urlPatterns": [
+    "https://app.shoplist.co/api/mcp"
+  ],
+  "docsUrl": "https://shoplist.co/docs/mcp-setup",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Shoplist",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Connect to Shoplist's hosted MCP server with browser sign-in.",
+      "defaults": {
+        "serverUrl": "https://app.shoplist.co/api/mcp",
+        "scopesHint": [
+          "openid",
+          "offline_access",
+          "stores:read",
+          "apps:read",
+          "lists:read",
+          "usage:read"
+        ]
+      },
+      "guidanceMd": "Search and count Shopify stores by the apps they run, enrich store domains, follow an app's installs and uninstalls, and research Shopify App Store listings. Store searches and counts use the account's Shoplist search credits. Contact reveals and follow or watch changes return an approval link and run only after the signed-in person approves that exact change in Shoplist.",
+      "consoleLinks": {
+        "docs": "https://shoplist.co/docs/mcp-setup"
+      },
+      "riskTier": "S2",
+      "warnings": [
+        "Store searches and counts spend the connected account's Shoplist search credits; other tools are credit-free.",
+        "Contact search and reveal need a paid plan with People access and a team unlock for each store."
+      ]
+    }
+  ]
+}

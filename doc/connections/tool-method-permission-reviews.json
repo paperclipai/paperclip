@@ -3175,6 +3175,29 @@
       "liveProof": "not-run",
       "keyPermissions": "Create a personal API key in Buffer under Settings → API (https://publish.buffer.com/settings/api). Personal API keys act across every organization and channel in your Buffer account and include post metrics access.",
       "evidenceLimit": "Public MCP and API documentation and schema validation verified; account-bound live API-key proof is pending."
+    },
+    {
+      "app": "shoplist",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "offline_access",
+        "stores:read",
+        "apps:read",
+        "lists:read",
+        "usage:read"
+      ],
+      "capability": "read",
+      "supportedActions": "Search and count Shopify stores by installed app, category and country; enrich up to 20 domains; read a store's detected apps; read Shopify App Store profiles, metrics, signals, rank history, trends, listing changes and weekly charts; read the user's own saved lists and plan usage. Contact search and reveal (contacts:search, contacts:reveal) and follow-level or category-watch changes (notifications:write) are excluded in v1; on Shoplist those writes return an approval link and run only after the person approves in Shoplist.",
+      "evidence": [
+        "https://shoplist.co/docs/mcp-setup",
+        "https://app.shoplist.co/.well-known/oauth-protected-resource/api/mcp",
+        "https://app.shoplist.co/.well-known/oauth-authorization-server/api/auth"
+      ],
+      "reviewedAt": "2026-12-08",
+      "liveProof": "not-run"
     }
   ]
 }
