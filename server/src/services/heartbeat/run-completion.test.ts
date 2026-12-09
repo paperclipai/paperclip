@@ -1138,6 +1138,20 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         pluginTaskError: { operation: "read_state", rpcErrorCode: "timeout", errorCode: "runner_revision_mismatch" },
       });
     });
+
+    it("persists safe closed-enum pluginTaskError metadata on setup failures without leaking worker text", async () => {
+      const f = await fixture();
+      const err = Object.assign(
+        new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+        { pluginTaskError: { operation: "submit", rpcErrorCode: "worker_error", errorCode: "runner_revision_mismatch", rawDetail: "secret" } },
+      );
+      await f.completion.failRunSetup(f.setup(err));
+      const failed = await read(f.run.id);
+      expect(failed.resultJson).toMatchObject({
+        pluginTaskError: { operation: "submit", rpcErrorCode: "worker_error", errorCode: "runner_revision_mismatch" },
+      });
+      expect(JSON.stringify(failed.resultJson)).not.toContain("secret");
+    });
   });
 
   it("persists a project denial without provider work or an automatic retry", async () => {
@@ -1679,6 +1693,60 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
   });
 
+  it("waits for the Runner update when a native run fails pre-turn with runner_revision_mismatch", async () => {
+    const f = await fixture({
+      runtimeMode: "native",
+      contextSnapshot: {
+        interactionId: "interaction-1",
+        interactionStatus: "answered",
+        interactionKind: "ask_user_questions",
+        mutation: "interaction",
+        wakeReason: "issue_commented",
+      },
+    });
+    const mismatch = Object.assign(
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+      {
+        data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+        pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "scheduled",
+      run: f.run,
+      dueAt: new Date("2099-01-01T00:00:00.000Z"),
+      attempt: 1,
+      maxAttempts: 10,
+      reusedExisting: false,
+    });
+    await f.completion.failRun(f.failure(mismatch));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "runner_revision_mismatch",
+      resultJson: expect.objectContaining({
+        pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+      }),
+    });
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id, errorCode: "runner_revision_mismatch" }),
+      f.agent,
+      RUNNER_REVISION_MISMATCH_RETRY,
+    );
+    expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id }),
+      expect.objectContaining({ suppressImmediateRecovery: true }),
+    );
+  });
+
+  it("does not classify an untrusted plain runner_revision_mismatch message on a native run", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    await f.completion.failRun(f.failure(new Error("runner_revision_mismatch")));
+    expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "adapter_failed" });
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
   it("saves a bounded cause and keeps the retryable generic code when accounting retries are exhausted", async () => {
     const f = await fixture();
     const logged = vi.spyOn(logger, "error");
@@ -1879,6 +1947,32 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         workspaceProviderFailure: { kind: "provider", reason: "remote_incomplete", retryable: true } });
       expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
     } else expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  const providerTimeout = () => workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT,
+    message: "private worker timeout text" }));
+
+  it.each(["fresh", "started", "retained"] as const)("routes a %s timed-out workspace provider call through bounded bootstrap recovery", async scenario => {
+    const f = await fixture({ runtimeMode: scenario === "retained" ? "native" : "legacy" });
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });
+    await f.completion.failRunSetup(f.setup(providerTimeout(), scenario === "started"));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: scenario === "fresh" ? "workspace_storage_incomplete" : "setup_failed",
+      error: "Workspace storage operation timed out; retry the same workspace" });
+    expect(failed.error).not.toContain("private");
+    if (scenario === "fresh") {
+      expect(failed.resultJson).toMatchObject({ executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        workspaceProviderFailure: { kind: "timeout", reason: null, retryable: true } });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+    } else expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it("keeps a failed workspace provider call with an unknown outcome out of the bounded retry", async () => {
+    const f = await fixture();
+    await f.completion.failRunSetup(f.setup(workspaceProviderCallFailure(new Error("Workspace provider changed the preparation deadline"))));
+    expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "setup_failed",
+      resultJson: { workspaceProviderFailure: { kind: "transport", reason: null, retryable: true } } });
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 
   const runtimeUpdating = () => workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,

@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isAgentStatusInvokable, type Agent, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import type { IssueChatComment, IssueChatLinkedRun } from "@/lib/issue-chat-messages";
 import { CommentSubmissionUnknownError } from "@/lib/comment-submit-result";
-import { isTerminalIssueStatus } from "@/lib/liveIssueIds";
+import { hasVisibleRunAnswer } from "@/lib/run-answer-visibility";
+import { isLiveRunStatus, isTerminalIssueStatus } from "@/lib/liveIssueIds";
 
 interface Submission {
   attemptId: number;
@@ -76,10 +77,18 @@ export function useRunnerSubmission({
       interruptionKey !== submission.interruptionKey &&
       ((interruption.intentId !== null && interruption.intentId !== submission.interruptionIntentId) ||
         submissionRuns.some(run => run.runId === interruption.observedRunId))) ||
-    submissionRuns.some(run =>
-      run.status !== "queued" && run.status !== "running")
+    submissionRuns.some(run => !isLiveRunStatus(run.status))
   ));
   const pending = submission !== null && !settled;
+  const interruptionWorking = useMemo(() => {
+    if (runId || interruption?.state !== "working") return false;
+    const { observedRunId, observedRunStatus } = interruption;
+    if (!observedRunId || !isLiveRunStatus(observedRunStatus)) return true;
+    // History and replies can reach the thread before the task refreshes its working status.
+    const observedRun = linkedRuns.find(run => run.runId === observedRunId);
+    if (observedRun && !isLiveRunStatus(observedRun.status)) return false;
+    return !hasVisibleRunAnswer(comments, observedRunId, observedRun?.resultJson);
+  }, [runId, interruption, linkedRuns, comments]);
   const takingLonger = submission?.takingLonger ?? false;
   const attemptId = submission?.attemptId;
 
@@ -123,5 +132,23 @@ export function useRunnerSubmission({
     });
   }, []);
 
-  return { pending, agentId: pending ? submission.agentId : null, takingLonger, begin, reject, blocked: startupBlocked };
+  const cancel = useCallback((attempt?: number | null) => {
+    setSubmission(current => {
+      if (!current) return current;
+      if (attempt !== undefined && current.attemptId !== attempt) return current;
+      return null;
+    });
+  }, []);
+
+  return {
+    pending,
+    preparing: pending || interruptionWorking,
+    attemptId: pending ? submission.attemptId : null,
+    agentId: pending ? submission.agentId : null,
+    takingLonger,
+    begin,
+    reject,
+    cancel,
+    blocked: startupBlocked,
+  };
 }

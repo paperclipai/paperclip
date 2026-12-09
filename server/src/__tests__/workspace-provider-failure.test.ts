@@ -198,6 +198,16 @@ describe("workspace provider call failures", () => {
     expect(notice.body).not.toMatch(/retried automatically|tries again automatically/);
   });
 
+  it("retries a timed-out workspace provider call as incomplete storage, but not a call with an unknown outcome", () => {
+    const timedOut = workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT, message: "private timeout text" }));
+    expect(timedOut.summary()).toEqual({ kind: "timeout", reason: null, retryable: true });
+    expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: timedOut }))).toBe("workspace_storage_incomplete");
+    for (const failure of [
+      workspaceProviderCallFailure(new Error("Workspace provider changed the preparation deadline")),
+      workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_UNAVAILABLE, message: "worker exited" })),
+    ]) expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBeNull();
+  });
+
   it("waits for an updating runtime in its own setup lane and names it when that wait ends", async () => {
     const failure = workspaceProviderCallFailure(await providerRejection(
       new PluginWorkspaceOperationError("runtime_updating", "private fence holder text")));

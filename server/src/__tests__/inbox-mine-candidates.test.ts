@@ -6,10 +6,16 @@ import {
 import { INBOX_MINE_ISSUE_STATUS_FILTER } from "@paperclipai/shared";
 import { expect, it } from "vitest";
 import { issueReadSqlCondition } from "../services/authorization.js";
+import {
+  ISSUE_NON_PARTICIPATION_ACTIVITY_ACTIONS,
+  ISSUE_USER_PARTICIPATION_ACTIVITY_ACTIONS,
+} from "../services/issue-participation.js";
+import { selectSearchCandidatePage } from "../services/issue-search-candidates.js";
 import { selectPriorityCandidatePage } from "../services/issue-updated-candidates.js";
 import { issueService, type IssueFilters } from "../services/issues.js";
 import { projectService } from "../services/projects.js";
-import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import { parseTaskSearch } from "../services/task-search.js";
+import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 // The Mine list ranks candidates from the participation UNION
@@ -210,6 +216,94 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     await compare(companyId, { ...base, sortField: "created", sortDir: "asc", limit: 100 });
     await compare(companyId, { ...base, sortField: "created", sortDir: "desc", limit: 3, offset: 1 });
     await compare(companyId, { ...base, sortField: undefined, sortDir: undefined, limit: 100 });
+  });
+
+  it("matches the touched scan for tidy-inbox early archive reactivation across status, done/completedAt, comments, mentions, and chat noise", async () => {
+    const companyId = randomUUID();
+    const userId = `tidy-${randomUUID()}`, otherUserId = `tidy-other-${randomUUID()}`;
+    await ctx.db.insert(companies).values({ id: companyId, name: "Tidy Mine", issuePrefix: `T${companyId.slice(0, 6).toUpperCase()}` });
+    const [agent] = await ctx.db.insert(agents).values({ companyId, name: "Worker", adapterType: "process", status: "active" }).returning();
+    const add = async (title: string, values: Partial<typeof issues.$inferInsert> = {}) => {
+      const [row] = await ctx.db.insert(issues).values({
+        companyId, title, status: "todo", createdByUserId: userId,
+        createdAt: at(0), updatedAt: at(10), ...values,
+      }).returning();
+      return row!.id;
+    };
+
+    const activeUnarchived = await add("active unarchived", { updatedAt: at(20) });
+    const chatOriginNoise = await add("chat origin only", { originKind: "chat_channel", updatedAt: at(25) });
+    const autoCleanupNoise = await add("auto cleanup only", { createdByUserId: otherUserId, updatedAt: at(26) });
+    const archivedQuiet = await add("archived quiet", { updatedAt: at(30) });
+    const archivedStatusReview = await add("archived status in_review", { status: "in_review", updatedAt: at(31) });
+    const archivedDoneAfterCompleted = await add("archived done after completedAt", {
+      status: "done", completedAt: at(50), updatedAt: at(32),
+    });
+    const archivedDoneBeforeCompleted = await add("archived done before completedAt", {
+      status: "done", completedAt: at(90), updatedAt: at(33),
+    });
+    const archivedMentioned = await add("archived mentioned by agent", { updatedAt: at(34) });
+    const archivedOtherHumanComment = await add("archived other human comment", { updatedAt: at(35) });
+    const archivedOwnCommentOnly = await add("archived own comment only", { updatedAt: at(36) });
+
+    await ctx.db.insert(issueInboxArchives).values([
+      { companyId, issueId: archivedQuiet, userId, archivedAt: at(60) },
+      { companyId, issueId: archivedStatusReview, userId, archivedAt: at(60) },
+      { companyId, issueId: archivedDoneAfterCompleted, userId, archivedAt: at(60) },
+      { companyId, issueId: archivedDoneBeforeCompleted, userId, archivedAt: at(60) },
+      { companyId, issueId: archivedMentioned, userId, archivedAt: at(60) },
+      { companyId, issueId: archivedOtherHumanComment, userId, archivedAt: at(60) },
+      { companyId, issueId: archivedOwnCommentOnly, userId, archivedAt: at(60) },
+    ]);
+    await ctx.db.insert(activityLog).values([
+      {
+        companyId, entityType: "issue", entityId: autoCleanupNoise, actorType: "user", actorId: userId,
+        action: "issue.recovery_action_resolved",
+        details: { source: "source_revalidation", trigger: "read_projection" },
+        createdAt: at(70),
+      },
+      {
+        companyId, entityType: "issue", entityId: archivedStatusReview, actorType: "agent", actorId: agent!.id,
+        action: "issue.updated", details: { status: "in_review", _previous: { status: "in_progress" } },
+        createdAt: at(71),
+      },
+      {
+        companyId, entityType: "issue", entityId: archivedDoneAfterCompleted, actorType: "agent", actorId: agent!.id,
+        action: "issue.updated", details: { status: "done", _previous: { status: "in_review" } },
+        createdAt: at(72),
+      },
+      {
+        companyId, entityType: "issue", entityId: archivedDoneBeforeCompleted, actorType: "agent", actorId: agent!.id,
+        action: "issue.updated", details: { status: "done", _previous: { status: "in_review" } },
+        createdAt: at(73),
+      },
+    ]);
+    await ctx.db.insert(issueComments).values([
+      {
+        companyId, issueId: archivedMentioned, authorAgentId: agent!.id, authorType: "agent",
+        body: `Ready for [review](user://${userId})`, createdAt: at(74),
+      },
+      {
+        companyId, issueId: archivedOtherHumanComment, authorUserId: otherUserId, authorType: "user",
+        body: "Quick follow-up", createdAt: at(75),
+      },
+      {
+        companyId, issueId: archivedOwnCommentOnly, authorUserId: userId, authorType: "user",
+        body: "Self note after archive", createdAt: at(76),
+      },
+    ]);
+
+    const ids = await compare(companyId, await mineFilters(userId, { limit: 100 }));
+    expect(ids).toContain(activeUnarchived);
+    expect(ids).toContain(archivedStatusReview);
+    expect(ids).toContain(archivedDoneBeforeCompleted);
+    expect(ids).toContain(archivedMentioned);
+    expect(ids).toContain(archivedOtherHumanComment);
+    expect(ids).not.toContain(chatOriginNoise);
+    expect(ids).not.toContain(autoCleanupNoise);
+    expect(ids).not.toContain(archivedQuiet);
+    expect(ids).not.toContain(archivedDoneAfterCompleted);
+    expect(ids).not.toContain(archivedOwnCommentOnly);
   });
 
   it("orders general updated-desc index pages identically to the full scan across comments, logs, ties, offsets, pre-1970 timestamps, waiting Slack threads, and private issues", async () => {
@@ -582,6 +676,180 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     expect(emptyQuoted).toEqual([]);
   });
 
+  it("orders search results by created and id identically to single-phase across cutoff pruning, microsecond ties, comments, documents, fuzzy fallback, and offsets", async () => {
+    const companyId = randomUUID();
+    const userId = `srch-ord-${randomUUID()}`;
+    const otherUserId = `srch-ord-other-${randomUUID()}`;
+    await ctx.db.insert(companies).values({ id: companyId, name: "Search order candidates", issuePrefix: "CRTD" });
+
+    const makeRow = (
+      identifier: string,
+      title: string,
+      minute: number,
+      extra: Partial<typeof issues.$inferInsert> = {},
+    ): typeof issues.$inferInsert => ({
+      id: randomUUID(), companyId, identifier, title, status: "done", priority: "medium",
+      createdByUserId: userId, createdAt: at(minute), updatedAt: at(minute), ...extra,
+    });
+    const tieCreatedA = randomUUID(), tieCreatedB = randomUUID();
+    const newerCommentOnlyId = randomUUID(), newerSplitMatchId = randomUUID(), newerDescOnlyId = randomUUID();
+    const zebraCommentId = randomUUID(), zebraDocId = randomUUID();
+    const shortApiMatchId = randomUUID(), shortApiFalsePositiveId = randomUUID();
+    const fuzzyTargetId = randomUUID(), literalBlocksFuzzyId = randomUUID();
+    const privateMatchId = randomUUID(), deletedCommentIssueId = randomUUID();
+
+    await ctx.db.insert(issues).values([
+      ...Array.from({ length: 24 }, (_, i) =>
+        makeRow(`CRTD-${i + 1}`, "Hourly Sentry triage and repair", 10 + i, { priority: i % 2 === 0 ? "high" : "medium" }),
+      ),
+      makeRow("CRTD-801", "Hourly Sentry triage and repair", 50, { id: tieCreatedA, priority: "low" }),
+      makeRow("CRTD-802", "Hourly Sentry triage and repair", 50, { id: tieCreatedB, priority: "critical" }),
+      makeRow("CRTD-803", "Post-rollout follow-up", 80, { id: newerDescOnlyId, priority: "low", description: "Covers hourly sentry triage and repair checks" }),
+      makeRow("CRTD-804", "Hourly ops review", 90, { id: newerSplitMatchId, description: "Sentry alert digest attached" }),
+      makeRow("CRTD-805", "Unrelated fresh task", 100, { id: newerCommentOnlyId, priority: "low", description: "Standard handoff" }),
+      makeRow("CRTD-806", "Fresh task with deleted comment", 110, { id: deletedCommentIssueId, priority: "high" }),
+      makeRow("CRTD-901", "Ops audit", 40, { id: zebraCommentId, status: "todo" }),
+      makeRow("CRTD-902", "Quarterly runbook", 45, { id: zebraDocId, status: "todo", priority: "high" }),
+      makeRow("CRTD-903", "API gateway retry policy", 60, { id: shortApiMatchId, status: "todo" }),
+      makeRow("CRTD-904", "Capistrano deploy script", 65, { id: shortApiFalsePositiveId, status: "todo" }),
+      makeRow("CRTD-905", "Quantumflux telemetry bridge", 70, { id: fuzzyTargetId, status: "in_progress", priority: "high" }),
+      makeRow("CRTD-906", "Nebulawave router", 72, { id: literalBlocksFuzzyId, status: "in_progress" }),
+      makeRow("CRTD-907", "Hourly Sentry triage and repair", 120, {
+        id: privateMatchId, priority: "critical", visibility: "private", privacyRootIssueId: privateMatchId,
+        createdByUserId: otherUserId, responsibleUserId: otherUserId,
+      }),
+    ]);
+
+    // Two issues within the same millisecond differing only by microseconds:
+    // the comment match sits 800us newer than the title match to guard against JS Date truncation.
+    const microOlderTitleId = randomUUID(), microNewerCommentId = randomUUID();
+    await ctx.db.$client`
+      INSERT INTO issues (id, company_id, identifier, title, status, priority, created_by_user_id, created_at, updated_at)
+      VALUES
+        (${microOlderTitleId}::uuid, ${companyId}::uuid, 'CRTD-807', 'Hourly Sentry triage and repair', 'done', 'medium', ${userId}, '2026-10-01 01:15:00.123100+00'::timestamptz, '2026-10-01 01:15:00.123100+00'::timestamptz),
+        (${microNewerCommentId}::uuid, ${companyId}::uuid, 'CRTD-808', 'Microsecond comment candidate', 'done', 'medium', ${userId}, '2026-10-01 01:15:00.123900+00'::timestamptz, '2026-10-01 01:15:00.123900+00'::timestamptz)
+    `;
+
+    await ctx.db.insert(issueComments).values([
+      { companyId, issueId: newerCommentOnlyId, authorUserId: userId, body: "Hourly Sentry triage and repair completed prefixonly", createdAt: at(101) },
+      { companyId, issueId: newerSplitMatchId, authorUserId: userId, body: "Finished triage and repair steps prefixonly", createdAt: at(91) },
+      { companyId, issueId: newerDescOnlyId, authorUserId: userId, body: "Follow-up note prefixonly", createdAt: at(81) },
+      { companyId, issueId: microNewerCommentId, authorUserId: userId, body: "Hourly Sentry triage and repair microsecond check", createdAt: at(76) },
+      { companyId, issueId: deletedCommentIssueId, authorUserId: userId, body: "Hourly Sentry triage and repair deleted", deletedAt: at(111), createdAt: at(110) },
+      { companyId, issueId: zebraCommentId, authorUserId: userId, body: "Investigated zebraflux and applied repair", createdAt: at(41) },
+      { companyId, issueId: literalBlocksFuzzyId, authorUserId: userId, body: "nebulawave telemetry exact match", createdAt: at(73) },
+    ]);
+    const [doc] = await ctx.db.insert(documents).values({
+      companyId, title: "Zebraflux guide", latestBody: "Repair escalation for zebraflux", format: "markdown",
+    }).returning();
+    await ctx.db.insert(issueDocuments).values({ companyId, issueId: zebraDocId, documentId: doc!.id, key: "plan" });
+
+    const readCondition = await issueReadSqlCondition(ctx.db, {
+      type: "board", source: "cloud_tenant", userId, authorizingUserId: userId, isInstanceAdmin: false,
+    } as never);
+    const planDb = createDb(ctx.connectionString, { maxConnections: 1 });
+    try {
+      const svc = issueService(planDb);
+      const assertParity = async (label: string, filters: IssueFilters, limit: number, offset = 0) => {
+        const unbounded = await svc.list(companyId, { ...filters, limit: undefined, offset: undefined });
+        const bounded = await svc.list(companyId, { ...filters, limit, offset });
+        const expected = unbounded.slice(offset, offset + limit);
+        expect(bounded.map((row) => row.id), label).toEqual(expected.map((row) => row.id));
+        expect(JSON.parse(JSON.stringify(bounded)), label).toEqual(JSON.parse(JSON.stringify(expected)));
+        expect(bounded.map((row) => row.id), `${label} privacy`).not.toContain(privateMatchId);
+        expect(bounded.map((row) => row.id), `${label} deleted-comment`).not.toContain(deletedCommentIssueId);
+        return bounded;
+      };
+
+      // Bounded created-desc shape: newer comment/split/desc/microsecond matches must outrank older title matches.
+      const baseHourly: IssueFilters = { readCondition, q: "Hourly Sentry triage and repair", status: "done", listProjection: "index" };
+      const top2 = await assertParity("created-desc-limit2", { ...baseHourly, sortField: "created", sortDir: "desc" }, 2);
+      expect(top2.map((row) => row.id)).toEqual([newerCommentOnlyId, newerSplitMatchId]);
+      const pageWithMicro = await assertParity("created-desc-microsecond-and-offset", { ...baseHourly, sortField: "created", sortDir: "desc" }, 5, 2);
+      expect(pageWithMicro.map((row) => row.id).slice(0, 3)).toEqual([newerDescOnlyId, microNewerCommentId, microOlderTitleId]);
+
+      // Default `sortDir` semantics (`created` -> DESC, `id` -> ASC) and both explicit directions + offsets + `afterId`.
+      await assertParity("created-default-desc", { ...baseHourly, sortField: "created" }, 8, 1);
+      await assertParity("created-asc", { ...baseHourly, sortField: "created", sortDir: "asc" }, 8, 2);
+      await assertParity("id-default-asc", { ...baseHourly, sortField: "id" }, 8, 2);
+      await assertParity("id-desc", { ...baseHourly, sortField: "id", sortDir: "desc" }, 8, 2);
+      const idPage1 = await assertParity("id-asc-cursor-p1", { ...baseHourly, sortField: "id", sortDir: "asc" }, 4);
+      await assertParity("id-asc-cursor-p2", { ...baseHourly, sortField: "id", sortDir: "asc", afterId: idPage1.at(-1)!.id }, 4);
+
+      // Single common term, short word-boundary term, rare comment+doc, identifier, fuzzy fallback, and offset past literal match.
+      await assertParity("single-common-created-desc", { readCondition, q: "repair", sortField: "created", sortDir: "desc", listProjection: "index" }, 10, 2);
+      await assertParity("single-common-id-desc", { readCondition, q: "repair", sortField: "id", sortDir: "desc", listProjection: "index" }, 10, 2);
+      const apiRows = await assertParity("short-word-boundary-created", { readCondition, q: "api", sortField: "created", sortDir: "desc", listProjection: "index" }, 5);
+      expect(apiRows.map((row) => row.id)).toEqual([shortApiMatchId]);
+      expect(apiRows.map((row) => row.id)).not.toContain(shortApiFalsePositiveId);
+      const rareRows = await assertParity("rare-comment-doc-created", { readCondition, q: "zebraflux repair", sortField: "created", sortDir: "desc", listProjection: "index" }, 5);
+      expect(rareRows.map((row) => row.id)).toEqual([zebraDocId, zebraCommentId]);
+      await assertParity("ident-prefix-created", { readCondition, q: "CRTD-90", sortField: "created", sortDir: "desc", listProjection: "index" }, 5);
+      await assertParity("ident-compact-id", { readCondition, q: "crtd901", sortField: "id", sortDir: "asc", listProjection: "index" }, 5);
+      const fuzzyRows = await assertParity("fuzzy-created-desc", { readCondition, q: "Quantumflx telemetry", sortField: "created", sortDir: "desc", listProjection: "index" }, 5);
+      expect(fuzzyRows.map((row) => row.id)).toEqual([fuzzyTargetId]);
+      expect(await assertParity("offset-past-literal-no-fuzzy", { readCondition, q: "nebulawave telemetry", sortField: "created", sortDir: "desc", listProjection: "index" }, 5, 1)).toEqual([]);
+      expect(await assertParity("empty-quoted-created", { readCondition, q: '""', sortField: "created", sortDir: "desc", listProjection: "index" }, 5)).toEqual([]);
+
+      // Prove two-phase `selectSearchOrderCandidatePage` runs (no single-phase `task_search.score` fallback, no Phase-1 `LATERAL` probes).
+      const captured = await captureClientQueries(planDb, () =>
+        svc.list(companyId, { ...baseHourly, sortField: "created", sortDir: "desc", limit: 2 }),
+      );
+      expect(captured.result.map((row) => row.id)).toEqual([newerCommentOnlyId, newerSplitMatchId]);
+      expect(captured.queries.some((q) => q.query.includes("remaining_probe AS MATERIALIZED"))).toBe(true);
+      expect(captured.queries.some((q) => q.query.includes("task_search.score"))).toBe(false);
+      expect(captured.queries.some((q) => q.query.includes("LEFT JOIN LATERAL"))).toBe(false);
+
+      // Lowered-cap parity tests covering `resolveWithinCutoff` overflow and Stage 3b (`prefix_ids`) hit, fall-through, and exhaustion.
+      const doneConditions = [eq(issues.companyId, companyId), eq(issues.status, "done"), readCondition];
+      const prioritySql = sql`0`;
+      const overflowOracle = await svc.list(companyId, { ...baseHourly, sortField: "created", sortDir: "desc" });
+      const overflowRun = await captureClientQueries(planDb, () =>
+        selectSearchCandidatePage(planDb, {
+          companyId, taskSearch: parseTaskSearch("Hourly Sentry triage and repair"), baseConditions: doneConditions, priorityOrder: prioritySql,
+          sortField: "created", sortDir: "desc", limit: 4, offset: 1, caps: { cutoffRemainingCap: 1, rareTokenProbeCap: 1 },
+        }),
+      );
+      expect(overflowRun.result.ids).toEqual(overflowOracle.slice(1, 5).map((row) => row.id));
+      expect(overflowRun.queries.some((q) => q.query.includes("remaining_probe AS MATERIALIZED"))).toBe(true);
+      expect(overflowRun.queries.some((q) => q.query.includes("literal_candidates AS MATERIALIZED"))).toBe(true);
+
+      const prefixDescOracle = await svc.list(companyId, { readCondition, q: "prefixonly", status: "done", sortField: "created", sortDir: "desc", listProjection: "index" });
+      const prefixHit = await captureClientQueries(planDb, () =>
+        selectSearchCandidatePage(planDb, {
+          companyId, taskSearch: parseTaskSearch("prefixonly"), baseConditions: doneConditions, priorityOrder: prioritySql,
+          sortField: "created", sortDir: "desc", limit: 2, offset: 1, caps: { rareTokenProbeCap: 1, prefixBatchMax: 20, prefixBatchMin: 6 },
+        }),
+      );
+      expect(prefixHit.result.ids).toEqual(prefixDescOracle.slice(1, 3).map((row) => row.id));
+      expect(prefixHit.queries.some((q) => q.query.includes("prefix_ids AS MATERIALIZED"))).toBe(true);
+      expect(prefixHit.queries.some((q) => q.query.includes("literal_candidates AS MATERIALIZED"))).toBe(false);
+
+      const prefixAscOracle = await svc.list(companyId, { readCondition, q: "prefixonly", status: "done", sortField: "created", sortDir: "asc", listProjection: "index" });
+      const prefixFallthrough = await captureClientQueries(planDb, () =>
+        selectSearchCandidatePage(planDb, {
+          companyId, taskSearch: parseTaskSearch("prefixonly"), baseConditions: doneConditions, priorityOrder: prioritySql,
+          sortField: "created", sortDir: "asc", limit: 2, offset: 0, caps: { rareTokenProbeCap: 1, prefixBatchMax: 20, prefixBatchMin: 4 },
+        }),
+      );
+      expect(prefixFallthrough.result.ids).toEqual(prefixAscOracle.slice(0, 2).map((row) => row.id));
+      expect(prefixFallthrough.queries.some((q) => q.query.includes("prefix_ids AS MATERIALIZED"))).toBe(true);
+      expect(prefixFallthrough.queries.some((q) => q.query.includes("literal_candidates AS MATERIALIZED"))).toBe(true);
+
+      const prefixExhausted = await captureClientQueries(planDb, () =>
+        selectSearchCandidatePage(planDb, {
+          companyId, taskSearch: parseTaskSearch("prefixonly"), baseConditions: [eq(issues.companyId, companyId), eq(issues.status, "in_progress"), readCondition], priorityOrder: prioritySql,
+          sortField: "created", sortDir: "desc", limit: 2, offset: 0, caps: { rareTokenProbeCap: 1, prefixBatchMax: 20, prefixBatchMin: 6 },
+        }),
+      );
+      expect(prefixExhausted.result.ids).toEqual([]);
+      expect(prefixExhausted.queries.some((q) => q.query.includes("prefix_ids AS MATERIALIZED"))).toBe(true);
+      expect(prefixExhausted.queries.some((q) => q.query.includes("literal_candidates AS MATERIALIZED"))).toBe(false);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+  });
+
   it("installs all seven concurrent indexes and chooses the inbox, activity, and project task-count partial indexes under generic prepared plans", async () => {
     const expectedIndexes = [
       "activity_log_company_issue_created_idx",
@@ -713,19 +981,30 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       FROM generate_series(1, 2000) g
     `;
     await ctx.db.$client`
-      INSERT INTO activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, created_at)
+      INSERT INTO activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
       SELECT
         ${companyId},
         'user',
         CASE WHEN g <= 200 THEN ${userId} ELSE 'noise-user-' || (g % 50) END,
-        CASE WHEN g % 2 = 0 THEN 'issue.read_marked' ELSE 'issue.inbox_archived' END,
+        CASE (g % 6)
+          WHEN 0 THEN 'issue.read_marked'
+          WHEN 1 THEN 'issue.inbox_archived'
+          WHEN 2 THEN 'issue.comment_added'
+          WHEN 3 THEN 'issue.created'
+          WHEN 4 THEN 'issue.execution_recovery_settled'
+          ELSE 'issue.recovery_action_resolved'
+        END,
         'issue',
         (${sampleIssueIds}::text[])[1 + (g % ${sampleIssueIds.length})],
+        CASE WHEN (g % 6) = 5
+          THEN jsonb_build_object('source', 'source_revalidation', 'trigger', 'read_projection')
+          ELSE '{}'::jsonb
+        END,
         ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' seconds')::interval)
-      FROM generate_series(1, 2500) g
+      FROM generate_series(1, 3000) g
     `;
     await ctx.db.$client`
-      INSERT INTO activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, created_at)
+      INSERT INTO activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
       SELECT
         ${companyId},
         'user',
@@ -733,20 +1012,71 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
         'issue.updated',
         'issue',
         (${sampleIssueIds}::text[])[1 + (g % ${sampleIssueIds.length})],
+        jsonb_build_object('status', 'in_review', '_previous', jsonb_build_object('status', 'todo')),
         CASE
           WHEN g <= 5 THEN ${new Date(baseMs).toISOString()}::timestamptz + ((g || ' minutes')::interval)
           ELSE ${new Date(baseMs).toISOString()}::timestamptz - (((g + 500) || ' minutes')::interval)
         END
       FROM generate_series(1, 350) g
     `;
-    await ctx.db.$client.unsafe("VACUUM ANALYZE issues, activity_log, projects");
+    // Seed comment skew (mostly agent/inbound chat comments, few direct human comments and user mentions)
+    // plus archived issues so generic plans select all three issue_comments partial indexes too.
+    await ctx.db.$client`
+      INSERT INTO issue_comments (company_id, issue_id, author_agent_id, author_type, body, created_at)
+      SELECT
+        ${companyId},
+        (${sampleIssueIds}::uuid[])[1 + (g % ${sampleIssueIds.length})],
+        ${agent!.id},
+        'agent',
+        'Agent status update ' || g,
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' seconds')::interval)
+      FROM generate_series(1, 2000) g
+    `;
+    await ctx.db.$client`
+      INSERT INTO issue_comments (company_id, issue_id, author_user_id, author_type, body, metadata, created_at)
+      SELECT
+        ${companyId},
+        (${sampleIssueIds}::uuid[])[1 + (g % ${sampleIssueIds.length})],
+        CASE WHEN g <= 300 THEN ${userId} ELSE 'chat-user-' || (g % 40) END,
+        'user',
+        'Inbound channel reply ' || g,
+        jsonb_build_object('sourceChannel', 'slack'),
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' seconds')::interval)
+      FROM generate_series(1, 1500) g
+    `;
+    await ctx.db.$client`
+      INSERT INTO issue_comments (company_id, issue_id, author_user_id, author_type, body, created_at)
+      SELECT
+        ${companyId},
+        (${sampleIssueIds}::uuid[])[1 + (g % ${sampleIssueIds.length})],
+        CASE WHEN g <= 5 THEN ${userId} ELSE 'human-user-' || (g % 30) END,
+        'user',
+        CASE WHEN g = 1 THEN 'Looping in [me](user://' || ${userId} || ')' ELSE 'Direct note ' || g END,
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' seconds')::interval)
+      FROM generate_series(1, 60) g
+    `;
+    await ctx.db.$client`
+      INSERT INTO issue_inbox_archives (company_id, issue_id, user_id, archived_at)
+      SELECT ${companyId}, id, ${userId}, ${new Date(baseMs).toISOString()}::timestamptz
+      FROM issues
+      WHERE company_id = ${companyId} AND created_by_user_id = ${userId}
+      LIMIT 15
+    `;
+    await ctx.db.$client.unsafe("VACUUM ANALYZE issues, activity_log, issue_comments, issue_inbox_archives, projects");
 
     const planDb = createDb(ctx.connectionString, { maxConnections: 1 });
     try {
       const readCondition = sql<boolean>`true`;
       const issuesSvc = issueService(planDb);
 
-      // 1. selectParticipationCandidates: human creator + user participation + bulk_logs partial indexes.
+      // Verify the partial-index action exclusion list stays strictly disjoint from the allowlist.
+      const allowlist = new Set<string>(ISSUE_USER_PARTICIPATION_ACTIVITY_ACTIONS);
+      for (const excluded of ISSUE_NON_PARTICIPATION_ACTIVITY_ACTIONS) {
+        expect(allowlist.has(excluded), `${excluded} must not appear in both allowlist and non-participation list`).toBe(false);
+      }
+
+      // 1. selectParticipationCandidates: human origin creator, user participation, status reactivation,
+      // direct human comment, human comment reactivation, user mention reactivation, and bulk_logs partial indexes.
       const participation = await captureClientQueries(planDb, () =>
         issuesSvc.list(companyId, {
           readCondition,
@@ -765,18 +1095,20 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       const participationQuery = participation.queries.find((q) => q.query.includes("participant_ids AS MATERIALIZED"));
       expect(participationQuery).toBeDefined();
       const participationNodes = await explainGenericPlan(planDb, participationQuery!);
-      expect(
-        participationNodes.some((n) => n.index === "issues_company_human_creator_idx"),
-        `participationNodes: ${JSON.stringify(participationNodes)}`,
-      ).toBe(true);
-      expect(
-        participationNodes.some((n) => n.index === "activity_log_company_user_participation_idx"),
-        `participationNodes: ${JSON.stringify(participationNodes)}`,
-      ).toBe(true);
-      expect(
-        participationNodes.some((n) => n.index === "activity_log_company_issue_created_idx"),
-        `participationNodes: ${JSON.stringify(participationNodes)}`,
-      ).toBe(true);
+      for (const expectedIndex of [
+        "issues_company_human_origin_creator_idx",
+        "activity_log_company_user_mine_participation_idx",
+        "activity_log_company_issue_status_reactivation_idx",
+        "issue_comments_company_direct_human_author_idx",
+        "issue_comments_company_issue_human_author_idx",
+        "issue_comments_company_issue_user_mention_idx",
+        "activity_log_company_issue_created_idx",
+      ]) {
+        expect(
+          participationNodes.some((n) => n.index === expectedIndex),
+          `expected ${expectedIndex} in participationNodes: ${JSON.stringify(participationNodes)}`,
+        ).toBe(true);
+      }
 
       // 2. selectUpdatedCandidatePage Query 2 (`recent_log_issues`): canonical issue activity partial index.
       const updatedPage = await captureClientQueries(planDb, () =>
@@ -815,6 +1147,177 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
         `taskCountNodes: ${JSON.stringify(taskCountNodes)}`,
       ).toBe(true);
       expect(taskCountNodes.some((n) => n.type === "Seq Scan" && n.relation === "issues")).toBe(false);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("matches the touched scan across the 300-3000 bounded-cutoff branch and prunes company scans when the gate is false", async () => {
+    const companyId = randomUUID();
+    const userId = `bounded-${randomUUID()}`;
+    const otherUserId = `bounded-other-${randomUUID()}`;
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "Bounded Cutoff Mine",
+      issuePrefix: `B${companyId.slice(0, 6).toUpperCase()}`,
+    });
+
+    // Seed 430 participating issues so `seed_top` takes 100 (`limit = 100`, `t_cutoff` set)
+    // and `remaining_eligible` has 330 rows — squarely inside the (300, 3000] bounded-cutoff window.
+    const issueRows = Array.from({ length: 430 }, (_, index) => ({
+      id: randomUUID(),
+      companyId,
+      title: `bounded-${index}`,
+      status: index % 5 === 0 ? "done" : "in_progress",
+      createdByUserId: userId,
+      createdAt: at(0),
+      updatedAt: at(100 + index),
+    }));
+    await ctx.db.insert(issues).values(issueRows);
+
+    // Some old issues in `remaining_eligible` receive comments or canonical activity logs
+    // AFTER `t_cutoff` (around at(430)), so they must jump into the top 100 with exact
+    // canonical timestamps and unread/touched values.
+    const boostedByComment = [issueRows[0]!, issueRows[5]!, issueRows[12]!];
+    const boostedByLog = [issueRows[2]!, issueRows[9]!, issueRows[18]!];
+    const boostedByBoth = issueRows[3]!;
+    const belowCutoffOnly = issueRows[25]!;
+    const archivedReactivated = issueRows[30]!;
+    const archivedQuiet = issueRows[420]!;
+
+    await ctx.db.insert(issueInboxArchives).values([
+      { companyId, issueId: archivedReactivated.id, userId, archivedAt: at(500) },
+      { companyId, issueId: archivedQuiet.id, userId, archivedAt: at(900) },
+    ]);
+    await ctx.db.insert(issueComments).values([
+      ...boostedByComment.map((issue, idx) => ({
+        companyId,
+        issueId: issue.id,
+        authorUserId: otherUserId,
+        body: `recent comment ${idx}`,
+        createdAt: at(700 + idx * 5),
+      })),
+      {
+        companyId,
+        issueId: boostedByBoth.id,
+        authorUserId: otherUserId,
+        body: "recent comment on both",
+        createdAt: at(750),
+      },
+      {
+        companyId,
+        issueId: belowCutoffOnly.id,
+        authorUserId: otherUserId,
+        body: "old comment before cutoff",
+        createdAt: at(150),
+      },
+      {
+        companyId,
+        issueId: archivedReactivated.id,
+        authorUserId: otherUserId,
+        body: "reactivates archived remaining issue",
+        createdAt: at(760),
+      },
+    ]);
+    await ctx.db.insert(activityLog).values([
+      ...boostedByLog.map((issue, idx) => ({
+        companyId,
+        entityType: "issue",
+        entityId: issue.id,
+        actorType: "user",
+        actorId: otherUserId,
+        action: "issue.updated",
+        createdAt: at(720 + idx * 5),
+      })),
+      {
+        companyId,
+        entityType: "issue",
+        entityId: boostedByBoth.id,
+        actorType: "user",
+        actorId: otherUserId,
+        action: "issue.updated",
+        createdAt: at(755),
+      },
+      {
+        companyId,
+        entityType: "issue",
+        entityId: belowCutoffOnly.id,
+        actorType: "user",
+        actorId: otherUserId,
+        action: "issue.read_marked",
+        createdAt: at(800),
+      },
+    ]);
+    await ctx.db.insert(issueReadStates).values([
+      { companyId, issueId: boostedByComment[0]!.id, userId, lastReadAt: at(650) },
+      { companyId, issueId: boostedByBoth.id, userId, lastReadAt: at(752) },
+    ]);
+
+    const filters = await mineFilters(userId, { limit: 100 });
+    const topIds = await compare(companyId, filters);
+    expect(topIds).toHaveLength(100);
+    for (const issue of [...boostedByComment, ...boostedByLog, boostedByBoth, archivedReactivated]) {
+      expect(topIds).toContain(issue.id);
+    }
+    expect(topIds).not.toContain(archivedQuiet.id);
+    expect(topIds).not.toContain(belowCutoffOnly.id);
+
+    // Offset page also matches the untouched scan identically.
+    await compare(companyId, await mineFilters(userId, { offset: 20, limit: 50 }));
+
+    // Verify with EXPLAIN (ANALYZE) that:
+    // 1. In the (300, 3000] branch, `recent_company_comments` & `recent_company_logs` execute.
+    // 2. When `remaining_eligible <= 300` (false gate), PostgreSQL prunes both company-wide scans.
+    const findSubplan = (node: Record<string, unknown>, name: string): Record<string, unknown> | null => {
+      if (node["Subplan Name"] === name) return node;
+      if (Array.isArray(node.Plans)) {
+        for (const child of node.Plans) {
+          const found = findSubplan(child as Record<string, unknown>, name);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
+    const maxRelationScanLoops = (node: Record<string, unknown>): number => {
+      let max = typeof node["Relation Name"] === "string" ? Number(node["Actual Loops"] ?? 0) : 0;
+      if (Array.isArray(node.Plans)) {
+        for (const child of node.Plans) {
+          max = Math.max(max, maxRelationScanLoops(child as Record<string, unknown>));
+        }
+      }
+      return max;
+    };
+
+    const planDb = createDb(ctx.connectionString, { maxConnections: 1 });
+    try {
+      const issuesSvc = issueService(planDb);
+      const activeRun = await captureClientQueries(planDb, () =>
+        issuesSvc.list(companyId, { ...filters, touchedCandidates: "participation" }),
+      );
+      const activeQuery = activeRun.queries.find((q) => q.query.includes("recent_company_comments AS MATERIALIZED"));
+      expect(activeQuery).toBeDefined();
+      const activeTree = await explainGenericPlanTree(planDb, activeQuery!);
+      const activeCommentsCte = findSubplan(activeTree, "CTE recent_company_comments");
+      const activeLogsCte = findSubplan(activeTree, "CTE recent_company_logs");
+      expect(activeCommentsCte).not.toBeNull();
+      expect(activeLogsCte).not.toBeNull();
+      expect(Number(activeCommentsCte!["Actual Rows"] ?? 0)).toBeGreaterThan(0);
+      expect(Number(activeLogsCte!["Actual Rows"] ?? 0)).toBeGreaterThan(0);
+
+      // False-gate case: limit = 200 leaves only ~230 remaining_eligible (<= 300),
+      // so One-Time Filter must prune the underlying table/index scans (`Actual Loops === 0`).
+      const prunedRun = await captureClientQueries(planDb, () =>
+        issuesSvc.list(companyId, { ...filters, limit: 200, touchedCandidates: "participation" }),
+      );
+      const prunedQuery = prunedRun.queries.find((q) => q.query.includes("recent_company_comments AS MATERIALIZED"));
+      expect(prunedQuery).toBeDefined();
+      const prunedTree = await explainGenericPlanTree(planDb, prunedQuery!);
+      const prunedCommentsCte = findSubplan(prunedTree, "CTE recent_company_comments");
+      const prunedLogsCte = findSubplan(prunedTree, "CTE recent_company_logs");
+      expect(prunedCommentsCte).not.toBeNull();
+      expect(prunedLogsCte).not.toBeNull();
+      expect(maxRelationScanLoops(prunedCommentsCte!)).toBe(0);
+      expect(maxRelationScanLoops(prunedLogsCte!)).toBe(0);
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }
