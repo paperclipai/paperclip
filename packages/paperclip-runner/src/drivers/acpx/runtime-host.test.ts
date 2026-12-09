@@ -606,7 +606,7 @@ describe("ACPX runtime host", () => {
         launches.push({
           env: options.launchEnvironment,
           settings: JSON.parse(await readFile(join(options.launchEnvironment.CLAUDE_CONFIG_DIR!, "settings.json"), "utf8")),
-          restoring: options.restoringSession === true,
+          restoring: options.resumeIdentity !== undefined,
         });
         return runtimePort({ getStatus: async () => ({ models: { currentModelId: "claude-sonnet-5" } }) });
       },
@@ -629,6 +629,9 @@ describe("ACPX runtime host", () => {
     await mkdir(join(claudeHome, "projects", "workspace"), { recursive: true });
     await writeFile(transcript, "{\"type\":\"user\",\"message\":\"saved by the previous release\"}\n");
 
+    await expect(open({ ...savedIdentity, providerLifetimeFenceCandidates: [51000, 51001, 51002] }))
+      .rejects.toMatchObject({ code: "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH" });
+    expect(launches).toHaveLength(1);
     const resumed = await open(savedIdentity);
     try {
       expect(resumed.identity()).toEqual(first.identity());

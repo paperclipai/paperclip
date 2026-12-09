@@ -22,6 +22,7 @@ vi.mock("../services/budget-reservations.js", async importOriginal => {
 });
 
 const support = await getRecoveryPostgresSupport({});
+const operatorStopReason = "Cancelled by a board operator";
 
 function nativeBackend(db: ReturnType<typeof createDb>, opened: string[]):
   NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
@@ -70,16 +71,18 @@ describe.skipIf(!support.supported)("heartbeat native Stop before budget admissi
     return { issueId: issue!.id, runId: run!.id };
   }
 
-  async function expectSettledAsStop(db: ReturnType<typeof createDb>, runId: string, issueId: string, opened: string[],
-    reason: string) {
+  async function expectSettledAsStop(db: ReturnType<typeof createDb>, runId: string, issueId: string, opened: string[]) {
     const { companyId } = fixture.current;
     await waitForCondition("the stopped run to settle", async () => {
       const [current] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       return current?.status !== "running" && current?.status !== "queued";
     });
     const [stopped] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    expect(stopped).toMatchObject({ status: "cancelled", errorCode: "cancelled", error: reason });
+    expect(stopped).toMatchObject({ status: "cancelled", errorCode: "cancelled", error: operatorStopReason });
     expect(stopped?.resultJson ?? {}).not.toHaveProperty("nativePreDispatchFailure");
+    expect(stopped?.resultJson?.cancellation).toMatchObject({
+      reason: operatorStopReason, source: "operator", initiator: { type: "user", id: "operator" },
+    });
     expect(opened).toEqual([]);
     expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
       eq(heartbeatRuns.retryOfRunId, runId)))).toHaveLength(0);
@@ -104,7 +107,7 @@ describe.skipIf(!support.supported)("heartbeat native Stop before budget admissi
         priorCoordinatorDecisionId: null, recordedAt },
       cancelledByActorType: "user", cancelledByUserId: "operator",
       executionCancellation: { state: "requested", requestedAt: recordedAt },
-      cancellation: { reason: "Cancelled by a board operator", source: "operator", expected: true,
+      cancellation: { reason: operatorStopReason, source: "operator", expected: true,
         initiator: { id: "operator", type: "user" }, recordedAt },
       startupCancellation: { errorCode: "cancelled", requestedAt: recordedAt, beforeNativeSelection: false },
     })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
@@ -120,7 +123,7 @@ describe.skipIf(!support.supported)("heartbeat native Stop before budget admissi
         await recordOperatorStop(db, runId);
       };
       const { issueId, runId } = await startTask(db, heartbeat);
-      const stopped = await expectSettledAsStop(db, runId, issueId, opened, "Recovered durable native run cancellation");
+      const stopped = await expectSettledAsStop(db, runId, issueId, opened);
       expect(stopped.resultJson?.nativeCancellation).toMatchObject({ dispatchState: "acknowledged", dispatched: false });
     } finally {
       admission.beforeReserve = undefined;
@@ -149,7 +152,7 @@ describe.skipIf(!support.supported)("heartbeat native Stop before budget admissi
       };
       const startedAt = Date.now();
       const { issueId, runId } = await startTask(db, heartbeat);
-      const stopped = await expectSettledAsStop(db, runId, issueId, opened, "Recovered durable native run cancellation");
+      const stopped = await expectSettledAsStop(db, runId, issueId, opened);
       expect(stopped.resultJson?.nativeCancellation).toMatchObject({ dispatchState: "acknowledged", dispatched: false });
       // The 20 s remote-owner acknowledgement wait never starts.
       expect(Date.now() - startedAt).toBeLessThan(15_000);
@@ -170,7 +173,7 @@ describe.skipIf(!support.supported)("heartbeat native Stop before budget admissi
     try {
       admission.beforeReserve = async runId => {
         admission.beforeReserve = undefined;
-        stop = heartbeat.cancelRun(runId, "Cancelled by a board operator", {
+        stop = heartbeat.cancelRun(runId, operatorStopReason, {
           resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" },
         });
         await waitForCondition("the Stop to be recorded", async () => {
@@ -181,7 +184,7 @@ describe.skipIf(!support.supported)("heartbeat native Stop before budget admissi
       };
       const { issueId, runId } = await startTask(db, heartbeat);
       await expect(stop).resolves.toMatchObject({ id: runId, status: "cancelled" });
-      await expectSettledAsStop(db, runId, issueId, opened, "Cancelled by a board operator");
+      await expectSettledAsStop(db, runId, issueId, opened);
     } finally {
       admission.beforeReserve = undefined;
       await stop?.catch(() => undefined);

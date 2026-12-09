@@ -8,6 +8,8 @@ import { OnboardingApiKeyField } from "./OnboardingApiKeyField";
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
+const ALL_SOURCES = new Set(["claude_local", "codex_local", "grok_local"]);
+
 describe("OnboardingApiKeyField", () => {
   let root: Root | null = null;
   let container: HTMLDivElement | null = null;
@@ -35,6 +37,7 @@ describe("OnboardingApiKeyField", () => {
       onChange: () => {},
       onSubmit: () => {},
       onSwitchProvider,
+      availableAdapterTypes: ALL_SOURCES,
     });
 
     expect(container!.textContent).toContain("That looks like an Anthropic API key.");
@@ -42,6 +45,70 @@ describe("OnboardingApiKeyField", () => {
     expect(switchButton?.textContent).toBe("Switch to Anthropic");
     flushSync(() => switchButton!.click());
     expect(onSwitchProvider).toHaveBeenCalledWith("claude_local");
+  });
+
+  it("names but does not offer a provider this step does not offer", () => {
+    render({
+      adapterType: "claude_local",
+      value: "xai-abcdef1234567890",
+      rejected: false,
+      onChange: () => {},
+      onSubmit: () => {},
+      onSwitchProvider: () => {},
+      availableAdapterTypes: new Set(["claude_local", "codex_local"]),
+    });
+
+    expect(container!.textContent).toContain("That looks like an xAI API key. xAI is not available on this instance.");
+    expect(container!.querySelector("button")).toBeNull();
+  });
+
+  it("offers a switch to Grok when an xAI key is pasted and Grok is offered", () => {
+    const onSwitchProvider = vi.fn();
+    render({
+      adapterType: "claude_local",
+      value: "xai-abcdef1234567890",
+      rejected: false,
+      onChange: () => {},
+      onSubmit: () => {},
+      onSwitchProvider,
+      availableAdapterTypes: new Set(["claude_local", "codex_local", "grok_local"]),
+    });
+
+    flushSync(() => container!.querySelector("button")!.click());
+    expect(onSwitchProvider).toHaveBeenCalledWith("grok_local");
+  });
+
+  it("names but does not offer Anthropic when an Anthropic key is pasted into Grok and Claude is not offered", () => {
+    const onSwitchProvider = vi.fn();
+    render({
+      adapterType: "grok_local",
+      value: "sk-ant-api03-abcdef1234",
+      rejected: false,
+      onChange: () => {},
+      onSubmit: () => {},
+      onSwitchProvider,
+      availableAdapterTypes: new Set(["codex_local", "grok_local"]),
+    });
+
+    expect(container!.textContent).toContain("That looks like an Anthropic API key. Anthropic is not available on this instance.");
+    expect(container!.querySelector("button")).toBeNull();
+    expect(onSwitchProvider).not.toHaveBeenCalled();
+  });
+
+  it("offers a switch to OpenAI when an OpenAI key is pasted into Grok", () => {
+    const onSwitchProvider = vi.fn();
+    render({
+      adapterType: "grok_local",
+      value: "sk-proj-abcdef123456",
+      rejected: false,
+      onChange: () => {},
+      onSubmit: () => {},
+      onSwitchProvider,
+      availableAdapterTypes: ALL_SOURCES,
+    });
+
+    flushSync(() => container!.querySelector("button")!.click());
+    expect(onSwitchProvider).toHaveBeenCalledWith("codex_local");
   });
 
   it("shows provider API key recovery guidance and link when rejected", () => {
@@ -52,6 +119,7 @@ describe("OnboardingApiKeyField", () => {
       onChange: () => {},
       onSubmit: () => {},
       onSwitchProvider: () => {},
+      availableAdapterTypes: ALL_SOURCES,
     });
 
     const link = container!.querySelector("a");

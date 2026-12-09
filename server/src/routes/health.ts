@@ -22,6 +22,7 @@ import {
 import { getCloudRuntimeIdentity } from "../services/cloud-runtime-identity.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import { getAvailableHarnesses } from "../services/harness-availability.js";
+import { getNativeConnectorYieldOverrides } from "../services/connection-native-yield.js";
 import {
   inspectDatabaseBackupHealth,
   type DatabaseBackupHealthStatus,
@@ -105,6 +106,7 @@ function getCloudHealthStatus(env: CloudInstanceEnv) {
   if (!context) return undefined;
   const runtimeIdentity = env === process.env ? getCloudRuntimeIdentity() : null;
   const availableHarnesses = getAvailableHarnesses(env);
+  const nativeConnectorYieldOverrides = getNativeConnectorYieldOverrides(env);
 
   return {
     managed: true as const,
@@ -112,6 +114,7 @@ function getCloudHealthStatus(env: CloudInstanceEnv) {
     stackSlug: context.stackSlug,
     cloudBaseUrl: context.cloudOrigin,
     ...(availableHarnesses !== undefined ? { availableHarnesses } : {}),
+    ...(nativeConnectorYieldOverrides !== undefined ? { nativeConnectorYieldOverrides } : {}),
     ...(runtimeIdentity ? {
       runtimeIdentity: {
         canonicalOrigin: runtimeIdentity.canonicalOrigin,

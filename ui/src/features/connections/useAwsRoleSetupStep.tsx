@@ -3,6 +3,9 @@ import type { ToolConnection } from "@paperclipai/shared";
 import { useCompany } from "@/context/CompanyContext";
 import { AwsRoleSetup, awsSetupErrorMessage } from "./AwsRoleSetup";
 
+/** The AWS method that needs no reachable Paperclip address. */
+const AWS_ACCESS_KEY_METHOD_KEY = "aws-access-key";
+
 /**
  * The AWS role setup sequence, owned here so the shared connect flow only asks
  * for request options, hands back results, and renders the step:
@@ -83,9 +86,13 @@ export function useAwsRoleSetupStep({ appSlug, methodKey, reconnectConnectionId,
       setStage({ ...stage, error: awsSetupErrorMessage(error) });
       return true;
     },
-    /** `accessLevel` is the form's choice, which the test submits, so the guide matches it. */
-    renderStep({ testing, connect, accessLevel }: {
-      testing: boolean; connect: () => void; accessLevel?: "read_only" | "full";
+    /**
+     * `accessLevel` is the form's choice, which the test submits, so the guide matches it.
+     * `selectMethod` switches the form's connection method; leaving AWS role closes this step.
+     */
+    renderStep({ testing, connect, selectMethod, accessLevel }: {
+      testing: boolean; connect: () => void; selectMethod?: (methodKey: string) => void;
+      accessLevel?: "read_only" | "full";
     }): ReactNode | undefined {
       if (appSlug !== "aws" || !stage) return undefined;
       return (
@@ -96,6 +103,10 @@ export function useAwsRoleSetupStep({ appSlug, methodKey, reconnectConnectionId,
           error={stage.error}
           testing={testing}
           onBack={() => setStage(null)}
+          onUseAccessKey={selectMethod ? () => {
+            setStage(null);
+            selectMethod(AWS_ACCESS_KEY_METHOD_KEY);
+          } : undefined}
           onTest={(roleArn) => {
             setStage({ ...stage, error: null });
             draft.current = { id: stage.connectionId, testing: true, roleArn };

@@ -38,7 +38,7 @@ describe("pending question presentation", () => {
   });
   it("preserves live work and terminal task states", () => {
     expect(projectTaskInterruption(issue, { ...input, run: { ...run, status: "running", errorCode: null } }))
-      .toMatchObject({ state: "working" });
+      .toMatchObject({ state: "working", observedRunId: run.id, observedRunStatus: "running" });
     expect(projectTaskInterruption({ ...issue, status: "done" }, input)).toMatchObject({ state: "resolved" });
   });
 });
@@ -765,5 +765,45 @@ describe("hand-off of a run that failed before any provider work", () => {
       .toMatchObject({ state: "failed", canRetry: true });
     expect(projectTaskInterruption(inProgress, { run: { ...failed, finishedAt: new Date(now - 31_000) }, agent, paused: false, approval: false }, now))
       .toMatchObject({ state: "failed", canRetry: true });
+  });
+});
+
+describe("missing low-trust boundary setup failure", () => {
+  it.each([
+    ["typed error code", { errorCode: "missing_low_trust_boundary_scope", error: "Low-trust review requires a concrete project, root issue, or issue-id boundary." }],
+    ["historical setup_failed", { errorCode: "setup_failed", error: "Low-trust review requires a concrete project, root issue, or issue-id boundary." }],
+  ])("surfaces actionable agent-settings guidance for %s", (_label, failure) => {
+    const presentation = projectTaskInterruption(issue, {
+      run: { ...run, status: "failed", ...failure },
+      agent,
+      paused: false,
+      approval: false,
+    });
+    expect(presentation).toMatchObject({
+      state: "failed",
+      canRetry: true,
+      retryWait: {
+        reason: "missing_low_trust_boundary_scope",
+      },
+    });
+    expect(presentation?.retryWait?.message).toMatch(/low-trust review/i);
+    expect(presentation?.retryWait?.message).toMatch(/boundary|Standard/i);
+  });
+
+  it("preserves pending Retry working state after a missing-boundary failure", () => {
+    const now = Date.parse("2026-12-08T20:15:00Z");
+    const presentation = projectTaskInterruption(issue, {
+      run: {
+        ...run,
+        status: "failed",
+        errorCode: "missing_low_trust_boundary_scope",
+        error: "Low-trust review requires a concrete project, root issue, or issue-id boundary.",
+      },
+      agent,
+      wait: { id: "retry-1", requestedAt: new Date(now - 2_000), sourceRunId: run.id },
+      paused: false,
+      approval: false,
+    }, now);
+    expect(presentation).toMatchObject({ state: "working", canRetry: false });
   });
 });

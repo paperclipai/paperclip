@@ -368,6 +368,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
           if (!client.clientId)
             throw unprocessable(
               `OAuth client id is not configured for ${oauthProvider}`,
+              { code: "oauth_client_not_configured" },
             );
           token = await exchangeOAuthToken({
             tokenUrl: oauthTokenUrl,

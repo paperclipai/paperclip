@@ -317,8 +317,6 @@ export interface LocalAiLoginStatus {
 }
 export interface LocalAiLoginAttempt {
   sessionId: string;
-  /** Grok still uses terminal sign-in until it has an in-app login runner. */
-  command?: string;
   expiresAt: string;
 }
 

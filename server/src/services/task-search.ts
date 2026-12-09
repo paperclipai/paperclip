@@ -33,7 +33,7 @@ export function parseTaskSearch(text: string) {
 }
 export type TaskSearch = ReturnType<typeof parseTaskSearch>;
 
-function taskSearchAny(field: SQL, search: TaskSearch): SQL<boolean> {
+export function taskSearchAny(field: SQL, search: TaskSearch): SQL<boolean> {
   return search.patterns.length === 0 ? sql`false`
     : sql`(${sql.join(search.patterns.map((pattern) => sql`${field} ILIKE ${pattern}`), sql` OR `)})`;
 }
@@ -54,7 +54,7 @@ function coverage(matches: SQL[]): SQL<number> {
   return matches.length === 0 ? sql`0`
     : sql`(${sql.join(matches.map((match) => sql`CASE WHEN ${match} THEN 1 ELSE 0 END`), sql` + `)})`;
 }
-function bitmaskOf(matches: SQL[]): SQL<number> {
+export function taskSearchBitmaskOf(matches: SQL[]): SQL<number> {
   return matches.length === 0 ? sql`0`
     : sql`(${sql.join(matches.map((match, index) => sql`CASE WHEN ${match} THEN ${1 << index} ELSE 0 END`), sql` | `)})`;
 }
@@ -158,6 +158,117 @@ export type TaskSearchCtesOptions = {
   literalCandidateIds?: readonly string[];
 };
 
+export function taskSearchIssueBitmask(search: TaskSearch): SQL<number> {
+  const n = search.tokens.length;
+  if (n === 0) return sql`0::int`;
+  const identBit = 1 << n;
+  const issueTerms = taskSearchIssueTerms(search);
+  const identExact = taskSearchIdentExact(search);
+  const identStarts = taskSearchIdentStarts(search);
+  return sql`(${taskSearchBitmaskOf(issueTerms)} | CASE WHEN (${identExact} OR ${identStarts}) THEN ${identBit} ELSE 0 END)::int`;
+}
+
+export function taskSearchContextMaskQueries(
+  companyId: string,
+  search: TaskSearch,
+  options?: {
+    includeContext?: boolean;
+    literalCandidateIds?: readonly string[];
+  },
+): { comments: SQL; documents: SQL } {
+  const n = search.tokens.length;
+  const includeContext = options?.includeContext !== false;
+  const literalCandidateIds = options?.literalCandidateIds;
+  const commentIssueGuard = literalCandidateIds !== undefined
+    ? literalCandidateIds.length === 0
+      ? sql`AND false`
+      : sql`AND c.issue_id = ANY(${sql.param([...literalCandidateIds])}::uuid[])`
+    : sql``;
+  const documentIssueGuard = literalCandidateIds !== undefined
+    ? literalCandidateIds.length === 0
+      ? sql`AND false`
+      : sql`AND d.issue_id = ANY(${sql.param([...literalCandidateIds])}::uuid[])`
+    : sql``;
+
+  // Per-token UNION ALL lets PostgreSQL run GIN Bitmap Index Scans in parallel
+  // (evaluating only 1 token per branch rather than re-evaluating all N ILIKEs
+  // inside bit_or over the union of matches), while emitting compact integer
+  // bitmasks so downstream intersection and flag projection stay subplan-free.
+  const commentHits = !includeContext || n === 0 || literalCandidateIds?.length === 0
+    ? sql`SELECT NULL::uuid AS issue_id, 0::int AS mask WHERE false`
+    : sql.join(
+        search.patterns.map((_, index) => sql`
+          SELECT c.issue_id, ${1 << index}::int AS mask
+          FROM issue_comments c
+          WHERE c.company_id = ${companyId} AND c.deleted_at IS NULL
+            ${commentIssueGuard}
+            AND ${taskSearchTermMatch(sql`c.body`, search, index)}
+          GROUP BY c.issue_id
+        `),
+        sql` UNION ALL `,
+      );
+
+  const documentHits = !includeContext || n === 0 || literalCandidateIds?.length === 0
+    ? sql`SELECT NULL::uuid AS issue_id, 0::int AS mask WHERE false`
+    : sql.join(
+        search.patterns.map((_, index) => sql`
+          SELECT d.issue_id, ${1 << index}::int AS mask
+          FROM issue_documents d
+          JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
+          WHERE d.company_id = ${companyId}
+            ${documentIssueGuard}
+            AND (${taskSearchTermMatch(sql`body.title`, search, index)} OR ${taskSearchTermMatch(sql`body.latest_body`, search, index)})
+          GROUP BY d.issue_id
+        `),
+        sql` UNION ALL `,
+      );
+
+  const comments = n <= 1
+    ? commentHits
+    : sql`
+      SELECT issue_id, bit_or(mask)::int AS mask
+      FROM (${commentHits}) ch
+      GROUP BY issue_id
+    `;
+  const documents = n <= 1
+    ? documentHits
+    : sql`
+      SELECT issue_id, bit_or(mask)::int AS mask
+      FROM (${documentHits}) dh
+      GROUP BY issue_id
+    `;
+  return { comments, documents };
+}
+
+export function taskSearchFuzzyCondition(search: TaskSearch): { allowed: boolean; predicate: SQL<boolean> } {
+  const n = search.tokens.length;
+  const titleTerms = taskSearchTitleTerms(search);
+  const allowed = n > 0
+    && !search.terms.some((term) => term.quoted)
+    && search.terms.some((term) => /^[\p{L}]{4,255}$/u.test(term.text))
+    && !/^[a-z][a-z0-9]*[- ]?\d+$/i.test(search.normalizedQuery);
+  if (!allowed) return { allowed: false, predicate: sql`false` };
+  const fuzzyTerms = search.terms.map((term, index) => {
+    if (!/^[\p{L}]{4,255}$/u.test(term.text)) return titleTerms[index]!;
+    // Bound both arguments before calling fuzzystrmatch (255-character limit).
+    // Cheap length checks prune word pairs before bounded edit-distance work.
+    const edits = sql`CASE WHEN least(char_length(word), ${Array.from(term.text).length}) >= 6 THEN 2
+      WHEN least(char_length(word), ${Array.from(term.text).length}) >= 5 THEN 1 ELSE 0 END`;
+    return sql`(${titleTerms[index]!} OR EXISTS (
+      SELECT 1 FROM regexp_split_to_table(lower(issues.title), '[^[:alnum:]]+') AS word
+      WHERE CASE WHEN char_length(word) BETWEEN 4 AND 255
+        AND abs(char_length(word) - ${Array.from(term.text).length}) <= ${edits}
+        THEN levenshtein_less_equal(${term.text}, word, ${edits}) <= ${edits}
+        ELSE false END
+    ))`;
+  });
+  return {
+    allowed: true,
+    predicate: sql`CASE WHEN ${coverage(titleTerms)} = ${n} THEN false
+      ELSE (${sql.join(fuzzyTerms, sql` AND `)}) END`,
+  };
+}
+
 /** Shared task retrieval for company search and issue-list/command-palette search.
  * Uses existing pg_trgm indexes and current rows: no derived corpus or worker.
  * Comment/document hits are aggregated in a single bitmask pass per table, and
@@ -201,69 +312,15 @@ export function taskSearchCtes(
   const fullTokenMask = (1 << n) - 1;
   const identBit = 1 << n;
   const literalCandidateIds = options?.literalCandidateIds;
-  const commentIssueGuard = literalCandidateIds !== undefined
-    ? literalCandidateIds.length === 0
-      ? sql`AND false`
-      : sql`AND c.issue_id = ANY(${sql.param([...literalCandidateIds])}::uuid[])`
-    : sql``;
-  const documentIssueGuard = literalCandidateIds !== undefined
-    ? literalCandidateIds.length === 0
-      ? sql`AND false`
-      : sql`AND d.issue_id = ANY(${sql.param([...literalCandidateIds])}::uuid[])`
-    : sql``;
   const issueCandidateGuard = literalCandidateIds !== undefined
     ? literalCandidateIds.length === 0
       ? sql`AND false`
       : sql`AND issues.id = ANY(${sql.param([...literalCandidateIds])}::uuid[])`
     : sql``;
-
-  // Per-token UNION ALL lets PostgreSQL run GIN Bitmap Index Scans in parallel
-  // (evaluating only 1 token per branch rather than re-evaluating all N ILIKEs
-  // inside bit_or over the union of matches), while emitting compact integer
-  // bitmasks so downstream intersection and flag projection stay subplan-free.
-  const commentHits = !includeContext || literalCandidateIds?.length === 0
-    ? sql`SELECT NULL::uuid AS issue_id, 0::int AS mask WHERE false`
-    : sql.join(
-        search.patterns.map((_, index) => sql`
-          SELECT c.issue_id, ${1 << index}::int AS mask
-          FROM issue_comments c
-          WHERE c.company_id = ${companyId} AND c.deleted_at IS NULL
-            ${commentIssueGuard}
-            AND ${taskSearchTermMatch(sql`c.body`, search, index)}
-          GROUP BY c.issue_id
-        `),
-        sql` UNION ALL `,
-      );
-
-  const documentHits = !includeContext || literalCandidateIds?.length === 0
-    ? sql`SELECT NULL::uuid AS issue_id, 0::int AS mask WHERE false`
-    : sql.join(
-        search.patterns.map((_, index) => sql`
-          SELECT d.issue_id, ${1 << index}::int AS mask
-          FROM issue_documents d
-          JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
-          WHERE d.company_id = ${companyId}
-            ${documentIssueGuard}
-            AND (${taskSearchTermMatch(sql`body.title`, search, index)} OR ${taskSearchTermMatch(sql`body.latest_body`, search, index)})
-          GROUP BY d.issue_id
-        `),
-        sql` UNION ALL `,
-      );
-
-  const comments = n === 1
-    ? commentHits
-    : sql`
-      SELECT issue_id, bit_or(mask)::int AS mask
-      FROM (${commentHits}) ch
-      GROUP BY issue_id
-    `;
-  const documents = n === 1
-    ? documentHits
-    : sql`
-      SELECT issue_id, bit_or(mask)::int AS mask
-      FROM (${documentHits}) dh
-      GROUP BY issue_id
-    `;
+  const { comments, documents } = taskSearchContextMaskQueries(companyId, search, {
+    includeContext,
+    literalCandidateIds,
+  });
 
   const titleTerms = taskSearchTitleTerms(search);
   const issueTerms = taskSearchIssueTerms(search);
@@ -271,27 +328,8 @@ export function taskSearchCtes(
   const phraseMatch = (field: SQL) => sql`coalesce(${field} ILIKE ${search.containsPattern}, false)`;
   const identExact = taskSearchIdentExact(search);
   const identStarts = taskSearchIdentStarts(search);
-  const issueBitmask = sql`(${bitmaskOf(issueTerms)} | CASE WHEN (${identExact} OR ${identStarts}) THEN ${identBit} ELSE 0 END)::int`;
-
-  const fuzzyAllowed = !search.terms.some((term) => term.quoted)
-    && search.terms.some((term) => /^[\p{L}]{4,255}$/u.test(term.text))
-    && !/^[a-z][a-z0-9]*[- ]?\d+$/i.test(search.normalizedQuery);
-  const fuzzyTerms = search.terms.map((term, index) => {
-    if (!/^[\p{L}]{4,255}$/u.test(term.text)) return titleTerms[index]!;
-    // Bound both arguments before calling fuzzystrmatch (255-character limit).
-    // Cheap length checks prune word pairs before bounded edit-distance work.
-    const edits = sql`CASE WHEN least(char_length(word), ${Array.from(term.text).length}) >= 6 THEN 2
-      WHEN least(char_length(word), ${Array.from(term.text).length}) >= 5 THEN 1 ELSE 0 END`;
-    return sql`(${titleTerms[index]!} OR EXISTS (
-      SELECT 1 FROM regexp_split_to_table(lower(issues.title), '[^[:alnum:]]+') AS word
-      WHERE CASE WHEN char_length(word) BETWEEN 4 AND 255
-        AND abs(char_length(word) - ${Array.from(term.text).length}) <= ${edits}
-        THEN levenshtein_less_equal(${term.text}, word, ${edits}) <= ${edits}
-        ELSE false END
-    ))`;
-  });
-  const fuzzy = fuzzyAllowed ? sql`CASE WHEN ${coverage(titleTerms)} = ${n} THEN false
-    ELSE (${sql.join(fuzzyTerms, sql` AND `)}) END` : sql`false`;
+  const issueBitmask = taskSearchIssueBitmask(search);
+  const { predicate: fuzzy } = taskSearchFuzzyCondition(search);
 
   // Carry flags, not potentially large bodies, through materialized stages.
   // Coverage and context flags come directly from the bitmasks instead of
@@ -391,7 +429,7 @@ export function taskSearchCtes(
       UNION ALL
       ${projectFlags({
         fuzzyMatch: sql`true`,
-        issueMaskExpr: bitmaskOf(issueTerms),
+        issueMaskExpr: taskSearchBitmaskOf(issueTerms),
         commentMaskExpr: sql`COALESCE(cm.mask, 0)`,
         documentMaskExpr: sql`COALESCE(dm.mask, 0)`,
       })}
