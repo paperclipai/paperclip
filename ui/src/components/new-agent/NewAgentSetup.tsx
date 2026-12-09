@@ -2,6 +2,7 @@ import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, antigravityModelGroup } fr
 import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
 import { ExternalAgentInviteDialog } from "./ExternalAgentInviteDialog";
 import { useConnectionModels } from "../ai-connections/useConnectionModels";
+import { resolveCodexPlanType as resolveCodexPlanTypeForBinding, useCodexPlanType } from "../ai-connections/useCodexPlanType";
 import { AgentCharacter } from "../AgentCharacter";
 import { useAgentAppearanceDraft } from "../../hooks/useAgentAppearanceDraft";
 import { AiConnectionField, aiProviderForAdapter } from "../ai-connections/AiConnectionField";
@@ -32,7 +33,6 @@ import type {
 } from "@paperclipai/shared";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE, preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
 import { useNavigate, useSearchParams } from "@/lib/router";
-import { aiConnectionsApi } from "@/api/ai-connections";
 import { agentsApi } from "@/api/agents";
 import { agentComputerHostsLogin, useAgentComputerLogin } from "@/lib/agent-computer-login";
 import { ApiError } from "@/api/client";
@@ -200,16 +200,7 @@ function Setup({
   const [choosingAdapter, setChoosingAdapter] = useState(false);
   const aiBinding = runtimeAiBinding ?? connection?.aiConnection;
   const connectionModels = useConnectionModels(companyId, aiBinding, brandType);
-  const codexResponsibleAccounts = useQuery({
-    queryKey: ["ai-connections", companyId],
-    queryFn: () => aiConnectionsApi.list(companyId!),
-    enabled: Boolean(
-      companyId
-      && brandType === "codex_local"
-      && aiBinding?.mode === "responsible_user",
-    ),
-    staleTime: 60_000,
-  });
+  const codexPlanType = useCodexPlanType(companyId, aiBinding, brandType === "codex_local");
   const resolvedCodexConnection =
     aiBinding?.mode === "responsible_user"
       ? codexResponsibleAccounts.data?.connections.find(
@@ -510,7 +501,7 @@ function Setup({
     nextConnection = connection,
     binding = selectedBinding,
     setupRunner?: AgentRunner,
-    planType: string | null | undefined = codexUsage.data?.planType,
+    planType: string | null | undefined = codexPlanType,
   ): Record<string, unknown> {
     const values = {
       ...defaultCreateValues,
@@ -642,7 +633,7 @@ function Setup({
     }
     if (usingKimiApi && !kimiModel.trim())
       throw new Error("Enter the Kimi API model name.");
-    return buildConfig(nextConnection, selectedBinding, setupRunner, planType ?? codexUsage.data?.planType);
+    return buildConfig(nextConnection, selectedBinding, setupRunner, planType ?? codexPlanType);
   }
   function pendingCredentials(nextConnection = connection) {
     if (aiBinding || nextConnection?.aiConnection) return {};
@@ -717,44 +708,12 @@ function Setup({
     nextConnection = connection,
   ): Promise<string | null | undefined> {
     if (!companyId || brandType !== "codex_local" || model) return undefined;
-    const binding = runtimeAiBinding ?? nextConnection?.aiConnection;
-    if (!binding) return codexUsage.data?.planType;
-    let connectionId: string | null = null;
-    let grantId: string | undefined = undefined;
-    if (binding.mode === "responsible_user") {
-      try {
-        const accounts = await cache.ensureQueryData({
-          queryKey: ["ai-connections", companyId],
-          queryFn: () => aiConnectionsApi.list(companyId),
-          staleTime: 60_000,
-        });
-        const matched = accounts.connections.find(
-          (c) =>
-            c.provider === binding.provider
-            && c.isDefault
-            && c.ownerUserId === accounts.currentUserId
-            && c.ownership === "personal",
-        );
-        connectionId = matched?.id ?? null;
-        grantId = matched?.grantId ?? undefined;
-      } catch {
-        return codexUsage.data?.planType;
-      }
-    } else {
-      connectionId = binding.connectionId ?? null;
-      grantId = binding.grantId ?? undefined;
-    }
-    if (!connectionId) return undefined;
-    try {
-      const usage = await cache.ensureQueryData({
-        queryKey: ["ai-connection-usage", companyId, connectionId, grantId ?? null],
-        queryFn: () => aiConnectionsApi.probeUsage(companyId, connectionId, grantId),
-        staleTime: 60_000,
-      });
-      return usage?.planType;
-    } catch {
-      return codexUsage.data?.planType;
-    }
+    return resolveCodexPlanTypeForBinding(
+      cache,
+      companyId,
+      runtimeAiBinding ?? nextConnection?.aiConnection,
+      codexPlanType,
+    );
   }
 
   async function saveDraft(nextConnection = connection, exit = false, testedConfig?: Record<string, unknown>, selectedEnvironment = environmentOverride) {

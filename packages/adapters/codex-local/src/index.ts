@@ -16,11 +16,6 @@ export const SANDBOX_INSTALL_COMMAND = "npm install -g @openai/codex";
 export const DEFAULT_CODEX_LOCAL_MODEL = PAPERCLIP_RUNNER_DEFAULT_MODELS.codex;
 export const DEFAULT_CODEX_LOCAL_FREE_OR_GO_MODEL = "gpt-6-luna";
 
-/**
- * Resolves the default Codex model for a ChatGPT subscription plan type.
- * Free and Go plans use `gpt-6-luna` rather than `DEFAULT_CODEX_LOCAL_MODEL`
- * (`gpt-6.1-sol`), avoiding `model_not_in_accessible_catalog` errors.
- */
 export function resolveCodexLocalDefaultModelForPlan(
   planType: string | null | undefined,
 ): string {
