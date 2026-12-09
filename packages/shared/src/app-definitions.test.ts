@@ -844,6 +844,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "spreadjam" ||
           app.slug === "okara" ||
           app.slug === "kitful" ||
+          app.slug === "remembrance" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -1968,5 +1969,20 @@ describe("Remembrance remote MCP connector", () => {
     expect(remembrance!.methods.map((method) => [method.key, method.auth, method.defaults?.serverUrl])).toEqual([
       ["mcp", "none", "https://remembrance.dev/api/mcp"],
     ]);
+  });
+
+  it("reviews all 11 discovered tools and starts writes on Ask first", () => {
+    const remembrance = getConnectableAppDefinition("remembrance")!;
+    expect(remembrance.reviewedTools).toMatchObject({ unlisted: "write", quarantineNewEntries: true });
+    expect(remembrance.reviewedTools?.read).toEqual([
+      "query_skills", "list_skills", "get_skill", "invoke_skill", "get_resource",
+      "get_value_proof", "run_connection_doctor", "get_connection_status",
+    ]);
+    expect(remembrance.reviewedTools?.write).toEqual(["submit_query_feedback", "submit_feedback", "report_task_outcome"]);
+    expect(remembrance.reviewedTools?.destructive ?? []).toEqual([]);
+    expect(recommendedDefaultsForApp(remembrance, "mcp")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    });
   });
 });

@@ -15,6 +15,27 @@
     "https://remembrance.dev/api/mcp"
   ],
   "docsUrl": "https://github.com/DreamArkInc/remembrance-skills#install",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-08",
+    "sourceUrl": "https://github.com/DreamArkInc/remembrance-skills/blob/41c4e6fb87a82424c1c288633bb9415be922e50f/README.md",
+    "read": [
+      "query_skills",
+      "list_skills",
+      "get_skill",
+      "invoke_skill",
+      "get_resource",
+      "get_value_proof",
+      "run_connection_doctor",
+      "get_connection_status"
+    ],
+    "write": [
+      "submit_query_feedback",
+      "submit_feedback",
+      "report_task_outcome"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
   "methods": [
     {
       "key": "mcp",

@@ -91,6 +91,26 @@ describe("reviewed connector risk dispatch", () => {
     expect(connectorToolPolicy("okara").quarantineNewEntries).toBe(true);
   });
 
+  it("classifies Remembrance's rating, feedback, and outcome tools as writes the generic verbs miss", () => {
+    // Red without the reviewed policy: "submit" and "report" are not generic write verbs.
+    expect(classifyRisk({ name: "submit_feedback" }, "custom")).toBe("read");
+    expect(classifyRisk({ name: "report_task_outcome" }, "custom")).toBe("read");
+    for (const name of ["submit_query_feedback", "submit_feedback", "report_task_outcome"]) {
+      expect(classifyRisk({ name }, "remembrance")).toBe("write");
+      expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "remembrance")).toBe("write");
+    }
+    for (const name of ["query_skills", "list_skills", "get_skill", "invoke_skill", "get_resource",
+      "get_value_proof", "run_connection_doctor", "get_connection_status"]) {
+      expect(classifyRisk({ name }, "remembrance")).toBe("read");
+      expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "remembrance")).toBe("read");
+    }
+    // Unreviewed names stay writes even when the provider hints read-only, and are quarantined.
+    expect(classifyRisk({ name: "future_tool", annotations: { readOnlyHint: true } }, "remembrance")).toBe("write");
+    expect(classifyRisk({ name: "query_skills", annotations: { readOnlyHint: false } }, "remembrance")).toBe("write");
+    expect(classifyRisk({ name: "query_skills", annotations: { destructiveHint: true } }, "remembrance")).toBe("destructive");
+    expect(connectorToolPolicy("remembrance").quarantineNewEntries).toBe(true);
+  });
+
   it("retains generic risk behavior when the connector has no reviewed override", () => {
     expect(classifyRisk({ name: "get_object" }, "custom")).toBe("read");
     expect(classifyRisk({ name: "new_tool", annotations: { readOnlyHint: true } }, "custom")).toBe("read");
