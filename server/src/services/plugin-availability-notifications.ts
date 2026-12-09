@@ -44,7 +44,7 @@ export async function deliverAvailablePluginNotifications(db: Db, companyId: str
         const condition = and(pending, eq(notices.issueId, row.issueId));
         const [notice] = await tx.select().from(notices).where(condition).for("update", { skipLocked: true });
         if (!notice) return;
-        await send({ issueId: notice.issueId, email: notice.email, pluginName });
+        await send({ issueId: notice.deliveryKey, email: notice.email, pluginName });
         await tx.update(notices).set({ sentAt: new Date() }).where(and(group, isNull(notices.sentAt)));
       });
     } catch (error) { errors.push(error); }

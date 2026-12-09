@@ -59,10 +59,9 @@ it("delivers an opted-in request once when its plugin enters the catalog", async
     const saved = await request(app).post(path).send(subscription).expect(201);
     expect(saved.body).toMatchObject({ description: body.description, pluginAvailabilitySubscription: "subscribed" });
     expect(JSON.stringify(saved.body)).not.toContain(email);
-    const duplicate = await request(app).post(path).send({ ...subscription, idempotencyKey: crypto.randomUUID() }).expect(201);
+    await request(app).post(path).send({ ...subscription, idempotencyKey: crypto.randomUUID() }).expect(201);
     const replay = await request(app).post(path).send(subscription).expect(200);
     expect(replay.body).toMatchObject({ id: saved.body.id, pluginAvailabilitySubscription: "subscribed" });
-    await db.delete(issues).where(eq(issues.id, saved.body.id));
     const inbox: PluginNotice[] = [];
     const check = () => deliverAvailablePluginNotifications(db, company.id, async notice => {
       const adapter = process.env.PLUGIN_REQUEST_TEST_CONSOLE_ADAPTER;
@@ -87,9 +86,16 @@ it("delivers an opted-in request once when its plugin enters the catalog", async
       },
     }).returning();
     await db.update(plugins).set({ status: "ready" }).where(eq(plugins.id, plugin.id));
+    const acceptedKeys: string[] = [];
+    await expect(deliverAvailablePluginNotifications(db, company.id, async notice => {
+      acceptedKeys.push(notice.issueId);
+      throw new Error("Provider accepted the email but its acknowledgement was lost");
+    })).rejects.toThrow();
+    expect(acceptedKeys).toEqual([saved.body.id, saved.body.id]);
+    await db.delete(issues).where(eq(issues.id, saved.body.id));
     await Promise.all([check(), check()]);
     await check();
-    expect(inbox).toEqual([{ issueId: duplicate.body.id, email, pluginName }]);
+    expect(inbox).toEqual([{ issueId: saved.body.id, email, pluginName }]);
     const rows = await db.select().from(pluginAvailabilityNotifications);
     expect(rows).toHaveLength(1);
     expect(rows[0].sentAt).toBeInstanceOf(Date);

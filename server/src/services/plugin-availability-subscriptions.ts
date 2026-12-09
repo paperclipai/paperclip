@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { authUsers, pluginAvailabilityNotifications as notices, type Db } from "@paperclipai/db";
 import { z } from "zod";
 import { isCloudManagedInstance } from "./cloud-instance.js";
@@ -32,7 +32,7 @@ export async function lockSubscription(tx: SubscriptionDb, companyId: string, em
 }
 
 export async function savePluginAvailabilityNotification(tx: SubscriptionDb, group: Awaited<ReturnType<typeof lockSubscription>>, companyId: string, issueId: string, email: string, pluginName: string) {
-  const [delivered] = await tx.select({ sentAt: notices.sentAt }).from(notices).where(and(group, isNotNull(notices.sentAt))).limit(1);
-  if (!delivered) await notifyPluginAvailability(tx);
-  await tx.insert(notices).values({ companyId, issueId, email, pluginName, sentAt: delivered?.sentAt });
+  const [existing] = await tx.select({ deliveryKey: notices.deliveryKey, sentAt: notices.sentAt }).from(notices).where(group).limit(1);
+  if (!existing?.sentAt) await notifyPluginAvailability(tx);
+  await tx.insert(notices).values({ companyId, issueId, email, pluginName, deliveryKey: existing?.deliveryKey ?? issueId, sentAt: existing?.sentAt });
 }

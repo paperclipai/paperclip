@@ -1,5 +1,6 @@
 CREATE TABLE "plugin_availability_notifications" (
 	"issue_id" uuid PRIMARY KEY NOT NULL,
+	"delivery_key" uuid NOT NULL,
 	"company_id" uuid NOT NULL,
 	"plugin_name" text NOT NULL,
 	"email" text NOT NULL,

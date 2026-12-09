@@ -51763,6 +51763,12 @@
           "primaryKey": true,
           "notNull": true
         },
+        "delivery_key": {
+          "name": "delivery_key",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
         "company_id": {
           "name": "company_id",
           "type": "uuid",
