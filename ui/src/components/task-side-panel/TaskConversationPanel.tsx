@@ -18,7 +18,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { Link } from "@/lib/router";
 import { retryTransientOnly } from "@/lib/query-client";
 import { queryKeys } from "@/lib/queryKeys";
-import type { TaskConversationTarget } from "@/lib/task-conversation-target";
+import { linkedCommentVisibility, type TaskConversationTarget } from "@/lib/task-conversation-target";
 import { nativeConversationCandidateRunIds, nativeConversationContinuationStarted, nativeConversationIsWaiting } from "@/lib/task-conversation-continuation";
 
 const EMPTY_COMMENTS: IssueComment[] = [];
@@ -89,16 +89,13 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
     [recentComments, earlier.data],
   );
   const windowTarget = commentId ? visibleComments.find(comment => comment.id === commentId) : undefined;
-  const linkedComment = useQuery({
+  const linkedComment = useQuery<IssueComment, Error>({
     queryKey: [...queryKeys.issues.comments(id), "comment", commentId],
     queryFn: ({ signal }) => issuesApi.getComment(id, commentId!, { signal }),
     enabled: Boolean(commentId && comments.data && !windowTarget),
     retry: retryTransientOnly(0),
   });
-  const targetError = linkedComment.error;
-  const targetDeleted = !targetError && Boolean(windowTarget?.deletedAt || linkedComment.data?.deletedAt);
-  const targetReadPending = linkedComment.isFetching && !linkedComment.data;
-  const hideTarget = Boolean(targetError || targetDeleted || targetReadPending);
+  const { error: targetError, deleted: targetDeleted, hidden: hideTarget } = linkedCommentVisibility(windowTarget, linkedComment);
   const retryTarget = Boolean(targetError && !isReadDenied(targetError) && describeError(targetError).retryable);
   const history = useMemo(() => {
     if (hideTarget) return visibleComments.filter(comment => comment.id !== commentId);

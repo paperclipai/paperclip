@@ -17,3 +17,18 @@ export function taskConversationTargetFromUrl(url: URL, origin: string): TaskCon
   const interaction = url.hash.match(/^#interaction-([\w-]+)$/);
   return interaction ? { ...target, interactionId: interaction[1] } : null;
 }
+
+interface CommentDeletion {
+  deletedAt?: Date | string | null;
+}
+
+export function linkedCommentVisibility<E>(
+  loaded: CommentDeletion | undefined,
+  read: { data?: CommentDeletion; error: E | null; isFetching: boolean },
+): { error: E | null; deleted: boolean; hidden: boolean } {
+  if (loaded) return { error: null, deleted: Boolean(loaded.deletedAt), hidden: Boolean(loaded.deletedAt) };
+  const error = read.error;
+  const deleted = !error && Boolean(read.data?.deletedAt);
+  const hidden = Boolean(error || deleted || (read.isFetching && !read.data));
+  return { error, deleted, hidden };
+}
