@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Db } from "@paperclipai/db";
 import { taskRetryRefusal } from "./task-interruption-presentation.js";
 
-function dbWithWake(wake: { status: string; runId: string | null; reason: string | null } | null) {
+function dbWithWake(wake: { status: string; runId: string | null; reason: string | null; hasSavedInput?: boolean } | null) {
   return { select: () => ({ from: () => ({ where: async () => (wake ? [wake] : []) }) }) } as unknown as Pick<Db, "select">;
 }
 
@@ -12,6 +12,15 @@ describe("Retry refusal in the Retry answer", () => {
   it("names a refusal that another click cannot change", async () => {
     expect(await taskRetryRefusal(held("previous_execution_unverified"), "company", "request"))
       .toMatchObject({ reason: "previous_execution_unverified", message: expect.stringContaining("can't confirm") });
+  });
+
+  it("says the message is saved only when the Retry or its run carried one", async () => {
+    const message = "Retry can't continue because Paperclip can't confirm that the previous attempt stopped before it started work.";
+    const wake = { status: "deferred_issue_execution", runId: null, reason: "previous_execution_unverified" };
+    expect(await taskRetryRefusal(dbWithWake(wake), "company", "request"))
+      .toEqual({ reason: "previous_execution_unverified", message });
+    expect(await taskRetryRefusal(dbWithWake({ ...wake, hasSavedInput: true }), "company", "request"))
+      .toEqual({ reason: "previous_execution_unverified", message: `${message} Your message is saved.` });
   });
 
   it("refuses a quarantined session's Retry while the task view says its cleanup is still settling", async () => {
