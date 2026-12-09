@@ -2,7 +2,7 @@ import type { QualifiedAcpxAgent } from "./qualified-profiles.js";
 
 export const ACPX_AUTH_JSON_FILE_ENV = "PAPERCLIP_ACPX_AUTH_JSON_FILE";
 
-export const ACPX_CREDENTIAL_FILE_AGENTS: readonly QualifiedAcpxAgent[] = ["codex", "grok"];
+export const ACPX_CREDENTIAL_FILE_AGENTS: readonly QualifiedAcpxAgent[] = ["codex", "grok", "antigravity"];
 
 export function supportsAcpxCredentialFile(agent: QualifiedAcpxAgent): boolean {
   return ACPX_CREDENTIAL_FILE_AGENTS.includes(agent);
@@ -10,6 +10,7 @@ export function supportsAcpxCredentialFile(agent: QualifiedAcpxAgent): boolean {
 
 const CONFLICTING_CREDENTIAL_SOURCES: Readonly<Partial<Record<QualifiedAcpxAgent, readonly string[]>>> = {
   codex: ["PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET", "OPENAI_API_KEY", "CODEX_API_KEY"],
+  antigravity: ["PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET", "GEMINI_API_KEY"],
   grok: ["PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET", "XAI_API_KEY"],
 };
 
@@ -20,7 +21,7 @@ export function assertAcpxCredentialFileAdmissible(
   const file = acpxCredentialFileSourcePath(environment);
   if (file === undefined) return undefined;
   if (!supportsAcpxCredentialFile(agent)) {
-    throw new Error("Managed credential files require the Codex or Grok ACPX profile");
+    throw new Error("Managed credential files require a supported ACPX profile");
   }
   if ((CONFLICTING_CREDENTIAL_SOURCES[agent] ?? []).some(name => Boolean(environment?.[name]))) {
     throw new Error("Managed credential file source is ambiguous");

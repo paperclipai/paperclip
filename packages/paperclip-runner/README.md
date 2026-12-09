@@ -484,6 +484,8 @@ Remote Codex sessions relay assigned app tools through the server's configured
 gateway. Small catalogs are sent directly. When a catalog would exceed the
 runner's 256-operation or 768 KiB contract limit, the server exposes
 `paperclip_search_assigned_tools` and `paperclip_call_assigned_tool` instead.
+The server does the same when one tool description is over the runner's
+16 KiB contract limit.
 Search accepts a `limit` from 1 to 20 and defaults to 5 results per page.
 Use the returned `nextOffset` as `offset` to read the next page. The tool and
 parameter descriptions include these bounds for providers that render numeric
@@ -567,6 +569,20 @@ do not change workspace isolation or grant credentials or connection access.
 `approve-paperclip` remains an optional narrower mode for assigned planning and
 task tools; `approve-reads` allows assigned reads; `deny-all` rejects requests.
 None of these restrictive modes is the default.
+
+For Claude, the automatic rules apply to the exact tools assigned to the run
+on its Paperclip connection:
+
+| Mode | Examples of automatic actions when assigned |
+| --- | --- |
+| `approve-reads` | `get_task_context`, `get_task_history`, `read_document`, `get_approval` |
+| `approve-paperclip` | The same reads, plus workflow actions such as `report_progress`, `write_document`, `finish_task`, and `block_task` |
+
+Use `get_task_context` and `get_task_history` for the run's assigned task.
+The generic `call_api` tool still requires a permission decision, including
+for a GET request. The automatic workflow list also excludes
+`comment_on_task`. Company scope and action authorization apply to
+every call, including the automatic actions.
 
 `prepare_repository` requires a provider permission decision in restrictive
 modes, including `approve-paperclip`: repository acquisition can clone onto the
@@ -1049,6 +1065,39 @@ lifetime lease. After acquiring that lease, it replaces Core-owned Claude settin
 with the current launch settings. History remains in the account directory.
 Task control files remain in the session runtime directory. Separate directories
 under one OS user are not a credential isolation boundary.
+
+## Harness state directory
+
+By default each ACPX and OpenCode session keeps its whole tree in the harness's
+runtime directory. A host that keeps that directory on storage that does not
+outlive the session can name a separate harness state directory with
+`harnessStateDirectory` (native backend factory, runnerd transport, and
+`createRunnerProviderLaunch` options). The Runner then keeps only the state a
+later process needs to continue a session there. `<session>` is a readable form
+of the session id followed by a digest of the whole id, so two sessions never
+share a directory:
+
+| Location | Contents |
+| --- | --- |
+| `<dir>/acpx/<session>/acpx-state` | ACPX session records |
+| `<dir>/acpx/<session>/<agent>-home` | The agent's configuration directory, including its conversation history |
+| `<dir>/acpx/<session>/data` | The agent's XDG data directory (Cursor's data directory) |
+| `<dir>/opencode/<session>/data` | OpenCode's XDG data directory, including its session store |
+| `<dir>/opencode/<session>/workspace` | The session's workspace record, read when OpenCode reopens the session |
+
+Caches, rewritten configuration, per-launch homes, the ACPX workspace record and
+the turn dispatch journal stay in the runtime directory. The directory must already
+exist and be named by an absolute, normalized path with no symbolic link on it;
+it must not overlap the task workspace. The Runner creates private (`0700`)
+children below it and protects it from tools like the runtime directory. The
+OpenCode proxy reads it from `PAPERCLIP_RUNNER_HARNESS_STATE_DIR`, which a host
+that launches runnerd itself sets in the Runner's environment. Changing the
+directory for an existing session is refused as a changed provider contract:
+an ACPX or OpenCode session records the directory in its saved snapshot, and
+recovery with a different, cleared or newly set directory fails with
+`provider_attach_refused` and leaves the saved state in place. A runnerd-launched
+OpenCode session has no saved snapshot of its own and reads the directory runnerd
+launches it with.
 
 ## Host credential file
 

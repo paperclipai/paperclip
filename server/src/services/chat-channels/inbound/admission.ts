@@ -87,7 +87,7 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         })
         .from(chatEndpoints)
         .where(eq(chatEndpoints.id, endpoint.id))
-        .for("update")
+        .for("no key update")
         .then((rows) => rows[0] ?? null);
       if (!currentEndpoint) return null;
       // An SDK callback can finish parsing after a pause/resume cycle. Each

@@ -2368,6 +2368,44 @@ describe("Codex ACPX harness driver", () => {
     await recovery.session!.close({ reason: "recovery verified" });
   });
 
+  it("refuses recovery from a changed, cleared or newly set harness state directory", async () => {
+    const opened = driverFixture({ harnessStateDirectory: "/state" });
+    const session = await opened.driver.openSession({
+      runId: "run-state-directory",
+      normalizedSessionId: "session-1",
+      workingDirectory: "/workspace",
+    });
+    const snapshot = await session.snapshot();
+    await session.close({ reason: "prepare state directory recovery" });
+    expect(snapshot.harnessStateDirectory).toBe("/state");
+    expect(opened.openHost.mock.calls[0]![0]).toMatchObject({ harnessStateDirectory: "/state" });
+
+    const { harnessStateDirectory: _saved, ...unset } = snapshot;
+    for (const [saved, configured] of [
+      [snapshot, "/moved"],
+      [snapshot, undefined],
+      [unset, "/state"],
+    ] as const) {
+      const fixture = driverFixture(configured === undefined ? {} : { harnessStateDirectory: configured });
+      await expect(fixture.driver.recoverSession!(saved)).resolves.toEqual({
+        recovered: false,
+        reason: "persisted ACPX session keeps its state in a different harness state directory",
+        failureClass: "provider_attach_refused",
+      });
+      expect(fixture.readRecoveryWorkspace).not.toHaveBeenCalled();
+      expect(fixture.openHost).not.toHaveBeenCalled();
+    }
+
+    const recovery = await opened.driver.recoverSession!(snapshot);
+    expect(recovery).toMatchObject({ recovered: true });
+    await expect(recovery.session!.snapshot()).resolves.toMatchObject({ harnessStateDirectory: "/state" });
+    await recovery.session!.close({ reason: "recovery verified" });
+    const plain = driverFixture();
+    const plainSession = await plain.driver.openSession({ runId: "run-plain", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    expect(await plainSession.snapshot()).not.toHaveProperty("harnessStateDirectory");
+    await plainSession.close({ reason: "test" });
+  });
+
   it("rejects a pre-aborted recovery before reading its workspace", async () => {
     const fixture = driverFixture();
     const session = await fixture.driver.openSession({

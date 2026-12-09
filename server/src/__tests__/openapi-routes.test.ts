@@ -49,6 +49,7 @@ const apiPrefixes: Record<string, string> = {
   "email.ts": "/api",
   "cloud.ts": "/api/cloud",
   "cloud-inference.ts": "/api",
+  "onboarding-telemetry.ts": "/api",
   "customer-success.ts": "/api/customer-success/v1",
   "companies.ts": "/api/companies",
   "company-skills.ts": "/api",
@@ -104,6 +105,7 @@ const apiPrefixes: Record<string, string> = {
   "secrets.ts": "/api",
   "sidebar-badges.ts": "/api",
   "sidebar-preferences.ts": "/api",
+  "recent-tasks.ts": "/api",
   "summary-slots.ts": "/api",
   "status-cards.ts": "/api",
   "tailscale-connections.ts": "/api",
@@ -512,6 +514,7 @@ describe("openapi routes", () => {
     ["get", "/api/agents/{id}/runtime-state"],
     ["post", "/api/agents/{id}/runtime-state/reset-session"],
     ["get", "/api/agents/{id}/task-sessions"],
+    ["post", "/api/issues/{id}/stalled-review-decision"],
   ])("documents %s %s as board-only", (method, path) => {
     const spec = buildOpenApiSpec() as any;
     const operation = spec.paths[path][method];
@@ -812,8 +815,16 @@ describe("openapi routes", () => {
   it("advertises the guarded prepared-task promotion contract to API clients", async () => {
     const res = await request(createApp()).get("/api/openapi.json");
     const patch = res.body.paths["/api/issues/{id}"].patch;
-    expect(patch.requestBody.content["application/json"].schema.properties.expectedStatusVersion)
-      .toMatchObject({ type: "integer", minimum: 0 });
+    const [ordinaryUpdate, promotion] = patch.requestBody.content["application/json"].schema.oneOf;
+    expect(ordinaryUpdate.properties).not.toHaveProperty("expectedStatusVersion");
+    expect(promotion).toMatchObject({
+      properties: {
+        status: { enum: ["todo"] },
+        expectedStatusVersion: { type: "integer", minimum: 0 },
+      },
+      required: ["status", "expectedStatusVersion"],
+      additionalProperties: false,
+    });
     expect(patch.responses["409"]).toBeDefined();
     expect(patch.description).toContain("send exactly status=todo and expectedStatusVersion");
   });

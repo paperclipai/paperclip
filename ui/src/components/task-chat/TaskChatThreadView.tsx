@@ -10,6 +10,7 @@ import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { afterVisibleConversationPaint, useVisibleWelcomeEntry, type WelcomeAnimation } from "@/lib/onboarding-chat";
 import type { IssueAttachment } from "@paperclipai/shared";
 import { cn } from "@/lib/utils";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import type {
   TaskChatInteractionItem,
@@ -67,6 +68,13 @@ interface TaskChatThreadViewProps {
    * nothing without it.
    */
   renderBrief?: () => ReactNode;
+  /**
+   * Session replay: mask every header, item and tail row, except the brief
+   * (the task description), which is work content and shows only when the
+   * company holds no Google or Slack data. The live thread sets it because
+   * its own container carries no mask.
+   */
+  replayMask?: boolean;
   /**
    * Renders the copy/👍/👎 action cluster prepended to an agent bubble's footer
    * line (PAP-413). The live thread binds it to the feedback-vote API; harness
@@ -128,7 +136,8 @@ function TypewrittenWelcome({ item, historyVisible, onComplete }: {
     className={playing ? "tc-onboarding-welcome" : "invisible"}
     onAnimationStart={event => { if (event.target === event.currentTarget) setEntranceStarted(true); }}
     onAnimationEnd={event => { if (event.target === event.currentTarget) setEntranceFinished(true); }}>
-    <TaskChatBubble item={{ ...item, text, timestamp: undefined, createdAtIso: undefined }} animateEntry={false} />
+    <TaskChatBubble item={{ ...item, text, timestamp: undefined, createdAtIso: undefined }} animateEntry={false}
+      replayPartial={!reducedMotion && !finished} />
   </div>;
 }
 
@@ -171,6 +180,7 @@ function renderItem(
       const attachedTurnItem = item.attachedTurn?.standaloneHeader
         ? {
             ...item.attachedTurn,
+            hasSavedReply: true,
             agentName: item.attachedTurn.agentName ?? item.authorName,
             agentIcon: item.attachedTurn.agentIcon ?? item.agentIcon,
             agent: item.attachedTurn.agent ?? item.agent,
@@ -223,7 +233,6 @@ function renderItem(
                 : actions
           }
           queuedAction={renderQueuedAction?.(item)}
-          beforeTurn={item.attachedTurn?.standaloneHeader ? <>{turn}{appViews}</> : undefined}
           attachedTurn={item.attachedTurn?.standaloneHeader ? undefined : turn}
           hideAgentIdentity={Boolean(item.attachedTurn?.standaloneHeader)}
           onTryAgainNoLiveExecutionPath={onTryAgainNoLiveExecutionPath}
@@ -233,7 +242,7 @@ function renderItem(
           attachments={attachments}
         />
       );
-      return appViews && !item.attachedTurn?.standaloneHeader ? <>{appViews}{bubble}</> : bubble;
+      return <>{item.attachedTurn?.standaloneHeader && turn}{appViews}{bubble}</>;
     }
     case "marker":
       return (
@@ -332,25 +341,22 @@ function renderItem(
   }
 }
 
-function isSystemLikeItem(item: TaskChatItem): boolean {
-  return (
-    item.kind === "marker" ||
-    (item.kind === "message" && item.author === "system")
-  );
+function spacingKind(item: TaskChatItem) {
+  if (item.kind === "marker" || (item.kind === "message" && item.author === "system")) return "system";
+  if (item.kind === "turn" && item.standaloneHeader) return "message";
+  return item.kind;
 }
 
-export function taskChatItemSpacingClass(
-  item: TaskChatItem,
-  previousItem: TaskChatItem | null,
+function taskChatItemSpacingClass(
+  current: ReturnType<typeof spacingKind>,
+  previous?: TaskChatItem,
 ): string | undefined {
-  if (!previousItem) return undefined;
-  const currentIsSystemLike = isSystemLikeItem(item);
-  const previousIsSystemLike = isSystemLikeItem(previousItem);
-  if (currentIsSystemLike && previousIsSystemLike) return "mt-2";
-  if (currentIsSystemLike || previousIsSystemLike) return "mt-3";
-  if (item.kind === "turn" || previousItem.kind === "turn") return "mt-3";
-  if (item.kind === "interaction" || previousItem.kind === "interaction")
-    return "mt-4";
+  if (!previous) return undefined;
+  const preceding = spacingKind(previous);
+  if (current === "system" && preceding === "system") return "mt-2";
+  if (current === "system" || preceding === "system") return "mt-3";
+  if (current === "turn" || preceding === "turn") return "mt-3";
+  if (current === "interaction" || preceding === "interaction") return "mt-4";
   return "mt-6";
 }
 
@@ -370,6 +376,7 @@ export function TaskChatThreadView({
   onRuntimeRequestDecision,
   renderInteraction,
   renderBrief,
+  replayMask = false,
   renderMessageActions,
   renderQueuedAction,
   onTryAgainNoLiveExecutionPath,
@@ -399,7 +406,7 @@ export function TaskChatThreadView({
           )?.id
       : undefined;
   // Streaming tail and header updates must not rebuild settled markdown/tool trees.
-  const history = useMemo(() => {
+  const { history, tailSpacing } = useMemo(() => {
     const renderVisibleItem = (item: TaskChatItem) => {
       const marker = item.id === retryableMarkerId ? retryMarkers.get(item.id) : undefined;
       const runId = marker?.retryable !== false ? marker?.runId : undefined;
@@ -418,11 +425,14 @@ export function TaskChatThreadView({
         retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
       );
     };
+    const replayClass = (item: TaskChatItem) => replayMask
+      ? (item.kind === "brief" ? ANALYTICS_WORK_CONTENT_CLASS : ANALYTICS_MASK_CLASS)
+      : undefined;
     const renderedItems = streamlined
       ? visibleItems.map((item) => ({ item, content: renderVisibleItem(item) }))
           .filter((entry) => entry.content !== null)
       : [];
-    return (
+    const history = (
       <>
         {streamlined
           ? renderedItems.map(({ item, content }, index) => (
@@ -435,9 +445,12 @@ export function TaskChatThreadView({
                   item.kind === "message" ? (item.renderKey ?? item.id) : item.id
                 }
                 id={item.kind === "message" ? `comment-${item.id}` : undefined}
-                className={taskChatItemSpacingClass(
-                  item,
-                  renderedItems[index - 1]?.item ?? null,
+                className={cn(
+                  taskChatItemSpacingClass(
+                    spacingKind(item),
+                    renderedItems[index - 1]?.item,
+                  ),
+                  replayClass(item),
                 )}
                 data-thread-item-kind={
                   item.kind === "message" ? item.author : item.kind
@@ -461,6 +474,7 @@ export function TaskChatThreadView({
                     item.kind === "interaction" &&
                     item.interaction.status !== "pending" &&
                     "-mt-3",
+                  replayClass(item),
                 )}
               >
                 {renderVisibleItem(item)}
@@ -468,11 +482,13 @@ export function TaskChatThreadView({
             ))}
       </>
     );
+    return { history, tailSpacing: taskChatItemSpacingClass("message", renderedItems.at(-1)?.item) };
   }, [
     visibleItems, retryMarkers, streamlined, onApprovalDecision, onRuntimeRequestDecision,
     renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onboardingWelcomeAnimation, historyVisible,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
+    replayMask,
   ]);
   const body = (
     <div
@@ -484,14 +500,14 @@ export function TaskChatThreadView({
     >
       {header ? (
         <div
-          className={cn("flex flex-col gap-6", streamlined ? "pb-4" : "pb-2")}
+          className={cn("flex flex-col gap-6", streamlined ? "pb-4" : "pb-2", replayMask && ANALYTICS_MASK_CLASS)}
           data-testid="task-chat-thread-header"
         >
           {header}
         </div>
       ) : null}
       {history}
-      {tail ? <div data-conversation-typography="" className={streamlined ? "mt-4" : undefined}>{tail}</div> : null}
+      {tail ? <div data-conversation-typography="" className={cn(tailSpacing, replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div> : null}
     </div>
   );
 

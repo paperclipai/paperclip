@@ -36,16 +36,32 @@ export function useAgentComputerLogin(input: {
   agent: LoginComputerAgent | null | undefined;
   environmentId: string | null;
   instanceDefaultEnvironmentId: string | null;
+  settled: boolean;
+  holdKey: string;
 }): { ready: boolean; ownComputer: boolean } {
-  const { required, agent, environmentId, instanceDefaultEnvironmentId } = input;
-  const hosts = Boolean(required && agent && agentComputerHostsLogin(agent, environmentId, instanceDefaultEnvironmentId));
-  const key = required && agent ? JSON.stringify([agent.id, environmentId]) : null;
+  const { required, agent, environmentId, instanceDefaultEnvironmentId, settled, holdKey } = input;
+  const hosts = Boolean(required && agent && settled && agentComputerHostsLogin(agent, environmentId, instanceDefaultEnvironmentId));
+  const key = required && agent ? JSON.stringify([agent.id, environmentId, holdKey]) : null;
   const [prepared, setPrepared] = useState<string | null>(null);
   useEffect(() => {
-    if (hosts && key) setPrepared(key);
+    setPrepared(current => current === key ? current : hosts && key ? key : null);
   }, [hosts, key]);
   if (!required) return { ready: true, ownComputer: false };
   if (hosts || (key !== null && prepared === key)) return { ready: true, ownComputer: true };
-  if (agent && agentComputerAwaitsHire(agent, environmentId, instanceDefaultEnvironmentId)) return { ready: true, ownComputer: false };
+  if (agent && settled && agentComputerAwaitsHire(agent, environmentId, instanceDefaultEnvironmentId)) return { ready: true, ownComputer: false };
   return { ready: false, ownComputer: false };
+}
+
+type LoginHost = { environmentId: string | null; requiresAgent: boolean; agentId?: string; ready: boolean; canLogin: boolean };
+
+/** Keep the admitted PTY target through this attempt, even if the draft or capability query updates. */
+export function useLoginAttemptHost(scope: string, active: boolean, admit: boolean, candidate: LoginHost): LoginHost {
+  const [attempt, setAttempt] = useState<{ scope: string; host: LoginHost } | null>(null);
+  if (active && attempt?.scope === scope) return attempt.host;
+  if (active && admit && candidate.ready && candidate.canLogin && candidate.environmentId) {
+    setAttempt({ scope, host: candidate });
+  } else if (attempt) {
+    setAttempt(null);
+  }
+  return candidate;
 }

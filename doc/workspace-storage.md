@@ -378,6 +378,17 @@ ends the run `configuration_incomplete` (reason
 `project_storage_environment_incompatible`). See
 [project-environment-compatibility.md](project-environment-compatibility.md).
 
+A workspace already saved in remote storage stays there. Only a Paperclip
+Runner agent in a sandbox environment, or a supported agent in an SSH
+environment, can restore and save it. When the task's agent now runs in another
+environment (for example, it moved to a plugin computer), preparation refuses
+the run before any workspace or environment work and ends it
+`configuration_incomplete` (reason `remote_workspace_environment_incompatible`).
+The saved workspace and the task's binding to it are unchanged. The task
+notice asks the owner to assign the task to an agent that can use the saved
+workspace, or to change the agent's environment. Run-failure reporting skips
+this pre-dispatch outcome.
+
 A replacement controller reconstructs an active remote agent-directory cache
 from the registered sandbox, including unsaved files. The remote directory,
 lease and save baseline remain unchanged; current canonical files are never

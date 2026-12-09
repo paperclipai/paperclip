@@ -173,6 +173,8 @@ struct AcpxProviderDescriptor {
     #[serde(default)]
     sidecar_args: Vec<String>,
     runtime_directory: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    harness_state_directory: Option<PathBuf>,
     normalized_session_id: String,
     run_id: String,
     cwd: String,
@@ -469,6 +471,7 @@ impl AcpxProviderDescriptor {
             run_id: self.run_id.clone(),
             catalog_revision: 1,
             runtime_directory: self.runtime_directory.clone(),
+            harness_state_directory: self.harness_state_directory.clone(),
             normalized_session_id: self.normalized_session_id.clone(),
             working_directory: PathBuf::from(&self.cwd),
             permission_mode: self.permission_mode,
@@ -4511,7 +4514,7 @@ mod tests {
         value["agentServerPackage"] = json!("pi-acp");
         value["agentServerVersion"] = json!("0.0.33");
         value["agentRuntimePackage"] = json!("@earendil-works/pi-coding-agent");
-        value["agentRuntimeVersion"] = json!("1.0.0");
+        value["agentRuntimeVersion"] = json!("1.7.0");
         value["piThinkingLevel"] = json!("low");
         value["providerPolicy"] = json!({"readOnly": true});
         value["commandDigest"] = json!(current_digest);
@@ -4520,7 +4523,7 @@ mod tests {
 
         // The last source-bound Pi identity is refused.
         value["commandDigest"] =
-            json!("sha256:faafb66c09c1efc7eb4eda6baaa5813c975e8a992f9cd333687695aa5522d7dc");
+            json!("sha256:42e186b921f36accf3087cf64986a88346dcdb0bdf78c2ef44a2c4f8abd3453a");
         let rejected: AcpxProviderDescriptor = serde_json::from_value(value).unwrap();
         assert!(rejected.validate(&context()).is_err());
     }

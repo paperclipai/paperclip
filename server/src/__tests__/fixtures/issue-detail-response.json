@@ -39,7 +39,6 @@
   "schemaBlocks": [],
   "resultSchemaRef": null,
   "claimEpoch": 0,
-  "claimTokenHash": null,
   "claimHolderAgentId": null,
   "claimHolderUserId": null,
   "claimHolderProfile": null,
@@ -290,5 +289,6 @@
     }
   ],
   "externalChannelBinding": null,
+  "channelPath": null,
   "createdFrom": null
 }
