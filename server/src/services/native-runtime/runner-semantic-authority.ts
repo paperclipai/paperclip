@@ -6,9 +6,11 @@ import {
   resolveActorSourceTrustForIssue,
   sanitizeQuarantinedCommentForHigherTrust,
 } from "../source-trust.js";
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, getTableColumns, isNull, sql } from "drizzle-orm";
 import { commentsArrivedDuringRun, recordTaskHistoryRead, taskHistoryHandlingGuidance } from "../queued-comment-delivery.js";
 import { logger } from "../../middleware/logger.js";
+import { fitNativeTaskContext, pageNativeTaskContextSnapshot, prepareNativeTaskContextSnapshot,
+  NATIVE_TASK_CONTEXT_SNAPSHOT_MAX_BYTES, runExecutionContinuation, type NativeTaskContextSnapshot } from "./native-task-context.js";
 
 import type { Db } from "@paperclipai/db";
 import {
@@ -85,6 +87,7 @@ export class PaperclipRunnerSemanticAuthority {
   readonly #db: Db;
   readonly #binding: PaperclipRunnerSemanticBinding;
   readonly #dispatcher: PaperclipSemanticDispatcher;
+  #fullContextSnapshot: NativeTaskContextSnapshot | null = null;
 
   constructor(db: Db, binding: PaperclipRunnerSemanticBinding) {
     this.#db = db;
@@ -119,45 +122,43 @@ export class PaperclipRunnerSemanticAuthority {
     return {
       operationId,
       execute: async (invocation) => {
-        const context = await this.#loadBoundContext();
-        this.#assertActiveContext(context, true);
         const input = invocation.input;
+        const cached = operationId === "get_task_context" && input.view === "full" && Number(input.offset) > 0 &&
+          input.contextDigest === this.#fullContextSnapshot?.contextDigest ? this.#fullContextSnapshot : null;
+        const context = await this.#loadBoundContext(Boolean(cached));
+        this.#assertActiveContext(context, true);
         switch (operationId) {
-          case "get_task_context":
-            return {
-              value: jsonValue({
+          case "get_task_context": {
+            if (cached) return { value: jsonValue(pageNativeTaskContextSnapshot(cached, input)),
+              references: [{ kind: "task", id: context.issue.id }] };
+            const taskContext = {
+                ...((input as Record<string, unknown>).view === "full"
+                  ? runExecutionContinuation(context.run.contextSnapshot, this.#binding.issueId) : {}),
                 company: { id: this.#binding.companyId },
                 actor: {
-                  id: context.agent.id,
-                  name: context.agent.name,
-                  role: context.agent.role,
-                  title: context.agent.title,
-                  capabilities: context.agent.capabilities,
+                  id: context.agent.id, name: context.agent.name, role: context.agent.role,
+                  title: context.agent.title, capabilities: context.agent.capabilities,
                 },
                 taskQuestionContext: await readTaskQuestionContext(this.#db, {
                   ...this.#binding, conversationMode: isConversation(context.issue),
                 }),
                 activeTask: {
-                  id: context.issue.id,
-                  identifier: context.issue.identifier,
-                  title: context.issue.title,
-                  description: context.issue.description,
-                  status: context.issue.status,
-                  statusVersion: context.issue.statusVersion,
-                  priority: context.issue.priority,
-                  workMode: context.issue.workMode,
-                  parentId: context.issue.parentId,
-                  projectId: context.issue.projectId,
-                  goalId: context.issue.goalId,
+                  id: context.issue.id, identifier: context.issue.identifier, title: context.issue.title,
+                  description: context.issue.description, status: context.issue.status,
+                  statusVersion: context.issue.statusVersion, priority: context.issue.priority,
+                  workMode: context.issue.workMode, parentId: context.issue.parentId,
+                  projectId: context.issue.projectId, goalId: context.issue.goalId,
+                  executionRunId: context.issue.executionRunId,
                 },
-                run: {
-                  id: context.run.id,
-                  status: context.run.status,
-                  invocationSource: context.run.invocationSource,
-                },
-              }),
+                run: { id: context.run.id, status: context.run.status, invocationSource: context.run.invocationSource },
+            };
+            const snapshot = input.view === "full" ? prepareNativeTaskContextSnapshot(taskContext) : null;
+            this.#fullContextSnapshot = snapshot && snapshot.byteSize <= NATIVE_TASK_CONTEXT_SNAPSHOT_MAX_BYTES ? snapshot : null;
+            return {
+              value: jsonValue(snapshot ? pageNativeTaskContextSnapshot(snapshot, input) : fitNativeTaskContext(taskContext)),
               references: [{ kind: "task", id: context.issue.id }],
             };
+          }
           case "get_task_history": {
             const rows = await this.#db
               .select({
@@ -312,7 +313,7 @@ export class PaperclipRunnerSemanticAuthority {
     if (requestedRunId !== this.#binding.runId) {
       throw new Error("paperclip_runner_semantic_run_mismatch");
     }
-    const context = await this.#loadBoundContext();
+    const context = await this.#loadBoundContext(true);
     this.#assertActiveContext(context, false);
     return {
       runId: context.run.id,
@@ -337,9 +338,13 @@ export class PaperclipRunnerSemanticAuthority {
     };
   }
 
-  async #loadBoundContext(): Promise<BoundContext> {
+  async #loadBoundContext(omitTaskText = false): Promise<BoundContext> {
     const [row] = await this.#db
-      .select({ run: heartbeatRuns, issue: issues, agent: agents })
+      .select({ run: { ...getTableColumns(heartbeatRuns),
+        contextSnapshot: omitTaskText ? sql<Record<string, unknown> | null>`null` : heartbeatRuns.contextSnapshot,
+      }, issue: { ...getTableColumns(issues),
+        description: omitTaskText ? sql<string | null>`null` : issues.description,
+      }, agent: agents })
       .from(heartbeatRuns)
       .innerJoin(
         issues,
