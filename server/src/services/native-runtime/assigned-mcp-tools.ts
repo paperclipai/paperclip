@@ -8,6 +8,7 @@ type WorkMode = "standard" | "planning" | "ask" | "skill_test";
 type ToolDefinition = Record<string, unknown>;
 
 const SEARCH_TOOL = "paperclip_search_assigned_tools";
+export const RUNNER_TOOL_DESCRIPTION_MAX_BYTES = 16 * 1024;
 const CALL_TOOL = "paperclip_call_assigned_tool";
 // A single valid runner schema can be 512 KiB. Leave room for its description
 // while keeping the complete result below the 768 KiB provider-result bound.
@@ -265,11 +266,43 @@ function runnerToolCode(code: string | undefined): string {
 }
 
 export const PAPERCLIP_REFUSAL_MAX_CHARACTERS = 2000;
+const STABLE_GATEWAY_REASON_CODE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,95}$/;
 
 export function toolReportedError(details: { toolCode?: string; retryable?: boolean; paperclipRefusal?: string }): ToolGatewayHttpError {
   const reason = details.paperclipRefusal?.slice(0, PAPERCLIP_REFUSAL_MAX_CHARACTERS) || "The connected tool reported an error.";
   return new ToolGatewayHttpError(details.retryable ? 429 : 422, `${runnerToolCode(details.toolCode)}: ${reason}`,
     "tool_error", details.retryable ? { retryable: true } : undefined);
+}
+
+/**
+ * Ensures 4xx Paperclip gateway refusals carry a stable code prefix on the
+ * error message so runner sidecars (such as ACPX, which require a separator
+ * in accepted error codes) surface the refusal code instead of collapsing it
+ * to a generic failure. Leaves 5xx errors and already-formatted tool_error
+ * responses unchanged, and preserves the original error stack.
+ */
+export function formatAssignedToolGatewayError(error: unknown): unknown {
+  if (
+    !(error instanceof ToolGatewayHttpError) ||
+    error.status < 400 ||
+    error.status >= 500 ||
+    error.reasonCode === "tool_error" ||
+    !STABLE_GATEWAY_REASON_CODE.test(error.reasonCode)
+  ) {
+    return error;
+  }
+  const code = /[_.-]/.test(error.reasonCode) ? error.reasonCode : `gateway_${error.reasonCode}`;
+  if (error.message === code || error.message.startsWith(`${code}:`)) {
+    return error;
+  }
+  const formatted = new ToolGatewayHttpError(
+    error.status,
+    `${code}: ${error.message}`,
+    error.reasonCode,
+    error.details,
+  );
+  if (error.stack) formatted.stack = error.stack;
+  return formatted;
 }
 
 async function buildAssignedCatalog(identity: string, listing: readonly AssignedListingEntry[]): Promise<AssignedCatalog> {
@@ -442,6 +475,13 @@ export async function createAssignedMcpTools(input: {
     }
   }
   const permits = (tool: Pick<ToolGatewayDescriptor, "risk">, mode: WorkMode = input.workMode ?? "standard") => mode === "standard" || tool.risk === "read";
+  const overlong = [...tools.values()]
+    .filter(entry => permits(entry.tool) && Buffer.byteLength(String(entry.definition.description ?? ""), "utf8") > RUNNER_TOOL_DESCRIPTION_MAX_BYTES)
+    .map(entry => entry.tool.name);
+  if (overlong.length > 0) {
+    logger.warn({ gatewayPublicId: input.gatewayPublicId, overlong },
+      "assigned MCP tools whose description is over the Runner limit are offered only through assigned-tool search");
+  }
   // OpenCode's HTTP bridge returns at most 64K JSON characters. Leave room
   // for the envelope and for JSON escaping when returning a schema chunk.
   // Other harnesses retain the larger PRP page and chunk budgets.
@@ -535,7 +575,7 @@ export async function createAssignedMcpTools(input: {
   const assigned = {
     definitions(fits?: (definitions: ToolDefinition[]) => boolean): ToolDefinition[] {
       const direct = [...((input.workMode ?? "standard") === "standard" ? catalog.definitions : catalog.readDefinitions)] as ToolDefinition[];
-      if (input.delivery !== "on_demand" && unchecked.length === 0 && (!fits || fits(direct))) return direct;
+      if (input.delivery !== "on_demand" && unchecked.length === 0 && overlong.length === 0 && (!fits || fits(direct))) return direct;
       const compact = structuredClone(ON_DEMAND_TOOLS);
       if (fits && !fits(compact)) throw new Error("assigned_mcp_tool_catalog_capacity_exceeded");
       return compact;

@@ -20,6 +20,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "arcade",
   "executor",
   "slack",
+  "slackbot",
   "notion",
   "paperclip-notebook",
   "railway",
@@ -27,6 +28,9 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "posthog",
   "linear",
   "linkedin",
+  "buffer",
+  "okara",
+  "spreadjam",
   "google-sheets",
   "context7",
   "shopify",
@@ -303,6 +307,18 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
   // classifyRisk) and require Ask first so new token connections do not ship
   // that action as Allowed.
   if (app.slug === "enterpret") {
+    return {
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    };
+  }
+  // SpreadJam OAuth and workspace API keys inherit the signed-in user's full
+  // workspace role (including publishing, credit-spending, billing allocation,
+  // and delete actions), and Okara's mcp:write scope allows mutations across
+  // all accessible projects, and Kitful's write_article spends account credits
+  // while publish_article puts a post live. Start write and destructive actions
+  // on Ask first on new connections while keeping read actions immediately usable.
+  if (app.slug === "spreadjam" || app.slug === "okara" || app.slug === "kitful") {
     return {
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],

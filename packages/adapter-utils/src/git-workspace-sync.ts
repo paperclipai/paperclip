@@ -73,7 +73,7 @@ export function setExpensiveWorkspaceGitExecutor(executor: ExpensiveWorkspaceGit
   expensiveWorkspaceGitExecutor = executor;
 }
 
-export const GIT_ARCHIVE_EXCLUDES = [".git", ".git/*"] as const;
+export const GIT_ARCHIVE_EXCLUDES = [".git", ".git/*", "*/.git", "*/.git/*"] as const;
 
 /**
  * Identity flags for commits the sync machinery itself creates (the merge
@@ -676,6 +676,7 @@ export async function withShallowGitWorkspaceClone<T>(
       });
     }
     if (input.snapshot.repositories?.length) {
+      await fs.mkdir(path.join(cloneDir, ".git/info"), { recursive: true });
       await fs.appendFile(path.join(cloneDir, ".git/info/exclude"), `\n/${PROJECT_REPOSITORIES_DIR}/\n`);
     }
     return await fn(cloneDir);

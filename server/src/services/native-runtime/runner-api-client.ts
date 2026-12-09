@@ -3,7 +3,7 @@ import { badRequest, forbidden, unprocessable } from "../../errors.js";
 import { runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
 import { runnerApiOperation, type RunnerApiOperation } from "./runner-api-catalog.js";
 import { captureRunnerApiResponse, type RunnerApiResponseBody } from "./runner-api-response.js";
-import { RunnerApiResponseLimitError, RunnerApiResponseCleanupError, RUNNER_API_RESPONSE_MAX_BYTES } from "./runner-api-response-limits.js";
+import { RUNNER_API_CAPTURE_BUSY, RUNNER_API_CAPTURE_RETRY_AFTER_SECONDS, RUNNER_API_RESPONSE_MAX_BYTES, RunnerApiResponseCleanupError, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
 
 /** Request/upload bound only. Response capture has a separate streamed limit. */
 export const RUNNER_API_MAX_BYTES = 10 * 1024 * 1024;
@@ -38,6 +38,13 @@ export interface RunnerApiContext {
 }
 export const RUNNER_API_CALL_HEADER = "X-Paperclip-Runner-Call";
 
+export const readOnlyApiMethod = (method: string) => ["GET", "HEAD", "OPTIONS"].includes(method);
+
+export interface RunnerApiCaptureWait {
+  signal: AbortSignal;
+  checkAuthority?: () => Promise<void>;
+}
+
 export interface RunnerApiIo {
   apiUrl: string;
   token: string;
@@ -48,7 +55,7 @@ export interface RunnerApiIo {
   /** Revalidate server-owned authority after asynchronous file preparation. */
   beforeDispatch?(): Promise<void>;
   /** Reserve before spilling. Settle completed bytes; failed captures retain their reservation. */
-  reserveResponseCapture?(): Promise<(completedBytes?: number, cleanupSucceeded?: boolean) => Promise<void>>;
+  reserveResponseCapture?(wait?: RunnerApiCaptureWait): Promise<(completedBytes?: number, cleanupSucceeded?: boolean) => Promise<void>>;
   readFile(file: RunnerApiFile): Promise<{ bytes: Buffer; filename: string; contentType: string }>;
   saveResponse(bytes: RunnerApiResponseBody, contentType: string): Promise<Record<string, unknown>>;
 }
@@ -267,13 +274,14 @@ export function runnerApiPagination(headers: Headers) {
 export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiContext, io: RunnerApiIo) {
   const inlineBytes = RUNNER_API_INLINE_BYTES;
   const { operation, input: validated } = validateRunnerApiCall(input, context);
+  const mutation = !readOnlyApiMethod(operation.method);
   assertRunnerApiDispatchable(operation, validated, input);
   input = validated;
   const sensitiveResponse = runnerApiSensitiveResponse(operation.method, operation.path);
   const url = runnerApiUrl(operation, input, context, io.apiUrl);
   if (!io.token) throw new Error("Paperclip run authentication is unavailable");
   const headers = new Headers({ Authorization: `Bearer ${io.token}`, "X-Paperclip-Run-Id": context.runId });
-  if (io.callKey && !["GET", "HEAD", "OPTIONS"].includes(operation.method)) headers.set(RUNNER_API_CALL_HEADER, io.callKey);
+  if (io.callKey && mutation) headers.set(RUNNER_API_CALL_HEADER, io.callKey);
   const textOffset = input.responseText?.offsetBytes ?? 0;
   const textLimit = input.responseText?.limitBytes
     ?? (input.responseText ? io.responseTextPageBytes : undefined) ?? RUNNER_API_INLINE_BYTES;
@@ -319,6 +327,16 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   let bytes: Buffer;
   let captured: Awaited<ReturnType<typeof captureRunnerApiResponse>> | undefined;
   let settleCapture: ((completedBytes?: number, cleanupSucceeded?: boolean) => Promise<void>) | undefined;
+  const controller = new AbortController();
+  const reserveCapture = () => io.reserveResponseCapture?.(!mutation && response.ok
+    ? { signal: controller.signal, checkAuthority: io.beforeDispatch } : undefined);
+  const failure = (error: unknown) => {
+    if (mutation) return { outcome: "unknown", guidance: "Inspect current state before retrying a mutation; it may already have succeeded." };
+    if (error instanceof RunnerApiResponseLimitError && error.code === RUNNER_API_CAPTURE_BUSY) {
+      return { outcome: "read_failed", retryAfter: RUNNER_API_CAPTURE_RETRY_AFTER_SECONDS, guidance: "Retry this read after the indicated delay or narrow the request." };
+    }
+    return { outcome: "read_failed" };
+  };
   const disposeCapture = async (priorCleanupSucceeded = true) => {
     let cleaned = false;
     try { await captured?.dispose(); cleaned = priorCleanupSucceeded; }
@@ -326,11 +344,10 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   };
   const saveResponse = async (body: RunnerApiResponseBody, type: string) => {
     // Small binary responses also create assets and need storage admission.
-    settleCapture ??= await io.reserveResponseCapture?.();
+    settleCapture ??= await reserveCapture();
     return io.saveResponse(body, type);
   };
   await io.beforeDispatch?.();
-  const controller = new AbortController();
   // Bound connection setup and stalled body reads, not the total download time.
   let timeout = setTimeout(() => controller.abort(), RUNNER_API_TIMEOUT_MS);
   try {
@@ -345,7 +362,7 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
       bytes = await readBoundedResponse(response, textLimit + 2);
     } else {
       captured = await captureRunnerApiResponse(response, inlineBytes, controller, RUNNER_API_TIMEOUT_MS, io.beforeDispatch, {
-        beforeSpill: async () => { settleCapture = await io.reserveResponseCapture?.(); },
+        beforeSpill: async () => { settleCapture = await reserveCapture(); },
       });
       // Read only the requested window (+ one UTF-8 lookahead byte) into memory.
       bytes = await captured.read(input.responseText && response.ok ? textOffset : 0,
@@ -356,11 +373,10 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
     return { ok: false, status: null, operationId: operation.operationId,
       error: error instanceof RunnerApiResponseLimitError ? error.code : "api_transport_failure",
       ...(error instanceof RunnerApiResponseLimitError ? { message: error.message, maxResponseBytes: RUNNER_API_RESPONSE_MAX_BYTES } : {}),
-      outcome: ["GET", "HEAD", "OPTIONS"].includes(operation.method) ? "read_failed" : "unknown", guidance: "Inspect current state before retrying a mutation; it may already have succeeded." };
+      ...failure(error) };
   } finally { clearTimeout(timeout); }
   try {
     const type = response.headers.get("content-type") ?? "application/octet-stream";
-    const mutation = !["GET", "HEAD", "OPTIONS"].includes(operation.method);
     // A server can commit a write before an error response or redirect. Preserve
     // the HTTP evidence, but never describe that write as definitely not applied.
     const uncertain = mutation && (response.status >= 500 || response.status === 408 || (response.status >= 300 && response.status < 400));
@@ -448,7 +464,6 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   } catch (error) {
     if (!(error instanceof RunnerApiResponseLimitError)) throw error;
     return { ok: false, status: response.status, operationId: operation.operationId, error: error.code, message: error.message,
-      outcome: ["GET", "HEAD", "OPTIONS"].includes(operation.method) ? "read_failed" : "unknown",
-      guidance: "Inspect current state before retrying a mutation; it may already have succeeded." };
+      ...failure(error) };
   } finally { await disposeCapture(); }
 }

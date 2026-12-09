@@ -793,14 +793,16 @@ async function reconcileNativeFinalizationsPass(
       results.push(finalized);
       if (finalized.phase === "committed") {
         await cleanupNativeWorkspaceSync(row.runId).catch(() => undefined);
-        await options
-          .onWorkspaceSettled?.({
-            runId: row.runId,
-            companyId: row.companyId,
-            agentId: row.agentId,
-            succeeded: true,
-          })
-          .catch(() => undefined);
+        if (!unscoped || row.coordinatorPhase !== "committed") {
+          await options
+            .onWorkspaceSettled?.({
+              runId: row.runId,
+              companyId: row.companyId,
+              agentId: row.agentId,
+              succeeded: true,
+            })
+            .catch(() => undefined);
+        }
       }
     } catch (error) {
       results.push(await recordNativeFinalizationFailure({

@@ -26,6 +26,7 @@ import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnostics.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-error.js";
 import { WORKSPACE_STORAGE_RETRY_CODES } from "./workspace-provider-failure.js";
+import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "./repository-catalog-unavailable-error.js";
 import { readProviderFailure } from "@paperclipai/shared";
 import {
   emitAgentTaskRun,
@@ -388,6 +389,11 @@ function isScheduledWorkspaceStorageRetry(run: HeartbeatRun, options: RunFailure
     && options.workspaceStorageRetry === "scheduled";
 }
 
+function isScheduledRepositoryCatalogRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
+  return run.status === "failed" && run.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE &&
+    options.repositoryCatalogRetry === "scheduled";
+}
+
 const providerAuthErrorCodes = new Set(["claude_auth_required", "acpx_auth_required"]);
 
 /**
@@ -443,7 +449,7 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
   if (isPendingNativeRetry(run)) return Promise.resolve();
   // The setup path reports this run again once it has decided the retry.
   if (options.reviewedChatRetry === "pending" || options.sandboxResumeRetry === "pending"
-    || options.workspaceStorageRetry === "pending") return Promise.resolve();
+    || options.workspaceStorageRetry === "pending" || options.repositoryCatalogRetry === "pending") return Promise.resolve();
   if (mode === "unexpected" && (
     isMissingSecretConfigurationBlocker(run, options) ||
     isAiConnectionSelectionBlocker(run, options) ||
@@ -460,6 +466,7 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
     isScheduledReviewedChatRetry(run, options) ||
     isScheduledSandboxResumeRetry(run, options) ||
     isScheduledWorkspaceStorageRetry(run, options) ||
+    isScheduledRepositoryCatalogRetry(run, options) ||
     isRestartInterruptedSetup(run)
   )) return Promise.resolve();
   const runStatus = run.status;
