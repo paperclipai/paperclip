@@ -16,6 +16,7 @@ import { sql } from "drizzle-orm";
 import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { readConnectionFailure, type GitConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
 import { managedAiSessionFingerprintConfig } from "../ai-connection-runtime.js";
+import { paperclipRunnerSessionAdapterConfig, sessionAgentRuntimeConfig, sessionEnvironment } from "./session-fingerprint-inputs.js";
 import {
   PROJECT_REPOSITORIES_DIR,
   readGitWorkspaceSnapshot,
@@ -829,9 +830,8 @@ export function fingerprintFinalizeWorkspaceBranchValidation(input: {
 async function hasGitMetadata(cwd: string | null | undefined) {
   const normalized = readNonEmptyString(cwd);
   if (!normalized) return false;
-  return fs
-    .lstat(path.resolve(normalized, ".git"))
-    .then((entry) => entry.isDirectory() || entry.isFile())
+  return execFile("git", ["-C", path.resolve(normalized), "rev-parse", "--is-inside-work-tree"])
+    .then((result) => result.stdout.trim() === "true")
     .catch(() => false);
 }
 
@@ -1277,7 +1277,7 @@ export async function assertGitSensitiveAdapterWorkspaceValid(input: {
   ) {
     fail(
       "missing_git_metadata",
-      `Issue ${issue.identifier ?? issue.id} expected a git workspace for ${input.adapterType}, but "${effectiveCwd}" has no .git metadata.`,
+      `Issue ${issue.identifier ?? issue.id} expected a git workspace for ${input.adapterType}, but "${effectiveCwd}" is not inside a git worktree.`,
     );
   }
 
@@ -2127,7 +2127,7 @@ const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
   SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY,
 ]);
 
-const WORKSPACE_CONFIG_FINGERPRINT_METADATA_KEY = "configFingerprint";
+export const WORKSPACE_CONFIG_FINGERPRINT_METADATA_KEY = "configFingerprint";
 
 const EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES = [
   "adapter",
@@ -2781,7 +2781,7 @@ async function resolveInstructionsConfigFingerprintMetadata(
   return metadata;
 }
 
-function buildSessionConfigCategoryValues(input: {
+export function buildSessionConfigCategoryValues(input: {
   adapterType: string;
   effectiveAdapterConfig: Record<string, unknown>;
   agentRuntimeConfig: unknown;
@@ -2796,6 +2796,7 @@ function buildSessionConfigCategoryValues(input: {
   runtimeSkills: unknown;
   agentConfigRevision: unknown;
   agentIdentityKeyId?: string;
+  legacyComposition?: boolean;
 }) {
   const sanitizedSecretManifest = sanitizeSecretManifestForConfigFingerprint(
     input.secretManifest,
@@ -2818,18 +2819,21 @@ function buildSessionConfigCategoryValues(input: {
   const issueSettings = { ...parseObject(workspaceConfig.issueSettings) };
   if (issueSettings.mode === workspaceConfig.requestedMode) delete issueSettings.mode;
   workspaceConfig.issueSettings = Object.keys(issueSettings).length ? issueSettings : null;
+  const legacy = input.legacyComposition === true;
   return {
     adapter: {
       adapterType: input.adapterType,
       ...(input.agentIdentityKeyId ? { agentIdentityKeyId: input.agentIdentityKeyId } : {}),
-      agentConfigRevision: input.agentConfigRevision,
+      ...(legacy ? { agentConfigRevision: input.agentConfigRevision } : {}),
     },
-    adapterConfig: input.effectiveAdapterConfig,
-    agentRuntimeConfig: input.agentRuntimeConfig,
+    adapterConfig: legacy || input.adapterType !== "paperclip_runner"
+      ? input.effectiveAdapterConfig
+      : paperclipRunnerSessionAdapterConfig(input.effectiveAdapterConfig),
+    agentRuntimeConfig: legacy ? input.agentRuntimeConfig : sessionAgentRuntimeConfig(input.agentRuntimeConfig),
     instructions: input.instructions,
     issueOverrides: input.issueOverrides,
     workspaceConfig,
-    environment: input.environment,
+    environment: legacy ? input.environment : sessionEnvironment(input.environment),
     envBindings: {
       environment: { env: input.environmentEnv },
       project: { env: input.projectEnv },
@@ -2857,6 +2861,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   runtimeSkills: unknown;
   agentConfigRevision?: unknown;
   agentIdentityKeyId?: string;
+  legacyComposition?: boolean;
 }): Promise<EffectiveRunSessionConfigMetadata> {
   const secretManifest = input.secretManifest ?? [];
   const instructions = input.managedInstructions ? {
@@ -2902,6 +2907,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     runtimeSkills: versionedSkills(input.runtimeSkills),
     agentConfigRevision: input.agentConfigRevision ?? null,
     agentIdentityKeyId: input.agentIdentityKeyId,
+    legacyComposition: input.legacyComposition,
   });
   const fingerprints = createEffectiveRunConfigFingerprints({
     session: categoryValues,
@@ -3027,6 +3033,7 @@ export function resolveExecutionWorkspaceConfigFreshness(input: {
   existingWorkspaceMetadata: Record<string, unknown> | null | undefined;
   inferredMetadata?: EffectiveRunWorkspaceConfigMetadata | null;
   nextMetadata: EffectiveRunWorkspaceConfigMetadata | null;
+  providerOwnedStorage?: boolean;
 }): ExecutionWorkspaceConfigFreshnessDecision {
   if (!input.hasExistingWorkspace) {
     return {
@@ -3131,8 +3138,10 @@ export function resolveExecutionWorkspaceConfigFreshness(input: {
     previous: previous.categoryFingerprints,
     next: input.nextMetadata.categoryFingerprints,
   });
-  const replacementRequired = changedCategories.some((category) =>
-    WORKSPACE_REPLACEMENT_CONFIG_CATEGORIES.has(category),
+  const replacementRequired = changedCategories.some(
+    (category) =>
+      WORKSPACE_REPLACEMENT_CONFIG_CATEGORIES.has(category) &&
+      !(input.providerOwnedStorage && category === "environment"),
   );
   const action: WorkspaceConfigFreshnessDecisionAction = replacementRequired
     ? "replace"
@@ -3429,6 +3438,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
           resolveGitAuth: createGitRemoteAuthProvider(db, agent.companyId, {
             issueId: input.issueId, heartbeatRunId: input.runId, agentId: agent.id,
             responsibleUserId: input.responsibleUserId,
+            purpose: "workspace_prepare",
           }),
         });
         return original.cwd;
@@ -3471,6 +3481,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
         readNonEmptyString(context.responsibleUserId) ??
         readNonEmptyString(context.responsible_user_id),
       agentId: agent.id,
+      purpose: "workspace_prepare",
     });
     const contextProjectId = readNonEmptyString(context.projectId);
     const contextProjectWorkspaceId = readNonEmptyString(
@@ -3783,6 +3794,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       heartbeatRunId: readNonEmptyString(context.executionIdentityRunId),
       responsibleUserId,
       agentId: agent.id,
+      purpose: "workspace_prepare",
     });
     const { additionalWorkspaces, warnings, failures } =
       await resolveAdditionalRunWorkspaces(issueId, anchor.projectId, {

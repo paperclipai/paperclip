@@ -261,7 +261,7 @@ test("a transient gateway error is retried instead of failing the release", asyn
 });
 
 test("every transient status is retried, and the backoff grows", async () => {
-  for (const status of [408, 425, 429, 500, 502, 503, 504]) {
+  for (const status of [408, 425, 500, 502, 503, 504]) {
     const { api, seen, waits } = reader({ responses: [{ status }, { status }, { status: 200, body: { ok: true } }] });
     await api("/repos/x");
     assert.equal(seen.length, 3, `status ${status} should be retried`);
@@ -284,14 +284,15 @@ test("a rate-limited 403 is retried, and a forbidden 403 is not", async () => {
   }
 });
 
-test("Retry-After sets the wait, capped so one header cannot stall the poll", async () => {
+test("Retry-After sets the wait and an excessive delay fails without retrying early", async () => {
   const { api, waits } = reader({ responses: [{ status: 429, headers: { "retry-after": "5" } }, { status: 200 }] });
   await api("/repos/x");
   assert.deepEqual(waits, [5_000]);
 
   const capped = reader({ responses: [{ status: 429, headers: { "retry-after": "86400" } }, { status: 200 }], maxRetryAfterMs: 60_000 });
-  await capped.api("/repos/x");
-  assert.deepEqual(capped.waits, [60_000]);
+  await assert.rejects(capped.api("/repos/x"), /GitHub API rate limited/);
+  assert.deepEqual(capped.waits, []);
+  assert.equal(capped.seen.length, 1);
 });
 
 test("a body that fails while being read is retried", async () => {
@@ -484,7 +485,8 @@ describe("release candidate admission", () => {
     const producer = run(file, { status: "completed", conclusion: "success", ...change });
     const admission = file === "cloud-migrator-artifacts.yml" ? migratorAdmissionJob : sourceAdmissionJob;
     const f = { runs: { [file]: [producer] }, jobs: { [producer.id]: [job(producer, admission, "success"), job(producer, sourceVerificationJob)] },
-      current: {}, writes: [], calls: [], requested: new Set(), file, sha, admissionJob: admission };
+      current: {}, writes: [], calls: [], waits: [], requested: new Set(), file, sha, admissionJob: admission };
+    f.sleep = async ms => f.waits.push(ms);
     f.api = async path => {
       f.calls.push(path);
       const url = new URL(`https://api.github.com${path}`);
@@ -556,9 +558,47 @@ describe("release candidate admission", () => {
       f.total = total;
       await assert.rejects(releaseAdmitted(sha, f), /Incomplete/);
       assert.deepEqual(f.writes, []);
+      assert.deepEqual(f.waits, total === 1 ? [1_000, 2_000] : []);
+      assert.equal(f.calls.filter(path => path.includes("/runs?")).length, total === 1 ? 3 : 1);
     }
     await assert.rejects(releaseAdmitted(sha, { api: async () => { throw new Error("API unavailable"); } }), /unavailable/);
     await assert.rejects(releaseAdmitted("master", { api: () => assert.fail() }), /full source SHA/);
+  });
+
+  test("admission rereads inconsistent listings before selecting a current consumer", async () => {
+    for (const file of ["docker.yml", "release.yml"]) {
+      for (const total of [0, 2]) {
+        for (const changedAttempt of [false, true]) {
+          const f = fixture();
+          const active = run(file);
+          f.runs[file] = [active];
+          if (changedAttempt) f.current[active.id] = { ...active, run_attempt: 2 };
+          const api = f.api;
+          let reads = 0;
+          f.api = async path => {
+            const result = await api(path);
+            if (path.includes(`/workflows/${ids[file]}/runs?`) && ++reads < 3) return { ...result, total_count: total };
+            return result;
+          };
+          assert.equal(await releaseAdmitted(sha, f), !changedAttempt);
+          assert.equal(reads, 3);
+          assert.deepEqual(f.waits, [1_000, 2_000]);
+          assert.equal(f.calls.filter(path => path.endsWith(`/runs/${active.id}`)).length, 1);
+          assert.deepEqual(f.writes, []);
+        }
+      }
+    }
+  });
+
+  test("an inconsistent listing never admits its returned consumer", async () => {
+    const f = fixture();
+    const active = run("docker.yml");
+    f.runs["docker.yml"] = [active];
+    f.total = 2;
+    await assert.rejects(releaseAdmitted(sha, f), /Incomplete release workflow listing for docker\.yml \(1 returned, 2 expected\)/);
+    assert.deepEqual(f.waits, [1_000, 2_000]);
+    assert.equal(f.calls.filter(path => path.endsWith(`/runs/${active.id}`)).length, 0);
+    assert.deepEqual(f.writes, []);
   });
 
   test("a selected consumer restarts only a strictly deferred producer, once", async () => {
@@ -740,4 +780,53 @@ describe("release candidate admission", () => {
     assert.equal(calls[0].options.method, "POST");
     assert.equal(calls[0].options.redirect, "error");
   });
+});
+
+function etagServer(resources) {
+  const requests = [];
+  const fetchImpl = async (url, init) => {
+    const path = url.replace("https://api.github.com", "");
+    const sent = init.headers["If-None-Match"] ?? null;
+    requests.push({ path, sent });
+    const { etag, body } = resources[path];
+    const notModified = sent === etag;
+    return {
+      ok: !notModified, status: notModified ? 304 : 200,
+      headers: { get: (name) => (name.toLowerCase() === "etag" ? etag : null) },
+      json: async () => (notModified ? assert.fail("a 304 has no body") : structuredClone(body)),
+    };
+  };
+  return { requests, fetchImpl };
+}
+
+test("a repeated read sends its ETag and reuses the body when GitHub answers 304", async () => {
+  const resources = { "/repos/x": { etag: '"v1"', body: { id: 1 } } };
+  const { requests, fetchImpl } = etagServer(resources);
+  const api = createActionsReader({ token: "t", fetchImpl, log: () => {} });
+
+  assert.deepEqual(await api("/repos/x"), { id: 1 });
+  assert.deepEqual(await api("/repos/x"), { id: 1 });
+  assert.deepEqual(requests, [{ path: "/repos/x", sent: null }, { path: "/repos/x", sent: '"v1"' }]);
+
+  resources["/repos/x"] = { etag: '"v2"', body: { id: 2 } };
+  assert.deepEqual(await api("/repos/x"), { id: 2 }, "a changed resource replaces the cached body");
+  assert.deepEqual(await api("/repos/x"), { id: 2 });
+  assert.equal(requests.at(-1).sent, '"v2"');
+});
+
+test("a cached body cannot be changed by the caller that received it", async () => {
+  const { fetchImpl } = etagServer({ "/repos/x": { etag: '"v1"', body: { jobs: [1] } } });
+  const api = createActionsReader({ token: "t", fetchImpl, log: () => {} });
+  (await api("/repos/x")).jobs.push(2);
+  assert.deepEqual(await api("/repos/x"), { jobs: [1] });
+});
+
+test("ETags are kept per path", async () => {
+  const { requests, fetchImpl } = etagServer({
+    "/repos/a": { etag: '"a"', body: { id: "a" } }, "/repos/b": { etag: '"b"', body: { id: "b" } },
+  });
+  const api = createActionsReader({ token: "t", fetchImpl, log: () => {} });
+  await api("/repos/a");
+  assert.deepEqual(await api("/repos/b"), { id: "b" });
+  assert.deepEqual(requests.map((r) => r.sent), [null, null]);
 });

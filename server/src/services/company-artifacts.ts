@@ -16,6 +16,7 @@ import {
   projects,
 } from "@paperclipai/db";
 import {
+  ARTIFACT_REVIEW_DOCUMENT_KEY_PREFIX,
   attachmentArtifactWorkProductMetadataSchema,
   COMPANY_ARTIFACTS_MAX_LIMIT,
   companyArtifactsQuerySchema,
@@ -295,7 +296,10 @@ function buildArtifactGroups(input: {
       groupBy: input.groupBy,
       issue: groupIssue,
     });
-    if (!existing) groups.set(groupId, group);
+    if (!existing) {
+      group.updatedAt = artifact.updatedAt;
+      groups.set(groupId, group);
+    }
 
     group.count += 1;
     if (!group.mediaKinds.includes(artifact.mediaKind)) {
@@ -322,7 +326,13 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
       companyId: string,
       rawQuery: Partial<CompanyArtifactsQuery> = {},
       /** `readCondition` limits artifacts and group tasks to tasks the caller can read. */
-      options: { issueConditions?: SQL[]; readCondition?: SQL; userId?: string } = {},
+      options: {
+        issueConditions?: SQL[];
+        readCondition?: SQL;
+        userId?: string;
+        /** Leave out the `artifact-review-*` documents materialized to review a work product (the work product is listed). */
+        excludeArtifactReviewDocuments?: boolean;
+      } = {},
     ): Promise<CompanyArtifactsResponse> => {
       const query = companyArtifactsQuerySchema.parse(rawQuery);
       const cursor = decodeCursor(query.cursor);
@@ -369,6 +379,9 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
               or(isNotNull(documents.createdByAgentId), isNotNull(documents.updatedByAgentId))!,
               notInArray(issueDocuments.key, [...SYSTEM_ISSUE_DOCUMENT_KEYS]),
             ]),
+          ...(options.excludeArtifactReviewDocuments
+            ? [sql`${issueDocuments.key} not like ${`${ARTIFACT_REVIEW_DOCUMENT_KEY_PREFIX}%`}`]
+            : []),
         ];
         const documentSortDate = query.starred
           ? sql<Date>`${documentMemberships.starredAt}`

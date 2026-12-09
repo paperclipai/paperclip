@@ -259,6 +259,7 @@ function cleanResponse(raw: string): string {
       if (!t) return true; // keep blank lines for paragraph separation
       if (t.startsWith("[tool]") || t.startsWith("[hermes]") || t.startsWith("[paperclip]")) return false;
       if (t.startsWith("session_id:")) return false;
+      if (t.replace(/\x1b\[[0-9;]*m/g, "").startsWith("│")) return false;
       if (/^\[\d{4}-\d{2}-\d{2}T/.test(t)) return false;
       if (/^\[done\]\s*┊/.test(t)) return false;
       if (/^┊\s*[\p{Emoji_Presentation}]/u.test(t) && !/^┊\s*💬/.test(t)) return false;
@@ -321,7 +322,10 @@ function parseHermesOutput(stdout: string, stderr: string): ParsedOutput {
   // Extract cost
   const costMatch = combined.match(COST_REGEX);
   if (costMatch?.[1]) {
-    result.costUsd = parseFloat(costMatch[1]);
+    const cost = parseFloat(costMatch[1]);
+    if (Number.isFinite(cost)) {
+      result.costUsd = cost;
+    }
   }
 
   // Check for error patterns in stderr
@@ -377,7 +381,15 @@ export async function execute(
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       await ctx.onLog("stderr", `[hermes] Cannot start without the required Paperclip-managed skills: ${reason}\n`);
-      throw err;
+      return {
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        provider: cfgString(config.provider) || null,
+        model,
+        errorMessage: `Hermes cannot start: ${reason}`,
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+      };
     }
   }
 

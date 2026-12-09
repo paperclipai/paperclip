@@ -133,7 +133,8 @@ export async function preparePluginWorkspace(
           ),
         )
     : [];
-  if (prior && prior.providerType !== "plugin" && !priorBinding && !prior.metadata?.workspaceProviderOwner) return null;
+  // A fresh attempt starts from the project source, so storage the provider does not own does not decide it.
+  if (!input.fresh && prior && prior.providerType !== "plugin" && !priorBinding && !prior.metadata?.workspaceProviderOwner) return null;
   const owner = priorBinding?.pluginId ?? prior?.metadata?.workspaceProviderOwner ??
     (!existing && input.selectedProviderPluginId !== undefined ? input.selectedProviderPluginId :
       !existing && project ? (await effectiveProjectWorkspacePolicy(db, input.companyId, project.executionWorkspacePolicy, false))?.storageProviderPluginId : null);
@@ -364,7 +365,7 @@ export async function preparePluginWorkspace(
       (current.metadata?.lifecycleGeneration ?? 0) !==
         (workspace.metadata?.lifecycleGeneration ?? 0)
     ) {
-      throw conflict("Workspace lifecycle changed; reopen before preparing");
+      throw conflict("Workspace lifecycle changed; reopen before preparing", { code: "plugin_workspace_lifecycle_changed" });
     }
     if (taskLease) await authorize(replacement ? workspace.id : undefined);
     const replacementScope = replacement && taskLease ? and(

@@ -5,6 +5,14 @@ import path from "node:path";
 import { createTailscaleNetworkManager } from "./network.js";
 import { parseTailscaleLoginStatus } from "./device-login-status.js";
 
+async function publishState(statePath: string, state: unknown) {
+  const nextPath = `${statePath}.next`;
+  await fs.writeFile(nextPath, JSON.stringify(state));
+  await fs.rename(nextPath, statePath);
+  const pid = Number(await fs.readFile(path.join(path.dirname(statePath), "up-pid"), "utf8"));
+  process.kill(pid, "SIGUSR2");
+}
+
 describe("Tailscale interactive device enrollment", () => {
   let dir: string;
   let manager: ReturnType<typeof createTailscaleNetworkManager>;
@@ -30,10 +38,15 @@ if (args[1] === 'up') {
   if (args.some(arg => arg.startsWith('--auth-key'))) process.exit(5);
   if (state.BackendState === 'Running') process.exit(0);
   state = { MachineKey: state.MachineKey || path.basename(dir), BackendState: 'NeedsLogin', AuthURL: 'https://login.tailscale.com/a/fixture' };
-  fs.writeFileSync(statePath, JSON.stringify(state));
-  fs.watch(dir, () => {
+  const check = () => {
     if (JSON.parse(fs.readFileSync(statePath, 'utf8')).BackendState === 'Running') process.exit(0);
-  });
+  };
+  process.on('SIGUSR2', check);
+  fs.writeFileSync(path.join(dir, 'up-pid'), String(process.pid));
+  fs.writeFileSync(statePath + '.next', JSON.stringify(state));
+  fs.renameSync(statePath + '.next', statePath);
+  check();
+  setInterval(() => {}, 1000);
 } else if (args[1] === 'status') console.log(JSON.stringify(state));
 `, { mode: 0o700 });
     manager = createTailscaleNetworkManager({ daemon: path.join(dir, "daemon"), cli: path.join(dir, "cli") });
@@ -52,8 +65,9 @@ if (args[1] === 'up') {
     const state = JSON.parse(await fs.readFile(statePath, "utf8"));
     expect(credential).not.toBe(emptyState);
     expect(authorized).not.toHaveBeenCalled();
-    await fs.writeFile(statePath, JSON.stringify({ ...state, BackendState: "Running", AuthURL: "" }));
-    await vi.waitFor(() => expect(authorized).toHaveBeenCalledOnce());
+    await publishState(statePath, { ...state, BackendState: "Running", AuthURL: "" });
+    expect(await manager.loginStatus(input.identity)).toEqual({ status: "connected" });
+    expect(authorized).toHaveBeenCalledOnce();
     await manager.close();
     const restored = await manager.connect({ identity: input.identity, credential, persist: input.persist });
     expect(JSON.parse(await fs.readFile(path.join(path.dirname(restored), "state"), "utf8")).MachineKey).toBe(state.MachineKey);
@@ -65,7 +79,7 @@ if (args[1] === 'up') {
       login: { expiresAt: Date.now() + 60_000, onAuthorized: authorized, onFailure: vi.fn() } };
     const socket = await manager.connect(input);
     const statePath = path.join(path.dirname(socket), "state");
-    await fs.writeFile(statePath, JSON.stringify({ BackendState: "NeedsMachineAuth" }));
+    await publishState(statePath, { BackendState: "NeedsMachineAuth" });
     expect(await manager.loginStatus(input.identity)).toEqual({ status: "needs_approval" });
     await manager.disconnect(input.identity);
     expect(await manager.loginStatus(input.identity)).toBeNull();
@@ -77,12 +91,19 @@ if (args[1] === 'up') {
   it("stops an expired sign-in without accepting late consent", async () => {
     const authorized = vi.fn();
     const failure = vi.fn().mockResolvedValue(undefined);
+    const expiresAt = Date.now() + 60_000;
     const socket = await manager.connect({ identity: "expires", credential: emptyState, persist: vi.fn(),
-      login: { expiresAt: Date.now() + 1200, onAuthorized: authorized, onFailure: failure } });
-    await vi.waitFor(() => expect(failure).toHaveBeenCalledOnce(), { timeout: 4000 });
-    await vi.waitFor(async () => expect(await manager.loginStatus("expires")).toBeNull());
-    expect(authorized).not.toHaveBeenCalled();
-    await expect(fs.stat(path.dirname(socket))).rejects.toMatchObject({ code: "ENOENT" });
+      login: { expiresAt, onAuthorized: authorized, onFailure: failure } });
+    const now = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + 60_000);
+    try {
+      await publishState(path.join(path.dirname(socket), "state"), { BackendState: "Running" });
+      await manager.loginStatus("expires").catch(() => undefined);
+      expect(failure).toHaveBeenCalledOnce();
+      await vi.waitFor(async () => expect(await manager.loginStatus("expires")).toBeNull(), { timeout: 5_000 });
+      expect(authorized).not.toHaveBeenCalled();
+      await expect(fs.stat(path.dirname(socket))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally { clock.mockRestore(); }
   });
 
   it("lets secret deletion cancel a blocked credential save", async () => {
@@ -94,7 +115,7 @@ if (args[1] === 'up') {
       login: { expiresAt: Date.now() + 60_000, onAuthorized: vi.fn(), onFailure: vi.fn() } });
     const settled = connecting.catch(() => undefined);
     try {
-      await entered;
+      await Promise.race([entered, connecting.then(() => { throw new Error("Credential save did not block"); })]);
       await manager.disconnect("deleted-secret", { discardState: true });
       await expect(connecting).rejects.toThrow("Tailscale");
       expect(await manager.loginStatus("deleted-secret")).toBeNull();

@@ -1,4 +1,5 @@
 import { createUuid } from "@/lib/uuid";
+import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NativeControllerContainmentRecovery } from "../components/IssueRecoveryActionCard";
 import { useIssueIdBatches } from "@/hooks/useIssueIdBatches";
@@ -15,6 +16,11 @@ import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
 import { liveRunRefetchInterval } from "../lib/live-runs-cache";
 import { useTaskRetry } from "../hooks/useTaskRetry";
+import {
+  readIssueRunStateFromCache,
+  resolveInterruptibleIssueRun,
+  useStopStartingRun,
+} from "../hooks/useStopStartingRun";
 import { grokBotApi } from "@/api/grokBot";
 import { WorkspaceBaseRefRecoveryProvider } from "../components/WorkspaceBaseRefRecovery";
 import { WorkspaceRetryControl } from "../components/WorkspaceRetryButton";
@@ -29,20 +35,29 @@ import { AgentAvatar } from "@/components/AgentAvatar";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { clearLegacyChatMessageRequests } from "@/lib/chat-message-request";
+import { isOnboardingWelcomeChoice, OnboardingWelcomeContext, type WelcomeAnimation } from "@/lib/onboarding-chat";
 import { agentChatDraft } from "@/lib/agent-chat-draft";
+import { AgentChatDraftTasksPanel } from "@/components/chat/AgentWorkPanels";
+import { useOnboardingReplyDisplay } from "@/hooks/useOnboardingReplyDisplay";
+import { captureAgentChatMessageSent } from "@/lib/analytics/onboarding-analytics";
 import { trackRecentProject } from "@/lib/recent-projects";
 import { ExecutionBlockerNotice } from "../components/ExecutionBlockerNotice";
 import type { TaskComposerPause } from "../components/task-chat/TaskChatPausedTakeover";
 import { TaskDetailTasksPanel } from "@/components/task-detail/TaskDetailTasksPanel";
 import { IssueCreatedFromNote } from "@/components/task-detail/IssueCreatedFromNote";
 import { EmailThreadProvider } from "../components/EmailMessageCard";
+import { TaskTranscriptAgents } from "../components/task-chat/TaskChatBubble";
 import { EmailTaskActivity } from "../components/EmailTaskActivity";
 import { TaskChatScrollNavigation, taskChatScrollEntry } from "@/components/task-chat/scroll-navigation";
+import { CloudTrialBlockedBanner } from "@/components/CloudTrialBlockedBanner";
+import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
+import { requestCloudTrialConnectModal } from "@/lib/cloud-trial-gate";
 import {
   lazy,
   memo,
   Suspense,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -77,12 +92,14 @@ import { ApiError } from "../api/client";
 import { issuesApi } from "../api/issues";
 import { classifySendFailure } from "../lib/pending-send";
 import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
+import { SubtaskCancellationError, TaskCancellationDismissedError, useTaskCancellation } from "../hooks/useTaskCancellation";
 import { describeInteractionResolutionFailure, interactionResolutionErrorMessage } from "../lib/interaction-resolution-error";
 import { approvalsApi } from "../api/approvals";
 import { activityApi, type RunForIssue } from "../api/activity";
 import {
   fetchRecentIssueActivity,
   fetchRecentIssueRunWindow,
+  invalidateCommentInputFacts,
   issueCommentInputFactsQueryKey,
   issueInputCommentIds,
   recentIssueActivityQueryKey,
@@ -90,6 +107,7 @@ import {
   type RecentIssueRunWindow,
 } from "../lib/issue-chat-history-queries";
 import { readFromIssueChatBootstrap, sameIds, startIssueChatBootstrap } from "../lib/issue-chat-bootstrap";
+import { isRestoredSavedRead, recordTaskOpen } from "../lib/persisted-query-cache";
 import {
   heartbeatsApi,
   type ActiveRunForIssue,
@@ -134,6 +152,7 @@ import { queryKeys } from "../lib/queryKeys";
 import { keepPreviousDataForSameQueryTail } from "../lib/query-placeholder-data";
 import { useIssueWorkProducts } from "../hooks/useIssueWorkProducts";
 import {
+  isQueuedInterruptHandoff,
   mergePendingIssueQueuedComments,
   normalizeIssueQueuedCommentQueue,
   startingQueuedCommentIds,
@@ -170,7 +189,6 @@ import {
   beginLocalInboxArchive,
   boundLocalInboxArchive,
   cancelInboxIssueQueries,
-  clearLocalInboxArchive,
   confirmLocalInboxArchive,
   invalidateInboxIssueQueries,
   getIssuePresenceInActiveInboxCaches,
@@ -208,7 +226,7 @@ import {
   upsertInterruptedRun,
 } from "../lib/optimistic-issue-runs";
 import { useProjectOrder } from "../hooks/useProjectOrder";
-import { recordRecentTask } from "../lib/recent-tasks";
+import { isEligibleRecentTask, recordRecentTask } from "../lib/recent-tasks";
 import { modelStillUnavailableToast } from "../lib/model-retry-refusal";
 import {
   relativeTime,
@@ -229,6 +247,7 @@ import {
   type IssueChatRunFinalizationAction,
 } from "../components/IssueChatThread";
 import { TaskChatThread } from "../components/TaskChatThread";
+import { hasVisibleRunAnswer } from "@/lib/run-answer-visibility";
 import type { TaskChatIssueBrief } from "../components/task-chat/TaskChatDescriptionBubble";
 import { useClassicTaskInterfaceEnabled } from "../hooks/useClassicTaskInterfaceEnabled";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
@@ -247,6 +266,7 @@ import {
 } from "../lib/issue-output";
 import { IssueSiblingNavigation } from "../components/IssueSiblingNavigation";
 import type { MarkdownExternalReferenceMap } from "../components/MarkdownBody";
+import { StandaloneSchemaBlockList } from "../components/SchemaBlockCard";
 import { IssuesList } from "../components/IssuesList";
 import { IssueReferenceActivitySummary } from "../components/IssueReferenceActivitySummary";
 import { IssueFieldChangeReceipt } from "../components/IssueFieldChangeReceipt";
@@ -307,6 +327,7 @@ import {
   PopoverContent,
 } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
+import { usePageSettled } from "@/hooks/usePageSettled";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { describeError, isTransientError } from "@/api/errors";
 import {
@@ -349,7 +370,7 @@ import {
   buildAnsweredQuestionsDeliveryText,
   buildIssueThreadInteractionSummary,
 } from "../lib/issue-thread-interactions";
-import { resolveIssueDocumentDeepLink, sameIssueDocumentHash } from "../lib/issue-document-deep-link";
+import { chatSidebarDocumentHash, resolveIssueDocumentDeepLink, sameIssueDocumentHash } from "../lib/issue-document-deep-link";
 import {
   buildIssueSiblingNavigation,
   shouldRenderRichSubIssuesSection,
@@ -420,6 +441,7 @@ import {
 import { AgentQueueWaitChip } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf, isWaitingToStart } from "@/lib/agent-queue-wait";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
+import { openSafeUrl } from "@/lib/safe-url";
 
 // Stable empty array for React Query `data` defaults. A literal `= []` default
 // creates a new array reference on every render while `data` is undefined
@@ -539,22 +561,6 @@ function summarizeLiveRuns(
   };
 }
 
-function resolveInterruptibleIssueRun(
-  activeRun: ActiveRunForIssue | null | undefined,
-  liveRuns: readonly LiveRunForIssue[] | undefined,
-) {
-  const issueLiveRun =
-    (liveRuns ?? []).find((run) => run.status === "running") ??
-    (liveRuns ?? []).find((run) => run.status === "queued") ??
-    null;
-  return (
-    issueLiveRun ??
-    (activeRun?.status === "running" || activeRun?.status === "queued"
-      ? activeRun
-      : null)
-  );
-}
-
 function dedupeLiveRunsById(liveRuns: readonly LiveRunForIssue[]) {
   const seen = new Set<string>();
   return liveRuns.filter((run) => {
@@ -562,35 +568,6 @@ function dedupeLiveRunsById(liveRuns: readonly LiveRunForIssue[]) {
     seen.add(run.id);
     return true;
   });
-}
-
-function readIssueRunStateFromCache(
-  queryClient: QueryClient,
-  issueId: string,
-  issue: Pick<Issue, "executionRunId"> | null | undefined,
-) {
-  const liveRuns = queryClient.getQueryData<LiveRunForIssue[]>(
-    queryKeys.issues.liveRuns(issueId),
-  );
-  const activeRun = queryClient.getQueryData<ActiveRunForIssue | null>(
-    queryKeys.issues.activeRun(issueId),
-  );
-  const activeRunIsLive = Boolean(
-    activeRun && liveRuns?.some((run) => run.id === activeRun.id),
-  );
-  const activeRunMatchesIssueLock = Boolean(
-    activeRun && issue?.executionRunId && activeRun.id === issue.executionRunId,
-  );
-  const resolvedActiveRun =
-    activeRunIsLive || activeRunMatchesIssueLock ? activeRun : null;
-  return {
-    liveRuns,
-    activeRun: resolvedActiveRun,
-    interruptibleIssueRun: resolveInterruptibleIssueRun(
-      resolvedActiveRun,
-      liveRuns,
-    ),
-  };
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -1311,6 +1288,7 @@ type IssueDetailChatTabProps = {
   suggestedAssigneeValue: string;
   mentions: MentionOption[];
   conversationMode?: boolean;
+  onboardingAnalyticsUserId?: string;
   composerPause?: TaskComposerPause | null;
   composerDisabledReason: string | null;
   composerHint: string | null;
@@ -1335,6 +1313,7 @@ type IssueDetailChatTabProps = {
   onDeleteComment?: (commentId: string) => Promise<void> | void;
   onPauseWorkRun?: (runId: string, feedback?: "composer") => Promise<void>;
   onStopResponse?: (runId: string) => Promise<void>;
+  onStopStartingResponse?: () => Promise<void>;
   stopResponsePending?: boolean;
   pauseWorkPending?: boolean;
   pauseWorkScope?: "leaf" | "subtree";
@@ -1457,6 +1436,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   suggestedAssigneeValue,
   mentions,
   conversationMode,
+  onboardingAnalyticsUserId,
   composerPause,
   composerDisabledReason,
   composerHint,
@@ -1470,6 +1450,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onDeleteComment,
   onPauseWorkRun,
   onStopResponse,
+  onStopStartingResponse,
   stopResponsePending,
   pauseWorkPending,
   pauseWorkScope,
@@ -1495,6 +1476,26 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   externalReferences,
   linkCaseReferences,
 }: IssueDetailChatTabProps) {
+  const welcome = useContext(OnboardingWelcomeContext);
+  const welcomeChoice = welcome ? interactions.find(isOnboardingWelcomeChoice) : undefined;
+  const firstUserComment = welcome ? comments.find(comment =>
+    comment.authorType === "user" && !comment.deletedAt && !comment.createdByRunId) : undefined;
+  const animateWelcome = Boolean(welcome?.animate && !firstUserComment);
+  const awaitingWelcomeReceipt = animateWelcome && !welcomeChoice && !welcome?.runId;
+  const welcomeComment = welcome && comments.find(comment => !comment.deletedAt && (
+    welcomeChoice?.sourceCommentId === comment.id ||
+    (comment.authorType === "system" && comment.metadata?.onboardingWelcomeAgentId) ||
+    (comment.authorType === "agent" && (awaitingWelcomeReceipt || (welcome.runId != null && comment.createdByRunId === welcome.runId)))
+  ));
+  const welcomeRunId = welcomeComment ? welcomeComment.createdByRunId ?? welcome?.runId : welcome?.runId;
+  const onboardingWelcomeAnimation: WelcomeAnimation | undefined = animateWelcome && welcomeComment && welcome
+    ? { phase: "welcome", commentId: welcomeComment.id, onComplete: welcome.completeAnimation }
+    : welcome?.revealingChoices && !firstUserComment
+      ? { phase: "choices", onComplete: welcome.completeChoices }
+      : undefined;
+  const presentedInteractions = useMemo(() => interactions.filter(interaction =>
+    !isOnboardingWelcomeChoice(interaction) || interaction.status !== "pending"
+      || (!animateWelcome && !firstUserComment)), [interactions, animateWelcome, firstUserComment]);
   // Preserve master's Classic Task Interface seam: Streamlined UI changes the
   // TaskChatThread presentation but never swaps it for IssueChatThread.
   const { classicTaskInterfaceEnabled, streamlinedTaskDetailEnabled } =
@@ -1667,7 +1668,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     ...(Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? []),
     ...(conversationMode && !historyExpanded ? commentRuns.data ?? [] : []),
   ].map(run => [run.runId, run])).values()], [linkedRunHistory, conversationMode, historyExpanded, commentRuns.data]);
-  const hasEarlierRuns = !Array.isArray(linkedRunHistory) && linkedRunHistory?.hasEarlierRuns === true;
+  const earlierRun = Array.isArray(linkedRunHistory) ? undefined : linkedRunHistory?.earlierRun;
+  const hasEarlierRuns = !Array.isArray(linkedRunHistory) && linkedRunHistory?.hasEarlierRuns === true && !(
+    earlierRun?.status === "succeeded" && hasVisibleRunAnswer(comments, earlierRun.runId, earlierRun.resultJson)
+  );
   const resolvedActivity = useMemo(
     () => [...new Map([...(activity ?? []), ...(inputFacts.data ?? [])].map((event) => [event.id, event])).values()],
     [activity, inputFacts.data],
@@ -1790,8 +1794,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               run.contextCommentId.length > 0
             ? run.contextCommentId
             : null;
-      const inputIds =
-        batchedIds.length > 0 ? batchedIds : fallbackId ? [fallbackId] : [];
+      // Messages posted while the run was starting, which its first turn took.
+      const firstTurnIds = Array.isArray(run.firstTurnCommentIds)
+        ? run.firstTurnCommentIds.filter(
+            (value): value is string => typeof value === "string" && value.length > 0,
+          )
+        : [];
+      const inputIds = [...new Set([
+        ...(batchedIds.length > 0 ? batchedIds : fallbackId ? [fallbackId] : []),
+        ...firstTurnIds,
+      ])];
       const anchorAt = run.startedAt ?? run.createdAt;
       const anchorMs = new Date(anchorAt).getTime();
       inputIds.forEach((commentId, sequence) => {
@@ -1948,6 +1960,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       }
     }
     const projectedComments = commentsToProject.map((comment) => {
+      if (comment.authorType === "system" && conversationMode && comment.metadata?.onboardingWelcomeAgentId) {
+        return { ...comment, authorType: "agent" as const, authorAgentId: comment.metadata.onboardingWelcomeAgentId, runId: null };
+      }
       if (comment.metadata?.chatMessage) return { ...comment, runId: null };
       const activityMeta = runMetaByCommentId.get(comment.id);
       // Internal run finalization can persist a reply without a separate
@@ -1968,7 +1983,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
                 : null,
           }
         : activityMeta;
-      const inputPlacement = inputPlacementByCommentId.get(comment.id);
+      const inputPlacement = comment.id === welcomeChoice?.sourceCommentId
+        ? undefined
+        : inputPlacementByCommentId.get(comment.id);
       const submittedAtMs = new Date(comment.createdAt).getTime();
       // Older activity rows may predate the explicit followUpRequested flag.
       // A run-start input is a provable queued follow-up only when it was
@@ -2178,6 +2195,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         });
     return [...projectedComments, ...responseComments];
   }, [
+    conversationMode,
+    welcomeChoice?.sourceCommentId,
     authoritativeQueuedCommentQueue,
     comments,
     classicTaskInterfaceEnabled,
@@ -2439,6 +2458,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         // control as soon as delivery is acknowledged, even on a slow refetch.
         storeQueuedCommentQueue(nextQueue);
         void Promise.all([
+          invalidateCommentInputFacts(queryClient, issueQueryRef, commentId),
           queryClient.invalidateQueries({
             queryKey: queryKeys.issues.comments(issueId),
           }),
@@ -2490,7 +2510,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       });
       try {
         const updatedQueue = await onInterruptQueued(runId);
-        if (updatedQueue?.state === "deferred") {
+        if (updatedQueue?.state === "deferred" && !isQueuedInterruptHandoff(updatedQueue)) {
           const remaining = new Set(updatedQueue.entries.map(entry => entry.comment.id));
           setConsumedQueuedCommentIds(current => new Set([...current].filter(id => !remaining.has(id))));
           setLocalInterruptPlacements(current => new Map([...current].filter(([id]) => !remaining.has(id))));
@@ -2628,8 +2648,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     </div>
   ) : null;
 
+  const replyDisplayRef = useOnboardingReplyDisplay(onboardingAnalyticsUserId, issueId, linkedRuns, comments, welcomeChoice);
   const savedThread = (
     <div
+      ref={replyDisplayRef}
       className={
         classicTaskInterfaceEnabled
           ? "space-y-3"
@@ -2652,6 +2674,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           }}
         >
           <EmailThreadProvider companyId={companyId} issueId={issueId}>
+          <TaskTranscriptAgents.Provider value={conversationMode ? null : agentMap}>
           <ThreadComponent
             {...(!classicTaskInterfaceEnabled ? {
               compactHistory: !historyExpanded,
@@ -2716,14 +2739,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             }
             issueBrief={issueBrief}
             comments={commentsForThread}
-            interactions={interactions}
+            interactions={presentedInteractions}
+            {...(onboardingWelcomeAnimation ? { onboardingWelcomeAnimation } : {})}
             documents={documents}
             workProducts={workProducts}
             attachments={attachments}
             feedbackVotes={feedbackVotes}
             feedbackDataSharingPreference={feedbackDataSharingPreference}
             feedbackTermsUrl={feedbackTermsUrl}
-            linkedRuns={timelineRuns}
+            linkedRuns={welcomeRunId ? timelineRuns.filter(run => run.runId !== welcomeRunId) : timelineRuns}
             onRetryFailedRun={(runId) =>
               retryFailedRun.mutateAsync(runId).then(() => undefined)
             }
@@ -2732,8 +2756,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             }
             timelineEvents={timelineEvents}
             workModeChanges={workModeChanges}
-            liveRuns={resolvedLiveRuns}
-            activeRun={resolvedActiveRun}
+            liveRuns={welcomeRunId ? resolvedLiveRuns.filter(run => run.id !== welcomeRunId) : resolvedLiveRuns}
+            activeRun={welcomeRunId && resolvedActiveRun?.id === welcomeRunId ? null : resolvedActiveRun}
             issueId={issueId}
             blockedBy={blockedBy ?? []}
             liveIssueIds={liveIssueIds}
@@ -2829,9 +2853,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onWorkModeChange={onWorkModeChange}
             stopPending={grokWork ? stopGrokWork.isPending : stopResponsePending}
             onCancelRun={
-              grokWork && interruptibleIssueRun ? () => stopGrokWork.mutateAsync(interruptibleIssueRun).then(() => undefined) : interruptibleIssueRun && onStopResponse
-                ? () => onStopResponse(interruptibleIssueRun.id)
-                : undefined
+              grokWork && interruptibleIssueRun
+                ? () => stopGrokWork.mutateAsync(interruptibleIssueRun).then(() => undefined)
+                : interruptibleIssueRun && onStopResponse
+                  ? () => onStopResponse(interruptibleIssueRun.id)
+                  : onStopStartingResponse
             }
             onImageClick={onImageClick}
             onRefreshLatestComments={onRefreshLatestComments}
@@ -2853,6 +2879,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             externalReferences={externalReferences}
             linkCaseReferences={linkCaseReferences}
           />
+          </TaskTranscriptAgents.Provider>
           </EmailThreadProvider>
         </TaskChatScrollNavigation.Provider>
       )}
@@ -3245,9 +3272,12 @@ export function IssueDetail({ tasksTab }: { tasksTab?: TaskSidePanelProps["tasks
 /** One controller and surface for both task URLs and agent conversations. */
 export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskSidePanelProps["tasksTab"]; conversation?: {
   agent: Agent; issue: Issue | null; ensureIssue: () => Promise<Issue>;
+  onReady?: () => void;
 } }) {
   const { issueId: routeIssueId, companyPrefix } = useParams<{ issueId: string; companyPrefix: string }>();
   const issueId = conversation ? conversation.issue?.id : routeIssueId;
+  const isAgentChatRoute = Boolean(conversation);
+  const persistedAgentChat = Boolean(conversation?.issue);
   const [loadingTitleIssueId, setLoadingTitleIssueId] = useState<string | null>(null);
   useEffect(() => setLoadingTitleIssueId(null), [issueId, companyPrefix]);
   const [draftWorkMode, setDraftWorkMode] = useState<IssueWorkMode>("standard");
@@ -3264,7 +3294,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     streamlinedUiEnabled,
     loaded: taskInterfaceSettingsLoaded,
     coordinatorWorkspaceEnabled,
-  } = useTaskDetailInterfaceMode(!!conversation);
+  } = useTaskDetailInterfaceMode(isAgentChatRoute);
   const designSandbox = useDesignSandbox();
   const proposedTaskHeader = (designSandbox || coordinatorWorkspaceEnabled) && streamlinedTaskDetailEnabled;
   // Chat-style: the page wrapper spans the full center pane so the thread's
@@ -3279,6 +3309,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     closePanel,
     panelVisible,
     setPanelVisible,
+    setPanelShowsArtifact,
     requestPanelMaximize,
     clearPanelMaximizeRequest,
   } = usePanel();
@@ -3308,7 +3339,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     setOpenSkill((current) => current?.id === skillId ? null : current);
   }, []);
   const [documentDeepLink, setDocumentDeepLink] = useState<
-    (IssuePropertiesDocumentDeepLink & { issueId: string }) | null
+    (IssuePropertiesDocumentDeepLink & { issueId: string; focusActivePlan?: boolean }) | null
   >(null);
   const [fileViewerPromptOpen, setFileViewerPromptOpen] = useState(false);
   const [detailTab, setDetailTab] = useState("chat");
@@ -3343,6 +3374,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const readReceiptRef = useRef<{
     issueId: string;
+    companyId: string;
     account: ReturnType<typeof bindAccount>;
     attemptedSessionAt?: number;
     confirmed: boolean;
@@ -3386,10 +3418,18 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
   // A cold open sends one bootstrap request for everything the chat's first
   // frame needs; the reads below wait for its answer instead of fanning out.
-  // A task preloaded by the list is already cached, so this is a no-op.
+  // A task preloaded by the list is already cached, so this is a no-op. A task
+  // restored from the saved read cache shows its header at once but has no
+  // chat history saved, so it opens like a cold one.
   const bootstrapCompanyId = companies.find((company) => company.issuePrefix === companyPrefix?.toUpperCase())?.id ?? selectedCompanyId;
-  if (issueId && !conversation && queryClient.getQueryData([...queryKeys.issues.detail(issueId), "core"]) === undefined) {
-    startIssueChatBootstrap(queryClient, bootstrapCompanyId, issueId);
+  const coreIssueKey = issueId ? [...queryKeys.issues.detail(issueId), "core"] : null;
+  if (issueId && coreIssueKey
+    && (queryClient.getQueryData(coreIssueKey) === undefined || isRestoredSavedRead(queryClient, coreIssueKey))) {
+    const restoredIssue = queryClient.getQueryData<Issue>(coreIssueKey);
+    startIssueChatBootstrap(queryClient, bootstrapCompanyId, issueId, [
+      restoredIssue?.id ?? conversation?.issue?.id,
+      restoredIssue?.identifier ?? conversation?.issue?.identifier,
+    ]);
   }
   // The core issue keeps its own small, fast read so the header never waits
   // for the larger chat bootstrap; a preloaded task already has it cached.
@@ -3463,6 +3503,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       issue.identifier?.toLowerCase() === issueId.toLowerCase())
       ? issue
       : null;
+  const openedIssueId = loadedIssue ? loadedIssue.id : null;
+  useEffect(() => {
+    if (openedIssueId) recordTaskOpen(queryClient, { id: openedIssueId });
+  }, [queryClient, openedIssueId]);
   const loadedIssueCompany = loadedIssue
     ? companies.find((company) => company.id === loadedIssue.companyId)
     : undefined;
@@ -3545,7 +3589,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     [linkedComment.data, windowComments],
   );
 
+  const contentNavigationStartedAt = useRef(Infinity);
   useLayoutEffect(() => {
+    contentNavigationStartedAt.current = performance.now();
     beginIssueDetailNavigation();
   }, [issueId]);
   // The task page is loaded when its conversation content has painted: the
@@ -3553,6 +3599,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // chat with no saved task never records that mark, so it uses the generic rule.
   const contentPaintedAt = useIssueDetailContentPaintedAt();
   usePageContentReady(contentPaintedAt !== null, contentPaintedAt, { enabled: Boolean(issueId) });
+  useEffect(() => {
+    if (contentPaintedAt !== null && contentPaintedAt >= contentNavigationStartedAt.current) conversation?.onReady?.();
+  }, [contentPaintedAt, conversation?.onReady]);
 
   useEffect(() => {
     if (!(import.meta.env.DEV || import.meta.env.MODE === "qa")) return;
@@ -3643,7 +3692,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const { data: liveRunSummary = EMPTY_LIVE_RUN_SUMMARY } = useQuery<LiveRunForIssue[], Error, LiveRunSummary>(
     {
       queryKey: queryKeys.issues.liveRuns(issueId!),
-      queryFn: () => heartbeatsApi.liveRunsForIssue(issueId!),
+      // Shares the chat's read: whichever observer mounts first must not send
+      // its own request while the page's bootstrap is loading.
+      queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.liveRuns(issueId!), issueId!, (item) => item.liveRuns, () => heartbeatsApi.liveRunsForIssue(issueId!)),
       enabled: !!issueId,
       refetchInterval: (query) => liveRunRefetchInterval(hasLiveConnection, query.state, 3000),
       select: summarizeLiveRuns,
@@ -3784,7 +3835,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     enabled: !!selectedCompanyId,
   });
   // Bounded pool of recently-updated issues to back the `@task` reference picker.
-  // The picker filters this list client-side by identifier/title.
+  // The picker filters this list client-side by identifier/title. It is a large
+  // read (full rows) that never affects the first chat frame, so it starts once
+  // the page's own reads have finished.
+  const mentionPoolReady = usePageSettled();
   const { data: mentionIssues = EMPTY_ISSUES } = useQuery({
     queryKey: resolvedCompanyId
       ? queryKeys.issues.mentionPool(resolvedCompanyId)
@@ -3795,7 +3849,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         sortField: "updated",
         sortDir: "desc",
       }),
-    enabled: !!resolvedCompanyId,
+    enabled: !!resolvedCompanyId && mentionPoolReady,
     staleTime: 60_000,
     placeholderData: keepPreviousDataForSameQueryTail<Issue[]>(
       resolvedCompanyId ?? "pending",
@@ -3812,10 +3866,31 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     enabled: !!selectedCompanyId,
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
+  const canTrackRecents =
+    (streamlinedUiEnabled || coordinatorWorkspaceEnabled)
+    && sessionResolved
+    && !conversation;
+  const recordLocalTaskActivity = useCallback(
+    (target: Issue | null | undefined, activityAt = Date.now()) => {
+      if (!canTrackRecents || !target) return;
+      recordRecentTask(target, currentUserId, activityAt);
+    },
+    [canTrackRecents, currentUserId],
+  );
+  const resolveMutationActivityTarget = (
+    expectedIssueId: string,
+    capturedIssue: Issue | null | undefined,
+  ): Issue | null =>
+    capturedIssue?.id === expectedIssueId
+      ? capturedIssue
+      : issue?.id === expectedIssueId
+        ? issue
+        : null;
   useEffect(() => {
-    if (!streamlinedUiEnabled || !issue || !sessionResolved) return;
-    recordRecentTask(issue, currentUserId);
-  }, [issue, currentUserId, sessionResolved, streamlinedUiEnabled]);
+    if (!canTrackRecents || !loadedIssue || !isEligibleRecentTask(loadedIssue)) return;
+    // Opening a task seeds it but never moves an existing row to the top.
+    recordRecentTask(loadedIssue, currentUserId);
+  }, [canTrackRecents, loadedIssue, currentUserId]);
   const { data: boardAccess } = useQuery({
     queryKey: queryKeys.access.currentBoardAccess,
     queryFn: () => accessApi.getCurrentBoardAccess(),
@@ -3853,6 +3928,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     queryFn: () => instanceSettingsApi.getExperimental(),
     enabled: !!issueId,
   });
+  const cloudTrial = useCloudTrialStatus(issue?.companyId ?? selectedCompanyId);
   // Experimental Cases: linkify `PAP-C7` chips in this issue's comment bodies.
   const casesChipsEnabled = instanceExperimentalSettings?.enableCases === true;
   const feedbackDataSharingPreference =
@@ -4207,12 +4283,17 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     onArrival: registerArtifactTab,
   });
   const toggleTaskSidePanel = useCallback(() => {
+    if (isMobile) {
+      setMobilePropsOpen((open) => !open);
+      return;
+    }
     if (!panelVisible || suppressPanelUntilPlan) {
       openTaskSidePanel();
       return;
     }
     setPanelVisible(false);
   }, [
+    isMobile,
     openTaskSidePanel,
     panelVisible,
     setPanelVisible,
@@ -4301,7 +4382,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   );
   const breadcrumbTitle = issue?.title ?? issueHeaderSeed?.title ?? "";
   const breadcrumbIdentifier =
-    issue?.identifier ?? issueHeaderSeed?.identifier ?? (issueId && /^[a-z0-9]+-\d+$/i.test(issueId) ? issueId : undefined);
+    issue?.identifier ?? issueHeaderSeed?.identifier ?? (issueId && /^[a-z0-9]+-\d+$/i.test(issueId) ? issueId : issue?.id.slice(0, 8));
   const breadcrumbStatus = issue?.status ?? issueHeaderSeed?.status;
   const breadcrumbBlockerAttention = issue?.blockerAttention;
   // Stable identity for the breadcrumb status glyph. The glyph's shape/colour
@@ -4311,6 +4392,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const breadcrumbStatusKey = breadcrumbStatus
     ? `${breadcrumbStatus}|${issue?.displayStatus ?? issueHeaderSeed?.displayStatus ?? ""}|${issue?.externalConversationState ?? ""}|${JSON.stringify(breadcrumbBlockerAttention ?? null)}`
     : "loading-task-status";
+  const breadcrumbStatusEditable = Boolean(issue?.id);
+  const breadcrumbStatusChangeRef = useRef<(status: string) => void>(() => {});
+  const handleBreadcrumbStatusChange = useCallback(
+    (status: string) => breadcrumbStatusChangeRef.current(status),
+    [],
+  );
   const breadcrumbStatusLeading = useMemo(
     () =>
       breadcrumbStatus ? (
@@ -4320,11 +4407,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           externalConversationState={issue?.externalConversationState}
           className="size-3"
           blockerAttention={breadcrumbBlockerAttention}
+          onChange={breadcrumbStatusEditable ? handleBreadcrumbStatusChange : undefined}
         />
       ) : <span aria-hidden="true" className="size-3 shrink-0" />,
-    // `breadcrumbStatusKey` is a complete signature of the inputs below.
+    // `breadcrumbStatusKey` + `breadcrumbStatusEditable` sign over the inputs below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [breadcrumbStatusKey],
+    [breadcrumbStatusKey, breadcrumbStatusEditable],
   );
   const issueCacheRefs = useMemo(() => {
     const refs = new Set<string>();
@@ -4501,45 +4589,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       });
     }
   }, [queryClient, selectedCompanyId]);
-  const undoInboxArchive = useCallback(
-    async (
-      id: string,
-      companyId: string | undefined,
-      previousData: InboxIssueCacheSnapshot,
-    ) => {
-      if (companyId) {
-        await cancelInboxIssueQueries(queryClient, companyId);
-        clearLocalInboxArchive(companyId, id);
-        restoreIssueToInboxCaches(queryClient, previousData, id);
-      }
-
-      try {
-        await issuesApi.unarchiveFromInbox(id);
-        pushToast({ title: "Task restored to inbox", tone: "success" });
-      } catch (error) {
-        if (companyId) {
-          beginLocalInboxArchive(companyId, id);
-          removeIssueFromInboxCaches(queryClient, companyId, id);
-          boundLocalInboxArchive(companyId, id);
-        }
-        pushToast({
-          title: "Undo failed",
-          body:
-            error instanceof Error
-              ? error.message
-              : "Unable to restore this task to the inbox",
-          tone: "error",
-        });
-      } finally {
-        if (companyId) {
-          await invalidateInboxIssueQueries(queryClient, companyId);
-        }
-      }
-    },
-    [pushToast, queryClient],
-  );
   const upsertInteractionInCache = useCallback(
     (interaction: IssueThreadInteraction) => {
+      invalidateInteractionRecordViews(queryClient, interaction.companyId, interaction);
       queryClient.setQueryData<IssueThreadInteraction[] | undefined>(
         queryKeys.issues.interactions(issueId!),
         (current) => {
@@ -4557,9 +4609,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           return next;
         },
       );
-      queryClient.invalidateQueries({ queryKey: ["issues", "pending-questions"] });
-      queryClient.invalidateQueries({ queryKey: ["issues", "decision-receipts"] });
-      queryClient.invalidateQueries({ queryKey: queryKeys.attention(interaction.companyId) });
     },
     [issueId, queryClient],
   );
@@ -4593,6 +4642,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
     onSuccess: (_data, receipt) => {
       receipt.confirmed = true;
+      // The saved read makes an opened automatic task eligible for Recents.
+      // A late receipt belongs to its original company, even after navigation.
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.summaries(receipt.companyId) });
       if (selectedCompanyId) {
         queryClient.invalidateQueries({
           queryKey: queryKeys.issues.listMineByMe(selectedCompanyId),
@@ -4629,9 +4681,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       const issueRefs = new Set<string>([issueId!, nextIssue.id]);
       if (nextIssue.identifier) issueRefs.add(nextIssue.identifier);
       mergeIssueResponseIntoCaches(issueRefs, nextIssue);
-      if (streamlinedUiEnabled && sessionResolved) {
-        recordRecentTask(nextIssue, currentUserId);
-      }
+      recordLocalTaskActivity(nextIssue);
       queryClient.invalidateQueries({
         queryKey: queryKeys.issues.activity(issueId!),
       });
@@ -4647,6 +4697,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     isPending: updateIssueMutation.isPending,
     variables: updateIssueMutation.variables?.data,
   }), [issueId, updateIssueMutation]);
+  breadcrumbStatusChangeRef.current = (status: string) => updateIssue.mutate({ status });
   const resolveRecoveryAction = useMutation({
     mutationFn: (data: {
       actionId?: string;
@@ -4847,11 +4898,29 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       const stoppedRun = await heartbeatsApi.cancel(runId);
       await waitForStoppedRuns([runId], { initialRuns: [stoppedRun] });
     },
-    onSettled: () => Promise.all([
-      queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(issueId!) }),
-      queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(issueId!) }),
-    ]),
+    onSettled: () => Promise.all(
+      issueCacheRefs.flatMap((ref) => [
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) }),
+      ]),
+    ),
   });
+  const pendingCommentSubmissionRef = useRef<Promise<unknown> | null>(null);
+  const pendingCommentIssueIdRef = useRef<string | null>(null);
+  const stopStartingResponse = useStopStartingRun({
+    queryClient,
+    issue,
+    issueId,
+    issueCacheRefs,
+    agentMap,
+    pendingCommentSubmissionRef,
+    pendingCommentIssueIdRef,
+    stopRun: stopResponse.mutateAsync,
+    invalidateIssueRunState,
+  });
+  const cancelTask = useTaskCancellation();
   const stopAndFinalizeRun = useMutation({
     mutationFn: async ({
       runId,
@@ -4860,6 +4929,18 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       runId: string;
       status: "cancelled" | "done";
     }) => {
+      if (status === "cancelled") {
+        let stopped = false;
+        try {
+          return await cancelTask(issueId!, { status }, async () => {
+            await heartbeatsApi.cancel(runId);
+            stopped = true;
+          });
+        } catch (err) {
+          if (err instanceof TaskCancellationDismissedError || err instanceof SubtaskCancellationError) throw err;
+          throw stopped ? createRunCancelledStatusUpdateError(err) : err;
+        }
+      }
       await heartbeatsApi.cancel(runId);
       try {
         return await issuesApi.update(issueId!, { status });
@@ -4885,6 +4966,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       });
     },
     onError: (err, { status }) => {
+      if (err instanceof TaskCancellationDismissedError) return;
+      if (err instanceof SubtaskCancellationError) {
+        invalidateIssueRunState();
+        pushToast({ title: "Some subtasks could not be canceled", body: err.message, tone: "error" });
+        return;
+      }
       const runWasStopped = didRunCancelBeforeStatusUpdateFail(err);
       pushToast({
         title: runWasStopped
@@ -4918,9 +5005,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     [updateIssue.mutate],
   );
 
-  const updateChildIssue = useMutation({
-    mutationFn: ({ id, data }: { id: string; data: Record<string, unknown> }) =>
-      issuesApi.update(id, data),
+  const updateChildIssue = useUpdateIssueMutation({
+    companyId: resolvedCompanyId,
     onSuccess: () => {
       if (resolvedCompanyId) {
         queryClient.invalidateQueries({
@@ -4930,16 +5016,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           queryKey: queryKeys.sidebarBadges(resolvedCompanyId),
         });
       }
-    },
-    onError: (err) => {
-      pushToast({
-        title: "Task update failed",
-        body:
-          err instanceof Error
-            ? err.message
-            : "Unable to save sub-task changes",
-        tone: "error",
-      });
     },
   });
   const handleChildIssueUpdate = useCallback(
@@ -5018,19 +5094,21 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
   const checkIssueMonitorNow = useMutation({
     mutationKey: ["check-issue-monitor-now", issueId],
-    mutationFn: () => issuesApi.checkMonitorNow(issueId!),
-    onSuccess: () => {
+    mutationFn: async (source: "monitor" | "scheduled-retry") => source === "scheduled-retry"
+      ? issuesApi.retryScheduledRetryNow(issueId!)
+      : issuesApi.checkMonitorNow(issueId!),
+    onSuccess: (result) => {
       invalidateIssueDetail();
       invalidateIssueRunState();
       invalidateIssueCollections();
       pushToast({
-        title: "Monitor check queued",
-        tone: "success",
+        title: "outcome" in result ? result.message : "Monitor check queued",
+        tone: "outcome" in result && result.outcome !== "promoted" && result.outcome !== "already_promoted" ? "info" : "success",
       });
     },
-    onError: (err) => {
+    onError: (err, source) => {
       pushToast({
-        title: "Monitor check failed",
+        title: source === "scheduled-retry" ? "Couldn’t start the retry" : "Monitor check failed",
         body:
           err instanceof Error
             ? err.message
@@ -5055,8 +5133,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
     onMutate: ({ approvalId, action }) => {
       setPendingApprovalAction({ approvalId, action });
+      return { targetIssue: loadedIssue };
     },
-    onSuccess: (_approval, variables) => {
+    onSuccess: (_approval, variables, context) => {
+      recordLocalTaskActivity(context?.targetIssue);
       invalidateIssueDetail();
       queryClient.invalidateQueries({
         queryKey: queryKeys.issues.approvals(issueId!),
@@ -5094,11 +5174,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   });
 
   const addComment = useAccountBoundMutation({
-    mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings }: {
-      body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings;
+    mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, nativeCommand }: {
+      body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings; nativeCommand?: "swarm";
     }, { assertCurrentAccount }) => {
       if (issue?.conversationAgentId) clearLegacyChatMessageRequests(`${issue.companyId}:${currentUserId}:${issue.conversationAgentId}`);
       const writableIssueId = await resolveWritableIssueId();
+      pendingCommentIssueIdRef.current = writableIssueId;
       assertCurrentAccount();
       // Conversation messages use the ordered, idempotent comments endpoint.
       // Save the conversation's run preferences before admitting the next message.
@@ -5117,7 +5198,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         assertCurrentAccount();
         queryClient.setQueryData(queryKeys.issues.detail(writableIssueId), updated);
       }
-      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid());
+      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand);
     },
     onMutate: async ({ body, reopen, interrupt }) => {
       // Start cache cancellation immediately but do not put it in front of the
@@ -5165,6 +5246,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         optimisticCommentId: optimisticComment?.clientId ?? null,
         queuedCommentTargetRunId: queuedComment?.id ?? null,
         previousIssue,
+        targetIssue: loadedIssue ?? previousIssue ?? null,
       };
     },
     onSuccess: async (comment, _variables, context) => {
@@ -5210,6 +5292,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           queryKey: queryKeys.issues.queuedComments(issueId ?? comment.issueId),
         });
       }
+      if (issue?.conversationAgentId) {
+        captureAgentChatMessageSent(
+          issue.originKind === "onboarding_chat" ? "onboarding_chat" : "agent_chat",
+          { companyId: comment.companyId, chatId: comment.issueId, messageId: comment.id },
+        );
+      }
       if (context?.optimisticCommentId) {
         commentRenderKeys.current.set(comment.id, context.optimisticCommentId);
       }
@@ -5239,12 +5327,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           ),
         );
       }
-      if (streamlinedUiEnabled && issue && sessionResolved) {
-        recordRecentTask(
-          issue,
-          currentUserId,
-          new Date(comment.createdAt).getTime(),
-        );
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(comment.issueId, context?.targetIssue),
+        new Date(comment.createdAt).getTime(),
+      );
+      for (const ref of new Set([...issueCacheRefs, comment.issueId])) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) });
       }
     },
     onError: (err, _variables, context) => {
@@ -5313,8 +5402,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         selectedOptionIds,
         rememberAction,
       }),
-    onSuccess: (interaction) => {
+    onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
+    onSuccess: (interaction, _variables, context) => {
       upsertInteractionInCache(interaction);
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
+      );
       if (
         interaction.kind === "suggest_tasks" &&
         resolvedCompanyId &&
@@ -5364,8 +5457,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       interaction: ActionableIssueThreadInteraction;
       reason?: string;
     }) => issuesApi.rejectInteraction(issueId!, interaction.id, reason),
-    onSuccess: (interaction) => {
+    onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
+    onSuccess: (interaction, _variables, context) => {
       upsertInteractionInCache(interaction);
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
+      );
       invalidateIssueDetail();
       invalidateIssueCollections();
       pushToast({
@@ -5394,8 +5491,19 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       interaction: IssueThreadInteraction;
       answers: AskUserQuestionsAnswer[];
     }) => issuesApi.respondToInteraction(issueId!, interaction.id, { answers }),
-    onSuccess: (interaction) => {
+    onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
+    onSuccess: (interaction, _variables, context) => {
+      if (issue?.originKind === "onboarding_chat" && issue.id === interaction.issueId
+        && currentUserId && issue.conversationUserId === currentUserId && interaction.resolvedByUserId === currentUserId
+        && interaction.status === "answered" && isOnboardingWelcomeChoice(interaction)) {
+        captureAgentChatMessageSent("onboarding_chat", {
+          companyId: interaction.companyId, chatId: interaction.issueId, messageId: interaction.id,
+        });
+      }
       upsertInteractionInCache(interaction);
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
+      );
       invalidateIssueDetail();
       invalidateIssueCollections();
       pushToast({
@@ -5425,8 +5533,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       }[];
     }) =>
       issuesApi.submitInteractionVerdicts(issueId!, interaction.id, verdicts),
-    onSuccess: (interaction, variables) => {
+    onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
+    onSuccess: (interaction, variables, context) => {
       upsertInteractionInCache(interaction);
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
+      );
       invalidateIssueDetail();
       invalidateIssueCollections();
       const applied = variables.verdicts.length;
@@ -5457,8 +5569,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     }: {
       interaction: AskUserQuestionsInteraction;
     }) => issuesApi.cancelInteraction(issueId!, interaction.id),
-    onSuccess: (interaction) => {
+    onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
+    onSuccess: (interaction, _variables, context) => {
       upsertInteractionInCache(interaction);
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
+      );
       invalidateIssueDetail();
       invalidateIssueCollections();
       pushToast({
@@ -5666,6 +5782,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         if (!historyExpanded) {
           await queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId!), exact: true, refetchType: "none" });
         }
+        recordLocalTaskActivity(nextIssue, new Date(comment.createdAt).getTime());
       }
       if (context?.optimisticCommentId) {
         setOptimisticComments((current) =>
@@ -5673,6 +5790,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             (entry) => entry.clientId !== context.optimisticCommentId,
           ),
         );
+      }
+      for (const ref of new Set([...issueCacheRefs, nextIssue.id])) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) });
       }
     },
     onError: (err, _variables, context) => {
@@ -5883,10 +6004,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
   });
 
+  // issueLevel marks files attached to the task itself (picker, description,
+  // documents). Comment-composer uploads stay unmarked until sent.
   const uploadAttachment = useMutation({
-    mutationFn: async (file: File) => {
+    mutationFn: async ({ file, issueLevel = false }: { file: File; issueLevel?: boolean }) => {
       if (conversation) {
-        return issuesApi.uploadAttachment(conversation.agent.companyId, await resolveWritableIssueId(), file);
+        return issuesApi.uploadAttachment(conversation.agent.companyId, await resolveWritableIssueId(), file, null, { issueLevel });
       }
       if (!loadedIssue)
         throw new Error("Task details are still loading. Please try again.");
@@ -5894,6 +6017,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         loadedIssue.companyId,
         loadedIssue.id,
         file,
+        null,
+        { issueLevel },
       );
     },
     onSuccess: (result) => {
@@ -5979,7 +6104,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       removeIssueFromInboxCaches(queryClient, selectedCompanyId, id);
       return { companyId: selectedCompanyId, previousData, account, release };
     },
-    onSuccess: (_data, id, context) => {
+    onSuccess: (_data, id) => {
       if (selectedCompanyId) {
         removeIssueFromInboxCaches(queryClient, selectedCompanyId, id);
       }
@@ -5990,20 +6115,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           : "/inbox",
         { replace: true },
       );
-      pushToast({
-        title: "Task archived from inbox",
-        tone: "success",
-        action: {
-          label: "Undo",
-          onClick: () => {
-            void undoInboxArchive(
-              id,
-              context?.companyId,
-              context?.previousData ?? [],
-            );
-          },
-        },
-      });
     },
     onError: (err, id, context) => {
       context?.release?.();
@@ -6056,7 +6167,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     );
   }, [breadcrumbParentRef, resolvedIssueDetailState, location.state, location.search]);
   useEffect(() => {
-    if (conversationAgent) {
+    if (isAgentChatRoute) {
       setBreadcrumbs([{ label: "Chat" }]);
       return;
     }
@@ -6079,11 +6190,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         label: breadcrumbTitle,
         identifier: breadcrumbIdentifier,
         leading: breadcrumbStatusLeading,
-        leadingKey: breadcrumbStatusKey,
+        leadingKey: `${breadcrumbStatusKey}|${breadcrumbStatusEditable ? "editable" : "static"}`,
       },
     ]);
   }, [
-    conversationAgent,
+    isAgentChatRoute,
     coordinatorWorkspaceEnabled,
     breadcrumbTitle,
     breadcrumbIdentifier,
@@ -6095,22 +6206,26 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     sourceBreadcrumb.label,
     breadcrumbStatusLeading,
     breadcrumbStatusKey,
+    breadcrumbStatusEditable,
   ]);
 
   useEffect(() => {
-    if (!streamlinedTaskDetailEnabled || !taskChatShellEnabled || !issue?.id) {
+    if ((!streamlinedTaskDetailEnabled && !isAgentChatRoute) || !taskChatShellEnabled || !issue?.id) {
       setBreadcrumbPanelControl(null);
       return;
     }
 
     setBreadcrumbPanelControl({
-      open: panelVisible && !suppressPanelUntilPlan,
+      open: isMobile ? mobilePropsOpen : panelVisible && !suppressPanelUntilPlan,
       onToggle: toggleTaskSidePanel,
     });
 
     return () => setBreadcrumbPanelControl(null);
   }, [
+    isAgentChatRoute,
+    isMobile,
     issue?.id,
+    mobilePropsOpen,
     panelVisible,
     setBreadcrumbPanelControl,
     streamlinedTaskDetailEnabled,
@@ -6222,7 +6337,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     const receipt = readReceiptRef.current?.issueId === issue.id
       ? readReceiptRef.current
       : (readReceiptRef.current = pendingReadReceiptsRef.current.get(issue.id)
-        ?? { issueId: issue.id, account: bindAccount(queryClient), confirmed: false });
+        ?? { issueId: issue.id, companyId: issue.companyId, account: bindAccount(queryClient), confirmed: false });
     if (receipt.confirmed || pendingReadReceiptsRef.current.has(issue.id) || !receipt.account.isCurrentScope()) return;
     // Retry after a successful session read, without looping on a failed check.
     if (receipt.attemptedSessionAt === sessionUpdatedAt) return;
@@ -6315,7 +6430,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
   const handleChatImageClick = useCallback(
     (src: string) => {
-      if (!openIssueGallery(src)) window.open(src, "_blank");
+      if (!openIssueGallery(src)) openSafeUrl(src);
     },
     [openIssueGallery],
   );
@@ -6326,7 +6441,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     feedbackTermsUrl: FEEDBACK_TERMS_URL,
     mentions: mentionOptions,
     externalReferences: externalObjectsState.isEnabled ? externalObjectsState.markdownReferences : undefined,
-    imageUploadHandler: async (file) => (await uploadAttachment.mutateAsync(file)).contentPath,
+    imageUploadHandler: async (file) => (await uploadAttachment.mutateAsync({ file, issueLevel: true })).contentPath,
     onVote: async (revisionId, vote, options) => {
       await feedbackVoteMutation.mutateAsync({
         targetType: "issue_document_revision", targetId: revisionId, vote,
@@ -6340,6 +6455,17 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     externalObjectsState.markdownReferences, uploadAttachment.mutateAsync, feedbackVoteMutation.mutateAsync, agentMap, userProfileMap]);
 
   useLayoutEffect(() => {
+    // An unsaved chat has no issue to edit, so its panel lists tasks only.
+    if (taskInterfaceSettingsLoaded && conversation && !conversation.issue && taskChatShellEnabled && !isMobile) {
+      openPanel(
+        <AgentChatDraftTasksPanel
+          companyId={conversation.agent.companyId}
+          agentId={conversation.agent.id}
+          conversationScoped={coordinatorWorkspaceEnabled}
+        />,
+      );
+      return () => closePanel();
+    }
     if (!taskInterfaceSettingsLoaded || !panelIssue || suppressPanelUntilPlan || (conversation && !conversation.issue) || (taskChatShellEnabled && isMobile)) {
       closePanel();
       return;
@@ -6365,7 +6491,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       onRetryExternalObjects: externalObjectsState.isEnabled
         ? externalObjectsState.refetch
         : undefined,
-      onCheckMonitorNow: () => checkIssueMonitorNow.mutate(),
+      onCheckMonitorNow: () => checkIssueMonitorNow.mutate("monitor"),
       checkingMonitorNow: checkIssueMonitorNow.isPending,
       documentDeepLink:
         documentDeepLink?.issueId === panelIssue.id ? documentDeepLink : null,
@@ -6388,6 +6514,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             onBrowserOpened={handleBrowserOpened}
             key={panelIssue.id}
             {...sharedProps}
+            showDocumentSourceTask={persistedAgentChat}
+            onArtifactVisibilityChange={persistedAgentChat ? setPanelShowsArtifact : undefined}
             accountScope={taskPanelAccountScope}
             fileTabsEnabled={fileViewerEnabled}
             streamlinedTabs={streamlinedTaskDetailEnabled}
@@ -6426,6 +6554,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     handleSkillOpened,
     panelChildIssues,
     panelIssue,
+    persistedAgentChat,
+    setPanelShowsArtifact,
     suppressPanelUntilPlan,
     relationIssueLinkState,
     streamlinedTaskDetailEnabled,
@@ -6448,6 +6578,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     artifactsOpenRequest,
     handleArtifactsOpened,
     isMobile,
+    conversation?.issue,
+    conversation?.agent.companyId,
+    conversation?.agent.id,
   ]);
 
   const goToInboxShortcutArmedRef = useRef(false);
@@ -6581,8 +6714,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // the issue param so navigating to another issue with an identical hash
   // still maximizes the destination pane.
   const lastMaximizeRequestKeyRef = useRef<string | null>(null);
+  const planExpandNavigation = useRef<{ pathname: string; hash: string } | null>(null);
   const routeIssueDocumentDeepLink = useCallback(
-    (hash: string) => {
+    (hash: string, focusActivePlan = false) => {
       const resolvedRoute = resolveIssueDocumentDeepLink(hash);
       // A handoff is a saved document too. Opening it must not switch the
       // conversation to full activity just because it has a legacy hash.
@@ -6625,6 +6759,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         issueId: targetIssueId,
         tab: route.tab,
         documentKey: route.documentKey,
+        focusActivePlan,
         requestId:
           current?.issueId === targetIssueId ? current.requestId + 1 : 1,
       }));
@@ -6643,7 +6778,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   );
 
   useEffect(() => {
-    if (!routeIssueDocumentDeepLink(location.hash)) {
+    const expand = planExpandNavigation.current;
+    planExpandNavigation.current = null;
+    if (!routeIssueDocumentDeepLink(location.hash, expand?.pathname === location.pathname && expand.hash === location.hash)) {
       setDocumentDeepLink(null);
       // The deep link ended (hash cleared or issue changed): drop any
       // maximize request the panel never consumed so it cannot maximize a
@@ -6654,6 +6791,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   }, [
     issueId,
     location.hash,
+    location.pathname,
     routeIssueDocumentDeepLink,
     clearPanelMaximizeRequest,
   ]);
@@ -6687,16 +6825,21 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       if (!rawHref) return;
 
       const currentUrl = new URL(`${location.pathname}${location.search}${location.hash}`, window.location.origin);
-      const hash = sameIssueDocumentHash(rawHref, currentUrl, [issue?.id, issue?.identifier, issueId].filter((id): id is string => !!id));
+      const issueReferences = [issue?.id, issue?.identifier, issueId].filter((id): id is string => !!id);
+      const hash = persistedAgentChat && anchor.hasAttribute("data-sidebar-document-link")
+        ? chatSidebarDocumentHash(rawHref, currentUrl, issueReferences)
+        : sameIssueDocumentHash(rawHref, currentUrl, issueReferences);
       if (!hash) return;
       const route = resolveIssueDocumentDeepLink(hash);
       if (route?.kind === "properties-pane" && (!taskInterfaceSettingsLoaded || !taskChatShellEnabled)) return;
       event.preventDefault();
       // Let link handlers close any hovered task preview. Router links and
       // popover triggers honor defaultPrevented and skip their navigation.
+      const focusActivePlan = anchor.hasAttribute("data-plan-expand") && !isMobile && panelVisible && !suppressPanelUntilPlan;
       if (hash === location.hash) {
-        routeIssueDocumentDeepLink(hash);
+        routeIssueDocumentDeepLink(hash, focusActivePlan);
       } else {
+        planExpandNavigation.current = focusActivePlan ? { pathname: location.pathname, hash } : null;
         navigate(`${location.pathname}${location.search}${hash}`, {
           preventScrollReset: true,
           state: {
@@ -6714,6 +6857,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     issue?.id,
     issue?.identifier,
     issueId,
+    persistedAgentChat,
+    isMobile,
+    panelVisible,
+    suppressPanelUntilPlan,
     navigate,
     location.hash,
     location.key,
@@ -6977,32 +7124,42 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       attachmentIds?: string[],
       clientRequestId?: string,
       runSettings?: ComposerRunSettings,
+      nativeCommand?: "swarm",
     ) => {
-      if (!issue?.conversationAgentId && (reassignment || runSettings)) {
-        await addCommentAndReassign.mutateAsync({
-          body,
-          reopen,
-          reassignment,
-          attachmentIds,
-          clientRequestId,
-          runSettings,
-        });
-        return;
+      // A swarm request always uses the comments endpoint, which checks it.
+      const submission = nativeCommand
+        ? addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, nativeCommand })
+        : !issue?.conversationAgentId && (reassignment || runSettings)
+          ? addCommentAndReassign.mutateAsync({
+              body,
+              reopen,
+              reassignment,
+              attachmentIds,
+              clientRequestId,
+              runSettings,
+            })
+          : addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, runSettings });
+      pendingCommentSubmissionRef.current = submission;
+      try {
+        await submission;
+      } finally {
+        if (pendingCommentSubmissionRef.current === submission) {
+          pendingCommentSubmissionRef.current = null;
+        }
       }
-      await addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, runSettings });
     },
     [addComment, addCommentAndReassign, issue?.conversationAgentId],
   );
   const handleCommentImageUpload = useCallback(
     async (file: File) => {
-      const attachment = await uploadAttachment.mutateAsync(file);
+      const attachment = await uploadAttachment.mutateAsync({ file });
       return attachment.contentPath;
     },
     [uploadAttachment],
   );
   const handleCommentAttachImage = useCallback(
     async (file: File) => {
-      return uploadAttachment.mutateAsync(file);
+      return uploadAttachment.mutateAsync({ file });
     },
     [uploadAttachment],
   );
@@ -7256,6 +7413,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       });
     },
     onSuccess: (created) => {
+      recordLocalTaskActivity(created);
       invalidateIssueCollections();
       pushToast({
         title: "Isolated re-issue created",
@@ -7536,7 +7694,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       if (isMarkdownFile(file)) {
         await importMarkdownDocument.mutateAsync(file);
       } else {
-        await uploadAttachment.mutateAsync(file);
+        await uploadAttachment.mutateAsync({ file, issueLevel: true });
       }
     }
     if (fileInputRef.current) {
@@ -7553,7 +7711,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       if (isMarkdownFile(file)) {
         await importMarkdownDocument.mutateAsync(file);
       } else {
-        await uploadAttachment.mutateAsync(file);
+        await uploadAttachment.mutateAsync({ file, issueLevel: true });
       }
     }
   };
@@ -7695,7 +7853,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       )}
     >
       {streamlinedTaskDetailEnabled ? (
-        <div className="flex min-w-0 items-start gap-2 md:items-center md:pr-8">
+        <div
+          className={cn(
+            "flex min-w-0 items-start gap-2 md:items-center md:pr-8",
+            !(isMobile && isFromInbox) ? "pr-16" : "pr-8",
+          )}
+        >
           {!proposedTaskHeader ? (
             <div className="hidden md:block">{issueStatusControl}</div>
           ) : null}
@@ -7977,14 +8140,31 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               />
             </TooltipProvider>
           ) : null}
-          <div
-            data-slot="task-title-actions"
-            className={cn(
-              streamlinedTaskDetailEnabled &&
-                "absolute right-0 top-0 flex h-7 items-center",
-            )}
-          >
-            <IssuePrivacyActions
+        </div>
+        <div
+          data-slot="task-title-actions"
+          className={cn(
+            "flex shrink-0 items-center gap-0.5",
+            streamlinedTaskDetailEnabled
+              ? "absolute right-0 top-0 h-7"
+              : isMobile && isFromInbox
+                ? "ml-auto md:ml-0"
+                : undefined,
+          )}
+        >
+          {streamlinedTaskDetailEnabled && !(isMobile && isFromInbox) ? (
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="md:hidden shrink-0"
+              onClick={() => setMobilePropsOpen(true)}
+              aria-label="Properties"
+              title="Properties"
+            >
+              <SlidersHorizontal className="h-4 w-4" />
+            </Button>
+          ) : null}
+          <IssuePrivacyActions
                 issue={issue}
                 companyId={issue.companyId}
                 canManage={canManagePrivacy}
@@ -8125,7 +8305,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             </Popover>
                 )}
               </IssuePrivacyActions>
-          </div>
         </div>
       </div>
 
@@ -8155,35 +8334,42 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         issue={issue}
         workProducts={workProducts}
         checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
-        onCheckNow={() => checkIssueMonitorNow.mutate()}
+        onCheckNow={(source) => checkIssueMonitorNow.mutate(source)}
         checkingNow={checkIssueMonitorNow.isPending}
       />
 
       {taskChatShellEnabled ? null : (
-        <InlineEditor
-          value={issue.description ?? ""}
-          onSave={(description) => updateIssue.mutateAsync({ description })}
-          draftKey={`issue:${issue.id}:description`}
-          readCurrentValue={async () => (await issuesApi.getCore(issue.id, { cache: "no-store", fresh: true })).description ?? ""}
-          as="p"
-          className="text-sm leading-7 text-foreground"
-          placeholder="Add a description..."
-          multiline
-          foldable
-          mentions={mentionOptions}
-          externalReferences={
-            externalObjectsState.isEnabled
-              ? externalObjectsState.markdownReferences
-              : undefined
-          }
-          imageUploadHandler={async (file) => {
-            const attachment = await uploadAttachment.mutateAsync(file);
-            return attachment.contentPath;
-          }}
-          onDropFile={async (file) => {
-            await uploadAttachment.mutateAsync(file);
-          }}
-        />
+        <>
+          <InlineEditor
+            value={issue.description ?? ""}
+            onSave={(description) => updateIssue.mutateAsync({ description })}
+            draftKey={`issue:${issue.id}:description`}
+            readCurrentValue={async () => (await issuesApi.getCore(issue.id, { cache: "no-store", fresh: true })).description ?? ""}
+            as="p"
+            className="text-sm leading-7 text-foreground"
+            placeholder="Add a description..."
+            multiline
+            foldable
+            replayContent="work"
+            mentions={mentionOptions}
+            externalReferences={
+              externalObjectsState.isEnabled
+                ? externalObjectsState.markdownReferences
+                : undefined
+            }
+            imageUploadHandler={async (file) => {
+              const attachment = await uploadAttachment.mutateAsync({ file, issueLevel: true });
+              return attachment.contentPath;
+            }}
+            onDropFile={async (file) => {
+              await uploadAttachment.mutateAsync({ file, issueLevel: true });
+            }}
+          />
+          <StandaloneSchemaBlockList
+            markdown={issue.description}
+            schemaBlocks={issue.schemaBlocks}
+          />
+        </>
       )}
     </div>
   );
@@ -8645,16 +8831,17 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                           onSave: (description) =>
                             updateIssue.mutateAsync({ description }),
                           mentions: mentionOptions,
+                          schemaBlocks: issue.schemaBlocks,
                           externalReferences: externalObjectsState.isEnabled
                             ? externalObjectsState.markdownReferences
                             : undefined,
                           imageUploadHandler: async (file) => {
                             const attachment =
-                              await uploadAttachment.mutateAsync(file);
+                              await uploadAttachment.mutateAsync({ file, issueLevel: true });
                             return attachment.contentPath;
                           },
                           onDropFile: async (file) => {
-                            await uploadAttachment.mutateAsync(file);
+                            await uploadAttachment.mutateAsync({ file, issueLevel: true });
                           },
                         }
                       : undefined
@@ -8738,16 +8925,27 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onRefreshLatestComments={refetchLatestComments}
                   composerRef={commentComposerRef}
                   composerAccessory={
-                    hasVisibleMonitorSurface(issue) ? (
-                      <IssueMonitorComposerStrip
-                        issue={issue}
-                        hasActiveRun={hasLiveRuns}
-                        workProducts={workProducts}
-                        checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
-                        onCheckNow={() => checkIssueMonitorNow.mutate()}
-                        checkingNow={checkIssueMonitorNow.isPending}
-                      />
-                    ) : null
+                    <>
+                      {cloudTrial.llmBlocked ? (
+                        <CloudTrialBlockedBanner
+                          gateReason={cloudTrial.gateReason}
+                          heldIssues={cloudTrial.heldIssues}
+                          canMigrate={cloudTrial.status?.canMigrate !== false}
+                          onConnect={requestCloudTrialConnectModal}
+                          className="mb-2"
+                        />
+                      ) : null}
+                      {hasVisibleMonitorSurface(issue, hasLiveRuns) ? (
+                        <IssueMonitorComposerStrip
+                          issue={issue}
+                          hasActiveRun={hasLiveRuns}
+                          workProducts={workProducts}
+                          checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
+                          onCheckNow={(source) => checkIssueMonitorNow.mutate(source)}
+                          checkingNow={checkIssueMonitorNow.isPending}
+                        />
+                      ) : null}
+                    </>
                   }
                   footer={
                     !taskChatShellEnabled && siblingNavigation ? (
@@ -8770,6 +8968,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   suggestedAssigneeValue={suggestedAssigneeValue}
                   mentions={mentionOptions}
                   conversationMode={!!issue.conversationAgentId}
+                  onboardingAnalyticsUserId={conversation && session?.browserAnalytics && issue.originKind === "onboarding_chat"
+                    && issue.conversationUserId === session.session.userId ? session.session.userId : undefined}
                   composerPause={activePauseHold ? {
                     scope: activePauseHold.isRoot && childIssues.length === 0 ? "leaf" : "subtree",
                     pending: executeTreeControl.isPending && executeTreeControl.variables?.mode === "resume",
@@ -8781,7 +8981,15 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     } : undefined,
                     resumeHref: !activePauseHold.isRoot ? createIssueDetailPath(activePauseHoldRoot?.identifier ?? activePauseHold.rootIssueId) : undefined,
                   } : null}
-                  composerDisabledReason={issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat ? "Agent Chat is disabled in Experimental settings." : treeControlStateError ? "Couldn’t check whether this task is paused. Refresh to try again." : null}
+                  composerDisabledReason={
+                    issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat
+                      ? "Agent Chat is disabled in Experimental settings."
+                      : cloudTrial.llmBlocked
+                        ? "Connect a model provider to send messages."
+                        : treeControlStateError
+                          ? "Couldn’t check whether this task is paused. Refresh to try again."
+                          : null
+                  }
                   composerHint={composerHint}
                   queuedCommentReason={queuedCommentReason}
                   onVote={handleCommentVote}
@@ -8797,6 +9005,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   }
                   onStopResponse={canManageTreeControl
                     ? (runId) => stopResponse.mutateAsync(runId)
+                    : undefined}
+                  onStopStartingResponse={canManageTreeControl
+                    ? stopStartingResponse
                     : undefined}
                   stopResponsePending={stopResponse.isPending}
                   pauseWorkPending={
@@ -9033,6 +9244,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     onBrowserOpened={handleBrowserOpened}
                     key={`${issue.id}:mobile`}
                     issue={issue}
+                    showDocumentSourceTask={persistedAgentChat}
                     accountScope={taskPanelAccountScope}
                     childIssues={childIssues}
                     issueLinkState={
@@ -9065,7 +9277,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                         ? externalObjectsState.refetch
                         : undefined
                     }
-                    onCheckMonitorNow={() => checkIssueMonitorNow.mutate()}
+                    onCheckMonitorNow={() => checkIssueMonitorNow.mutate("monitor")}
                     checkingMonitorNow={checkIssueMonitorNow.isPending}
                     fileTabsEnabled={fileViewerEnabled}
                     streamlinedTabs={streamlinedTaskDetailEnabled}
@@ -9130,7 +9342,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                             ? externalObjectsState.refetch
                             : undefined
                         }
-                        onCheckMonitorNow={() => checkIssueMonitorNow.mutate()}
+                        onCheckMonitorNow={() => checkIssueMonitorNow.mutate("monitor")}
                         checkingMonitorNow={checkIssueMonitorNow.isPending}
                         documentDeepLink={
                           documentDeepLink?.issueId === issue.id

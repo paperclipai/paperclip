@@ -1,9 +1,12 @@
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { randomBytes } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, inArray, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunnerCheckpoints } from "@paperclipai/db";
+import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunnerCheckpoints, databaseWorkPending,
+  reconcileDatabaseWork, signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db";
+import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications } from "@paperclipai/db/work-signals";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch } from "../services/heartbeat-run-events.js";
 import { nativeSha256 } from "../services/native-runtime/canonical.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -61,6 +64,42 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
       await db?.$client.end({ timeout: 1 });
       await temporary?.cleanup();
     }
+  });
+
+  it("appends ordinary read receipts in one statement with contiguous sequences under a concurrent writer", async () => {
+    const runId = await makeRun();
+    const statements: string[] = [];
+    const recorded = drizzle(db.$client, { schema: db._.fullSchema, logger: { logQuery: query => statements.push(query) } }) as typeof db;
+    const inputs = Array.from({ length: 146 }, (_, index) => ({
+      companyId, agentId, runId, eventType: "chat_handoff.completed_read", stream: "system", level: "info",
+      payload: { taskId: `task-${index}`, statusVersion: index, nested: ["before\u0000after"] },
+    }));
+    const [receipts] = await Promise.all([
+      appendHeartbeatRunEventBatch(recorded, inputs),
+      appendHeartbeatRunEvent(otherDb, { companyId, agentId, runId, eventType: "run.performance.span", payload: { concurrent: true } }),
+    ]);
+    expect(statements).toHaveLength(1);
+    expect(receipts).toHaveLength(146);
+    for (const [index, receipt] of receipts.entries()) {
+      expect(receipt).toMatchObject({ disposition: "committed", highestContiguousSourceSeq: 0, row: { payload: inputs[index].payload } });
+      expect(receipt.row.seq).toBe(receipts[0].row.seq + index);
+    }
+    const events = await readEvents(runId);
+    expect(events.map(event => event.seq)).toEqual(Array.from({ length: 147 }, (_, index) => index + 1));
+    expect((await readRun(runId)).nextEventSeq).toBe(148);
+  });
+
+  it("refuses ordinary batches with mixed bindings or special event effects before writing", async () => {
+    const runId = await makeRun();
+    const input = { companyId, agentId, runId, eventType: "child_task.read" };
+    for (const other of [
+      { ...input, runId: "30000000-0000-4000-8000-000000000099" },
+      { ...input, companyId: "30000000-0000-4000-8000-000000000099" },
+      { ...input, eventType: "native.process_start_requested" },
+    ]) await expect(appendHeartbeatRunEventBatch(db, [input, other])).rejects.toThrow("heartbeat_run_event_batch_unsupported");
+    expect(await readEvents(runId)).toEqual([]);
+    expect((await readRun(runId)).nextEventSeq).toBe(1);
+    expect(await appendHeartbeatRunEventBatch(db, [])).toEqual([]);
   });
 
   it("persists a decoded receipt in one executed statement", async () => {
@@ -293,6 +332,7 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
       locked();
       await released;
     });
+    void holder.catch(() => undefined);
     await lockedPromise;
     return { release: () => { release(); return holder; } };
   };
@@ -481,21 +521,252 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
       .rejects.toThrow("heartbeat_run_event_batch_unsupported");
   });
 
-  it("registers a native event's wakes before its write and only when the event is new", async () => {
+  const finalMessage = (runId: string, sourceSeq: number) => {
+    const event = nativeEvent(runId, sourceSeq, "item.completed");
+    const prpEvent = { sourceSeq, payload: { kind: "agentMessage", channel: "final", text: "Done" } };
+    return { ...event, payload: { prpEvent }, nativeSource: { ...event.nativeSource, canonicalPayload: prpEvent } };
+  };
+  const nativeTaskRun = async (title: string) => {
     const runId = await makeRun();
-    const [issue] = await db.insert(issues).values({ companyId, title: "Progress task" }).returning();
+    const [issue] = await db.insert(issues).values({ companyId, title }).returning();
     await db.update(heartbeatRuns).set({ nativeIssueId: issue!.id, runtimeMode: "native" }).where(eq(heartbeatRuns.id, runId));
-    const first = await sentStatements(db.$client, () => appendHeartbeatRunEvent(db, nativeEvent(runId, 1, "item.completed")));
-    // BEGIN, lock, duplicate probe, the wake's transaction id, the append, COMMIT.
-    expect(first.statements).toHaveLength(6);
-    const wake = first.statements.findIndex(text => text.includes("pg_current_xact_id"));
-    expect(wake).toBeGreaterThan(0);
-    expect(wake).toBeLessThan(first.statements.findIndex(text => text.includes("insert into heartbeat_run_events")));
-    expect(first.result).toMatchObject({ disposition: "committed", highestContiguousSourceSeq: 1 });
-    const replay = await sentStatements(db.$client, () => appendHeartbeatRunEvent(db, nativeEvent(runId, 1, "item.completed")));
-    expect(replay.statements.some(text => text.includes("pg_current_xact_id"))).toBe(false);
-    expect(replay.result).toEqual({ row: first.result.row, disposition: "duplicate", highestContiguousSourceSeq: 1 });
-    expect(await readEvents(runId)).toEqual([first.result.row]);
+    return runId;
+  };
+
+  it("appends an event whose only wake is chat progress in one statement and wakes progress after it commits", async () => {
+    const runId = await nativeTaskRun("Progress task");
+    const wakes: string[] = [];
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.chatNativeProgress, event => { wakes.push(event); });
+    try {
+      const first = await sentStatements(db.$client, () => appendHeartbeatRunEvent(db, nativeEvent(runId, 1, "tool.execution.progressed")));
+      expect(first.statements).toHaveLength(1);
+      expect(first.statements[0]).toMatch(/^with snapshot_run as .* insert into heartbeat_run_events .* pg_notify/);
+      expect(wakes).toEqual(["settled"]);
+      expect(first.result).toMatchObject({ disposition: "committed", highestContiguousSourceSeq: 1 });
+      wakes.length = 0;
+      const replay = await sentStatements(db.$client, () => appendHeartbeatRunEvent(db, nativeEvent(runId, 1, "tool.execution.progressed")));
+      expect(wakes).toEqual([]);
+      expect(replay.result).toEqual({ row: first.result.row, disposition: "duplicate", highestContiguousSourceSeq: 1 });
+      expect(await readEvents(runId)).toEqual([first.result.row]);
+    } finally { unsubscribe(); }
+  });
+
+  it("keeps a progress-only event inside a caller's transaction on the locked path, and settles its wake only when that transaction ends", async () => {
+    const runId = await nativeTaskRun("Progress in a caller transaction");
+    const wakes: string[] = [];
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.chatNativeProgress, event => { wakes.push(event); });
+    try {
+      const committed = await sentStatements(db.$client, () => db.transaction(async tx => {
+        await appendHeartbeatRunEvent(tx as unknown as typeof db, nativeEvent(runId, 1, "tool.execution.progressed"));
+        expect(wakes).not.toContain("settled");
+      }));
+      expect(committed.statements[0]).toMatch(/^begin/i);
+      expect(committed.statements.some(text => text.startsWith("with snapshot_run as"))).toBe(false);
+      expect(wakes).toEqual(["intent", "settled"]);
+      wakes.length = 0;
+      await expect(db.transaction(async tx => {
+        await appendHeartbeatRunEvent(tx as unknown as typeof db, nativeEvent(runId, 2, "tool.execution.progressed"));
+        expect(wakes).not.toContain("settled");
+        throw new Error("caller rollback");
+      })).rejects.toThrow("caller rollback");
+      expect((await readEvents(runId)).map(row => row.sourceSeq)).toEqual([1]);
+      await reconcileDatabaseWork(db, DELIVERY_QUEUES.chatNativeProgress);
+      expect(databaseWorkPending(db, DELIVERY_QUEUES.chatNativeProgress)).toBe(false);
+    } finally { unsubscribe(); }
+  });
+
+  it("sends the progress wake to other server processes with the one statement's commit", async () => {
+    const runId = await nativeTaskRun("Cross-process progress");
+    const notifying = createDb(externalTestDatabaseUrl ?? temporary!.connectionString);
+    enableDatabaseWorkNotifications(notifying);
+    const received: string[] = [];
+    const listener = await otherDb.$client.listen(DATABASE_WORK_CHANNEL, payload => { received.push(payload); });
+    try {
+      const appended = await sentStatements(notifying.$client, () =>
+        appendHeartbeatRunEvent(notifying, nativeEvent(runId, 1, "tool.execution.completed")));
+      expect(appended.statements.filter(text => !text.includes("pg_catalog"))).toHaveLength(1);
+      await vi.waitFor(() => {
+        expect(received.map(payload => JSON.parse(payload).topic)).toEqual([DELIVERY_QUEUES.chatNativeProgress]);
+      }, { timeout: 5_000 });
+      await appendHeartbeatRunEvent(notifying, nativeEvent(runId, 1, "tool.execution.completed"));
+      await new Promise(resolve => setTimeout(resolve, 200));
+      expect(received).toHaveLength(1);
+    } finally {
+      await listener.unlisten();
+      await notifying.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("registers a response wake with chat progress before its write and only when the event is new", async () => {
+    const runId = await nativeTaskRun("Response task");
+    const wakes: string[] = [];
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.chatNativeProgress, event => { wakes.push(event); });
+    try {
+      const first = await sentStatements(db.$client, () => appendHeartbeatRunEvent(db, finalMessage(runId, 1)));
+      expect(first.statements).toHaveLength(4);
+      expect(first.statements[0]).toMatch(/^begin/i);
+      expect(first.statements[1]).toMatch(/^with "snapshot_run" as .*pg_current_xact_id\(\).* for no key update.*"replay_found"/);
+      expect(first.statements[2]).toMatch(/insert into heartbeat_run_events/);
+      expect(first.statements[3]).toMatch(/^commit/i);
+      expect(wakes).toEqual(["intent", "settled"]);
+      wakes.length = 0;
+      const replay = await sentStatements(db.$client, () => appendHeartbeatRunEvent(db, finalMessage(runId, 1)));
+      expect(wakes).toEqual([]);
+      expect(replay.statements).toHaveLength(4);
+      expect(replay.result).toEqual({ row: first.result.row, disposition: "duplicate", highestContiguousSourceSeq: 1 });
+    } finally { unsubscribe(); }
+  });
+
+  it("keeps the transaction for the last events of a turn and a run, and one statement for progress-only events", async () => {
+    const runId = await nativeTaskRun("Last events");
+    const events = [
+      ["tool.execution.started", nativeEvent(runId, 1, "tool.execution.started")],
+      ["tool.execution.progressed", nativeEvent(runId, 2, "tool.execution.progressed")],
+      ["tool.execution.completed", nativeEvent(runId, 3, "tool.execution.completed")],
+      ["item.completed (not a final message)", nativeEvent(runId, 4, "item.completed")],
+      ["item.completed (final message)", finalMessage(runId, 5)],
+      ["run.result.accepted", nativeEvent(runId, 6, "run.result.accepted")],
+      ["turn.completed", nativeEvent(runId, 7, "turn.completed")],
+      ["turn.failed", nativeEvent(runId, 8, "turn.failed")],
+      ["turn.cancelled", nativeEvent(runId, 9, "turn.cancelled")],
+      ["turn.interrupted", nativeEvent(runId, 10, "turn.interrupted")],
+    ] as const;
+    const paths: Array<[string, string]> = [];
+    for (const [name, input] of events) {
+      const { statements } = await sentStatements(db.$client, () => appendHeartbeatRunEvent(db, input));
+      paths.push([name, /^begin/i.test(statements[0] ?? "") ? "transaction" : "one statement"]);
+    }
+    expect(paths).toEqual([
+      ["tool.execution.started", "one statement"],
+      ["tool.execution.progressed", "one statement"],
+      ["tool.execution.completed", "one statement"],
+      ["item.completed (not a final message)", "one statement"],
+      ["item.completed (final message)", "transaction"],
+      ["run.result.accepted", "transaction"],
+      ["turn.completed", "transaction"],
+      ["turn.failed", "transaction"],
+      ["turn.cancelled", "transaction"],
+      ["turn.interrupted", "transaction"],
+    ]);
+  });
+
+  it("gives the wake the transaction id of the transaction that took the run lock", async () => {
+    const runId = await makeRun();
+    const [issue] = await db.insert(issues).values({ companyId, title: "Primed wake" }).returning();
+    await db.update(heartbeatRuns).set({ nativeIssueId: issue!.id, runtimeMode: "native" }).where(eq(heartbeatRuns.id, runId));
+    const topic = DELIVERY_QUEUES.chatNativeProgress;
+    const options = db.$client.options as { debug?: unknown };
+    const sent: Array<{ text: string; parameters: unknown[] }> = [];
+    let ownXid: string | undefined;
+    options.debug = (_connection: number, text: string, parameters: unknown[]) => {
+      sent.push({ text: text.trim().replace(/\s+/g, " "), parameters });
+    };
+    try {
+      await expect(db.transaction(async tx => {
+        await appendHeartbeatRunEvent(tx as unknown as typeof db, nativeEvent(runId, 1, "item.completed"));
+        expect(sent.filter(statement => /^select pg_current_xact_id\(\)/.test(statement.text))).toEqual([]);
+        expect(sent.filter(statement => statement.text.includes("pg_current_xact_id()"))).toHaveLength(1);
+        const [own] = await tx.execute<{ xid: string; pid: number }>(sql`select pg_current_xact_id()::text as xid, pg_backend_pid() as pid`);
+        ownXid = own!.xid;
+        await otherDb.execute(sql`select pg_terminate_backend(${own!.pid})`);
+        await tx.execute(sql`select 1`);
+      })).rejects.toThrow();
+      expect(databaseWorkPending(db, topic)).toBe(true);
+      sent.length = 0;
+      await reconcileDatabaseWork(db, topic);
+    } finally { options.debug = undefined; }
+    const statusRead = sent.find(statement => statement.text.includes("pg_xact_status"));
+    expect(ownXid).toMatch(/^\d+$/);
+    expect(statusRead?.parameters).toEqual([ownXid]);
+    expect(databaseWorkPending(db, topic)).toBe(false);
+    expect(await readEvents(runId)).toEqual([]);
+  });
+
+  it("primes nothing when the lock read fails, so the transaction is not left uncertain", async () => {
+    const runId = await makeRun();
+    const [issue] = await db.insert(issues).values({ companyId, title: "Failed lock read" }).returning();
+    await db.update(heartbeatRuns).set({ nativeIssueId: issue!.id, runtimeMode: "native" }).where(eq(heartbeatRuns.id, runId));
+    let release!: () => void, locked!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const lockedRun = new Promise<void>(resolve => { locked = resolve; });
+    const holder = otherDb.transaction(async tx => {
+      await tx.execute(sql`select id from heartbeat_runs where id = ${runId} for update`);
+      locked();
+      await released;
+    });
+    void holder.catch(() => undefined);
+    await lockedRun;
+    const wakes: string[] = [];
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.chatNativeProgress, wake => { wakes.push(wake); });
+    const options = db.$client.options as { debug?: unknown };
+    const sent: string[] = [];
+    try {
+      await expect(db.transaction(async tx => {
+        await tx.execute(sql`set local lock_timeout = '100ms'`);
+        await appendHeartbeatRunEvent(tx as unknown as typeof db, nativeEvent(runId, 1, "item.completed"));
+      })).rejects.toThrow();
+      expect(databaseWorkPending(db, DELIVERY_QUEUES.chatNativeProgress)).toBe(false);
+      await expect(db.transaction(async tx => {
+        await tx.execute(sql`set local lock_timeout = '100ms'`);
+        await expect(tx.transaction(savepoint =>
+          appendHeartbeatRunEvent(savepoint as unknown as typeof db, nativeEvent(runId, 1, "item.completed")))).rejects.toThrow();
+        options.debug = (_connection: number, text: string) => { sent.push(text.trim().replace(/\s+/g, " ")); };
+        await signalDatabaseWork(tx, "lock-read-failed");
+        options.debug = undefined;
+        throw new Error("roll back");
+      })).rejects.toThrow("roll back");
+    } finally {
+      options.debug = undefined;
+      unsubscribe();
+      release();
+      await holder;
+    }
+    expect(sent.filter(text => /^select pg_current_xact_id\(\)/.test(text))).toHaveLength(1);
+    await reconcileDatabaseWork(db, "lock-read-failed");
+    expect(databaseWorkPending(db, "lock-read-failed")).toBe(false);
+    expect(wakes).toEqual([]);
+    expect(databaseWorkPending(db, DELIVERY_QUEUES.chatNativeProgress)).toBe(false);
+    expect(await readEvents(runId)).toEqual([]);
+  });
+
+  it("finds a replay that another writer committed while the lock read waited, and registers no wake for it", async () => {
+    const runId = await makeRun();
+    const [issue] = await db.insert(issues).values({ companyId, title: "Progress race" }).returning();
+    await db.update(heartbeatRuns).set({ nativeIssueId: issue!.id, runtimeMode: "native" }).where(eq(heartbeatRuns.id, runId));
+    const event = finalMessage(runId, 1);
+    let release!: () => void, locked!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const lockedRun = new Promise<void>(resolve => { locked = resolve; });
+    const holder = otherDb.transaction(async tx => {
+      await tx.execute(sql`select id from heartbeat_runs where id = ${runId} for update`);
+      await tx.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 1, eventType: event.eventType, stream: "system",
+        level: "info", payload: event.payload, sourceInstanceId: "native-writer", sourceEventId: event.nativeSource.sourceEventId,
+        sourceSeq: 1, sourcePayloadSha256: nativeSha256(event.nativeSource.canonicalPayload), protocolSchemaVersion: 1 });
+      await tx.update(heartbeatRuns).set({ nextEventSeq: 2 }).where(eq(heartbeatRuns.id, runId));
+      locked();
+      await released;
+    });
+    void holder.catch(() => undefined);
+    await lockedRun;
+    const wakes: string[] = [];
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.chatNativeProgress, wake => { wakes.push(wake); });
+    try {
+      const appended = sentStatements(db.$client, () => appendHeartbeatRunEvent(db, event));
+      void appended.catch(() => undefined);
+      await vi.waitFor(async () => {
+        const [waiting] = await otherDb.execute<{ count: number }>(sql`select count(*)::int as count from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock' and query like '%"locked_run"%'`);
+        expect(waiting?.count).toBe(1);
+      }, { timeout: 10_000, interval: 20 });
+      release();
+      await holder;
+      const { result, statements } = await appended;
+      expect(result).toMatchObject({ disposition: "duplicate", row: { seq: 1, sourceSeq: 1 } });
+      expect(statements.some(text => /^select \* from heartbeat_run_events/.test(text))).toBe(true);
+      expect(wakes).toEqual([]);
+    } finally { unsubscribe(); }
+    expect((await readEvents(runId)).map(row => row.seq)).toEqual([1]);
+    expect((await readRun(runId)).nextEventSeq).toBe(2);
   });
 
   it("keeps one ordered row per source event when two servers append the same stream", async () => {
@@ -601,11 +872,11 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     expect(replay.highestContiguousSourceSeq).toBe(kind === "native" ? 1 : 0);
     expect((await readRun(runId)).nextEventSeq).toBe(2);
     expect(await readEvents(runId)).toEqual([committed.row]);
-    const lockReads = statements.filter(query => query.startsWith("select ") &&
-      query.includes('from "heartbeat_runs"') && query.endsWith("for no key update"));
+    const lockReads = statements.filter(query => /^(select|with) /.test(query) &&
+      query.includes('from "heartbeat_runs"') && query.includes("for no key update"));
     expect(lockReads).toHaveLength(2);
     for (const query of lockReads) {
-      expect(query).toMatch(/^select "company_id", "agent_id"(, \("native_source_cursors" ->> \$1\)::bigint as "source_cursor")? from "heartbeat_runs" /);
+      expect(query).toMatch(/select "company_id", "agent_id"(, \("native_source_cursors" ->> \$\d+\)::bigint as "source_cursor")?(, pg_current_xact_id\(\)::text as "xid")?(, "next_event_seq")? from "heartbeat_runs" /);
       expect(query).not.toMatch(/context_snapshot|runner_profile_json|result_json|stdout_excerpt/);
     }
   });
@@ -631,9 +902,11 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
       holderLocked();
       await held;
     });
+    void holder.catch(() => undefined);
     await locked;
     let secondSettled = false;
     const second = appendHeartbeatRunEvent(db, native(2)).finally(() => { secondSettled = true; });
+    void second.catch(() => undefined);
     try {
       // A controller checkpoint row references the run row by foreign key.
       // Its insert must not wait for the open append.

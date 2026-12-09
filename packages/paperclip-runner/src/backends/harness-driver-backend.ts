@@ -10,6 +10,7 @@ import type {
   NativeSessionBackend,
   NativeSessionBackendDescriptor,
   NativeSessionRecoveryOptions,
+  NativeSessionSnapshotOptions,
   OpenNativeSessionInput,
   PersistedNativeSession,
 } from "../contracts/native-session-backend.js";
@@ -125,6 +126,9 @@ export class HarnessDriverBackend implements NativeSessionBackend {
       ...(snapshot.workingDirectory === undefined
         ? {}
         : { workingDirectory: snapshot.workingDirectory }),
+      ...(snapshot.harnessStateDirectory === undefined
+        ? {}
+        : { harnessStateDirectory: snapshot.harnessStateDirectory }),
       ...(snapshot.codexUsageBaseline === undefined
         ? {}
         : { codexUsageBaseline: structuredClone(snapshot.codexUsageBaseline) }),
@@ -153,6 +157,7 @@ export class HarnessDriverBackend implements NativeSessionBackend {
       pendingRuntimeRequests: snapshot.pendingRuntimeRequests ?? [],
       goal: snapshot.goal ?? null,
       lineage: snapshot.lineage ?? [],
+      ...(snapshot.awaitingProviderTurn === true ? { awaitingProviderTurn: true } : {}),
     };
     const recoveryOptions: HarnessSessionRecoveryOptions = {
       signal: options.signal,
@@ -405,6 +410,7 @@ class HarnessNativeSession implements NativeSession {
   #terminal: PrpTerminalState | null = null;
   #explicitlyCancelled = false;
   #stopRequested = false;
+  #providerTurnWaitCancelled = false;
   #protocolIntegrityFailure: NativeSessionProtocolIntegrityError | null = null;
 
   #assertProtocolIntegrity(): void {
@@ -419,10 +425,11 @@ class HarnessNativeSession implements NativeSession {
     throw this.#protocolIntegrityFailure;
   }
 
-  async #harnessSnapshot(): Promise<PersistedHarnessSession> {
+  async #harnessSnapshot(sourceSeq?: number): Promise<PersistedHarnessSession> {
     this.#assertProtocolIntegrity();
     try {
-      const snapshot = await this.#session.snapshot();
+      const boundary = sourceSeq === undefined ? null : this.#session.boundarySnapshot?.(sourceSeq) ?? null;
+      const snapshot = boundary ?? await this.#session.snapshot();
       this.#assertProtocolIntegrity();
       return snapshot;
     } catch (error) {
@@ -527,11 +534,17 @@ class HarnessNativeSession implements NativeSession {
     this.#terminal = null;
     this.#explicitlyCancelled = false;
     this.#stopRequested = false;
+    this.#providerTurnWaitCancelled = false;
   }
 
   async release(): Promise<DurableRecoveryIdentity | false> {
     this.#assertProtocolIntegrity();
     return this.#session.release?.() ?? false;
+  }
+
+  async retireReleasedController(): Promise<{ source: DurableRecoveryIdentity; runner: { version: string; digest: string } } | null> {
+    this.#assertProtocolIntegrity();
+    return this.#session.retireReleasedController?.() ?? null;
   }
 
   async detachControllerForRestart(): Promise<void> {
@@ -616,6 +629,16 @@ class HarnessNativeSession implements NativeSession {
               : null;
           if (requestId) observedPendingInputs.delete(requestId);
         }
+        if (this.#explicitlyCancelled && event.eventType === "item.completed"
+          && event.payload.status === "provider_turn_wait_ended") {
+          this.#providerTurnWaitCancelled = true;
+          this.#terminal = {
+            schema: "paperclip.prp.terminal.v1",
+            turnTerminalState: "cancelled",
+            runTerminalState: "cancelled",
+            reportedWorkDisposition: "yielded",
+          };
+        }
         if (event.eventType === "run.terminal") {
           sawTerminal = true;
           this.#terminal = structuredClone(event.payload as PrpTerminalState);
@@ -632,7 +655,7 @@ class HarnessNativeSession implements NativeSession {
           const disposition =
             snapshot.semanticResult?.result.reportedWorkDisposition ??
             "yielded";
-          this.#terminal = {
+          if (event.payload.awaitingProviderTurn !== true) this.#terminal = {
             schema: "paperclip.prp.terminal.v1",
             turnTerminalState:
               event.eventType === "turn.completed"
@@ -873,9 +896,9 @@ class HarnessNativeSession implements NativeSession {
     };
   }
 
-  async snapshot(): Promise<PersistedNativeSession> {
+  async snapshot(options?: NativeSessionSnapshotOptions): Promise<PersistedNativeSession> {
     this.#assertProtocolIntegrity();
-    const snapshot = await this.#harnessSnapshot();
+    const snapshot = await this.#harnessSnapshot(options?.sourceSeq);
     return {
       backendKind: "runner",
       driverKind: snapshot.driverKind,
@@ -888,6 +911,9 @@ class HarnessNativeSession implements NativeSession {
       ...(snapshot.workingDirectory === undefined
         ? {}
         : { workingDirectory: snapshot.workingDirectory }),
+      ...(snapshot.harnessStateDirectory === undefined
+        ? {}
+        : { harnessStateDirectory: snapshot.harnessStateDirectory }),
       ...(snapshot.codexUsageBaseline === undefined
         ? {}
         : { codexUsageBaseline: structuredClone(snapshot.codexUsageBaseline) }),
@@ -918,6 +944,7 @@ class HarnessNativeSession implements NativeSession {
       pendingRuntimeRequests: snapshot.pendingRuntimeRequests ?? [],
       goal: snapshot.goal ?? null,
       lineage: snapshot.lineage ?? [],
+      ...(snapshot.awaitingProviderTurn === true && !this.#providerTurnWaitCancelled ? { awaitingProviderTurn: true } : {}),
     };
   }
 

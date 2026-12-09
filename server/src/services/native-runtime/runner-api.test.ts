@@ -4,9 +4,12 @@ import {
   runnerApiOperation,
   searchRunnerApi,
 } from "./runner-api-catalog.js";
+import { updateIssueSchema } from "@paperclipai/shared";
 import {
+  assertRunnerApiDispatchable,
   executeRunnerApi,
   readBoundedResponse,
+  runnerApiCallExample,
   RUNNER_API_CALL_HEADER,
   runnerApiUrl,
   validateRunnerApiCall,
@@ -270,7 +273,7 @@ describe("runner API catalog", () => {
       searchRunnerApi({ query: "GET /api/companies/{companyId}/issues" })
         .results[0].dedicatedTools,
     ).toContain("search_tasks");
-    expect(searchRunnerApi({ query: "nothing-zzzzzzzzzz" }).total).toBe(0);
+    expect(searchRunnerApi({ query: "qqqqqqqq-zzzzzzzzzz" }).total).toBe(0);
   });
   it("finds the actual instance-restart operation and explains its authority boundary", () => {
     const operation = searchRunnerApi({ query: "restart instance", limit: 1 }).results[0]!;
@@ -875,6 +878,29 @@ describe("runner API request boundary", () => {
     expect(error?.message).toContain(`Received arguments: ${Object.keys(call).sort().join(", ")}.`);
     expect(error?.message).toContain('Resend with a top-level body argument');
     expect(error?.message).toMatch(/saveResponse never carr(y|ies) request fields/);
+    // The example in the correction is a call that is sent when copied as is.
+    const example = exampleIn(error!.message);
+    expect(example.pathParams).toEqual(call.pathParams);
+    const sent = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
+    await expect(executeRunnerApi(example as RunnerApiCall, context, io(sent))).resolves.toMatchObject({ ok: true });
+    expect(sent).toHaveBeenCalledTimes(1);
+  });
+  it("gives a copyable issue update that the issue route accepts", () => {
+    const example = JSON.parse(runnerApiCallExample(runnerApiOperation("PATCH /api/issues/{id}"), { id: "issue-a" }));
+    expect(example).toEqual({ operationId: "PATCH /api/issues/{id}", pathParams: { id: "issue-a" }, body: { title: "<title>" } });
+    expect(updateIssueSchema.safeParse(example.body).success).toBe(true);
+  });
+  it("preserves pre-dispatch body guidance for issue updates", async () => {
+    const operationId = "PATCH /api/issues/{id}";
+    const pathParams = { id: "issue-a" };
+    const request = vi.fn<typeof fetch>();
+    for (const body of ['{"status":"done"}', ["status", "done"]]) {
+      await expect(executeRunnerApi({ operationId, pathParams, body }, context, io(request)))
+        .rejects.toThrow(/requires body to be a JSON object.*Pass the object directly/);
+    }
+    await expect(executeRunnerApi({ operationId, pathParams }, context, io(request)))
+      .rejects.toThrow(/requires body.*allowed fields: [^)]*\btitle\b/);
+    expect(request).not.toHaveBeenCalled();
   });
   it("still sends writes whose body is present or optional", async () => {
     const request = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
@@ -922,3 +948,14 @@ describe("runner API request boundary", () => {
     ).rejects.toThrow("transfer limit");
   });
 });
+
+/** The JSON call that follows "for example: " in a correction. */
+function exampleIn(message: string): Record<string, unknown> {
+  const start = message.indexOf("{", message.indexOf("for example: "));
+  let depth = 0;
+  for (let index = start; index < message.length; index++) {
+    if (message[index] === "{") depth++;
+    if (message[index] === "}" && --depth === 0) return JSON.parse(message.slice(start, index + 1)) as Record<string, unknown>;
+  }
+  throw new Error("no example in message");
+}
