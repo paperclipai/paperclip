@@ -1088,6 +1088,8 @@ export const updateIssueSchema = objectWithoutDefaults(
     expectedStatusVersion: z.number().int().nonnegative().optional(),
     /** Reject a policy write if the policy changed after the caller read it. */
     expectedExecutionPolicy: z.record(z.string(), z.unknown()).optional().nullable(),
+    /** Reject a stage decision unless this stage is still pending with the caller as its active participant. */
+    expectedExecutionStageId: z.string().guid().optional(),
     requestDepth: issueRequestDepthInputSchema.optional(),
     assigneeAgentId: z.string().trim().min(1).optional().nullable(),
     kvLabels: issueKvLabelsPatchSchema.optional(),

@@ -11,7 +11,7 @@ import type {
   IssueMonitorScheduledBy,
 } from "@paperclipai/shared";
 import { issueExecutionPolicySchema, issueExecutionStateSchema } from "@paperclipai/shared";
-import { unprocessable } from "../errors.js";
+import { conflict, unprocessable } from "../errors.js";
 
 type AssigneeLike = {
   assigneeAgentId?: string | null;
@@ -655,6 +655,29 @@ function canAutoSkipPendingStage(input: {
   }
   return input.stage.participants.length > 0 &&
     input.stage.participants.every((participant) => principalsEqual(participant, input.returnAssignee));
+}
+
+export function assertExpectedExecutionStageMatch(input: {
+  executionState: unknown;
+  expectedStageId: string;
+  actor: ActorLike;
+}): void {
+  const state = parseIssueExecutionState(input.executionState);
+  if (!state || state.status !== PENDING_STATUS || state.currentStageId !== input.expectedStageId) {
+    throw conflict("This review or approval stage has changed. Refresh the task to see its current state.", {
+      code: "execution_stage_changed",
+      expectedExecutionStageId: input.expectedStageId,
+      currentStageId: state?.currentStageId ?? null,
+      currentStageStatus: state?.status ?? null,
+    });
+  }
+  const actor = actorPrincipal(input.actor);
+  if (!state.currentParticipant || !principalsEqual(state.currentParticipant, actor)) {
+    throw conflict("You are no longer the active reviewer or approver for this stage.", {
+      code: "execution_stage_participant_mismatch",
+      expectedExecutionStageId: input.expectedStageId,
+    });
+  }
 }
 
 function applyIssueExecutionStageTransition(input: TransitionInput): TransitionResult {

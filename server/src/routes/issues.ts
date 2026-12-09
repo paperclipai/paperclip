@@ -428,6 +428,7 @@ import {
 } from "../services/company-search-rate-limit.js";
 import {
   applyIssueExecutionPolicyTransition,
+  assertExpectedExecutionStageMatch,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
   redactIssueMonitorExternalRef,
@@ -15499,10 +15500,21 @@ export function issueRoutes(
         deferWakeForGoal,
         hiddenAt: hiddenAtRaw,
         expectedExecutionPolicy,
+        expectedExecutionStageId,
         expectedStatusVersion,
         onBehalfOfUserId: _requestedOnBehalfOfUserId,
         ...updateFields
       } = req.body;
+      if (expectedExecutionStageId !== undefined) {
+        assertExpectedExecutionStageMatch({
+          executionState: existing.executionState,
+          expectedStageId: expectedExecutionStageId,
+          actor: {
+            agentId: actor.agentId ?? null,
+            userId: actor.actorType === "user" ? actor.actorId : null,
+          },
+        });
+      }
       if (
         (rawCommentKvLabels !== undefined || rawCommentSchemaBlocks !== undefined) &&
         !commentBody
@@ -16600,6 +16612,7 @@ export function issueRoutes(
           expectedExecutionPolicy === undefined && req.body.executionPolicy !== undefined && req.actor.type !== "board"
             ? existing.executionPolicy ?? null
             : expectedExecutionPolicy,
+        expectedExecutionStageId,
         expectedStatusVersion,
         ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
         actorAgentId: actor.agentId ?? null,
@@ -16769,6 +16782,7 @@ export function issueRoutes(
         commentWithAdapterOverrides ||
         commentWithStructuredPayload ||
         Boolean(decision) ||
+        Boolean(expectedExecutionStageId) ||
         shouldRelayStop ||
         persistReviewActivityTransactionally ||
         reviewPolicySensitiveMutationRequested;

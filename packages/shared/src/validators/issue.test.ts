@@ -18,6 +18,7 @@ import {
   respondIssueThreadInteractionSchema,
   stalledReviewDecisionSchema,
   suggestedTaskDraftSchema,
+  updateIssueRequestSchema,
   updateIssueSchema,
   upsertIssueDocumentSchema,
 } from "./issue.js";
@@ -933,5 +934,33 @@ describe("structured parity fields on canonical issue and comment validators", (
       }),
     );
     expect(jsonSchema).toMatchObject({ type: "object" });
+  });
+
+  it("validates expectedExecutionStageId as an optional GUID on updateIssueSchema and updateIssueRequestSchema", () => {
+    const stageId = "11111111-1111-4111-8111-111111111111";
+    const parsed = updateIssueSchema.parse({
+      status: "done",
+      comment: "Approved",
+      expectedExecutionStageId: stageId,
+    });
+    expect(parsed.expectedExecutionStageId).toBe(stageId);
+    expect(
+      updateIssueRequestSchema.parse({
+        status: "done",
+        comment: "Approved",
+        expectedExecutionStageId: stageId,
+      }),
+    ).toMatchObject({ expectedExecutionStageId: stageId });
+    expect(updateIssueSchema.parse({}).expectedExecutionStageId).toBeUndefined();
+    expect(
+      updateIssueSchema.safeParse({ expectedExecutionStageId: "not-a-guid" }).success,
+    ).toBe(false);
+    expect(
+      updateIssueRequestSchema.safeParse({
+        status: "todo",
+        expectedStatusVersion: 1,
+        expectedExecutionStageId: stageId,
+      }).success,
+    ).toBe(false);
   });
 });

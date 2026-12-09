@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState, stripMonitorFromExecutionPolicy } from "../services/issue-execution-policy.ts";
+import {
+  applyIssueExecutionPolicyTransition,
+  assertExpectedExecutionStageMatch,
+  normalizeIssueExecutionPolicy,
+  parseIssueExecutionState,
+  stripMonitorFromExecutionPolicy,
+} from "../services/issue-execution-policy.ts";
 import type { IssueExecutionPolicy, IssueExecutionState } from "@paperclipai/shared";
 import { buildExecutionPolicy } from "../../../ui/src/lib/issue-execution-policy.ts";
 
@@ -2320,5 +2326,54 @@ describe("review round circuit breaker", () => {
       currentParticipant: { type: "user", userId: boardUserId },
       changesRequestedCount: 1,
     });
+  });
+
+  it("validates expectedExecutionStageId against the pending stage and active participant", () => {
+    const stage1Id = "11111111-1111-4111-8111-111111111111";
+    const stage2Id = "22222222-2222-4222-8222-222222222222";
+    const pendingState = {
+      status: "pending",
+      currentStageId: stage1Id,
+      currentStageIndex: 0,
+      currentStageType: "approval",
+      currentParticipant: { type: "user", agentId: null, userId: boardUserId },
+      returnAssignee: { type: "agent", agentId: coderAgentId, userId: null },
+      reviewRequest: null,
+      completedStageIds: [],
+      lastDecisionId: null,
+      lastDecisionOutcome: null,
+    };
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: pendingState,
+        expectedStageId: stage1Id,
+        actor: { userId: boardUserId },
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: pendingState,
+        expectedStageId: stage2Id,
+        actor: { userId: boardUserId },
+      }),
+    ).toThrow(/stage has changed/i);
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: { ...pendingState, status: "completed" },
+        expectedStageId: stage1Id,
+        actor: { userId: boardUserId },
+      }),
+    ).toThrow(/stage has changed/i);
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: pendingState,
+        expectedStageId: stage1Id,
+        actor: { userId: ctoUserId },
+      }),
+    ).toThrow(/no longer the active reviewer or approver/i);
   });
 });
