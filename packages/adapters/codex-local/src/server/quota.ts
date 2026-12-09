@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { ProviderQuotaResult, QuotaWindow } from "@paperclipai/adapter-utils";
+import { buildAgentProcessEnv } from "@paperclipai/adapter-utils/server-utils";
 import {
   classifyCodexAuthRefreshFailure,
   type CodexAuthRefreshFailureClass,
@@ -477,7 +478,7 @@ class CodexRpcClient {
     // Only account-read RPCs are sent; no agent turn is started. Keep the
     // read-only sandbox and use the approval policy supported by current CLIs.
     ["-s", "read-only", "-a", "on-request", "app-server"],
-    { stdio: ["pipe", "pipe", "pipe"], env: process.env },
+    { stdio: ["pipe", "pipe", "pipe"], env: buildAgentProcessEnv({}) },
   );
 
   private nextId = 1;
