@@ -11,6 +11,7 @@ import {
   asStringArray,
   ensurePathInEnv,
   parseObject,
+  buildAgentProcessEnv,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
   ensureAdapterExecutionTargetCommandResolvable,
@@ -123,7 +124,7 @@ export async function testEnvironment(
   if (targetIsRemote && typeof env.GEMINI_CLI_TRUST_WORKSPACE !== "string") {
     env.GEMINI_CLI_TRUST_WORKSPACE = "true";
   }
-  const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
+  const runtimeEnv = ensurePathInEnv(buildAgentProcessEnv(env));
   const installCheck = await maybeRunSandboxInstallCommand({
     runId,
     target,

@@ -63,6 +63,7 @@ import {
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
   joinPromptSections,
+  buildAgentProcessEnv,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
   parseLocalProcessFilesystemScope,
@@ -1105,7 +1106,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         }
       }
       const effectiveEnv = Object.fromEntries(
-        Object.entries({ ...process.env, ...env }).filter(
+        Object.entries(buildAgentProcessEnv(env)).filter(
           (entry): entry is [string, string] => typeof entry[1] === "string",
         ),
       );
