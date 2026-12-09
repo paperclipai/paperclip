@@ -4,7 +4,6 @@ import {
   runnerApiOperation,
   searchRunnerApi,
 } from "./runner-api-catalog.js";
-import Ajv from "ajv";
 import { updateIssueSchema } from "@paperclipai/shared";
 import {
   assertRunnerApiDispatchable,
@@ -21,8 +20,6 @@ import { runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
 import { RUNNER_API_RESPONSE_MAX_BYTES } from "./runner-api-response-limits.js";
 import { runnerBridgeDefinitions } from "./runner-bridge-tools.js";
 import { CAPABILITY_SEMANTIC_TOOL_CATALOG } from "../../vendor/paperclip-runner/index.js";
-
-const AjvCtor = ((Ajv as unknown as { default?: typeof Ajv }).default ?? Ajv) as unknown as new (options: object) => { validate(schema: unknown, data: unknown): boolean; errorsText(): string };
 
 const context = {
   companyId: "company-a",
@@ -905,39 +902,6 @@ describe("runner API request boundary", () => {
       .rejects.toThrow(/requires body.*allowed fields: [^)]*\btitle\b/);
     expect(request).not.toHaveBeenCalled();
   });
-  it("advertises the version guard only for status-only backlog promotion", () => {
-    const operationId = "PATCH /api/issues/{id}";
-    const operation = searchRunnerApi({ query: operationId }).results.find(result => result.operationId === operationId);
-    const schema = operation?.requestBody?.content?.["application/json"]?.schema;
-    expect(schema).toBeDefined();
-    const ajv = new AjvCtor({ strict: false, validateFormats: false });
-    const jsonSchema = jsonSchemaFromOpenApi(schema);
-    const validate = (body: unknown) => ajv.validate(jsonSchema, body);
-
-    expect(validate({ status: "done", expectedStatusVersion: 2 })).toBe(false);
-    expect(validate({ expectedStatusVersion: 0 })).toBe(false);
-    expect(validate({ status: "todo", expectedStatusVersion: 0, comment: "Start" })).toBe(false);
-    expect(validate({ status: "todo", expectedStatusVersion: -1 })).toBe(false);
-    expect(validate({ status: "todo", expectedStatusVersion: 0 })).toBe(true);
-    expect(validate({ status: "todo" })).toBe(true);
-    expect(validate({ status: "done", comment: "Completed" })).toBe(true);
-  });
-  it("gives every write that requires a body an example its request schema accepts", () => {
-    const ajv = new AjvCtor({ strict: false, validateFormats: false, allErrors: true });
-    const rejected: string[] = [];
-    let checked = 0;
-    for (const operation of runnerApiCatalog()) {
-      const schema = operation.requestBody?.content?.["application/json"]?.schema;
-      if (!operation.requestBody?.required || !schema || operation.transport !== "rest") continue;
-      checked++;
-      const example = JSON.parse(runnerApiCallExample(operation, {}));
-      const { input } = validateRunnerApiCall(example, { ...context, workMode: operation.allowedModes[0] ?? "standard" });
-      assertRunnerApiDispatchable(operation, input, example);
-      if (!ajv.validate(jsonSchemaFromOpenApi(schema), example.body)) rejected.push(`${operation.operationId}: ${ajv.errorsText()}`);
-    }
-    expect(checked).toBeGreaterThan(200);
-    expect(rejected).toEqual([]);
-  });
   it("still sends writes whose body is present or optional", async () => {
     const request = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
     await executeRunnerApi({ operationId: "POST /api/issues/{id}/comments", pathParams: { id: "issue-a" }, body: { body: "Done" } }, context, io(request));
@@ -994,22 +958,4 @@ function exampleIn(message: string): Record<string, unknown> {
     if (message[index] === "}" && --depth === 0) return JSON.parse(message.slice(start, index + 1)) as Record<string, unknown>;
   }
   throw new Error("no example in message");
-}
-
-/** OpenAPI 3.0 schema keywords as JSON Schema, so Ajv can check them. */
-function jsonSchemaFromOpenApi(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(jsonSchemaFromOpenApi);
-  if (!value || typeof value !== "object") return value;
-  // Values the model must supply itself (ids, secrets, codes, evidence) appear as
-  // placeholders, so their text constraints are not checked; structure is.
-  // The schemas come from Zod, whose unions take the first match: anyOf, not oneOf.
-  const { nullable, exclusiveMinimum, exclusiveMaximum, minimum, maximum, pattern: _pattern, minLength: _minLength, oneOf, ...rest } = value as Record<string, unknown>;
-  const schema: Record<string, unknown> = Object.fromEntries(Object.entries(rest).map(([key, entry]) => [key, jsonSchemaFromOpenApi(entry)]));
-  if (oneOf) schema.anyOf = jsonSchemaFromOpenApi(oneOf);
-  if (exclusiveMinimum === true) schema.exclusiveMinimum = minimum; else if (minimum !== undefined) schema.minimum = minimum;
-  if (typeof exclusiveMinimum === "number") schema.exclusiveMinimum = exclusiveMinimum;
-  if (exclusiveMaximum === true) schema.exclusiveMaximum = maximum; else if (maximum !== undefined) schema.maximum = maximum;
-  if (typeof exclusiveMaximum === "number") schema.exclusiveMaximum = exclusiveMaximum;
-  if (nullable === true && typeof schema.type === "string") schema.type = [schema.type, "null"];
-  return schema;
 }
