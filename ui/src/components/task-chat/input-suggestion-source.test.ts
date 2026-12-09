@@ -22,6 +22,11 @@ const run: RunForIssue = {
   adapterType: "process", invocationSource: "assignment", startedAt: at(2).toISOString(), finishedAt: at(4).toISOString(),
   createdAt: at(1).toISOString(), usageJson: null, resultJson: null,
 };
+const older: IssueComment = {
+  ...reply, id: "older", authorType: "user", authorAgentId: null, authorUserId: "other-person",
+  createdByRunId: null, body: "Earlier request.", createdAt: at(0), updatedAt: at(0),
+};
+const covered = (...comments: IssueComment[]) => [...comments, older];
 
 describe("explicit input suggestions", () => {
   it("extracts a single top-level plain paragraph", () => {
@@ -31,7 +36,7 @@ describe("explicit input suggestions", () => {
   });
 
   it("accepts a hidden marker directly before a localized plain label", () => {
-    expect(explicitInputSuggestion(`完成。\n\n${hiddenMarker}\n\nNext reply: ${suggestion}`)).toBe(suggestion);
+    expect(explicitInputSuggestion(`Listo.\n\n${hiddenMarker}\n\nNext reply: ${suggestion}`)).toBe(suggestion);
     expect(explicitInputSuggestion(`${hiddenMarker}\r\n\r\nNext reply: Confirm the result.`)).toBe("Confirm the result.");
     expect(explicitInputSuggestion(`${hiddenMarker}\n\nSiguiente respuesta: Confirmar el resultado.`)).toBe("Confirmar el resultado.");
   });
@@ -68,6 +73,9 @@ describe("input suggestion source", () => {
     expect(findInputSuggestion(scope, [reply], [run], false)).toEqual({
       sourceId: JSON.stringify(["run", "reply"]), text: suggestion,
     });
+    expect(findInputSuggestion(scope, covered(reply), [run], true)).toEqual({
+      sourceId: JSON.stringify(["run", "reply"]), text: suggestion,
+    });
   });
 
   it.each([
@@ -80,16 +88,20 @@ describe("input suggestion source", () => {
     { metadata: { version: 1, recoveryResponsibility: "system", sections: [] } },
     { fastResponseRequestId: "receipt" }, { deletedAt: at(3) },
   ] satisfies Partial<IssueComment>[])("rejects non-ordinary or unbound attribution %#", fields => {
-    expect(findInputSuggestion(scope, [{ ...reply, ...fields }], [run], true)).toBeNull();
+    expect(findInputSuggestion(scope, covered({ ...reply, ...fields }), [run], true)).toBeNull();
   });
 
   it("never falls back to an old comment or a run with ambiguous order", () => {
-    expect(findInputSuggestion(scope, [reply], [{ ...run, status: "failed" }], true)).toBeNull();
-    expect(findInputSuggestion(scope, [reply], [{ ...run, contextIssueId: "other" }], true)).toBeNull();
-    expect(findInputSuggestion(scope, [reply], [run, { ...run, runId: "later", createdAt: at(5).toISOString() }], true)).toBeNull();
-    expect(findInputSuggestion(scope, [reply], [run, { ...run, runId: "tie" }], true)).toBeNull();
-    expect(findInputSuggestion(scope, [reply, { ...reply, id: "tie" }], [run], true)).toBeNull();
-    expect(findInputSuggestion(scope, [reply, { ...reply, id: "later", body: "No follow-up.", createdAt: at(5) }], [run], true)).toBeNull();
+    const later = { ...run, runId: "later", createdAt: at(5).toISOString(), startedAt: at(6).toISOString(), finishedAt: at(8).toISOString() };
+    const laterReply = { ...reply, id: "later-reply", createdByRunId: later.runId, createdAt: at(7) };
+    expect(findInputSuggestion(scope, covered(laterReply), [run, later], true)?.text).toBe(suggestion);
+    expect(findInputSuggestion(scope, covered(reply), [{ ...run, status: "failed" }], true)).toBeNull();
+    expect(findInputSuggestion(scope, covered(reply), [{ ...run, contextIssueId: "other" }], true)).toBeNull();
+    expect(findInputSuggestion(scope, covered(reply), [run, later], true)).toBeNull();
+    expect(findInputSuggestion(scope, covered(reply), [run, { ...run, runId: "tie" }], true)).toBeNull();
+    expect(findInputSuggestion(scope, covered(reply, { ...reply, id: "tie" }), [run], true)).toBeNull();
+    const newerReply = { ...reply, id: "newer", body: "No follow-up.", createdAt: new Date(at(3).getTime() + 30_000) };
+    expect(findInputSuggestion(scope, covered(reply, newerReply), [run], true)).toBeNull();
   });
 
   it("rejects incomplete input coverage, replies after finish, and a reply outside the two-run window", () => {
@@ -100,8 +112,10 @@ describe("input suggestion source", () => {
 
   it("rejects newer viewer input and replies that arrive after a new input during the run", () => {
     const own = { ...reply, id: "human", authorType: "user" as const, authorAgentId: null, authorUserId: scope.viewerId };
-    expect(findInputSuggestion(scope, [reply, { ...own, createdAt: at(5) }], [run], true)).toBeNull();
-    expect(findInputSuggestion(scope, [{ ...reply, createdAt: at(6) }, { ...own, createdAt: at(4) }], [run], true)).toBeNull();
+    const longRun = { ...run, finishedAt: at(7).toISOString() };
+    expect(findInputSuggestion(scope, covered({ ...reply, createdAt: at(6) }), [longRun], true)?.text).toBe(suggestion);
+    expect(findInputSuggestion(scope, covered(reply, { ...own, createdAt: at(5) }), [run], true)).toBeNull();
+    expect(findInputSuggestion(scope, covered({ ...reply, createdAt: at(6) }, { ...own, createdAt: at(4) }), [longRun], true)).toBeNull();
     expect(findInputSuggestion(scope, [reply, { ...own, createdAt: at(0) }], [run])?.text).toBe(suggestion);
   });
 
@@ -113,7 +127,8 @@ describe("input suggestion source", () => {
   });
 
   it("requires the current conversation generation when one exists", () => {
-    expect(findInputSuggestion({ ...scope, generation: 2 }, [reply], [run], true)).toBeNull();
+    expect(findInputSuggestion({ ...scope, generation: 2 }, covered(reply), [run], true)).toBeNull();
+    expect(findInputSuggestion({ ...scope, generation: 2 }, covered({ ...reply, conversationSessionGeneration: 2 }), [run], true)?.text).toBe(suggestion);
     expect(findInputSuggestion({ ...scope, generation: 2 }, [{ ...reply, conversationSessionGeneration: 2 }], [run])?.text).toBe(suggestion);
   });
 });
