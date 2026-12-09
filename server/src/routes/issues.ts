@@ -18984,6 +18984,7 @@ export function issueRoutes(
               : (req.body.sourceRunId ?? null),
         },
         {
+          authorizationActor: req.actor,
           identityContextId: req.actor.identityContextId,
           agentId: actor.agentId,
           userId: actor.actorType === "user" ? actor.actorId : null,
@@ -19175,6 +19176,7 @@ export function issueRoutes(
       );
       const { interaction, createdIssues, continuationIssue } =
         await interactionSvc.acceptInteraction(issue, interactionId, req.body, {
+          authorizationActor: req.actor,
           agentId: actor.agentId,
           runId: actor.runId,
           userId: actor.actorType === "user" ? actor.actorId : null,

@@ -265,7 +265,12 @@ failure. Accepting the card rechecks project read/write access and grant ownersh
 records consent and the interaction verdict in one transaction, and uses the
 normal durable interaction continuation to resume the task. Declining does not
 authorize the project or resume execution. A plain chat confirmation cannot grant
-this access.
+this access. Approval preserves the caller's authentication source and scoped-key
+restrictions. Failure settlement checks the accepted card and current repository
+coverage under the task lock, so approval can arrive before or after preparation
+fails. An early approval keeps its durable continuation and does not create a
+new configuration block. Repository visibility uses one indexed catalog snapshot
+per project read, consent check, or preparation check.
 
 An agent can request the same card through `request_human_input` with
 `interactionKind: "project_git_authorization"` and `payload: {projectId}`. The

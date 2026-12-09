@@ -158,7 +158,7 @@ import type { BoardEventView } from "@paperclipai/shared";
 import { emitAgentTaskCompleted } from "./agent-task-run-telemetry.js";
 import { emitPlanApprovedAfterCommit, emitChatStartedIfFirstOwnerTurn, emitInteractionCreatedAfterCommit } from "./product-telemetry.js";
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
-import { authorizationService } from "./authorization.js";
+import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { resolveDeploymentMode } from "../config-file.js";
 import {
@@ -206,6 +206,7 @@ export { extractGitHubPullRequestReferences } from "./github-pull-request-merge.
 export type { GitHubPullRequestReference } from "./github-pull-request-merge.js";
 
 type InteractionActor = {
+  authorizationActor?: AuthorizationActor;
   identityContextId?: string | null;
   agentId?: string | null;
   runId?: string | null;
@@ -3020,7 +3021,7 @@ export function issueThreadInteractionService(
         const selected = args.input.selectedOptionIds;
         if (selected?.length !== 1) throw unprocessable("Choose one GitHub connection for this project");
         const publication = await projectGitAuthorizationService(tx as unknown as Db).authorizeInteraction(
-          args.issue.companyId, interaction.payload.projectGitAuthorization.projectId, args.actor.userId, selected[0]!);
+          args.issue.companyId, interaction.payload.projectGitAuthorization.projectId, args.actor.userId, selected[0]!, args.actor.authorizationActor);
         postCommitActivityPublications.push(publication);
       }
       const selectedOptionIds =
