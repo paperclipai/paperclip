@@ -98,6 +98,7 @@ export function listAttentionExhaustedRuns(
       updatedAt: heartbeatRuns.updatedAt,
       finishedAt: heartbeatRuns.finishedAt,
       exhaustionMessage: options.compact ? sql<string | null>`null` : latestExhaustion.message,
+      exhausted: sql<boolean>`${latestExhaustion.runId} is not null`,
       failedAttemptCount: sql<number>`count(*) over (partition by ${resolvedIssueText}, ${heartbeatRuns.agentId})`.mapWith(Number),
     })
     .from(heartbeatRuns)

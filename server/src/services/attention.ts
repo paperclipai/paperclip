@@ -2136,6 +2136,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           const issue = issueId ? getExecutionIssue(issueId) : null;
           if (issueId && (!issue || ["done", "cancelled"].includes(issue.status))) continue;
           const providerLimit = scheduledLimit ?? ("providerRetryAt" in run && issueId && run.providerLimited
+            && (run.exhausted || run.providerRetryAt != null)
             ? providerLimitForHold({ runId: run.id, agentId: run.agentId, agentName: run.agentName, account: run.account, taskId: issueId },
               { providerLimitResetAt: run.providerRetryAt }, "") : undefined);
           const dedupKey = `run:${run.id}`;
