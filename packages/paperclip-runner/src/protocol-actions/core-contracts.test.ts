@@ -38,6 +38,13 @@ describe("core Paperclip protocol action contracts", () => {
     expect(valid(schema, { ...questions, payload: { version: 1 } })).toBe(false);
   });
 
+  it("rejects a caller-selected resolver policy on task questions", () => {
+    const action = PAPERCLIP_CORE_PROTOCOL_ACTIONS.find(action => action.id === "request_human_input")!;
+    const { idempotencyKey: _key, ...scenarioQuestion } = requestHumanInputExamples.questions;
+    expect(valid(action.live!.descriptor.inputSchema, { ...requestHumanInputExamples.questions, resolverPolicy: "human_only" })).toBe(false);
+    expect(valid(action.scenario!.descriptor.inputSchema, { ...scenarioQuestion, resolverPolicy: "human_only" })).toBe(false);
+  });
+
   it("accepts the payload version forms models naturally send, because Paperclip stores version 1 itself", () => {
     // Recorded opencode/deepseek runs sent payload.version as the string "1" (or
     // omitted it after the rejection) and every call failed with

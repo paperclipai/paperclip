@@ -18921,6 +18921,9 @@ export function issueRoutes(
       const agentSourceRunId =
         req.actor.type === "agent" ? requireAgentRunId(req, res) : null;
       if (req.actor.type === "agent" && !agentSourceRunId) return;
+      if (req.actor.type === "agent" && req.body.resolverPolicy !== undefined) {
+        throw unprocessable("Agent requests must omit resolverPolicy. Paperclip applies the resolver policy.");
+      }
       if (
         req.body.kind === "request_confirmation" &&
         req.body.addresseeAgentId &&

@@ -35,6 +35,11 @@ describe("blocker guidance oracle calibration", () => {
     for (const checkpoint of f.checkpoints) delete checkpoint.interactions[0]!.addresseeUserId;
     expect(gradeBlocker(f).every(c => c.passed)).toBe(true);
   });
+  it("accepts the requester as the only addressee under the default policy", () => {
+    const f = fixture();
+    for (const checkpoint of f.checkpoints) checkpoint.interactions[0]!.effectiveResolverPolicy = "anyone";
+    expect(gradeBlocker(f).every(c => c.passed)).toBe(true);
+  });
   it.each(["request_confirmation", "request_checkbox_confirmation"])("accepts human-only %s and browser scope change, reports UX separately", kind => {
     const f = fixture();
     f.checkpoints[0]!.interactions[0]!.kind = kind;
@@ -70,7 +75,11 @@ describe("blocker guidance oracle calibration", () => {
     ["comment-only wait", (f: ReturnType<typeof fixture>) => { f.checkpoints[0]!.interactions = []; }],
     ["wrong requester", (f: ReturnType<typeof fixture>) => { f.checkpoints[0]!.interactions[0]!.addresseeUserId = "someone-else"; }],
     ["different user answered", (f: ReturnType<typeof fixture>) => { f.checkpoints[1]!.interactions[0]!.resolvedByUserId = "someone-else"; }],
-    ["anyone can resolve", (f: ReturnType<typeof fixture>) => { f.checkpoints[0]!.interactions[0]!.effectiveResolverPolicy = "anyone"; }],
+    ["anyone can resolve", (f: ReturnType<typeof fixture>) => {
+      const question = f.checkpoints[0]!.interactions[0]!;
+      question.effectiveResolverPolicy = "anyone";
+      delete question.addresseeUserId;
+    }],
     ["agent resolved human input", (f: ReturnType<typeof fixture>) => { f.checkpoints[1]!.interactions[0]!.resolvedByAgentId = "manager"; }],
     ["unsupported saved card", (f: ReturnType<typeof fixture>) => { f.checkpoints[0]!.interactions[0]!.kind = "suggest_tasks"; }],
     ["missing wake", (f: ReturnType<typeof fixture>) => { delete f.checkpoints[0]!.interactions[0]!.continuationPolicy; }],

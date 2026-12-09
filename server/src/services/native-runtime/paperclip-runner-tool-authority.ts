@@ -3705,6 +3705,9 @@ export class PaperclipRunnerToolAuthority {
       issue: typeof issues.$inferSelect;
       actor: typeof agents.$inferSelect;
     }, requireAcceptedReplay = false) => {
+        if (Object.hasOwn(input, "resolverPolicy")) {
+          throw unprocessable("Omit resolverPolicy from request_human_input. Paperclip applies the resolver policy.");
+        }
         const suppliedPayload = record(input.payload);
         const targetRevisionId = nullableProviderId(input.targetRevisionId);
         const suppliedTarget = record(suppliedPayload.target);
@@ -3753,7 +3756,6 @@ export class PaperclipRunnerToolAuthority {
           sourceRunId: this.binding.runId,
           title: requiredString(input.title),
           summary: prompt,
-          ...(input.resolverPolicy === undefined ? {} : { resolverPolicy: input.resolverPolicy }),
           continuationPolicy: requiredString(input.continuationPolicy),
           payload: {
             ...normalizedPayload,

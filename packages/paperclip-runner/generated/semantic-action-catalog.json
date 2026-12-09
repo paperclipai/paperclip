@@ -883,10 +883,6 @@
           "minLength": 1,
           "type": "string"
         },
-        "resolverPolicy": {
-          "const": "human_only",
-          "description": "Optionally require an authenticated human response."
-        },
         "targetRevisionId": {
           "description": "Optional bound document revision.",
           "maxLength": 240,

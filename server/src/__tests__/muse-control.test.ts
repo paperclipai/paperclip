@@ -711,7 +711,7 @@ describe("personal Muse control plane",()=>{
       expect(assertBridgeAuthority).not.toHaveBeenCalled();
     }finally{release();await Promise.allSettled([holder,native]);await f.detach();}
   });
-  it("lets the native Muse profile save the human request required to report a blocker", async () => {
+  it("lets the native Muse profile save a question and wait for its answer", async () => {
     const f = await active(await oauthFixture(true));
     await ensureHumanRoleDefaultGrants(db, { companyId: f.company.id, principalId: f.operatorId, membershipRole: "owner", grantedByUserId: f.operatorId });
     try {
@@ -732,11 +732,14 @@ describe("personal Muse control plane",()=>{
       expect(names).not.toContain("prepare_repository");
       const call = { tool: "request_human_input", callId: randomUUID(), arguments: { idempotencyKey: "release-path",
         interactionKind: "questions", title: "Choose release path", prompt: "Upgrade changes the deployment. Defer keeps the current version.",
-        resolverPolicy: "human_only", continuationPolicy: "wake_assignee", payload: { questionSet: { schema: "paperclip.question_set.v1",
+        continuationPolicy: "wake_assignee", payload: { questionSet: { schema: "paperclip.question_set.v1",
           questions: [{ id: "path", prompt: "Which release path should I use?", answerMode: "single_select", required: true,
             options: [{ id: "upgrade", label: "Upgrade" }, { id: "defer", label: "Defer" }] }] } } } };
       const saved = await authority.execute(call) as { interaction: { id: string } };
-      await expect(nativeCompletionFeedback(db, f.runId, { ...result, evidence: [{ ref: `interaction:${saved.interaction.id}` }] }))
+      const { blocker: _blocker, ...wait } = result;
+      await expect(nativeCompletionFeedback(db, f.runId, { ...wait, reportedWorkDisposition: "yielded",
+        continuation: { kind: "response_wake", idempotencyKey: "wait-release-path", summary: "Wait for the release path." },
+        evidence: [{ ref: `interaction:${saved.interaction.id}` }] }))
         .resolves.toContain(`Pending request: ${saved.interaction.id}`);
       await expect(authority.execute({ ...call, callId: randomUUID() })).resolves.toMatchObject({ interaction: { id: saved.interaction.id } });
     } finally { await f.detach(); }
