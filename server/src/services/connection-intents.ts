@@ -427,7 +427,7 @@ export function connectionIntentService(db: Db) {
       });
       return usable(matching.find((connection) => connection.id === selection.grant?.connectionId));
     }
-    const installed = matching.filter((connection) => installedIds.has(connection.id));
+    const installed = matching.filter((connection) => installedIds.has(connection.id) && !connection.firstSignInPending);
     const grantsByConnection = await Promise.all(installed.map(async (connection) => ({
       connection,
       grants: input.discovery ? input.discovery.grantsByConnection.get(connection.id) ?? []

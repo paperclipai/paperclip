@@ -47,6 +47,23 @@ describe("heartbeat task markdown rendering", () => {
     }
     expect(buildPaperclipTaskMarkdown({ issue })).not.toContain("Onboarding conversation:");
   });
+  it("hands public evidence only to the goals interview and keeps task guidance on later turns", () => {
+    const input = { issue: { ...issue, conversationAgentId: "agent" }, onboardingChat: true,
+      responsibilitiesEnabled: false, interviewLookup: { sources: "https://example.test/team", name: "Ada", domain: "example.test" } };
+    const interview = buildPaperclipTaskMarkdown({ ...input, onboardingStartingPoint: "interview" });
+    expect(interview).toContain("https://example.test/team");
+    expect(interview).toContain("Is that you?");
+    expect(interview).toContain("Slack, Gmail, GitHub and Notion");
+    expect(interview).toContain("observable definition of done");
+    expect(interview).toContain('interactionKind: "suggest_tasks"');
+    const resumed = buildPaperclipTaskMarkdown({ ...input, includeDescription: false });
+    expect(resumed).toContain("continue from the answers already given");
+    for (const choice of ["do_task", "show_capabilities"]) {
+      const other = buildPaperclipTaskMarkdown({ ...input, onboardingStartingPoint: choice });
+      expect(other).not.toContain("https://example.test/team");
+      expect(other).not.toContain("Is that you?");
+    }
+  });
   it.each([true, false])("keeps native task clarification in the current task on full and resumed assignments (description=%s)", (includeDescription) => {
     const markdown = buildPaperclipTaskMarkdown({
       issue: { ...issue, description: "Write a blog post about our launch." },

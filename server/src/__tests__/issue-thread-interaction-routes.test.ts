@@ -166,10 +166,14 @@ vi.mock("../services/task-watchdog-scope.js", () => ({
   taskWatchdogScopeAllowsIssueMutation: vi.fn(async (_db, scope) => scope),
 }));
 
-vi.mock("../services/trust-preset-resolver.js", () => ({
-  LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH: 100,
-  resolveCoreTrustPreset: mockResolveCoreTrustPreset,
-}));
+vi.mock("../services/trust-preset-resolver.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/trust-preset-resolver.js")>();
+  return {
+    ...actual,
+    LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH: 100,
+    resolveCoreTrustPreset: mockResolveCoreTrustPreset,
+  };
+});
 
 function registerModuleMocks() {
   vi.doMock("../services/conversation-decision-receipts.js", () => ({
