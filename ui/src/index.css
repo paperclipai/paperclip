@@ -6108,10 +6108,14 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
   --slack-connecting-dot-size: calc(var(--spacing) * 1.5);
   --slack-connecting-glow-width: calc(var(--spacing) * 64);
   --slack-connecting-glow-height: calc(var(--spacing) * 32);
+  --slack-connecting-pill-radius: 9999px;
   --slack-connecting-ring-duration: 2.4s;
+  --slack-connecting-ring-delay: calc(var(--slack-connecting-ring-duration) * 0.5);
   --slack-connecting-beam-duration: 1.8s;
   --slack-connecting-dot-duration: 1.4s;
+  --slack-connecting-dot-delay-step: 0.22s;
   --slack-connecting-ellipsis-duration: 1.5s;
+  --slack-connecting-ellipsis-delay-step: 0.25s;
   --slack-connecting-sheen-duration: 2.6s;
   --slack-connecting-glow-duration: 2.8s;
   --slack-connecting-accent: color-mix(in oklab, var(--foreground) 26%, transparent);
@@ -6169,7 +6173,7 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
   height: var(--slack-connecting-glow-height);
   transform: translateX(-50%);
   background: radial-gradient(ellipse at top, var(--slack-connecting-glow) 0%, transparent 72%);
-  animation: slack-connecting-glow-pulse var(--slack-connecting-glow-duration) ease-in-out infinite;
+  animation: slack-connecting-glow-pulse var(--slack-connecting-glow-duration) var(--motion-ease-standard) infinite;
 }
 .slack-connecting-ring {
   pointer-events: none;
@@ -6180,7 +6184,7 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
   animation: slack-connecting-ring var(--slack-connecting-ring-duration) var(--motion-ease-out-expo) infinite;
 }
 .slack-connecting-ring-delayed {
-  animation-delay: calc(var(--slack-connecting-ring-duration) * 0.5);
+  animation-delay: var(--slack-connecting-ring-delay);
 }
 .slack-connecting-track {
   position: relative;
@@ -6206,32 +6210,32 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
   height: 2px;
   transform: translateY(-50%);
   overflow: hidden;
-  border-radius: 999px;
+  border-radius: var(--slack-connecting-pill-radius);
 }
 .slack-connecting-beam::after {
   content: "";
   display: block;
   width: 45%;
   height: 100%;
-  border-radius: 999px;
+  border-radius: var(--slack-connecting-pill-radius);
   background: linear-gradient(90deg, transparent, var(--foreground), transparent);
   animation: slack-connecting-beam var(--slack-connecting-beam-duration) var(--motion-ease-standard) infinite;
 }
 .slack-connecting-dot {
   width: var(--slack-connecting-dot-size);
   height: var(--slack-connecting-dot-size);
-  border-radius: 999px;
+  border-radius: var(--slack-connecting-pill-radius);
   background: var(--foreground);
   box-shadow: 0 0 0 2px var(--card);
-  animation: slack-connecting-dot var(--slack-connecting-dot-duration) ease-in-out infinite;
+  animation: slack-connecting-dot var(--slack-connecting-dot-duration) var(--motion-ease-standard) infinite;
 }
-.slack-connecting-dot-2 { animation-delay: 0.22s; }
-.slack-connecting-dot-3 { animation-delay: 0.44s; }
+.slack-connecting-dot-2 { animation-delay: var(--slack-connecting-dot-delay-step); }
+.slack-connecting-dot-3 { animation-delay: calc(var(--slack-connecting-dot-delay-step) * 2); }
 .slack-connecting-ellipsis-dot {
-  animation: slack-connecting-ellipsis var(--slack-connecting-ellipsis-duration) ease-in-out infinite;
+  animation: slack-connecting-ellipsis var(--slack-connecting-ellipsis-duration) var(--motion-ease-standard) infinite;
 }
-.slack-connecting-ellipsis-dot-2 { animation-delay: 0.25s; }
-.slack-connecting-ellipsis-dot-3 { animation-delay: 0.5s; }
+.slack-connecting-ellipsis-dot-2 { animation-delay: var(--slack-connecting-ellipsis-delay-step); }
+.slack-connecting-ellipsis-dot-3 { animation-delay: calc(var(--slack-connecting-ellipsis-delay-step) * 2); }
 @media (prefers-reduced-motion: reduce) {
   .slack-connecting-sheen::after,
   .slack-connecting-glow,
