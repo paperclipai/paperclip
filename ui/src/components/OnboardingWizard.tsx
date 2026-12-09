@@ -246,6 +246,7 @@ const ADVANCED_ONBOARDING_ADAPTER_TYPES = new Set([
 const ONBOARDING_ADAPTER_TYPES = new Set([
   "claude_local",
   "codex_local",
+  "grok_local",
   ...ADVANCED_ONBOARDING_ADAPTER_TYPES,
   "antigravity_runtime",
 ]);
