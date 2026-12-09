@@ -282,6 +282,25 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
       .toMatchObject({ status: "blocked", billingCode: "REST-PARITY" });
   });
 
+  it("promotes a prepared backlog task and completes it through the Runner API", async () => {
+    const fixture = await server.fixture({ disableWakeOnDemand: true });
+    const [prepared] = await server.db.update(issues).set({ status: "backlog" })
+      .where(eq(issues.id, fixture.blockerId)).returning({ statusVersion: issues.statusVersion });
+    const operationId = "PATCH /api/issues/{id}";
+    const update = (callId: string, body: Record<string, unknown>) => fixture.authority.execute({
+      tool: "call_api", callId, arguments: { operationId, pathParams: { id: fixture.blockerId }, body },
+    });
+
+    expect(await update("guarded-promotion", { status: "todo", expectedStatusVersion: prepared!.statusVersion }))
+      .toMatchObject({ ok: true, status: 200, data: { status: "todo", statusVersion: prepared!.statusVersion + 1 } });
+    expect(await update("invalid-completion", { status: "done", expectedStatusVersion: prepared!.statusVersion + 1 }))
+      .toMatchObject({ ok: false, status: 422, data: { error: "expectedStatusVersion requires a status-only backlog-to-todo promotion" } });
+    expect(await update("ordinary-completion", { status: "done" }))
+      .toMatchObject({ ok: true, status: 200, data: { status: "done" } });
+    expect((await fixture.snapshot()).issues.find(row => row.id === fixture.blockerId))
+      .toMatchObject({ status: "done", statusVersion: prepared!.statusVersion + 2 });
+  });
+
   it.each(["company owner", "unrelated parent", "no fallback"])(
     "keeps the authenticated native run responsible user over %s", async fallback => {
       const fixture = await server.fixture({ connectionScenario: "fresh", disableWakeOnDemand: true });

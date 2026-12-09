@@ -1,6 +1,6 @@
 import { ProjectGitConnectionChoice } from "./ProjectGitConnectionChoice";
 import { LegacyProjectRepository } from "./LegacyProjectRepository";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Project, ProjectRepository } from "@paperclipai/shared";
 import { projectsApi } from "@/api/projects";
@@ -26,8 +26,10 @@ export function ProjectRepositories({ project }: { project: Project }) {
     queryFn: () => projectsApi.gitAuthorization(project.id), enabled: needsBackgroundAccess });
   const authorizationView = useQueryView(authorization);
   const authorizationReady = authorizationView.data !== undefined && authorizationView.kind !== "error";
+  const authorizedRepositoryIds = authorizationView.data?.authorizedRepositoryIds;
+  const authorizedRepositories = useMemo(() => new Set(authorizedRepositoryIds), [authorizedRepositoryIds]);
   const savedGrantCoversRepositories = Boolean(authorizationView.data?.grantId) && (draft ?? saved)
-    .filter(repo => repo.private).every(repo => authorizationView.data?.authorizedRepositoryIds?.includes(repo.id));
+    .every(repo => !repo.private || authorizedRepositories.has(repo.id));
   const needsGitConsent = needsBackgroundAccess && authorizationReady && !savedGrantCoversRepositories;
   const [connecting, setConnecting] = useState(false);
   const save = useMutation({

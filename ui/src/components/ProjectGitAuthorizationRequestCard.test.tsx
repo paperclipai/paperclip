@@ -26,7 +26,9 @@ async function render(content: React.ReactNode) {
   const container = document.createElement("div"); document.body.appendChild(container); const root = createRoot(container);
   await act(async () => { root.render(<QueryClientProvider client={client}><ThemeProvider>{content}</ThemeProvider></QueryClientProvider>); });
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-  return { client, container, async cleanup() { await act(async () => root.unmount()); container.remove(); } };
+  return { client, container,
+    async rerender(content: React.ReactNode) { await act(async () => { root.render(<QueryClientProvider client={client}><ThemeProvider>{content}</ThemeProvider></QueryClientProvider>); }); },
+    async cleanup() { await act(async () => root.unmount()); container.remove(); } };
 }
 afterEach(() => { clients.forEach(client => client.clear()); clients.length = 0; vi.clearAllMocks(); });
 beforeEach(() => { vi.mocked(projectsApi.gitAuthorization).mockImplementation(async () => ({ grantId: null,
@@ -64,6 +66,65 @@ describe("contextual project GitHub consent", () => {
     const view = await render(<ProjectGitConnectionChoice companyId="company" value="" onChange={vi.fn()} repositoryIds={["1", "2"]} />);
     try { await waitForGrant(view.container, "both"); expect([...view.container.querySelectorAll("option")].map(option => option.value)).toEqual(["", "both"]); }
     finally { await view.cleanup(); }
+  });
+  it("indexes large repository catalogs once across account selection changes", async () => {
+    const connectionCount = 8, repositoriesPerConnection = 1_000;
+    const maximumVisits = connectionCount * repositoriesPerConnection * 2;
+    let visits = 0;
+    const options = Array.from({ length: connectionCount }, (_, connection) => ({
+      grantId: `grant-${connection}`, login: `account-${connection}`, connectionName: "GitHub",
+      repositoryIds: new Proxy(Array.from({ length: repositoriesPerConnection }, (_, index) => String(index)), {
+        get(target, property, receiver) {
+          if (typeof property === "string" && /^\d+$/.test(property) && ++visits > maximumVisits) {
+            throw new Error("Repository coverage exceeded a linear catalog scan");
+          }
+          return Reflect.get(target, property, receiver);
+        },
+      }),
+    }));
+    vi.mocked(projectsApi.gitAuthorizationOptions).mockResolvedValue(options);
+    const repositoryIds = Array.from({ length: 500 }, (_, index) => String(index + 500));
+    const change = vi.fn();
+    const choice = (value: string) => <ProjectGitConnectionChoice companyId="company" value={value} onChange={change} repositoryIds={repositoryIds} />;
+    const view = await render(choice(""));
+    try {
+      await waitForGrant(view.container, "grant-0");
+      expect(view.container.querySelectorAll("option")).toHaveLength(connectionCount + 1);
+      expect(visits).toBeGreaterThan(0);
+      expect(visits).toBeLessThanOrEqual(maximumVisits);
+      const beforeSelectionChange = visits;
+      await view.rerender(choice("grant-1"));
+      expect(view.container.querySelector("select")?.value).toBe("grant-1");
+      expect(visits).toBe(beforeSelectionChange);
+    } finally { await view.cleanup(); }
+  });
+  it("indexes saved coverage once for a large project repository catalog", async () => {
+    let visits = 0;
+    const authorizedRepositoryIds = new Proxy(Array.from({ length: 1_000 }, (_, index) => String(index)), {
+      get(target, property, receiver) {
+        if (typeof property === "string" && /^\d+$/.test(property) && ++visits > 2_000) {
+          throw new Error("Saved coverage exceeded a linear catalog scan");
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    vi.mocked(projectsApi.gitAuthorization).mockResolvedValue({ grantId: "saved", authorizedByUserId: "editor", authorizedRepositoryIds, options: [] });
+    const project = { id: "project", companyId: "company", urlKey: "project", workspaceProvider: { requiresGitAuthorization: true },
+      workspaces: Array.from({ length: 500 }, (_, index) => ({ id: `source-${index}`, name: `Repository ${index}`,
+        repoUrl: `https://github.com/team/repository-${index}`, metadata: { githubRepositoryId: String(index + 500), githubRepositoryPrivate: true } })),
+    } as unknown as Project;
+    const view = await render(<ProjectRepositories project={project} />);
+    try {
+      await vi.waitFor(async () => {
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+        expect(view.client.getQueryState(["project-git-authorization", "company", "project"])?.status).toBe("success");
+        expect(visits).toBeGreaterThan(0);
+      });
+      expect(visits).toBeLessThanOrEqual(2_000);
+      const beforeRename = visits;
+      await view.rerender(<ProjectRepositories project={{ ...project, name: "Renamed" }} />);
+      expect(visits).toBe(beforeRename);
+    } finally { await view.cleanup(); }
   });
   it("keeps cached connections usable when a background refresh is temporarily unavailable", async () => {
     vi.mocked(projectsApi.gitAuthorizationOptions).mockResolvedValue([{ grantId: "grant", login: "octo", connectionName: "GitHub", repositoryIds: ["1"] }]);

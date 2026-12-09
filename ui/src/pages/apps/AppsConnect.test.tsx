@@ -137,24 +137,27 @@ describe("AppsConnect Antigravity routing and branding", () => {
     });
   });
 
-  it("renders Connect Antigravity with the Antigravity logo and hosted sign-in prompt for source=antigravity", async () => {
+  it("renders Antigravity on the shared model connect page with its sign-in inside the card", async () => {
+    vi.mocked(toolsApi.listGallery).mockResolvedValueOnce({
+      apps: [getConnectableAppDefinition("antigravity")!],
+      capabilities: { canCreateOrganizationGrant: true, canSetCompanyInstall: true },
+    } as never);
     mocks.searchParams = new URLSearchParams({ source: "antigravity" });
     renderAppsConnect();
 
     await vi.waitFor(() => {
-      expect(host.querySelector("h2")?.textContent).toBe("Connect Antigravity");
+      expect(host.querySelector("h1")?.textContent).toBe("Connect Antigravity");
     });
     await vi.waitFor(() => {
       expect(host.querySelector('input[aria-label="Antigravity authorization code or callback URL"]')).not.toBeNull();
     });
+    const buttons = () => Array.from(host.querySelectorAll("button")).map((button) => button.textContent?.trim());
     expect(host.querySelector('img[src="/brands/apps/antigravity.svg"]')).not.toBeNull();
-    expect(host.textContent).toContain("Sign in to Antigravity");
+    expect(host.textContent).toContain("Connection name");
+    expect(buttons()).toContain("Sign in");
+    expect(buttons()).not.toContain("Sign in to Antigravity");
+    expect(buttons()).not.toContain("Back");
     expect(host.textContent).not.toContain("Connect Google");
-    const primarySignIn = Array.from(host.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "Sign in to Antigravity",
-    ) as HTMLButtonElement | undefined;
-    expect(primarySignIn).toBeDefined();
-    expect(primarySignIn!.disabled).toBe(false);
   });
 
   it("omits the agent instructions editor on the connection setup page for apps with an instruction template", async () => {
