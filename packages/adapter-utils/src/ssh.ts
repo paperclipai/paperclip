@@ -22,7 +22,8 @@ import type { RunProcessResult } from "./server-utils.js";
 import type { DirectorySnapshot } from "./workspace-restore-merge.js";
 
 import { throwIfRepositoryUnavailable, withRepositoryNotices, withServerGit, withServerRepositoriesHeld } from "./server-git.js";
-import { captureDirectorySnapshot, disposeDirectorySnapshot, mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
+import { captureDirectorySnapshot, disposeDirectorySnapshot, mergeDirectoryWithBaseline, selectDirectorySnapshot } from "./workspace-restore-merge.js";
+import { isRelativePathOrDescendant } from "./exclude-patterns.js";
 import {
   createRuntimeProgressReporter,
   type RuntimeProgressDirection,
@@ -480,7 +481,82 @@ export async function createSshAuthArgs(
 
 function tarExcludeArgs(exclude: string[] | undefined): string[] {
   const combined = ["._*", ...(exclude ?? [])];
-  return combined.flatMap((entry) => ["--exclude", entry]);
+  return combined.flatMap((entry) => ["--exclude", entry.startsWith("/") ? `.${entry}` : entry]);
+}
+
+const SSH_SKIPPED_BUILD_DIR_NAMES = ["node_modules", "vendor", "dist", "build", "out", "coverage", ".next", ".turbo", ".cache",
+  "target", ".devenv", ".direnv"] as const;
+const SSH_SKIPPED_PATHS_MAX_BYTES = 64 * 1024;
+const SSH_SKIP_SCAN_REPO_MARKER = "\u0001paperclip-repo";
+const SSH_SKIP_SCAN_DIR_MARKER = "\u0001paperclip-dir";
+
+function buildSkippedPathScanScript(dir: string): string {
+  const names = SSH_SKIPPED_BUILD_DIR_NAMES.map((name) => `-name ${shellQuote(name)}`).join(" -o ");
+  const listIgnored = `r=\${1%/.git}; printf '\\001paperclip-repo\\000%s\\000' "$r"; ` +
+    "git -C \"$r\" ls-files -z --others --ignored --exclude-standard --directory 2>/dev/null; :";
+  return [
+    `cd -- ${shellQuote(dir)} || exit 1`,
+    `find . \\( -path ./.paperclip-runtime -o -path ./${PROJECT_REPOSITORIES_DIR} \\) -prune -o \\( ${names} \\) -prune -o -name .git -prune -print0 | ` +
+      `xargs -0 -r -n1 sh -c ${shellQuote(listIgnored)} sh`,
+    "printf '\\001paperclip-dir\\000'",
+    `find . \\( -path ./.paperclip-runtime -o -path ./${PROJECT_REPOSITORIES_DIR} \\) -prune -o -type d -exec sh -c 'test -e "$1/.git"' sh {} \\; -prune ` +
+      `-o -type d \\( ${names} \\) -print0 -prune`,
+  ].join("\n");
+}
+
+export function parseSkippedPathScan(output: string): string[] {
+  const found = new Set<string>();
+  let base: string | null = null;
+  let readRepo = false;
+  for (const token of output.split("\0")) {
+    if (readRepo) {
+      base = token;
+      readRepo = false;
+    } else if (token === SSH_SKIP_SCAN_REPO_MARKER) {
+      readRepo = true;
+    } else if (token === SSH_SKIP_SCAN_DIR_MARKER) {
+      base = ".";
+    } else if (token && base !== null) {
+      const relative = path.posix.join(base, token).replace(/\/$/, "");
+      const own = [".paperclip-runtime", PROJECT_REPOSITORIES_DIR].some((dir) => isRelativePathOrDescendant(relative, dir));
+      if (relative !== "." && !/[*?[\\\n]/.test(relative) && !own) found.add(relative);
+    }
+  }
+  const result: string[] = [];
+  let bytes = 0;
+  for (const relative of [...found].sort()) {
+    if (result.some((kept) => relative.startsWith(`${kept}/`))) continue;
+    bytes += Buffer.byteLength(relative) + 16;
+    if (bytes > SSH_SKIPPED_PATHS_MAX_BYTES) {
+      console.warn(`[paperclip] SSH workspace sync: too many build output paths to skip; syncing the rest (${found.size} found).`);
+      break;
+    }
+    result.push(relative);
+  }
+  return result;
+}
+
+export function anchoredExcludes(paths: readonly string[]): string[] {
+  return paths.map((relative) => `/${relative}`);
+}
+
+async function listSkippedBuildPaths(dir: string, run: (script: string) => Promise<string>): Promise<string[]> {
+  try {
+    return parseSkippedPathScan(await run(buildSkippedPathScanScript(dir)));
+  } catch (error) {
+    console.warn(`[paperclip] SSH workspace sync: could not list build output to skip in ${dir}: ${String(error)}`);
+    return [];
+  }
+}
+
+export function listLocalSkippedBuildPaths(localDir: string): Promise<string[]> {
+  return listSkippedBuildPaths(localDir, (script) => new Promise((resolve, reject) => {
+    execFile("sh", ["-c", script], { maxBuffer: 16 << 20 }, (error, out) => (error ? reject(error) : resolve(out)));
+  }));
+}
+
+export function listSshSkippedBuildPaths(spec: SshConnectionConfig, remoteDir: string): Promise<string[]> {
+  return listSkippedBuildPaths(remoteDir, async (script) => (await runSshCommand(spec, script, { timeoutMs: 120_000, maxBuffer: 16 << 20 })).stdout);
 }
 
 function tarSpawnEnv(): NodeJS.ProcessEnv {
@@ -495,6 +571,7 @@ function tarSpawnEnv(): NodeJS.ProcessEnv {
 // We only need approximate fidelity here (the estimate feeds a clamped percent),
 // so we support the literal names and `*`/`?` globs used in practice.
 function tarPatternToRegExp(pattern: string): RegExp {
+  if (pattern.startsWith("/")) return tarPatternToRegExp(pattern.slice(1));
   const escaped = pattern
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
     .replace(/\*/g, "[^/]*")
@@ -2048,11 +2125,13 @@ export async function prepareWorkspaceForSshExecution(input: {
   onProgress?: RuntimeProgressSink;
   workspaceFileMode?: "all";
   workspaceExclude?: string[];
-}): Promise<{ gitBacked: boolean; repositories?: string[]; excludedPaths?: string[] }> {
+}): Promise<{ gitBacked: boolean; repositories?: string[]; excludedPaths?: string[]; buildOutputExclude?: string[];
+  repositoryBuildOutputExcludes?: Record<string, string[]> }> {
   const remoteDir = input.remoteDir ?? input.spec.remoteCwd;
   const gitSnapshot = input.workspaceFileMode === "all" ? null : await readLocalGitWorkspaceSnapshot(input.localDir);
   const excludedPaths = await listProjectRepositoryStagingPaths(input.localDir);
   const excludedResult = excludedPaths.length > 0 ? { excludedPaths } : {};
+  const buildOutputExclude = input.workspaceFileMode === "all" ? [] : anchoredExcludes(await listLocalSkippedBuildPaths(input.localDir));
 
   if (gitSnapshot) {
     const repositories = await listLocalProjectRepositories(input.localDir);
@@ -2061,27 +2140,32 @@ export async function prepareWorkspaceForSshExecution(input: {
       localDir: input.localDir,
       remoteDir,
       snapshot: gitSnapshot,
-      exclude: repositories.length > 0 ? [PROJECT_REPOSITORIES_DIR] : excludedPaths,
+      exclude: [...(repositories.length > 0 ? [PROJECT_REPOSITORIES_DIR] : excludedPaths), ...buildOutputExclude],
       onProgress: input.onProgress,
       progressLabel: "workspace",
     });
     if (repositories.length > 0) {
       await excludeProjectRepositoriesOnSsh(input.spec, remoteDir);
     }
+    const repositoryBuildOutputExcludes: Record<string, string[]> = {};
     for (const relative of repositories) {
       const localDir = path.join(input.localDir, relative);
       const snapshot = await readLocalGitWorkspaceSnapshot(localDir);
       if (!snapshot) throw new Error(`Cannot read the Git state of project repository: ${relative}`);
+      const repositoryExclude = anchoredExcludes(await listLocalSkippedBuildPaths(localDir));
+      repositoryBuildOutputExcludes[relative] = repositoryExclude;
       await transportGitWorkspaceToSsh({
         spec: input.spec,
         localDir,
         remoteDir: path.posix.join(remoteDir, relative),
         snapshot,
+        exclude: repositoryExclude,
         onProgress: input.onProgress,
         progressLabel: relative,
       });
     }
-    return { gitBacked: true, ...(repositories.length > 0 ? { repositories } : {}), ...excludedResult };
+    return { gitBacked: true, ...(repositories.length > 0 ? { repositories } : {}), ...excludedResult, buildOutputExclude,
+      repositoryBuildOutputExcludes };
   }
 
   await clearRemoteDirectory({
@@ -2093,11 +2177,12 @@ export async function prepareWorkspaceForSshExecution(input: {
     spec: input.spec,
     localDir: input.localDir,
     remoteDir,
-    exclude: [".paperclip-runtime", ...excludedPaths, ...(input.workspaceFileMode === "all" ? input.workspaceExclude ?? [] : [])],
+    exclude: [".paperclip-runtime", ...excludedPaths, ...(input.workspaceFileMode === "all" ? input.workspaceExclude ?? [] : []),
+      ...buildOutputExclude],
     onProgress: input.onProgress,
     progressLabel: "workspace",
   });
-  return { gitBacked: false, ...excludedResult };
+  return { gitBacked: false, ...excludedResult, buildOutputExclude, repositoryBuildOutputExcludes: {} };
 }
 
 export async function restoreWorkspaceFromSshExecution(input: {
@@ -2109,6 +2194,7 @@ export async function restoreWorkspaceFromSshExecution(input: {
   onProgress?: RuntimeProgressSink;
   onNotice?: RuntimeProgressSink;
   repositories?: Array<{ path: string; baselineSnapshot?: DirectorySnapshot }>;
+  skipBuildOutput?: boolean;
 }): Promise<void> {
   const remoteDir = input.remoteDir ?? input.spec.remoteCwd;
   const repositories = input.repositories ?? [];
@@ -2149,6 +2235,7 @@ async function restoreRepositoriesFromSsh(
       onProgress: input.onProgress,
       onNotice: input.onNotice,
       progressLabel: repository.path,
+      skipBuildOutput: input.skipBuildOutput,
     });
   }
   await restoreWorkspaceRootFromSsh({
@@ -2161,6 +2248,7 @@ async function restoreRepositoriesFromSsh(
     onNotice: input.onNotice,
     progressLabel: "workspace",
     hasProjectRepositories: repositories.length > 0,
+    skipBuildOutput: input.skipBuildOutput,
   });
 }
 
@@ -2174,8 +2262,25 @@ async function restoreWorkspaceRootFromSsh(input: {
   onNotice?: RuntimeProgressSink;
   progressLabel: string;
   hasProjectRepositories?: boolean;
+  skipBuildOutput?: boolean;
 }): Promise<void> {
   const remoteDir = input.remoteDir;
+  if (input.baselineSnapshot && input.skipBuildOutput) {
+    const skipped = await listSshSkippedBuildPaths(input.spec, remoteDir);
+    if (skipped.length > 0) {
+      const baselineSnapshot = await selectDirectorySnapshot(input.baselineSnapshot, {
+        omit: skipped,
+        exclude: [...new Set([...input.baselineSnapshot.exclude, ...anchoredExcludes(skipped)])],
+        ignoredPaths: input.baselineSnapshot.ignoredPaths,
+      });
+      try {
+        await restoreWorkspaceRootFromSsh({ ...input, baselineSnapshot, skipBuildOutput: false });
+      } finally {
+        await disposeDirectorySnapshot(baselineSnapshot);
+      }
+      return;
+    }
+  }
   if (input.baselineSnapshot) {
     const stagingDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-sync-back-"));
     const importedRef = input.restoreGitHistory
