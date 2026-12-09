@@ -51,7 +51,13 @@ import {
 import { getRecentProjectIds } from "../../lib/recent-projects";
 import { orderItemsBySelectedAndRecent } from "../../lib/recent-selections";
 import { formatAssigneeUserLabel, formatUserLabel } from "../../lib/assignees";
-import { buildExecutionPolicy, stageParticipantValues } from "../../lib/issue-execution-policy";
+import {
+  buildExecutionPolicy,
+  getPendingExecutionStageForUser,
+  stageParticipantValues,
+  statusRequiresExecutionStageDecision,
+} from "../../lib/issue-execution-policy";
+import { ExecutionStageDecisionCard } from "../ExecutionStageDecisionCard";
 import { useExecutionPolicy } from "../../hooks/useExecutionPolicy";
 import {
   areAutomaticMonitorChecksPaused,
@@ -212,7 +218,8 @@ interface IssuePropertiesProps {
   childIssues?: Issue[];
   issueLinkState?: unknown;
   onAddSubIssue?: () => void;
-  onUpdate: (data: Record<string, unknown>) => void;
+  onUpdate: (data: Record<string, unknown>) => Promise<boolean> | boolean | void;
+  onFocusExecutionDecision?: () => void;
   inline?: boolean;
   /** Whether an agent run is currently in flight on this issue, so the assignee
    * picker can warn that reassigning will interrupt it. */
@@ -264,6 +271,7 @@ export function IssueProperties({
   issueLinkState,
   onAddSubIssue,
   onUpdate,
+  onFocusExecutionDecision,
   inline,
   hasActiveRun = false,
   externalObjects,
@@ -1134,6 +1142,11 @@ export function IssueProperties({
     }
     return `${stageLabel} pending${participantLabel ? ` with ${participantLabel}` : ""}`;
   })();
+  const pendingExecutionStage = useMemo(
+    () => getPendingExecutionStageForUser(issue, currentUserId),
+    [issue, currentUserId],
+  );
+  const inlineExecutionDecisionNoteRef = useRef<HTMLTextAreaElement | null>(null);
   useEffect(() => {
     setMonitorAtInput(toDateTimeLocalValue(executionPolicy?.monitor?.nextCheckAt));
     setMonitorNotesInput(executionPolicy?.monitor?.notes ?? "");
@@ -2394,7 +2407,18 @@ export function IssueProperties({
             {...taskStatusIconProps(issue)}
             glyphContainerClassName="inline-flex size-6 shrink-0 items-center justify-center"
             blockerAttention={issue.blockerAttention}
-            onChange={(status) => onUpdate({ status })}
+            onChange={(status) => {
+              if (statusRequiresExecutionStageDecision(status, pendingExecutionStage)) {
+                if (onFocusExecutionDecision) {
+                  onFocusExecutionDecision();
+                } else {
+                  inlineExecutionDecisionNoteRef.current?.scrollIntoView?.({ block: "nearest" });
+                  inlineExecutionDecisionNoteRef.current?.focus();
+                }
+                return;
+              }
+              onUpdate({ status });
+            }}
             showLabel
           />
         </PropertyRow>
@@ -2751,6 +2775,32 @@ export function IssueProperties({
             <span className="text-sm truncate min-w-0" title={currentExecutionLabel}>{currentExecutionLabel}</span>
           </PropertyRow>
         )}
+
+        {pendingExecutionStage ? (
+          onFocusExecutionDecision ? (
+            <PropertyRow label="">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onFocusExecutionDecision}
+                data-testid="issue-properties-execution-decision-action"
+              >
+                Record decision
+              </Button>
+            </PropertyRow>
+          ) : (
+            <div className="pt-1.5">
+              <ExecutionStageDecisionCard
+                issue={issue}
+                currentUserId={currentUserId}
+                onSubmit={async (data) => (await onUpdate(data)) !== false}
+                noteRef={inlineExecutionDecisionNoteRef}
+                variant="compact"
+              />
+            </div>
+          )
+        ) : null}
 
         {showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "workspace_busy" ? (
           <PropertyRow label="Workspace">
