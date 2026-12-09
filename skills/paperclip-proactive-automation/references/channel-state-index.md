@@ -16,7 +16,7 @@ Use a Paperclip **Channel** plus **`kvLabels`** as a lightweight state index and
 Structure the generated skill and routine to sweep in this order on every run:
 
 1. **Pass 1 — Sweep the channel index first:**
-   - Query unfinished threads in the channel (`search_tasks` with `channel: "<area>/<slug>"` and `statuses: ["backlog", "todo", "in_progress", "in_review", "blocked"]`, or `pc read <channel> --json`).
+   - Query unfinished threads with `search_tasks` using `channel: "<area>/<slug>"` and `statuses: ["backlog", "todo", "in_progress", "in_review", "blocked"]` (or paginated `GET /api/companies/{companyId}/issues` with the same channel and unfinished status filters). Follow `nextCursor` (`cursor` on the next call) until it is `null` before treating the sweep as complete so older unfinished items are never missed as completed threads accumulate.
    - Deduplicate by the item's canonical key (such as `repo` + `pr` or external record ID).
    - Skip items waiting on a recorded `next_check_at` timestamp unless upstream state (`head`, check status, reviewer verdict, or user reply) changed.
    - Advance ready items first. Close (`done`) a tracking thread only after all upstream outcomes (for example PR merged and source task verified) are complete.

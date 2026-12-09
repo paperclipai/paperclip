@@ -444,7 +444,7 @@ describe("bundled proactive automation skill package", () => {
     expect(imported.slug).toBe("paperclip-proactive-automation");
     expect(imported.key).toBe("paperclipai/paperclip/paperclip-proactive-automation");
     expect(imported.trustLevel).toBe("markdown_only");
-    expect(imported.description).toContain("Introspect how a person uses Paperclip");
+    expect(imported.description).toContain("Introspect a person's Paperclip usage");
     expect(imported.fileInventory.map((entry) => entry.path).sort()).toEqual([
       "SKILL.md",
       "references/channel-state-index.md",
