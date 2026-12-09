@@ -262,6 +262,48 @@ describe("SidebarConnectApps", () => {
     ).not.toBeNull();
   });
 
+  it("renders synchronous monogram fallbacks while the brand manifest request is pending on cold mount", async () => {
+    let resolveManifestFetch!: (response: Response) => void;
+    const pendingFetch = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveManifestFetch = resolve;
+        }),
+    );
+    globalThis.fetch = pendingFetch as unknown as typeof fetch;
+
+    await renderComponent();
+
+    expect(pendingFetch).toHaveBeenCalledTimes(1);
+    const tiles = container.querySelectorAll(".sidebar-connect-apps-tile");
+    expect(tiles).toHaveLength(3);
+    expect(container.querySelectorAll("img")).toHaveLength(0);
+    const pendingFallbacks = Array.from(
+      container.querySelectorAll('[data-slot="sidebar-connect-apps-fallback"]'),
+    ).map((el) => el.textContent);
+    expect(pendingFallbacks).toEqual(["S", "G", "N"]);
+    for (const tile of Array.from(tiles)) {
+      expect(tile.querySelector('[data-slot="sidebar-connect-apps-fallback"]')).not.toBeNull();
+    }
+
+    // Once the manifest resolves, the tiles upgrade to the manifest-backed brand marks.
+    await act(async () => {
+      resolveManifestFetch({
+        ok: true,
+        status: 200,
+        json: async () => brandManifestJson,
+      } as Response);
+      for (let i = 0; i < 4; i += 1) {
+        await Promise.resolve();
+      }
+    });
+
+    expect(container.querySelectorAll('[data-slot="sidebar-connect-apps-fallback"]')).toHaveLength(0);
+    expect(container.querySelector('img[src="/brands/apps/slack.svg"]')).not.toBeNull();
+    expect(container.querySelector('img[src="/brands/apps/gmail.svg"]')).not.toBeNull();
+    expect(container.querySelector('img[src="/brands/apps/notion.svg"]')).not.toBeNull();
+  });
+
   it("renders monogram fallbacks when the brand manifest fails to load", async () => {
     mockBrandManifestFetch(new Error("network offline"));
     await renderComponent();

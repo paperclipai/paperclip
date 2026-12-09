@@ -126,34 +126,27 @@ function useDocumentVisible(): boolean {
   return visible;
 }
 
-function useAppBrandManifest(): {
-  manifest: AppBrandManifest | null;
-  loaded: boolean;
-} {
-  const [state, setState] = useState<{
-    manifest: AppBrandManifest | null;
-    loaded: boolean;
-  }>(() => {
-    const cached = getCachedAppBrandManifest();
-    return { manifest: cached, loaded: cached !== null };
-  });
+function useAppBrandManifest(): AppBrandManifest | null {
+  const [manifest, setManifest] = useState<AppBrandManifest | null>(() =>
+    getCachedAppBrandManifest(),
+  );
 
   useEffect(() => {
-    if (state.loaded) return;
+    if (manifest !== null) return;
     let active = true;
     void loadAppBrandManifest()
-      .then((manifest) => {
-        if (active) setState({ manifest, loaded: true });
+      .then((loaded) => {
+        if (active) setManifest(loaded);
       })
       .catch(() => {
-        if (active) setState({ manifest: null, loaded: true });
+        // Keep synchronous monogram fallbacks if the manifest request fails.
       });
     return () => {
       active = false;
     };
-  }, [state.loaded]);
+  }, [manifest]);
 
-  return state;
+  return manifest;
 }
 
 function FallbackGlyph({
@@ -178,20 +171,14 @@ function FallbackGlyph({
 function BrandMark({
   item,
   assets,
-  manifestLoaded,
   failedUrls,
   onImageError,
 }: {
   item: ConnectAppsLogoItem;
   assets: LocalAppBrandAssets | null;
-  manifestLoaded: boolean;
   failedUrls: ReadonlySet<string>;
   onImageError: (url: string) => void;
 }) {
-  if (!manifestLoaded) {
-    return null;
-  }
-
   const lightSrc =
     assets?.light && !failedUrls.has(assets.light) ? assets.light : null;
   const rawDarkSrc =
@@ -321,7 +308,7 @@ export function SidebarConnectApps({
   const { isMobile, setSidebarOpen } = useSidebar();
   const prefersReducedMotion = usePrefersReducedMotion();
   const documentVisible = useDocumentVisible();
-  const { manifest, loaded: manifestLoaded } = useAppBrandManifest();
+  const manifest = useAppBrandManifest();
   const stackRef = useRef<HTMLSpanElement | null>(null);
   const [isHovered, setIsHovered] = useState(false);
   const [isFocused, setIsFocused] = useState(false);
@@ -465,7 +452,6 @@ export function SidebarConnectApps({
                       <BrandMark
                         item={outgoingItem}
                         assets={outgoingAssets}
-                        manifestLoaded={manifestLoaded}
                         failedUrls={failedUrls}
                         onImageError={handleImageError}
                       />
@@ -500,7 +486,6 @@ export function SidebarConnectApps({
                     <BrandMark
                       item={item}
                       assets={currentAssets}
-                      manifestLoaded={manifestLoaded}
                       failedUrls={failedUrls}
                       onImageError={handleImageError}
                     />
