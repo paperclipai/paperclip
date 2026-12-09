@@ -1,9 +1,10 @@
+import { PROVIDER_ACTIVITY_PRESENTATIONS, type ProviderActivityEventType } from "@paperclipai/shared/provider-activity-presentations";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import type { TranscriptEntry } from "@/adapters";
 
 type TranscriptToolDetail = NonNullable<Extract<TranscriptEntry, { kind: "tool_call" }>["detail"]>;
 import { isRunLogOnlyProviderEvent } from "./run-log-only-events";
-import { createBridgeCallPairing } from "./bridge-call-pairing";
+import { createBridgeCallPairing } from "@paperclipai/shared/bridge-call-pairing";
 import { workspaceChangeEntry } from "@/adapters/paperclip-runner";
 import { createUnifiedDiffClassifier } from "@/components/task-chat/diff-lines";
 
@@ -47,6 +48,10 @@ function normalizedItemId(
 function normalizedItemText(payload: Record<string, unknown>): string | null {
   const item = normalizedItem(payload);
   return text(payload.text) ?? text(item.text);
+}
+
+function providerMessageId(payload: Record<string, unknown>): string | null {
+  return text(payload.providerItemId) ?? text(record(payload.update)?.providerItemId);
 }
 
 function assistantChannel(
@@ -393,143 +398,6 @@ function runTerminalEntry(
       : {}),
   };
 }
-
-const PROVIDER_ACTIVITY_PRESENTATIONS = {
-  "plan.updated": {
-    schema: "paperclip.plan.updated.v1",
-    idKey: "planId",
-    name: "plan",
-    summaryKeys: ["explanation"],
-  },
-  "research.started": {
-    schema: "paperclip.research.v1",
-    idKey: "researchId",
-    name: "research",
-    summaryKeys: ["query", "pattern", "url"],
-  },
-  "research.progressed": {
-    schema: "paperclip.research.v1",
-    idKey: "researchId",
-    name: "research",
-    summaryKeys: ["query", "pattern", "url"],
-  },
-  "research.completed": {
-    schema: "paperclip.research.v1",
-    idKey: "researchId",
-    name: "research",
-    summaryKeys: ["query", "pattern", "url"],
-  },
-  "delegation.started": {
-    schema: "paperclip.delegation.v1",
-    idKey: "delegationId",
-    name: "delegation",
-    summaryKeys: ["action"],
-  },
-  "delegation.updated": {
-    schema: "paperclip.delegation.v1",
-    idKey: "delegationId",
-    name: "delegation",
-    summaryKeys: ["action"],
-  },
-  "delegation.completed": {
-    schema: "paperclip.delegation.v1",
-    idKey: "delegationId",
-    name: "delegation",
-    summaryKeys: ["action"],
-  },
-  "model.route.changed": {
-    schema: "paperclip.model.route_changed.v1",
-    idKey: "routeId",
-    name: "model",
-    summaryKeys: ["reason", "effectiveModel"],
-  },
-  "model.verification.updated": {
-    schema: "paperclip.model.verification.v1",
-    idKey: "verificationId",
-    name: "model",
-    summaryKeys: ["summary"],
-  },
-  "context.compacted": {
-    schema: "paperclip.context.compacted.v1",
-    idKey: "compactionId",
-    name: "context",
-    summaryKeys: ["reason"],
-  },
-  "artifact.viewed": {
-    schema: "paperclip.artifact.viewed.v1",
-    idKey: "artifactId",
-    name: "artifact",
-    summaryKeys: ["title", "reference"],
-  },
-  "artifact.generated": {
-    schema: "paperclip.artifact.generated.v1",
-    idKey: "artifactId",
-    name: "artifact",
-    summaryKeys: ["failure", "reference"],
-  },
-  "review.mode.changed": {
-    schema: "paperclip.review.mode_changed.v1",
-    idKey: "reviewId",
-    name: "review",
-    summaryKeys: ["scope", "state"],
-  },
-  "hook.started": {
-    schema: "paperclip.hook.v1",
-    idKey: "hookId",
-    name: "hook",
-    summaryKeys: ["summary", "event"],
-  },
-  "hook.completed": {
-    schema: "paperclip.hook.v1",
-    idKey: "hookId",
-    name: "hook",
-    summaryKeys: ["summary", "event"],
-  },
-  "memory.citation.referenced": {
-    schema: "paperclip.memory.citation.v1",
-    idKey: "citationId",
-    name: "memory",
-    summaryKeys: ["label"],
-  },
-  "safety.review.started": {
-    schema: "paperclip.safety.review.v1",
-    idKey: "reviewId",
-    name: "safety",
-    summaryKeys: ["summary", "decision"],
-  },
-  "safety.review.completed": {
-    schema: "paperclip.safety.review.v1",
-    idKey: "reviewId",
-    name: "safety",
-    summaryKeys: ["summary", "decision"],
-  },
-  "terminal.input.sent": {
-    schema: "paperclip.terminal.input_sent.v1",
-    idKey: "executionId",
-    name: "terminal",
-    summaryKeys: ["inputClass"],
-  },
-  "wait.started": {
-    schema: "paperclip.wait.v1",
-    idKey: "waitId",
-    name: "wait",
-    summaryKeys: ["reason"],
-  },
-  "wait.completed": {
-    schema: "paperclip.wait.v1",
-    idKey: "waitId",
-    name: "wait",
-    summaryKeys: ["reason"],
-  },
-  "provider.notice.recorded": {
-    schema: "paperclip.provider.notice.v1",
-    idKey: "noticeId",
-    name: "Provider notice",
-    summaryKeys: ["summary"],
-  },
-} as const;
-
-type ProviderActivityEventType = keyof typeof PROVIDER_ACTIVITY_PRESENTATIONS;
 
 const NONTERMINAL_PROVIDER_ACTIVITY_STATUSES = new Set([
   "running",
@@ -990,6 +858,9 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
   let usageSinceLastCompaction = false;
   const proposalMarkdownById = new Map<string, string>();
   const completedProposalIds = new Set<string>();
+  let lastAssistantDeltaIndex = -1;
+  let lastAssistantDeltaItemId: string | null = null;
+  let lastAssistantDeltaMessageId: string | null = null;
   for (const event of orderedEvents) {
     const envelope = record(event.payload?.prpEvent);
     if (
@@ -1060,7 +931,24 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       // Before that point the deltas still provide the live streaming view.
       if (completedAgentMessageIds.has(itemId)) continue;
       const channel = itemIdentity.assistantChannel;
-      entries.push({ kind: "assistant", ts, text: value, delta: true, channel, itemId });
+      const messageId = providerMessageId(payload);
+      const startsNewMessage =
+        lastAssistantDeltaIndex === entries.length - 1
+        && lastAssistantDeltaItemId === itemId
+        && messageId !== null
+        && lastAssistantDeltaMessageId !== null
+        && messageId !== lastAssistantDeltaMessageId;
+      entries.push({
+        kind: "assistant",
+        ts,
+        text: startsNewMessage && !value.startsWith("\n") ? `\n\n${value}` : value,
+        delta: true,
+        channel,
+        itemId,
+      });
+      lastAssistantDeltaIndex = entries.length - 1;
+      lastAssistantDeltaItemId = itemId;
+      lastAssistantDeltaMessageId = messageId;
       continue;
     }
 

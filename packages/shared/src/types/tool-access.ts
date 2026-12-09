@@ -423,6 +423,7 @@ export interface ToolConnectionRemovalSummary {
   gatewayTokensRevoked: number;
   gatewaySessionsRevoked: number;
   applicationArchived: boolean;
+  openToolCallsClosed: number;
   externalCredentialCleanup?: {
     provider: "vercel_connect";
     userSubjectsAttempted: number;
@@ -1382,6 +1383,24 @@ export interface ToolAppMetadataPreflightAttempt {
   status: number;
   ok: boolean;
   contentType: string | null;
+}
+
+export type GenericMcpProbeAuthKind =
+  | "none"
+  | "oauth_auto"
+  | "oauth_manual"
+  | "bearer";
+
+/** Read-only auto-detection summary for a pasted custom MCP server URL. */
+export interface GenericMcpProbeResult {
+  endpointUrl: string;
+  detectedAuth: GenericMcpProbeAuthKind;
+  registrationMethod: "cimd" | "dcr" | null;
+  authorizationHost: string | null;
+  issuer: string | null;
+  suggestedName: string | null;
+  toolCount: number | null;
+  oauthCallbackUrl: string | null;
 }
 
 /** Credential-free inspection of a curated app's public MCP/OAuth metadata. */

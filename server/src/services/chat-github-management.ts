@@ -288,8 +288,6 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
     await member(bot.companyId, userId);
     if (!bot.providerAccountId) throw conflict("Verify the App installation first");
     await db.transaction(async (tx) => {
-      const [membership] = await tx.select().from(companyMemberships).where(and(eq(companyMemberships.companyId, bot.companyId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userId))).for("update");
-      if (!membership || membership.status !== "active" || membership.membershipRole === "viewer") throw forbidden("An active company manager is required");
       const [principal] = await tx
         .insert(chatExternalPrincipals)
         .values({
@@ -324,6 +322,8 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
           ),
         )
         .for("update");
+      const [membership] = await tx.select().from(companyMemberships).where(and(eq(companyMemberships.companyId, bot.companyId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userId))).for("share");
+      if (!membership || membership.status !== "active" || membership.membershipRole === "viewer") throw forbidden("An active company manager is required");
       if (prior?.status === "linked" && prior.paperclipUserId !== userId)
         throw conflict(
           "This GitHub account is already linked to another Paperclip member",
