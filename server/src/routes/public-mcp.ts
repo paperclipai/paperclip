@@ -69,9 +69,26 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
     await oauth.assertEnabled();
     next();
   });
-  const discoveryDocuments = () => mcpDiscoveryDocuments({ origin: oauth.config.origin, authorizationOrigin: oauth.config.authorizationOrigin ?? oauth.config.origin,
-    profiles: [agentConnection ? "dot-mcp" : "personal-mcp"] });
-  for (const entry of discoveryDocuments()) router.get(entry.path, (_req, res) => res.json(discoveryDocuments().find((current) => current.path === entry.path)!.document));
+  const discoveryProfile = agentConnection ? "dot-mcp" : "personal-mcp";
+  let cachedDiscovery: { key: string; byPath: Map<string, Record<string, unknown>> } | null = null;
+  const discoveryByPath = () => {
+    const origin = oauth.config.origin;
+    const authorizationOrigin = oauth.config.authorizationOrigin ?? origin;
+    const key = `${origin}\0${authorizationOrigin}`;
+    if (cachedDiscovery?.key === key) return cachedDiscovery.byPath;
+    const byPath = new Map(
+      mcpDiscoveryDocuments({ origin, authorizationOrigin, profiles: [discoveryProfile] }).map((entry) => [entry.path, entry.document]),
+    );
+    cachedDiscovery = { key, byPath };
+    return byPath;
+  };
+  for (const path of discoveryByPath().keys()) {
+    router.get(path, (_req, res) => {
+      const document = discoveryByPath().get(path);
+      if (!document) { res.status(404).end(); return; }
+      res.json(document);
+    });
+  }
   router.use(oauthPath, authRateLimit(), express.urlencoded({ extended: false, limit: "16kb" }));
   router.post(oauthPath + "/register", async (req, res) => res.status(201).json(await oauth.register(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown")));
   router.post(oauthPath + "/device_authorization", async (req, res) => res.json(await oauth.deviceAuthorize(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown",verifyMcpDeviceMintContext(req,oauth.config.resource))));

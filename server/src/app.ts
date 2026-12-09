@@ -642,7 +642,8 @@ export async function createApp(
   app.use("/api/customer-success/v1", customerSuccessRoutes(db, opts.storageService, {
     pluginWorkerManager: workerManager,
   }));
-  app.use(museTransportRoutes(db, opts.authPublicBaseUrl));
+  const liveAuthPublicBaseUrl = () => runtimeCanonicalOrigin() ?? opts.authPublicBaseUrl;
+  app.use(museTransportRoutes(db, liveAuthPublicBaseUrl));
   app.use(publicMcpIngress);
   // Outside clouds fetch these anonymously to verify connection identity tokens.
   setWorkloadIdentityConfiguredPublicOrigin(opts.authPublicBaseUrl);
@@ -1195,7 +1196,7 @@ export async function createApp(
     api.use(grokBotRoutes(db, () => dotOAuth.config.resource));
   }
 
-  api.use(museBoardRoutes(db, opts.authPublicBaseUrl));
+  api.use(museBoardRoutes(db, liveAuthPublicBaseUrl));
   api.use(museQualificationRoutes(db));
   if (serverMetrics) app.use("/api", serverMetricsAgentPreHandler(serverMetrics));
   app.use("/api", api);

@@ -5,8 +5,9 @@ import { join } from "node:path";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { authUsers, companies, companyMemberships, createDb } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb } from "@paperclipai/db";
 import { createApp } from "../app.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import {
   CLOUD_RUNTIME_IDENTITY_AUDIENCE,
   CLOUD_RUNTIME_IDENTITY_HEADER,
@@ -223,5 +224,68 @@ describePostgres("public MCP origin after a warm-pool claim", () => {
     const revoked = await request(app).delete(`/api/mcp/connections/${connectionId}`)
       .set("Host", host).set("Origin", CANONICAL_ORIGIN).set("x-test-operator", userId);
     expect(revoked.status, JSON.stringify(revoked.body)).toBe(204);
+  }, 120_000);
+
+  it("serves the claimed origin on Dot, Grok, and Muse discovery and binding routes", async () => {
+    if (!app) throw new Error("Missing app");
+    await instanceSettingsService(db).updateExperimental({
+      enableOpenAiDot: true,
+      enableGrokBot: true,
+      enableMuse: true,
+      enableNativeRunner: true,
+    });
+    const host = new URL(CANONICAL_ORIGIN).host;
+    const [dotAgent] = await db.insert(agents).values({
+      companyId,
+      name: "Dot Agent",
+      role: "engineer",
+      status: "active",
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "openai_dot" },
+    }).returning();
+    const [grokAgent] = await db.insert(agents).values({
+      companyId,
+      name: "Grok Agent",
+      role: "engineer",
+      status: "active",
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "grok_bot" },
+    }).returning();
+    const [museAgent] = await db.insert(agents).values({
+      companyId,
+      name: "Muse Agent",
+      role: "engineer",
+      status: "active",
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "muse" },
+    }).returning();
+
+    const dotDiscovery = await request(app).get("/.well-known/oauth-authorization-server/mcp/runner/oauth").set("Host", host);
+    expect(dotDiscovery.status, JSON.stringify(dotDiscovery.body)).toBe(200);
+    expect(dotDiscovery.body.issuer).toBe(`${CANONICAL_ORIGIN}/mcp/runner/oauth`);
+
+    const dotResource = await request(app).get("/.well-known/oauth-protected-resource/mcp/runner").set("Host", host);
+    expect(dotResource.status, JSON.stringify(dotResource.body)).toBe(200);
+    expect(dotResource.body.resource).toBe(`${CANONICAL_ORIGIN}/mcp/runner`);
+
+    const dotBinding = await request(app).get(`/api/companies/${companyId}/agents/${dotAgent!.id}/dot-binding`)
+      .set("Host", host).set("x-test-operator", userId);
+    expect(dotBinding.status, JSON.stringify(dotBinding.body)).toBe(200);
+    expect(dotBinding.body.resourceUrl).toBe(`${CANONICAL_ORIGIN}/mcp/runner`);
+
+    const grokBinding = await request(app).get(`/api/companies/${companyId}/agents/${grokAgent!.id}/grok-binding`)
+      .set("Host", host).set("x-test-operator", userId);
+    expect(grokBinding.status, JSON.stringify(grokBinding.body)).toBe(200);
+    expect(grokBinding.body.resourceUrl).toBe(`${CANONICAL_ORIGIN}/mcp/runner`);
+
+    const museDiscovery = await request(app).get("/api/muse/v1/oauth/metadata").set("Host", host);
+    expect(museDiscovery.status, JSON.stringify(museDiscovery.body)).toBe(200);
+    expect(museDiscovery.body.issuer).toBe(`${CANONICAL_ORIGIN}/api/muse/v1/oauth`);
+    expect(museDiscovery.body.resource).toBe(`${CANONICAL_ORIGIN}/api/muse/v1`);
+
+    const museBinding = await request(app).get(`/api/companies/${companyId}/agents/${museAgent!.id}/muse-binding`)
+      .set("Host", host).set("x-test-operator", userId);
+    expect(museBinding.status, JSON.stringify(museBinding.body)).toBe(200);
+    expect(museBinding.body.publicOrigin).toBe(CANONICAL_ORIGIN);
   }, 120_000);
 });

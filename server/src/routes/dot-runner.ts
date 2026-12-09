@@ -10,8 +10,9 @@ import { notFound } from "../errors.js";
 import { accessService } from "../services/access.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { canConfigureAgentConnection } from "../modules/agent-lifecycle/index.js";
+import { resolveLiveOrigin, type LiveOrigin } from "../services/live-origin.js";
 
-export function dotRunnerRoutes(db: Db, resourceUrl?: string | (() => string)) {
+export function dotRunnerRoutes(db: Db, resourceUrl?: LiveOrigin<string | undefined>) {
   const router = Router();
   const broker = dotRunnerBroker(db);
   const path = "/companies/:companyId/agents/:agentId/dot-binding";
@@ -48,7 +49,7 @@ export function dotRunnerRoutes(db: Db, resourceUrl?: string | (() => string)) {
     const input = scope(req);
     const agent = await agentService(db).getById(input.agentId);
     if (!agent || agent.companyId !== input.companyId) throw notFound("Agent not found");
-    const resolvedResourceUrl = typeof resourceUrl === "function" ? resourceUrl() : resourceUrl;
+    const resolvedResourceUrl = resolveLiveOrigin(resourceUrl);
     const config = resolvedResourceUrl ? null : publicMcpConfig(process.env);
     res.json({
       agentStatus: agent.status,

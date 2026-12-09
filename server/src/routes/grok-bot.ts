@@ -13,9 +13,10 @@ import { dotInvitationService } from "../services/dot-invitations.js";
 import { grokRoutineService } from "../services/grok-bot/routine.js";
 import { McpOAuthError } from "../services/public-mcp/oauth.js";
 import { canConfigureAgentConnection } from "../modules/agent-lifecycle/index.js";
+import { resolveLiveOrigin, type LiveOrigin } from "../services/live-origin.js";
 
-export function grokBotRoutes(db: Db, resource: string | (() => string)) {
-  const currentResourceUrl = () => typeof resource === "function" ? resource() : resource;
+export function grokBotRoutes(db: Db, resource: LiveOrigin) {
+  const currentResourceUrl = () => resolveLiveOrigin(resource);
   const router = Router(), broker = dotRunnerBroker(db), routines = grokRoutineService(db);
   const invitations = dotInvitationService(db, "grok_bot");
   const path = "/companies/:companyId/agents/:agentId/grok-binding";
