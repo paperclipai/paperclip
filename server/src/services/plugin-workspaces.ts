@@ -1,3 +1,4 @@
+import { ensureProjectGitAuthorization } from "./project-git-authorization-request.js";
 import { isDeepStrictEqual } from "node:util";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { assertProjectStorageEnvironment, effectiveProjectWorkspacePolicy, requireWorkspaceProviderWorker, type WorkspaceWorkers } from "./project-workspace-provider.js";
@@ -166,6 +167,10 @@ export async function preparePluginWorkspace(
     );
   const selectedProvider = await requireWorkspaceProviderWorker(db, workers, input.companyId, pluginId, true);
   if (input.environment) assertProjectStorageEnvironment(selectedProvider, input.environment);
+  if (selectedProvider.manifestJson.capabilities.includes("projects.git-credentials")) {
+    await ensureProjectGitAuthorization(db, { companyId: input.companyId, issueId: input.issueId,
+      projectId: project.id, agentId: input.agentId, runId: input.runId });
+  }
   const declaration = selectedProvider.manifestJson.workspaceProvider!;
   if (input.verifyExisting && declaration.workspaceVerificationVersion !== 1) return null;
   if (input.fresh && declaration.freshWorkspaceVersion !== 1)

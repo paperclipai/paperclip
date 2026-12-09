@@ -1567,6 +1567,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
 
   "GET /api/companies/{companyId}/project-repositories",
   "PUT /api/projects/{id}/repositories",
+  "GET /api/companies/{companyId}/project-git-authorizations",
   "GET /api/projects/{id}/git-authorization",
   "PUT /api/projects/{id}/git-authorization",
   "DELETE /api/issues/{id}/documents/{key}",
@@ -5475,6 +5476,7 @@ registry.registerPath({
     200: r.ok(z.object({
       groups: z.array(z.object({
         storageProviderPluginId: z.string().uuid().nullable(),
+        requiresGitAuthorization: z.boolean().optional(),
         environments: z.array(z.object({ id: z.string().uuid(), name: z.string() })),
       })),
       defaultEnvironmentId: z.string().uuid().nullable(),
@@ -5516,7 +5518,14 @@ registry.registerPath({
 const projectGitAuthorizationResponse = z.object({
   grantId: z.string().uuid().nullable(),
   authorizedByUserId: z.string().nullable(),
-  options: z.array(z.object({ grantId: z.string().uuid(), connectionName: z.string(), login: z.string() })),
+  authorizedRepositoryIds: z.array(z.string()).optional(),
+  options: z.array(z.object({ grantId: z.string().uuid(), connectionName: z.string(), login: z.string(), repositoryIds: z.array(z.string()).optional() })),
+});
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/project-git-authorizations", tags: ["projects"],
+  summary: "Choose from the viewer's GitHub connections before creating a project",
+  request: { params: z.object({ companyId: z.string().uuid() }) },
+  responses: { 200: r.ok(projectGitAuthorizationResponse.shape.options), 401: r.unauthorized, 403: r.forbidden },
 });
 registry.registerPath({
   method: "get", path: "/api/projects/{id}/git-authorization", tags: ["projects"],
@@ -5542,7 +5551,7 @@ registry.registerPath({
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(
-      createProjectSchema.pick({ repositoryIds: true }).required(),
+      createProjectSchema.pick({ repositoryIds: true }).required().extend({ gitAuthorizationGrantId: z.string().uuid().optional() }),
     ),
   },
   responses: {

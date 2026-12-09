@@ -1,8 +1,9 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import {
   companyMemberships,
   connectionGrants,
   heartbeatRuns,
+  issueThreadInteractions,
   issues,
   projects,
   projectWorkspaces,
@@ -11,18 +12,21 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { ProjectGitAuthorization } from "@paperclipai/shared";
+import { issueRecoveryActionService } from "./issue-recovery-actions.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
+import { authorizationService, type AuthorizationActor } from "./authorization.js";
+import { forbidden, HttpError, notFound } from "../errors.js";
+import { isGitHubHttpsRemoteUrl, resolveManagedGitHubCredential } from "./git-credentials.js";
 import type { PluginHostCallRefusalReason } from "@paperclipai/plugin-sdk";
-import { forbidden, notFound } from "../errors.js";
-import { resolveManagedGitHubCredential } from "./git-credentials.js";
 import { resolveGitHubOperationCredentials } from "./github-operation-credentials.js";
-import { normalizeProjectRepositoryUrl, projectRepositoryIsPrivate } from "./project-repositories.js";
+import { loadProjectRepositoryVisibility, normalizeProjectRepositoryUrl, projectRepositoryIsPrivate } from "./project-repositories.js";
 import { recordProjectLifecycleEvent } from "./resource-lifecycle-events.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
 import { assertTaskWorkspaceExecutionAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
-import { isCurrentCloudOwnerInstanceAdmin, loadCurrentCloudOwnerAuthority } from "./cloud-tenant-authority.js";
+import { isCurrentCloudOwnerInstanceAdmin, loadCurrentCloudOwnerAuthority, type CurrentCloudOwnerAuthority } from "./cloud-tenant-authority.js";
 
 /**
  * A background refusal that only a person can clear by authorizing or reconnecting
@@ -97,51 +101,171 @@ export function projectGitAuthorizationService(db: Db) {
         grant.providerTenant.github.installationCount > 0,
     );
   }
+  function consentActor(userId: string, originalActor?: AuthorizationActor): AuthorizationActor {
+    const actor: AuthorizationActor = originalActor ?? { type: "board", userId,
+      source: isCloudManagedInstance() ? "cloud_tenant" : "session", ignoreInstanceAdmin: true };
+    if (actor.type !== "board" || actor.userId !== userId) throw forbidden("A person must choose their own GitHub connection");
+    return actor;
+  }
+  async function loadConsentAuthority(userId: string, originalActor?: AuthorizationActor): Promise<CurrentCloudOwnerAuthority | null> {
+    const actor = consentActor(userId, originalActor);
+    if ((!isCloudManagedInstance() && actor.source !== "cloud_tenant") || actor.ignoreInstanceAdmin || actor.source === "mcp_oauth") return null;
+    return loadCurrentCloudOwnerAuthority(userId);
+  }
+  async function currentConsentActor(userId: string, originalActor: AuthorizationActor | undefined,
+    cloudAuthority: CurrentCloudOwnerAuthority | null): Promise<AuthorizationActor> {
+    const actor = consentActor(userId, originalActor);
+    if (!isCloudManagedInstance() && actor.source !== "cloud_tenant") return actor;
+    const isInstanceAdmin = !actor.ignoreInstanceAdmin && actor.source !== "mcp_oauth" &&
+      await isCurrentCloudOwnerInstanceAdmin(db, userId, cloudAuthority);
+    return { ...actor, source: actor.source === "local_implicit" ? "session" : actor.source,
+      isInstanceAdmin, ignoreInstanceAdmin: !isInstanceAdmin };
+  }
+  async function options(companyId: string, userId: string): Promise<ProjectGitAuthorization["options"]> {
+    return (await eligible(companyId, userId)).map(({ grant, connection }) => ({
+      grantId: grant.id, connectionName: connection.name, login: grant.providerTenant!.github!.login,
+      repositoryIds: grant.providerTenant!.github!.repositories?.map(repo => repo.id) ?? [],
+    }));
+  }
   async function read(companyId: string, projectId: string, userId: string): Promise<ProjectGitAuthorization> {
     const row = await project(companyId, projectId, true);
-    return {
-      grantId: row.gitAuthorizationGrantId,
-      authorizedByUserId: row.gitAuthorizedByUserId,
-      options: (await eligible(companyId, userId)).map(({ grant, connection }) => ({
-        grantId: grant.id,
-        connectionName: connection.name,
-        login: grant.providerTenant!.github!.login,
-      })),
-    };
+    const own = await eligible(companyId, userId);
+    const selected = row.gitAuthorizedByUserId && row.gitAuthorizationGrantId
+      ? (row.gitAuthorizedByUserId === userId ? own : await eligible(companyId, row.gitAuthorizedByUserId))
+        .find(({ grant }) => grant.id === row.gitAuthorizationGrantId) : undefined;
+    const sources = await db.select().from(projectWorkspaces)
+      .where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, projectId)));
+    const isPrivateRepository = await loadProjectRepositoryVisibility(db, companyId);
+    const sourceNames = new Set<string>();
+    const privateNames: string[] = [];
+    for (const source of sources) {
+      if (!source.repoUrl || !isGitHubHttpsRemoteUrl(source.repoUrl)) continue;
+      const name = normalizeProjectRepositoryUrl(source.repoUrl).fullName.toLowerCase();
+      sourceNames.add(name);
+      let isPrivate = true;
+      try { isPrivate = await isPrivateRepository(source); }
+      catch (error) { if (!(error instanceof HttpError) || error.status !== 422) throw error; }
+      if (isPrivate) privateNames.push(name);
+    }
+    const visibleIds = new Set(own.flatMap(({ grant }) => grant.providerTenant?.github?.repositories?.map(repo => repo.id) ?? []));
+    return { grantId: row.gitAuthorizationGrantId, authorizedByUserId: row.gitAuthorizedByUserId,
+      authorizedRepositoryIds: selected?.grant.providerTenant?.github?.repositories
+        ?.filter(repo => visibleIds.has(repo.id) || sourceNames.has(repo.fullName.toLowerCase())).map(repo => repo.id) ?? [],
+      options: own.filter(({ grant }) => {
+        const names = new Set(grant.providerTenant?.github?.repositories?.map(repo => repo.fullName.toLowerCase()));
+        return privateNames.every(name => names.has(name));
+      })
+        .map(({ grant, connection }) => ({ grantId: grant.id, connectionName: connection.name,
+          login: grant.providerTenant!.github!.login, repositoryIds: grant.providerTenant?.github?.repositories?.map(repo => repo.id) ?? [] })) };
+  }
+  async function setInTransaction(companyId: string, projectId: string, userId: string, grantId: string | null) {
+    const [row] = await db.select().from(projects)
+      .where(and(eq(projects.companyId, companyId), eq(projects.id, projectId))).for("update");
+    if (!row || (row.archivedAt && grantId)) throw notFound("Active project not found");
+    const selected = grantId ? (await eligible(companyId, userId)).find(({ grant }) => grant.id === grantId) : null;
+    if (grantId && !selected) throw forbidden("Select your own active company-installed GitHub authorization");
+    if (selected) {
+      const sources = await db.select().from(projectWorkspaces)
+        .where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, projectId)));
+      const isPrivateRepository = await loadProjectRepositoryVisibility(db, companyId);
+      const names = new Set(selected.grant.providerTenant?.github?.repositories?.map(repo => repo.fullName.toLowerCase()));
+      for (const source of sources) {
+        if (!source.repoUrl || !isGitHubHttpsRemoteUrl(source.repoUrl) || !await isPrivateRepository(source)) continue;
+        const repo = normalizeProjectRepositoryUrl(source.repoUrl);
+        if (!names.has(repo.fullName.toLowerCase()))
+          throw forbidden("Project GitHub authorization does not include this repository; refresh Connector access");
+      }
+    }
+    await db.update(projects).set({ gitAuthorizationGrantId: grantId,
+      gitAuthorizedByUserId: grantId ? userId : null, updatedAt: new Date() }).where(eq(projects.id, row.id));
+    await recordProjectLifecycleEvent(db, companyId, projectId);
+    const { publication } = await persistActivity(db, { companyId, actorType: "user", actorId: userId,
+      action: grantId ? "project.git_authorized" : "project.git_authorization_revoked",
+      entityType: "project", entityId: projectId, details: { grantId } });
+    return publication;
+  }
+  async function requiresAuthorization(companyId: string, projectId: string) {
+    const row = await project(companyId, projectId);
+    const selected = row.gitAuthorizedByUserId && row.gitAuthorizationGrantId
+      ? (await eligible(companyId, row.gitAuthorizedByUserId)).find(({ grant }) => grant.id === row.gitAuthorizationGrantId) : null;
+    const sources = await db.select().from(projectWorkspaces)
+      .where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, projectId)));
+    const isPrivateRepository = await loadProjectRepositoryVisibility(db, companyId);
+    const names = new Set(selected?.grant.providerTenant?.github?.repositories?.map(repo => repo.fullName.toLowerCase()));
+    for (const source of sources) {
+      if (!source.repoUrl || !isGitHubHttpsRemoteUrl(source.repoUrl) || !await isPrivateRepository(source)) continue;
+      const repo = normalizeProjectRepositoryUrl(source.repoUrl);
+      if (!names.has(repo.fullName.toLowerCase())) return true;
+    }
+    return false;
   }
   return {
-    read,
+    read, options, setInTransaction, requiresAuthorization, loadConsentAuthority,
+    async assertRequestAllowed(companyId: string, issueId: string, projectId: string,
+      actor: { agentId?: string | null; runId?: string | null; userId?: string | null; systemId?: string | null; authorizationActor?: AuthorizationActor }) {
+      await project(companyId, projectId);
+      if (actor.systemId === "system:project-git-authorization") return;
+      if (actor.agentId && actor.runId) {
+        const [run] = await db.select({ responsibleUserId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, actor.runId), eq(heartbeatRuns.companyId, companyId),
+            eq(heartbeatRuns.agentId, actor.agentId), eq(heartbeatRuns.status, "running"),
+            sql`${boundRunIssueIdSql()} = ${issueId}`));
+        if (!run) throw forbidden("A current task run is required to request repository access");
+        await assertTaskWorkspaceSourceProjectAccess(db, { type: "agent", source: "agent_jwt", companyId,
+          agentId: actor.agentId, runId: actor.runId, onBehalfOfUserId: run.responsibleUserId }, companyId, projectId);
+        return;
+      }
+      if (!actor.userId || actor.agentId) throw forbidden("Repository access request is unavailable");
+      const cloudAuthority = await loadConsentAuthority(actor.userId, actor.authorizationActor);
+      const decision = await authorizationService(db).decide({ actor: await currentConsentActor(actor.userId, actor.authorizationActor, cloudAuthority), action: "project:read",
+        resource: { type: "project", companyId, projectId } });
+      if (!decision.allowed) throw forbidden(decision.explanation);
+    },
+    async hasAcceptedPreparationAuthorization(companyId: string, issueId: string, run: { status: string; errorCode: string | null; resultJson?: unknown }) {
+      const result = run.resultJson as Record<string, unknown> | null;
+      const configuration = result?.configurationIncomplete as Record<string, unknown> | undefined;
+      const preparation = result?.executionRecovery as Record<string, unknown> | undefined;
+      if (preparation?.kind !== "bootstrap" || preparation.providerWorkStarted !== false || run.status !== "failed" || run.errorCode !== "configuration_incomplete" ||
+        configuration?.reason !== "project_git_authorization_required" || typeof configuration.projectId !== "string" ||
+        typeof configuration.interactionId !== "string") return false;
+      const [accepted] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.id, configuration.interactionId), eq(issueThreadInteractions.companyId, companyId),
+        eq(issueThreadInteractions.issueId, issueId), eq(issueThreadInteractions.kind, "request_confirmation"),
+        eq(issueThreadInteractions.status, "accepted"),
+        sql`${issueThreadInteractions.payload}->'projectGitAuthorization'->>'projectId' = ${configuration.projectId}`,
+      )).limit(1);
+      if (!accepted) return false;
+      try { return !await requiresAuthorization(companyId, configuration.projectId); }
+      catch (error) { if (error instanceof HttpError && (error.status === 404 || error.status === 422)) return false; throw error; }
+    },
+    async resolvePreparationBlock(companyId: string, issueId: string, projectId: string) {
+      const [latest] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status,
+        errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), sql`${boundRunIssueIdSql()} = ${issueId}`))
+        .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      const configuration = latest?.resultJson?.configurationIncomplete as Record<string, unknown> | undefined;
+      if (latest?.status !== "failed" || latest.errorCode !== "configuration_incomplete" ||
+        configuration?.reason !== "project_git_authorization_required" || configuration.projectId !== projectId) return false;
+      const recovery = issueRecoveryActionService(db);
+      const active = await recovery.getActiveForIssue(companyId, issueId);
+      if (!active || active.kind !== "configuration_validation" || active.cause !== "configuration_incomplete" ||
+        active.evidence.latestRunId !== latest.id) return false;
+      return Boolean(await recovery.resolveActiveForIssue({ companyId, sourceIssueId: issueId, actionId: active.id,
+        status: "resolved", outcome: "restored", resolutionNote: "The project editor authorized GitHub access. Resume workspace preparation." }));
+    },
+    async authorizeInteraction(companyId: string, projectId: string, userId: string, grantId: string,
+      originalActor: AuthorizationActor | undefined, cloudAuthority: CurrentCloudOwnerAuthority | null) {
+      const currentActor = await currentConsentActor(userId, originalActor, cloudAuthority);
+      for (const action of ["project:read", "project:write_workspace"] as const) {
+        const decision = await authorizationService(db).decide({ actor: currentActor, action,
+          resource: { type: action === "project:write_workspace" ? "issue" : "project", companyId, projectId, assigneeAgentId: null }, scope: { projectId, assigneeAgentId: null } });
+        if (!decision.allowed) throw forbidden(decision.explanation);
+      }
+      return setInTransaction(companyId, projectId, userId, grantId);
+    },
     async set(companyId: string, projectId: string, userId: string, grantId: string | null) {
-      const publication = await db.transaction(async (tx) => {
-        const [row] = await tx
-          .select()
-          .from(projects)
-          .where(and(eq(projects.companyId, companyId), eq(projects.id, projectId)))
-          .for("update");
-        if (!row || (row.archivedAt && grantId)) throw notFound("Active project not found");
-        if (grantId && !(await eligible(companyId, userId)).some(({ grant }) => grant.id === grantId)) {
-          throw forbidden("Select your own active company-installed GitHub authorization");
-        }
-        await tx
-          .update(projects)
-          .set({
-            gitAuthorizationGrantId: grantId,
-            gitAuthorizedByUserId: grantId ? userId : null,
-            updatedAt: new Date(),
-          })
-          .where(eq(projects.id, row.id));
-        await recordProjectLifecycleEvent(tx as unknown as Db, companyId, projectId);
-        const { publication } = await persistActivity(tx as unknown as Db, {
-          companyId,
-          actorType: "user",
-          actorId: userId,
-          action: grantId ? "project.git_authorized" : "project.git_authorization_revoked",
-          entityType: "project",
-          entityId: projectId,
-          details: { grantId },
-        });
-        return publication;
-      });
+      const publication = await db.transaction(tx => projectGitAuthorizationService(tx as unknown as Db)
+        .setInTransaction(companyId, projectId, userId, grantId));
       publishActivity(publication);
       return read(companyId, projectId, userId);
     },
