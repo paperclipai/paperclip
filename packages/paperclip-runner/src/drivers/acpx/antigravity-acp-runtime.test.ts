@@ -301,9 +301,10 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
   it("resumes saved sessions and rejects incompatible saved state", async () => {
     const { stateDirectory, logFile, openOptions } = await makeFixture("ok");
     const runtime1 = await openAntigravityAcpRuntime(openOptions(), { awaitProviderOwnership: async () => undefined });
+    const resumeIdentity = await runtime1.identity();
     await runtime1.close({ reason: "test" });
 
-    const runtime2 = await openAntigravityAcpRuntime(openOptions({ restoringSession: true }), { awaitProviderOwnership: async () => undefined });
+    const runtime2 = await openAntigravityAcpRuntime(openOptions({ resumeIdentity }), { awaitProviderOwnership: async () => undefined });
     expect((await runtime2.identity()).backendSessionId).toBe("sess-ordinary-1");
     await runtime2.close({ reason: "test" });
 
@@ -311,7 +312,7 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     expect(rpc.some(m => m.method === "session/resume" && m.params.sessionId === "sess-ordinary-1")).toBe(true);
 
     // Changing readOnly scope invalidates saved session.
-    await expect(openAntigravityAcpRuntime(openOptions({ restoringSession: true, readOnly: true }), { awaitProviderOwnership: async () => undefined }))
+    await expect(openAntigravityAcpRuntime(openOptions({ resumeIdentity, readOnly: true }), { awaitProviderOwnership: async () => undefined }))
       .rejects.toBeInstanceOf(AntigravitySavedStateIncompatibleError);
 
     // Server-side resume failure also surfaces AntigravitySavedStateIncompatibleError.
@@ -322,7 +323,7 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       model: "gemini-4-argon-medium",
       readOnly: false,
     }));
-    await expect(openAntigravityAcpRuntime(openIncompat({ restoringSession: true }), { awaitProviderOwnership: async () => undefined }))
+    await expect(openAntigravityAcpRuntime(openIncompat({ resumeIdentity }), { awaitProviderOwnership: async () => undefined }))
       .rejects.toBeInstanceOf(AntigravitySavedStateIncompatibleError);
     void stateDirectory;
   });
@@ -479,7 +480,7 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       readOnly: false,
     };
     await writeFile(join(stateDirectory, "antigravity-session.json"), JSON.stringify(saved));
-    await expect(openAntigravityAcpRuntime(openOptions({ restoringSession: true }), { awaitProviderOwnership: async () => undefined }))
+    await expect(openAntigravityAcpRuntime(openOptions({ resumeIdentity: { acpxRecordId: "saved", backendSessionId: saved.sessionId, agentSessionId: saved.sessionId } }), { awaitProviderOwnership: async () => undefined }))
       .rejects.toMatchObject({ code: "ANTIGRAVITY_AUTH_REQUIRED" });
     const after = JSON.parse(await readFile(join(stateDirectory, "antigravity-session.json"), "utf8"));
     expect(after).toEqual(saved);

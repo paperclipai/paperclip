@@ -1737,6 +1737,11 @@ export const askUserQuestionsAnswerSchema = z.object({
 });
 
 export const askUserQuestionsResultSchema = z.object({
+  workLookup: z.object({
+    sources: z.string().max(8000).nullable(),
+    name: z.string(),
+    domain: z.string(),
+  }).optional(),
   version: z.literal(1),
   outcome: z
     .enum(["skipped", "withdrawn", "issue_closed", "addressee_deleted"])

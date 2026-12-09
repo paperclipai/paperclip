@@ -23,7 +23,7 @@ import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
 import { createHeartbeatRunPreparation } from "../heartbeat/run-preparation.js";
 import { createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import type { ToolGatewayService } from "../tool-gateway.js";
-import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
+import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 
 describe("runner API against real HTTP routes", () => {
   let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
@@ -126,14 +126,23 @@ describe("runner API against real HTTP routes", () => {
     } finally { network.mockRestore(); }
   });
 
-  it.each(["standard", "low_trust_review"])("delivers oversized assigned results without repeating the action (%s)", async trust => {
+  it.skipIf(!process.env.PAPERCLIP_TEST_CLAUDE_BINARY)("keeps assigned results inline through the Claude Code MCP renderer", async () => {
+    const { verifyAssignedToolResultsClaude } = await import("../../__tests__/helpers/verify-assigned-tool-results-claude.js");
+    await verifyAssignedToolResultsClaude(server, process.env.PAPERCLIP_TEST_CLAUDE_BINARY!);
+  }, 45_000);
+
+  it.each([
+    ["standard", undefined],
+    ["low_trust_review", undefined],
+    ["low_trust_review", "claude"],
+  ] as const)("delivers oversized assigned results without repeating the action (%s, %s)", async (trust, presentation) => {
     const fixture = await server.fixture({ apiToolsEnabled: false });
     if (trust === "low_trust_review") {
       await server.db.update(agents).set({ permissions: { trustPreset: trust, authorizationPolicy: {
         trustBoundary: { mode: trust, companyId: fixture.companyId, issueIds: [fixture.issueId], allowedAgentIds: [fixture.agentId] },
       } } }).where(eq(agents.id, fixture.agentId));
     }
-    const original = { data: { content: "🧭é".repeat(120_000), last: "complete-result" } };
+    const original = { data: { content: "🧭é".repeat(presentation === "claude" ? 12_000 : 120_000), last: "complete-result" } };
     const executeTool = vi.fn().mockResolvedValue({ status: "completed", result: original });
     const assignedMcpTools = await createAssignedMcpTools({
       gatewayPublicId: "fixture", bearerToken: "fixture",
@@ -143,30 +152,33 @@ describe("runner API against real HTTP routes", () => {
         executeTool,
       } as unknown as ToolGatewayService,
     });
-    const binding = { ...fixture.authority.binding, assignedMcpTools };
+    const binding = { ...fixture.authority.binding, assignedMcpTools, assignedToolResultPresentation: presentation };
     const authority = new PaperclipRunnerToolAuthority(server.db, binding);
+    const maxBytes = presentation === "claude" ? CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES : RUNNER_TOOL_RESULT_MAX_BYTES;
     const result: any = await authority.execute({ tool: assignedMcpTools.definitions()[0]!.name as string, callId: "large-action", arguments: {} });
-    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThan(32 * 1024);
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(Math.min(32 * 1024, maxBytes));
     expect(result).toMatchObject({ artifact: { artifactId: expect.any(String) }, readWith: { tool: "read_tool_result" } });
     // Recreate the authority to prove that pages do not depend on a live cache.
     const reopened = new PaperclipRunnerToolAuthority(server.db, binding);
     expect(reopened.definitions().some(tool => tool.name === "read_tool_result")).toBe(true);
-    let offsetBytes: number | null = 0;
-    let text = "";
+    let offsetBytes: number | null = result.readWith.arguments.offsetBytes;
+    let text = result.data ?? "";
     let pages = 0;
+    expect(offsetBytes).toBe(Buffer.byteLength(text));
     do {
       const page: any = await reopened.execute({ tool: "read_tool_result", callId: randomUUID(),
         arguments: { artifactId: result.artifact.artifactId, offsetBytes } });
       expect(page).not.toHaveProperty("operationId");
       expect(page.ok).toBe(true);
-      expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(RUNNER_TOOL_RESULT_MAX_BYTES);
-      if (pages === 0) expect(Buffer.byteLength(page.data)).toBeGreaterThan(490_000);
+      expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(maxBytes);
+      if (pages === 0 && !presentation) expect(Buffer.byteLength(page.data)).toBeGreaterThan(490_000);
       pages++;
       text += page.data;
       offsetBytes = page.responseText.nextOffsetBytes;
     } while (offsetBytes !== null);
     expect(JSON.parse(text)).toEqual(original);
-    expect(pages).toBe(2);
+    if (presentation === "claude") expect(pages).toBeGreaterThan(2);
+    else expect(pages).toBe(2);
     expect(executeTool).toHaveBeenCalledOnce();
     expect((await fixture.snapshot()).assets.filter(asset => asset.id === result.artifact.artifactId)).toHaveLength(1);
     const foreign = await server.fixture();

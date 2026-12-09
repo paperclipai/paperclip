@@ -1267,6 +1267,64 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     return { company, agent, otherAgent, issue, connection, catalog, service: connectionIntentService(db), claims: { ...claims, sub: agent.id, company_id: company.id, run_id: run.id, responsible_user_id: "grant-user" } };
   }
 
+  async function duplicateIdentityFixture(
+    kind: "organization" | "user" | "agent",
+    state: "first_sign_in" | "connected" | "reauthorizing" = "first_sign_in",
+  ) {
+    const f = await accessFixture("railway");
+    const [duplicate] = await db.insert(toolConnections).values({
+      companyId: f.company.id, applicationId: f.connection.applicationId, uid: randomUUID(),
+      name: "Unfinished Railway", transport: "mcp_remote", authKind: "oauth",
+      credentialPolicy: kind === "user" ? "per_user" : kind === "agent" ? "per_agent" : "shared",
+      status: state === "connected" ? "active" : "draft", enabled: state === "connected",
+      healthStatus: state === "connected" ? "ok" : "unchecked",
+      config: { sourceTemplateKey: "railway", ...(state === "first_sign_in" ? {} : { oauth: { connectedAt: new Date().toISOString() } }) },
+    }).returning();
+    await db.insert(connectionGrants).values({
+      companyId: f.company.id, connectionId: duplicate.id, kind, status: "active",
+      ...(kind === "user" ? { subjectUserId: "grant-user" } : kind === "agent" ? { subjectAgentId: f.agent.id } : {}),
+    });
+    await db.insert(toolConnectionInstalls).values({ companyId: f.company.id, connectionId: duplicate.id, targetType: "company", targetId: f.company.id });
+    const [profile] = await db.insert(toolProfiles).values({ companyId: f.company.id, profileKey: randomUUID(), name: "Railway access", defaultAction: "allow", status: "active" }).returning();
+    await db.insert(toolProfileBindings).values({ companyId: f.company.id, profileId: profile.id, targetType: "agent", targetId: f.agent.id });
+    const interaction = await issueThreadInteractionService(db).createConnectionIntent(f.issue, {
+      payload: { version: 1, serviceSlug: "railway", serviceName: "Railway", requestingAgentId: f.agent.id,
+        requestingAgentName: f.agent.name, phase: "requested" },
+      sourceRunId: f.claims.run_id, addresseeUserId: "grant-user", idempotencyKey: randomUUID(),
+    });
+    return { ...f, duplicate, interaction };
+  }
+
+  it.each(["organization", "user", "agent"] as const)("reuses a working connection despite an unfinished %s OAuth identity", async (kind) => {
+    const f = await duplicateIdentityFixture(kind);
+    expect((await toolAccessService(db).listConnections(f.company.id)).find(connection => connection.id === f.duplicate.id))
+      .toMatchObject({ firstSignInPending: true });
+    expect((await f.service.setupOptions(f.interaction.id)).existingConnections.map(connection => connection.id))
+      .toEqual([f.connection.id]);
+    await expect(f.service.complete(f.interaction.id, f.connection.id, "grant-user", { canManageOrganizationGrant: true }))
+      .resolves.toMatchObject({ status: "accepted", result: { connectionId: f.connection.id } });
+    expect((await f.service.search(f.claims, "railway")).results.find(result => result.service === "railway"))
+      .toMatchObject({ state: "ready", connectionId: f.connection.id });
+    await expect(f.service.usableConnectionForAgent({ companyId: f.company.id, agentId: f.agent.id,
+      responsibleUserId: "grant-user", serviceSlug: "railway" })).resolves.toMatchObject({ id: f.connection.id });
+  });
+
+  it.each([
+    { kind: "organization", state: "connected" },
+    { kind: "organization", state: "reauthorizing" },
+    { kind: "user", state: "reauthorizing" },
+    { kind: "agent", state: "reauthorizing" },
+  ] as const)("keeps a $state $kind identity in conflict and precedence checks", async ({ kind, state }) => {
+    const f = await duplicateIdentityFixture(kind, state);
+    expect((await toolAccessService(db).listConnections(f.company.id)).find(connection => connection.id === f.duplicate.id)?.firstSignInPending)
+      .toBeUndefined();
+    await expect(f.service.usableConnectionForAgent({ companyId: f.company.id, agentId: f.agent.id,
+      responsibleUserId: "grant-user", serviceSlug: "railway" })).resolves.toBeNull();
+    await expect(f.service.complete(f.interaction.id, f.connection.id, "grant-user", { canManageOrganizationGrant: true }))
+      .rejects.toThrow("Resolve conflicting identities before continuing");
+    expect((await f.service.loadIntent(f.interaction.id)).interaction.status).toBe("pending");
+  });
+
   it("keeps GitHub permission saves aligned with credential admission for existing and future agents", async () => {
     const f = await accessFixture("github");
     await db.update(connectionGrants).set({ kind: "user", subjectUserId: "grant-user" })

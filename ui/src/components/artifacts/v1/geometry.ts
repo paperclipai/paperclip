@@ -34,6 +34,7 @@ export const SINGLE_BOX: FitBox = { maxWidth: 240, maxHeight: 240, border: 4 };
 /** As the first page of a stack (mock: 245×183 and 167×220). */
 export const STACK_BOX: FitBox = { maxWidth: 245, maxHeight: 220, border: 3.3 };
 export const DEFAULT_ASPECT = 4 / 3;
+export const MIN_PRINT_ASPECT = (SHEET.width * 0.7) / SHEET.height;
 export const PRINT_PLAY = { size: 44, icon: 20 } as const;
 
 /** A backing page: the SVG file, where the sheet sits inside it, the centre of its rotated box, its angle, and its side when fanned. */
@@ -67,3 +68,4 @@ export const MEDIA_ANCHOR = { landscape: { x: 16.76 + 245.003 / 2, y: 35.32 + 18
 
 /** The play disc on a row's video thumbnail. */
 export const ROW_PLAY = { inset: 4, size: 32, icon: 16 } as const;
+export const ROW_PLAY_SMALL = { inset: 4, size: 24, icon: 12 } as const;
