@@ -440,7 +440,7 @@
     "packages/shared/src/types/approval.ts": "4554d36f804cb74b825b29711ed4c622df07ff6d",
     "packages/shared/src/types/artifact.ts": "6d022d34a718196df5c109a6164e7a70ede287e8",
     "packages/shared/src/types/asset.ts": "d148d6cba0e9a8d2e3aa6cb9182df6f59f909fba",
-    "packages/shared/src/types/attention.ts": "ec310599deb773488593db9c62c4e0af173e16a5",
+    "packages/shared/src/types/attention.ts": "22df44dba8399c7e190599ab7a6e58b69c010886",
     "packages/shared/src/types/board-bootstrap.ts": "e28099cda9a3c359ce5abd1da5ca1b12357156ab",
     "packages/shared/src/types/budget.ts": "4faee2b71bdb110694a1237b76e1e7b0e71fd09c",
     "packages/shared/src/types/chat-channels.ts": "103eb76c5c517102e999b49b4bb726e0ea228902",
