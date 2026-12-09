@@ -16,11 +16,12 @@ import {
 import { logger } from "../middleware/logger.js";
 import { getServerInfoSnapshot, type ServerInfoSnapshot } from "../server-info.js";
 import {
+  cloudTenantPrimaryCompanyId,
   getCloudStackContext,
   isCloudManagedInstance,
   type CloudInstanceEnv,
 } from "../services/cloud-instance.js";
-import { getCloudRuntimeIdentity } from "../services/cloud-runtime-identity.js";
+import { getCloudRuntimeIdentity, verifyCloudControlAssertion } from "../services/cloud-runtime-identity.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import { getAvailableHarnesses } from "../services/harness-availability.js";
 import { getNativeConnectorYieldOverrides } from "../services/connection-native-yield.js";
@@ -136,6 +137,7 @@ export function healthRoutes(
     databaseBackupHealth?: InspectDatabaseBackupHealthOptions;
     runtimeEnv?: CloudInstanceEnv;
     isWarmStandby?: () => boolean;
+    runnerEnvironmentReady?: (companyId: string) => Promise<boolean>;
   } = {
     deploymentMode: "local_trusted",
     deploymentExposure: "private",
@@ -248,6 +250,26 @@ export function healthRoutes(
     const startupRecovery = getStartupRecoveryState();
     const healthStatus =
       startupRecovery.phase === "ready" ? "ok" : "starting";
+    const probeHeader = "x-paperclip-cloud-runner-readiness";
+    const assertion = req.get(probeHeader);
+    if (assertion !== undefined) {
+      res.set("Cache-Control", "no-store");
+      let claims;
+      try {
+        claims = verifyCloudControlAssertion({ compactJws: assertion, expectedAction: "runner-readiness:read", env: runtimeEnv });
+      } catch {
+        res.status(401).json({ error: "invalid_runner_readiness_assertion" });
+        return;
+      }
+      const ready = healthStatus === "ok" &&
+        await opts.runnerEnvironmentReady?.(cloudTenantPrimaryCompanyId(claims.sub)).catch(() => false);
+      if (!ready) {
+        res.status(503).json({ error: "default_runner_unavailable" });
+        return;
+      }
+      // Echo the verified nonce so a cached or older health response cannot admit this stack.
+      res.set(probeHeader, claims.requestId);
+    }
     const cloud = getCloudHealthStatus(runtimeEnv);
     const preferredOnboardingModels = onboardingModels(runtimeEnv);
     // Operator-hidden settings ride every response (like `cloud`): the list

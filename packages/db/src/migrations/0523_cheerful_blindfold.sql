@@ -1,0 +1,1 @@
+ALTER TABLE "environments" ADD COLUMN "managed_archive_token" uuid;

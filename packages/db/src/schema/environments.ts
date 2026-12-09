@@ -12,6 +12,7 @@ export const environments = pgTable(
     config: jsonb("config").$type<Record<string, unknown>>().notNull().default({}),
     envVars: jsonb("env_vars").$type<Record<string, unknown>>().notNull().default({}),
     metadata: jsonb("metadata").$type<Record<string, unknown>>(),
+    managedArchiveToken: uuid("managed_archive_token"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

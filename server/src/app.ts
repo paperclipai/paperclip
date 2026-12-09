@@ -122,7 +122,7 @@ import { teamsCatalogRoutes } from "./routes/teams-catalog.js";
 import { agentRoutes } from "./routes/agents.js";
 import { agentInteractionPermissionRoutes } from "./routes/agent-interaction-permissions.js";
 import { agentPermissionGrantRoutes } from "./routes/agent-permission-grants.js";
-import { resolveAgentRunnerTargetForCompany } from "./services/agent-runner-selection.js";
+import { defaultRunnerEnvironmentReady, resolveAgentRunnerTargetForCompany } from "./services/agent-runner-selection.js";
 import type { SetupTokenSessionService } from "./services/setup-token-session.js";
 import {
   buildSetupTokenLoginTransport,
@@ -548,7 +548,9 @@ export async function createApp(
   const staticUi = express.Router();
   app.locals.paperclipDb = db;
   const isWarmStandby = opts.cloudWarmStandby ?? (() => false);
+  const workerManager = opts.pluginWorkerManager ?? createPluginWorkerManager();
   const health = healthRoutes(db, {
+    runnerEnvironmentReady: (companyId) => defaultRunnerEnvironmentReady(db, companyId, workerManager),
     deploymentMode: opts.deploymentMode,
     deploymentExposure: opts.deploymentExposure,
     authReady: opts.authReady,
@@ -638,7 +640,6 @@ export async function createApp(
   // A signed claim above commits identity before any normal request can seed
   // company data. Unclaimed probes bypass session resolution as well as SQL.
   app.use(cloudWarmStandbyMiddleware(isWarmStandby, health, staticUi));
-  const workerManager = opts.pluginWorkerManager ?? createPluginWorkerManager();
   app.use("/api/customer-success/v1", customerSuccessRoutes(db, opts.storageService, {
     pluginWorkerManager: workerManager,
   }));

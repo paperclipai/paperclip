@@ -1,3 +1,5 @@
+import { healthRoutes } from "../routes/health.js";
+import { cloudTenantPrimaryCompanyId } from "../services/cloud-instance.js";
 import { connectionEventWakeRoutes } from "../routes/connection-event-wake.js";
 import { registerConnectionEventWake } from "../services/connection-event-wake.js";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
@@ -87,6 +89,25 @@ describe("verifyCloudControlAssertion", () => {
     expect(claims.sub).toBe(STACK_ID);
     expect(claims.action).toBe("task-drain:start");
     expect(claims.requestId).toMatch(/^drain-req-\d+$/);
+  });
+
+  it("acknowledges only a fresh signed health check against a usable default", async () => {
+    const check = vi.fn().mockResolvedValue(false);
+    const app = express();
+    app.use("/api/health", healthRoutes({} as never, { deploymentMode: "authenticated", deploymentExposure: "public",
+      companyDeletionEnabled: false, authReady: true, runtimeEnv: ENV, isWarmStandby: () => true, runnerEnvironmentReady: check }));
+    const header = "x-paperclip-cloud-runner-readiness";
+    const iat = Math.floor(Date.now() / 1000);
+    const token = (requestId: string) => controlAssertion({ action: "runner-readiness:read", claims: { iat, exp: iat + 60, requestId } });
+    await request(app).get("/api/health").expect(200);
+    await request(app).get("/api/health").set(header, "invalid").expect(401);
+    expect(check).not.toHaveBeenCalled();
+    await request(app).get("/api/health").set(header, token("down")).expect(503);
+    check.mockResolvedValue(true);
+    const assertion = token("up");
+    await request(app).get("/api/health").set(header, assertion).expect(200).expect(header, "up");
+    expect(check).toHaveBeenCalledWith(cloudTenantPrimaryCompanyId(STACK_ID));
+    await request(app).get("/api/health").set(header, assertion).expect(401);
   });
 
   it("rejects a replay: each assertion's request id is single-use", () => {

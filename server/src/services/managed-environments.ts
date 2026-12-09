@@ -68,6 +68,7 @@ import type { ManagedInstanceConfig } from "./managed-config.js";
 import type { ManagedResourceStockStatus } from "./managed-resource-drift.js";
 import { parseExecutionPolicyBootstrapEnv } from "./execution-policy-bootstrap.js";
 import { resolvePluginSandboxProviderDriverByKey } from "./plugin-environment-driver.js";
+import { isPluginActivationTimeoutError } from "./plugin-loader.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { trackIdleWork } from "./task-admission.js";
 import { resolveBundledCatalogRoot, resolveBundledPluginInstalls } from "./bundled-plugins.js";
@@ -136,7 +137,7 @@ export interface ApplyManagedEnvironmentsOptions {
    * Plugin entries also need `call`, to run the plugin's own config
    * validation; without it every plugin entry is treated as unavailable.
    */
-  workerManager?: Pick<PluginWorkerManager, "isRunning"> & Partial<Pick<PluginWorkerManager, "call" | "onWorkerReady">> & {
+  workerManager?: Pick<PluginWorkerManager, "isRunning"> & Partial<Pick<PluginWorkerManager, "call" | "onWorkerReady" | "requestActivationTimeoutRecovery">> & {
     getWorker(pluginId: string):
       | {
           on(event: "ready", listener: (payload: { pluginId: string }) => void): void;
@@ -158,7 +159,7 @@ export interface ApplyManagedEnvironmentsOptions {
   resolveSandboxProviderDriver?: (input: {
     db: Db;
     driverKey: string;
-  }) => Promise<{ plugin: { id: string; pluginKey: string; status: string } } | null>;
+  }) => Promise<{ plugin: { id: string; pluginKey: string; status: string; lastError?: string | null } } | null>;
   /**
    * Test seam: overrides the lookup of a plugin entry's plugin. Returns null
    * when the plugin is not installed; `declaresDriver` is false when its
@@ -434,7 +435,8 @@ export async function applyManagedEnvironments(
           stockStatus: result.stockStatus,
           updateAvailable: result.updateAvailable,
         },
-        "managed sandbox environment reactivated after provider worker recovery",
+        result.environment.status === "active" ? "managed sandbox environment reactivated after provider worker recovery"
+          : "managed sandbox environment remains archived after provider worker recovery",
       );
     } catch (err) {
       logger.error(
@@ -485,11 +487,13 @@ export async function applyManagedEnvironments(
           },
           "managed sandbox environment provider plugin is not installed, ready, and running; skipping ensure and archiving any previously provisioned row (degraded: environment unavailable)",
         );
-        // Only a `ready` record can recover without another boot: the worker
-        // manager restarts crashed workers, but nothing (re)installs a missing
-        // or non-ready plugin at runtime.
-        if (resolved && resolved.plugin.status === "ready") {
-          scheduleRecoveryReactivation(resolved.plugin.id, () => reactivateSandboxEntry(spec));
+        if (resolved) {
+          const plugin = { ...resolved.plugin, lastError: resolved.plugin.lastError ?? null };
+          const timedOut = isPluginActivationTimeoutError(plugin);
+          if (plugin.status === "ready" || timedOut) {
+            scheduleRecoveryReactivation(plugin.id, () => reactivateSandboxEntry(spec));
+            if (timedOut) opts.workerManager?.requestActivationTimeoutRecovery?.(plugin);
+          }
         }
         continue;
       }

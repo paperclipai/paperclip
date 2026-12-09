@@ -501,6 +501,7 @@ export const CLOUD_CONTROL_ACTIONS = [
   "task-drain:read-body",
   "task-drain:start",
   "task-drain:stop",
+  "runner-readiness:read",
   "lifecycle:read",
   "lifecycle:unarchive-primary",
   "connector-events:wake",

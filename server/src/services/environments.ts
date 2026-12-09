@@ -635,15 +635,17 @@ export function environmentService(db: Db) {
               bindingToken !== rowArchiveToken;
           },
         );
-        if (operatorReaffirmedArchive) stockStatus = "operator_modified";
 
         const platformOwnedRow = row.metadata?.managedByPaperclip === true;
         const platformArchivedRow = row.status === "archived" &&
           typeof rowArchiveToken === "string" &&
-          matchingBindings.some((binding) =>
-            binding.defaultsJson.status === "archived" &&
-            binding.defaultsJson[MANAGED_ENVIRONMENT_ARCHIVE_TOKEN_DEFAULTS_KEY] === rowArchiveToken,
-          );
+          row.config.provider === input.provider &&
+          (row.managedArchiveToken === rowArchiveToken ||
+            matchingBindings.some((binding) =>
+              binding.defaultsJson.status === "archived" &&
+              binding.defaultsJson[MANAGED_ENVIRONMENT_ARCHIVE_TOKEN_DEFAULTS_KEY] === rowArchiveToken,
+            ));
+        if (row.status === "archived" && (!platformArchivedRow || operatorReaffirmedArchive)) stockStatus = "operator_modified";
         if (
           input.platformFullyManaged &&
           stockStatus === "operator_modified" &&
@@ -667,18 +669,12 @@ export function environmentService(db: Db) {
           // operator-modified field intact and leave the stock update pending.
           // A manually archived row still has an active binding baseline, so
           // it remains operator_modified and is not reactivated here.
-          const archivedByReconciler = row.status === "archived" &&
-            typeof rowArchiveToken === "string" &&
-            matchingBindings.some((binding) => {
-              const bindingDefaults = binding.defaultsJson;
-              return bindingDefaults.status === "archived" &&
-                bindingDefaults[MANAGED_ENVIRONMENT_ARCHIVE_TOKEN_DEFAULTS_KEY] === rowArchiveToken;
-            });
-          if (archivedByReconciler) {
+          if (platformArchivedRow && !operatorReaffirmedArchive) {
             const reactivated = await tx
               .update(environments)
               .set({
                 status: "active",
+                managedArchiveToken: null,
                 metadata: withoutManagedEnvironmentArchiveToken(row.metadata),
                 updatedAt: new Date(),
               })
@@ -753,6 +749,7 @@ export function environmentService(db: Db) {
             name: desiredName,
             description: input.description ?? null,
             config: desiredConfig,
+            managedArchiveToken: null,
             metadata: withoutManagedEnvironmentArchiveToken(
               mergeManagedEnvironmentMetadata(row.metadata, desiredMetadata, keys),
             ),
@@ -870,6 +867,7 @@ export function environmentService(db: Db) {
         .set({
           status: "archived",
           metadata: archivedMetadata,
+          managedArchiveToken: archiveToken,
           updatedAt: new Date(),
         })
         .where(and(eq(environments.id, existing.id), eq(environments.status, "active")))
@@ -1225,6 +1223,7 @@ export function environmentService(db: Db) {
         values.envVars = (patch.envVars ?? {}) as Record<string, unknown>;
       }
       const changesTarget = patch.config !== undefined || patch.driver !== undefined;
+      if (changesTarget || patch.status !== undefined || patch.metadata !== undefined) values.managedArchiveToken = null;
       let metadataUpdate: SQL | undefined;
       if (patch.metadata !== undefined) {
         const userMetadata = withoutManagedEnvironmentArchiveToken(patch.metadata ?? null);

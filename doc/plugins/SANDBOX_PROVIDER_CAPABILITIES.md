@@ -232,3 +232,17 @@ Native export recovery requires the separately discovered `environmentStopLease`
 Daytona stop-only preservation disables provider auto-delete and refreshes the provider record to confirm the disabled policy before stopping. An unavailable or unconfirmed policy leaves cleanup pending; it never falls back to stop or delete. The original ephemeral destroy policy applies only after exact accepted-result copyback and commitment.
 
 A provider can refuse Stop while the allocation is in a provider error state. A stop-only hook may run one bounded provider recovery and then stop. When it cannot stop the allocation, it throws `PluginEnvironmentStopError` with a closed reason. The host treats `resource_unrecoverable` and `recovery_failed` as terminal: it escalates the pending cleanup at once and retries at its slowest interval. Deletion is never a fallback.
+
+## Managed provider recovery
+
+When a declared provider is unavailable at boot, the reconciler archives its
+managed sandbox and records the archive nonce on the environment in the same
+transaction. When the worker recovers, the reconciler can restore the same row
+even before the first company exists. An explicit status or target edit
+invalidates this proof. Older archives need matching company binding evidence.
+
+A control plane can request a live default environment check on
+`GET /api/health` with a stack-scoped `runner-readiness:read` control assertion
+in `x-paperclip-cloud-runner-readiness`. A successful probe echoes the
+assertion's request ID in the same response header. An unavailable default
+or worker returns HTTP 503. Ordinary standby health requests remain SQL-free.

@@ -292,6 +292,23 @@ describe("applyManagedEnvironments", () => {
     }
   });
 
+  it("subscribes before asking the loader to recover a timed-out activation", async () => {
+    const environments = environmentsSeam();
+    const { handle, fireReady } = recoveryHandle();
+    const workerManager = {
+      isRunning: () => false,
+      getWorker: () => handle,
+      requestActivationTimeoutRecovery: vi.fn(() => { fireReady(); return true; }),
+    };
+    const plugin = { id: "plugin-1", pluginKey: "provider", status: "error", lastError: "Activation timed out after retries" };
+    await applyManagedEnvironments(noDb, parsedConfig({ environments: [{ name: "Sandbox", provider: "daytona" }] }), {
+      env: {}, environments, workerManager, resolveSandboxProviderDriver: async () => ({ plugin }),
+    });
+    await tick();
+    expect(workerManager.requestActivationTimeoutRecovery).toHaveBeenCalledWith(plugin);
+    expect(environments.ensureManagedSandboxEnvironment).toHaveBeenCalledOnce();
+  });
+
   it("logs, not throws, when the recovery re-ensure fails", async () => {
     const environments = environmentsSeam({
       ensureManagedSandboxEnvironment: vi.fn().mockRejectedValue(new Error("db exploded")),

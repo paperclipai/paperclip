@@ -507,6 +507,22 @@ export async function resolveAgentRunnerTargetForCompany(db: Db, companyId: stri
   return withPolicy(target);
 }
 
+/** Admission uses the same effective default and company binding checks as adapter discovery. */
+export async function defaultRunnerEnvironmentReady(db: Db, companyId: string, workerManager: import("./plugin-worker-manager.js").PluginWorkerManager) {
+  const { environment, driver } = await resolveAgentRunnerEnvironmentForCompany(db, companyId);
+  if (!environment) return driver === "local";
+  const parsed = parseEnvironmentDriverConfig(environment);
+  if (parsed.driver === "sandbox") {
+    const { resolvePluginEnvironmentDriverByKey } = await import("./plugin-environment-driver.js");
+    return Boolean(await resolvePluginEnvironmentDriverByKey({ db, workerManager, driverKey: parsed.config.provider }));
+  }
+  if (parsed.driver === "plugin") {
+    const { resolvePluginEnvironmentDriver } = await import("./plugin-environment-driver.js");
+    await resolvePluginEnvironmentDriver({ db, workerManager, config: parsed.config });
+  }
+  return true;
+}
+
 export async function resolveAgentRunnerEnvironmentForCompany(db: Db, companyId: string, defaultEnvironmentId?: string | null) {
   const resolved = await resolveAgentEnvironmentForCompany(db, companyId, defaultEnvironmentId);
   if (resolved.environment?.driver === "sandbox" && resolved.environment.config?.provider === "fake") throw unprocessable("The fake sandbox provider cannot execute runs.");

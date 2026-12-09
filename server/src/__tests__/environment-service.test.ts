@@ -1714,19 +1714,19 @@ describeEmbeddedPostgres("environmentService leases", () => {
     expect(switched.environment.metadata?.managedKubernetesSandbox).toBeUndefined();
   });
 
-  it.each([false, true])("preserves unbound archives for operator review regardless of token removal (%s)", async (reaffirm) => {
+  it.each([false, true])("recovers an unbound provider archive unless the operator reaffirmed it (%s)", async (reaffirm) => {
     const input = { name: "Managed sandbox", provider: "daytona", platformFullyManaged: true };
     const original = await svc.ensureManagedSandboxEnvironment({ ...input, config: { snapshot: "old" } });
     await svc.archiveManagedSandboxEnvironment({ provider: "daytona" });
     if (reaffirm) await svc.update(original.environment.id, { status: "archived" });
+    expect((await svc.ensureManagedSandboxEnvironment({ ...input, provider: "other" })).environment.status).toBe("archived");
     const reconcile = () => svc.ensureManagedSandboxEnvironment({ ...input, config: { snapshot: "current" } });
     const first = await reconcile();
-    expect(first.action).toBe("skipped");
-    expect(first.environment.status).toBe("archived");
-    expect(first.environment.config.snapshot).toBe("old");
+    expect(first.environment.id).toBe(original.environment.id);
+    expect(first.environment.status).toBe(reaffirm ? "archived" : "active");
+    expect(first.environment.config.snapshot).toBe(reaffirm ? "old" : "current");
     await seedCompany();
-    expect((await reconcile()).action).toBe("skipped");
-    expect((await reconcile()).environment.status).toBe("archived");
+    expect((await reconcile()).environment.status).toBe(reaffirm ? "archived" : "active");
   });
 
   it("preserves a forged unbound archive through repeated reconciliation and later company bindings", async () => {
@@ -1788,6 +1788,8 @@ describeEmbeddedPostgres("environmentService leases", () => {
       .where(eq(builtInManagedResources.companyId, companyId));
     expect(binding?.defaultsJson.status).toBe("archived");
     expect(binding?.defaultsJson._paperclipManagedArchiveToken).toBeTypeOf("string");
+    // Simulate an automatic archive written by a release before the dedicated column existed.
+    await db.update(environments).set({ managedArchiveToken: null }).where(eq(environments.id, original.environment.id));
     const restored = await svc.ensureManagedSandboxEnvironment({ ...input, config: { snapshot: "current" } });
     expect(restored).toMatchObject({
       action: "updated", stockStatus: "stock_update_available", updateAvailable: false,
