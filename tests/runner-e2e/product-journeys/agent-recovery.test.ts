@@ -18,6 +18,33 @@ function snapshot() {
 }
 afterEach(() => vi.useRealTimers());
 
+it("reports an owned pre-provider outage even when its scheduled successor sorts first", () => {
+  const state = snapshot();
+  const source = {
+    id: "bootstrap", companyId: "company", agentId: "agent", issueId: "task",
+    status: "failed", runtimeMode: "legacy", runtimeModeResolvedAt: null,
+    errorCode: "environment_provider_unavailable",
+    contextSnapshot: { issueId: "task" },
+    resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+  };
+  const retry = {
+    id: "retry", companyId: "company", agentId: "agent", issueId: "task",
+    status: "scheduled_retry", runtimeMode: "legacy", runtimeModeResolvedAt: null,
+    startedAt: null, finishedAt: null, retryOfRunId: source.id,
+    contextSnapshot: { issueId: "task", retryOfRunId: source.id },
+    execution: { phase: "retry_scheduled", predecessorRunId: source.id },
+  };
+  state.taskRuns = [retry, source];
+  expect(() => validateAgentTaskState(context, "task", state, 3)).toThrow("environment_provider_unavailable");
+  expect(agentTaskSettled(state, 3)).toBe(false);
+
+  retry.agentId = "another-agent";
+  expect(() => validateAgentTaskState(context, "task", state, 3)).toThrow("agent_run_binding_mismatch");
+  retry.agentId = "agent";
+  retry.contextSnapshot.retryOfRunId = "another-run";
+  expect(() => validateAgentTaskState(context, "task", state, 3)).toThrow("agent_run_binding_mismatch");
+});
+
 it("observes a scheduled exact-run recovery through success within the original deadline and run limit", async () => {
   vi.useFakeTimers();
   const state = snapshot(), deadline = Date.now() + 5_000;

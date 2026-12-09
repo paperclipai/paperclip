@@ -15,7 +15,7 @@ import { taskSearchFilter } from "./task-search-filter.js";
 import { askQuestion, taskCreate } from "./basic-flows.js";
 import { taskDocumentPersistence } from "./task-document-flow.js";
 import { projectTaskContext } from "./project-context-flow.js";
-import { runAgentJourney } from "./agent-flows.js";
+import { AgentRunValidationError, runAgentJourney } from "./agent-flows.js";
 import { retainHireRequestFailure } from "./hire-delegate-flow.js";
 import { runActiveFollowup } from "./active-followup-flow.js";
 import { runClarificationJourney } from "./clarification-flow.js";
@@ -72,7 +72,7 @@ async function withinLifecycleDeadline<T>(deadlineAt: number, code: string, oper
 }
 
 export function journeyFailure(error: unknown): { outcome: Exclude<JourneyOutcome, "passed">; code: string } {
-  if (error instanceof JourneyError) return error;
+  if (error instanceof JourneyError) return { outcome: error.outcome, code: error.code };
   const candidate = error as { outcome?: string; code?: string } | null;
   if (candidate && ["failed", "blocked", "unsupported"].includes(candidate.outcome ?? "") && /^[a-z][a-z0-9_-]{0,100}$/.test(candidate.code ?? "")) {
     return { outcome: candidate.outcome as Exclude<JourneyOutcome, "passed">, code: candidate.code! };
@@ -356,6 +356,14 @@ export async function launchProductJourneys(args: string[], repositoryRoot: stri
         await captureProductScreenshot(ready.page, ready.api.origin, path.join(evidenceDir, `${id}.png`), deadlineAt);
         result.screenshots = [{ id, label: productJourneys.find(j => j.id === id)!.label, file: `${id}.png` }];
       } catch (error) {
+        if (error instanceof AgentRunValidationError) {
+          try {
+            const directory = path.join(outputDir, "private-stories", id);
+            await mkdir(directory, { recursive: true, mode: 0o700 });
+            await writeFile(path.join(directory, "agent-run-validation.json"),
+              JSON.stringify({ code: error.code, ...error.observation }, null, 2), { mode: 0o600 });
+          } catch { /* Preserve the original run failure if the receipt cannot be written. */ }
+        }
         if (id === "hire-delegate-reuse" && phase === "setup") {
           await retainHireRequestFailure(path.join(outputDir, "private-stories", id), error);
         }

@@ -2,9 +2,17 @@ import { describe, expect, it } from "vitest";
 import { ConnectionFailure } from "../connection-config.js";
 import { connectionRequestDiagnostic } from "../connection-target.js";
 import { editCreatedSkillThroughStudio } from "../skill-studio-flow.js";
+import { AgentRunValidationError } from "./agent-flows.js";
 import { journeyFailure } from "./launch.js";
 
 describe("journeyFailure", () => {
+  it("keeps the run binding observation out of the public failure", () => {
+    const issueId = "11111111-1111-4111-8111-111111111111";
+    const error = new AgentRunValidationError("agent_run_binding_mismatch", issueId, { id: "private-value" }, ["model"]);
+    expect(error.observation).toEqual({ issueId, runId: null, fields: ["model"] });
+    expect(journeyFailure(error)).toEqual({ outcome: "failed", code: "agent_run_binding_mismatch" });
+  });
+
   it("keeps the controlled HTTP status code from a failed API request", () => {
     expect(journeyFailure(new ConnectionFailure("api_status_500"))).toEqual({ outcome: "failed", code: "api_status_500" });
     expect(journeyFailure(new ConnectionFailure("api_status_409"))).toEqual({ outcome: "failed", code: "api_status_409" });
