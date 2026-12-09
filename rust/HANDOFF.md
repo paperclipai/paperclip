@@ -149,6 +149,19 @@ so clippy runs the same compiler as the build; otherwise E0514 stale-artifact er
   lookup joined with `auth_users` and expiry, and the session board actor
   (instance-admin flag + active memberships, source "session"). No route answers changed;
   the credentialed envelope wave consumes this.
+- **Environment discovery (2026-12-09, safety-relevant):** port 54329 — the embedded-postgres
+  port every record/replay start uses (config `embeddedPostgresPort`) — is held by a Dec-5
+  leftover postgres (`rust/scratch/try2` data dir, PID 3580031) whose `paperclip` database IS
+  the replay oracle: the recorded bodies live there (a `board_api_keys` fixture row
+  `clp_board_a3f9…f607` / hash 956fa3b2…35ca, user `local-board`, was inserted there for the
+  bearer wave). Ports 54330 (`~/leeroy/clippy` demo) and 54331 (**the user's real
+  `~/.paperclip` instance**) are ALSO held. Consequence: any new record/replay start
+  port-walks 54329→54330→54331 and can land the original on the user's real instance DB.
+  Bearer-case recording is therefore BLOCKED (see MAP) until the leftovers are resolved by
+  the user; killing 54329 breaks existing replay until cases are re-anchored. Do not kill
+  54329/54330/54331 without the user. The W5 credentials kernel stays callable core
+  (documented wiring point: bearer requests consult `credentials::` before the fallback
+  proxies).
 - Overnight additions (same wave): `GET /api/issues/:issueId/live-runs`
   (`clippy_core::issue_runs`: identifier/UUID resolution incl. the strict `isUuidLike`
   version/variant gate, dashboard-conversation privacy 404s; ISSUE_LIVE_RUNS switch — answers
