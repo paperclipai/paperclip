@@ -1534,7 +1534,7 @@ export function environmentRoutes(
     async (req, res) => {
       const companyId = req.params.companyId as string;
       assertCanAccessInstanceEnvironments(req);
-      if (req.body.driver === "sandbox") {
+      if (req.body.driver === "sandbox" || req.body.driver === "ssh") {
         await assertCanReadSecretsForDraftProbe(req, companyId);
       }
       const actor = getActorInfo(req);

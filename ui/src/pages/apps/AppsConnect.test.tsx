@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { getConnectableAppDefinition } from "@paperclipai/shared";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { toolsApi } from "@/api/tools";
 import { AppsConnect } from "./AppsConnect";
 
 const mocks = vi.hoisted(() => ({
@@ -19,6 +21,14 @@ vi.mock("@/lib/router", () => ({
 
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: "company-1" }),
+}));
+
+vi.mock("@/context/BreadcrumbContext", () => ({
+  useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
+}));
+
+vi.mock("@/context/ToastContext", () => ({
+  useToast: () => ({ pushToast: vi.fn() }),
 }));
 
 vi.mock("@/api/ai-connections", () => ({
@@ -127,23 +137,46 @@ describe("AppsConnect Antigravity routing and branding", () => {
     });
   });
 
-  it("renders Connect Antigravity with the Antigravity logo and hosted sign-in prompt for source=antigravity", async () => {
+  it("renders Antigravity on the shared model connect page with its sign-in inside the card", async () => {
+    vi.mocked(toolsApi.listGallery).mockResolvedValueOnce({
+      apps: [getConnectableAppDefinition("antigravity")!],
+      capabilities: { canCreateOrganizationGrant: true, canSetCompanyInstall: true },
+    } as never);
     mocks.searchParams = new URLSearchParams({ source: "antigravity" });
     renderAppsConnect();
 
     await vi.waitFor(() => {
-      expect(host.querySelector("h2")?.textContent).toBe("Connect Antigravity");
+      expect(host.querySelector("h1")?.textContent).toBe("Connect Antigravity");
     });
     await vi.waitFor(() => {
       expect(host.querySelector('input[aria-label="Antigravity authorization code or callback URL"]')).not.toBeNull();
     });
+    const buttons = () => Array.from(host.querySelectorAll("button")).map((button) => button.textContent?.trim());
     expect(host.querySelector('img[src="/brands/apps/antigravity.svg"]')).not.toBeNull();
-    expect(host.textContent).toContain("Sign in to Antigravity");
+    expect(host.textContent).toContain("Connection name");
+    expect(buttons()).toContain("Sign in");
+    expect(buttons()).not.toContain("Sign in to Antigravity");
+    expect(buttons()).not.toContain("Back");
     expect(host.textContent).not.toContain("Connect Google");
-    const primarySignIn = Array.from(host.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "Sign in to Antigravity",
-    ) as HTMLButtonElement | undefined;
-    expect(primarySignIn).toBeDefined();
-    expect(primarySignIn!.disabled).toBe(false);
+  });
+
+  it("omits the agent instructions editor on the connection setup page for apps with an instruction template", async () => {
+    const buffer = getConnectableAppDefinition("buffer")!;
+    vi.mocked(toolsApi.listGallery).mockResolvedValueOnce({
+      apps: [buffer],
+      capabilities: {
+        canCreateOrganizationGrant: true,
+        canSetCompanyInstall: true,
+      },
+    } as never);
+    mocks.searchParams = new URLSearchParams({ source: "buffer" });
+    renderAppsConnect();
+
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("Connect Buffer");
+      expect(host.textContent).toContain("Continue to sign in");
+    });
+    expect(host.querySelector('section[aria-label="Agent instructions"]')).toBeNull();
+    expect(host.textContent).not.toContain("Tell agents to use Buffer");
   });
 });

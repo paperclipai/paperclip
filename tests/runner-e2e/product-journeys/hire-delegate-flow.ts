@@ -7,6 +7,7 @@ import { buildAgentMentionHref, buildProjectMentionHref, parseAgentMentionHref, 
 import { sendChatMessage, readChatOutputDocument, type ChatIssue, type ChatRun } from "../chat-flow.js";
 import { assertChatHire, mutableIssueSnapshot } from "../chat-hardening.js";
 import { isTransientConnectionFailure } from "../connection-config.js";
+import { connectionRequestDiagnostic } from "../connection-target.js";
 import { assertHireAuditCoverage, assertHireBinding, assertHireDocument, assertHireRuns, assertHireTaskCreation, hireDelegateNames, hireResultLinkMatches, hireRunIssueId, observedHireResources, readHireConnectionChoice, type HireScope } from "./hire-delegate-evidence.js";
 import { JourneyError, type JourneyContext, type JourneyEvidence, type TargetSession } from "./types.js";
 import { sendHireHandoffMessage } from "./hire-delegate-composer.js";
@@ -37,6 +38,26 @@ export function hireHandoffMentions(scope: Pick<HireScope, "companyId" | "leadId
 }
 
 export async function hireDelegateReuse(context: JourneyContext, session: TargetSession, campaignId: string, evidence: JourneyEvidence, options: Options) {
+  try {
+    await runHireDelegateReuse(context, session, campaignId, evidence, options);
+  } catch (error) {
+    await retainHireRequestFailure(options.directory, error);
+    throw error;
+  }
+}
+
+export async function retainHireRequestFailure(directory: string, error: unknown) {
+  const diagnostic = connectionRequestDiagnostic(error);
+  if (!diagnostic) return;
+  try {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    await writeFile(path.join(directory, "api-request-failure.json"), JSON.stringify(diagnostic), { mode: 0o600 });
+  } catch {
+    console.warn("hire_delegate_api_diagnostic_write_failed");
+  }
+}
+
+async function runHireDelegateReuse(context: JourneyContext, session: TargetSession, campaignId: string, evidence: JourneyEvidence, options: Options) {
   const { api, page } = context, agent = context.agent;
   if (!agent || agent.runtimeMode !== "native" || !context.environmentId) throw new JourneyError("unsupported", "native_agent_and_environment_required");
   const features = await api.get<Row>("/api/instance/settings/experimental");

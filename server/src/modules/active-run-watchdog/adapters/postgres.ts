@@ -6,7 +6,7 @@ import { notifyNativeStatusReassessment } from "../../../services/native-status-
 import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-workspace-export-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../../../services/cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
-import { and, asc, desc, eq, gt, gte, inArray, ne, notInArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -164,43 +164,51 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
     const ids = [...new Set(runIds)];
     const result = new Map<string, FindLatestDecisionResult>();
     if (ids.length === 0) return result;
-    const [quietUntilRows, dismissedRows] = await Promise.all([
-      db
-        .selectDistinctOn([heartbeatRunWatchdogDecisions.runId], {
+    // Combine active snooze/continue and false-positive dismissal lookups into
+    // one indexed scan over (company_id, run_id, created_at), returning at most
+    // two rows per run (latest quiet-until + dismissed marker).
+    const decisionBucket = sql`case when ${heartbeatRunWatchdogDecisions.decision} = 'dismissed_false_positive' then 0 else 1 end`;
+    const rows = await db
+      .selectDistinctOn(
+        [heartbeatRunWatchdogDecisions.runId, decisionBucket],
+        {
           runId: heartbeatRunWatchdogDecisions.runId,
           decision: heartbeatRunWatchdogDecisions.decision,
           snoozedUntil: heartbeatRunWatchdogDecisions.snoozedUntil,
-        })
-        .from(heartbeatRunWatchdogDecisions)
-        .where(
-          and(
-            eq(heartbeatRunWatchdogDecisions.companyId, companyId),
-            inArray(heartbeatRunWatchdogDecisions.runId, ids),
-            inArray(heartbeatRunWatchdogDecisions.decision, ["snooze", "continue"]),
-            gt(heartbeatRunWatchdogDecisions.snoozedUntil, now),
-          ),
-        )
-        .orderBy(heartbeatRunWatchdogDecisions.runId, desc(heartbeatRunWatchdogDecisions.createdAt)),
-      db
-        .selectDistinct({ runId: heartbeatRunWatchdogDecisions.runId })
-        .from(heartbeatRunWatchdogDecisions)
-        .where(
-          and(
-            eq(heartbeatRunWatchdogDecisions.companyId, companyId),
-            inArray(heartbeatRunWatchdogDecisions.runId, ids),
+        },
+      )
+      .from(heartbeatRunWatchdogDecisions)
+      .where(
+        and(
+          eq(heartbeatRunWatchdogDecisions.companyId, companyId),
+          inArray(heartbeatRunWatchdogDecisions.runId, ids),
+          or(
             eq(heartbeatRunWatchdogDecisions.decision, "dismissed_false_positive"),
+            and(
+              inArray(heartbeatRunWatchdogDecisions.decision, ["snooze", "continue"]),
+              gt(heartbeatRunWatchdogDecisions.snoozedUntil, now),
+            ),
           ),
         ),
-    ]);
-    const quietUntilByRun = new Map(quietUntilRows.map((row) => [row.runId, row]));
-    const dismissed = new Set(dismissedRows.map((row) => row.runId));
+      )
+      .orderBy(heartbeatRunWatchdogDecisions.runId, decisionBucket, desc(heartbeatRunWatchdogDecisions.createdAt));
+    const quietUntilByRun = new Map<string, { decision: "snooze" | "continue"; snoozedUntil: Date }>();
+    const dismissed = new Set<string>();
+    for (const row of rows) {
+      if (row.decision === "dismissed_false_positive") {
+        dismissed.add(row.runId);
+      } else if (
+        (row.decision === "snooze" || row.decision === "continue")
+        && row.snoozedUntil
+        && !quietUntilByRun.has(row.runId)
+      ) {
+        quietUntilByRun.set(row.runId, { decision: row.decision, snoozedUntil: row.snoozedUntil });
+      }
+    }
     for (const runId of ids) {
-      const quietUntilRow = quietUntilByRun.get(runId);
       result.set(runId, {
         dismissedFalsePositive: dismissed.has(runId),
-        quietUntilDecision: quietUntilRow && quietUntilRow.snoozedUntil
-          ? { decision: quietUntilRow.decision as "snooze" | "continue", snoozedUntil: quietUntilRow.snoozedUntil }
-          : null,
+        quietUntilDecision: quietUntilByRun.get(runId) ?? null,
       });
     }
     return result;

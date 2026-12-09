@@ -21,8 +21,7 @@ import { StepHeader } from "./ConnectionSetupHeader";
 import { GoogleWorkspaceServicesDialog } from "./GoogleWorkspaceServices";
 import type { GenericMcpProbeResult, GoogleWorkspaceServiceSelection } from "@paperclipai/shared";
 export { StepHeader } from "./ConnectionSetupHeader";
-import { ConnectionInstructionsEditor } from "./ConnectionInstructions";
-import { connectionInstructionsConfig, defaultConnectionAgentInstructions, type ConnectionAgentInstructions } from "@paperclipai/shared";
+import { connectionInstructionsConfig } from "@paperclipai/shared";
 import { RemoteMcpProductionSetup } from "./remote-mcp/RemoteMcpProductionSetup";
 import { findAggregatorApp } from "@paperclipai/shared/aggregator-app-catalog";
 import { useMemoryConnectorsEnabled } from "@/hooks/useMemoryConnectorsEnabled";
@@ -414,10 +413,16 @@ function defaultInstallChoiceFor(method: ConnectionMethodDef | null, requestedAg
   return requestedAgentId || method?.ai?.provider === "github" || defaultGrantKindFor(method) === "agent" ? "specific" : "all";
 }
 
-function configuredAgentIdentity(connection: ToolConnection): string | undefined {
+function oauthConfigRecord(
+  connection: Pick<ToolConnection, "config">,
+): Record<string, unknown> | null {
   const oauth = connection.config?.oauth;
-  if (!oauth || typeof oauth !== "object" || Array.isArray(oauth)) return undefined;
-  const value = (oauth as Record<string, unknown>).connectorSubjectAgentId;
+  if (!oauth || typeof oauth !== "object" || Array.isArray(oauth)) return null;
+  return oauth as Record<string, unknown>;
+}
+
+function configuredAgentIdentity(connection: ToolConnection): string | undefined {
+  const value = oauthConfigRecord(connection)?.connectorSubjectAgentId;
   return typeof value === "string" ? value : undefined;
 }
 
@@ -616,6 +621,42 @@ export interface ConnectionSetupFlowProps {
   onCancel?: () => void;
 }
 
+export interface DialogOAuthBaseline {
+  connectionId: string;
+  wasActive: boolean;
+  connectedAt: string | null;
+}
+
+export function connectionOAuthConnectedAt(
+  connection: Pick<ToolConnection, "config">,
+): string | null {
+  const connectedAt = oauthConfigRecord(connection)?.connectedAt;
+  return typeof connectedAt === "string" && connectedAt.trim() ? connectedAt : null;
+}
+
+export function dialogOAuthBaselineFor(
+  connection: Pick<ToolConnection, "id" | "status" | "firstSignInPending" | "config">,
+): DialogOAuthBaseline {
+  return {
+    connectionId: connection.id,
+    wasActive: connection.status === "active" && connection.firstSignInPending !== true,
+    connectedAt: connectionOAuthConnectedAt(connection),
+  };
+}
+
+export function hasDialogOAuthCompleted(
+  connection: Pick<ToolConnection, "id" | "status" | "firstSignInPending" | "config">,
+  baseline: DialogOAuthBaseline | null,
+  hasPopupReturnProof: boolean,
+): boolean {
+  if (connection.status !== "active" || connection.firstSignInPending === true) return false;
+  if (hasPopupReturnProof) return true;
+  if (!baseline || baseline.connectionId !== connection.id) return false;
+  if (!baseline.wasActive) return true;
+  const nextConnectedAt = connectionOAuthConnectedAt(connection);
+  return Boolean(nextConnectedAt && nextConnectedAt !== baseline.connectedAt);
+}
+
 /**
  * The single connection setup implementation used by both the Apps store and
  * task-hosted connection intents. Hosts supply presentation and completion
@@ -800,7 +841,6 @@ function StandardConnectionSetupFlow({
   const [curatedOAuthClientSecret, setCuratedOAuthClientSecret] = useState("");
   const [vercelConnector, setVercelConnector] = useState("");
   const [connectionMethodKey, setConnectionMethodKey] = useState(aiConnection && aiConnection.mode !== "responsible_user" ? `ai-${aiConnection.method}` : "");
-  const [instructionDraft, setInstructionDraft] = useState<{ slug: string; value: ConnectionAgentInstructions } | null>(null);
   const [configValues, setConfigValues] = useState<Record<string, string | boolean>>({});
   const [pluginSettings, setPluginSettings] = useState<Record<string, unknown>>({});
   const [googleSheetsLinks, setGoogleSheetsLinks] = useState("");
@@ -851,6 +891,11 @@ function StandardConnectionSetupFlow({
   const [completedResumeConnectionId, setCompletedResumeConnectionId] = useState<string | null>(null);
   const oauthPopupRef = useRef<Window | null>(null);
   const [dialogOAuthConnectionId, setDialogOAuthConnectionId] = useState<string | null>(null);
+  const dialogOAuthBaselineRef = useRef<DialogOAuthBaseline | null>(null);
+  const beginDialogOAuthTracking = useCallback((connection: ToolConnection) => {
+    dialogOAuthBaselineRef.current = dialogOAuthBaselineFor(connection);
+    setDialogOAuthConnectionId(connection.id);
+  }, []);
   const [authorizationFallbackUrl, setAuthorizationFallbackUrl] = useState<string | null>(null);
   const oauthHandoffAbortRef = useRef<AbortController | null>(null);
   const oauthLookupScope = JSON.stringify([selectedCompanyId, requestedAppKey, resumeConnectionId, connectionIntentId, credentialSource, host, createNewConnection]);
@@ -965,7 +1010,7 @@ function StandardConnectionSetupFlow({
   }, [onPhaseChange]);
 
   useEffect(() => {
-    if (oauthPhase !== "redirecting") return;
+    if (oauthPhase !== "redirecting" || dialogOAuthConnectionId) return;
     const timer = window.setInterval(() => {
       if (!oauthPopupRef.current?.closed) return;
       setOAuthPhase("error");
@@ -974,7 +1019,7 @@ function StandardConnectionSetupFlow({
       onPhaseChange?.("needs_retry");
     }, 1_000);
     return () => window.clearInterval(timer);
-  }, [host, oauthPhase, onPhaseChange]);
+  }, [dialogOAuthConnectionId, host, oauthPhase, onPhaseChange]);
 
   const prepareAndOpenOAuth = useCallback(async (
     start: Pick<ToolOAuthStartResult, "authorizationUrl" | "handoff">,
@@ -1078,7 +1123,11 @@ function StandardConnectionSetupFlow({
       checking = true;
       try {
         const connection = await toolsApi.getConnection(dialogOAuthConnectionId, { fresh: true });
-        if (!cancelled && connection.status === "active" && connection.firstSignInPending !== true) {
+        if (
+          !cancelled &&
+          hasDialogOAuthCompleted(connection, dialogOAuthBaselineRef.current, Boolean(popupToClose))
+        ) {
+          dialogOAuthBaselineRef.current = null;
           setDialogOAuthConnectionId(null);
           setAuthorizationFallbackUrl(null);
           popupToClose?.close();
@@ -1114,10 +1163,8 @@ function StandardConnectionSetupFlow({
         return;
       }
       if (popup.closed) {
-        setDialogOAuthConnectionId(null);
-        setAuthorizationFallbackUrl(null);
-        setOAuthPhase("error");
-        setOAuthError("The sign-in window closed. Try again to finish connecting.");
+        oauthPopupRef.current = null;
+        await finishIfActivated(null);
         return;
       }
       const outcome = readOAuthWindowOutcome(popup, dialogOAuthConnectionId);
@@ -1533,15 +1580,6 @@ function StandardConnectionSetupFlow({
     }
   };
 
-  const instructionConnection = resumeConnection ?? reconnectConnection ?? resumableOAuthConnection;
-  const instructionTemplate = entry?.agentInstructions;
-  const instructionValue = entry && instructionTemplate
-    ? instructionDraft?.slug === entry.slug ? instructionDraft.value
-      : instructionConnection ? instructionConnection.agentInstructions ?? { ...defaultConnectionAgentInstructions(instructionTemplate)!, enabled: false }
-      : defaultConnectionAgentInstructions(instructionTemplate)
-    : null;
-  const instructionsValid = !instructionValue || Boolean(instructionValue.text.trim());
-
   const applyGenericConnectGuidance = useCallback((guidance: GenericConnectGuidance) => {
     const patch = genericGuidanceFormPatch(guidance);
     setLinkGuidance(patch.guidance);
@@ -1566,10 +1604,6 @@ function StandardConnectionSetupFlow({
           connectionId: connection.id,
           access: installChoice === "all" ? "all_agents" : { agentIds: [...installAgentIds] },
         });
-      }
-      // Persist before navigation, including retries that reuse an existing OAuth draft.
-      if (instructionValue && JSON.stringify(instructionValue) !== JSON.stringify(connection.agentInstructions)) {
-        await toolsApi.updateConnection(connection.id, { agentInstructions: instructionValue });
       }
       return toolsApi.startOAuth(connection.id, {
       ...(connection.config?.sourceTemplateKey === "google-workspace" && workspaceSelectionRef.current ? { workspaceServices: workspaceSelectionRef.current } : {}),
@@ -1616,16 +1650,16 @@ function StandardConnectionSetupFlow({
       setWorkspaceConsent(() => () => {
         onPhaseChange?.("authorizing");
         reserveOAuthPopup();
-        if (!connectionIntentId) setDialogOAuthConnectionId(connection.id);
+        if (!connectionIntentId) beginDialogOAuthTracking(connection);
         mutateOAuthStart(connection);
       });
       return;
     }
     onPhaseChange?.("authorizing");
     reserveOAuthPopup();
-    if (!connectionIntentId) setDialogOAuthConnectionId(connection.id);
+    if (!connectionIntentId) beginDialogOAuthTracking(connection);
     mutateOAuthStart(connection);
-  }, [mutateOAuthStart, onPhaseChange, reserveOAuthPopup, host, connectionIntentId, trackFirstSignInDraft]);
+  }, [mutateOAuthStart, onPhaseChange, reserveOAuthPopup, host, connectionIntentId, trackFirstSignInDraft, beginDialogOAuthTracking]);
 
   /**
    * Commit the Access step's agent reach for a connection. Shared by the
@@ -1691,7 +1725,6 @@ function StandardConnectionSetupFlow({
           ...(awsRole.saveDraft ? { saveDraft: true } : {}),
           ...(connectEntry.slug === "google-workspace" && workspaceSelectionRef.current ? { workspaceServices: workspaceSelectionRef.current } : {}),
           galleryKey: connectEntry.slug,
-          ...(instructionValue ? { agentInstructions: instructionValue } : {}),
           ...(connectionMethodKey ? { connectionMethodKey } : {}),
           name: connectionName,
           credentialSource,
@@ -1809,7 +1842,7 @@ function StandardConnectionSetupFlow({
         const startUrl = result.auth.startUrl?.trim();
         if (startUrl && !connectionIntentId) {
           trackFirstSignInDraft(result.connection);
-          setDialogOAuthConnectionId(result.connectionId);
+          beginDialogOAuthTracking(result.connection);
           void prepareAndOpenOAuth({ authorizationUrl: startUrl, handoff: result.auth.handoff });
         } else startOAuth(result.connection);
         return;
@@ -2301,7 +2334,6 @@ function StandardConnectionSetupFlow({
       const finished = await toolsApi.finishApp(selectedCompanyId!, connected.connectionId, {
         enabledCatalogEntryIds: enabledIds,
         askFirstCatalogEntryIds: askFirstIds,
-        ...(instructionValue ? { agentInstructions: instructionValue } : {}),
         access: selection,
         ...(requestedAgentId || preservingSavedAccess ? { preserveExistingAccess: true } : {}),
       });
@@ -2541,6 +2573,26 @@ function StandardConnectionSetupFlow({
   }
 
   const credentialSourceMethods = connectionMethodsForCredentialSource(entry, credentialSource);
+  const changeConnectionMethod = (nextMethod: ConnectionMethodDef | null) => {
+    setConnectionMethodKey(nextMethod?.key ?? "");
+    setOAuthError(null);
+    setAuthorizationFallbackUrl(null);
+    // Capability/auth changes must not broaden the audience selected
+    // on Access (including choices restored after Cloud enrollment).
+    if (
+      !reconnectGrantKind
+      && nextMethod?.grantKinds
+      && !nextMethod.grantKinds.includes(grantKind)
+    ) {
+      setGrantKind(defaultGrantKindFor(nextMethod, Boolean(requestedAgentId)));
+    }
+    setCredentials({});
+    setCuratedOAuthClientId("");
+    setCuratedOAuthClientSecret("");
+    setVercelConnector("");
+    setConfigValues(defaultMethodConfig(nextMethod));
+    setPluginSettings({});
+  };
   const setupCredentialSourceMethods = preEnrollmentManagedMethod
     ? [preEnrollmentManagedMethod]
     : credentialSourceMethods;
@@ -2608,7 +2660,6 @@ function StandardConnectionSetupFlow({
       preserveAgentAccess={preservesAgentAccess}
       disabled={connectMutation.isPending || oauthStartMutation.isPending}
     />
-    {entry && instructionTemplate && instructionValue && <div className="mt-6"><ConnectionInstructionsEditor provider={entry.name} template={instructionTemplate} value={instructionValue} onChange={(value) => setInstructionDraft({ slug: entry.slug, value })} disabled={connectMutation.isPending || oauthStartMutation.isPending} /></div>}
     {additionalSettings && <div className="mt-6">{additionalSettings}</div>}
     </>
     )
@@ -2782,8 +2833,7 @@ function StandardConnectionSetupFlow({
         && !resumeConnectionId
         && !SIGN_IN_GUIDANCE_SLUGS.has(entry.slug)
         && entry.slug !== "google-workspace"
-        && additionalSettingsValid
-        && instructionsValid,
+        && additionalSettingsValid,
       ),
       begin: () => void beginDirectOAuth(),
     };
@@ -2811,7 +2861,7 @@ function StandardConnectionSetupFlow({
           </div>
         ) : null}
         defaults={curatedOAuthDefaults}
-        settingsValid={additionalSettingsValid && instructionsValid}
+        settingsValid={additionalSettingsValid}
         onOpenAuthorization={openAuthorizationTab}
         cancelling={cancellingSignIn}
         onRetry={beginDirectOAuth}
@@ -2900,9 +2950,14 @@ function StandardConnectionSetupFlow({
     ?? (!connectionMethodKey && entry?.methods.every(method => method.ai) ? entry.methods[0]?.ai : undefined);
   const awsRoleStep = awsRoleSetup.renderStep({
     testing: connectMutation.isPending, connect: connectApp,
+    selectMethod: (key) => {
+      const nextMethod = credentialSourceMethods.find((candidate) => candidate.key === key);
+      if (nextMethod) changeConnectionMethod(nextMethod);
+    },
     accessLevel: configValues.accessLevel === "full" || configValues.accessLevel === "read_only" ? configValues.accessLevel : undefined,
   });
   const credentialStep = awsRoleStep ?? (entry ? renderCredentialStep?.({ app: entry, name: galleryName || entry.name, grantKind: effectiveGrantKind, agentIds: [...installAgentIds], allAgents: installChoice === "all", onBack: () => backToGallery() }) ?? (aiMethod && selectedCompanyId ? <><AiConnectionCredentialStep
+    connectPage
     defaults={reconnectConnection ? undefined : connectionDefaults}
     companyId={selectedCompanyId} provider={aiMethod.provider} fixedMethod={Boolean(aiConnection && aiConnection.mode !== "responsible_user")} initialMethod={reconnectConnection?.connectionPurpose === "ai" ? (reconnectConnection.config?.ai as { method: "subscription" | "api_key" }).method : aiMethod.method}
     connectionId={reconnectConnection?.connectionPurpose === "ai" ? reconnectConnection.id : undefined}
@@ -3094,7 +3149,7 @@ function StandardConnectionSetupFlow({
         </div>
       ) : step === "key" && entry && credentialStep !== undefined ? credentialStep : step === "key" && entry ? (
         <KeyStep
-          settingsValid={additionalSettingsValid && instructionsValid && !dedicatedAgentMissing}
+          settingsValid={additionalSettingsValid && !dedicatedAgentMissing}
           entry={entry}
           selfHostedGoogleApp={!cloudInstance && Boolean(getConnectableAppDefinition(entry.slug)?.methods.some(isCloudOnlyConnectionMethod))}
           error={connectMutation.error ? describeError(connectMutation.error).body : oauthError}
@@ -3117,26 +3172,7 @@ function StandardConnectionSetupFlow({
           onVercelConnectorChange={setVercelConnector}
           vercelConnectAvailability={galleryQuery.data?.credentialSources?.vercelConnect ?? null}
           methodKey={connectionMethodKey}
-          onMethodChange={(nextMethod) => {
-            setConnectionMethodKey(nextMethod?.key ?? "");
-            setOAuthError(null);
-            setAuthorizationFallbackUrl(null);
-            // Capability/auth changes must not broaden the audience selected
-            // on Access (including choices restored after Cloud enrollment).
-            if (
-              !reconnectGrantKind
-              && nextMethod?.grantKinds
-              && !nextMethod.grantKinds.includes(grantKind)
-            ) {
-              setGrantKind(defaultGrantKindFor(nextMethod, Boolean(requestedAgentId)));
-            }
-            setCredentials({});
-            setCuratedOAuthClientId("");
-            setCuratedOAuthClientSecret("");
-            setVercelConnector("");
-            setConfigValues(defaultMethodConfig(nextMethod));
-            setPluginSettings({});
-          }}
+          onMethodChange={changeConnectionMethod}
           configValues={configValues}
           onConfigChange={setConfigValues}
           pluginSettings={pluginSettings}
@@ -3886,7 +3922,7 @@ function KeyStep({
   const capabilityGroups = useMemo(() => {
     if (!methods.some((candidate) => candidate.capabilityProfile)) return [];
     return Array.from(methods.reduce((groups, candidate) => {
-      const key = candidate.capabilityProfile!.key;
+      const key = candidate.capabilityProfile?.key ?? candidate.key;
       const existing = groups.get(key);
       if (existing) {
         existing.methods.push(candidate);

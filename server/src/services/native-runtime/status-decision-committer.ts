@@ -2811,6 +2811,13 @@ export async function commitNativeStatusDecision(input: {
           : {}),
       },
     });
+    // A superseding assessment only links decision history for this chat. The
+    // linked-task panels read task handoffs, questions and human decisions.
+    if (issue.conversationAgentId && input.decision.statusAction === "preserve" &&
+        reasonCode === "prior_status_terminal_preserved" && materialized.length === 1 &&
+        materialized[0]?.effectKind === "append_superseding_assessment") {
+      publication.payload.chatTaskPanelsUnchanged = true;
+    }
     publications.push(publication);
     return {
       decision: { ...decisionRow, applicationState },

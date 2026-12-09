@@ -15,6 +15,7 @@ import { redactCommandText } from "./command-redaction.js";
 import { paperclipChatFilePreparationDelivery } from "./chat-file-delivery.js";
 import { withoutModelHiddenRunIds } from "./model-facing-history.js";
 import {
+  PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL,
   PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES,
   resolvePaperclipRunnerModel,
   normalizeLegacyRunnerProvider,
@@ -148,7 +149,13 @@ export function signalRunningProcess(
   }
 }
 
-export const runningProcesses = new Map<string, RunningProcess>();
+const RUNNING_PROCESSES_KEY: unique symbol = Symbol.for("paperclipai.adapter-utils.runningProcesses");
+type RunningProcessesGlobal = typeof globalThis & {
+  [RUNNING_PROCESSES_KEY]?: Map<string, RunningProcess>;
+};
+const runningProcessesGlobal = globalThis as RunningProcessesGlobal;
+export const runningProcesses: Map<string, RunningProcess> =
+  runningProcessesGlobal[RUNNING_PROCESSES_KEY] ??= new Map<string, RunningProcess>();
 export const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
 export const MAX_EXCERPT_BYTES = 32 * 1024;
 const TERMINAL_RESULT_SCAN_OVERLAP_CHARS = 64 * 1024;
@@ -4540,8 +4547,11 @@ export function normalizePaperclipRunnerAdapterConfig(
   }
   if (next.provider === "acpx") {
     next.acpxAgent ??= "claude";
-    if (next.acpxAgent !== "pi" && next.acpxAgent !== "kimi") {
+    if (next.acpxAgent === "claude") {
       next.model = resolvePaperclipRunnerModel("acpx", config.model);
+    } else if (next.acpxAgent === "grok") {
+      const configured = typeof config.model === "string" ? config.model.trim() : "";
+      next.model = configured || PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL;
     }
   }
   // No stored lifecycle means the product default for these providers; never
