@@ -60,6 +60,28 @@ The cost reports above use the current UTC calendar month by default. To change 
 - `from` and `to` — an ISO date or an ISO date-time with an offset
 - `period=all` — all recorded costs. Do not combine it with `from` or `to`
 
+## Token Totals and `usageKnown`
+
+Report rows that carry token totals (`inputTokens`, `cachedInputTokens`, `outputTokens`) also carry an optional boolean, `usageKnown`. The token totals do not change. `usageKnown` says whether they are complete per-run counts.
+
+It appears on:
+
+- `costs/by-user`, `costs/by-agent`, `costs/by-agent-model`, `costs/by-provider`, `costs/by-biller`, `costs/window-spend`, and `costs/by-project`
+- `GET /api/issues/{issueId}/cost-summary`
+- the `usage` of each account in `costs/subscriptions`
+- the window, daily, agent, and provider usage of `GET /api/companies/{companyId}/users/{userSlug}/profile`
+- each span of `GET /api/companies/{companyId}/timeline`
+
+| Value | Meaning |
+|-------|---------|
+| `true` | Every cost event counted in the row has a server marker for a complete per-run token count. A row that counts no cost events is also `true`, because there is nothing unverified in its totals |
+| `false` | At least one counted cost event has no such marker, for example usage that an adapter reported as a session total, a partial count, or a cost event sent to `POST /api/companies/{companyId}/cost-events`. The totals still include it |
+| omitted | The server did not compute the flag, for example an older server. Treat the totals as unverified |
+
+`usageKnown` is computed from cost events only. A run that recorded no cost event adds nothing to the totals and does not make the row `false`. A timeline span reads its own run's usage record instead: it is `true` only when that run has the per-run marker.
+
+The server sets the marker only for adapters with verified per-run token counts. No adapter has it yet, so rows that count any cost event are `false` for now.
+
 ## Subscriptions and Provider Quota
 
 ```
