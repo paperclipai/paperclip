@@ -13,8 +13,10 @@ import { useSummaryDraftStream } from "./useSummaryDraftStream";
 
 const { LiveEventSubscriptionContext, dispatchLiveEventToSubscribers } = __liveUpdatesTestUtils;
 
-const mockHeartbeatsApi = vi.hoisted(() => ({ log: vi.fn(), activeRunForIssue: vi.fn() }));
+const mockHeartbeatsApi = vi.hoisted(() => ({ log: vi.fn(), activeRunForIssue: vi.fn(), get: vi.fn() }));
 vi.mock("@/api/heartbeats", () => ({ heartbeatsApi: mockHeartbeatsApi }));
+const mockAgentsApi = vi.hoisted(() => ({ get: vi.fn() }));
+vi.mock("@/api/agents", () => ({ agentsApi: mockAgentsApi }));
 
 async function act(callback: () => void | Promise<void>) {
   let result: void | Promise<void> = undefined;
@@ -213,6 +215,49 @@ describe("useSummaryDraftStream", () => {
         subscribers,
         "company-1",
         agyLogEvent("run-1", 3, {
+          step_type: "agent_response",
+          text_delta: "<<<SUMMARY-DRAFT>>>\n## Needs you\n- Approve the launch\n<<<END-SUMMARY-DRAFT>>>",
+        }),
+      );
+    });
+    await flushQueries();
+
+    expect(captured.current?.statusLine).toBe("writing the summary…");
+    expect(captured.current?.draft).toBe("## Needs you\n- Approve the launch");
+    expect(captured.current?.draftClosed).toBe(true);
+    expect(captured.current?.hasStream).toBe(true);
+  });
+
+  it("learns the adapter from the finished run's saved details when the active-run lookup returns null", async () => {
+    // Greptile P1 on #21121: if Antigravity finishes before the active-run
+    // lookup returns, activeRunForIssue is null and the hook never learns
+    // runAdapterType — the acpx-only fallback leaves the completed draft
+    // empty. The run id is already known (from a live progress event), so
+    // the hook must read the adapter off the run's saved details: the run
+    // record names its agent, and the agent carries the adapter.
+    mockHeartbeatsApi.activeRunForIssue.mockResolvedValue(null);
+    mockHeartbeatsApi.get.mockResolvedValue({ id: "run-1", agentId: "agent-1" });
+    mockAgentsApi.get.mockResolvedValue({ id: "agent-1", adapterType: "agy_local" });
+    const subscribers = new Set<CompanyLiveEventHandler>();
+    ({ root } = renderHarness(issue("1"), subscribers));
+    await flushQueries();
+
+    await act(async () => {
+      dispatchLiveEventToSubscribers(subscribers, "company-1", progressEvent("1", "run-1"));
+    });
+    await flushQueries();
+    expect(captured.current?.runId).toBe("run-1");
+
+    await act(async () => {
+      dispatchLiveEventToSubscribers(
+        subscribers,
+        "company-1",
+        agyLogEvent("run-1", 1, { step_type: "agent_response", text_delta: "STATUS: writing the summary…\n" }),
+      );
+      dispatchLiveEventToSubscribers(
+        subscribers,
+        "company-1",
+        agyLogEvent("run-1", 2, {
           step_type: "agent_response",
           text_delta: "<<<SUMMARY-DRAFT>>>\n## Needs you\n- Approve the launch\n<<<END-SUMMARY-DRAFT>>>",
         }),

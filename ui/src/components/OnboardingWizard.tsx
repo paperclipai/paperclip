@@ -2156,7 +2156,11 @@ function OnboardingWizardInner({
     // external adapter is indistinguishable from a disabled one - and snapping
     // would replace the customer's choice with a built-in and persist it.
     if (!adapterRegistryLoaded) return;
-    const visible = recommendedAdapters.filter(
+    // Both rows count: a pick from "More harnesses" is a real selection
+    // (sourceSelected counts both rows), and the More section opens for a
+    // More pick, so it is on screen. Only snap when neither row offers the
+    // saved adapter — e.g. a registry that no longer carries it.
+    const visible = [...recommendedAdapters, ...moreAdapters].filter(
       (a) => !a.comingSoon,
     );
     if (visible.length === 0) {
@@ -2164,10 +2168,9 @@ function OnboardingWizardInner({
       return;
     }
     if (visible.some((a) => a.type === adapterType)) return;
-    // The snap lands on the recommended row — the one on screen. A "More"
-    // harness sits behind a collapsed toggle, so snapping to it would hold a
-    // selection the customer cannot see. When the pair itself is unavailable,
-    // fall back to Claude, matching the empty-grid branch above.
+    // The snap lands on the recommended row — the one on screen. When the
+    // pair itself is unavailable, fall back to Claude, matching the
+    // empty-grid branch above.
     const next = recommendedAdapters[0]?.type ?? "claude_local";
     setAdapterType(next);
     // The snap is not a choice. It replaces a name the customer can no longer
@@ -2180,7 +2183,7 @@ function OnboardingWizardInner({
     // The snap only ever lands on the pair now, and neither member carries a
     // default model — the saved model belonged to the unofferable draft.
     setModel("");
-  }, [adapterRegistryLoaded, recommendedAdapters, adapterType]);
+  }, [adapterRegistryLoaded, recommendedAdapters, moreAdapters, adapterType]);
 
   const COMMAND_PLACEHOLDERS: Record<string, string> = {
     claude_local: "claude",

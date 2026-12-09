@@ -2422,6 +2422,34 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       await act(async () => root.unmount());
     });
 
+    it("keeps a More-harness pick instead of snapping back to the recommended row", async () => {
+      // Greptile P1 on #21121: picking a harness under "More harnesses"
+      // changed adapterType and reran the snap effect, which only checked
+      // the recommended row — so it immediately replaced the pick with
+      // claude_local and cleared sourcePicked/model. A More pick is a real
+      // selection (sourceSelected counts both rows); the snap must only fire
+      // for an adapter neither row offers.
+      mockAdapterRegistry.list = [setupAdapterInfo({ type: "claude_local" }), { type: "codex_local" }, { type: "pi_local" }];
+      const { root } = await openStep4();
+      try {
+        const moreToggle = [...document.body.querySelectorAll("button")].find((b) =>
+          /More harnesses/.test(b.textContent ?? ""),
+        );
+        expect(moreToggle, "the step should offer More harnesses").toBeTruthy();
+        await act(async () => {
+          moreToggle!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        });
+        for (let i = 0; i < 5; i++) await flushReact();
+        await pickSource(/Pi/);
+        const piTile = [...document.body.querySelectorAll('[role="radio"]')].find((t) =>
+          /Pi/.test(t.textContent ?? ""),
+        );
+        expect(piTile?.getAttribute("aria-checked"), "a More-harness pick must survive the snap effect").toBe("true");
+      } finally {
+        await act(async () => root.unmount());
+      }
+    });
+
     it("starts no call to the test-environment route on adapter selection", async () => {
       const { root } = await openStep4();
       expect(mockAgentsApi.testEnvironment).not.toHaveBeenCalled();

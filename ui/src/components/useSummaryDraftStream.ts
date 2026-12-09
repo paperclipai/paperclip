@@ -7,6 +7,7 @@ import type { LiveEvent, SummarySlotIssueRef } from "@paperclipai/shared";
 import { readTranscriptRequest } from "./transcript/read-transcript-request";
 import { buildTranscript, getUIAdapter, type RunLogChunk } from "@/adapters";
 import { heartbeatsApi } from "@/api/heartbeats";
+import { agentsApi } from "@/api/agents";
 import { useCompanyLiveEvent, useTranscriptLiveStream } from "@/context/LiveUpdatesProvider";
 import { queryKeys } from "@/lib/queryKeys";
 import { retryTransientOnly } from "@/lib/query-client";
@@ -166,6 +167,34 @@ export function useSummaryDraftStream(
   }, [fallbackRunId]);
   const activeRunAdapterType = activeRunQuery.data?.adapterType ?? null;
 
+  // A run that finished before the active-run lookup returned leaves the
+  // hook with a run id but no adapter — and the acpx-only fallback cannot
+  // read Antigravity's deltas, so the completed draft stays empty. The run
+  // id is already known (live event or fallback), so read the adapter off
+  // the run's saved details instead of relying only on its active status:
+  // the run record names its agent, and the agent carries the adapter —
+  // the same source the active-run endpoint uses. Gated on the active-run
+  // lookup having settled empty, so a live run never pays for extra fetches.
+  const runDetailQuery = useQuery({
+    queryKey: ["heartbeat-runs", runId, "detail"],
+    queryFn: () => heartbeatsApi.get(runId!),
+    enabled:
+      visible &&
+      Boolean(runId) &&
+      !activeRunAdapterType &&
+      activeRunQuery.isFetched &&
+      !activeRunQuery.data,
+    retry: retryTransientOnly(0),
+  });
+  const runAgentId = runDetailQuery.data?.agentId ?? null;
+  const runAgentQuery = useQuery({
+    queryKey: ["agents", runAgentId, "detail"],
+    queryFn: () => agentsApi.get(runAgentId!, companyId ?? undefined),
+    enabled: visible && Boolean(runAgentId) && !activeRunAdapterType,
+    retry: retryTransientOnly(0),
+  });
+  const knownRunAdapterType = activeRunAdapterType ?? runAgentQuery.data?.adapterType ?? null;
+
   useEffect(() => {
     logOffsetRef.current = 0;
     pendingLogRowsRef.current = new Map();
@@ -177,11 +206,13 @@ export function useSummaryDraftStream(
   // the previous run's adapter and then re-applies the current run's adapter
   // (the effect re-runs on the run-id change itself, not only on a value
   // change, which a bare value dep would miss when the adapter is unchanged).
+  // The adapter comes from the active-run lookup when the run is live, or
+  // from the run's saved details when it already finished.
   useEffect(() => {
-    if (activeRunAdapterType) {
-      setRunAdapterType((current) => (current === activeRunAdapterType ? current : activeRunAdapterType));
+    if (knownRunAdapterType) {
+      setRunAdapterType((current) => (current === knownRunAdapterType ? current : knownRunAdapterType));
     }
-  }, [activeRunAdapterType, runId]);
+  }, [knownRunAdapterType, runId]);
   // Live token deltas over the shared company-events socket.
   const stream = useTranscriptLiveStream(runId ? [runId] : [], { companyId, enabled: visible && Boolean(issueId) }, (event: LiveEvent) => {
     if (!visible || !runId) return;
