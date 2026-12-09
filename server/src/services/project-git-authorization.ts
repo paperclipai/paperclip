@@ -255,6 +255,10 @@ export function projectGitAuthorizationService(db: Db) {
         explicitGrantId: row.gitAuthorizationGrantId,
         allowStandingDelegation: false,
       });
+      // A failed lookup leaves the authorization valid, so the caller may retry; only
+      // a missing or unusable credential needs a person to reconnect.
+      if (!resolved.credential && resolved.temporary)
+        throw forbidden("Project GitHub credential is temporarily unavailable; retry shortly");
       if (!resolved.credential || resolved.credential.grantId !== row.gitAuthorizationGrantId)
         throw gitAuthorizationRequired("Project GitHub credential unavailable; reconnect the selected authorization");
       return transientGitToken(resolved.credential.token);

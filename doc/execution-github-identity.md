@@ -294,7 +294,9 @@ JSON-RPC error data: the project has no GitHub authorization, the selected
 authorization is gone, it does not include the repository, or its credential is
 unavailable. `readHostCallRefusalReason(error)` from `@paperclipai/plugin-sdk`
 returns `git_authorization_required` for these refusals and `null` for every
-other failure, including scope, trust-policy and transient errors. A storage
+other failure, including scope, trust-policy and transient errors. A credential
+lookup that fails temporarily, such as while another request refreshes the same
+OAuth grant, is a transient error and carries no reason. A storage
 provider can use it to report `credential_unavailable` instead of waiting for
 storage that cannot be provisioned until someone authorizes or reconnects GitHub.
 Core's message text stays in the RPC message; plugins must not parse it.

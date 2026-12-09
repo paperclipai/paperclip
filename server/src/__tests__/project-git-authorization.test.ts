@@ -364,6 +364,20 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       vault.resolveUserSecretValue.mockResolvedValueOnce({ value: token });
       await expect(f.service.resolve(f.request, f.scope)).rejects.toThrow("credential unavailable");
     });
+    // A plugin stops waiting only when a person must act. A failed credential lookup
+    // (refresh in progress, vault outage) leaves the authorization valid, so it stays retryable.
+    it("asks for a reconnect only when the selected credential is missing, not when its lookup fails", async () => {
+      const f = await projectAuthorizationFixture();
+      await f.service.set(f.input.companyId, f.project.id, "A", f.selected.id);
+      vault.resolveUserSecretValue.mockRejectedValueOnce(new Error("vault unavailable"));
+      const transient = await f.service.resolve(f.request, f.scope).catch((error: unknown) => error);
+      expect(transient).toMatchObject({ status: 403, message: expect.stringContaining("temporarily unavailable") });
+      expect(transient).not.toHaveProperty("hostCallRefusalReason");
+      vault.resolveUserSecretValue.mockResolvedValueOnce(null as never);
+      expect(await f.service.resolve(f.request, f.scope).catch((error: unknown) => error)).toMatchObject({
+        message: expect.stringContaining("reconnect the selected authorization"), hostCallRefusalReason: "git_authorization_required" });
+      expect(await f.service.resolve(f.request, f.scope)).toBe("test-token-A");
+    });
     it.each(["task", "source"])("checks access to the %s project before exporting foreground credentials", async privateProject => {
       const f = await projectAuthorizationFixture();
       const [taskProject] = await db.insert(projects).values({ companyId: f.input.companyId, name: "Task project" }).returning();
