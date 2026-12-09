@@ -271,7 +271,7 @@ export function MarkdownDocumentOutline({ children, fold = false, editScope }: {
   const firstLevel = hasOutline ? Math.min(...sections.map(section => section.level)) : 1;
 
   return (
-    <div className={cn("min-w-0", hasOutline && (editScope ? "grid grid-cols-[minmax(0,1fr)_auto] gap-2" : "flex items-start gap-2"))}
+    <div className={cn("min-w-0", hasOutline && (editScope ? "grid grid-cols-(--gtc-13) gap-2" : "flex items-start gap-2"))}
       onKeyDown={editScope && open ? (event) => {
         if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing) return;
         if (event.target instanceof Element && event.target.closest(".mdxeditor-popup-container")) return;
