@@ -37,8 +37,7 @@ function presentAttempt(id: string, expiresAt: Date, provider: string): LocalAiL
   const directory = loginHome(id);
   return {
     sessionId: id, expiresAt: expiresAt.toISOString(),
-    ...(provider === "xai" ? { command: `(export GROK_HOME=${shellQuote(directory)} && mkdir -p "$GROK_HOME" && grok login --device-auth)` }
-      : provider === "antigravity" ? { command: `(export HOME=${shellQuote(directory)} && export ANTIGRAVITY_CLI_HOME="$HOME/.gemini/antigravity-cli" GEMINI_CLI_HOME="$HOME/.gemini/antigravity-cli" && mkdir -p "$ANTIGRAVITY_CLI_HOME" && agy)` } : {}),
+    ...(provider === "antigravity" ? { command: `(export HOME=${shellQuote(directory)} && export ANTIGRAVITY_CLI_HOME="$HOME/.gemini/antigravity-cli" GEMINI_CLI_HOME="$HOME/.gemini/antigravity-cli" && mkdir -p "$ANTIGRAVITY_CLI_HOME" && agy)` } : {}),
   };
 }
 async function prepareHome(id: string, provider: string) {
@@ -151,8 +150,8 @@ export function localAiLoginService(db: Db) {
     } finally { clearTimeout(timeout); }
   }
   function ensureBrowserLogin(id: string, provider: string) {
-    if (provider === "xai" || provider === "antigravity" || browserLogins.has(id)) return;
-    browserLogins.set(id, startLocalBrowserLogin(provider as "anthropic" | "openai" | "google", loginHome(id)));
+    if (provider === "antigravity" || browserLogins.has(id)) return;
+    browserLogins.set(id, startLocalBrowserLogin(provider as "anthropic" | "openai" | "google" | "xai", loginHome(id)));
   }
   async function reapExpired() {
     // Waiting native owners have a completion wake, not a retry deadline. The
@@ -297,7 +296,7 @@ export function localAiLoginService(db: Db) {
   async function check(companyId: string, userId: string, intent: AiConnectionLoginIntent, id?: string): Promise<LocalAiLoginStatus> {
     let directory: string | undefined;
     {
-      if (!id) throw unprocessable(intent.provider === "xai" || intent.provider === "antigravity"
+      if (!id) throw unprocessable(intent.provider === "antigravity"
         ? "Start local sign-in before checking this account."
         : "Start browser sign-in before checking this account.");
       const [session] = await db.select().from(adapterAuthSessions).where(and(
@@ -322,9 +321,9 @@ export function localAiLoginService(db: Db) {
     } catch {
       const login = id ? browserLogins.get(id) : undefined;
       return { status: "sign_in_required", authorizationUrl: login?.authorizationUrl, code: login?.code,
-        ...(!login && intent.provider !== "xai" && intent.provider !== "antigravity"
+        ...(!login && intent.provider !== "antigravity"
           ? { error: "The server restarted during sign-in. Start sign-in again." }
-          : login?.outcome === "failure"
+          : login?.outcome
             ? { error: login.error ?? "Sign-in ended before the account was connected. Start sign-in again." }
             : {}) };
     }

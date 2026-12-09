@@ -24,7 +24,7 @@ export async function readVerifiedLocalAiCredentialDetails(provider: AiProvider,
 /** Read and verify a connection-specific login home. */
 export async function readVerifiedLocalAiCredential(provider: AiProvider, loginHome?: string): Promise<string> {
   if (provider === "openrouter") throw unprocessable("OpenRouter requires an API key.");
-  if (!loginHome) throw unprocessable(provider === "xai" || provider === "antigravity"
+  if (!loginHome) throw unprocessable(provider === "antigravity"
     ? "Start local sign-in for this connection before connecting."
     : "Start browser sign-in for this connection before connecting.");
   try {
@@ -98,7 +98,7 @@ export async function readVerifiedLocalAiCredential(provider: AiProvider, loginH
     return raw;
   } catch {
     // Provider/CLI errors may contain credential material; never return them.
-    throw unprocessable(provider === "xai" || provider === "antigravity"
+    throw unprocessable(provider === "antigravity"
       ? "Could not verify the local subscription. Run the sign-in command shown for this connection, finish signing in, then try Connect again."
       : "Could not verify the local subscription. Finish browser sign-in for this connection, then try Connect again.");
   }

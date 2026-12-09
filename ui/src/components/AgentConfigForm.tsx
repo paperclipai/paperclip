@@ -1,5 +1,11 @@
-import { environmentSupportsLoginPty } from "@paperclipai/shared";
+import { preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@paperclipai/shared";
+import {
+  normalizeSubmittedBrowserCode,
+  validateSubmittedBrowserCode,
+} from "@/lib/onboarding-login-helpers";
+import { useVisibilityLoginRecovery } from "@/lib/use-visibility-login-recovery";
 import { matchesAdapterLoginTarget, useAdapterLoginCancellation } from "./useAdapterLoginCancellation";
+import { QueryStateConflictError } from "@/lib/query-client";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, antigravityModelGroup, isAccountBoundAcpxAgent } from "@/lib/native-model-catalog";
 import { useConnectionModels } from "./ai-connections/useConnectionModels";
 import { agentHarnessName, agentHarnessType, agentRunner, paperclipRunnerProfileForHarness, normalizeClaudeRunnerOptions, type AgentRunnerChoice } from "@paperclipai/shared";
@@ -13,6 +19,7 @@ import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, adapterSup
 import { testAgentSetup } from "@/lib/test-agent-setup";
 import { setupEfforts } from "../lib/agent-setup-fields";
 import { RuntimeTestCard } from "./RuntimeTestCard";
+import { agentSetupInProgress, useAgentLifecycleStatus } from "./AgentLifecycleStatus";
 import { useState, useEffect, useRef, useMemo, useCallback, Children, isValidElement, type ReactNode } from "react";
 import type { AdapterConfigSection } from "../adapters/types";
 import { useConfigSchema } from "../adapters/schema-config-fields";
@@ -1226,6 +1233,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // ACPX providers host several agents (Claude, Grok, Copilot, ...); the models
   // route needs the selected agent or it defaults to Claude's catalog.
   const modelAdapterType = accountBoundCatalog ? "paperclip_runner" : isRunnerHarness ? harnessType : adapterType;
+  const allowAdapterRefresh = supportsAdapterModelRefresh(adapterType)
+    && (!cloud || modelAdapterType !== "claude_local" || runnerAvailability?.modelCatalogRefreshable === true);
   const modelQueryKey = selectedCompanyId
     ? queryKeys.agents.adapterModels(selectedCompanyId, modelAdapterType, currentDefaultEnvironmentId || null, modelCacheIdentity, runnerAcpxAgent)
     : ["agents", "none", "adapter-models", adapterType];
@@ -1247,8 +1256,14 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   useEffect(() => {
     if (accountModelScope && selectedCompanyId && cloudHarnessAllowed && !isExternalRunner && !connectionModels) void refreshConnectionModels();
   }, [accountModelScope, selectedCompanyId, cloudHarnessAllowed, isExternalRunner, connectionModels, refreshConnectionModels]);
-  const [refreshModelsError, setRefreshModelsError] = useState<string | null>(null);
-  const [refreshingModels, setRefreshingModels] = useState(false);
+  const modelRefreshScope = hashKey(modelQueryKey);
+  const pendingModelRefreshes = useRef(new Set<string>());
+  const [modelRefreshes, setModelRefreshes] = useState<Record<string,
+    { status: "pending" } | { status: "error"; message: string }
+  >>({});
+  const modelRefresh = modelRefreshes[modelRefreshScope];
+  const refreshingModels = modelRefresh?.status === "pending";
+  const refreshModelsError = !connectionModels && modelRefresh?.status === "error" ? modelRefresh.message : null;
   const models = connectionModels?.models ?? fetchedModels ?? externalModels ?? [];
   // `useConnectionModels` owns its own query and exposes only `error`; the
   // adapter-models read is gated on its view below, so a transient refetch
@@ -1453,9 +1468,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   });
   const [testActionPending, setTestActionPending] = useState(false);
   const [testActionError, setTestActionError] = useState<string | null>(null);
+  const lifecycle = useAgentLifecycleStatus(props.mode === "edit" ? props.agent : undefined);
+  const agentSettingUp = props.mode === "edit"
+    && agentSetupInProgress(lifecycle.data?.lifecycleState ?? props.agent.lifecycleState);
   const testActionLabel = "Test";
   const isSavePending = !isCreate && Boolean(props.isSaving);
-  const testEnvironmentDisabled = testActionPending || isSavePending || !selectedCompanyId;
+  const testEnvironmentDisabled = testActionPending || isSavePending || agentSettingUp || !selectedCompanyId;
 
   // Drop a stale Test result when the adapter type or the effective environment
   // changes. A held result would keep the login affordance visible for a target
@@ -1464,6 +1482,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // re-run on every render (the mutation object has a new identity each render).
   const resetTestEnvironmentRef = useRef(testEnvironment.reset);
   resetTestEnvironmentRef.current = testEnvironment.reset;
+
+  useEffect(() => {
+    if (!agentSettingUp) return;
+    resetTestEnvironmentRef.current();
+    setTestActionError(null);
+  }, [agentSettingUp]);
 
   // Clear a stale Claude login claim when the adapter type or the effective
   // environment changes. A login binds `CLAUDE_CODE_OAUTH_TOKEN` to one specific
@@ -1515,16 +1539,19 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // advertises the login pseudo-terminal capability. Read the capability for the
   // effective environment provider. The form reads the adapter login capability,
   // not the adapter name: every adapter login gates on this provider capability.
-  const providerSupportsLoginPty = environmentSupportsLoginPty(effectiveLoginEnvironment, environmentCapabilities, isRunnerHarness ? harnessType : adapterType);
-  const loginNeedsPty = adapterCaps.login != null;
+  const loginEnvironmentId = preferredLoginEnvironmentId(effectiveLoginEnvironment, isRunnerHarness ? harnessType : adapterType, environmentCapabilities?.pluginLoginTargets,
+    { ownEnvironmentId: !isCreate && (props.agent.lifecycleState === "ready" || props.agent.lifecycleState === "verifying") ? savedLoginEnvironmentId : null, allowAutomatic: false });
+  const loginEnvironment = environments.find(env => env.id === loginEnvironmentId);
+  const providerSupportsLoginPty = environmentSupportsLoginPty(loginEnvironment, environmentCapabilities, isRunnerHarness ? harnessType : adapterType);
+  const loginRequiresAgent = environmentLoginRequiresAgent(loginEnvironment, environmentCapabilities);
   const showAdapterLogin =
     (isCreate || !currentAiConnection) &&
     adapterSupportsSandboxLogin &&
-    (effectiveLoginEnvironment?.driver === "sandbox" || (effectiveLoginEnvironment?.driver === "plugin" && !isCreate)) &&
-    Boolean(effectiveLoginEnvironmentId) &&
+    (!loginRequiresAgent || (!isCreate && savedLoginEnvironmentId === loginEnvironmentId)) &&
+    Boolean(loginEnvironmentId) &&
     Boolean(selectedCompanyId) &&
     Boolean(authMissingCheck) &&
-    (!loginNeedsPty || providerSupportsLoginPty);
+    providerSupportsLoginPty;
   const runEnvironmentTest = useCallback(async () => {
     if (!selectedCompanyId) {
       throw new Error("Select an organization to test adapter environment");
@@ -1590,8 +1617,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       // `showAdapterLogin` already requires a selected company and a non-empty
       // environment id, so both are present here.
       login:
-        showAdapterLogin && selectedCompanyId && effectiveLoginEnvironmentId
-          ? { companyId: selectedCompanyId, adapterType: isRunnerHarness ? harnessType : adapterType, environmentId: effectiveLoginEnvironmentId }
+        showAdapterLogin && selectedCompanyId && loginEnvironmentId
+          ? { companyId: selectedCompanyId, adapterType: isRunnerHarness ? harnessType : adapterType, environmentId: loginEnvironmentId }
           : null,
     });
     return () => {
@@ -1605,7 +1632,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     showAdapterLogin,
     selectedCompanyId,
     adapterType,
-    effectiveLoginEnvironmentId,
+    loginEnvironmentId,
   ]);
 
   // Current model for display
@@ -1615,16 +1642,28 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const currentModelId = typeof currentModelValue === "string" ? currentModelValue : "";
 
   async function handleRefreshModels() {
-    if (!selectedCompanyId) return;
-    setRefreshingModels(true);
-    setRefreshModelsError(null);
+    const pending = pendingModelRefreshes.current;
+    if (!selectedCompanyId || pending.has(modelRefreshScope)) return;
+    pending.add(modelRefreshScope);
+    setModelRefreshes(previous => ({ ...previous, [modelRefreshScope]: { status: "pending" } }));
     try {
-      const refreshed = await agentsApi.adapterModels(selectedCompanyId, modelAdapterType, { refresh: true, environmentId: currentDefaultEnvironmentId || null, provider: modelProvider, ...(runnerAcpxAgent ? { acpxAgent: runnerAcpxAgent } : {}), ...(accountBoundCatalog ? { aiConnection: modelAiBinding, agentId: !isCreate ? props.agent.id : undefined } : {}) });
+      const refreshed = await agentsApi.adapterModels(selectedCompanyId, modelAdapterType, {
+        refresh: true,
+        environmentId: currentDefaultEnvironmentId || null,
+        provider: modelProvider,
+        ...(runnerAcpxAgent ? { acpxAgent: runnerAcpxAgent } : {}),
+        ...(accountBoundCatalog ? { aiConnection: modelAiBinding, agentId: isCreate ? undefined : props.agent.id } : {}),
+      });
       queryClient.setQueryData(modelQueryKey, refreshed);
+      setModelRefreshes(previous => {
+        const { [modelRefreshScope]: _completed, ...remaining } = previous;
+        return remaining;
+      });
     } catch (error) {
-      setRefreshModelsError(describeError(error).body);
+      const message = describeError(error).body;
+      setModelRefreshes(previous => ({ ...previous, [modelRefreshScope]: { status: "error", message } }));
     } finally {
-      setRefreshingModels(false);
+      pending.delete(modelRefreshScope);
     }
   }
 
@@ -2215,12 +2254,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
 
           {showInlineAdapterTestEnvironmentFeedback && showAdapterLogin && (
             <AdapterLoginPanel
-              requiresAgent={effectiveLoginEnvironment?.driver === "plugin"}
-              agentId={!isCreate && effectiveLoginEnvironment?.driver === "plugin" ? props.agent.id : undefined}
-              key={`${adapterType}:${effectiveLoginEnvironmentId}`}
+              requiresAgent={loginRequiresAgent}
+              agentId={!isCreate && loginRequiresAgent && savedLoginEnvironmentId === loginEnvironmentId ? props.agent.id : undefined}
+              key={`${adapterType}:${loginEnvironmentId}`}
               companyId={selectedCompanyId!}
               adapterType={isRunnerHarness ? harnessType : adapterType}
-              environmentId={effectiveLoginEnvironmentId!}
+              environmentId={loginEnvironmentId!}
               onStored={isCreate ? handleClaudeLoginStored : handleClaudeLoginStoredEdit}
               onApplyStored={
                 isCreate ? handleApplyStoredClaudeLogin : handleApplyStoredClaudeLoginEdit
@@ -2295,7 +2334,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                       return result.data?.model ?? null;
                     }}
                 onRefreshModels={
-                  connectionModels ? connectionModels.refreshModels : accountBoundCatalog || supportsAdapterModelRefresh(adapterType)
+                  connectionModels ? connectionModels.refreshModels : accountBoundCatalog || allowAdapterRefresh
                     ? handleRefreshModels
                     : undefined
                 }
@@ -2923,7 +2962,7 @@ export function AdapterLoginPanel(props: AdapterLoginPanelProps) {
   return <Panel key={agentId} {...props} agentId={agentId} />;
 }
 
-class AdapterLoginConflictError extends Error {
+class AdapterLoginConflictError extends QueryStateConflictError {
   constructor(readonly sessionId: string) {
     super("Another sign-in attempt is active. Finish or cancel that attempt before starting a new sign-in.");
   }
@@ -3067,6 +3106,22 @@ function DisplayedCodeLoginPanel({
   const session = statusQuery.data ?? startLogin.data ?? null;
   const status = session?.status ?? null;
   const prompt = latchedPrompt;
+  const [expiredCodeSession, setExpiredCodeSession] = useState<string | null>(null);
+  const codeDeadline = statusQuery.data?.expiresAt ??
+    (startLogin.data?.sessionId === sessionId ? startLogin.data?.expiresAt : null) ??
+    (activeSessionQuery.data?.sessionId === sessionId ? activeSessionQuery.data?.expiresAt : null);
+  const sessionEnded = status === "failed" || status === "cancelled" ||
+    (statusQuery.error instanceof ApiError && statusQuery.error.status === 404);
+  useEffect(() => {
+    if (chrome !== "onboarding" || !loginActive || !prompt || !sessionId || !codeDeadline ||
+        retrying || !sessionEnded) return;
+    const remaining = Date.parse(codeDeadline) - Date.now();
+    if (!Number.isFinite(remaining)) return;
+    const timer = setTimeout(() => setExpiredCodeSession(sessionId), Math.max(0, remaining));
+    return () => clearTimeout(timer);
+  }, [chrome, loginActive, prompt, sessionId, codeDeadline, retrying, sessionEnded]);
+  const codeExpired = Boolean(sessionId && expiredCodeSession === sessionId && status !== "authenticated");
+
   const isTerminal = status ? ADAPTER_LOGIN_TERMINAL_STATUSES.has(status) : false;
   const isActive = loginActive && Boolean(sessionId) && !isTerminal && !retrying;
   // A saving bind also blocks a new Sign in: the bind is an agent-update save,
@@ -3220,7 +3275,7 @@ function DisplayedCodeLoginPanel({
     onPromptReadyRef.current?.(loginActive ? prompt?.url ?? null : null);
   }, [loginActive, prompt]);
 
-  const failed = Boolean(isTerminal && status !== "authenticated") || statusQuery.isError;
+  const failed = codeExpired || Boolean(isTerminal && status !== "authenticated") || statusQuery.isError;
   const retryingRef = useRef(false);
   const retryLogin = useMutation({
     mutationFn: async () => {
@@ -3266,6 +3321,18 @@ function DisplayedCodeLoginPanel({
     return () => onRetryReadyRef.current?.(null);
   }, [retryReady]);
 
+  useVisibilityLoginRecovery({
+    active: loginActive,
+    sessionActive: isActive,
+    sessionId,
+    autoRefreshOnExpiry: chrome === "onboarding",
+    expired: codeExpired || status === "timed_out",
+    canRetry: retryReady,
+    retrying: retrying || retryLogin.isPending,
+    onRefetch: () => statusQuery.refetch(),
+    onRetry: retryAction,
+  });
+
   useReportLoginFailureOnce(
     isReportableAdapterLoginFailure({
       active: loginActive,
@@ -3278,14 +3345,15 @@ function DisplayedCodeLoginPanel({
 
   if (chrome === "onboarding") {
     const failure = !retryLogin.isPending && (startError || failed)
-      ? status === "timed_out" ? "expired" : "failed"
+      ? codeExpired || status === "timed_out" ? "expired" : "failed"
       : undefined;
     return (
       <ProviderSubscriptionCard
         loading={retryLogin.isPending || (!prompt && !failure)}
         failure={failure}
-        failureMessage={automaticComputer ? startError ?? undefined : undefined}
+        failureMessage={requiresAgent ? startError ?? undefined : undefined}
         onRetry={!onRetryReady && retryReady ? retryAction : undefined}
+        onRefresh={!retryLogin.isPending && !startLogin.isPending ? retryAction : undefined}
         providerName={connectSourceName(adapterType)}
         authorizationUrl={prompt?.url}
         onOpenAuthorization={onOpenAuthorization}
@@ -3682,7 +3750,7 @@ function SubmittedBrowserCodeLoginPanel({
         const wrongConnection = aiConnection
           ? !matchesAdapterLoginTarget(active, { environmentId, aiConnection })
           : Boolean(active.aiConnection);
-        if (wrongComputer || wrongConnection) throw new Error("Another sign-in attempt is active. Finish or cancel it in its original account setup before starting this one.");
+        if (wrongComputer || wrongConnection) throw new QueryStateConflictError("Another sign-in attempt is active. Finish or cancel it in its original account setup before starting this one.");
         return active;
       } catch (error) {
         if (error instanceof ApiError && error.status === 404) return null;
@@ -3884,12 +3952,15 @@ function SubmittedBrowserCodeLoginPanel({
     return () => clearTimeout(timer);
   }, [isActive, expiresAt, sessionId, releaseServerSession]);
 
-  const trimmedCode = browserCode.trim();
+  const [codeValidationError, setCodeValidationError] = useState<string | null>(null);
+  const [submittedAttemptFailed, setSubmittedAttemptFailed] = useState(false);
+
+  const normalizedCode = normalizeSubmittedBrowserCode(browserCode);
   const canSubmit =
     isActive &&
     Boolean(authorizationUrl) &&
     !isCompleting &&
-    isValidBrowserCode(trimmedCode) &&
+    isValidBrowserCode(normalizedCode) &&
     !submitCode.isPending &&
     !codeSubmitted;
 
@@ -3899,13 +3970,22 @@ function SubmittedBrowserCodeLoginPanel({
   onSubmitFailedRef.current = onSubmitFailed;
 
   const handleSubmit = () => {
-    if (!canSubmit || codeSubmittedRef.current) return;
+    if (codeSubmittedRef.current) return;
+    if (!isValidBrowserCode(normalizedCode)) {
+      if (browserCode.trim().length > 0) {
+        setCodeValidationError(validateSubmittedBrowserCode(browserCode));
+      }
+      return;
+    }
+    if (!canSubmit) return;
     codeSubmittedRef.current = true;
+    setCodeValidationError(null);
+    setSubmittedAttemptFailed(false);
     // A new attempt supersedes the last attempt's error, and has to: the
     // failure report below watches for an error after a submit, and one left
     // over from before it would end this attempt the moment it began.
     setStartError(null);
-    submitCode.mutate(trimmedCode);
+    submitCode.mutate(normalizedCode);
     // Reported now, not when the login finishes. A stored login is a poll and a
     // completion read away, long enough that a button still offering "Waiting
     // for code" after the paste read as the paste not having registered.
@@ -3995,7 +4075,12 @@ function SubmittedBrowserCodeLoginPanel({
   useEffect(() => {
     if (!autoSubmit || !pastedRef.current) return;
     pastedRef.current = false;
-    if (!canSubmit) return;
+    if (!canSubmit) {
+      if (browserCode.trim().length > 0) {
+        setCodeValidationError(validateSubmittedBrowserCode(browserCode));
+      }
+      return;
+    }
     handleSubmitRef.current();
   }, [autoSubmit, canSubmit, browserCode]);
 
@@ -4021,6 +4106,7 @@ function SubmittedBrowserCodeLoginPanel({
     if (!startError && !isFailure && !timedOut) return;
     setCodeSubmitted(false);
     codeSubmittedRef.current = false;
+    setSubmittedAttemptFailed(true);
     onSubmitFailedRef.current?.();
   }, [codeSubmitted, startError, isFailure, timedOut]);
 
@@ -4065,6 +4151,8 @@ function SubmittedBrowserCodeLoginPanel({
     onMutate: () => {
       setStartError(null);
       setAuthorizationUrl(null);
+      setCodeValidationError(null);
+      setSubmittedAttemptFailed(false);
     },
     onError: error => setStartError(describeError(error).body),
     onSettled: () => {
@@ -4089,16 +4177,34 @@ function SubmittedBrowserCodeLoginPanel({
     return () => onRetryReadyRef.current?.(null);
   }, [retryReady]);
 
+  useVisibilityLoginRecovery({
+    active: loginActive,
+    sessionActive: isActive,
+    sessionId,
+    autoRefreshOnExpiry: chrome === "onboarding",
+    expired: timedOut || status === "timed_out",
+    canRetry: retryReady,
+    retrying: retrying || retryLogin.isPending,
+    onRefetch: () => statusQuery.refetch(),
+    onRetry: retryAction,
+  });
+
   if (chrome === "onboarding") {
     const failure = !retryLogin.isPending && onboardingFailed
       ? timedOut || status === "timed_out" ? "expired" : "failed"
       : undefined;
+    const onboardingFailureMessage = requiresAgent && startError
+      ? startError
+      : submittedAttemptFailed && failure === "failed"
+        ? "That code wasn’t accepted. Copy the full code from Claude (including any # part) or retry sign-in."
+        : undefined;
     return (
       <ProviderSubscriptionCard
         loading={retryLogin.isPending || (!authorizationUrl && !failure)}
         failure={failure}
-        failureMessage={automaticComputer ? startError ?? undefined : undefined}
+        failureMessage={onboardingFailureMessage}
         onRetry={!onRetryReady && retryReady ? retryAction : undefined}
+        onRefresh={!retryLogin.isPending && !startLogin.isPending && !codeSubmitted && !submitCode.isPending && !isCompleting ? retryAction : undefined}
         providerName={connectSourceName(adapterType)}
         authorizationUrl={authorizationUrl ?? undefined}
         onOpenAuthorization={onOpenAuthorization}
@@ -4116,19 +4222,29 @@ function SubmittedBrowserCodeLoginPanel({
           </p>
         )}
         {!failure && !retryLogin.isPending && (
-          <OnboardingCardField
-            value={browserCode}
-            onChange={setBrowserCode}
-            onSubmit={handleSubmit}
-            onPaste={() => {
-              pastedRef.current = true;
-            }}
-            // Dots, not the code. It stays in the field after the paste so the
-            // customer can see something landed, and that is all they need to
-            // see of it.
-            masked
-            disabled={submitCode.isPending || isCompleting || codeSubmitted}
-          />
+          <div className="flex flex-col gap-1.5">
+            <OnboardingCardField
+              value={browserCode}
+              onChange={(next) => {
+                setCodeValidationError(null);
+                setBrowserCode(next);
+              }}
+              onSubmit={handleSubmit}
+              onPaste={() => {
+                pastedRef.current = true;
+              }}
+              // Dots, not the code. It stays in the field after the paste so the
+              // customer can see something landed, and that is all they need to
+              // see of it.
+              masked
+              disabled={submitCode.isPending || isCompleting || codeSubmitted}
+            />
+            {codeValidationError && (
+              <p role="alert" className="px-2 text-xs text-destructive">
+                {codeValidationError}
+              </p>
+            )}
+          </div>
         )}
       </ProviderSubscriptionCard>
     );
@@ -4529,11 +4645,6 @@ export function ModelDropdown({
         entries: [...entries].sort((a, b) => a.id.localeCompare(b.id)),
       }));
   }, [filteredModels, groupByProvider, preserveOrder, groupModel]);
-  const entryLabel = (model: AdapterModel) => {
-    const entry = groupModel?.(model);
-    return entry ? (entry.note ? `${entry.label} · ${entry.note}` : entry.label) : model.label;
-  };
-
   async function handleDetectModel() {
     if (!onDetectModel) return;
     setDetectingModel(true);
@@ -4571,9 +4682,9 @@ export function ModelDropdown({
           {extraModels.map(id => <option key={id} value={id}>{models.find(model => model.id === id)?.label ?? id}</option>)}
           {groupedModels.map(({ provider, heading, entries }) => groupByProvider || heading ? (
             <optgroup key={provider} label={heading ?? provider}>
-              {entries.map(model => <option key={model.id} value={model.id}>{groupByProvider ? model.label : entryLabel(model)}</option>)}
+              {entries.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
             </optgroup>
-          ) : entries.map(model => <option key={model.id} value={model.id}>{entryLabel(model)}</option>))}
+          ) : entries.map(model => <option key={model.id} value={model.id}>{model.label}</option>))}
           {creatable && <option value={customOption}>Enter custom model…</option>}
         </NativeSelect>
         {enteringCustomModel && (

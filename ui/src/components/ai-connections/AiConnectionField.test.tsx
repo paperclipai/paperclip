@@ -16,11 +16,22 @@ vi.mock("@/api/ai-connections", () => ({ aiConnectionsApi: mocks }));
 vi.mock("./AiConnectionCredentialStep", () => ({
   AiConnectionCredentialStep: (props: ComponentProps<typeof AiConnectionCredentialStep>) => {
     credentialProps = props;
-    return <div>Provider sign-in</div>;
+    // The real step renders its `defaults` slot (the "allow all agents"
+    // checkbox); the mock must too, or the scope tests cannot see it.
+    return <div>Provider sign-in{props.defaults}</div>;
   },
 }));
 vi.mock("./AiProviderSetup", () => ({ AiProviderSetup: () => <div>Advanced provider setup</div> }));
 vi.mock("@/pages/apps/AppLogo", () => ({ AppLogo: () => null }));
+
+// Upstream's AccountDialogBody measures its height with a ResizeObserver
+// (animated dialog height). jsdom does not provide one, so the dialog body
+// throws on mount without this stub.
+vi.stubGlobal("ResizeObserver", class {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+});
 
 let root: Root;
 let container: HTMLDivElement;

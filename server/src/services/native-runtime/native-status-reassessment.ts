@@ -2,8 +2,8 @@ import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } fro
 import { readRequiredQualityReview } from "../required-quality-review.js";
 import { completionReviewStageEntry } from "../issue-execution-policy.js";
 import { hasNativeWorkspaceFinalizationOwner } from "./native-workspace-finalization-recovery-state.js";
-import { and, desc, eq, gt, or } from "drizzle-orm";
-import { agentWakeupRequests, completionContracts, heartbeatRuns, issueWorkProducts, issues, nativeRunResults,
+import { and, desc, eq, gt, or, sql } from "drizzle-orm";
+import { agentWakeupRequests, completionContracts, heartbeatRuns, issueComments, issueWorkProducts, issues, nativeRunFinalizations, nativeRunResults,
   statusDecisions, workAssessments, workspaceOperations, type Db } from "@paperclipai/db";
 import { issueService } from "../issues.js";
 import { decisionHasRetiredAutomaticReview } from "./automatic-completion-reviews.js";
@@ -16,11 +16,36 @@ import { commitNativeStatusDecision, NativeStatusRaceError } from "./status-deci
 import { recordNativeWorkAssessment } from "./work-assessments.js";
 import { readPreservedNativeResultFinalization } from "./preserved-native-result-finalization.js";
 
+// Later chat admissions and replies advance the shared issue's status/version.
+export function answeredConversationStatusCondition() {
+  const replyId = sql`${heartbeatRuns.resultJson} #>> '{presentationDecision,commentId}'`;
+  return sql<boolean>`coalesce(
+    ${nativeRunFinalizations.phase} = 'committed' and ${heartbeatRuns.status} = 'succeeded'
+    and ${issues.conversationAgentId} = ${heartbeatRuns.agentId} and ${issues.conversationUserId} = ${heartbeatRuns.responsibleUserId}
+    and ((${issues.status} = 'in_progress' and ${issues.conversationState} = 'active')
+      or (${issues.status} = 'in_review' and ${issues.conversationState} = 'waiting'))
+    and ${workAssessments.priorIssueStatus} in ('in_progress', 'in_review')
+    and ${workAssessments.priorDecisionId} is not distinct from ${issues.lastStatusDecisionId}
+    and ${statusDecisions.applicationState} = 'applied' and ${statusDecisions.decisionJson}->>'statusAction' = 'preserve'
+    and (${statusDecisions.reasonCode} = 'conversation_turn_finished' or
+      (${statusDecisions.reasonCode} = 'prior_status_terminal_preserved' and exists (
+        select 1 from ${statusDecisions} finished
+        where finished.company_id = ${heartbeatRuns.companyId} and finished.issue_id = ${issues.id}
+          and finished.run_id = ${heartbeatRuns.id} and finished.reason_code = 'conversation_turn_finished'
+          and finished.application_state = 'applied' and finished.decision_json->>'statusAction' = 'preserve')))
+    and exists (select 1 from ${issueComments} reply
+      where reply.id = case when ${replyId} ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' then (${replyId})::uuid end
+        and reply.company_id = ${heartbeatRuns.companyId} and reply.issue_id = ${issues.id} and reply.created_by_run_id = ${heartbeatRuns.id}
+        and reply.author_agent_id = ${issues.conversationAgentId} and reply.origin = 'comment' and reply.deleted_at is null),
+    false)`;
+}
+
 export type NativeStatusReassessmentSource = {
   runId: string; companyId: string; agentId: string; issueId: string;
   issueStatus: string; issueStatusVersion: number; issueDecisionId: string | null;
   coordinatorPhase: string; assessmentId: string; decisionId: string | null;
   nativeStatusWakeIntentId: unknown;
+  answeredConversationStatus?: boolean;
 };
 
 type Outcome = { kind: "unchanged" | "superseded" } | { kind: "deferred"; retry?: boolean } | {
@@ -126,6 +151,7 @@ export async function reassessNativeStatusFromSource(
     assessment.priorIssueStatus !== row.issueStatus
     || Number(assessment.priorStatusVersion) !== Number(row.issueStatusVersion)
   );
+  if (authoritativeStatusChanged && row.answeredConversationStatus && !changedEvidence) return { kind: "unchanged" };
   if (authoritativeStatusChanged && row.coordinatorPhase !== "committed") {
     const preserved = await readPreservedNativeResultFinalization(db, row);
     if (preserved?.statusRestoration === "owned" && preserved.resultId === assessment.resultId

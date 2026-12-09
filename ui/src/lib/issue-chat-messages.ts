@@ -47,6 +47,7 @@ export interface IssueChatComment extends IssueComment {
 }
 
 export interface IssueChatLinkedRun {
+  workPreview?: import("@/api/activity").RunWorkMark[];
   execution?: ExecutionProjection | null;
   runId: string;
   runtimeMode?: "legacy" | "native";
@@ -546,6 +547,8 @@ function authorNameForComment(
   if (authorAgentId) {
     return agentMap?.get(authorAgentId)?.name ?? (options?.isSystemNotice ? "Paperclip" : authorAgentId.slice(0, 8));
   }
+  const actorProfile = comment.actorProfile?.trim();
+  if (actorProfile) return actorProfile;
   const authorUserId = comment.authorUserId ?? null;
   if (!authorUserId) return options?.isSystemNotice ? "Paperclip" : "You";
   const userLabel = userLabelMap?.get(authorUserId)?.trim();
@@ -586,6 +589,9 @@ function createCommentMessage(args: {
     authorType: effectiveCommentAuthorType(comment),
     authorAgentId,
     authorUserId: comment.authorUserId,
+    actorProfile: comment.actorProfile ?? null,
+    kvLabels: comment.kvLabels ?? null,
+    schemaBlocks: comment.schemaBlocks ?? null,
     // Responsible user this agent comment rode the authority of (the open cross-task write design (attribution)).
     onBehalfOfUserId: comment.onBehalfOfUserId ?? null,
     companyId: companyId ?? comment.companyId,

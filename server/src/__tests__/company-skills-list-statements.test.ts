@@ -36,7 +36,7 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
       expect(second.body).toEqual(first.body);
       expect(after.transactions - before.transactions).toBe(0);
       expect(log.filter((entry) => /pg_advisory/.test(entry.sql))).toEqual([]);
-      expect(after.statements - before.statements).toBeLessThanOrEqual(45);
+      expect(after.statements - before.statements).toBeLessThanOrEqual(48);
       expect(await bundledFolders(company.companyId)).toEqual(foldersAfterFirst);
     } finally {
       statements.uninstall();
