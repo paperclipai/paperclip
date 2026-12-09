@@ -8,6 +8,7 @@ import { createCoalescingQueryClient } from "../lib/query-invalidation-batcher";
 import { liveRunRefetchInterval } from "../lib/live-runs-cache";
 import { taskBrowsersQueryKey, taskBrowsersRefetchInterval } from "../hooks/useTaskBrowsers";
 import { queryKeys } from "../lib/queryKeys";
+import { issueCommentInputFactsQueryKey, recentIssueActivityQueryKey } from "../lib/issue-chat-history-queries";
 
 const COMPANY = "company-1";
 const TASK_UUID = "11111111-1111-4111-8111-111111111111";
@@ -107,6 +108,48 @@ describe("open-task request fan-out", () => {
     vi.setSystemTime(new Date("2026-11-09T12:00:00.000Z"));
   });
   afterEach(() => vi.useRealTimers());
+
+  it.each([false, true])("replays completed-run assessments with mounted chat history and task panels (hint=%s)", async withHint => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const live = liveWiring(client);
+    const panels = vi.fn(async (_kind: string) => []);
+    const inputs = vi.fn(async () => []);
+    const history = vi.fn(async () => []);
+    const kinds = ["chat-handoffs", "pending-questions", "decision-receipts"];
+    const stops = [
+      ...kinds.map(kind => observe(client, { queryKey: ["issues", kind, TASK_UUID, ACTOR.userId],
+        initialData: [], queryFn: () => panels(kind) })),
+      observe(client, { queryKey: recentIssueActivityQueryKey(TASK_UUID), initialData: [], queryFn: history }),
+      ...Array.from({ length: 20 }, (_, i) => observe(client, {
+        queryKey: [...issueCommentInputFactsQueryKey(TASK_UUID), "batch", [`comment-${i}`]],
+        initialData: [], queryFn: inputs,
+      })),
+    ];
+    const gate = { cooldownHits: new Map<string, number[]>(), suppressUntil: 0, observedRunOutcomes: new Set<string>() };
+    let id = 0;
+    const event = (payload: Record<string, unknown>) => __liveUpdatesTestUtils.handleLiveEvent(live.client, COMPANY,
+      `/DEMO/issues/${TASK_UUID}`, { id: ++id, companyId: COMPANY, type: "activity.logged", createdAt: new Date().toISOString(), payload },
+      () => null, gate, ACTOR);
+    try {
+      event({ entityType: "issue", entityId: TASK_UUID, action: "issue.updated", actorType: "system",
+        actorId: "conversation", chatTaskPanelsUnchanged: true });
+      for (let i = 0; i < 13; i++) {
+        // Give each audit entry its own normal flush window. Signed-in events omit the old run IDs.
+        await vi.advanceTimersByTimeAsync(500);
+        event({ entityType: "issue", entityId: TASK_UUID, action: "issue.status_decision_recorded", actorType: "system",
+          actorId: "native-status-committer", ...(withHint ? { chatTaskPanelsUnchanged: true } : {}) });
+      }
+      event({ entityType: "environment_lease", entityId: "lease", action: "environment.lease_acquired" });
+      await vi.advanceTimersByTimeAsync(500);
+      for (const kind of kinds) expect(panels.mock.calls.filter(([value]) => value === kind)).toHaveLength(withHint ? 0 : 13);
+      expect(history).toHaveBeenCalledTimes(14);
+      expect(inputs).not.toHaveBeenCalled();
+    } finally {
+      stops.forEach(stop => stop());
+      live.dispose();
+      client.clear();
+    }
+  });
 
   it("bounds company-wide refetches and connected run and browser polling during a busy 17-second visit", async () => {
     const counts = await countRequests(true, liveWiring);
@@ -287,13 +330,11 @@ describe("issues?view=mine 60-second busy-company fan-out", () => {
     expect(counts.agents).toBeLessThanOrEqual(8);
   });
 
-  it("eliminates the 1s post-reload duplicate wave and calms 90s /issues?view=mine background refetches while keeping direct attention & /decisions immediate", async () => {
+  it("eliminates the 1s post-reload duplicate wave and calms 90s /issues?view=mine background refetches while keeping direct user attention & /decisions immediate", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     let pathname = "/DEMO/issues";
     let search = "?view=mine";
     const batcher = __liveUpdatesTestUtils.createLiveInvalidationBatcher(client, COMPANY);
-    const directClient = createCoalescingQueryClient(client, batcher.forEvent(false));
-    const calmClient = createCoalescingQueryClient(client, batcher.forEvent(true));
     const counters: Record<string, Counter> = {};
     const read = <T,>(name: string, data: T) => {
       counters[name] ??= vi.fn(async () => data);
@@ -353,19 +394,37 @@ describe("issues?view=mine 60-second busy-company fan-out", () => {
 
     const gate = { cooldownHits: new Map<string, number[]>(), suppressUntil: 0, observedRunOutcomes: new Set<string>() };
     let seq = 0;
-    const deliver = (type: string, payload: Record<string, unknown>) => {
-      const event = { id: ++seq, companyId: COMPANY, type, createdAt: new Date().toISOString(), payload };
+    const deliver = (type: string, payload: Record<string, unknown>, extra?: { toastEligible?: boolean }) => {
+      const event = {
+        id: ++seq,
+        companyId: COMPANY,
+        type,
+        createdAt: new Date().toISOString(),
+        payload,
+        ...(extra?.toastEligible !== undefined ? { toastEligible: extra.toastEligible } : {}),
+      };
       const useCalmAttention =
         !__liveUpdatesTestUtils.isAttentionSurfaceLocation(pathname, search) &&
-        !__liveUpdatesTestUtils.isDirectAttentionLiveEvent(event);
+        !__liveUpdatesTestUtils.isDirectAttentionLiveEvent(event, ACTOR);
+      const inboxMineUrgency = __liveUpdatesTestUtils.resolveInboxMineEventUrgency(
+        client,
+        COMPANY,
+        event as Parameters<typeof __liveUpdatesTestUtils.resolveInboxMineEventUrgency>[2],
+        ACTOR,
+      );
+      const eventClient = batcher.clientForEvent({
+        useCalmAttention,
+        useCalmInboxMine: inboxMineUrgency === "calm",
+      });
       __liveUpdatesTestUtils.handleLiveEvent(
-        useCalmAttention ? calmClient : directClient,
+        eventClient,
         COMPANY,
         pathname,
         event as Parameters<typeof __liveUpdatesTestUtils.handleLiveEvent>[3],
         () => null,
         gate,
         ACTOR,
+        { calmAttention: useCalmAttention, inboxMineUrgency },
       );
     };
 
@@ -403,10 +462,11 @@ describe("issues?view=mine 60-second busy-company fan-out", () => {
       attentionSummary: 1,
     });
 
-    // Next 45 seconds also include periodic unrelated issue updates every 5s while browsing /DEMO/issues?view=mine:
-    // agents, live-runs, and summaries stay at 1; attention/summary stays calm (<=2 across 90s vs ~10x before).
+    // Next 43 seconds include periodic unrelated issue updates every 5s (toastEligible: false)
+    // plus background agent approvals/status decisions while browsing /DEMO/issues?view=mine:
+    // inbox/mine stays at 1, agents/live-runs/summaries stay at 1, attention/summary stays calm (<=2 across 90s).
     const issueUpdateTimer = setInterval(
-      () => deliver("activity.logged", { entityType: "issue", entityId: `unrelated-${seq % 3}`, action: "issue.updated", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] }),
+      () => deliver("activity.logged", { entityType: "issue", entityId: `unrelated-${seq % 3}`, action: "issue.updated", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] }, { toastEligible: false }),
       5_000,
     );
     await vi.advanceTimersByTimeAsync(43_000);
@@ -418,16 +478,18 @@ describe("issues?view=mine 60-second busy-company fan-out", () => {
 
     // Off-surface attention/summary calms from ~10x to <=2 across 90s (mount + at most 1 per 45s window).
     expect(ninetySecCounts.attentionSummary).toBeLessThanOrEqual(2);
+    // Unrelated background updates with toastEligible: false do not refetch inbox/mine every 10s.
+    expect(ninetySecCounts.inboxMine).toBe(1);
     // Agents, live-runs, and summaries stay at 1 (no heartbeat churn on known agents/runs/non-task queued ticks).
     expect(ninetySecCounts.agents).toBe(1);
     expect(ninetySecCounts.liveRuns).toBe(1);
     expect(ninetySecCounts.summaries).toBe(1);
 
-    // Direct attention event (approval / thread interaction) still refreshes attention/summary within 300ms
-    // AND supersedes any queued off-surface calmAttention timer so no ghost refetch fires 45s later.
+    // Current user's own attention mutation (e.g. claiming/dismissing from another tab) still refreshes
+    // attention/summary within 300ms AND supersedes any queued off-surface calmAttention timer.
     const attentionBeforeDirect = counters.attentionSummary.mock.calls.length;
-    deliver("activity.logged", { entityType: "issue", entityId: "unrelated-1", action: "issue.updated", actorType: "agent", actorId: "agent-1" });
-    deliver("activity.logged", { entityType: "approval", entityId: "app-1", action: "approval.created", actorType: "agent", actorId: "agent-1" });
+    deliver("activity.logged", { entityType: "issue", entityId: "unrelated-1", action: "issue.updated", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] }, { toastEligible: false });
+    deliver("activity.logged", { entityType: "issue", entityId: "live-1", action: "attention.claimed", actorType: "user", actorId: "viewer", recentSubtaskParentIds: [] });
     await vi.advanceTimersByTimeAsync(350);
     expect(counters.attentionSummary).toHaveBeenCalledTimes(attentionBeforeDirect + 1);
     await vi.advanceTimersByTimeAsync(50_000);
@@ -437,9 +499,176 @@ describe("issues?view=mine 60-second busy-company fan-out", () => {
     pathname = "/DEMO/decisions";
     search = "";
     const attentionOnDecisions = counters.attentionSummary.mock.calls.length;
-    deliver("activity.logged", { entityType: "issue", entityId: "live-1", action: "issue.updated", actorType: "agent", actorId: "agent-1" });
+    deliver("activity.logged", { entityType: "issue", entityId: "live-1", action: "issue.updated", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] });
     await vi.advanceTimersByTimeAsync(350);
     expect(counters.attentionSummary).toHaveBeenCalledTimes(attentionOnDecisions + 1);
+
+    unsubscribes.forEach((unsubscribe) => unsubscribe());
+    batcher.dispose();
+    client.clear();
+  });
+
+  it("prevents off-surface attention/summary bursts/aborts and 10s inbox/mine polling during a 60s idle dwell with background company storms", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const pathname = "/DEMO/issues";
+    const search = "?view=mine";
+    const batcher = __liveUpdatesTestUtils.createLiveInvalidationBatcher(client, COMPANY);
+
+    const mineContextKey = [...queryKeys.issues.list(COMPANY), "mine-context", "viewer"] as const;
+    const mineQueryKey = [...queryKeys.issues.listMineByMe(COMPANY), "index", "with-routine-executions", "live-descendant-summary", 100, "viewer"] as const;
+    const attentionSummaryKey = [...queryKeys.attention(COMPANY), "viewer", "coordinator", "summary"] as const;
+
+    let currentMineIssues: Array<{ id: string; interruption: null }> = [];
+    let attentionAborts = 0;
+    let inboxMineAborts = 0;
+
+    const inboxMineRead = vi.fn(({ signal }: { signal: AbortSignal }) => new Promise<typeof currentMineIssues>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        client.setQueryData(mineContextKey, {
+          userId: "viewer",
+          issues: currentMineIssues,
+          contextIssues: [],
+          failureRuns: [],
+          failureIssueIds: [],
+        });
+        resolve(currentMineIssues);
+      }, 200);
+      signal.addEventListener("abort", () => {
+        clearTimeout(timer);
+        inboxMineAborts += 1;
+        reject(signal.reason);
+      }, { once: true });
+    }));
+
+    // Simulate slow 3-second attention/summary responses to catch overlapping aborts.
+    const attentionSummaryRead = vi.fn(({ signal }: { signal: AbortSignal }) => new Promise<{ deskBadgeCount: number }>((resolve, reject) => {
+      const timer = setTimeout(() => resolve({ deskBadgeCount: 2 }), 3_000);
+      signal.addEventListener("abort", () => {
+        clearTimeout(timer);
+        attentionAborts += 1;
+        reject(signal.reason);
+      }, { once: true });
+    }));
+
+    const unsubscribes = [
+      observe(client, { queryKey: mineQueryKey, queryFn: inboxMineRead, staleTime: 30_000 }),
+      observe(client, { queryKey: attentionSummaryKey, queryFn: attentionSummaryRead, staleTime: 45_000 }),
+    ];
+
+    // Mount reads settle by t=3.1s; socket opens at t=500ms while reads are in flight.
+    await vi.advanceTimersByTimeAsync(500);
+    batcher.markBaseline(Date.now());
+    await vi.advanceTimersByTimeAsync(2_600);
+    expect(inboxMineRead).toHaveBeenCalledTimes(1);
+    expect(attentionSummaryRead).toHaveBeenCalledTimes(1);
+
+    const gate = { cooldownHits: new Map<string, number[]>(), suppressUntil: 0, observedRunOutcomes: new Set<string>() };
+    let seq = 0;
+    const deliver = (type: string, payload: Record<string, unknown>, extra?: { toastEligible?: boolean }) => {
+      const event = {
+        id: ++seq,
+        companyId: COMPANY,
+        type,
+        createdAt: new Date().toISOString(),
+        payload,
+        ...(extra?.toastEligible !== undefined ? { toastEligible: extra.toastEligible } : {}),
+      };
+      const useCalmAttention =
+        !__liveUpdatesTestUtils.isAttentionSurfaceLocation(pathname, search) &&
+        !__liveUpdatesTestUtils.isDirectAttentionLiveEvent(event, ACTOR);
+      const inboxMineUrgency = __liveUpdatesTestUtils.resolveInboxMineEventUrgency(
+        client,
+        COMPANY,
+        event as Parameters<typeof __liveUpdatesTestUtils.resolveInboxMineEventUrgency>[2],
+        ACTOR,
+      );
+      const eventClient = batcher.clientForEvent({
+        useCalmAttention,
+        useCalmInboxMine: inboxMineUrgency === "calm",
+      });
+      __liveUpdatesTestUtils.handleLiveEvent(
+        eventClient,
+        COMPANY,
+        pathname,
+        event as Parameters<typeof __liveUpdatesTestUtils.handleLiveEvent>[3],
+        () => null,
+        gate,
+        ACTOR,
+        { calmAttention: useCalmAttention, inboxMineUrgency },
+      );
+    };
+
+    // 60 seconds of heavy background company activity while viewer has 0 Live tasks:
+    // routine comments/updates/creates, native status decisions, agent thread interactions,
+    // agent approvals/decisions, and unrelated heartbeat runs (including cancelled/failed).
+    const stormTimers = [
+      setInterval(() => deliver("activity.logged", {
+        entityType: "issue", entityId: `bg-task-${seq % 10}`, action: "issue.comment_added",
+        actorType: "agent", actorId: "agent-bg", recentSubtaskParentIds: [],
+      }, { toastEligible: false }), 1_500),
+      setInterval(() => deliver("activity.logged", {
+        entityType: "issue", entityId: `bg-task-${seq % 10}`, action: "issue.updated",
+        actorType: "agent", actorId: "agent-bg", recentSubtaskParentIds: [],
+      }, { toastEligible: false }), 2_000),
+      setInterval(() => deliver("activity.logged", {
+        entityType: "issue", entityId: `bg-task-${seq % 10}`, action: "issue.status_decision_recorded",
+        actorType: "system", actorId: "native-status-committer", recentSubtaskParentIds: [],
+      }, { toastEligible: false }), 3_500),
+      setInterval(() => deliver("activity.logged", {
+        entityType: "issue", entityId: `bg-task-${seq % 10}`, action: "issue.thread_interaction_created",
+        actorType: "agent", actorId: "agent-bg", recentSubtaskParentIds: [],
+      }, { toastEligible: false }), 4_000),
+      setInterval(() => deliver("activity.logged", {
+        entityType: "approval", entityId: `bg-approval-${seq}`, action: "approval.created",
+        actorType: "agent", actorId: "agent-bg",
+      }), 5_000),
+      setInterval(() => deliver("heartbeat.run.status", {
+        runId: `bg-run-${seq}`, agentId: "agent-bg", issueId: `bg-task-${seq % 10}`,
+        status: seq % 3 === 0 ? "failed" : seq % 3 === 1 ? "cancelled" : "succeeded",
+        recentSubtaskParentIds: [],
+      }, { toastEligible: false }), 3_000),
+    ];
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    stormTimers.forEach((timer) => clearInterval(timer));
+    // Let any in-flight calm read settle.
+    await vi.advanceTimersByTimeAsync(3_500);
+
+    // Off-surface attention/summary is bounded by 45s calm lane (mount + 1 calm refresh) with ZERO aborts.
+    expect(attentionSummaryRead.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(attentionAborts).toBe(0);
+    // Idle 0-Live-task inbox/mine is bounded by 60s calm lane (mount + at most 1 calm refresh) instead of 6-9x every 10s.
+    expect(inboxMineRead.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(inboxMineAborts).toBe(0);
+
+    // Viewer-relevant task event (toastEligible: true) refreshes inbox/mine promptly (300ms leading edge once ambient lane is quiet).
+    const mineBeforeMention = inboxMineRead.mock.calls.length;
+    currentMineIssues = [{ id: "mentioned-task", interruption: null }];
+    deliver("activity.logged", {
+      entityType: "issue", entityId: "mentioned-task", action: "issue.comment_added",
+      actorType: "agent", actorId: "agent-bg", recentSubtaskParentIds: [],
+    }, { toastEligible: true });
+    await vi.advanceTimersByTimeAsync(600);
+    expect(inboxMineRead).toHaveBeenCalledTimes(mineBeforeMention + 1);
+
+    // Tracked Mine task update (after 10s quiet window) also refreshes inbox/mine promptly.
+    await vi.advanceTimersByTimeAsync(10_500);
+    const mineBeforeTracked = inboxMineRead.mock.calls.length;
+    deliver("activity.logged", {
+      entityType: "issue", entityId: "mentioned-task", action: "issue.updated",
+      actorType: "agent", actorId: "agent-bg", recentSubtaskParentIds: [],
+    }, { toastEligible: false });
+    await vi.advanceTimersByTimeAsync(600);
+    expect(inboxMineRead).toHaveBeenCalledTimes(mineBeforeTracked + 1);
+
+    // Permission/audience change (decisionAudienceChanged) immediately resets attention/summary.
+    const attentionBeforeReset = attentionSummaryRead.mock.calls.length;
+    deliver("activity.logged", {
+      entityType: "issue_access_grant", entityId: "grant-1", action: "issue_access_grant.revoked",
+      actorType: "user", actorId: "admin-1",
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(attentionSummaryRead).toHaveBeenCalledTimes(attentionBeforeReset + 1);
 
     unsubscribes.forEach((unsubscribe) => unsubscribe());
     batcher.dispose();

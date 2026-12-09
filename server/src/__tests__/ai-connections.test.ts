@@ -2906,7 +2906,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       browserLoginMock.startLocalBrowserLogin.mockImplementation(() => ({ authorizationUrl: "https://auth.openai.com/codex/device", code: "ABCD-EFGHJ", abort: () => {} }));
     }
   });
-  it.each(["anthropic", "openai"] as const)("lets authenticated users connect only their own isolated %s login", async provider => {
+  it.each(["anthropic", "openai", "xai"] as const)("lets authenticated users connect only their own isolated %s login", async provider => {
     const owner = `self-hosted-${provider}`;
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
     const reader = vi.spyOn(localCredentials, "readVerifiedLocalAiCredentialDetails").mockResolvedValue({ credential: "isolated-fixture-token", accountLabel: undefined });
@@ -2926,6 +2926,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect(started.status).toBe(201);
       expect(started.headers["cache-control"]).toBe("no-store");
       expect(started.body.command).toBeUndefined();
+      expect(browserLoginMock.startLocalBrowserLogin).toHaveBeenLastCalledWith(provider, path.join(home, "instances/ai-connection-fixture/ai-local-logins", started.body.sessionId));
       expect((await request(app).post(`${base}/attempts`).send(intent)).body).toEqual(started.body);
       await db.update(adapterAuthSessions).set({ publicSessionId: randomUUID() }).where(eq(adapterAuthSessions.id, started.body.sessionId));
       const input = { ...intent, localSessionId: started.body.sessionId };

@@ -355,7 +355,13 @@ export {
   pluginAppSlug,
   reviewedToolRisk,
 } from "./plugin-apps.js";
-export { isConnectorFeatureEnabled, nativeConnectorRequiresCustomerOAuthApp } from "./connector-availability.js";
+export {
+  isConnectorFeatureEnabled,
+  nativeConnectorRequiresCustomerOAuthApp,
+  nativeConnectorYieldsToAggregators,
+  type NativeConnectorYieldOptions,
+  type NativeConnectorYieldOverride,
+} from "./connector-availability.js";
 export { getAppDefinitionForApplicationKey } from "./connector-identity.js";
 export {
   connectionSetupStateForApp,
@@ -2181,6 +2187,7 @@ export {
   issueBlockedInboxSeveritySchema,
   issueBlockedInboxStateSchema,
   updateIssueSchema,
+  updateIssueRequestSchema,
   stalledReviewDecisionSchema,
   issueExecutionPolicySchema,
   requiredQualityReviewSchema,
@@ -2394,6 +2401,7 @@ export {
   type AttentionClose,
   type AttentionTransfer,
   ENV_VAR_NAME_RE,
+  secretRuntimeBindingPath,
   looksLikeCredentialToken,
   SECRET_SHAPED_ENV_NAME_ERROR,
   SECRET_SHAPED_ACCESS_ALIAS_ERROR,

@@ -26,6 +26,8 @@ import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnostics.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-error.js";
 import { WORKSPACE_STORAGE_RETRY_CODES } from "./workspace-provider-failure.js";
+import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "./repository-catalog-unavailable-error.js";
+import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { readProviderFailure } from "@paperclipai/shared";
 import {
   emitAgentTaskRun,
@@ -388,6 +390,21 @@ function isScheduledWorkspaceStorageRetry(run: HeartbeatRun, options: RunFailure
     && options.workspaceStorageRetry === "scheduled";
 }
 
+function isScheduledRepositoryCatalogRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
+  return run.status === "failed" && run.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE &&
+    options.repositoryCatalogRetry === "scheduled";
+}
+
+/**
+ * The remote Runner host was still updating, and the failure path scheduled the
+ * bounded `runner_revision_wait` retry. That wait owns recovery; an exhausted or
+ * unscheduled wait stays reportable.
+ */
+function isScheduledRunnerRevisionRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
+  return run.status === "failed" && run.errorCode === RUNNER_REVISION_MISMATCH_CODE &&
+    options.runnerRevisionRetry === "scheduled";
+}
+
 const providerAuthErrorCodes = new Set(["claude_auth_required", "acpx_auth_required"]);
 
 /**
@@ -441,9 +458,10 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
   if (run.status === "cancelled" && !isUnexpectedRunCancellation(run)) return Promise.resolve();
   // The terminal write that ends the retry reports instead (`isNewTerminalRunFailure`).
   if (isPendingNativeRetry(run)) return Promise.resolve();
-  // The setup path reports this run again once it has decided the retry.
+  // The setup or failure path reports this run again once it has decided the retry.
   if (options.reviewedChatRetry === "pending" || options.sandboxResumeRetry === "pending"
-    || options.workspaceStorageRetry === "pending") return Promise.resolve();
+    || options.workspaceStorageRetry === "pending" || options.repositoryCatalogRetry === "pending"
+    || options.runnerRevisionRetry === "pending") return Promise.resolve();
   if (mode === "unexpected" && (
     isMissingSecretConfigurationBlocker(run, options) ||
     isAiConnectionSelectionBlocker(run, options) ||
@@ -460,6 +478,8 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
     isScheduledReviewedChatRetry(run, options) ||
     isScheduledSandboxResumeRetry(run, options) ||
     isScheduledWorkspaceStorageRetry(run, options) ||
+    isScheduledRepositoryCatalogRetry(run, options) ||
+    isScheduledRunnerRevisionRetry(run, options) ||
     isRestartInterruptedSetup(run)
   )) return Promise.resolve();
   const runStatus = run.status;

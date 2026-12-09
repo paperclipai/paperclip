@@ -345,7 +345,7 @@ const apps = [
   [
     "slack",
     "Slack",
-    "Give agents Slack tools or let people start and continue Paperclip work from Slack.",
+    "Give agents access to Slack channels, messages, and files.",
     "communication",
     "slack.com",
     ["https://mcp.slack.com/*", "https://app.slack.com/client/*"],
@@ -394,30 +394,45 @@ const apps = [
         "S3",
         "In your Slack app settings, add Paperclip's callback URL under OAuth & Permissions, add the requested scopes under User Token Scopes (not Bot Token Scopes), and enable Model Context Protocol under Features → Agents & AI Apps.",
         {
-          label: "Use this connection as an agent tool",
+          label: "Connect Slack",
           purpose: "tool",
           ownershipModes: ["customer"],
+          whenToUse:
+            "Give agents Slack tools through Slack's hosted MCP server. Slack requires an OAuth app you create in Slack app settings.",
+          consoleLinks: {
+            register: "https://api.slack.com/apps",
+          },
           requiredResourceFilters: ["workspace", "channel"],
         },
       ),
-      channelMethod(
-        "slack",
-        [
-          field("botToken", "Bot User OAuth Token", "xoxb-..."),
-          field(
-            "signingSecret",
-            "Signing Secret",
-            "Paste the Slack App signing secret",
-          ),
-        ],
-        ["workspace", "channel"],
-        "Create and install one Slack App for this agent. Paperclip receives verified Events API requests and interactive callbacks, acknowledges with reactions, responds in direct messages, and starts one Paperclip task per new mentioned channel thread.",
-        {
-          register: "https://api.slack.com/apps",
-          docs: "https://api.slack.com/start/quickstart",
-        },
-      ),
     ],
+    { preferNativeSetup: true },
+  ],
+  [
+    "slackbot",
+    "Slackbot",
+    "Let people start and continue Paperclip work with an agent from Slack.",
+    "communication",
+    "slack.com",
+    [],
+    channelMethod(
+      "slack",
+      [
+        field("botToken", "Bot User OAuth Token", "xoxb-..."),
+        field(
+          "signingSecret",
+          "Signing Secret",
+          "Paste the Slack App signing secret",
+        ),
+      ],
+      ["workspace", "channel"],
+      "Create and install one Slack App for this agent. Paperclip receives verified Events API requests and interactive callbacks, acknowledges with reactions, responds in direct messages, and starts one Paperclip task per new mentioned channel thread.",
+      {
+        register: "https://api.slack.com/apps",
+        docs: "https://api.slack.com/start/quickstart",
+      },
+    ),
+    { featured: true },
   ],
   [
     "microsoft-teams",

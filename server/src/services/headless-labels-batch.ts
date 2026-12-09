@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   channels,
   companies,
@@ -435,7 +436,7 @@ export async function createBatchIssuesPlan(
           channelId: channel?.id ?? null,
           visibility: taskVisibility,
           privacyRootIssueId,
-          title: task.title,
+          title: credentialSafeTaskTitle(task.title),
           description,
           status: "todo",
           scope,
@@ -542,7 +543,7 @@ export async function createBatchIssuesPlan(
         isTaskCreated: true,
         payload: {
           key: task.key,
-          title: task.title,
+          title: credentialSafeTaskTitle(task.title),
           ...(description ? { description: description.slice(0, 4000) } : {}),
           labels: task.labels,
           kvLabels: task.labels,

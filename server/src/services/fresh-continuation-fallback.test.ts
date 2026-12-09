@@ -1,10 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import {
   activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions,
   heartbeatRunEvents, issueComments, issues, nativeRunFinalizations, toolInvocations, companyMemberships,
 } from "@paperclipai/db";
+import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
 import { PENDING_CONTINUATION_BOUND_MS } from "./recovery-continuation-pacing.js";
@@ -1650,5 +1655,200 @@ suite("fresh-continuation fallback", () => {
     const decided = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
     expect(decided).toMatchObject({ kind: "continued", isolation: "writer_ended", delivery: "recorded" });
     expect(await issue(f.issueId)).toMatchObject({ executionWorkspaceId: workspace!.id, workspaceBindingRevision: 1 });
+  }, 60_000);
+
+  it("bounds accumulated recoveryOutcomes so long-lived tasks stay within the durable PRP command limit", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", hold: "none" });
+    const baseTimeMs = Date.parse("2026-12-04T00:00:00.000Z");
+    const totalRows = 240;
+    const sourceRowIndex = 5;
+    const seededIds: string[] = [];
+    const rows = Array.from({ length: totalRows }, (_, index) => {
+      const id = randomUUID();
+      seededIds.push(id);
+      const runId = index === sourceRowIndex ? f.runId : randomUUID();
+      const recordedAt = new Date(baseTimeMs + index * 60_000);
+      return {
+        id,
+        companyId,
+        sourceIssueId: f.issueId,
+        kind: "active_run_watchdog",
+        status: "resolved",
+        ownerType: "board",
+        cause: "native_continuation_requires_reconciliation",
+        fingerprint: `fresh-continuation-bound-${index}`,
+        nextAction: "continue",
+        outcome: "restored",
+        resolvedAt: recordedAt,
+        createdAt: recordedAt,
+        updatedAt: recordedAt,
+        evidence: {
+          runId,
+          executionReconciliation: {
+            runId,
+            actorId: "fresh-continuation",
+            recordedAt: recordedAt.toISOString(),
+            actionOutcome: "mixed",
+            providerStopped: true,
+            providerStopProof: "writer_ended",
+            outcomeEvidence: `${freshContinuationNote({ runId, unverified: [], workspace: "restored_last_save" })} ${"Additional prior run context details. ".repeat(16)}`,
+            workspaceRepairEvidence: `The continuation of run ${runId} starts from the task's last saved workspace; no unverified files are applied.`,
+          },
+        },
+      };
+    });
+    await db.insert(issueRecoveryActions).values(rows);
+
+    const continuation = await buildExecutionContinuation({
+      db,
+      companyId,
+      issueId: f.issueId,
+      agentId,
+      context: { previousRunId: f.runId },
+      summary: null,
+      exposeLowTrustRaw: false,
+    });
+    const prompt = renderPaperclipWakePrompt({ executionContinuation: continuation });
+
+    const root = mkdtempSync(join(tmpdir(), "continuation-recovery-outcomes-prp-"));
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity: {
+        runnerInstanceId: "fixture-runner",
+        environmentLeaseId: "fixture-lease",
+        runId: f.runId,
+        normalizedSessionId: "fixture-session",
+        turnId: "fixture-turn",
+        itemId: "fixture-item",
+      },
+      expectedRunnerVersion: "0.3.0",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    try {
+      expect(() => core.queueCommand("turn.start", { prompt, launchData: "x".repeat(160 * 1024) })).not.toThrow();
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+
+    const outcomes = continuation.recoveryOutcomes ?? [];
+    expect(outcomes.length).toBeLessThanOrEqual(8);
+    expect(outcomes.length).toBeGreaterThanOrEqual(2);
+    expect(Buffer.byteLength(JSON.stringify(outcomes), "utf8")).toBeLessThanOrEqual(32 * 1024);
+    const outcomeIds = outcomes.map((entry) => entry.recoveryActionId);
+    expect(outcomeIds[0]).toBe(seededIds[sourceRowIndex]);
+    expect(outcomeIds.at(-1)).toBe(seededIds[totalRows - 1]);
+    expect(outcomeIds).toEqual([
+      seededIds[sourceRowIndex],
+      ...seededIds.slice(totalRows - (outcomes.length - 1)),
+    ]);
+    const stored = await db.select({ id: issueRecoveryActions.id })
+      .from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, f.issueId)));
+    expect(stored).toHaveLength(totalRows);
+  }, 60_000);
+
+  it("enforces the recoveryOutcomes byte budget and compacts an oversized single decision", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", hold: "none" });
+    const baseTimeMs = Date.parse("2026-12-05T00:00:00.000Z");
+    const ids: string[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      const id = randomUUID();
+      ids.push(id);
+      const runId = randomUUID();
+      const recordedAt = new Date(baseTimeMs + index * 60_000);
+      await db.insert(issueRecoveryActions).values({
+        id,
+        companyId,
+        sourceIssueId: f.issueId,
+        kind: "active_run_watchdog",
+        status: "resolved",
+        ownerType: "board",
+        cause: "native_continuation_requires_reconciliation",
+        fingerprint: `large-reconciliation-${index}`,
+        nextAction: "continue",
+        outcome: "restored",
+        resolvedAt: recordedAt,
+        createdAt: recordedAt,
+        updatedAt: recordedAt,
+        evidence: {
+          runId,
+          executionReconciliation: {
+            runId,
+            actorId: "board",
+            recordedAt: recordedAt.toISOString(),
+            actionOutcome: "mixed",
+            providerStopped: true,
+            outcomeEvidence: "E".repeat(11_000),
+            workspaceRepairEvidence: "W".repeat(11_000),
+          },
+        },
+      });
+    }
+
+    const bounded = await buildExecutionContinuation({
+      db,
+      companyId,
+      issueId: f.issueId,
+      agentId,
+      context: { previousRunId: f.runId },
+      summary: null,
+      exposeLowTrustRaw: false,
+    });
+    expect(bounded.recoveryOutcomes).toHaveLength(1);
+    expect(bounded.recoveryOutcomes![0]!.recoveryActionId).toBe(ids[4]);
+    expect(Buffer.byteLength(JSON.stringify(bounded.recoveryOutcomes), "utf8")).toBeLessThanOrEqual(32 * 1024);
+
+    const hugeId = randomUUID();
+    const hugeAt = new Date(baseTimeMs + 10 * 60_000);
+    await db.insert(issueRecoveryActions).values({
+      id: hugeId,
+      companyId,
+      sourceIssueId: f.issueId,
+      kind: "active_run_watchdog",
+      status: "resolved",
+      ownerType: "board",
+      cause: "native_continuation_requires_reconciliation",
+      fingerprint: "oversized-single-reconciliation",
+      nextAction: "continue",
+      outcome: "restored",
+      resolvedAt: hugeAt,
+      createdAt: hugeAt,
+      updatedAt: hugeAt,
+      evidence: {
+        runId: f.runId,
+        executionReconciliation: {
+          runId: f.runId,
+          actorId: "fresh-continuation",
+          recordedAt: hugeAt.toISOString(),
+          actionOutcome: "mixed",
+          providerStopped: true,
+          providerStopProof: "writer_ended",
+          outcomeEvidence: "X".repeat(60_000),
+        },
+      },
+    });
+
+    const compacted = await buildExecutionContinuation({
+      db,
+      companyId,
+      issueId: f.issueId,
+      agentId,
+      context: { previousRunId: f.runId },
+      summary: null,
+      exposeLowTrustRaw: false,
+    });
+    expect(compacted.recoveryOutcomes?.at(-1)).toMatchObject({
+      recoveryActionId: hugeId,
+      decision: {
+        runId: f.runId,
+        actorId: "fresh-continuation",
+        actionOutcome: "mixed",
+        providerStopped: true,
+        providerStopProof: "writer_ended",
+        outcomeEvidenceOmitted: true,
+      },
+    });
+    expect(Buffer.byteLength(JSON.stringify(compacted.recoveryOutcomes), "utf8")).toBeLessThanOrEqual(32 * 1024);
   }, 60_000);
 });
