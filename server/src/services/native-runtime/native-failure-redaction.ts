@@ -9,7 +9,7 @@ export function redactNativeFailureError(error: Error, redact: (text: string) =>
     if (stack !== undefined) error.stack = stack;
     return error;
   } catch {
-    const replacement = new Error(message);
+    const replacement = new Error(message, error.cause !== undefined ? { cause: error.cause } : undefined);
     replacement.name = error.name;
     replacement.stack = stack ?? `${error.name}: ${message}`;
     return replacement;
