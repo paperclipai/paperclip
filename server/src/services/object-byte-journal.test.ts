@@ -277,7 +277,6 @@ describe("object byte journal", () => {
     expect(hidden).toBe(0);
     expect(await journal.readRange(next.head, 0, 100)).toEqual(Buffer.from("kept"));
   });
-  // Runs `during` once, after the claim has read the head and before it publishes.
   function duringClaim(during: () => Promise<void>) {
     let ran = false;
     return async () => {

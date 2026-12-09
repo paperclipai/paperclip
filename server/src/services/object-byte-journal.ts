@@ -553,10 +553,6 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
           current = await head(input.signal);
           continue;
         }
-        // The writer this claim supersedes can still commit while the claim is
-        // in flight (a server draining on shutdown flushes and closes its log).
-        // Its commit keeps the head's generation and owner, so claim again from
-        // that head and keep its bytes. Another claim or a deletion still fails.
         const observed = await head(input.signal);
         if (
           !observed ||
