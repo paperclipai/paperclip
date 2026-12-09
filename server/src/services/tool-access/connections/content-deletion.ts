@@ -11,6 +11,7 @@ import {
   toolActionRequests,
   toolCallEvents,
   toolConnectionContentDeletions,
+  toolInvocationResultArtifacts,
   toolInvocations,
   toolMcpAppViews,
   type Db,
@@ -360,6 +361,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
         .set({
           argumentsSummary: clearedSummary(sql`${toolInvocations.argumentsSummary}`, deletedAt) as never,
           resultSummary: clearedSummary(sql`${toolInvocations.resultSummary}`, deletedAt) as never,
+          resultArtifactId: null,
           progress: null,
         })
         .where(and(
@@ -371,6 +373,12 @@ export function createConnectionContentDeletion(db: Db, deps: {
         ))
         .returning({ id: toolInvocations.id });
       progress.counts.toolCalls += cleared.length;
+      if (cleared.length > 0) {
+        await tx.delete(toolInvocationResultArtifacts).where(and(
+          eq(toolInvocationResultArtifacts.companyId, scope.companyId),
+          inArray(toolInvocationResultArtifacts.invocationId, cleared.map((row) => row.id)),
+        ));
+      }
       await tx
         .update(toolInvocations)
         .set({ status: "cancelled", errorCode: "content_deleted", completedAt: new Date(), updatedAt: new Date() })

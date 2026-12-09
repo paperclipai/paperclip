@@ -823,6 +823,21 @@ export const toolInvocations = pgTable(
   ],
 );
 
+export const toolInvocationResultArtifacts = pgTable(
+  "tool_invocation_result_artifacts",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    invocationId: uuid("invocation_id").notNull().references(() => toolInvocations.id, { onDelete: "cascade" }),
+    content: text("content").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("tool_invocation_result_artifacts_invocation_uq").on(table.invocationId),
+    index("tool_invocation_result_artifacts_company_idx").on(table.companyId),
+  ],
+);
+
 /**
  * One completed call to a tool that declares an MCP Apps view. Holds what the
  * task chat needs to render the view: the call's arguments and its redacted
