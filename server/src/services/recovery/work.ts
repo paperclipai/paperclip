@@ -12,7 +12,7 @@ import { recoveryActionSweepCondition } from "./blocker-stall-wakeups.js";
 import { changedTaskCondition } from "./changed-tasks.js";
 import { createRecoveryPassReads, type RecoveryPassReads } from "./pass-reads.js";
 
-type Entry = { id: string; companyId: string; dueAt: number; fromDeadline?: true;
+type Entry = { id: string; companyId: string; dueAt: number; updatedAt?: number; fromDeadline?: true;
   origin?: "reload" | "reconnect" | "backstop" | "company" | "every_task" | "agent" | "hint" };
 type Scope = { companyId: string; issueId: string; onDeferredDeadline: (at: number, detail?: { unchanged: boolean }) => void;
   pass?: RecoveryPassReads };
@@ -269,6 +269,9 @@ export function registerIssueRecoveryWork(
       beforeChecks: entries => { pass = createRecoveryPassReads(entries.map(entry => entry.id)); },
       decodeScope: decodeIssueRecoveryHint,
       matches: issueRecoveryScopeMatches,
+      ...(queue === DELIVERY_QUEUES.strandedAssignments
+        ? { priority: (entry: Entry) => -(entry.updatedAt ?? 0) }
+        : {}),
       load: async scope => {
         const key = scopeKey(scope);
         if (workSignalDebug.enabled) workSignalDebug.event(queue, "load", { scope: key });
@@ -277,7 +280,7 @@ export function registerIssueRecoveryWork(
         if (scope?.issueIds?.length === 0) return { rows: [], complete: true };
         const cursor = cursors.get(key);
         const changed = await passes.filter(scope, key, !cursor);
-        const rows = await db.select({ id: issues.id, companyId: issues.companyId }).from(issues).where(and(
+        const rows = await db.select({ id: issues.id, companyId: issues.companyId, updatedAt: issues.updatedAt }).from(issues).where(and(
           scope && !scope.reload ? eq(issues.companyId, scope.companyId) : undefined,
           changed ?? undefined,
           scope?.issueId ? eq(issues.id, scope.issueId) : undefined,
@@ -295,7 +298,7 @@ export function registerIssueRecoveryWork(
         await passes.loaded(scope, key, complete);
         const keepUnseen = changed ? { keepUnseen: true as const } : {};
         const origin = loadOrigin(scope);
-        return { rows: rows.map(row => ({ ...row, dueAt: Date.now(), ...(origin ? { origin } : {}) })), complete, ...keepUnseen };
+        return { rows: rows.map(row => ({ id: row.id, companyId: row.companyId, updatedAt: row.updatedAt.getTime(), dueAt: Date.now(), ...(origin ? { origin } : {}) })), complete, ...keepUnseen };
       },
       check: async entry => {
         if (!enabled) return null;

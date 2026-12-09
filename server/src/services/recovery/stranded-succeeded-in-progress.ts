@@ -82,6 +82,7 @@ export function decideStrandedSucceededInProgressRecovery(input: {
   runCreatedAt: Date;
   runLivenessState: string | null;
   runContextSnapshot: unknown;
+  durableAttemptCount?: number;
   now: Date;
   idleMs?: number;
   maxAttempts?: number;
@@ -91,11 +92,13 @@ export function decideStrandedSucceededInProgressRecovery(input: {
   }
 
   const context = asRecord(input.runContextSnapshot);
-  const currentAttempt =
+  const contextAttempt =
     readNonNegativeInt(context.strandedSucceededAttempt) ??
     (readNonEmptyString(context.source) === "issue.productive_terminal_continuation_recovery"
       ? 1
       : 0);
+  const durableAttempt = readNonNegativeInt(input.durableAttemptCount) ?? 0;
+  const currentAttempt = Math.max(contextAttempt, durableAttempt);
   const effectiveMaxAttempts =
     readPositiveInt(context.strandedSucceededMaxAttempts) ??
     readStrandedSucceededMaxAttempts(input.maxAttempts);

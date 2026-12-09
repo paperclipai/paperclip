@@ -1365,6 +1365,102 @@ describePostgres("assigned-work invariant sweep", () => {
       expect(result.issueIds).toEqual([issueIds[0], issueIds[1]]);
       expect(deferred.length).toBeGreaterThanOrEqual(1);
     }, 60_000);
+
+    it("enforces the per-sweep cap across per-issueId production checks and coordinates ownership and attempt limits with assignedWork", async () => {
+      const f = await seedCompany();
+      const staleAt = new Date(Date.now() - 45 * 60_000);
+      const issueIds: string[] = [];
+      for (let i = 0; i < 3; i += 1) {
+        const issueId = await f.issue({
+          status: "in_progress",
+          checkoutRunId: null,
+          executionRunId: null,
+          updatedAt: new Date(staleAt.getTime() - i * 60_000),
+        });
+        await f.run(issueId, {
+          runtimeMode: "native",
+          status: "succeeded",
+          errorCode: null,
+          livenessState: null,
+          finishedAt: staleAt,
+          updatedAt: staleAt,
+          contextSnapshot: { issueId, taskId: issueId },
+        });
+        issueIds.push(issueId);
+      }
+
+      const queue = wakeQueue();
+      const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+
+      // assignedWork leaves succeeded native in_progress tasks to the stranded sweep
+      const check = await recovery.assignedWork.checkIssue({
+        companyId: f.companyId,
+        issueId: issueIds[0]!,
+      });
+      expect(check).toMatchObject({ outcome: "left_to_hold_owner" });
+      expect(queue.calls).toHaveLength(0);
+
+      // Per-issueId calls (as work.ts invokes in production) share the process-wide cap
+      const deferred: number[] = [];
+      const r1 = await recovery.reconcileStrandedAssignedIssues({
+        companyId: f.companyId,
+        issueId: issueIds[0],
+        skipRelatedRecovery: true,
+        succeededInProgressMaxPerSweep: 2,
+        onDeferredDeadline: (at) => deferred.push(at),
+      });
+      const r2 = await recovery.reconcileStrandedAssignedIssues({
+        companyId: f.companyId,
+        issueId: issueIds[1],
+        skipRelatedRecovery: true,
+        succeededInProgressMaxPerSweep: 2,
+        onDeferredDeadline: (at) => deferred.push(at),
+      });
+      const r3 = await recovery.reconcileStrandedAssignedIssues({
+        companyId: f.companyId,
+        issueId: issueIds[2],
+        skipRelatedRecovery: true,
+        succeededInProgressMaxPerSweep: 2,
+        onDeferredDeadline: (at) => deferred.push(at),
+      });
+      expect(r1.continuationRequeued).toBe(1);
+      expect(r2.continuationRequeued).toBe(1);
+      expect(r3.continuationRequeued).toBe(0);
+      expect(deferred.length).toBeGreaterThanOrEqual(1);
+
+      // Durable attempt count prevents attempt reset even if a prior recovery run lacked strandedSucceededAttempt
+      const resetIssueId = await f.issue({
+        status: "in_progress",
+        checkoutRunId: null,
+        executionRunId: null,
+        updatedAt: new Date(Date.now() - 130 * 60_000),
+      });
+      for (let i = 0; i < 2; i += 1) {
+        const at = new Date(Date.now() - (140 - i * 10) * 60_000);
+        await f.run(resetIssueId, {
+          runtimeMode: "native",
+          status: "succeeded",
+          errorCode: null,
+          livenessState: null,
+          createdAt: at,
+          startedAt: at,
+          finishedAt: at,
+          updatedAt: at,
+          contextSnapshot: {
+            issueId: resetIssueId,
+            taskId: resetIssueId,
+            source: "issue.assigned_work_invariant",
+          },
+        });
+      }
+      const escalated = await recovery.reconcileStrandedAssignedIssues({
+        companyId: f.companyId,
+        issueId: resetIssueId,
+        skipRelatedRecovery: true,
+      });
+      expect(escalated.continuationRequeued).toBe(0);
+      expect(escalated.escalated).toBe(1);
+    }, 60_000);
   });
 });
 

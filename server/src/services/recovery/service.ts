@@ -47,7 +47,9 @@ import { externalConversationStateSql } from "../slack-conversation-state.js";
 import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
 import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
-import { assignedWorkSweep, type AssignedWorkDeps } from "./assigned-work-sweep.js";
+import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWorkDeps } from "./assigned-work-sweep.js";
+import { continuationAllowance } from "./assigned-work-invariant.js";
+import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
   decideLegacyContinuation, legacyDispositionEpisode, legacyDispositionFingerprint,
@@ -1108,6 +1110,10 @@ export function recoveryService(
   const issuesSvc = issueService(db);
   const recoveryActionsSvc = issueRecoveryActionService(db);
   const treeControlSvc = issueTreeControlService(db);
+  // Process-wide sliding window (60s) for stranded-succeeded recoveries so the
+  // per-sweep cap is enforced both in batch calls and in production where
+  // work.ts calls reconcileStrandedAssignedIssues one issueId at a time.
+  const strandedSucceededRecoveryTimes: number[] = [];
   const budgets = budgetService(db);
   let resolvedDependencyWakeBackstopCandidateCursor: string | null = null;
 
@@ -5015,7 +5021,6 @@ export function recoveryService(
     const strandedSucceededMaxPerSweep = readStrandedSucceededMaxPerSweep(
       opts?.succeededInProgressMaxPerSweep,
     );
-    let strandedSucceededRecoveredThisSweep = 0;
 
     const result = {
       assignmentDispatched: 0,
@@ -6136,7 +6141,7 @@ export function recoveryService(
             result.skipped += 1;
             continue;
           }
-          const [activeRoutine, openChildren, queuedWake, pendingInteraction] = await Promise.all([
+          const [activeRoutine, openChildren, queuedWake, pendingInteraction, recentRuns, automaticAttempts] = await Promise.all([
             db
               .select({ id: routines.id })
               .from(routines)
@@ -6164,10 +6169,38 @@ export function recoveryService(
               )
               .limit(1)
               .then((rows) => rows[0] ?? null),
+            db
+              .select({
+                source: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'source'`,
+              })
+              .from(heartbeatRuns)
+              .where(
+                and(
+                  eq(heartbeatRuns.companyId, issue.companyId),
+                  eq(heartbeatRuns.agentId, agentId),
+                  sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`,
+                ),
+              )
+              .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+              .limit(10),
+            taskAutomaticAttempts(db, issue.companyId, issue.id, recoveryNow),
           ]);
           if (activeRoutine || openChildren.length > 0 || queuedWake || pendingInteraction) {
             result.skipped += 1;
             continue;
+          }
+
+          let durableAttemptCount = 0;
+          for (const row of recentRuns) {
+            if (
+              row.source === STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE ||
+              row.source === ASSIGNED_WORK_CONTINUATION_SOURCE ||
+              row.source === "issue.productive_terminal_continuation_recovery"
+            ) {
+              durableAttemptCount += 1;
+            } else {
+              break;
+            }
           }
 
           const decision = decideStrandedSucceededInProgressRecovery({
@@ -6177,6 +6210,7 @@ export function recoveryService(
             runCreatedAt: successfulRun.createdAt,
             runLivenessState: successfulRun.livenessState,
             runContextSnapshot: successfulRun.contextSnapshot,
+            durableAttemptCount,
             now: recoveryNow,
             idleMs: opts?.succeededInProgressIdleMs,
             maxAttempts: opts?.succeededInProgressMaxAttempts,
@@ -6210,8 +6244,26 @@ export function recoveryService(
             continue;
           }
 
-          if (strandedSucceededRecoveredThisSweep >= strandedSucceededMaxPerSweep) {
-            opts?.onDeferredDeadline?.(recoveryNow.getTime() + 60_000);
+          const sharedAllowance = continuationAllowance(
+            automaticAttempts.started,
+            recoveryNow,
+            automaticAttempts.all,
+          );
+          if (!sharedAllowance.allowed) {
+            opts?.onDeferredDeadline?.(sharedAllowance.retryAt.getTime());
+            result.skipped += 1;
+            continue;
+          }
+
+          const sweepWindowCutoff = recoveryNow.getTime() - 60_000;
+          while (
+            strandedSucceededRecoveryTimes.length > 0 &&
+            strandedSucceededRecoveryTimes[0]! <= sweepWindowCutoff
+          ) {
+            strandedSucceededRecoveryTimes.shift();
+          }
+          if (strandedSucceededRecoveryTimes.length >= strandedSucceededMaxPerSweep) {
+            opts?.onDeferredDeadline?.(strandedSucceededRecoveryTimes[0]! + 60_000);
             result.skipped += 1;
             continue;
           }
@@ -6261,7 +6313,7 @@ export function recoveryService(
             throw error;
           }
           if (queued) {
-            strandedSucceededRecoveredThisSweep += 1;
+            strandedSucceededRecoveryTimes.push(recoveryNow.getTime());
             result.continuationRequeued += 1;
             result.issueIds.push(issue.id);
           } else {
