@@ -100,6 +100,7 @@ import type { IssueWakeAdmissionOutcome } from "../application/issue-wake-admiss
 import type { RunSummary } from "../application/types.js";
 
 const DEFERRED_WAKE_STATUS = "deferred_issue_execution";
+const LATEST_WAKE_REQUEST_AT_KEY = "_paperclipLatestRequestAt";
 /** Wake outcome for a deferred chat wake whose news an earlier reply already gave. */
 export const ALREADY_REPORTED_WAKE_REASON = "Already reported by an earlier reply in this conversation";
 const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
@@ -287,6 +288,8 @@ async function isHeldByEarlierStop(tx: Db, input: {
   if (readNonEmptyString(latest.resultJson?.queuedCommentInterruptQueueId) === wake.id) return false;
   const stoppedAt = latest.finishedAt ?? latest.updatedAt;
   if (wake.requestedAt > stoppedAt) return false;
+  const latestRequestAt = readNonEmptyString(parseObject(wake.payload)[LATEST_WAKE_REQUEST_AT_KEY]);
+  if (latestRequestAt && new Date(latestRequestAt) > stoppedAt) return false;
   const commentIds = input.queuedCommentIds.filter((commentId) => isUuidLike(commentId));
   if (commentIds.length === 0) return true;
   const [later] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
@@ -1280,16 +1283,17 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
           requestedAt: prior.requestedAt, finishedAt: new Date(), runId: prior.runId,
         });
       }
+      const mergedAt = new Date();
       const rows = await tx
         .update(agentWakeupRequests)
         .set({
-          payload: input.mergedPayload,
+          payload: issueId ? { ...input.mergedPayload, [LATEST_WAKE_REQUEST_AT_KEY]: mergedAt.toISOString() } : input.mergedPayload,
           coalescedCount: input.nextCoalescedCount,
           ...(input.manualUserWakeActorId ? {
             requestedByActorType: "user",
             requestedByActorId: input.manualUserWakeActorId,
           } : {}),
-          updatedAt: new Date(),
+          updatedAt: mergedAt,
         })
         .where(
           and(

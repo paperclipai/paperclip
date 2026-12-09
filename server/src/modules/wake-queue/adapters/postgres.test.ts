@@ -1273,6 +1273,62 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
       .toMatchObject({ status: "queued", runId: ownRuns[0]!.id });
   });
 
+  it("runs a manual wake merged into the stopped agent's saved wake after the Stop, and holds one merged before it", async () => {
+    for (const mergedAfterStop of [true, false]) {
+      const companyId = await seedCompany();
+      const agentId = await seedAgent({ companyId });
+      const mentionedAgentId = await seedAgent({ companyId, name: "Mentioned" });
+      const issueId = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_progress" });
+      const ownWakeId = await seedDeferredWake({ companyId, agentId, issueId });
+      await db.update(agentWakeupRequests).set({ reason: "issue_assigned", requestedAt: new Date(Date.now() - 120_000) })
+        .where(eq(agentWakeupRequests.id, ownWakeId));
+      const mentionWakeId = await seedDeferredWake({ companyId, agentId: mentionedAgentId, issueId });
+      await db.update(agentWakeupRequests).set({ reason: "issue_comment_mentioned" })
+        .where(eq(agentWakeupRequests.id, mentionWakeId));
+      const mergeManualWake = async () => {
+        const [prior] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, ownWakeId));
+        await db.transaction(async (tx) => {
+          await createWakeAdmissionWriter(tx, companyId).mergeIntoExistingDeferredWake({
+            companyId,
+            existingDeferredWakeId: ownWakeId,
+            mergedPayload: { ...(prior!.payload ?? {}), issueId },
+            nextCoalescedCount: prior!.coalescedCount + 1,
+            manualUserWakeActorId: "board-user",
+          });
+        });
+      };
+      if (!mergedAfterStop) await mergeManualWake();
+      const stoppedRunId = await seedAcknowledgedStop({ companyId, agentId, issueId });
+      if (mergedAfterStop) await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 60_000) }).where(eq(heartbeatRuns.id, stoppedRunId));
+      const { release, escalations } = createRecordingRelease();
+
+      expect((await release({ companyId, runId: stoppedRunId, now: new Date() })).outcome.kind).toBe("promoted");
+      const [mentionedRun] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.agentId, mentionedAgentId)));
+      expect(mentionedRun).toBeDefined();
+      if (mergedAfterStop) await mergeManualWake();
+      await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, mentionedRun!.id));
+      await db.update(issues).set({ executionRunId: mentionedRun!.id }).where(eq(issues.id, issueId));
+
+      const later = await release({ companyId, runId: mentionedRun!.id, now: new Date() });
+
+      expect(escalations).toEqual([]);
+      const queuedOwnRuns = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "queued")));
+      const [ownWake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, ownWakeId));
+      if (mergedAfterStop) {
+        expect(later.outcome.kind).toBe("promoted");
+        expect(queuedOwnRuns).toHaveLength(1);
+        expect(ownWake).toMatchObject({ status: "queued", runId: queuedOwnRuns[0]!.id });
+      } else {
+        expect(later).toMatchObject({ outcome: { kind: "released" }, postCommitEffects: [] });
+        expect(queuedOwnRuns).toHaveLength(0);
+        expect(ownWake).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      }
+    }
+  });
+
   it("leaves a mentioned agent's wake parked when that agent already has a queued or retrying run on the task", async () => {
     for (const existingStatus of ["queued", "scheduled_retry"]) {
       const companyId = await seedCompany();
