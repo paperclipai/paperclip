@@ -3251,6 +3251,143 @@ describe("sandbox callback bridge", () => {
     expect(stderr).toContain("EADDRINUSE");
   }, 15_000);
 
+  it("keeps the queue gateway alive while the host renews its lease and exits once the lease goes stale", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-lease-"));
+    cleanupDirs.push(rootDir);
+    const entrypoint = path.join(rootDir, "paperclip-bridge-server.mjs");
+    await writeFile(entrypoint, getSandboxCallbackBridgeServerSource(), "utf8");
+    const queueDir = path.join(rootDir, "queue");
+    await mkdir(queueDir, { recursive: true });
+    const leaseFile = sandboxCallbackBridgeDirectories(queueDir).leaseFile;
+
+    const child = spawn(process.execPath, [entrypoint], {
+      env: {
+        ...process.env,
+        PAPERCLIP_BRIDGE_QUEUE_DIR: queueDir,
+        PAPERCLIP_BRIDGE_TOKEN: "test-token",
+        PAPERCLIP_BRIDGE_PORT: "0",
+        PAPERCLIP_BRIDGE_LEASE_TIMEOUT_MS: "400",
+      },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    let exitCode: number | null | undefined;
+    const exited = new Promise<void>((resolve) => {
+      child.on("close", (code) => {
+        exitCode = code;
+        resolve();
+      });
+    });
+    cleanupFns.push(async () => {
+      if (exitCode === undefined) child.kill("SIGKILL");
+    });
+    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    await sleep(1_000);
+    expect(exitCode).toBeUndefined();
+
+    for (let i = 0; i < 10; i += 1) {
+      await writeFile(leaseFile, "", "utf8");
+      await sleep(100);
+    }
+    expect(exitCode).toBeUndefined();
+
+    const stoppedRenewingAt = Date.now();
+    await Promise.race([exited, sleep(5_000)]);
+    expect(exitCode).toBe(0);
+    expect(Date.now() - stoppedRenewingAt).toBeGreaterThanOrEqual(300);
+    expect(stderr).toContain("host lease");
+  }, 15_000);
+
+  it("writes the host lease when the worker starts, renews it while running, and stops renewing after stop", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-lease-worker-"));
+    cleanupDirs.push(rootDir);
+    const queueDir = path.join(rootDir, "queue");
+    const leaseFile = sandboxCallbackBridgeDirectories(queueDir).leaseFile;
+    const worker = await startSandboxCallbackBridgeWorker({
+      client: createFileSystemSandboxCallbackBridgeQueueClient(),
+      queueDir,
+      leaseRenewIntervalMs: 50,
+      handleRequest: async () => ({ status: 200, body: "{}" }),
+    });
+    let stopped = false;
+    cleanupFns.push(async () => {
+      if (!stopped) await worker.stop();
+    });
+
+    expect(await readFile(leaseFile, "utf8")).toBe("");
+    const firstMtime = (await fs.stat(leaseFile)).mtimeMs;
+    await utimes(leaseFile, new Date(0), new Date(0));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect((await fs.stat(leaseFile)).mtimeMs).toBeGreaterThanOrEqual(firstMtime);
+
+    await worker.stop();
+    stopped = true;
+    await utimes(leaseFile, new Date(0), new Date(0));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect((await fs.stat(leaseFile)).mtimeMs).toBe(0);
+  }, 15_000);
+
+  it("does not overlap host lease renewals and keeps renewing after one fails", async () => {
+    const queueDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-lease-renew-"));
+    cleanupDirs.push(queueDir);
+    const fsClient = createFileSystemSandboxCallbackBridgeQueueClient();
+    let touches = 0;
+    let releaseHungTouch!: () => void;
+    const client: SandboxCallbackBridgeQueueClient = {
+      ...fsClient,
+      touchFile: async () => {
+        touches += 1;
+        if (touches === 2) {
+          await new Promise<void>((resolve) => { releaseHungTouch = resolve; });
+          throw new Error("channel lost");
+        }
+      },
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    const worker = await startSandboxCallbackBridgeWorker({
+      client,
+      queueDir,
+      leaseRenewIntervalMs: 20,
+      handleRequest: async () => ({ status: 200, body: "{}" }),
+    });
+    try {
+      const leaseTimer = setIntervalSpy.mock.results
+        .map((result) => result.value as NodeJS.Timeout)
+        .find((_, index) => setIntervalSpy.mock.calls[index]?.[1] === 20);
+      expect(leaseTimer?.hasRef()).toBe(false);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(touches).toBe(2);
+      releaseHungTouch();
+      await vi.waitFor(() => expect(touches).toBeGreaterThan(3));
+      expect(warn).toHaveBeenCalledWith(
+        "[paperclip] sandbox callback bridge failed to renew the host lease: channel lost",
+      );
+    } finally {
+      await worker.stop();
+      setIntervalSpy.mockRestore();
+      warn.mockRestore();
+    }
+  }, 15_000);
+
+  it("touches the host lease over the command channel", async () => {
+    const runner = {
+      execute: vi.fn(async (): Promise<RunProcessResult> => ({
+        exitCode: 1, signal: null, timedOut: false, stdout: "", stderr: "read-only file system", pid: null,
+        startedAt: new Date().toISOString(),
+      })),
+    };
+    const client = createCommandManagedSandboxCallbackBridgeQueueClient({ runner, remoteCwd: "/workspace" });
+    await expect(client.touchFile!("/workspace/queue/host.lease")).rejects.toThrow("touch /workspace/queue/host.lease");
+    expect(runner.execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      args: expect.arrayContaining(["touch '/workspace/queue/host.lease'"]),
+    }));
+  });
+
   it("exits nonzero for the retired duplex_v1 mode instead of starting the queue gateway", async () => {
     // The closed mode allowlist rejects `duplex_v1` before the queue-directory
     // check, so a stale `duplex_v1` launch environment fails startup instead
