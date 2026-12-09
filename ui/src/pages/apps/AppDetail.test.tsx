@@ -4,12 +4,13 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConnectionGrantsResponse, ToolConnection } from "@paperclipai/shared";
+import { getConnectableAppDefinition, type ConnectionGrantsResponse, type ToolConnection } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { toolsApi } from "@/api/tools";
 import { agentsApi } from "@/api/agents";
 import { accessApi } from "@/api/access";
 import { AppDetail } from "./AppDetail";
+import { AppNotConnected } from "./AppNotConnected";
 
 vi.mock("@/lib/router", async () => {
   const actual = await vi.importActual<typeof import("react-router-dom")>("react-router-dom");
@@ -26,8 +27,9 @@ vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: "company-1" }),
 }));
 
+const setBreadcrumbsMock = vi.fn();
 vi.mock("@/context/BreadcrumbContext", () => ({
-  useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
+  useBreadcrumbs: () => ({ setBreadcrumbs: setBreadcrumbsMock }),
 }));
 
 const pushToastMock = vi.fn();
@@ -177,6 +179,7 @@ async function renderAppDetail(initialEntry: string) {
       <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={[initialEntry]}>
           <Routes>
+            <Route path="/apps/app/:applicationId/:tab" element={<AppNotConnected />} />
             <Route path="/apps/:connectionId/:tab" element={<AppDetail />} />
           </Routes>
         </MemoryRouter>
@@ -222,6 +225,62 @@ function setupDefaultMocks(connection: ToolConnection, options: {
 describe("AppDetail custom MCP draft setup and error recovery", () => {
   beforeEach(() => {
     pushToastMock.mockReset();
+    setBreadcrumbsMock.mockReset();
+  });
+
+  it.each([
+    ["PostHog", "posthog", "/apps/plugin/gallery%3Aposthog"],
+    ["SpreadJam", null, "/apps/plugin/application%3Aapp-1"],
+  ])("links a disconnected %s application to its plugin page", async (name, slug, href) => {
+    setupDefaultMocks(makeCustomMcpConnection());
+    vi.spyOn(toolsApi, "listConnections").mockResolvedValue({ connections: [] } as never);
+    vi.mocked(toolsApi.listApplications).mockResolvedValue({
+      applications: [{ id: "app-1", companyId: "company-1", name, type: "mcp_remote", status: "active" }],
+    } as never);
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: slug ? [getConnectableAppDefinition(slug)!] : [],
+    } as never);
+
+    await renderAppDetail("/apps/app/app-1/permissions");
+
+    expect(setBreadcrumbsMock).toHaveBeenLastCalledWith([
+      { label: "Plugins", href: "/apps" },
+      { label: name, href },
+      { label: "Permissions" },
+    ]);
+  });
+
+  it("links connected PostHog permissions to the PostHog plugin", async () => {
+    const connection = makeCustomMcpConnection({ name: "PostHog", status: "active", firstSignInPending: false });
+    setupDefaultMocks(connection);
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: [getConnectableAppDefinition("posthog")!],
+    } as never);
+
+    await renderAppDetail(`/apps/${connection.id}/permissions`);
+
+    expect(setBreadcrumbsMock).toHaveBeenLastCalledWith([
+      { label: "Plugins", href: "/apps" },
+      { label: "PostHog", href: "/apps/plugin/gallery%3Aposthog" },
+      { label: "Dotta’s PostHog" },
+    ]);
+  });
+
+  it("identifies an archived custom app when it has no plugin page", async () => {
+    setupDefaultMocks(makeCustomMcpConnection());
+    vi.spyOn(toolsApi, "listConnections").mockResolvedValue({ connections: [] } as never);
+    vi.mocked(toolsApi.listApplications).mockResolvedValue({
+      applications: [{
+        id: "app-1", companyId: "company-1", name: "SpreadJam", type: "mcp_remote", status: "archived",
+      }],
+    } as never);
+
+    await renderAppDetail("/apps/app/app-1/review");
+
+    expect(setBreadcrumbsMock).toHaveBeenLastCalledWith([
+      { label: "Plugins", href: "/apps" },
+      { label: "SpreadJam Review" },
+    ]);
   });
 
   afterEach(async () => {
