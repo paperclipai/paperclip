@@ -1,6 +1,7 @@
 import type { ExecutionProjection, IssueRecoveryAction } from "@paperclipai/shared";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
 import { isTerminalIssueStatus } from "@/lib/liveIssueIds";
+import { isExpectedControlPlaneCancellation } from "@/lib/runRetryState";
 import type { TaskChatItem } from "./task-chat-model";
 import { isStatusNotice } from "./status-notice-presentation";
 import { isConversationSessionStartComment } from "./task-chat-adapter";
@@ -21,17 +22,7 @@ function timestamp(value: Date | string | null | undefined): number {
 }
 
 function isAdmissionWait(run: StatusRun): boolean {
-  const cancellation =
-    run.resultJson?.cancellation &&
-    typeof run.resultJson.cancellation === "object" &&
-    !Array.isArray(run.resultJson.cancellation)
-      ? (run.resultJson.cancellation as Record<string, unknown>)
-      : null;
-  if (
-    run.status === "cancelled" &&
-    cancellation?.source === "control_plane" &&
-    cancellation?.expected === true
-  ) {
+  if (run.status === "cancelled" && isExpectedControlPlaneCancellation(run.resultJson)) {
     return true;
   }
   return run.status === "cancelled" && !run.startedAt

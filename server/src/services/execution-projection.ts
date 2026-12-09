@@ -25,6 +25,7 @@ import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
+import { isUpgradeWaitRetryReason } from "./runner-revision-mismatch.js";
 import {
   executionRunColumns,
   type ExecutionProjectionRunInput,
@@ -557,8 +558,7 @@ export function projectExecution(
     projection.nextAction = "Waiting for the live workspace holder to finish; the scheduled check will revalidate ownership.";
     return set("retry_scheduled", "Waiting for workspace");
   }
-  if (run.status === "scheduled_retry"
-      && (run.scheduledRetryReason === "runtime_update_wait" || run.scheduledRetryReason === "runner_revision_wait")) {
+  if (run.status === "scheduled_retry" && isUpgradeWaitRetryReason(run.scheduledRetryReason)) {
     projection.nextAction = "Computer is updating — this task will start automatically when the update finishes.";
     return set("retry_scheduled", "Computer is updating");
   }

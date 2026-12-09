@@ -1,11 +1,24 @@
 import type { AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
 import { readEnvironmentTaskErrorCode } from "@paperclipai/plugin-sdk";
-import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } from "./workspace-provider-failure.js";
+import {
+  RUNTIME_UPDATE_WAIT_RETRY_REASON,
+  WORKSPACE_RUNTIME_UPDATING_CODE,
+  WORKSPACE_RUNTIME_UPDATING_RETRY,
+} from "./workspace-provider-failure.js";
 
 export const RUNNER_REVISION_MISMATCH_CODE = "runner_revision_mismatch";
 export const COMPUTER_UPDATING_CODE = "computer_updating";
 
 export const RUNNER_REVISION_WAIT_RETRY_REASON = "runner_revision_wait";
+
+export const UPGRADE_WAIT_RETRY_REASONS: ReadonlySet<string> = new Set([
+  RUNNER_REVISION_WAIT_RETRY_REASON,
+  RUNTIME_UPDATE_WAIT_RETRY_REASON,
+]);
+
+export function isUpgradeWaitRetryReason(reason: string | null | undefined): boolean {
+  return typeof reason === "string" && UPGRADE_WAIT_RETRY_REASONS.has(reason);
+}
 
 export const UPGRADE_WAIT_CALM_MESSAGE = "Computer is updating — waiting to start";
 

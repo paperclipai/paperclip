@@ -12,6 +12,7 @@ import { createPortal } from "react-dom";
 import { PROPERTIES_PANE_HEADER_SLOT_ID } from "../PropertiesPanel";
 import { issueStatusText } from "@/lib/status-colors";
 import { copyTextToClipboard } from "@/lib/clipboard";
+import { isUpgradeWaitRetryReason } from "@/lib/runRetryState";
 import { Link } from "@/lib/router";
 import {
   deriveOriginatingActor,
@@ -2814,7 +2815,7 @@ export function IssueProperties({
           <PropertyRow label="Sandbox">
             <span className="text-sm text-muted-foreground">Waiting for the provider</span>
           </PropertyRow>
-        ) : showScheduledRetryRow && (scheduledRetry?.scheduledRetryReason === "runtime_update_wait" || scheduledRetry?.scheduledRetryReason === "runner_revision_wait") ? (
+        ) : showScheduledRetryRow && isUpgradeWaitRetryReason(scheduledRetry?.scheduledRetryReason) ? (
           <PropertyRow label="Computer">
             <span className="text-sm text-muted-foreground">Updating…</span>
           </PropertyRow>

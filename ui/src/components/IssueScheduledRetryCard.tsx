@@ -3,7 +3,7 @@ import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { cn, formatDateTime } from "@/lib/utils";
 import { formatMonitorOffset } from "@/lib/issue-monitor";
-import { formatRetryReason } from "@/lib/runRetryState";
+import { formatRetryReason, isUpgradeWaitRetryReason } from "@/lib/runRetryState";
 import type { IssueScheduledRetry } from "@paperclipai/shared";
 import { useRetryNowMutation, type RetryNowError } from "../hooks/useRetryNowMutation";
 import { Badge } from "@/components/ui/badge";
@@ -39,8 +39,7 @@ export function IssueScheduledRetryCard({
   if (
     scheduledRetry.scheduledRetryReason === "workspace_busy" ||
     scheduledRetry.scheduledRetryReason === "environment_provider_wait" ||
-    scheduledRetry.scheduledRetryReason === "runtime_update_wait" ||
-    scheduledRetry.scheduledRetryReason === "runner_revision_wait"
+    isUpgradeWaitRetryReason(scheduledRetry.scheduledRetryReason)
   ) {
     return null;
   }

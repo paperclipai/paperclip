@@ -18,6 +18,23 @@ export type RunRetryStateSummary = {
   retryOfRunId: string | null;
 };
 
+export const UPGRADE_WAIT_RETRY_REASONS: ReadonlySet<string> = new Set([
+  "runtime_update_wait",
+  "runner_revision_wait",
+]);
+
+export function isUpgradeWaitRetryReason(reason: string | null | undefined): boolean {
+  return typeof reason === "string" && UPGRADE_WAIT_RETRY_REASONS.has(reason);
+}
+
+export function isExpectedControlPlaneCancellation(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const cancellation = (value as Record<string, unknown>).cancellation;
+  if (!cancellation || typeof cancellation !== "object" || Array.isArray(cancellation)) return false;
+  const record = cancellation as Record<string, unknown>;
+  return record.source === "control_plane" && record.expected === true;
+}
+
 const RETRY_REASON_LABELS: Record<string, string> = {
   native_provider_overloaded: "Model at capacity",
   ai_connection_pool_wait: "Waiting for pool usage to recover",

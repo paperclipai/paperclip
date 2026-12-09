@@ -17,6 +17,7 @@ import { InlineBanner } from "@/components/InlineBanner";
 import { IssuePullRequestLinks } from "@/components/IssuePullRequestLinks";
 import { getIssuePullRequests, pullRequestNeedsReview } from "@/lib/issue-pull-requests";
 import { cn } from "@/lib/utils";
+import { isUpgradeWaitRetryReason } from "@/lib/runRetryState";
 import {
   areAutomaticMonitorChecksPaused,
   canCheckIssueMonitorNow,
@@ -130,10 +131,7 @@ export function buildMonitorSurfaceCopy(
     };
   }
 
-  if (
-    derived.source === "scheduled-retry" &&
-    (scheduledRetryReason === "runtime_update_wait" || scheduledRetryReason === "runner_revision_wait")
-  ) {
+  if (derived.source === "scheduled-retry" && isUpgradeWaitRetryReason(scheduledRetryReason)) {
     return {
       bannerTitle: "Computer is updating",
       stripTitle: "Computer is updating",

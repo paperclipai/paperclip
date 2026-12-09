@@ -21,6 +21,7 @@ import {
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
+import { isExpectedControlPlaneCancellation } from "@/lib/runRetryState";
 import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from "@paperclipai/shared";
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
 import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
@@ -1762,16 +1763,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // A workspace contention or expected control-plane pre-turn deferral never
       // started provider work. Its live successor owns the waiting indicator;
       // retain this attempt in the run log.
-      const cancellation =
-        meta?.resultJson?.cancellation &&
-        typeof meta.resultJson.cancellation === "object" &&
-        !Array.isArray(meta.resultJson.cancellation)
-          ? (meta.resultJson.cancellation as Record<string, unknown>)
-          : null;
       const isExpectedControlPlaneDeferral =
         source.status === "cancelled" &&
-        cancellation?.source === "control_plane" &&
-        cancellation?.expected === true &&
+        isExpectedControlPlaneCancellation(meta?.resultJson) &&
         entries.length === 0;
       if (
         source.status === "cancelled" &&
