@@ -4197,6 +4197,15 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         expect(run).toMatchObject({ status: "running", errorCode: "process_detached" });
       });
 
+      it("releases a Grok run, which the tracked child adapter list leaves out", async () => {
+        vi.stubEnv("PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER", "true");
+        const fixture = await seedChildInReplacedContainer({ adapterType: "grok_local" });
+
+        const run = await reapAndRead(fixture.runId);
+
+        expect(run).toMatchObject({ status: "failed", errorCode: "process_lost" });
+      });
+
       it("releases a session-based run after the agent switched to the process adapter", async () => {
         vi.stubEnv("PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER", "true");
         const fixture = await seedChildInReplacedContainer();

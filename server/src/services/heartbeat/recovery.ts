@@ -56,7 +56,7 @@ import { proveOwnerGone } from "../owner-proof.js";
 import { preparingControllerOwnerStamp } from "../native-runtime/native-owner-stamps.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { readEnvironmentStopFailure, type PluginEnvironmentStopFailure } from "@paperclipai/plugin-sdk";
-import { historicalAdapterType, runUsedConversationAdapter } from "../conversation-continuation.js";
+import { historicalAdapterType, isLocalConversationAdapter, runUsedConversationAdapter } from "../conversation-continuation.js";
 import { legacyExecutionNeedsReconciliationWithEvidence, terminalizeLegacyExecution } from "../legacy-execution-recovery.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { randomUUID } from "node:crypto";
@@ -2534,7 +2534,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   async function launchedAsSessionedLocalAgent(run: Pick<HeartbeatRun, "id" | "companyId" | "runnerProfileJson">,
     dispatchAdapterType: string | null) {
     const launchAdapterType = dispatchAdapterType ?? await historicalAdapterType(db, run);
-    return launchAdapterType !== null && isTrackedLocalChildProcessAdapter(launchAdapterType);
+    return launchAdapterType !== null && isLocalConversationAdapter(launchAdapterType);
   }
 
   async function recoverActiveExecutions(scope: RecoveryScope = {}, options: {
