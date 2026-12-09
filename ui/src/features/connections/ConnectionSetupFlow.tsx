@@ -69,11 +69,13 @@ import {
   connectionMethodAcceptsCustomerOAuthClient,
   connectionMethodRequiresConfiguration,
   connectionMethodSupportsAutomaticOAuth,
+  connectionMethodUsesManagedConnector,
   credentialConfigPath,
   getAppDefinitionForUrl,
   getAppDefinitionForApplicationKey,
   getConnectableAppDefinition,
   getAvailableConnectionMethods,
+  getManagedConnectorFallbackMethod,
   getRecommendedConnectionMethod,
   isGoogleWorkspaceConnectorProfileId,
   appDefinitionForDeployment,
@@ -484,8 +486,7 @@ function recommendedManagedConnectorMethod(
       ? entry.methods.filter(
           (candidate) =>
             (candidate.purpose ?? "tool") === "tool" &&
-            (candidate.oauthStrategy === "paperclip_cloud_connector" ||
-              candidate.oauthStrategy === "paperclip_id_connector"),
+            connectionMethodUsesManagedConnector(candidate),
         )
       : [],
   );
@@ -1307,39 +1308,18 @@ function StandardConnectionSetupFlow({
   const fullRequestedDefinition = bundledRequestedDefinition
     ? appDefinitionForDeployment(bundledRequestedDefinition, { cloudHosted: Boolean(cloudInstance) })
     : null;
-  const customOAuthMethod = fullRequestedDefinition?.methods.find((candidate) =>
-    connectionMethodAcceptsCustomerOAuthClient(candidate)
-    && !connectionMethodSupportsAutomaticOAuth(candidate),
-  );
-  const alternateApiKeyMethod = customOAuthMethod
-    ? undefined
-    : fullRequestedDefinition?.methods.find((candidate) =>
-        candidate.auth === "api_key"
-        && candidate.transport !== "runtime_auth"
-        && candidate.purpose !== "ai"
-        && candidate.purpose !== "channel",
-      );
-  const fallbackNonManagedMethod = customOAuthMethod ?? alternateApiKeyMethod;
+  const fallbackNonManagedMethod = getManagedConnectorFallbackMethod(entry);
   const activeMethodKey = connectionMethodKey || requestedMethodKey;
-  const selectedCustomOAuth = Boolean(customOAuthMethod && activeMethodKey === customOAuthMethod.key);
-  const selectedAlternateNonManaged = Boolean(
-    fallbackNonManagedMethod && activeMethodKey === fallbackNonManagedMethod.key,
-  );
-  const selectedRuntimeAuth = Boolean(fullRequestedDefinition?.methods.some(candidate =>
-    candidate.transport === "runtime_auth" && candidate.ai
-    && candidate.key === activeMethodKey,
-  ));
-  const requestedDefinitionUsesManagedConnector = !selectedCustomOAuth && !selectedAlternateNonManaged && !selectedRuntimeAuth && Boolean(
-    fullRequestedDefinition?.methods.some((candidate) =>
-      candidate.oauthStrategy === "paperclip_cloud_connector"
-      || candidate.oauthStrategy === "paperclip_id_connector"
-    ),
-  );
+  const activeMethod = activeMethodKey
+    ? fullRequestedDefinition?.methods.find((candidate) => candidate.key === activeMethodKey)
+      ?? entry?.methods.find((candidate) => candidate.key === activeMethodKey)
+      ?? null
+    : null;
+  const requestedDefinitionUsesManagedConnector = activeMethod
+    ? connectionMethodUsesManagedConnector(activeMethod)
+    : Boolean(fullRequestedDefinition?.methods.some(connectionMethodUsesManagedConnector));
   const entryAdvertisesManagedConnector = Boolean(
-    entry?.methods.some((candidate) =>
-      candidate.oauthStrategy === "paperclip_cloud_connector"
-      || candidate.oauthStrategy === "paperclip_id_connector"
-    ),
+    entry?.methods.some(connectionMethodUsesManagedConnector),
   );
   // Before a self-hosted instance enrolls, the server intentionally withholds
   // platform-managed methods from the advertised gallery. The setup route still
@@ -1956,10 +1936,7 @@ function StandardConnectionSetupFlow({
       applications: applicationsQuery.data?.applications ?? [],
     });
     const requestedEntryAdvertisesManagedConnector = Boolean(
-      requestedEntry?.methods.some((candidate) =>
-        candidate.oauthStrategy === "paperclip_cloud_connector"
-        || candidate.oauthStrategy === "paperclip_id_connector"
-      ),
+      requestedEntry?.methods.some(connectionMethodUsesManagedConnector),
     );
     // The enrollment lookup decides whether a hidden managed method means
     // "enroll this instance" or "that Cloud profile is unavailable here".
@@ -3079,8 +3056,8 @@ function StandardConnectionSetupFlow({
               : `This instance is connected to Paperclip, but ${entry.name} sign-in is not currently available. Try again shortly or contact your instance administrator.`}
           </p>
           {fallbackNonManagedMethod ? (
-            <Button type="button" variant="link" className="mt-4 h-auto p-0 text-xs" onClick={() => setConnectionMethodKey(fallbackNonManagedMethod.key)}>
-              {customOAuthMethod
+            <Button type="button" variant="link" className="mt-4 h-auto p-0 text-xs" onClick={() => changeConnectionMethod(fallbackNonManagedMethod)}>
+              {connectionMethodAcceptsCustomerOAuthClient(fallbackNonManagedMethod)
                 ? `Use your own ${entry.name} OAuth app`
                 : fallbackNonManagedMethod.label ?? `Use a ${entry.name} API key`}
             </Button>
@@ -3118,8 +3095,8 @@ function StandardConnectionSetupFlow({
             </div>
 
             {fallbackNonManagedMethod ? (
-              <Button type="button" variant="link" className="mt-4 h-auto p-0 text-xs" onClick={() => setConnectionMethodKey(fallbackNonManagedMethod.key)}>
-                {customOAuthMethod
+              <Button type="button" variant="link" className="mt-4 h-auto p-0 text-xs" onClick={() => changeConnectionMethod(fallbackNonManagedMethod)}>
+                {connectionMethodAcceptsCustomerOAuthClient(fallbackNonManagedMethod)
                   ? `Use your own ${entry.name} OAuth app`
                   : fallbackNonManagedMethod.label ?? `Use a ${entry.name} API key`}
               </Button>

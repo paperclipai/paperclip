@@ -231,5 +231,95 @@ describe("AppsConnect Antigravity routing and branding", () => {
     expect(host.textContent).not.toContain("Continue to sign in");
     expect(host.querySelector('section[aria-label="Agent instructions"]')).toBeNull();
     expect(host.textContent).not.toContain("Tell agents to use Buffer");
+
+    // Switching from the API-key fallback to local DCR OAuth must not bounce
+    // back to the Paperclip Cloud unavailable screen.
+    const changeButton = Array.from(host.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Change",
+    );
+    expect(changeButton).toBeDefined();
+    flushSync(() => {
+      changeButton!.click();
+    });
+    const localOAuthOption = Array.from(host.querySelectorAll("button, label, [role='radio']")).find(
+      (el) => el.textContent?.includes("Sign in with Buffer (local OAuth)"),
+    ) as HTMLElement | undefined;
+    expect(localOAuthOption).toBeDefined();
+    flushSync(() => {
+      localOAuthOption!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("Continue to sign in");
+    });
+    expect(host.textContent).not.toContain("Buffer sign-in is unavailable");
+    expect(host.querySelector('input[type="password"][aria-label="Your Buffer key"]')).toBeNull();
+  });
+
+  it("reaches Buffer local DCR OAuth directly via ?method=mcp-oauth when managed buffer.mcp is withheld", async () => {
+    const baseBuffer = getConnectableAppDefinition("buffer")!;
+    const bufferWithoutManaged = {
+      ...baseBuffer,
+      methods: baseBuffer.methods.filter((method) => method.key !== "managed"),
+      ownershipAvailability: {
+        ...DEFAULT_OWNERSHIP_AVAILABILITY,
+        platform_shared: false,
+      },
+    };
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: [bufferWithoutManaged],
+      capabilities: {
+        canCreateOrganizationGrant: true,
+        canSetCompanyInstall: true,
+      },
+    } as never);
+    mocks.searchParams = new URLSearchParams({ source: "buffer", method: "mcp-oauth" });
+    renderAppsConnect();
+
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("Connect Buffer");
+      expect(host.textContent).toContain("Continue to sign in");
+    });
+    expect(host.textContent).not.toContain("Buffer sign-in is unavailable");
+    expect(host.textContent).not.toContain("Connect with Paperclip");
+  });
+
+  it("offers GitHub personal access token fallback when managed GitHub is withheld", async () => {
+    const baseGithub = getConnectableAppDefinition("github")!;
+    const githubWithoutManaged = {
+      ...baseGithub,
+      methods: baseGithub.methods.filter((method) => method.key !== "managed"),
+      ownershipAvailability: {
+        ...DEFAULT_OWNERSHIP_AVAILABILITY,
+        platform_shared: false,
+      },
+    };
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: [githubWithoutManaged],
+      capabilities: {
+        canCreateOrganizationGrant: true,
+        canSetCompanyInstall: true,
+      },
+    } as never);
+    mocks.searchParams = new URLSearchParams({ source: "github" });
+    renderAppsConnect();
+
+    let patButton: HTMLButtonElement | undefined;
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("GitHub sign-in is unavailable");
+      patButton = Array.from(host.querySelectorAll("button")).find(
+        (button) => button.textContent?.trim() === "Personal access token (advanced)",
+      );
+      expect(patButton).toBeDefined();
+    });
+
+    flushSync(() => {
+      patButton!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(host.textContent).not.toContain("GitHub sign-in is unavailable");
+      expect(host.querySelector('input[type="password"]')).not.toBeNull();
+    });
   });
 });

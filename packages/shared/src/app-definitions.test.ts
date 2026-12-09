@@ -8,12 +8,15 @@ import {
   APP_STORE_DEFINITIONS,
   APP_STORE_HIDDEN_SLUGS,
   CONNECTABLE_APP_DEFINITIONS,
+  DEFAULT_OWNERSHIP_AVAILABILITY,
   appSupportsCatalogSetup,
+  connectionMethodUsesManagedConnector,
   getAvailableConnectionMethod,
   getAvailableConnectionMethods,
   getAppDefinitionForUrl,
   getConnectableAppDefinition,
   getAppStoreDefinition,
+  getManagedConnectorFallbackMethod,
   getRecommendedConnectionMethod,
   recommendedDefaultsForApp,
   resolveConnectionMethodServerUrl,
@@ -1999,5 +2002,38 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       access: "all_agents",
       askFirstRiskLevels: [],
     });
+  });
+
+  it("classifies managed connector methods and resolves availability-filtered fallbacks", () => {
+    const buffer = getConnectableAppDefinition("buffer")!;
+    const github = getConnectableAppDefinition("github")!;
+    const asana = getConnectableAppDefinition("asana")!;
+
+    expect(connectionMethodUsesManagedConnector(buffer.methods.find((m) => m.key === "managed"))).toBe(true);
+    expect(connectionMethodUsesManagedConnector(buffer.methods.find((m) => m.key === "mcp-oauth"))).toBe(false);
+    expect(connectionMethodUsesManagedConnector(buffer.methods.find((m) => m.key === "mcp-api-key"))).toBe(false);
+
+    expect(getManagedConnectorFallbackMethod(asana)?.key).toBe("mcp-own-oauth");
+    expect(getManagedConnectorFallbackMethod(buffer)?.key).toBe("mcp-api-key");
+    expect(getManagedConnectorFallbackMethod(github)?.key).toBe("mcp-key");
+
+    expect(
+      getManagedConnectorFallbackMethod({
+        ...buffer,
+        ownershipAvailability: {
+          ...DEFAULT_OWNERSHIP_AVAILABILITY,
+          customer: false,
+        },
+      }),
+    ).toBeNull();
+    expect(
+      getManagedConnectorFallbackMethod({
+        ...github,
+        ownershipAvailability: {
+          ...DEFAULT_OWNERSHIP_AVAILABILITY,
+          customer: false,
+        },
+      }),
+    ).toBeNull();
   });
 });
