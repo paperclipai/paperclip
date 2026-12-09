@@ -1301,7 +1301,7 @@ async function createSandbox(
     if (options.claimCleanup && !options.claimCleanup()) throw createError;
     // Observe the create failure before compensating deletion can stall or fail.
     const diagnostic = options.onCreateFailure?.();
-    let removedState: PluginEnvironmentAcquisitionProviderState | undefined;
+    let removedState: PluginEnvironmentAcquisitionProviderState;
     try {
       // A not-found lookup after an uncertain create is not a deletion receipt:
       // the provider may still materialize the request. Keep the name in the
@@ -1313,7 +1313,6 @@ async function createSandbox(
         `Daytona sandbox creation failed${status === undefined ? "" : ` (HTTP ${status})`}; cleanup could not be confirmed for ${name}`, cleanup, diagnostic);
     }
     if (
-      removedState !== undefined &&
       !NON_TRANSIENT_REMOVED_CREATE_STATES.has(removedState) &&
       diagnostic &&
       creationHttpStatus(createError) === undefined
@@ -1403,8 +1402,6 @@ const REPORTED_CREATE_STATES = new Set<string>([
   "creating", "pending_build", "building_snapshot", "pulling_snapshot", "starting", "started", "error", "build_failed",
 ] satisfies PluginEnvironmentAcquisitionProviderState[]);
 
-// Removed creations that reached `build_failed` (deterministic build error) or
-// `started` (post-create validation failure) preserve their raw create error.
 const NON_TRANSIENT_REMOVED_CREATE_STATES = new Set<PluginEnvironmentAcquisitionProviderState>([
   "build_failed",
   "started",

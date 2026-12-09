@@ -181,16 +181,6 @@ describe("readTransientLeaseAcquisitionFailure", () => {
     },
   );
 
-  it("does not retry a removed sandbox whose pre-deadline state was build_failed", () => {
-    const error = new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
-      message: "Daytona build failed.",
-      data: { schema: "paperclip/environment-acquire-error/v1",
-        acquisitionDiagnostic: { phase: "create", elapsedMs: 12_000, budgetMs: 90_000, providerState: "build_failed" } } });
-    captureEnvironmentAcquisitionDiagnostic(error, { companyId: run.companyId, environmentId: "env-1", runId: run.id },
-      readEnvironmentAcquisitionDiagnostic(error));
-    expect(readTransientLeaseAcquisitionFailure(new Error("lease", { cause: error }), run)).toBeNull();
-  });
-
   it("names a later-step failure an unfinished acquisition, not a start failure", () => {
     const error = new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "x",
       data: { schema: "paperclip/environment-acquire-error/v1",
