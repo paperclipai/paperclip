@@ -12,7 +12,7 @@
     "packages/plugins/sdk/src/environment-runner-ingress-error.ts": "fdb47797c2a1d2df82390e42b9593d4fa4cf49e7",
     "packages/plugins/sdk/src/environment-stop-error.ts": "b0e03f8aa2b2170ba095da5c7138050fced3f3cb",
     "packages/plugins/sdk/src/environment-sync-error.ts": "7d6a51a95da49a7da4525aebbab6382dc5c44ae8",
-    "packages/plugins/sdk/src/environment-task-error.ts": "98aae8a06743b38884b68cb9a3ec44c57b34c0e4",
+    "packages/plugins/sdk/src/environment-task-error.ts": "c5650c5fec3b8ba2219b0144e1806533940255fc",
     "packages/plugins/sdk/src/environment-tasks.ts": "fb61d830ea05ac0f92bfd5ab017026aef93abe61",
     "packages/plugins/sdk/src/host-call-refusal.ts": "ec8993cc189984d8ad4f093403160ecaccfafeb4",
     "packages/plugins/sdk/src/host-client-factory.ts": "8f76d518b4b43a41436b516cb2929165611bd483",
