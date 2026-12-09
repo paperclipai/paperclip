@@ -20,7 +20,7 @@ Paperclip connects to Buffer's hosted MCP server at `https://mcp.buffer.com/mcp`
 - `mcp-api-key` (default): a personal Buffer API key created in **Settings → API**
   (`https://publish.buffer.com/settings/api`), sent in the
   `Authorization: Bearer <key>` header. Works on hosted Paperclip deployments
-  (including Cloud and staging) and local installs without OAuth allowlisting,
+  (including Cloud) and local installs without OAuth allowlisting,
   and includes post metrics access. Matches Buffer's official guidance for
   non-listed AI tools (`other-ai-tools.html`).
 - `mcp-oauth` (advanced / local installs): browser sign-in through Buffer's
@@ -28,8 +28,8 @@ Paperclip connects to Buffer's hosted MCP server at `https://mcp.buffer.com/mcp`
   Live probing on 2026-12-09 proved that `https://auth.buffer.com/reg` accepts
   loopback (`http://localhost:...`) and Buffer-allowlisted partner web origins
   (e.g., `https://claude.ai/api/mcp/auth_callback`), but rejects non-allowlisted
-  HTTPS callback origins (such as `https://paperclip.staging.paperclip.app/api/tools/oauth/callback`
-  and `https://paperclip.app/api/tools/oauth/callback`) with HTTP `400`
+  HTTPS callback origins (such as `https://paperclip.app/api/tools/oauth/callback`
+  and `https://example.com/api/tools/oauth/callback`) with HTTP `400`
   `{"error":"invalid_client_metadata","error_description":"Invalid public MCP client registration request"}`.
   Manually registered third-party Buffer App Clients are intentionally not
   offered on this method because Buffer's `post-metrics.html` notes custom OAuth
@@ -105,8 +105,8 @@ Notes on Buffer's protocol behavior (verified 2026-12-08):
   (e.g., `http://localhost:3101/api/tools/oauth/callback`) and Buffer-allowlisted
   partner web origins (e.g., `https://claude.ai/api/mcp/auth_callback`) return
   HTTP `201`, whereas non-allowlisted HTTPS origins (such as
-  `https://paperclip.staging.paperclip.app/api/tools/oauth/callback` and
-  `https://paperclip.app/api/tools/oauth/callback`) return HTTP `400`
+  `https://paperclip.app/api/tools/oauth/callback` and
+  `https://example.com/api/tools/oauth/callback`) return HTTP `400`
   `{"error":"invalid_client_metadata","error_description":"Invalid public MCP client registration request"}`.
   Because hosted Paperclip deployments are not on Buffer's DCR allowlist,
   `mcp-api-key` is the default method.

@@ -1900,7 +1900,7 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     expect(getAppDefinitionForUrl("https://mcp.buffer.com/mcp")?.slug).toBe("buffer");
     expect(getAppDefinitionForUrl("https://publish.buffer.com/settings/api")?.slug).toBe("buffer");
     // Buffer's DCR endpoint enforces a redirect-URI allowlist and rejects
-    // non-allowlisted HTTPS origins (such as Paperclip Cloud/staging), so
+    // non-allowlisted HTTPS origins (such as hosted Paperclip deployments), so
     // mcp-api-key must be listed first and chosen as the default method.
     expect(buffer!.methods.map((method) => method.key)).toEqual([
       "mcp-api-key",
