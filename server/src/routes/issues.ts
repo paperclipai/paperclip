@@ -6513,6 +6513,7 @@ export function issueRoutes(
         ? (interaction.payload as {
             toolAction?: unknown;
             secretProposal?: unknown;
+            projectGitAuthorization?: unknown;
           })
         : null;
     const actor = getActorInfo(req);
@@ -6532,7 +6533,7 @@ export function issueRoutes(
         governedAction:
           interaction.kind === "request_confirmation" &&
           (payload?.toolAction !== undefined ||
-            payload?.secretProposal !== undefined),
+            payload?.secretProposal !== undefined || payload?.projectGitAuthorization !== undefined),
       });
     if (!decision.allowed) {
       const addresseeUserId = decision.code === "interaction_human_only" && typeof decision.details?.addresseeUserId === "string"

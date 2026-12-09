@@ -115,6 +115,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     await temporary?.cleanup();
   });
 
+
   it("routes call_api through the private controller instead of the public callback origin", async () => {
     const privateRequests: Array<{ path: string | undefined; authenticated: boolean }> = [];
     const callbackRequests: string[] = [];
@@ -2696,6 +2697,27 @@ describe("PaperclipRunnerToolAuthority", () => {
       }),
     ).rejects.toThrow("paperclip_runner_tool_binding_not_authorized");
   });
+  it("lets the agent ask for a project GitHub choice without granting itself access", async () => {
+    const projectId = randomUUID(), requestIssueId = randomUUID(), requestRunId = randomUUID();
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Project authorization", issuePrefix: `GHA${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Requesting agent", role: "engineer", status: "active", adapterType: "paperclip_runner" });
+    await db.insert(projects).values({ id: projectId, companyId, name: "Private project" });
+    await db.insert(issues).values({ id: requestIssueId, companyId, title: "Choose repository access", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: requestRunId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: requestIssueId });
+    await db.update(issues).set({ executionRunId: requestRunId }).where(eq(issues.id, requestIssueId));
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId: requestIssueId, runId: requestRunId,
+      apiUrl: "http://127.0.0.1:3100" });
+    const result = await authority.execute({ tool: "request_human_input", callId: "project-git-choice", arguments: {
+      idempotencyKey: "project-git-choice", interactionKind: "project_git_authorization", title: "Choose GitHub access",
+      prompt: "Choose a connection for this project's private source.", payload: { projectId }, continuationPolicy: "wake_assignee_on_accept",
+    } });
+    expect(result).toMatchObject({ interaction: { kind: "request_confirmation", effectiveResolverPolicy: "human_only",
+      payload: { projectGitAuthorization: { projectId } } } });
+    const [saved] = await db.select().from(projects).where(eq(projects.id, projectId));
+    expect(saved.gitAuthorizationGrantId).toBeNull();
+  });
+
 });
 
 describe("deliverable tool location guidance", () => {
@@ -2720,4 +2742,6 @@ describe("deliverable tool location guidance", () => {
     expect(description).toContain("absolute within a location granted to this task");
     expect(description).toContain("including its agent home");
   });
+
+
 });

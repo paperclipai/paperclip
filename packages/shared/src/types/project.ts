@@ -9,7 +9,7 @@ import type { AgentEnvConfig } from "./secrets.js";
 export interface ProjectGitAuthorization {
   grantId: string | null;
   authorizedByUserId: string | null;
-  options: Array<{ grantId: string; connectionName: string; login: string }>;
+  options: Array<{ grantId: string; connectionName: string; login: string; repositoryIds?: string[] }>;
 }
 
 export type ProjectWorkspaceSourceType = "local_path" | "git_repo" | "remote_managed" | "non_git_path";

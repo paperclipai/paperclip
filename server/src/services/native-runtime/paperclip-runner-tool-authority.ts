@@ -3688,6 +3688,7 @@ export class PaperclipRunnerToolAuthority {
     const interactionKind = requiredString(input.interactionKind);
     const interactionKinds = {
       confirmation: "request_confirmation",
+      project_git_authorization: "request_confirmation",
       checkbox: "request_checkbox_confirmation",
       questions: "ask_user_questions",
       suggest_tasks: "suggest_tasks",
@@ -3705,7 +3706,9 @@ export class PaperclipRunnerToolAuthority {
       issue: typeof issues.$inferSelect;
       actor: typeof agents.$inferSelect;
     }, requireAcceptedReplay = false) => {
-        const suppliedPayload = record(input.payload);
+        const suppliedPayload = interactionKind === "project_git_authorization"
+          ? { projectGitAuthorization: { version: 1, projectId: requiredString(record(input.payload).projectId) } }
+          : record(input.payload);
         const targetRevisionId = nullableProviderId(input.targetRevisionId);
         const suppliedTarget = record(suppliedPayload.target);
         const inferredPlanningTarget = targetRevisionId !== null

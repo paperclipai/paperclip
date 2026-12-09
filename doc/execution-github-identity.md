@@ -252,6 +252,28 @@ settings and explicitly authorize the project. The binding stores the exact gran
 ID and consenting user, never a credential. Revocation records a project lifecycle
 event so subscribed providers can reconcile the change.
 
+The project form asks for an existing connection when a person selects a private
+repository for managed storage. Creating the project or saving its repository
+selection records the explicit `gitAuthorizationGrantId` in the same transaction,
+before background provisioning can observe the change. The account chooser uses
+`GET /api/companies/:companyId/project-git-authorizations`; it exposes only the
+viewer's eligible grants and repository IDs, with no credentials.
+
+Missing background consent during managed workspace preparation produces a human
+GitHub connection card on the task instead of retrying an unspecified storage
+failure. Accepting the card rechecks project read/write access and grant ownership,
+records consent and the interaction verdict in one transaction, and uses the
+normal durable interaction continuation to resume the task. Declining does not
+authorize the project or resume execution. A plain chat confirmation cannot grant
+this access.
+
+An agent can request the same card through `request_human_input` with
+`interactionKind: "project_git_authorization"` and `payload: {projectId}`. The
+server binds the request to the current task and enforces human consent. Existing
+API clients can create a `request_confirmation` interaction with
+`payload.projectGitAuthorization: {version: 1, projectId}`. The accepting human
+selects one eligible grant in `selectedOptionIds`; an agent cannot accept it.
+
 `GET /api/projects/:id/git-authorization` returns the current binding and only the
 viewer's eligible personal grants. `PUT` accepts `{ grantId }` or `{ grantId: null }`.
 Agents cannot create this standing consent. Project workspace writers can remove it.

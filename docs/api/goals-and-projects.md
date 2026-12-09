@@ -96,6 +96,31 @@ Notes:
 - A workspace must include at least one of `cwd` or `repoUrl`.
 - For repo-only projects, omit `cwd` and provide `repoUrl`.
 
+### GitHub authorization for private repositories
+
+Reuse an existing personal connection for background project provisioning:
+
+```text
+GET /api/companies/{companyId}/project-git-authorizations
+GET /api/projects/{projectId}/git-authorization
+PUT /api/projects/{projectId}/git-authorization
+{"grantId": "{yourGrantId}"}
+```
+
+The company endpoint lists only the signed-in person's active company-installed
+GitHub grants, with the repository IDs each connection covers. It never returns
+credentials. A project editor can save their chosen `gitAuthorizationGrantId`
+with `POST /api/companies/{companyId}/projects`, or with
+`PUT /api/projects/{projectId}/repositories` alongside `repositoryIds`. Consent
+and repository setup commit together. Agents cannot set this standing consent.
+Use `{"grantId": null}` on the authorization endpoint to revoke it.
+
+A task blocked on missing authorization shows a connection chooser. Accepting
+it records consent and resumes preparation. An agent can request the same card
+with `request_human_input`, `interactionKind: "project_git_authorization"`, and
+`payload: {"projectId": "{projectId}"}`. Task-time GitHub identity remains separate
+from background project consent.
+
 ### Update Project
 
 ```

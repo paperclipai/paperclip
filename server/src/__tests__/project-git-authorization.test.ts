@@ -9,6 +9,9 @@ import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { ghFetch } from "../services/github-fetch.js";
 import { projectRoutes } from "../routes/projects.js";
 import { createGitHubWorkspaceDeliveryResolver } from "../services/github-workspace-delivery.js";
+import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
+import { ensureProjectGitAuthorization, requestProjectGitAuthorization } from "../services/project-git-authorization-request.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { projectGitAuthorizationService } from "../services/project-git-authorization.js";
 import { errorHandler } from "../middleware/index.js";
 import { githubCredentialsFixture } from "./helpers/github-credentials-fixture.js";
@@ -150,6 +153,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         app.use("/api", projectRoutes(db)); app.use(errorHandler);
         expect((await request(app).put(`/api/projects/${f.project.id}/git-authorization`).send({ grantId: f.selected.id })).status).toBe(200);
         expect(await f.service.resolve(f.request, f.scope)).toBe("test-token-A");
+        await db.transaction(tx => projectGitAuthorizationService(tx as unknown as typeof db)
+          .authorizeInteraction(f.input.companyId, f.project.id, "A", f.selected.id));
         const cleanup = { ...f.scope, workspaceId: f.workspace.id, operation: "remove" as const };
         expect(await f.service.resolve(f.request, cleanup)).toBe("test-token-A");
         expect(fetch).toHaveBeenCalledWith(new URL("https://cloud.example.invalid/v1/tenant/portfolio"), expect.objectContaining({
@@ -163,6 +168,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
             : portfolio(denied === "role" ? "admin" : "owner", denied === "stack" ? "different-stack" : "fixture-stack"));
           vault.resolveUserSecretValue.mockClear();
           await expect(f.service.resolve(f.request, cleanup)).rejects.toThrow("private");
+          await expect(db.transaction(tx => projectGitAuthorizationService(tx as unknown as typeof db)
+            .authorizeInteraction(f.input.companyId, f.project.id, "A", f.selected.id))).rejects.toThrow("private");
           expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
         }
         await db.insert(projectAccessMembers).values({ companyId: f.input.companyId, projectId: f.project.id, subjectType: "user", subjectId: "A" });
@@ -377,6 +384,115 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       const read = await request(app("A")).get(url);
       expect(read.status).toBe(200); expect(JSON.stringify(read.body)).not.toContain("test-token");
       expect((await request(app("A")).put(url).send({ grantId: null })).status).toBe(200);
+    });
+
+    it("offers only the viewer's existing connections before project creation", async () => {
+      const f = await projectAuthorizationFixture();
+      const options = await f.service.options(f.input.companyId, "A");
+      expect(options).toEqual([expect.objectContaining({ grantId: f.selected.id, repositoryIds: ["1"] })]);
+      expect(await f.service.options(f.input.companyId, "B")).toEqual([]);
+      expect(JSON.stringify(options)).not.toContain("test-token");
+    });
+    it("saves explicit background consent with the new project before publishing lifecycle work", async () => {
+      const f = await projectAuthorizationFixture();
+      const app = express(); app.use(express.json());
+      app.use((req, _res, next) => { req.actor = { type: "board", source: "session", userId: "A", companyIds: [f.input.companyId], isInstanceAdmin: true }; next(); });
+      app.use("/api", projectRoutes(db)); app.use(errorHandler);
+      const response = await request(app).post(`/api/companies/${f.input.companyId}/projects`).send({
+        name: "Private source", gitAuthorizationGrantId: f.selected.id,
+        workspace: { name: "fixture/project", repoUrl: "https://github.com/fixture/project.git",
+          metadata: { githubRepositoryPrivate: true, githubRepositoryUrl: "https://github.com/fixture/project.git" } },
+      });
+      expect(response.status).toBe(201);
+      const [saved] = await db.select().from(projects).where(eq(projects.id, response.body.id));
+      expect(saved).toMatchObject({ gitAuthorizationGrantId: f.selected.id, gitAuthorizedByUserId: "A" });
+    });
+
+    it("turns missing background access into a durable human choice and resumes after consent", async () => {
+      const f = await projectAuthorizationFixture();
+      const input = { companyId: f.input.companyId, issueId: f.input.issueId, projectId: f.project.id,
+        agentId: f.input.agentId, runId: f.input.runId };
+      await db.update(issues).set({ status: "in_progress", assigneeAgentId: f.input.agentId }).where(eq(issues.id, f.input.issueId));
+      await expect(ensureProjectGitAuthorization(db, input)).rejects.toMatchObject({ code: "configuration_incomplete",
+        resultJson: { configurationIncomplete: { reason: "project_git_authorization_required", projectId: f.project.id } } });
+      const card = await requestProjectGitAuthorization(db, input);
+      expect(card).toMatchObject({ kind: "request_confirmation", status: "pending", effectiveResolverPolicy: "human_only",
+        continuationPolicy: "wake_assignee_on_accept", payload: { projectGitAuthorization: { projectId: f.project.id } } });
+      expect((await requestProjectGitAuthorization(db, input))?.id).toBe(card!.id);
+      const interactions = issueThreadInteractionService(db);
+      const issue = { id: f.input.issueId, companyId: f.input.companyId, projectId: f.project.id, goalId: null };
+      await expect(interactions.create(issue, { kind: "request_confirmation", payload: { version: 1,
+        prompt: "Authorize the repository", projectGitAuthorization: { version: 1, projectId: f.project.id },
+        target: { type: "custom", key: "native_completion_review" },
+      } }, { agentId: f.input.agentId, runId: f.input.runId })).rejects.toThrow("own human consent card");
+      await expect(interactions.acceptInteraction(issue, card!.id, { selectedOptionIds: [f.selected.id] },
+        { agentId: f.input.agentId, runId: f.input.runId })).rejects.toThrow();
+      await expect(interactions.acceptInteraction(issue, card!.id, {}, { userId: "A" })).rejects.toThrow("Choose one");
+      await expect(interactions.acceptInteraction(issue, card!.id, { selectedOptionIds: [f.selected.id] },
+        { userId: "B" })).rejects.toThrow("own active");
+      expect((await interactions.getById(card!.id))!.status).toBe("pending");
+      await db.update(heartbeatRuns).set({ status: "failed", errorCode: "configuration_incomplete", resultJson: {
+        configurationIncomplete: { reason: "project_git_authorization_required", projectId: f.project.id },
+      } }).where(eq(heartbeatRuns.id, f.input.runId));
+      await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.input.issueId));
+      await issueRecoveryActionService(db).upsertSourceScoped({ companyId: f.input.companyId, sourceIssueId: f.input.issueId,
+        kind: "configuration_validation", cause: "configuration_incomplete", fingerprint: "project-git-required",
+        ownerType: "board", evidence: { latestRunId: f.input.runId }, nextAction: "Authorize GitHub" });
+      const result = await interactions.acceptInteraction(issue, card!.id, { selectedOptionIds: [f.selected.id] }, { userId: "A" });
+      expect(result.interaction.status).toBe("accepted");
+      expect(result.continuationIssue?.id).toBe(f.input.issueId);
+      expect(await f.service.requiresAuthorization(f.input.companyId, f.project.id)).toBe(false);
+      await expect(ensureProjectGitAuthorization(db, input)).resolves.toBeUndefined();
+    });
+    it("refuses requests on another task or from a stopped run without creating consent", async () => {
+      const f = await projectAuthorizationFixture();
+      const input = { companyId: f.input.companyId, issueId: randomUUID(), projectId: f.project.id,
+        agentId: f.input.agentId, runId: f.input.runId };
+      await expect(requestProjectGitAuthorization(db, input)).rejects.toThrow("current task run");
+      await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.input.runId));
+      await expect(requestProjectGitAuthorization(db, { ...input, issueId: f.input.issueId })).rejects.toThrow("current task run");
+      expect(await f.service.read(f.input.companyId, f.project.id, "A")).toMatchObject({ grantId: null });
+    });
+
+    it("checks company and human access before listing project connection choices", async () => {
+      const f = await projectAuthorizationFixture();
+      function app(agent = false) {
+        const app = express(); app.use(express.json());
+        app.use((req, _res, next) => { req.actor = agent
+          ? { type: "agent", agentId: f.input.agentId, companyId: f.input.companyId }
+          : { type: "board", source: "session", userId: "A", companyIds: [f.input.companyId], isInstanceAdmin: false }; next(); });
+        app.use("/api", projectRoutes(db)); app.use(errorHandler); return app;
+      }
+      const path = `/api/companies/${f.input.companyId}/project-git-authorizations`;
+      const own = await request(app()).get(path);
+      expect(own.status).toBe(200); expect(own.body[0].grantId).toBe(f.selected.id);
+      expect(JSON.stringify(own.body)).not.toContain("test-token");
+      expect((await request(app(true)).get(path)).status).toBe(403);
+      expect((await request(app()).get(`/api/companies/${randomUUID()}/project-git-authorizations`)).status).toBe(403);
+    });
+    it("rolls back project creation when the supplied background grant belongs to someone else", async () => {
+      const f = await projectAuthorizationFixture();
+      const app = express(); app.use(express.json());
+      app.use((req, _res, next) => { req.actor = { type: "board", source: "session", userId: "B", companyIds: [f.input.companyId], isInstanceAdmin: true }; next(); });
+      app.use("/api", projectRoutes(db)); app.use(errorHandler);
+      const before = await db.select({ id: projects.id }).from(projects).where(eq(projects.companyId, f.input.companyId));
+      const response = await request(app).post(`/api/companies/${f.input.companyId}/projects`)
+        .send({ name: "Denied project", gitAuthorizationGrantId: f.selected.id });
+      expect(response.status).toBe(403);
+      expect(await db.select({ id: projects.id }).from(projects).where(eq(projects.companyId, f.input.companyId))).toEqual(before);
+    });
+
+    it("does not clear an unrelated recovery action when project access is approved", async () => {
+      const f = await projectAuthorizationFixture();
+      await db.update(heartbeatRuns).set({ status: "failed", errorCode: "configuration_incomplete", resultJson: {
+        configurationIncomplete: { reason: "project_git_authorization_required", projectId: f.project.id },
+      } }).where(eq(heartbeatRuns.id, f.input.runId));
+      const recovery = issueRecoveryActionService(db);
+      const active = await recovery.upsertSourceScoped({ companyId: f.input.companyId, sourceIssueId: f.input.issueId,
+        kind: "workspace_validation", cause: "unrelated_workspace_failure", fingerprint: "different-failure",
+        ownerType: "board", evidence: { latestRunId: f.input.runId }, nextAction: "Inspect the retained workspace" });
+      expect(await f.service.resolvePreparationBlock(f.input.companyId, f.input.issueId, f.project.id)).toBe(false);
+      expect((await recovery.getActiveForIssue(f.input.companyId, f.input.issueId))?.id).toBe(active.id);
     });
 
 });

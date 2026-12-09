@@ -225,6 +225,11 @@ export function describeUnavailableCompanySecret(configuration: unknown) {
 export function buildConfigurationIncompleteRecoveryNoticeSeed(
   configurationIncomplete?: Record<string, unknown> | null,
 ): StrandedRecoveryNoticeSeed {
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === "project_git_authorization_required") {
+    return { title: "Choose GitHub access", tone: "danger",
+      body: "Paperclip needs permission to prepare this project's private repositories. Choose a connection in the GitHub authorization card on this task.",
+      nextAction: "Authorize your GitHub connection in the task. Paperclip will prepare the repositories and resume automatically." };
+  }
   if (readNonEmptyStringField(configurationIncomplete, "reason") === "workspace_base_ref_unresolved") {
     return {
       title: "Workspace base ref unavailable",
