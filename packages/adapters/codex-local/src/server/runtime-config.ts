@@ -152,6 +152,29 @@ function parseCodexProvidersConfig(
   return { providers, modelProvider };
 }
 
+/**
+ * The custom provider PAPERCLIP_CODEX_PROVIDERS selects with `model_provider`,
+ * if any. Codex then authenticates with that provider's `env_key`, not with
+ * OPENAI_API_KEY or `$CODEX_HOME/auth.json`.
+ */
+export function activeCodexCustomProvider(env: Record<string, string>): {
+  id: string;
+  envKey: string | null;
+  baseUrl: string | null;
+} | null {
+  const resolveEnv = (name: string): string | undefined => env[name] ?? process.env[name];
+  const parsed = parseCodexProvidersConfig(
+    env.PAPERCLIP_CODEX_PROVIDERS ?? process.env.PAPERCLIP_CODEX_PROVIDERS,
+    resolveEnv,
+    [],
+  );
+  if (!parsed?.modelProvider) return null;
+  const provider = parsed.providers[parsed.modelProvider] ?? {};
+  const envKey = typeof provider.env_key === "string" && provider.env_key.trim().length > 0 ? provider.env_key.trim() : null;
+  const baseUrl = typeof provider.base_url === "string" && provider.base_url.trim().length > 0 ? provider.base_url.trim() : null;
+  return { id: parsed.modelProvider, envKey, baseUrl };
+}
+
 function escapeTomlString(value: string): string {
   // TOML 1.0 basic strings require escaping U+0000-U+001F and U+007F (DEL).
   return value.replace(/[\\"\u0000-\u001f\u007f]/g, (char) => {
