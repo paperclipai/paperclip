@@ -6233,7 +6233,6 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  will-change: transform, opacity, filter;
 }
 
 .sidebar-connect-apps-mark {
@@ -6243,10 +6242,12 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 }
 
 .sidebar-connect-apps-glyph-out {
+  will-change: transform, opacity, filter;
   animation: connect-apps-logo-out var(--motion-connect-apps-exit) var(--motion-ease-connect-apps-out) var(--connect-apps-slot-delay) both;
 }
 
 .sidebar-connect-apps-glyph-in {
+  will-change: transform, opacity, filter;
   animation: connect-apps-logo-in var(--motion-connect-apps-enter) var(--motion-ease-connect-apps-in) var(--connect-apps-slot-delay) both;
 }
 
@@ -6284,5 +6285,6 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
   .sidebar-connect-apps-glyph-out,
   .sidebar-connect-apps-glyph-in {
     animation: none;
+    will-change: auto;
   }
 }

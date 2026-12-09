@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { NavLink } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
+import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { cn } from "@/lib/utils";
 
 export interface ConnectAppsLogoItem {
@@ -85,28 +86,6 @@ const TRANSITION_CLEANUP_MS = 680;
 function normalizeGroupIndex(index: number, count: number): number {
   if (count <= 0) return 0;
   return ((index % count) + count) % count;
-}
-
-function usePrefersReducedMotion(): boolean {
-  const [reduced, setReduced] = useState(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-      return false;
-    }
-    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  });
-
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-      return;
-    }
-    const query = window.matchMedia("(prefers-reduced-motion: reduce)");
-    setReduced(query.matches);
-    const onChange = (event: MediaQueryListEvent) => setReduced(event.matches);
-    query.addEventListener("change", onChange);
-    return () => query.removeEventListener("change", onChange);
-  }, []);
-
-  return reduced;
 }
 
 function useDocumentVisible(): boolean {
@@ -261,6 +240,14 @@ export function SidebarConnectApps({
       ? CONNECT_APPS_LOGO_GROUPS[cycleState.fromIndex]!
       : null;
 
+  const finishTransition = (generation: number) => {
+    setCycleState((current) =>
+      current.generation === generation && current.fromIndex !== null
+        ? { ...current, fromIndex: null }
+        : current,
+    );
+  };
+
   return (
     <div
       data-sidebar-connect-apps=""
@@ -322,6 +309,11 @@ export function SidebarConnectApps({
                       outgoingItem && "sidebar-connect-apps-glyph-in",
                     )}
                     data-app-id={item.id}
+                    onAnimationEnd={
+                      outgoingItem && slotIndex === currentGroup.length - 1
+                        ? () => finishTransition(cycleState.generation)
+                        : undefined
+                    }
                   >
                     <BrandMark item={item} />
                   </span>
