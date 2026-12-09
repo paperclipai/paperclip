@@ -1840,14 +1840,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           || adapterExecutionControls.has(cancelled.id)
           || runningProcesses.has(cancelled.id),
         );
-        const foreignControllerLeaseLive = Boolean(
-          cancelled.controllerLeaseExpiresAt
-          && cancelled.controllerLeaseExpiresAt > new Date()
-          && cancelled.controllerBootId !== legacyControllerBootId,
-        );
+        // Only this controller boot can prove from its local execution sets
+        // that no startup teardown is still unwinding. A run owned by another
+        // boot (even with an expired lease) stays with ownership-based recovery.
+        const ownedByThisBoot = cancelled.controllerBootId === legacyControllerBootId;
         if (
-          !hasLiveLocalExecution
-          && !foreignControllerLeaseLive
+          ownedByThisBoot
+          && !hasLiveLocalExecution
           && !cancelled.processPid
           && !cancelled.processGroupId
           && !readNativeStartupCleanup(cancelled)

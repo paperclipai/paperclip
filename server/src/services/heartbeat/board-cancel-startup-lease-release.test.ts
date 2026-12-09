@@ -131,10 +131,10 @@ describe.skipIf(!runControlPostgresSupport.supported)(
       expect(persistedLease?.releasedAt).toBeNull();
     });
 
-    it("does not release the environment lease from cancelRun when a foreign controller lease is still live", async () => {
+    it("does not release the environment lease from cancelRun when owned by a foreign controller boot even after lease expiry", async () => {
       const { run, lease } = await createChatStartupRun({
         controllerBootId: randomUUID(),
-        controllerLeaseExpiresAt: new Date(Date.now() + 60_000),
+        controllerLeaseExpiresAt: new Date(Date.now() - 60_000),
       });
       const deps = callbacks(db);
       deps.envOrchestrator = environmentRunOrchestrator(db);
