@@ -256,7 +256,8 @@ export function registerIssueRecoveryWork(
     return true;
   }
   function register(queue: DeliveryQueue, statuses: string[] | null, check: (scope: Scope) => Promise<unknown>, eligible?: SQL) {
-    const cursors = new Map<string, string>();
+    const isStrandedQueue = queue === DELIVERY_QUEUES.strandedAssignments;
+    const cursors = new Map<string, { id: string; updatedAt: Date }>();
     const passes = fullPasses(queue);
     let enabled = false;
     let pass = createRecoveryPassReads();
@@ -269,7 +270,7 @@ export function registerIssueRecoveryWork(
       beforeChecks: entries => { pass = createRecoveryPassReads(entries.map(entry => entry.id)); },
       decodeScope: decodeIssueRecoveryHint,
       matches: issueRecoveryScopeMatches,
-      ...(queue === DELIVERY_QUEUES.strandedAssignments
+      ...(isStrandedQueue
         ? { priority: (entry: Entry) => -(entry.updatedAt ?? 0) }
         : {}),
       load: async scope => {
@@ -285,15 +286,26 @@ export function registerIssueRecoveryWork(
           changed ?? undefined,
           scope?.issueId ? eq(issues.id, scope.issueId) : undefined,
           scope?.issueIds ? inArray(issues.id, scope.issueIds) : undefined,
-          cursor ? gt(issues.id, cursor) : undefined,
+          cursor
+            ? (isStrandedQueue
+                ? or(
+                    gt(issues.updatedAt, cursor.updatedAt),
+                    and(eq(issues.updatedAt, cursor.updatedAt), gt(issues.id, cursor.id)),
+                  )
+                : gt(issues.id, cursor.id))
+            : undefined,
           statuses ? inArray(issues.status, statuses) : or(isNotNull(issues.checkoutRunId), isNotNull(issues.executionRunId)),
           statuses ? isNull(issues.hiddenAt) : undefined,
           statuses ? isNull(issues.assigneeUserId) : undefined,
           statuses ? or(isNotNull(issues.assigneeAgentId), eq(issues.status, "in_review")) : undefined,
           eligible,
-        )).orderBy(asc(issues.id)).limit(PAGE_SIZE);
+        )).orderBy(...(isStrandedQueue ? [asc(issues.updatedAt), asc(issues.id)] : [asc(issues.id)])).limit(PAGE_SIZE);
         const complete = rows.length < PAGE_SIZE;
-        if (complete) cursors.delete(key); else cursors.set(key, rows.at(-1)!.id);
+        if (complete) cursors.delete(key);
+        else {
+          const last = rows.at(-1)!;
+          cursors.set(key, { id: last.id, updatedAt: last.updatedAt });
+        }
         passes.seen(key, rows.map(row => row.id));
         await passes.loaded(scope, key, complete);
         const keepUnseen = changed ? { keepUnseen: true as const } : {};
