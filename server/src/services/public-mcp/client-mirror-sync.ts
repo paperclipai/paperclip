@@ -59,7 +59,7 @@ function nextClientMirrorRetryAt(consecutiveFailures: number, error: unknown, no
 }
 
 export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>,"register">,
-  origin: string | undefined, input: {authorizationOrigin?:string;instanceId?:string;publish?:(request:McpClientMirrorRequest)=>Promise<unknown>} = {}) {
+  originSource: string | undefined | (() => string | undefined), input: {authorizationOrigin?:string;instanceId?:string;publish?:(request:McpClientMirrorRequest)=>Promise<unknown>} = {}) {
   const config = paperclipCloudConnectorConfigFromEnv();
   const connector = config ? createPaperclipCloudConnector({config}) : undefined;
   const instanceId = input.instanceId ?? config?.instanceId;
@@ -71,6 +71,7 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
   const registered=coordinator.register(DELIVERY_QUEUES.mcpClientMirror, {
     retryMs:BASE_RETRY_MS,pausePassiveMaintenance:true,onSettled:()=>{pending=true;},
     async run(signal) {
+      const origin = typeof originSource === "function" ? originSource() : originSource;
       const managedIdentity=getCloudRuntimeIdentity();
       if(!managedIdentity||!origin||!instanceId||!publish){
         pending=false;consecutiveFailures=0;retryAt=null;return;

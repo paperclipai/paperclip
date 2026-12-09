@@ -405,4 +405,35 @@ describe("MCP client mirror sync backoff and recovery", () => {
     expect(coordinator.nextWakeAt()).toBeNull();
     await coordinator.stop();
   });
+
+  it("publishes with the live origin after a warm-pool claim updates the canonical origin", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const harness = createMirrorHarness();
+    let liveOrigin = "https://pool-0a1b2c.example.test";
+    managed.value = null;
+    const publishedOrigins: string[] = [];
+    let canRun = false;
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: harness.db,
+      canRun: () => canRun,
+      onError: () => {},
+    });
+    const { worker } = startMcpClientMirrorSync(harness.db, coordinator, () => liveOrigin, {
+      instanceId,
+      publish: async request => {
+        if (request.operation === "begin") publishedOrigins.push(request.origin);
+        return completeMirrorPublish(request);
+      },
+    });
+    await worker.ready;
+    liveOrigin = origin;
+    managed.value = { stackId, canonicalOrigin: origin };
+    canRun = true;
+    worker.wake();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(publishedOrigins).toEqual([origin]);
+    expect(harness.getRow()?.receipt?.origin).toBe(origin);
+    await coordinator.stop();
+  });
 });
