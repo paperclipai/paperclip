@@ -25,6 +25,59 @@ function isListNode(node: LexicalNode | null | undefined): node is ElementNode {
   return Boolean(node && $isElementNode(node) && node.getType() === "list");
 }
 
+function isQuoteNode(node: LexicalNode | null | undefined): node is ElementNode {
+  return Boolean(node && $isElementNode(node) && node.getType() === "quote");
+}
+
+function findNearestQuoteNode(node: LexicalNode | null | undefined): ElementNode | null {
+  let current: LexicalNode | null | undefined = node;
+  while (current) {
+    if (isQuoteNode(current)) return current;
+    current = current.getParent();
+  }
+  return null;
+}
+
+function isLineBreakNode(node: LexicalNode | null | undefined): boolean {
+  return Boolean(node && node.getType() === "linebreak");
+}
+
+function isSelectionOnEmptyQuoteLine(selection: RangeSelection, quoteNode: ElementNode): boolean {
+  if (!selection.isCollapsed()) return false;
+  if (quoteNode.getChildrenSize() === 0) return true;
+
+  const lastChild = quoteNode.getLastChild();
+  if (!isLineBreakNode(lastChild)) {
+    return quoteNode.getTextContent() === "";
+  }
+
+  const anchorNode = selection.anchor.getNode();
+  if (anchorNode.is(quoteNode)) {
+    return selection.anchor.offset === quoteNode.getChildrenSize();
+  }
+  return anchorNode.is(lastChild);
+}
+
+function exitQuoteToParagraph(quoteNode: ElementNode): boolean {
+  while (isLineBreakNode(quoteNode.getLastChild())) {
+    quoteNode.getLastChild()?.remove();
+  }
+
+  const paragraph = $createParagraphNode();
+  const direction = quoteNode.getDirection();
+  if (direction) {
+    paragraph.setDirection(direction);
+  }
+
+  if (quoteNode.getChildrenSize() === 0) {
+    quoteNode.replace(paragraph);
+  } else {
+    quoteNode.insertAfter(paragraph);
+  }
+  paragraph.select(0, 0);
+  return true;
+}
+
 function isListItemNode(node: LexicalNode | null | undefined): node is ElementNode {
   return Boolean(node && $isElementNode(node) && node.getType() === "listitem");
 }
@@ -277,7 +330,6 @@ export function registerListEditingCommands(
   const unregisterEnter = editor.registerCommand(
     KEY_ENTER_COMMAND,
     (event: KeyboardEvent | null) => {
-      if (options.getSubmitKey() !== "enter") return false;
       if (!event || !event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) {
         return false;
       }
@@ -285,6 +337,15 @@ export function registerListEditingCommands(
 
       const selection = $getSelection();
       if (!$isRangeSelection(selection)) return false;
+
+      if (options.getSubmitKey() === "mod-enter") {
+        const quoteNode = findNearestQuoteNode(selection.anchor.getNode());
+        if (quoteNode && isSelectionOnEmptyQuoteLine(selection, quoteNode)) {
+          event.preventDefault();
+          return exitQuoteToParagraph(quoteNode);
+        }
+        return false;
+      }
 
       // In enter-to-submit composers, Shift+Enter is the primary newline key.
       // Dispatch INSERT_PARAGRAPH_COMMAND instead of Lexical's default soft
@@ -319,6 +380,12 @@ export function registerListEditingCommands(
     () => {
       const selection = $getSelection();
       if (!$isRangeSelection(selection)) return false;
+
+      const quoteNode = findNearestQuoteNode(selection.anchor.getNode());
+      if (quoteNode && isSelectionOnEmptyQuoteLine(selection, quoteNode)) {
+        return exitQuoteToParagraph(quoteNode);
+      }
+
       const emptyParent = findEmptyListItemWithNestedChildren(selection);
       if (!emptyParent) return false;
       if (emptyParent.getIndent() > 0) {
