@@ -8,6 +8,7 @@ import { documentRevisions, documents, issueAttachments, issueDocuments, issues 
 import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, issueDocumentKeySchema } from "@paperclipai/shared";
 import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
 import { isUniqueViolation } from "../db-errors.js";
+import { postgresErrorCode } from "./transient-lock-contention.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import type { ImportIssueDocumentRow } from "./import-write-types.js";
 import { emitPlanCreatedAfterCommit } from "./product-telemetry.js";
@@ -626,8 +627,7 @@ export function documentService(db: Db) {
               || isUniqueViolation(error, "issue_documents_company_issue_source_attachment_uq")) {
               throw conflict("Attachment document already exists", { code: "attachment_document_conflict", key });
             }
-            const failure = error as { code?: string; cause?: { code?: string } } | null;
-            if ((failure?.cause?.code ?? failure?.code) === "55P03") {
+            if (postgresErrorCode(error) === "55P03") {
               throw conflict("Attachment document is busy", { code: "attachment_document_busy", key });
             }
           }
