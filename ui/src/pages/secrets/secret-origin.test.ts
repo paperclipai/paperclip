@@ -19,6 +19,13 @@ describe("classifySecretOrigin", () => {
     expect(origin("slack_manager.b4a7ba86-4b88-41e6-82cf-f5b385752541.access_token", "Slack workspace management access_token aae516bc")).toBe("connections");
   });
 
+  it("groups an OAuth secret by its marker", () => {
+    expect(classifySecretOrigin({
+      key: "accounting_api_access_token", name: "Accounting API OAuth access token", providerMetadata: { oauthSecret: true },
+    })).toBe("oauth");
+    expect(classifySecretOrigin({ key: "my_token", name: "Accounting API OAuth access token" })).toBe("team");
+  });
+
   it("groups model sign-ins by generated key or name", () => {
     expect(origin("ai_141d4c34_84d2_4f19_a158_0c64e8985f04", "Riley's OpenAI API key")).toBe("models");
     expect(origin("ai-01d0de1a-ac24-461a-b229-989d2937a4e1", "ai-01d0de1a-ac24-461a-b229-989d2937a4e1")).toBe("models");

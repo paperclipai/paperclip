@@ -18,6 +18,11 @@ import { accessService } from "../services/access.js";
 import type { heartbeatService } from "../services/heartbeat.js";
 import { assertBoard, assertCompanyAccess } from "./authz.js";
 import { resolveGitHubOperationCredentials } from "../services/github-operation-credentials.js";
+import { secretService } from "../services/secrets.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry, maskLiveRunOutputSecret } from "../services/run-secret-redaction.js";
+import { verifySecretFreshCapability } from "../services/secret-fresh-capability.js";
+import { agentRunWritesRevoked } from "../agent-run-cancellation.js";
+import { loadAgentRunAuthentication } from "../middleware/agent-run-authentication.js";
 
 function bearer(req: Request) {
   const value = req.header("authorization") ?? "";
@@ -44,6 +49,38 @@ import { RUNTIME_CONNECTION_TOOL_DEFINITIONS } from "../services/connection-tool
 export function runtimeConnectionIntentRoutes(db: Db) {
   const router = Router();
   const service = connectionIntentService(db);
+
+  const runRedactions = createRunSecretRedactionRegistry(db);
+  const runOutputSecrets = createRunOutputSecretStore(db);
+
+  router.post("/runtime-tools/secrets/fresh", async (req, res) => {
+    if (req.headers.origin || req.headers.cookie || req.headers["sec-fetch-site"]) throw forbidden("A fresh secret value requires runtime authentication");
+    const claims = verifySecretFreshCapability(bearer(req));
+    if (!claims) throw unauthorized("Invalid secret capability");
+    const [run] = await loadAgentRunAuthentication(db, {
+      runId: claims.run_id, companyId: claims.company_id, agentId: claims.agent_id,
+    });
+    if (agentRunWritesRevoked(run)) throw forbidden("This run can no longer read secrets", { code: "agent_run_cancelled" });
+    const resolution = await secretService(db).resolveSecretValueForAgentAccess(
+      claims.company_id,
+      claims.secret_id,
+      "latest",
+      {
+        agentId: claims.agent_id,
+        configPath: claims.config_path,
+        actorSource: "agent_jwt",
+        heartbeatRunId: claims.run_id,
+        issueId: null,
+        registerForRedaction: async (value) => {
+          maskLiveRunOutputSecret(claims.run_id, value);
+          await runRedactions.register(claims.company_id, claims.run_id, value);
+          await runOutputSecrets.registerAll(claims.company_id, claims.run_id, [value]);
+        },
+      },
+    );
+    res.setHeader("Cache-Control", "no-store");
+    res.type("text/plain").send(resolution.value);
+  });
 
   router.post("/runtime-tools/github/credentials", async (req, res) => {
     // This capability is never accepted as board/session authentication.

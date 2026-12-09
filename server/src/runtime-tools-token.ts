@@ -39,6 +39,33 @@ function safeEqual(left: string, right: string) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+export function signRuntimeToolsClaims(claims: { company_id: string; instance_id: string; exp: number }): string | null {
+  const signingInput = `${encode({ alg: "HS256", typ: "JWT" })}.${encode(claims)}`;
+  const signature = sign(signingInput, claims.company_id, claims.instance_id);
+  return signature ? `${signingInput}.${signature}` : null;
+}
+
+export function readRuntimeToolsClaims(token: string): Record<string, unknown> | null {
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  let header: Record<string, unknown>;
+  let claims: Record<string, unknown>;
+  try {
+    header = JSON.parse(Buffer.from(parts[0]!, "base64url").toString("utf8"));
+    claims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (header.alg !== "HS256") return null;
+  const companyId = typeof claims.company_id === "string" ? claims.company_id : null;
+  const instanceId = typeof claims.instance_id === "string" ? claims.instance_id : null;
+  if (!companyId || !instanceId || instanceId !== resolvePaperclipInstanceId()) return null;
+  const expected = sign(`${parts[0]}.${parts[1]}`, companyId, instanceId);
+  if (!expected || !safeEqual(parts[2]!, expected)) return null;
+  if (typeof claims.exp !== "number" || claims.exp <= Math.floor(Date.now() / 1000)) return null;
+  return claims;
+}
+
 export function createRuntimeToolsToken(input: {
   agentId: string;
   companyId: string;
@@ -60,38 +87,19 @@ export function createRuntimeToolsToken(input: {
     exp: now + (input.scope === "github_credentials" ? 30 * 24 * 60 * 60 : TOKEN_TTL_SECONDS),
     instance_id: instanceId,
   };
-  const signingInput = `${encode({ alg: "HS256", typ: "JWT" })}.${encode(claims)}`;
-  const signature = sign(signingInput, input.companyId, instanceId);
-  return signature
-    ? { token: `${signingInput}.${signature}`, expiresAt: new Date(claims.exp * 1000).toISOString() }
-    : null;
+  const token = signRuntimeToolsClaims(claims);
+  return token ? { token, expiresAt: new Date(claims.exp * 1000).toISOString() } : null;
 }
 
 export function verifyRuntimeToolsToken(token: string, scope: RuntimeToolsTokenClaims["scope"] = "connection_intents"): RuntimeToolsTokenClaims | null {
-  const parts = token.split(".");
-  if (parts.length !== 3) return null;
-  let header: Record<string, unknown>;
-  let claims: Record<string, unknown>;
-  try {
-    header = JSON.parse(Buffer.from(parts[0]!, "base64url").toString("utf8"));
-    claims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8"));
-  } catch {
-    return null;
-  }
-  if (header.alg !== "HS256") return null;
-  const companyId = typeof claims.company_id === "string" ? claims.company_id : null;
-  const instanceId = typeof claims.instance_id === "string" ? claims.instance_id : null;
-  if (!companyId || !instanceId || instanceId !== resolvePaperclipInstanceId()) return null;
-  const expected = sign(`${parts[0]}.${parts[1]}`, companyId, instanceId);
-  if (!expected || !safeEqual(parts[2]!, expected)) return null;
+  const claims = readRuntimeToolsClaims(token);
   if (
-    typeof claims.sub !== "string"
+    !claims
+    || typeof claims.sub !== "string"
     || typeof claims.run_id !== "string"
     || typeof claims.responsible_user_id !== "string"
     || claims.scope !== scope
     || typeof claims.iat !== "number"
-    || typeof claims.exp !== "number"
-    || claims.exp <= Math.floor(Date.now() / 1000)
   ) return null;
   return claims as unknown as RuntimeToolsTokenClaims;
 }

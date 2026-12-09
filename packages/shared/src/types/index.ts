@@ -980,6 +980,8 @@ export type {
   EnvBinding,
   AgentEnvConfig,
   CompanySecret,
+  OAuthSecretGrant,
+  OAuthSecretStatus,
   UserSecretDefinition,
   UserSecretDeclaration,
   UserSecretCoverageSummary,

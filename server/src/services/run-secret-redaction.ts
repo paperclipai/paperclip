@@ -151,6 +151,20 @@ export function withRunRedactionHistory<T extends Record<string, unknown>>(next:
   return preserved.length === 0 ? next : { ...next, ...Object.fromEntries(preserved.map((key) => [key, locked[key]])) };
 }
 
+const liveRunOutputRedactors = new Map<string, (values: readonly string[]) => void>();
+
+export function attachLiveRunOutputRedactor(runId: string, addSecretValues: (values: readonly string[]) => void) {
+  liveRunOutputRedactors.set(runId, addSecretValues);
+}
+
+export function detachLiveRunOutputRedactor(runId: string) {
+  liveRunOutputRedactors.delete(runId);
+}
+
+export function maskLiveRunOutputSecret(runId: string, value: string) {
+  liveRunOutputRedactors.get(runId)?.([value]);
+}
+
 export function createRunOutputSecretStore(db: Db) {
   const provider = getSecretProvider("local_encrypted");
   const snapshot = sql`jsonb_build_object('paperclipOutputSecretRedactions', ${heartbeatRuns.contextSnapshot} -> 'paperclipOutputSecretRedactions')`;

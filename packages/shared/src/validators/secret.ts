@@ -471,3 +471,27 @@ export const remoteSecretImportSchema = z.object({
 
 export type RemoteSecretImportSelection = z.infer<typeof remoteSecretImportSelectionSchema>;
 export type RemoteSecretImport = z.infer<typeof remoteSecretImportSchema>;
+
+const OAUTH_SECRET_TOKEN_ENDPOINT_AUTH_METHODS = ["none", "client_secret_basic", "client_secret_post"] as const;
+
+const oauthSecretConfigSchema = z.object({
+  authorizationUrl: z.string().trim().url(),
+  tokenUrl: z.string().trim().url(),
+  clientId: z.string().trim().min(1).max(512),
+  clientSecret: z.string().max(4096).nullable().optional(),
+  tokenEndpointAuthMethod: z.enum(OAUTH_SECRET_TOKEN_ENDPOINT_AUTH_METHODS).nullable().optional(),
+  usePkce: z.boolean().optional(),
+  scopes: z.array(z.string().trim().min(1).max(256)).max(100).optional(),
+  authorizationParams: z.record(z.string().min(1).max(64), z.string().max(512)).nullable().optional(),
+});
+
+export const createOAuthSecretSchema = oauthSecretConfigSchema.extend({
+  name: z.string().trim().min(1).max(160),
+  key: secretKeySchema.optional(),
+  description: z.string().trim().max(500).nullable().optional(),
+});
+
+export const updateOAuthSecretSchema = oauthSecretConfigSchema.partial();
+
+export type CreateOAuthSecret = z.infer<typeof createOAuthSecretSchema>;
+export type UpdateOAuthSecret = z.infer<typeof updateOAuthSecretSchema>;
