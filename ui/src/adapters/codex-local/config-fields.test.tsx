@@ -155,6 +155,7 @@ async function editFields(
 }
 
 describe("Paperclip Runner Codex configuration", () => {
+  const unsandboxedWarning = "This agent runs unsandboxed";
   it.each(["", "--sandbox,read-only"])("shows actual automatic Legacy policy and preserves the explicit toggle (%s)", async (extraArgs) => {
     const container = document.createElement("div");
     document.body.appendChild(container);
@@ -172,11 +173,13 @@ describe("Paperclip Runner Codex configuration", () => {
       const toggle = container.querySelector<HTMLButtonElement>('[aria-label="Bypass sandbox"]');
       expect(toggle).toBeDefined();
       expect(toggle?.getAttribute("aria-checked")).toBe(String(resolveCodexLocalCliPolicy(buildCodexRunnerConfig(saved)).bypass));
+      expect(container.textContent?.includes(unsandboxedWarning)).toBe(extraArgs === "");
       await act(async () => toggle!.click());
       const config = buildCodexRunnerConfig(saved);
       expect(saved.runner).toBe("auto");
       expect(config.dangerouslyBypassApprovalsAndSandbox).toBe(extraArgs !== "");
       expect(toggle?.getAttribute("aria-checked")).toBe(String(resolveCodexLocalCliPolicy(config).bypass));
+      expect(container.textContent?.includes(unsandboxedWarning)).toBe(extraArgs !== "");
     } finally {
       await act(async () => root.unmount());
       container.remove();
@@ -194,6 +197,7 @@ describe("Paperclip Runner Codex configuration", () => {
     </TooltipProvider>, undefined, container => {
       expect(container.querySelector('[aria-label="Bypass sandbox"]')?.getAttribute("aria-checked"))
         .toBe(String(resolveCodexLocalCliPolicy(config).bypass));
+      expect(container.textContent?.includes(unsandboxedWarning)).toBe(resolveCodexLocalCliPolicy(config).bypass);
     });
   });
   it("edits the legacy execution engine through the shared keyboard picker", async () => {
