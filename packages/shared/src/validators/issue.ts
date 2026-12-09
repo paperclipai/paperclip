@@ -1009,8 +1009,7 @@ export const createIssueSchema = withCreateIssueStatusDefault(
     title: z.string().optional(),
     pluginAvailabilityNotification: z.object({
       pluginName: z.string().trim().min(1).max(240),
-      email: z.string().trim().email().max(320),
-    }).optional(),
+    }).strict().optional(),
     ...createIssueDuplicateGuardSchema,
     ...onboardingFirstTaskMarkerSchema,
   }),
@@ -1741,6 +1740,11 @@ export const askUserQuestionsAnswerSchema = z.object({
 });
 
 export const askUserQuestionsResultSchema = z.object({
+  workLookup: z.object({
+    sources: z.string().max(8000).nullable(),
+    name: z.string(),
+    domain: z.string(),
+  }).optional(),
   version: z.literal(1),
   outcome: z
     .enum(["skipped", "withdrawn", "issue_closed", "addressee_deleted"])

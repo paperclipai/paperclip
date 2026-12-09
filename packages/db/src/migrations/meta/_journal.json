@@ -3645,8 +3645,15 @@
     {
       "idx": 522,
       "version": "7",
-      "when": 1796756637495,
-      "tag": "0522_mushy_warhawk",
+      "when": 1796755018683,
+      "tag": "0522_shallow_luke_cage",
+      "breakpoints": true
+    },
+    {
+      "idx": 523,
+      "version": "7",
+      "when": 1796780261952,
+      "tag": "0523_marvelous_sentry",
       "breakpoints": true
     }
   ]

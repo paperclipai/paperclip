@@ -66,6 +66,20 @@ establish list order, then enriches only visible rows in batches of at most 50.
 
 Full list responses (when `view` is omitted) also include `channelPath` (`string | null`), resolved from `channelId` when the issue belongs to a channel that the caller's scopes and channel membership allow reading (`null` when `channelId` is unset or inaccessible to the caller). Lightweight `index`, `rows`, and `compact` projections omit `channelPath`. Serialized issue responses never include `claimTokenHash`.
 
+## Mine Inbox Snapshot
+
+```
+GET /api/companies/{companyId}/inbox/mine
+GET /api/companies/by-prefix/{companyPrefix}/inbox/mine
+```
+
+Returns the signed-in board user's composite Mine inbox snapshot in a single response (`issues`, `contextIssues`, `failureRuns`, `failureIssueIds`, `companyId`, `userId`, plus optional `failureError` / `contextError` when a non-critical source read fails).
+
+- **Authentication & authorization**: Board callers only (`assertAuthenticated` + `assertBoard` with a signed-in user ID). Unauthenticated callers receive `401`; agent API keys receive `403`.
+- **Query parameters**: Neither endpoint accepts query parameters. Passing any query parameter returns `400` (`"The Mine snapshot does not accept query parameters"`).
+- **By-prefix lookup (`GET /api/companies/by-prefix/{companyPrefix}/inbox/mine`)**: Resolves `companyPrefix` case-insensitively (trimmed, at most 32 characters) against `companies.issuePrefix` and enforces company access. Unknown, invalid, and inaccessible prefixes all return the same `404` (`"Company not found"`) so callers cannot enumerate company prefixes. Intended for cold-load bootstrap before the client has resolved the company UUID.
+- **Caching & concurrency**: Responses set `Cache-Control: private, no-store` and `Server-Timing`. Concurrent identical in-flight reads coalesce; exceeding the per-actor concurrency limit returns `429` with `Retry-After`.
+
 ## Pull request work products
 
 `GET /api/companies/{companyId}/issues/pull-request-work-products?issueIds={comma-separated UUIDs}`
@@ -129,7 +143,8 @@ POST /api/companies/{companyId}/issues
 
 `scope` is optional (`board` | `channel` | `agent` | `chat`). When omitted, the server derives `chat` for 1:1 conversations, `channel` when `channel` is supplied, `board` for manual human issues and explicit chat-to-board handoffs, and `agent` for agent-created or automated issues. Passing a non-`chat` scope on a 1:1 conversation or `scope: "chat"` on a non-conversation issue returns `422`. Agent actors cannot pass `scope: "board"` directly (`403`).
 
-Board users may include an optional `pluginAvailabilityNotification` object with a trimmed `pluginName` (1–240 characters) and a valid `email` (up to 320 characters). The address must match the requester’s verified account email. Other recipients or actors receive `403`. Repeated requests for the same company, address and plugin share one subscription. The subscription is saved with the new task. Replaying the same issue-create idempotency key returns the original task and subscription.
+Board users may opt in by including `pluginAvailabilityNotification: { "pluginName": "Example" }` (1–240 characters after trimming). The server derives the recipient from the requester’s verified account or standalone operator configuration; clients must not send an email address. Non-board actors receive `403`.
+The create response returns `pluginAvailabilitySubscription: "subscribed"` if the subscription was saved with the task, or `"unavailable"` if the request was saved without email updates. No address is returned with the task. Retries with the same idempotency key do not add or change subscriptions; use a new key if the opt-in intent changes. Repeated requests for the same company, address and plugin result in at most one delivery.
 
 Structured coordination fields on `POST /api/companies/{companyId}/issues` and `POST /api/issues/{issueId}/children`:
 

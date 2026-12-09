@@ -20,7 +20,7 @@ interface PluginRequestSubmission {
   description: string;
   hasWebsite: boolean;
   notificationOptIn: boolean;
-  pluginAvailabilityNotification?: { pluginName: string; email: string };
+  pluginAvailabilityNotification?: { pluginName: string };
 }
 
 export function RequestPluginDialog({ searchedName }: { searchedName: string }) {
@@ -55,7 +55,14 @@ export function RequestPluginDialog({ searchedName }: { searchedName: string }) 
         {submission.isSuccess ? <>
           <DialogHeader>
             <DialogTitle>Request submitted</DialogTitle>
-            <DialogDescription>Your request was saved as company task {submission.data.identifier}.</DialogDescription>
+            <DialogDescription>
+              Your request was saved as company task {submission.data.identifier}.
+              {submission.data.pluginAvailabilitySubscription === "subscribed"
+                ? " We’ll email you when this integration is available."
+                : submission.data.pluginAvailabilitySubscription === "unavailable"
+                  ? " Email updates weren’t enabled. A verified email is required."
+                  : null}
+            </DialogDescription>
           </DialogHeader>
           <DialogFooter><DialogClose asChild><Button>Done</Button></DialogClose></DialogFooter>
         </> : <>
@@ -69,14 +76,12 @@ export function RequestPluginDialog({ searchedName }: { searchedName: string }) 
           const data = new FormData(event.currentTarget);
           const name = String(data.get("name") ?? "").trim();
           const url = String(data.get("url") ?? "").trim();
-          const description = [
-            url && `Website: ${url}`,
-            notify && `Email me when available: ${data.get("email")}`,
-          ].filter(Boolean).join("\n\n");
+          const description = url ? `Website: ${url}` : "";
           const title = name ? `Request plugin/tool: ${name}` : "Request plugin/tool";
           const previous = submission.variables;
           const idempotencyKey = previous?.companyId === selectedCompanyId
             && previous.title === title && previous.description === description
+            && previous.notificationOptIn === notify
             ? previous.idempotencyKey : createUuid();
           submission.mutate({
             idempotencyKey,
@@ -85,7 +90,7 @@ export function RequestPluginDialog({ searchedName }: { searchedName: string }) 
             description,
             hasWebsite: Boolean(url),
             notificationOptIn: notify,
-            pluginAvailabilityNotification: notify ? { pluginName: name, email: String(data.get("email")).trim() } : undefined,
+            pluginAvailabilityNotification: notify ? { pluginName: name } : undefined,
           });
         }}>
           <div className="grid gap-2">
@@ -100,10 +105,6 @@ export function RequestPluginDialog({ searchedName }: { searchedName: string }) 
             <Checkbox id="requested-plugin-notify" checked={notify} onCheckedChange={(checked) => setNotify(checked === true)} />
             <Label htmlFor="requested-plugin-notify">Email me when this integration is available</Label>
           </div>
-          {notify && <div className="grid gap-2">
-            <Label htmlFor="requested-plugin-email">Verified account email</Label>
-            <Input id="requested-plugin-email" name="email" type="email" autoComplete="email" required />
-          </div>}
           {submission.error && <p role="alert" className="text-sm text-destructive">
             Couldn’t submit your request. {describeError(submission.error).body}
           </p>}

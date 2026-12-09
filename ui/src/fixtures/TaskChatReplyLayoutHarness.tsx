@@ -19,6 +19,7 @@ const answer: TaskChatMessageItem = {
 };
 const params = new URLSearchParams(location.search);
 const cases = params.has("calls");
+const sendingCase = params.has("sending");
 const history = cases ? [prompt] : Array.from({ length: 14 }, (_, index) => ({ ...prompt, id: `prompt-${index}` }));
 const count = cases ? Math.min(6, Math.max(0, Number(params.get("calls")) || 0)) : 0;
 const names = ["Read", "Grep", "Bash", "Read", "Bash", "Bash"];
@@ -76,7 +77,10 @@ export function TaskChatReplyLayoutHarness({ coordinator }: { coordinator: boole
     ? <TaskChatRunnerTurn runId="run" status="running" agentName={answer.authorName} startedAtMs={startedAt - 18_000}
         items={liveItems} />
     : null;
-  const items = phase === "completed" ? [...history, { ...turn, finalResponse: answer }]
+  const items = sendingCase ? [
+    { ...prompt, optimistic: phase === "streaming" ? "pending" as const : undefined, createdAtIso: new Date(startedAt).toISOString() },
+    { ...prompt, id: "next", text: "The next message." },
+  ] : phase === "completed" ? [...history, { ...turn, finalResponse: answer }]
     : phase === "saved" ? [...history, { ...answer, id: "saved", createdAtIso: new Date(startedAt).toISOString(), attachedTurn: turn }]
     : history;
   return (
@@ -98,7 +102,7 @@ export function TaskChatReplyLayoutHarness({ coordinator }: { coordinator: boole
             <output>{phase}</output>
           </>}
           <div className={cases ? "mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col px-4 py-6" : "contents"}>
-            <TaskChatThreadView items={items} tail={tail}
+            <TaskChatThreadView items={items} tail={sendingCase ? null : tail}
               renderMessageActions={item => item.author === "agent" && <TaskChatBubbleActions copyText={item.text} />} />
           </div>
         </div>

@@ -3757,6 +3757,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         <TaskChatQueuedMessages
                           key={issueId}
                           queue={queuedMessageQueue ?? emptyQueuedCommentQueue}
+                          currentUserId={currentUserId}
+                          agentMap={agentMap}
+                          userLabelMap={userLabelMap}
+                          userProfileMap={userProfileMap}
                           onEdit={beginQueuedEdit}
                           editingCommentId={queuedEdit?.commentId ?? null}
                           autoSteerDelayMs={queuedMessageAutoSteerDelayMs}

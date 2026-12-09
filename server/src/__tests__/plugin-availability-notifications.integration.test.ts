@@ -6,6 +6,7 @@ import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import { issues, authUsers, companies, createDb, plugins, startEmbeddedPostgresTestDatabase, pluginAvailabilityNotifications } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
+import { errorHandler } from "../middleware/error-handler.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { availablePluginNames, deliverAvailablePluginNotifications, type PluginNotice } from "../services/plugin-availability-notifications.js";
@@ -24,18 +25,43 @@ it("delivers an opted-in request once when its plugin enters the catalog", async
       next();
     });
     app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(tmpdir()))));
+    app.use(errorHandler);
     const email = process.env.PLUGIN_REQUEST_TEST_EMAIL ?? "requester@example.test";
-    vi.stubEnv("PAPERCLIP_NOTIFICATION_VERIFIED_USER_ID", "local-board");
-    vi.stubEnv("PAPERCLIP_NOTIFICATION_VERIFIED_EMAIL", email);
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", undefined);
+    vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", undefined);
+    vi.stubEnv("PAPERCLIP_NOTIFICATION_VERIFIED_USER_ID", undefined);
+    vi.stubEnv("PAPERCLIP_NOTIFICATION_VERIFIED_EMAIL", undefined);
+    await db.insert(authUsers).values({
+      id: "local-board", name: "QA", email: "unverified@example.test", emailVerified: false,
+      createdAt: new Date(), updatedAt: new Date(),
+    });
     const pluginName = "Available Tomorrow QA";
     const body = { title: `Request plugin/tool: ${pluginName}`, status: "backlog", description: "Website: https://example.test", allowDuplicate: true };
     const path = `/api/companies/${company.id}/issues`;
-    await request(app).post(path).send(body).expect(201);
-    const optedIn = { ...body, idempotencyKey: crypto.randomUUID(), pluginAvailabilityNotification: { pluginName, email } };
-    await request(app).post(path).send({ ...optedIn, pluginAvailabilityNotification: { pluginName, email: "another@example.test" } }).expect(403);
-    const saved = await request(app).post(path).send(optedIn).expect(201);
-    const duplicate = await request(app).post(path).send({ ...optedIn, idempotencyKey: crypto.randomUUID() }).expect(201);
-    await request(app).post(path).send(optedIn).expect(200);
+    const optOut = await request(app).post(path).send(body).expect(201);
+    expect(optOut.body).not.toHaveProperty("pluginAvailabilitySubscription");
+
+    const optedIn = { ...body, idempotencyKey: crypto.randomUUID(), pluginAvailabilityNotification: { pluginName } };
+    const noEmail = await request(app).post(path).send(optedIn).expect(201);
+    expect(noEmail.body).toMatchObject({ description: body.description, pluginAvailabilitySubscription: "unavailable" });
+    expect(await db.select().from(pluginAvailabilityNotifications)).toEqual([]);
+
+    vi.stubEnv("PAPERCLIP_NOTIFICATION_VERIFIED_USER_ID", "local-board");
+    vi.stubEnv("PAPERCLIP_NOTIFICATION_VERIFIED_EMAIL", email);
+    const unavailableReplay = await request(app).post(path).send(optedIn).expect(200);
+    expect(unavailableReplay.body).toMatchObject({ id: noEmail.body.id, pluginAvailabilitySubscription: "unavailable" });
+    expect(await db.select().from(pluginAvailabilityNotifications)).toEqual([]);
+
+    const subscription = { ...optedIn, idempotencyKey: crypto.randomUUID() };
+    await request(app).post(path).send({
+      ...subscription, pluginAvailabilityNotification: { pluginName, email: "another@example.test" },
+    }).expect(400);
+    const saved = await request(app).post(path).send(subscription).expect(201);
+    expect(saved.body).toMatchObject({ description: body.description, pluginAvailabilitySubscription: "subscribed" });
+    expect(JSON.stringify(saved.body)).not.toContain(email);
+    const duplicate = await request(app).post(path).send({ ...subscription, idempotencyKey: crypto.randomUUID() }).expect(201);
+    const replay = await request(app).post(path).send(subscription).expect(200);
+    expect(replay.body).toMatchObject({ id: saved.body.id, pluginAvailabilitySubscription: "subscribed" });
     await db.delete(issues).where(eq(issues.id, saved.body.id));
     const inbox: PluginNotice[] = [];
     const check = () => deliverAvailablePluginNotifications(db, company.id, async notice => {
@@ -97,9 +123,11 @@ it("discovers pending opt-ins in two companies on Cloud scheduler startup", asyn
       const url = `/api/companies/${company.id}/issues`;
       const body = { title: "Request plugin/tool: Slack", status: "backlog", allowDuplicate: true };
       await request(app).post(url).send(body).expect(201);
-      const saved = await request(app).post(url).send({ ...body, pluginAvailabilityNotification: {
-        pluginName: "Slack", email: "requester@example.test",
-      } }).expect(201);
+      const saved = await request(app).post(url).send({
+        ...body, pluginAvailabilityNotification: { pluginName: "Slack" },
+      }).expect(201);
+      expect(saved.body.pluginAvailabilitySubscription).toBe("subscribed");
+      expect(JSON.stringify(saved.body)).not.toContain(email);
       ids.push(saved.body.id);
     }
     const received: string[] = [];
@@ -109,6 +137,7 @@ it("discovers pending opt-ins in two companies on Cloud scheduler startup", asyn
     }, async (url, init) => {
       expect(String(url)).toBe("https://harness.example.test/v1/tenant/plugin-availability");
       const notice = JSON.parse(String(init?.body));
+      expect(notice.email).toBe(email);
       received.push(notice.issueId);
       return new Response(null, { status: 202 });
     });
