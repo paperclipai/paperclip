@@ -893,6 +893,18 @@ describe("runner API request boundary", () => {
     expect(example).toEqual({ operationId: "PATCH /api/issues/{id}", pathParams: { id: "issue-a" }, body: { title: "<title>" } });
     expect(updateIssueSchema.safeParse(example.body).success).toBe(true);
   });
+  it("preserves pre-dispatch body guidance for issue updates", async () => {
+    const operationId = "PATCH /api/issues/{id}";
+    const pathParams = { id: "issue-a" };
+    const request = vi.fn<typeof fetch>();
+    for (const body of ['{"status":"done"}', ["status", "done"]]) {
+      await expect(executeRunnerApi({ operationId, pathParams, body }, context, io(request)))
+        .rejects.toThrow(/requires body to be a JSON object.*Pass the object directly/);
+    }
+    await expect(executeRunnerApi({ operationId, pathParams }, context, io(request)))
+      .rejects.toThrow(/requires body.*allowed fields: [^)]*\btitle\b/);
+    expect(request).not.toHaveBeenCalled();
+  });
   it("advertises the version guard only for status-only backlog promotion", () => {
     const operationId = "PATCH /api/issues/{id}";
     const operation = searchRunnerApi({ query: operationId }).results.find(result => result.operationId === operationId);
