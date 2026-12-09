@@ -787,12 +787,19 @@ the profile's existing read permissions.
 The overview does not rewrite the source tasks or shorten the active task's
 scope and approval context.
 
+Saved continuation review outcomes use the child's current task and channel
+access. Inaccessible outcomes are omitted from a fresh full-context read without
+changing the saved continuation. Cached pages recheck these children even when
+they are outside the current child-task overview. The semantic authority returns
+`paperclip_runner_context_access_revoked` if access changes between pages; start
+a new full-context read instead of retrying the old snapshot.
+
 The complete response must fit the native tool-result delivery budget. If the
 remaining active-task or approval context is too large, the tool returns
 `paperclip_runner_task_context_too_large` with bounded approval references and
 the same scoped paging read instead
 of leaving a result that the Runner cannot deliver. This is an incomplete read,
-not evidence that omitted requirements or approval gates are absent. Existing
+not evidence that omitted requirements or approval gates are absent.
 The native tool fingerprint advances for the added paging arguments. Saved
 threads with the older tool schema receive a fresh provider bootstrap, while
 their saved session, workspace and command journal remain available to recovery.

@@ -846,6 +846,86 @@ describe("PaperclipRunnerToolAuthority", () => {
     }
   });
 
+  it.each(["tool", "semantic"] as const)("checks current access to saved review outcomes in %s context", async kind => {
+    const readableId = randomUUID();
+    const privateId = randomUUID();
+    const channelId = randomUUID();
+    const [saved] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    // These former children are outside the current child-task overview.
+    await db.insert(channels).values({ id: channelId, companyId, path: `saved-review-${channelId}`, visibility: "open" });
+    await db.insert(issues).values([
+      { id: readableId, companyId, channelId, title: "Former child with a readable review", status: "done" },
+      { id: privateId, companyId, title: "Former child with a private review", status: "done",
+        visibility: "private", privacyRootIssueId: privateId },
+    ]);
+    const review = (childTaskId: string) => ({ id: randomUUID(), kind: "native_completion_review", status: "accepted",
+      result: { childTaskId, reviewerAgentId: randomUUID(), reviewerRunId: randomUUID() } });
+    const readableReview = review(readableId);
+    const privateReview = review(privateId);
+    const ownOutcome = { id: randomUUID(), kind: "request_confirmation", status: "accepted", result: { accepted: true } };
+    const continuation = { version: 1, companyId, issueId,
+      messages: [{ id: "saved-context", body: "Saved task history. ".repeat(4_000) }],
+      interactionOutcomes: [readableReview, privateReview, ownOutcome] };
+    await db.update(heartbeatRuns).set({ contextSnapshot: { ...saved?.contextSnapshot, executionContinuation: continuation } })
+      .where(eq(heartbeatRuns.id, runId));
+    type Page = { jsonText: string; contextDigest: string; nextOffset: number | null };
+    const tool = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+    const semantic = new PaperclipRunnerSemanticAuthority(db, { companyId, agentId, issueId, runId });
+    const read = async (input: { offset?: number; contextDigest?: string } = {}): Promise<Page> => {
+      if (kind === "tool") return await tool.execute({ tool: "get_task_context", callId: randomUUID(),
+        arguments: { view: "full", ...input } }) as Page;
+      const result = await semantic.dispatch({ operationId: "get_task_context", callId: randomUUID(),
+        input: { view: "full", ...input },
+        correlation: { runId, normalizedSessionId: randomUUID(), turnId: "saved-review", itemId: "saved-review" } });
+      if (!result.ok) throw new Error(JSON.stringify(result));
+      if (result.value && typeof result.value === "object" && "outcome" in result.value && result.value.outcome === "failed") {
+        expect(result.value).toMatchObject({ code: "paperclip_runner_context_access_revoked", retryable: false });
+        throw new Error(String(result.value.message));
+      }
+      return result.value as Page;
+    };
+    const full = async () => {
+      const first = await read();
+      let text = first.jsonText;
+      for (let offset = first.nextOffset; offset !== null;) {
+        const page = await read({ offset, contextDigest: first.contextDigest });
+        text += page.jsonText;
+        offset = page.nextOffset;
+      }
+      return JSON.parse(text);
+    };
+    try {
+      for (const revocation of ["private", "hidden", "channel", "skill_test"] as const) {
+        expect((await full()).executionContinuation.interactionOutcomes).toEqual([readableReview, ownOutcome]);
+        const beforeRevocation = await read();
+        expect(beforeRevocation.nextOffset).not.toBeNull();
+        if (revocation === "private") {
+          await db.update(issues).set({ visibility: "private", privacyRootIssueId: readableId }).where(eq(issues.id, readableId));
+        } else if (revocation === "hidden") {
+          await db.update(issues).set({ hiddenAt: new Date() }).where(eq(issues.id, readableId));
+        } else if (revocation === "channel") {
+          await db.update(channels).set({ visibility: "private" }).where(eq(channels.id, channelId));
+        } else {
+          await db.update(heartbeatRuns).set({ contextSnapshot: { ...saved?.contextSnapshot, executionContinuation: continuation,
+            paperclipAgentJwtScope: { kind: "skill_test", issueId } } }).where(eq(heartbeatRuns.id, runId));
+        }
+        await expect(read({ offset: beforeRevocation.nextOffset!, contextDigest: beforeRevocation.contextDigest }))
+          .rejects.toThrow("snapshot is no longer accessible");
+        expect((await full()).executionContinuation.interactionOutcomes).toEqual([ownOutcome]);
+        await db.update(issues).set({ visibility: "open", privacyRootIssueId: null, hiddenAt: null }).where(eq(issues.id, readableId));
+        await db.update(channels).set({ visibility: "open" }).where(eq(channels.id, channelId));
+        await db.update(heartbeatRuns).set({ contextSnapshot: { ...saved?.contextSnapshot, executionContinuation: continuation } })
+          .where(eq(heartbeatRuns.id, runId));
+      }
+      const [stored] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(stored.contextSnapshot?.executionContinuation).toEqual(continuation);
+    } finally {
+      await db.update(heartbeatRuns).set({ contextSnapshot: saved?.contextSnapshot ?? {} }).where(eq(heartbeatRuns.id, runId));
+      await db.delete(issues).where(inArray(issues.id, [readableId, privateId]));
+      await db.delete(channels).where(eq(channels.id, channelId));
+    }
+  });
+
   it("pages the complete saved continuation of the run's own task in the full view", async () => {
     const [saved] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     const messages = Array.from({ length: 120 }, (_, index) => ({ id: `m-${index}`, body: `Message ${index} ${"x".repeat(4_000)}`,

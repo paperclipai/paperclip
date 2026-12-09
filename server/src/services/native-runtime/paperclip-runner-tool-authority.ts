@@ -2,7 +2,9 @@ import { assertAgentInteraction } from "../agent-interaction-policy.js";
 import { authorizationDeniedDetails } from "../authorization.js";
 import { budgetServiceInTransaction } from "../budgets.js";
 import { fitNativeTaskContext, nativeChildTaskContext, pageNativeTaskContextSnapshot, prepareNativeTaskContextSnapshot,
-  NATIVE_TASK_CONTEXT_SNAPSHOT_MAX_BYTES, runExecutionContinuation, type NativeTaskContextSnapshot } from "./native-task-context.js";
+  NATIVE_TASK_CONTEXT_SNAPSHOT_MAX_BYTES, type NativeTaskContextSnapshot } from "./native-task-context.js";
+import { authorizedRunExecutionContinuation, continuationReviewIssueIds, readableNativeTaskContextIssueIds,
+  reviewOutcomeIssueIds } from "./native-task-context-access.js";
 import { resolveTaskWatchdogMutationScope, taskWatchdogScopeAllowsIssueMutation } from "../task-watchdog-scope.js";
 import { resolveNewTaskParent } from "../issue-hierarchy.js";
 import { DOWNLOAD_ARTIFACT, DOWNLOAD_ARTIFACT_DEFINITION, downloadArtifactSchema, createArtifactInstaller, type ArtifactInstaller } from "./artifact-transfer.js";
@@ -396,6 +398,10 @@ type FullContextSnapshot = {
   scopeIssueIds: string[];
   children: Parameters<typeof recordChildTaskRead>[1]["children"];
   comments: Array<{ id: string; updatedAt: Date }>;
+};
+type ContextAccessSource = {
+  actor: { name: string; role: string };
+  run: { responsibleUserId: string | null; contextSnapshot?: unknown };
 };
 
 export class PaperclipRunnerToolAuthority {
@@ -1069,7 +1075,8 @@ export class PaperclipRunnerToolAuthority {
             company: { id: this.binding.companyId }, actor: redactedActor(context.actor),
             activeTask: redactedTask(context.issue, accessiblePaths, inaccessibleIds, contextBlocksBudget), childTasks: [], childReviewOutcomes: [],
             run: { id: context.run.id, status: context.run.status, invocationSource: context.run.invocationSource },
-            ...(input.view === "full" ? runExecutionContinuation(await this.#runExecutionContinuationSnapshot(), this.binding.issueId) : {}),
+            ...(input.view === "full" ? await authorizedRunExecutionContinuation(this.db, this.#contextAccess(context),
+              await this.#runExecutionContinuationSnapshot(), this.binding.issueId) : {}),
           };
           return input.view === "full" ? await this.#fullContextPage(taskContext, input) : fitNativeTaskContext(taskContext);
         }
@@ -1128,7 +1135,7 @@ export class PaperclipRunnerToolAuthority {
           connectionGuidance: CONNECTION_INTENT_AGENT_GUIDANCE,
           acceptedPlan: await this.#acceptedPlan(context.run.contextSnapshot, context.issue),
           sourcePlanApproval: await this.#sourcePlanApproval(context),
-          childReviewOutcomes: await this.#readableChildReviewOutcomes(context.run),
+          childReviewOutcomes: await this.#readableChildReviewOutcomes(context),
           ...(this.binding.nativeReview ? {
             assignedReview: (await getNativeReviewAssignment(this.db, {
               ...this.binding, contextSnapshot: this.binding.nativeReview,
@@ -1136,8 +1143,9 @@ export class PaperclipRunnerToolAuthority {
             }))?.interaction,
           } : {}),
           // The wake prompt bounds this history to fit one turn. The paged full
-          // view returns the complete envelope this run was started with.
-          ...(input.view === "full" ? runExecutionContinuation(await this.#runExecutionContinuationSnapshot(), this.binding.issueId) : {}),
+          // view returns the envelope subject to current child-review access.
+          ...(input.view === "full" ? await authorizedRunExecutionContinuation(this.db, this.#contextAccess(context),
+            await this.#runExecutionContinuationSnapshot(), this.binding.issueId) : {}),
         };
         if (input.view === "full") return await this.#fullContextPage(taskContext, input, shownChildren);
         const result = fitNativeTaskContext(taskContext);
@@ -2023,13 +2031,10 @@ export class PaperclipRunnerToolAuthority {
     return new Set(ids.filter((_id, index) => decisions[index]?.allowed));
   }
 
-  async #readableChildReviewOutcomes(run: { responsibleUserId: string | null }) {
-    const outcomes = await childReviewOutcomes(this.db, this.binding.companyId, this.binding.issueId, this.#privacyActor(run));
-    if (!this.binding.museRuntime) return outcomes;
+  async #readableChildReviewOutcomes(context: ContextAccessSource) {
+    const outcomes = await childReviewOutcomes(this.db, this.binding.companyId, this.binding.issueId, this.#privacyActor(context.run));
     const taskId = (outcome: (typeof outcomes)[number]) => record(outcome.result).childTaskId;
-    const readable = await this.#readableMuseTaskIds(run, outcomes.flatMap(outcome => {
-      const id = taskId(outcome); return typeof id === "string" ? [id] : [];
-    }));
+    const readable = await readableNativeTaskContextIssueIds(this.db, this.#contextAccess(context), reviewOutcomeIssueIds(outcomes));
     return outcomes.filter(outcome => { const id = taskId(outcome); return typeof id === "string" && readable.has(id); });
   }
 
@@ -2065,18 +2070,13 @@ export class PaperclipRunnerToolAuthority {
   #fullContextCoverage = new Map<string, number>();
   #fullContextSnapshot: FullContextSnapshot | null = null;
 
-  async #authorizeContextSnapshot(context: {
-    actor: { name: string; role: string };
-    run: { responsibleUserId: string | null; contextSnapshot?: unknown };
-  }, scopeIssueIds: string[]) {
-    const rows = await this.db.select({ id: issues.id, channelId: issues.channelId }).from(issues).where(and(
-      eq(issues.companyId, this.binding.companyId), inArray(issues.id, scopeIssueIds), isNull(issues.hiddenAt),
-      await issueReadSqlCondition(this.db, this.#privacyActor(context.run))));
-    const readable = this.binding.museRuntime ? await this.#readableMuseTaskIds(context.run, scopeIssueIds) : null;
-    const { inaccessibleIds } = await resolveAccessibleTaskChannelPaths(this.db, this.binding.companyId,
-      this.#channelActor(context), rows.map(row => row.channelId));
-    const permitted = new Set(rows.filter(row => (!readable || readable.has(row.id)) &&
-      (!row.channelId || !inaccessibleIds.has(row.channelId))).map(row => row.id));
+  #contextAccess(context: ContextAccessSource) {
+    return { companyId: this.binding.companyId, actor: this.#privacyActor(context.run),
+      channelActor: this.#channelActor(context), requireReadDecision: this.binding.museRuntime };
+  }
+
+  async #authorizeContextSnapshot(context: ContextAccessSource, scopeIssueIds: string[]) {
+    const permitted = await readableNativeTaskContextIssueIds(this.db, this.#contextAccess(context), scopeIssueIds);
     if (scopeIssueIds.some(id => !permitted.has(id))) {
       this.#fullContextSnapshot = null;
       throw forbidden("Task context snapshot is no longer accessible. Start a new full context read.");
@@ -2104,11 +2104,8 @@ export class PaperclipRunnerToolAuthority {
     const sourceIssueId = (taskContext.sourcePlanApproval as { sourceIssueId?: unknown } | undefined)?.sourceIssueId;
     // Review outcomes use a separate query and can name children outside the
     // task overview. Their details need the same per-page access checks.
-    const reviewedChildIds = (Array.isArray(taskContext.childReviewOutcomes) ? taskContext.childReviewOutcomes : [])
-      .flatMap(outcome => {
-        const id = record(record(outcome).result).childTaskId;
-        return typeof id === "string" ? [id] : [];
-      });
+    const reviewedChildIds = [...reviewOutcomeIssueIds(taskContext.childReviewOutcomes),
+      ...continuationReviewIssueIds(taskContext.executionContinuation)];
     const cached = { snapshot, comments,
       children: children.map(({ id, parentId, status, updatedAt, lastStatusDecisionId }) =>
         ({ id, parentId, status, updatedAt, lastStatusDecisionId })),
