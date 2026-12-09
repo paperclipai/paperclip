@@ -3,9 +3,11 @@ import { useMutation, useMutationState, useQuery, useQueryClient } from "@tansta
 import type { AiConnectionList, AiManagedConnectionSummary, AiProvider, ToolConnection } from "@paperclipai/shared";
 import { aiConnectionRouterPluginKey } from "@paperclipai/shared";
 import { aiConnectionsApi } from "@/api/ai-connections";
+import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
 import { useOptionalToastActions } from "@/context/ToastContext";
 import { retryTransientOnly } from "@/lib/query-client";
+import { queryKeys } from "@/lib/queryKeys";
 import { AI_PROVIDERS } from "./model";
 
 export function isOwnAiAccount(account: Pick<AiManagedConnectionSummary, "ownership" | "ownerUserId" | "routing">, userId: string) {
@@ -43,7 +45,14 @@ export function useAiConnectionDefaults(companyId: string | null, identity: { us
     queryKey: listKey,
     queryFn: async ({ signal }) => {
       const result = await aiConnectionsApi.list(companyId!, undefined, { signal, fresh: true });
-      if (identity.userId && result.currentUserId !== identity.userId) throw new Error("Your account changed. Refresh your connections.");
+      if (identity.userId && result.currentUserId !== identity.userId) {
+        // The browser's session still names an earlier account (for example
+        // right after a sign-in in another tab). Recheck it: the refreshed user
+        // moves this query to the new account's key. Until then, show a
+        // conflict instead of the other account's list; it is not a defect.
+        void client.invalidateQueries({ queryKey: queryKeys.auth.session });
+        throw new ApiError("Your account changed. Refresh your connections.", 409, { error: "account_changed" });
+      }
       return result;
     },
     enabled: Boolean(companyId) && identity.settled && enabled,

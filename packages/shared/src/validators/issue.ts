@@ -1737,6 +1737,11 @@ export const askUserQuestionsAnswerSchema = z.object({
 });
 
 export const askUserQuestionsResultSchema = z.object({
+  workLookup: z.object({
+    sources: z.string().max(8000).nullable(),
+    name: z.string(),
+    domain: z.string(),
+  }).optional(),
   version: z.literal(1),
   outcome: z
     .enum(["skipped", "withdrawn", "issue_closed", "addressee_deleted"])
@@ -2485,6 +2490,11 @@ export type LinkIssueApproval = z.infer<typeof linkIssueApprovalSchema>;
 
 export const createIssueAttachmentMetadataSchema = z.object({
   issueCommentId: z.string().guid().optional().nullable(),
+  // A file attached to the task itself, not a comment-composer upload. Sent as
+  // a multipart field, so the string forms are accepted.
+  issueLevel: z
+    .union([z.boolean(), z.enum(["true", "false"]).transform((value) => value === "true")])
+    .optional(),
 });
 
 export type CreateIssueAttachmentMetadata = z.infer<

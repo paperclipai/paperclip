@@ -101,7 +101,7 @@ export function OnboardingLoginCard({
 }) {
   if (revealTogether) {
     return (
-      <div className="relative rounded-xl bg-muted/40 p-4">
+      <div data-login-card="" className="relative rounded-xl bg-muted/40 p-4">
         <div
           inert={loading}
           className={cn("flex flex-col gap-4", loading ? "invisible" : "onboarding-subscription-reveal")}
@@ -121,6 +121,7 @@ export function OnboardingLoginCard({
   if (loading) {
     return (
       <div
+        data-login-card=""
         className="flex min-h-(--sz-108px) items-center justify-center rounded-xl bg-muted/40"
         role="status"
         aria-label="Preparing the sign-in"
@@ -132,7 +133,7 @@ export function OnboardingLoginCard({
 
 
   return (
-    <div className="flex min-h-(--sz-108px) flex-col gap-4 rounded-xl bg-muted/40 p-4">
+    <div data-login-card="" className="flex min-h-(--sz-108px) flex-col gap-4 rounded-xl bg-muted/40 p-4">
       {/* The row is the instruction alone. It shared this line with a Cancel
           until that button went — it repeated the footer's Back, which is the
           step's one way out.
@@ -523,7 +524,7 @@ export function ProviderSubscriptionCard({
         <span>{failureMessage ?? (failure === "expired" ? "This sign-in expired. Retry signing in to get a new code." : "Sign-in didn’t finish. Try signing in again.")}</span>
         <span>Your setup is saved.</span>
       </span>}>
-        <div className="flex min-h-(--sz-44px) items-center gap-3">
+        <div className="flex min-h-(--sz-44px) flex-col gap-3 sm:flex-row sm:items-center">
           {retry && <Button type="button" className="gap-1 rounded-full py-0 pl-3 pr-6" onClick={retry}>
             <span className="size-(--sz-30px) shrink-0">{mark}</span>Retry sign in
           </Button>}
@@ -532,17 +533,21 @@ export function ProviderSubscriptionCard({
       </OnboardingLoginCard>
     );
   }
-  if (mark && (mode === "submitted_code" || mode === "displayed_code")) {
+  if (mark) {
+    const nextInstruction = mode === "submitted_code" ? "Return to this window and enter the authorization code."
+      : mode === "displayed_code" ? "Enter the code below in the sign-in window."
+      : mode === "hosted_redirect" ? "Return here and paste the authorization code or callback URL."
+      : "Finish signing in and return to this window.";
     const signInInstruction = `Sign into your ${providerName} account`;
     return (
       <OnboardingLoginCard revealTogether loading={loading} instruction={
         <span className="grid gap-1">
           <span>1. {signInInstruction}{mode === "submitted_code" && " and copy the authorization code"}.</span>
-          <span>2. {mode === "submitted_code" ? "Return to this window and enter the authorization code." : "Enter the code below in the sign-in window."}</span>
+          <span>2. {nextInstruction}</span>
         </span>
       }>
         <div className="flex flex-col gap-2">
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
             {waiting ? (
               <Button type="button" disabled className="rounded-full px-5">
                 <Loader2 className="size-4 motion-safe:animate-spin" />
@@ -551,7 +556,7 @@ export function ProviderSubscriptionCard({
             ) : <Button type="button" disabled={!authorizationUrl} className="gap-1 rounded-full py-0 pl-3 pr-6" onClick={openAuthorizationLink}>
               <span className="size-(--sz-30px) shrink-0">{mark}</span>Sign in
             </Button>}
-            <div className="min-h-(--sz-44px) min-w-0 flex-1 basis-44">{children}</div>
+            <div className="min-h-(--sz-44px) min-w-0 sm:flex-1">{children}</div>
           </div>
           {waiting && authorizationUrl && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
@@ -661,6 +666,10 @@ export type LocalLoginPrimaryAction =
   | null;
 
 /** Maps local/hosted sign-in state to the step footer's primary CTA. */
+function isBrowserLoginAdapter(adapterType: string) {
+  return adapterType === "claude_local" || adapterType === "codex_local" || adapterType === "grok_local" || adapterType === "antigravity_runtime";
+}
+
 export function resolveLocalLoginPrimaryAction({
   adapterType,
   login,
@@ -677,7 +686,7 @@ export function resolveLocalLoginPrimaryAction({
   submitting?: boolean;
 }): LocalLoginPrimaryAction {
   if (!login || login.status === "ready") return null;
-  const browserLogin = adapterType === "claude_local" || adapterType === "codex_local" || adapterType === "antigravity_runtime";
+  const browserLogin = isBrowserLoginAdapter(adapterType);
   if (login.preparing) {
     return { kind: "preparing", label: "Preparing sign-in…", icon: "spinner", disabled: true };
   }
@@ -760,10 +769,9 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
   /** Omit the inline retry link when an error/expiry is already surfaced on the primary footer CTA. */
   primaryHandlesRetry?: boolean;
   onSubmittingChange?: (submitting: boolean) => void;
-  login?: { isolated?: boolean; command?: string; authorizationUrl?: string | null; code?: string | null; accountLabel?: string | null; submitCode?: (code: string) => Promise<void>; preparing: boolean; status?: "ready" | "sign_in_required" | "expired" | null; error: string | null; retry: () => void };
+  login?: { isolated?: boolean; authorizationUrl?: string | null; code?: string | null; accountLabel?: string | null; submitCode?: (code: string) => Promise<void>; preparing: boolean; status?: "ready" | "sign_in_required" | "expired" | null; error: string | null; retry: () => void };
 }) {
   const onboardingSignIn = useContext(OnboardingSignInMark);
-  const [showCommand, setShowCommand] = useState(false);
   const [browserCode, setBrowserCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [codeSubmitted, setCodeSubmitted] = useState(false);
@@ -782,8 +790,7 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
   useEffect(() => () => onSubmittingChange?.(false), [onSubmittingChange]);
   const provider = adapterType === "antigravity_runtime" ? "Antigravity" : adapterType === "claude_local" ? "Claude Code" : adapterType === "grok_local" ? "Grok CLI" : "Codex CLI";
   const isolated = login?.isolated ?? (adapterType === "codex_local" || adapterType === "grok_local");
-  const command = login?.command;
-  const browserLogin = adapterType === "claude_local" || adapterType === "codex_local" || adapterType === "antigravity_runtime";
+  const browserLogin = isBrowserLoginAdapter(adapterType);
   const hostedGoogleRedirect = adapterType === "antigravity_runtime" && Boolean(hostedRedirect);
   const optionalHostedGoogleRedirect = adapterType === "antigravity_runtime" && hostedRedirect === "optional";
   async function submitBrowserCode(value = browserCode) {
@@ -845,7 +852,7 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
   return <div className="min-w-0 max-w-full space-y-3 text-sm text-muted-foreground">
     {ready ? <>
       <p role="status" className={cn("flex items-center gap-2 text-foreground", ANALYTICS_MASK_CLASS)}><Check className="size-4 shrink-0 text-(--status-task-icon-done)" />{login?.accountLabel ?? provider} is signed in. Click Connect to use this account.</p>
-      {!showCommand && <button type="button" className="underline underline-offset-4" onClick={() => browserLogin ? login?.retry() : setShowCommand(true)}>Use a different account</button>}
+      {browserLogin && <button type="button" className="underline underline-offset-4" onClick={() => login?.retry()}>Use a different account</button>}
     </> : !browserLogin && <p>{isolated ? `Sign in to ${provider} for this connection on the machine running Paperclip. Your existing terminal login stays separate.` : `Connect uses your local ${provider} account on the machine running Paperclip.`}</p>}
     {awaitingBrowserSignIn && <p role="status" className={cn("flex items-center gap-2", onboardingSignIn && "justify-center")}>
       <Loader2 aria-hidden="true" className="size-4 shrink-0 motion-safe:animate-spin" />
@@ -861,7 +868,7 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
       authorizationOpened={authorizationOpened}
       onOpenAuthorization={onOpenAuthorization && (() => onOpenAuthorization(safeAuthorizationUrl))}
       onRefresh={login?.retry}
-      mode={hostedGoogleRedirect && !optionalHostedGoogleRedirect ? "hosted_redirect" : adapterType === "antigravity_runtime" ? "browser_redirect" : adapterType === "claude_local" ? "submitted_code" : "displayed_code"}
+      mode={hostedGoogleRedirect && !optionalHostedGoogleRedirect ? "hosted_redirect" : adapterType === "antigravity_runtime" || (adapterType === "grok_local" && !login?.code) ? "browser_redirect" : adapterType === "claude_local" ? "submitted_code" : "displayed_code"}
     >
       {adapterType === "claude_local" ? <div className="flex flex-col gap-2">
         <OnboardingCardField
@@ -877,40 +884,37 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
         {submitError && <p role="alert" className="px-2 text-xs text-destructive">{submitError}</p>}
         {!onboardingSignIn && <Button type="button" disabled={!browserCode.trim() || submitting} onClick={() => void submitBrowserCode()}>Submit code</Button>}
       </div> : hostedGoogleRedirect ? <div className="flex flex-col gap-2">
-        <p className="px-2 text-xs text-muted-foreground">
+        {(!onboardingSignIn || optionalHostedGoogleRedirect) && <p className="px-2 text-xs text-muted-foreground">
           {optionalHostedGoogleRedirect
             ? <>Finish signing in in the Antigravity browser window, then return here. If your browser is on another machine and the <code className="font-mono">127.0.0.1</code> redirect page won’t load, copy the full URL from your address bar and paste it below.</>
             : isHostedAntigravityCodeCallback(safeAuthorizationUrl)
               ? <>After signing in to Antigravity, copy the authorization code shown on the page and paste it below.</>
               : <>After signing in to Antigravity, copy the authorization code or full callback URL from your browser and paste it below.</>}
-        </p>
-        <OnboardingCardField
-          label={isHostedAntigravityCodeCallback(safeAuthorizationUrl) ? "Antigravity authorization code" : "Antigravity authorization code or callback URL"}
-          placeholder={isHostedAntigravityCodeCallback(safeAuthorizationUrl) ? "Paste authorization code here" : "Paste authorization code or callback URL here"}
-          className={cn(ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS)}
-          value={browserCode}
-          onChange={(value) => {
-            setSubmitError(null);
-            setBrowserCode(value);
-          }}
-          onPaste={pasteBrowserCode}
-          onSubmit={() => void submitBrowserCode()}
-          disabled={submitting}
-        />
-        <Button type="button" disabled={!browserCode.trim() || submitting} onClick={() => void submitBrowserCode()}>
-          {isHostedAntigravityCodeCallback(safeAuthorizationUrl) ? "Submit code" : "Submit redirect URL"}
-        </Button>
+        </p>}
+        <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
+          <OnboardingCardField
+            label={isHostedAntigravityCodeCallback(safeAuthorizationUrl) ? "Antigravity authorization code" : "Antigravity authorization code or callback URL"}
+            placeholder={isHostedAntigravityCodeCallback(safeAuthorizationUrl) ? "Paste authorization code here" : "Paste authorization code or callback URL here"}
+            className={cn(ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS)}
+            value={browserCode}
+            onChange={(value) => {
+              setSubmitError(null);
+              setBrowserCode(value);
+            }}
+            onPaste={pasteBrowserCode}
+            onSubmit={() => void submitBrowserCode()}
+            disabled={submitting}
+          />
+          <Button type="button" disabled={!browserCode.trim() || submitting} onClick={() => void submitBrowserCode()}>
+            Submit
+          </Button>
+        </div>
         {submitError && <p role="alert" className="px-2 text-xs text-destructive">{submitError}</p>}
-      </div> : adapterType === "antigravity_runtime" ? <p>Finish signing in in the Antigravity browser window, then return here.</p> : <OnboardingLoginCodeRow code={login?.code ?? ""} />}
+      </div> : adapterType === "antigravity_runtime" ? <p>Finish signing in in the Antigravity browser window, then return here.</p>
+        : adapterType === "grok_local" && !login?.code ? <p>Finish signing in in the browser window, then return here. Grok signs in through Cursor, so the page may say Cursor.</p>
+        : <OnboardingLoginCodeRow code={login?.code ?? ""} />}
     </ProviderSubscriptionCard>}
-    {!browserLogin && (!ready || showCommand) && !needsRetry && <>
-      <p>Run this in a terminal on that machine and finish signing in in your browser. We’ll check automatically when you return.</p>
-      {command && <div className="flex min-w-0 max-w-full items-start gap-2 rounded-md border bg-muted p-3 text-foreground">
-        <pre className={cn("min-w-0 flex-1 whitespace-pre-wrap break-all font-mono text-xs", ANALYTICS_NO_CAPTURE_CLASS)}><code>{command}</code></pre>
-        <LoginCardCopyButton value={command} label="Copy sign-in command" />
-      </div>}
-    </>}
     {login?.error && <p role="alert">{login.error}</p>}
-    {showInlineRetry && <button type="button" className="underline underline-offset-4" onClick={login!.retry}>{isolated ? "Start sign-in again" : "Check again"}</button>}
+    {showInlineRetry && <button type="button" className="underline underline-offset-4" onClick={login!.retry}>{isolated ? "Restart sign-in" : "Check again"}</button>}
   </div>;
 }

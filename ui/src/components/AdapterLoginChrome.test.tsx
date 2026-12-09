@@ -222,6 +222,15 @@ describe("the connect step's cards", () => {
     expect(plain!.hasAttribute("aria-describedby")).toBe(false);
   });
 
+  it.each([false, true])("shares the dialog sizing rule across card layouts (loading=%s)", (loading) => {
+    render(<>
+      <OnboardingLoginCard instruction="Enter API key" loading={loading}><input /></OnboardingLoginCard>
+      <OnboardingLoginCard instruction="Sign in" revealTogether loading={loading}><button>Sign in</button></OnboardingLoginCard>
+    </>);
+    expect(Array.from(container.children).every(card => card.matches("[data-login-card]"))).toBe(true);
+    expect(container.children).toHaveLength(2);
+  });
+
   it("holds one height across the card's waiting and ready states", () => {
     // The card opens on a spinner and then fills. Both states share a floor, so
     // the footer below is pushed down once for one event rather than twice —
@@ -370,9 +379,17 @@ describe("session replay", () => {
     expect(isBlockedFromReplay("MNPL-48WQD", document.body)).toBe(true);
   });
 
-  it("blocks the terminal sign-in command", async () => {
-    await render(<LocalProviderLoginInstructions adapterType="grok_local" login={{ ...login, command: "grok login --token-hint vexmoor-9182" }} />);
-    expect(isBlockedFromReplay("grok login --token-hint vexmoor-9182", document.body)).toBe(true);
+  it("shows Grok's Cursor-hosted sign-in as a browser link with no terminal command", async () => {
+    const url = "https://cursor.com/api/auth/login?redirect_uri=%2FloginDeepControl";
+    const container = await render(<LocalProviderLoginInstructions adapterType="grok_local" login={{ ...login, authorizationUrl: url }} />);
+    expect(container.querySelector(`a[href="${url}"]`)?.textContent).toBe("Sign in to Grok");
+    expect(container.textContent).toContain("Finish signing in in the browser window, then return here.");
+    expect(container.textContent).not.toMatch(/terminal|grok login/);
+  });
+
+  it("blocks Grok's displayed device code", async () => {
+    await render(<LocalProviderLoginInstructions adapterType="grok_local" login={{ ...login, authorizationUrl: "https://accounts.x.ai/oauth2/device?user_code=VXMR-9182", code: "VXMR-9182" }} />);
+    expect(isBlockedFromReplay("VXMR-9182", document.body)).toBe(true);
   });
 
   it("masks the signed-in account label", async () => {
@@ -411,7 +428,7 @@ describe("session replay", () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "http://127.0.0.1:41234/?state=bad&code=abc");
       input!.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit redirect URL") as HTMLButtonElement;
+    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit") as HTMLButtonElement;
     await act(async () => { submitButton.click(); });
     await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toContain("does not match"));
     expect(submitCode).toHaveBeenCalledWith("http://127.0.0.1:41234/?state=bad&code=abc");
@@ -423,13 +440,13 @@ describe("session replay", () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(retryInput, "http://127.0.0.1:41234/?state=good&code=xyz");
       retryInput!.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    const retrySubmit = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit redirect URL") as HTMLButtonElement;
+    const retrySubmit = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit") as HTMLButtonElement;
     await act(async () => { retrySubmit.click(); });
     await vi.waitFor(() => expect(container.textContent).toContain("Finishing sign-in"));
     expect(submitCode).toHaveBeenCalledWith("http://127.0.0.1:41234/?state=good&code=xyz");
   });
 
-  it("prompts for an authorization code with a Submit code button for antigravity.google/oauth-callback", async () => {
+  it("prompts for an authorization code with a Submit button for antigravity.google/oauth-callback", async () => {
     const submitCode = vi.fn().mockResolvedValueOnce(undefined);
     const container = await render(
       <LocalProviderLoginInstructions
@@ -450,7 +467,7 @@ describe("session replay", () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "4/0code-value");
       input!.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit code") as HTMLButtonElement | undefined;
+    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit") as HTMLButtonElement | undefined;
     expect(submitButton).toBeDefined();
     await act(async () => { submitButton!.click(); });
     expect(submitCode).toHaveBeenCalledWith("4/0code-value");
@@ -511,19 +528,20 @@ describe("session replay", () => {
   it("hides the inline error retry link only when primaryHandlesRetry is enabled", async () => {
     const failedLogin = {
       ...login,
+      isolated: true,
       status: "expired" as const,
       error: "Google sign-in did not complete. Start sign-in again.",
     };
     const standalone = await render(
       <LocalProviderLoginInstructions adapterType="antigravity_runtime" hostedRedirect login={failedLogin} />,
     );
-    expect(standalone.textContent).toContain("Start sign-in again");
+    expect(standalone.textContent).toContain("Restart sign-in");
 
     const footerOwned = await render(
       <LocalProviderLoginInstructions adapterType="antigravity_runtime" hostedRedirect primaryHandlesRetry login={failedLogin} />,
     );
     expect(footerOwned.textContent).toContain("Google sign-in did not complete.");
-    expect(Array.from(footerOwned.querySelectorAll("button")).find(b => b.textContent === "Start sign-in again")).toBeUndefined();
+    expect(Array.from(footerOwned.querySelectorAll("button")).find(b => b.textContent === "Restart sign-in")).toBeUndefined();
   });
 
   it("maps local/hosted sign-in state to the expected primary footer CTA", () => {

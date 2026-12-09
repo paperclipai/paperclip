@@ -86,13 +86,17 @@ export type PausedAgentBanner =
  */
 export function derivePausedAgentBanner(agents: Agent[] | undefined): PausedAgentBanner {
   if (!agents || agents.length === 0) return null;
-  const importedPaused = agents.filter(
+  const liveAgents = agents.filter(
+    (agent) => agent.status !== "terminated" && agent.pauseReason !== "setup",
+  );
+  if (liveAgents.length === 0) return null;
+  const importedPaused = liveAgents.filter(
     (agent) => agent.status === "paused" && agent.pauseReason === "import",
   );
   if (importedPaused.length > 0) {
     return { kind: "imported", pausedImportedAgentIds: importedPaused.map((agent) => agent.id) };
   }
-  if (agents.every((agent) => agent.status === "paused")) return { kind: "all-paused" };
+  if (liveAgents.every((agent) => agent.status === "paused")) return { kind: "all-paused" };
   return null;
 }
 
@@ -328,9 +332,12 @@ export function Dashboard() {
   }
 
   // Same rule as the auto-offer above: a list still being refreshed may be the
-  // empty one cached before the first hire, and the banner's "Create one here"
-  // opens the same agent step the offer does.
-  const hasNoAgents = agents !== undefined && !agentsRefreshing && agents.length === 0;
+  // empty one cached before the first hire, and an unfinished onboarding setup
+  // draft (`pauseReason: "setup"`) is not a real hired agent.
+  const hasNoAgents =
+    agents !== undefined &&
+    !agentsRefreshing &&
+    agents.every((agent) => agent.status === "terminated" || agent.pauseReason === "setup");
   const pausedBanner = derivePausedAgentBanner(agents);
   const pausedImportedCount =
     pausedBanner?.kind === "imported" ? pausedBanner.pausedImportedAgentIds.length : 0;
