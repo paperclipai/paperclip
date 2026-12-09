@@ -1704,8 +1704,6 @@ function AccountIssueDocumentsSection({
         setPanelEditingDocumentId(candidate.id);
         return true;
       }
-      // A list request started before this read could finish later with an older body.
-      // Cancel it first so the opened document stays the cached row.
       void queryClient.cancelQueries({ queryKey: documentSubject.documentsQueryKey, exact: true });
       syncDocumentCaches(candidate);
       beginEdit(candidate.key, candidate);
