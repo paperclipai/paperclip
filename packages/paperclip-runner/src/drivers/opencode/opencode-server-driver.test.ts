@@ -394,7 +394,9 @@ describe("OpenCodeServerDriver", () => {
     await rm(join(data, "fake-session.json"));
     expect(await recover()).toMatchObject({ recovered: false });
     await rm(dirname(data), { recursive: true });
-    expect(await recover()).toMatchObject({ recovered: false });
+    const missingRecovery = await recover();
+    expect(missingRecovery).toMatchObject({ recovered: false });
+    expect(missingRecovery.cause).toBeInstanceOf(Error);
 
     await symlink(harnessStateDirectory, join(root, "linked"));
     for (const [value, message] of [[join(root, "linked"), "physical path"], ["state", "absolute normalized"], [root, "overlap"]]) {
