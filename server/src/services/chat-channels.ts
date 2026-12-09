@@ -18,7 +18,7 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { notifyChatConnectionHealth } from "./chat-channels/connection-health-notifications.js";
 import { credentialFingerprint } from "./chat-channels/credential-fingerprint.js";
 import { createChatSdkMessageReceiver } from "./chat-channels/runtime/sdk-messages.js";
-import { admitDiscordSdkMessage } from "./chat-channels/discord/messages.js";
+import { admitDiscordSdkMessage, stripDiscordTitleMentions } from "./chat-channels/discord/messages.js";
 import { resolveInboundConversationBinding } from "./chat-channels/inbound/conversation-binding.js";
 import { githubResponseCommentService } from "./chat-github-response-comments.js";
 import { createSpekoChannelService, authorizeSpekoPublicVoiceTask, replaceSpekoChannelRuntime, SPEKO_CONVERSATION_IS_LINEAR } from "./chat-channels/speko/runtime.js";
@@ -464,8 +464,8 @@ export interface ChatChannelServiceOptions {
   storage?: StorageService;
 }
 
-function safeTitle(text: string, fallback: string): string {
-  const line = stripSlackTitleMentions(text)
+function safeTitle(text: string, fallback: string, provider: string): string {
+  const line = stripSlackTitleMentions(provider === "discord" ? stripDiscordTitleMentions(text) : text)
     .replace(/@[\w.-]+(?:\[bot\])?/gi, "")
     .trim()
     .split(/\r?\n/)[0];
@@ -2209,6 +2209,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               title: safeTitle(
                 githubInboundTaskTitle(message.text, githubAutomatic, githubIssue),
                 `${PROVIDER_LABELS[taskEndpoint.provider]} conversation`,
+                taskEndpoint.provider,
               ),
               description: `Started from ${PROVIDER_LABELS[taskEndpoint.provider]}: ${resource.label}`,
               status: "todo",
