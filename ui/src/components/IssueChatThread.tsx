@@ -4788,6 +4788,7 @@ const IssueChatComposer = forwardRef<
       (draftKey && (loadDraftIfAvailable(draftKey) !== "" || loadDraftAttachments(draftKey).length || loadDraftSubmission(draftKey)))),
     changeBody, true,
   );
+  const refreshReplySuggestionDraft = replySuggestionReads ? suggestion.refreshDraft : undefined;
 
   function setComposerAttachments(
     update:
@@ -4995,8 +4996,9 @@ const IssueChatComposer = forwardRef<
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = setTimeout(() => {
       if (retiredDraftKeyRef.current !== draftKey) saveDraft(draftKey, body);
+      if (!body) refreshReplySuggestionDraft?.();
     }, DRAFT_DEBOUNCE_MS);
-  }, [body, draftKey, submitting]);
+  }, [body, draftKey, submitting, refreshReplySuggestionDraft]);
 
   useEffect(() => {
     return () => {
