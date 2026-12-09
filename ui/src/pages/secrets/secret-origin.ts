@@ -1,5 +1,5 @@
 import type { LucideIcon } from "lucide-react";
-import { Activity, Bot, MessageSquare, Plug, Repeat } from "lucide-react";
+import { Activity, Bot, KeyRound, MessageSquare, Plug, Repeat } from "lucide-react";
 
 /**
  * Where a secret came from, inferred from the naming conventions of the
@@ -10,7 +10,7 @@ import { Activity, Bot, MessageSquare, Plug, Repeat } from "lucide-react";
  * (`agent-observability.*`). Secrets do not record their origin yet, so this
  * is a presentation-only grouping: it never gates an action.
  */
-export type SecretOrigin = "team" | "connections" | "chat" | "models" | "routines" | "observability";
+export type SecretOrigin = "team" | "connections" | "oauth" | "chat" | "models" | "routines" | "observability";
 
 export interface SecretOriginGroup {
   id: Exclude<SecretOrigin, "team">;
@@ -22,6 +22,7 @@ export interface SecretOriginGroup {
 export const SECRET_ORIGIN_GROUPS: SecretOriginGroup[] = [
   { id: "models", label: "Model sign-ins", detail: "Accounts and keys for the models your agents run on", icon: Bot },
   { id: "connections", label: "Connections", detail: "Tokens for the apps you connected", icon: Plug },
+  { id: "oauth", label: "OAuth sign-ins", detail: "Tokens for the APIs you signed in to", icon: KeyRound },
   { id: "chat", label: "Chat channels", detail: "Credentials for chat apps your agents answer in", icon: MessageSquare },
   { id: "routines", label: "Routine webhooks", detail: "Signing secrets for routine triggers", icon: Repeat },
   { id: "observability", label: "Agent observability", detail: "Headers for your trace exporter", icon: Activity },
@@ -31,9 +32,13 @@ const UUID = "[0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-
 const MODEL_KEY = new RegExp(`^ai[-_]${UUID}$`, "i");
 const ROUTINE_NAME = new RegExp(`^routine-${UUID}-[0-9a-f]+$`, "i");
 
-export function classifySecretOrigin(input: { key: string; name: string }): SecretOrigin {
+export function classifySecretOrigin(
+  input: { key: string; name: string; providerMetadata?: Record<string, unknown> | null },
+): SecretOrigin {
+  if (input.providerMetadata?.oauthSecret === true) return "oauth";
   const key = input.key.toLowerCase();
   const name = input.name.toLowerCase();
+  if (key.startsWith("oauth_secret.")) return "oauth";
   if (key.startsWith("tool_app.") || key.startsWith("tool_oauth.") || key.startsWith("slack_manager.")) return "connections";
   if (MODEL_KEY.test(key) || MODEL_KEY.test(name)) return "models";
   if (name.startsWith("chat.") || key.startsWith("chat_") || key.startsWith("chat.")) return "chat";
@@ -69,6 +74,6 @@ export function managedSecretLabel(input: { key: string; name: string }, origin:
   if (origin === "routines") return "Routine webhook secret";
   if (origin === "observability") return "Trace exporter headers";
   if (origin === "models" && MODEL_KEY.test(name)) return "Model provider key";
-  if (origin === "connections") return name.replace(/\s+[0-9a-f]{8}$/i, "");
+  if (origin === "connections" || origin === "oauth") return name.replace(/\s+[0-9a-f]{8}$/i, "");
   return name;
 }

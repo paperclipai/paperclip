@@ -19,6 +19,8 @@ import {
 import { validate } from "../middleware/validate.js";
 import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getAccessibleResource } from "./authz.js";
 import { logActivity, secretService } from "../services/index.js";
+import { secretOAuthService } from "../services/secret-oauth.js";
+import { guardOAuthSecretMarker, isOAuthSecretRow } from "../services/secret-oauth-hook.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
 import { forbidden, notFound, unauthorized, unprocessable } from "../errors.js";
@@ -913,7 +915,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
         description: req.body.description,
         externalRef: req.body.externalRef,
         providerVersionRef: req.body.providerVersionRef,
-        providerMetadata: req.body.providerMetadata,
+        providerMetadata: guardOAuthSecretMarker(null, req.body.providerMetadata),
       },
       { userId: req.actor.userId ?? "board", agentId: null },
     );
@@ -1017,6 +1019,11 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       res.status(404).json({ error: "Secret not found" });
       return;
     }
+    if (isOAuthSecretRow(existing)) {
+      throw unprocessable("Paperclip sets the value of an OAuth secret. Sign in again or refresh it instead.", {
+        code: "oauth_secret_value_managed",
+      });
+    }
 
     const rotated = await svc.rotate(
       id,
@@ -1065,7 +1072,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       providerConfigId: req.body.providerConfigId,
       description: req.body.description,
       externalRef: req.body.externalRef,
-      providerMetadata: req.body.providerMetadata,
+      providerMetadata: guardOAuthSecretMarker(existing, req.body.providerMetadata),
     });
 
     if (!updated) {
@@ -1181,6 +1188,17 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       entityId: removed.id,
       details: { name: removed.name, removedRuntimeBindings: removed.removedRuntimeBindings },
     });
+    for (const companion of await secretOAuthService(db).removeCompanionSecrets(removed.oauthCompanionSecretIds)) {
+      await logActivity(db, {
+        companyId: companion.companyId,
+        actorType: "user",
+        actorId: req.actor.userId ?? "board",
+        action: "secret.deleted",
+        entityType: "secret",
+        entityId: companion.id,
+        details: { name: companion.name, oauthSecretId: removed.id },
+      });
+    }
 
     res.json({ ok: true });
   });

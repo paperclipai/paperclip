@@ -2,6 +2,9 @@ import type {
   CompanySecret,
   CompanySecretUsageBinding,
   CompanySecretProviderConfig,
+  CreateOAuthSecret,
+  OAuthSecretGrant,
+  UpdateOAuthSecret,
   SecretProviderConfigDiscoveryPreviewResult,
   RemoteSecretImportPreviewResult,
   RemoteSecretImportResult,
@@ -175,6 +178,15 @@ export const secretsApi = {
     api.post<CompanySecretProviderConfig>(`/secret-provider-configs/${id}/default`, {}),
   checkProviderConfigHealth: (id: string) =>
     api.post<SecretProviderConfigHealthResponse>(`/secret-provider-configs/${id}/health`, {}),
+  listOAuth: (companyId: string) =>
+    api.get<{ redirectUri: string; grants: OAuthSecretGrant[] }>(`/companies/${companyId}/secrets/oauth`),
+  createOAuth: (companyId: string, data: CreateOAuthSecret) =>
+    api.post<{ secret: CompanySecret; grant: OAuthSecretGrant }>(`/companies/${companyId}/secrets/oauth`, data),
+  authorizeOAuth: (id: string) =>
+    api.post<{ authorizationUrl: string; redirectUri: string }>(`/secrets/${id}/oauth/authorize`, {}),
+  refreshOAuth: (id: string) => api.post<OAuthSecretGrant>(`/secrets/${id}/oauth/refresh`, {}),
+  updateOAuth: (id: string, data: UpdateOAuthSecret) =>
+    api.patch<OAuthSecretGrant>(`/secrets/${id}/oauth`, data),
   create: (companyId: string, data: CreateSecretInput) =>
     api.post<CompanySecret>(`/companies/${companyId}/secrets`, data),
   update: (id: string, data: UpdateSecretInput) =>

@@ -103,6 +103,7 @@ const apiPrefixes: Record<string, string> = {
   "routines.ts": "/api",
   "routine-suggestions.ts": "/api",
   "secrets.ts": "/api",
+  "secret-oauth.ts": "/api",
   "sidebar-badges.ts": "/api",
   "sidebar-preferences.ts": "/api",
   "recent-tasks.ts": "/api",

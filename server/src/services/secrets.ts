@@ -16,6 +16,7 @@ import {
   projects,
   routines,
   secretAccessEvents,
+  secretOauthGrants,
   toolConnections,
   userSecretDeclarations,
   userSecretDefinitions,
@@ -54,6 +55,8 @@ import {
   updateSecretProviderConfigSchema,
 } from "@paperclipai/shared";
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
+import { ensureFreshOAuthSecret, isOAuthSecretRow } from "./secret-oauth-hook.js";
+import { oauthSecretFreshEnvironment } from "./secret-fresh-capability.js";
 import { logger } from "../middleware/logger.js";
 import {
   checkSecretProviders,
@@ -757,6 +760,7 @@ function missingRuntimeConsumerType(consumerType: SecretAccessConsumerType): Sec
 type RuntimeSecretResolution = {
   value: string;
   manifestEntry: RuntimeSecretManifestEntry;
+  oauthSecret?: boolean;
 };
 
 type SecretResolutionErrorCode =
@@ -1261,6 +1265,23 @@ export function secretService(db: Db | DbTransaction) {
     });
   }
 
+  async function assertOAuthSecretsBoundAtLatest(
+    refs: Array<{ secretId: string; versionSelector?: SecretVersionSelector }>,
+    executor: SecretBindingDb = db,
+  ) {
+    const pinned = [...new Set(refs.filter((ref) => (ref.versionSelector ?? "latest") !== "latest").map((ref) => ref.secretId))];
+    if (pinned.length === 0) return;
+    const rows = await executor
+      .select({ providerMetadata: companySecrets.providerMetadata })
+      .from(companySecrets)
+      .where(inArray(companySecrets.id, pinned));
+    if (rows.some(isOAuthSecretRow)) {
+      throw unprocessable("An OAuth secret can only be bound at its latest version", {
+        code: "oauth_secret_version_pinned",
+      });
+    }
+  }
+
   async function assertSecretInCompany(
     companyId: string,
     secretId: string,
@@ -1435,7 +1456,7 @@ export function secretService(db: Db | DbTransaction) {
   ): Promise<RuntimeSecretResolution> {
     const bindingContext = options?.bindingContext;
     const accessContext = options?.accessContext ?? bindingContext;
-    const secret = preloaded && preloaded.secret.id === secretId ? preloaded.secret : await getById(secretId);
+    let secret = preloaded && preloaded.secret.id === secretId ? preloaded.secret : await getById(secretId);
     if (!secret) throw notFound("Secret not found");
     if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
     const instanceOwned = secret.scope === "instance" && options?.instanceOwner &&
@@ -1446,7 +1467,7 @@ export function secretService(db: Db | DbTransaction) {
         code: "secret_scope_invalid",
       });
     }
-    const resolvedVersion = version === "latest" ? secret.latestVersion : version;
+    let resolvedVersion = version === "latest" ? secret.latestVersion : version;
     const providerId = secret.provider as SecretProvider;
     const configPath = accessContext?.configPath ?? null;
     try {
@@ -1460,6 +1481,16 @@ export function secretService(db: Db | DbTransaction) {
         throw forbidden("System-owned secrets require their server-only consumer", { code: "secret_system_only" });
       }
       const binding = await assertBindingContext(companyId, secret.id, bindingContext);
+      if (!systemPurpose && isOAuthSecretRow(secret)) {
+        if (version !== "latest") {
+          throw unprocessable("An OAuth secret can only be read at its latest version", {
+            code: "oauth_secret_version_pinned",
+          });
+        }
+        preloaded = await ensureFreshOAuthSecret(secret, { refresh: !readOnlyEnvironmentInspection });
+        secret = preloaded.secret;
+        resolvedVersion = secret.latestVersion;
+      }
       const versionRow = preloaded?.secret === secret && preloaded.version?.version === resolvedVersion
         ? preloaded.version : await getSecretVersion(secret.id, resolvedVersion);
       if (!versionRow) throw new HttpError(404, "Secret version not found", { code: "version_missing" });
@@ -1510,6 +1541,7 @@ export function secretService(db: Db | DbTransaction) {
       ]);
       return {
         value,
+        oauthSecret: isOAuthSecretRow(secret),
         manifestEntry: {
           configPath: configPath ?? "",
           envKey: configPath?.startsWith("env.") ? configPath.slice("env.".length) : null,
@@ -2769,6 +2801,9 @@ export function secretService(db: Db | DbTransaction) {
         throw conflict(`Secret key already exists: ${nextKey}`);
       }
     }
+    if (patch.status && patch.status !== "active" && patch.status !== secret.status) {
+      await assertNoOAuthSecretSignsInWith(secret.id, "disabling");
+    }
     const deleting = patch.status === "deleted";
     if (deleting && secret.managedMode === "paperclip_managed") {
       throw unprocessable("Managed secrets must be deleted through DELETE /secrets/:id");
@@ -3494,7 +3529,13 @@ export function secretService(db: Db | DbTransaction) {
       if (options.protectConnectionSignIn) {
         await assertNoConnectionSignsInWith(preCheckSecret.companyId, { secretId }, "deleting");
       }
-      return removeSecretUnlocked(preCheckSecret, options);
+      const [oauthGrant] = await db
+        .select({ clientSecretSecretId: secretOauthGrants.clientSecretSecretId, refreshTokenSecretId: secretOauthGrants.refreshTokenSecretId })
+        .from(secretOauthGrants).where(eq(secretOauthGrants.secretId, secretId)).limit(1);
+      const oauthCompanionSecretIds = [oauthGrant?.clientSecretSecretId, oauthGrant?.refreshTokenSecretId]
+        .filter((id): id is string => Boolean(id));
+      const removed = await removeSecretUnlocked(preCheckSecret, options);
+      return removed ? { ...removed, oauthCompanionSecretIds } : null;
     });
   }
 
@@ -3607,11 +3648,30 @@ export function secretService(db: Db | DbTransaction) {
     }));
   }
 
+  async function assertNoOAuthSecretSignsInWith(secretId: string, change: "deleting" | "disabling") {
+    const [owner] = await db
+      .select({ name: companySecrets.name })
+      .from(secretOauthGrants)
+      .innerJoin(companySecrets, eq(companySecrets.id, secretOauthGrants.secretId))
+      .where(and(
+        or(eq(secretOauthGrants.clientSecretSecretId, secretId), eq(secretOauthGrants.refreshTokenSecretId, secretId)),
+        ne(companySecrets.status, "deleted"),
+      ))
+      .limit(1);
+    if (owner) {
+      throw conflict(
+        `This secret is the saved sign-in for "${owner.name}". Delete that OAuth secret instead of ${change} this one.`,
+        { code: "secret_used_by_oauth_secret" },
+      );
+    }
+  }
+
   async function assertNoConnectionSignsInWith(
     companyId: string,
     target: { definitionId: string } | { secretId: string },
     change: "deleting" | "disabling",
   ) {
+    if ("secretId" in target) await assertNoOAuthSecretSignsInWith(target.secretId, change);
     const values = await db
       .select({ id: companySecrets.id })
       .from(companySecrets)
@@ -4972,6 +5032,7 @@ export function secretService(db: Db | DbTransaction) {
       projectionAllowlistKey?: string | null;
     }) => {
       await assertSecretInCompany(input.companyId, input.secretId);
+      await assertOAuthSecretsBoundAtLatest([input]);
       assertSecretBindingConfigPath(input);
       assertClass3StaticLeaseAllowed({
         targetType: input.targetType,
@@ -5055,6 +5116,7 @@ export function secretService(db: Db | DbTransaction) {
       }
 
       const pathPrefixes = [...new Set(normalizedRefs.map((ref) => ref.configPath.split(".")[0]))];
+      await assertOAuthSecretsBoundAtLatest(normalizedRefs);
 
       await db.transaction(async (tx) => {
         await lockCompanySecretsForBindings(tx, companyId, normalizedRefs);
@@ -5181,6 +5243,8 @@ export function secretService(db: Db | DbTransaction) {
           projectionAllowlistKey,
         });
       }
+
+      await assertOAuthSecretsBoundAtLatest(normalizedRefs, readDb);
 
       const writeBindings = async (executor: SecretBindingDb) => {
         await executor
@@ -5339,6 +5403,8 @@ export function secretService(db: Db | DbTransaction) {
           projectionAllowlistKey: binding.projectionAllowlistKey,
         });
       }
+
+      await assertOAuthSecretsBoundAtLatest(refs, bindingDb);
 
       const writeBindings = async (targetDb: SecretBindingDb) => {
         await lockCompanySecretsForBindings(targetDb, companyId, refs);
@@ -5915,6 +5981,20 @@ export function secretService(db: Db | DbTransaction) {
               env[key] = secretResolution.value;
               manifest.push(secretResolution.manifestEntry);
               secretKeys.add(key);
+              if (secretResolution.oauthSecret && !ownerScoped && context?.consumerType === "agent" && context.heartbeatRunId) {
+                const fresh = oauthSecretFreshEnvironment({
+                  companyId,
+                  agentId: context.consumerId,
+                  runId: context.heartbeatRunId,
+                  secretId: binding.secretId,
+                  envKey: key,
+                });
+                if (fresh && !(fresh.url[0] in record) && !(fresh.token[0] in record)) {
+                  env[fresh.url[0]] = fresh.url[1];
+                  env[fresh.token[0]] = fresh.token[1];
+                  secretKeys.add(fresh.token[0]);
+                }
+              }
             } else {
               if (opts?.skipUserSecrets) continue;
               const secretResolution = await secretService(db).resolveUserSecretValue(

@@ -53,6 +53,29 @@ export type EnvBinding = string | EnvPlainBinding | EnvSecretRefBinding | EnvUse
 
 export type AgentEnvConfig = Record<string, EnvBinding>;
 
+export type OAuthSecretStatus = "pending" | "connected" | "needs_reauthorization";
+
+type OAuthSecretTokenEndpointAuthMethod = "none" | "client_secret_basic" | "client_secret_post";
+
+export interface OAuthSecretGrant {
+  id: string;
+  secretId: string;
+  authorizationUrl: string;
+  tokenUrl: string;
+  clientId: string;
+  hasClientSecret: boolean;
+  hasRefreshToken: boolean;
+  tokenEndpointAuthMethod: OAuthSecretTokenEndpointAuthMethod | null;
+  usePkce: boolean;
+  scopes: string[];
+  grantedScopes: string[] | null;
+  authorizationParams: Record<string, string> | null;
+  status: OAuthSecretStatus;
+  accessTokenExpiresAt: string | null;
+  lastRefreshedAt: string | null;
+  lastErrorCode: string | null;
+}
+
 export interface CompanySecret {
   id: string;
   companyId: string;

@@ -52,6 +52,12 @@ vi.mock("../services/index.js", () => ({
   logActivity: mockLogActivity,
 }));
 
+vi.mock("../services/secret-oauth.js", () => ({
+  secretOAuthService: () => ({
+    removeCompanionSecrets: async () => [],
+  }),
+}));
+
 vi.mock("../services/access.js", () => ({
   accessService: () => mockAccessService,
 }));

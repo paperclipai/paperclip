@@ -224,7 +224,9 @@ export function EnvironmentVariableRow({
   const healthId = `${row.id}-health`;
   const isDirty = dirtyFields.name || dirtyFields.value;
 
-  const versions = boundSecret ? Math.max(0, boundSecret.latestVersion) : 0;
+  const versions = boundSecret && boundSecret.providerMetadata?.oauthSecret !== true
+    ? Math.max(0, boundSecret.latestVersion)
+    : 0;
   const versionTagLabel = row.version === "latest" ? "latest" : `v${row.version}`;
   const versionPinned = row.version !== "latest";
 

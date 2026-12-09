@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { companySecrets } from "@paperclipai/db";
 import { CLASS3_STATIC_LEASE_ALLOWLIST } from "@paperclipai/shared";
 import { unprocessable } from "../../../errors.js";
+import { isOAuthSecretRow } from "../../secret-oauth-hook.js";
 
 function assertClass3ToolCredentialRefAllowed(ref: {
   configPath?: string | null;
@@ -48,6 +49,8 @@ export function createConnectionCredentialValidation(db: Db) {
       configPath?: string | null;
       projectionClass?: string | null;
       projectionAllowlistKey?: string | null;
+      version?: number | "latest" | null;
+      versionSelector?: number | "latest" | null;
     }>,
   ) {
     if (refs.length === 0) return;
@@ -57,7 +60,7 @@ export function createConnectionCredentialValidation(db: Db) {
     const secretIds = [...new Set(refs.map((ref) => ref.secretId))];
     for (const secretId of secretIds) {
       const [secret] = await db
-        .select({ id: companySecrets.id })
+        .select({ id: companySecrets.id, providerMetadata: companySecrets.providerMetadata })
         .from(companySecrets)
         .where(
           and(
@@ -69,6 +72,13 @@ export function createConnectionCredentialValidation(db: Db) {
         throw unprocessable(
           "Tool connection credential secrets must belong to the same company",
         );
+      const pinned = refs.some((ref) =>
+        ref.secretId === secretId && [ref.version, ref.versionSelector].some((version) => (version ?? "latest") !== "latest"));
+      if (pinned && isOAuthSecretRow(secret)) {
+        throw unprocessable("An OAuth secret can only be bound at its latest version", {
+          code: "oauth_secret_version_pinned",
+        });
+      }
     }
   }
   return assertSecretRefs;
