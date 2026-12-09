@@ -170,7 +170,7 @@ test.describe("Onboarding wizard", () => {
   });
 
   test("the mark and labels keep their size as a single model source collapses", async ({ page }) => {
-    await page.route("**/api/adapters", async (route) => {
+    await page.route("**/api/adapters*", async (route) => {
       const response = await route.fetch();
       const adapters = await response.json();
       await route.fulfill({ response, json: adapters.map((adapter: { type: string }) =>

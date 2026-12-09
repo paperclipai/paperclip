@@ -2525,7 +2525,14 @@ function OnboardingWizardInner({
     const savedConfig = savedAgent?.companyId === createdCompanyId
       && agentHarnessType(savedAgent.adapterType, savedAgent.adapterConfig) === agentHarnessType(adapterType)
       ? savedAgent.adapterConfig : {};
-    const antigravityModel = isAntigravity ? (model.trim() || antigravityCandidate?.model || "") : "";
+    const antigravityModel = isAntigravity
+      ? (model.trim()
+        || antigravityCandidate?.model
+        || (credentialMode === "api"
+          ? (localLoginHealth.data?.onboardingModels?.antigravity_runtime?.[0]
+            ?? ANTIGRAVITY_GENERATED_MODEL_CATALOG.apiKey.defaultModelId)
+          : ""))
+      : "";
     const builtConfig: Record<string, unknown> = isAntigravity
       ? {
           provider: "acpx",
@@ -3066,7 +3073,7 @@ function OnboardingWizardInner({
         // stored login, would lock out a customer who has since fixed the
         // problem or signed in.
         const cachedUsable =
-          credentialMode !== "subscription" && !needsClaudeSetupQualification({ adapterType, runner, savedAgentId: createdAgentId, environment: resolvedLoginEnvironment }) && adapterEnvResult &&
+          credentialMode !== "subscription" && (!isAntigravity || Boolean(hireAdapterConfig.model)) && !needsClaudeSetupQualification({ adapterType, runner, savedAgentId: createdAgentId, environment: resolvedLoginEnvironment }) && adapterEnvResult &&
           adapterEnvResultAppliedStoredLoginRef.current === shouldApplyStoredClaudeLogin &&
           !blocksAgentCreate(adapterEnvResult)
             ? adapterEnvResult

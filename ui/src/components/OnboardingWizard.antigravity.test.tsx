@@ -86,6 +86,7 @@ function createFetchMock(options: {
   includeAntigravity?: boolean;
   connections?: Array<Record<string, unknown>>;
   discoveredModels?: Array<{ id: string; label: string }>;
+  failFirstHire?: boolean;
 } = {}) {
   const calls: RecordedCall[] = [];
   const includeAntigravity = options.includeAntigravity ?? true;
@@ -93,6 +94,7 @@ function createFetchMock(options: {
   const discoveredModels = options.discoveredModels ?? [
     { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)" },
   ];
+  let hireAttempts = 0;
 
   const fetchMock = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, "http://localhost");
@@ -114,6 +116,10 @@ function createFetchMock(options: {
       return json({ ok: true });
     }
     if (url.pathname.endsWith("/agent-hires") && method === "POST") {
+      hireAttempts += 1;
+      if (options.failFirstHire && hireAttempts === 1) {
+        return json({ error: "Temporary hire failure" }, 500);
+      }
       return json({
         agent: {
           ...SETUP_AGENT,
@@ -248,6 +254,58 @@ describe("OnboardingWizard Antigravity integration", () => {
     });
     expect(hireCall.body?.adapterType).toBe("paperclip_runner");
     expect(hireCall.body?.adapterConfig).toMatchObject({
+      provider: "acpx",
+      acpxAgent: "antigravity",
+      model: ANTIGRAVITY_GENERATED_MODEL_CATALOG.apiKey.defaultModelId,
+    });
+  }, 20_000);
+
+  it("preserves the Antigravity model when retrying Connect after a failed API-key hire", async () => {
+    const { fetchMock, calls } = createFetchMock({ includeAntigravity: true, failFirstHire: true });
+    window.fetch = fetchMock;
+    mountWizard();
+
+    (await waitFor(() => button("Use API key instead"), "the API key link")).click();
+    (await waitFor(() => button("AntigravityAPI key"), "the Antigravity API key tile")).click();
+
+    const field = await waitFor(
+      () => document.querySelector<HTMLInputElement>('input[aria-label="API key"]'),
+      "the API key input",
+    );
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setValue.call(field, "AIzaSyTestRetryKey123456");
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+
+    const connectBtn = await waitFor(
+      () => {
+        const candidate = button("Connect");
+        return candidate && !candidate.disabled ? candidate : null;
+      },
+      "enabled Connect button",
+    );
+    connectBtn.click();
+
+    await waitFor(
+      () => calls.filter((c) => c.method === "POST" && c.pathname.endsWith("/agent-hires")).length >= 1,
+      "first failed hire call",
+    );
+    const retryBtn = await waitFor(
+      () => {
+        const candidate = button("Connect");
+        return candidate && !candidate.disabled ? candidate : null;
+      },
+      "re-enabled Connect button after failed hire",
+    );
+    retryBtn.click();
+
+    const hireCalls = await waitFor(
+      () => {
+        const list = calls.filter((c) => c.method === "POST" && c.pathname.endsWith("/agent-hires"));
+        return list.length >= 2 ? list : null;
+      },
+      "second hire call",
+    );
+    expect(hireCalls[1]?.body?.adapterConfig).toMatchObject({
       provider: "acpx",
       acpxAgent: "antigravity",
       model: ANTIGRAVITY_GENERATED_MODEL_CATALOG.apiKey.defaultModelId,
