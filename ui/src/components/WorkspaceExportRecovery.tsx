@@ -367,7 +367,7 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
     <ReportRecoveryControl owns={ownsRecoveryControl} onChange={onRecoveryControlChange} />
     <p role="status">{saved ? "Saved files recovered. Task recovery is still being checked."
       : userActionSaveRest === "sandbox_disk_full" && !waiting
-        ? "The sandbox disk was full when Paperclip saved the files. Free space, then use Retry to save them and finish the task."
+        ? "The sandbox disk filled up while Paperclip was saving the files. Use Retry to reclaim caches and save them without repeating the agent’s work."
       : userActionSaveRest === "git_operation_in_progress" && !waiting
         ? "A Git operation was still in progress when Paperclip saved the files. Finish or abort it, then use Retry to save them and finish the task."
       : failedReceipt ? "File recovery has not finished. The saved source remains protected."

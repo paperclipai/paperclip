@@ -16422,6 +16422,32 @@ describe("native session bounded recovery", () => {
     expect(state.execute).toHaveBeenCalledOnce();
     } finally { service.mockRestore(); }
   });
+
+  it("persists closed-enum pluginTaskError metadata on native session failures without replacing saved run results", async () => {
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const expectedPluginTaskError = { operation: "submit", rpcErrorCode: "timeout", errorCode: "runner_revision_mismatch" } as const;
+    const failure = Object.assign(
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+      { pluginTaskError: { ...expectedPluginTaskError, rawWorkerDetail: "secret-should-not-leak" } },
+    );
+    state.execute.mockReset().mockRejectedValueOnce(failure);
+    state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+    const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({ update: vi.fn(async () => null) } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+    try {
+      await expect(executePaperclipNativeSession({ db: leaseDb(execution, {}, {}, updates), execution, runnerInstanceId: "runner" })).rejects.toBe(failure);
+      const failureDetail = updates.find(update => update.table === nativeRunFinalizations && update.values.failureDetail)?.values.failureDetail;
+      expect(failureDetail).toMatchObject({ pluginTaskError: expectedPluginTaskError });
+      expect(JSON.stringify(failureDetail)).not.toContain("secret-should-not-leak");
+      const resultJson = updates.find(update => update.table === heartbeatRuns && update.values.error)?.values.resultJson as SQL;
+      const query = new PgDialect().sqlToQuery(resultJson);
+      expect(query.sql).toContain('coalesce("heartbeat_runs"."result_json",');
+      expect(query.sql).toContain("- 'pluginTaskError'");
+      expect(JSON.parse(String(query.params[0]))).toEqual({ pluginTaskError: expectedPluginTaskError });
+      expect(state.upsertRecoveryAction).toHaveBeenCalledWith(expect.objectContaining({
+        evidence: expect.objectContaining({ pluginTaskError: expectedPluginTaskError }),
+      }));
+    } finally { service.mockRestore(); }
+  });
   it("blocks a denied Cursor task and gives recovery to the operator without another provider attempt", async () => {
     const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
     const failure = new NativePermissionDeclinedError();

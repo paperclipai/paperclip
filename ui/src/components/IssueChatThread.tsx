@@ -6162,6 +6162,7 @@ export function IssueChatThread({
 
   const {
     pending: submissionPending,
+    preparing: runnerPreparing,
     attemptId: submissionAttemptId,
     takingLonger: submissionTakingLonger,
     begin: beginSubmission,
@@ -6725,7 +6726,7 @@ export function IssueChatThread({
                     />
                   ))
                 )}
-                {!isRunning && !startupBlocked && issueAssigneeAgentId && (submissionPending || retryPreparing || interruption?.state === "working") ? (
+                {!isRunning && !startupBlocked && issueAssigneeAgentId && (runnerPreparing || retryPreparing) ? (
                   <TaskChatRunnerTurn items={[]} status="queued" startedAtMs={null}
                     agent={agentMap?.get(issueAssigneeAgentId)}
                     agentName={agentMap?.get(issueAssigneeAgentId)?.name}

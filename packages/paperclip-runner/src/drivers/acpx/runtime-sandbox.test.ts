@@ -70,9 +70,10 @@ describe("ACPX runtime sandbox", () => {
     const config = join(providerHome, agent === "claude" ? "settings.json" : "config.toml");
     const contents = agent === "claude" ? '{"permissions":{"ask":["Bash"]}}' : 'approval_policy = "never"';
     await writeFile(config, contents);
-    const environment = { HOME: home, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured", PATH: "/usr/bin:/bin" };
+    const environment = { HOME: home, XDG_CACHE_HOME: join(home, "custom-cache"), PAPERCLIP_RUNNER_HOME_MODE: "preconfigured", PATH: "/usr/bin:/bin" };
     for (let attempt = 0; attempt < 2; attempt++) {
       const sandbox = await prepareAcpxRuntimeSandbox({ binding: fixture.binding, agent, environment });
+      expect(sandbox.launchEnvironment.XDG_CACHE_HOME).toBe(environment.XDG_CACHE_HOME);
       expect(sandbox.homeDirectory).toBe(await realpath(home));
       expect(sandbox.agentHomeDirectory).toBe(await realpath(providerHome));
       expect(sandbox.launchEnvironment.PAPERCLIP_ACPX_ISOLATED_CONTEXT).toBeUndefined();

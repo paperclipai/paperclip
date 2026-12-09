@@ -397,26 +397,31 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   }
   const taskWorkspaceOwner = pluginTaskWorkspace ? { agentId: agent.id, environmentId: selectedEnvironmentForConfig.id,
     pluginKey: pluginConfig.pluginKey ?? null, driverKey: pluginConfig.driverKey ?? null } : null;
-  let detachedForeignAgentPluginWorkspace = false;
-  let detachedForeignAgentWorkspaceId: string | null = null;
+  const canReplaceTaskDirectory = issueRef && input.task.wasIssueAssignee && !issueRef.projectId && !issueRef.projectWorkspaceId
+    && !input.task.workspaceSelection && !input.task.freshWorkspace && !input.task.retryWorkspaceCandidate
+    && !restartRecovery && !portablePreparationLeaseId && !remoteAuthority;
+  let detachedWorkspaceId: string | null = null;
   for (const workspace of [existingExecutionWorkspace, reusableExistingExecutionWorkspace]) {
     const owner = parseObject(workspace?.metadata?.runnerTaskWorkspaceOwner);
     const hasOwner = Object.keys(owner).length > 0;
-    const foreignAgentSamePluginEnv = Boolean(
-      pluginTaskWorkspace && workspace && workspace.providerType === "adapter_managed" && hasOwner
-      && taskWorkspaceOwner && !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput
-      && typeof owner.agentId === "string" && owner.agentId !== taskWorkspaceOwner.agentId
-      && owner.environmentId === taskWorkspaceOwner.environmentId
-      && owner.pluginKey === taskWorkspaceOwner.pluginKey
-      && owner.driverKey === taskWorkspaceOwner.driverKey,
-    );
-    if (foreignAgentSamePluginEnv) {
-      // A reassigned assignee or reviewer on the same plugin environment cannot
-      // reuse another agent's private adapter-managed workspace; detach it so
-      // this run provisions its own agent-owned workspace cleanly.
-      detachedForeignAgentPluginWorkspace = true;
-      detachedForeignAgentWorkspaceId = workspace!.id;
-      continue;
+    if (workspace?.providerType === "adapter_managed" && taskWorkspaceOwner
+      && !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput
+      && owner.pluginKey === taskWorkspaceOwner.pluginKey) {
+      const reassigned = typeof owner.agentId === "string" && owner.agentId !== agent.id
+        && owner.environmentId === taskWorkspaceOwner.environmentId && owner.driverKey === taskWorkspaceOwner.driverKey;
+      // The default task path names a directory inside one environment. Keep the
+      // old row and files there when the assignee starts on another environment.
+      const movedTaskDirectory = canReplaceTaskDirectory && owner.agentId === agent.id
+        && readNonEmptyString(owner.environmentId) && owner.environmentId !== taskWorkspaceOwner.environmentId
+        && readNonEmptyString(owner.pluginKey) && readNonEmptyString(owner.driverKey) && readNonEmptyString(taskWorkspaceOwner.driverKey)
+        && issueRef.executionWorkspaceId === workspace.id && workspace.sourceIssueId === issueRef.id
+        && workspace.status === "active" && !workspace.metadata?.runnerTaskFreshWorkspace
+        && !workspace.projectId && !workspace.projectWorkspaceId && !workspace.repoUrl && !workspace.branchName
+        && workspace.strategyType === "project_primary" && workspace.cwd === `/workspaces/${issueRef.id}`;
+      if (reassigned || movedTaskDirectory) {
+        detachedWorkspaceId = workspace.id;
+        continue;
+      }
     }
     if ((pluginTaskWorkspace && workspace && workspace.providerType !== "plugin" && !hasOwner)
         || (hasOwner && (!taskWorkspaceOwner || Object.entries(taskWorkspaceOwner).some(([key, value]) => owner[key] !== value)))) {
@@ -424,7 +429,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         { reason: "plugin_workspace_owner_mismatch" });
     }
   }
-  if (detachedForeignAgentPluginWorkspace) {
+  if (detachedWorkspaceId) {
     existingExecutionWorkspace = null;
     reusableExistingExecutionWorkspace = null;
     requestedShouldReuseExisting = false;
@@ -642,6 +647,9 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         : workspace;
     },
   }));
+  if (detachedWorkspaceId) {
+    resolvedWorkspace.warnings.push("This run uses a separate workspace. Files from the previous workspace stay in its original environment.");
+  }
   const remoteFresh = remoteAuthority && fresh ? await readFreshWorkspaceReadiness(db, run) : null;
   if (remoteAuthority && fresh && (remoteFresh?.mode !== "fresh_isolated_workspace"
     || input.task.freshWorkspace?.mode !== "fresh_isolated_workspace"
@@ -793,7 +801,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     issueId, runId: run.id, agentId: agent.id, responsibleUserId,
     existingWorkspaceId: providerFresh
       ? providerFresh.previousWorkspaceId
-      : detachedForeignAgentPluginWorkspace
+      : detachedWorkspaceId
         ? null
         : reusableExistingExecutionWorkspace?.id ?? issueRef?.executionWorkspaceId ?? null,
     ...(providerFresh ? { fresh: providerFresh, expectedBindingRevision: previousProviderBindingRevision } : {}),
@@ -1224,7 +1232,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   ) => {
     if (
       controllerOnly || !issueId || !workspace || nativeRecoveryExecutionWorkspaceId ||
-      (detachedForeignAgentPluginWorkspace && !input.task.wasIssueAssignee)
+      (detachedWorkspaceId && !input.task.wasIssueAssignee)
     ) {
       return;
     }
@@ -1258,7 +1266,10 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       };
     }
     if (Object.keys(nextIssuePatch).length > 0) {
-      await timeWorkspace("workspace_binding", () => executionWorkspacesSvc.bindTaskWorkspace(agent.companyId, issueId, workspace.id, nextIssuePatch));
+      await timeWorkspace("workspace_binding", () => executionWorkspacesSvc.bindTaskWorkspace(
+        agent.companyId, issueId, workspace.id, nextIssuePatch,
+        issueExecutionWorkspaceIdForRun === detachedWorkspaceId ? detachedWorkspaceId : null,
+      ));
       issueExecutionWorkspaceIdForRun = workspace.id;
       issueProjectWorkspaceIdForRun =
         resolvedProjectWorkspaceId ?? issueProjectWorkspaceIdForRun;
@@ -1526,21 +1537,6 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   ) {
     await timeWorkspace("workspace_record_update", () => executionWorkspacesSvc.update(
       reusableExistingExecutionWorkspace.id,
-      {
-        status: "idle",
-        cleanupReason: null,
-      },
-    ));
-  }
-  if (
-    detachedForeignAgentPluginWorkspace &&
-    input.task.wasIssueAssignee &&
-    detachedForeignAgentWorkspaceId &&
-    persistedExecutionWorkspace &&
-    detachedForeignAgentWorkspaceId !== persistedExecutionWorkspace.id
-  ) {
-    await timeWorkspace("workspace_record_update", () => executionWorkspacesSvc.update(
-      detachedForeignAgentWorkspaceId!,
       {
         status: "idle",
         cleanupReason: null,

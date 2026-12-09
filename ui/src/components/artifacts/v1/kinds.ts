@@ -184,3 +184,26 @@ export function subjectFromCompanyArtifact(artifact: CompanyArtifact): ArtifactS
     taskIdentifier: artifact.issue.identifier,
   };
 }
+
+const EXT_BY_TYPE: Record<string, string> = {
+  "image/jpeg": "jpg", "image/svg+xml": "svg", "video/quicktime": "mov", "text/markdown": "md", "text/plain": "txt",
+  "text/javascript": "js", "application/javascript": "js", "application/x-zip-compressed": "zip", "application/gzip": "gz",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+};
+
+export function extForContentType(contentType: string | null | undefined): string | undefined {
+  const type = (contentType ?? "").split(";")[0].trim().toLowerCase();
+  if (!type) return undefined;
+  if (EXT_BY_TYPE[type]) return EXT_BY_TYPE[type];
+  const subtype = type.split("/")[1];
+  return subtype && /^[a-z0-9]{1,5}$/.test(subtype) ? subtype : undefined;
+}
+
+export function displayNameOf(subject: ArtifactSubject): string {
+  if (subject.filename && /\.[a-z0-9]+$/i.test(subject.filename)) return subject.filename;
+  if (/\.[a-z0-9]{1,5}$/i.test(subject.title)) return subject.title;
+  const ext = subject.kind === "link" ? undefined : extOf(subject) ?? extForContentType(subject.contentType) ?? (subject.kind === "document" ? "md" : undefined);
+  return ext ? `${subject.title}.${ext}` : subject.title;
+}

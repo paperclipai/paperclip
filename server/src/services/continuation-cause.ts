@@ -11,6 +11,8 @@ import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
  * a budget stop, or a provider usage limit that is waiting as designed. Every
  * other code, including codes that do not exist yet, gets the fallback.
  */
+import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
+
 export const PERSON_OWNED_FAILURE_CODES = [
   // A person stopped or paused the work.
   "cancelled", "operator_cancelled", "operator_interrupted", "issue_cancelled", "issue_paused", "agent_paused",
@@ -42,6 +44,7 @@ export const PERMANENT_FAILURE_CODES = [
   "agent_interaction_delivery_denied", "adapter_engine_unavailable", "agent_not_invokable", "agent_not_found",
   "low_trust_isolation_unavailable", "low_trust_requires_isolated_workspace", "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
+  ...TRUST_PRESET_DENY_REASONS,
 ] as const;
 
 export const RESTART_CLASS_FAILURE_CODES = [

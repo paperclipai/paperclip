@@ -676,6 +676,26 @@
       "evidenceLimit": "Public metadata and the provider's tool reference only. Circleback documents scope=user user:write as its default grant and scope=user as read-only; write tools then fail and ask the user to reconnect. The unauthenticated 401 challenge also names scope=\"user user:write\". No Paperclip account connection, discovery, governed write or revocation was run."
     },
     {
+      "app": "kitful",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp:read",
+        "mcp:write"
+      ],
+      "capability": "write",
+      "supportedActions": "Read the account's sites, articles, article runs and Google Search Console data (10 read tools); add a site, save a draft article and host an image (3 write tools); start an article, which spends 20 credits, and publish an article to the site's connected destination (2 destructive tools). Both destructive tools first return the cost or the destination and act only when the call repeats it in confirm_credits or confirm_article_id. There are no delete tools. Access is bounded by the signed-in user's Kitful account.",
+      "evidence": [
+        "https://kitful.ai/docs/integrations/mcp",
+        "https://kitful.ai/.well-known/oauth-protected-resource/mcp",
+        "https://kitful.ai/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-03",
+      "liveProof": "Isolated local instance, 2026-12-03. DCR registered a public client and browser consent connected a Kitful test account with exactly mcp:read mcp:write. Discovery found 15 actions: 10 read, 3 write, 2 destructive. list_sites passed through Permissions Test. write_article without confirm_credits returned the 20-credit cost with nothing spent; set to Ask first, the same call waited for approval and was cancelled. Catalog refresh kept 15 actions and the Ask first setting. A forced token refresh rotated the access and refresh tokens, and list_sites passed again. Removal archived the connection and deleted both token secrets; the next call failed with tool_not_found.",
+      "evidenceLimit": "No article was started, saved or published, and no image was uploaded. Removal did not call Kitful's revocation endpoint, so provider-side revocation was not run. No run-scoped agent gateway call ran because the instance had no agent runtime. Redaction was checked structurally across seven API responses and the server log; tokens were not decrypted for an exact-value scan. Client ID metadata documents are not supported."
+    },
+    {
       "app": "gauge",
       "method": "mcp-oauth",
       "auth": "oauth",
@@ -3109,6 +3129,52 @@
       "reviewedAt": "2026-12-04",
       "liveProof": "not-run",
       "evidenceLimit": "Public MCP and OAuth metadata and local non-registering preflight verified. mcp:publish and mcp:spend are intentionally withheld from default OAuth scopes so external publishing and ad spend stay opt-in. No live Okara account token, tool discovery, or governed write run was completed in this change."
+    },
+    {
+      "app": "buffer",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "account:read",
+        "posts:read",
+        "posts:write",
+        "ideas:read",
+        "ideas:write",
+        "insights:read",
+        "offline_access"
+      ],
+      "capability": "write",
+      "supportedActions": "Read Buffer organizations, channels, posts, drafts, queue, aggregated post metrics, ideas, idea groups, post templates, tags, and assets; create, edit, and delete posts, post templates, and tags; capture ideas and upload media assets across the signed-in Buffer account. Unrelated account administration, channel mutation, engagement, snippet, and note scopes (account:write, channels:write, engagements:*, snippets:*, notes:*) are intentionally omitted.",
+      "evidence": [
+        "https://developers.buffer.com/guides/integrations/mcp.html",
+        "https://developers.buffer.com/guides/authentication.html",
+        "https://developers.buffer.com/guides/post-metrics.html",
+        "https://mcp.buffer.com/.well-known/oauth-protected-resource/mcp",
+        "https://auth.buffer.com/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-08",
+      "liveProof": "2026-12-08: DCR OAuth completed in isolated local instance (http://localhost:3101/api/tools/oauth/callback), discovering 24 live MCP tools. Verified 8 live reads (get_account, list_channels, list_posts, list_ideas, list_idea_groups, list_post_templates, list_tags, get_aggregated_post_metrics confirming insights:read via DCR), temporary Ask-first park check, disposable create_post_template/get_post_template/delete_post_template and create_tag/delete_tag write+cleanup cycles, run-scoped agent gateway delivery (24 tools + standing instructions snapshot), fail-closed denials (cross-company, ungranted agent, quarantined tool, disabled connection, revoked grant), catalog refresh, forced live rotating refresh-token rotation + subsequent get_account read, and 0 secret leaks across 4 live token canaries in connection/grants/catalog/activity/server logs.",
+      "evidenceLimit": "Live DCR OAuth proof ran on a test Buffer account with zero connected social channels, so disposable write+cleanup exercised post templates and tags rather than create_post/delete_post. Customer-owned OAuth apps are intentionally not offered on mcp-oauth (Buffer docs note custom OAuth apps cannot request insightsRead); mcp-api-key live proof remains untested."
+    },
+    {
+      "app": "buffer",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Full Buffer MCP server tool surface (organizations, channels, posts, drafts, queue, aggregated post metrics, ideas, idea groups, and post templates) for the Buffer account that created the personal API key.",
+      "evidence": [
+        "https://developers.buffer.com/guides/integrations/mcp.html",
+        "https://developers.buffer.com/guides/integrations/other-ai-tools.html",
+        "https://developers.buffer.com/guides/authentication.html",
+        "https://developers.buffer.com/guides/post-metrics.html"
+      ],
+      "reviewedAt": "2026-12-08",
+      "liveProof": "not-run",
+      "keyPermissions": "Create a personal API key in Buffer under Settings → API (https://publish.buffer.com/settings/api). Personal API keys act across every organization and channel in your Buffer account and include post metrics access.",
+      "evidenceLimit": "Public MCP and API documentation and schema validation verified; account-bound live API-key proof is pending."
     }
   ]
 }

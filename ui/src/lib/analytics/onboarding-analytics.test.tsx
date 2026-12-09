@@ -94,7 +94,8 @@ async function flush() {
 
 let client: ReturnType<typeof mockClient>;
 let scheduled: (() => void) | null;
-let sentServerEvents: OnboardingTelemetryEventInput[];
+let rawServerEvents: OnboardingTelemetryEventInput[];
+let sentServerEvents: Array<Omit<OnboardingTelemetryEventInput, "occurredAt">>;
 const load = () => Promise.resolve(client as unknown as ProductAnalyticsClient);
 const schedule = (start: () => void) => {
   scheduled = start;
@@ -108,10 +109,14 @@ function capturedBrowser() {
 beforeEach(() => {
   client = mockClient();
   scheduled = null;
+  rawServerEvents = [];
   sentServerEvents = [];
   setOnboardingTelemetrySenderForTest((payload) => {
     // Every payload emitted by the UI must pass the server's strict Zod contract.
-    sentServerEvents.push(onboardingTelemetryEventSchema.parse(payload));
+    const parsed = onboardingTelemetryEventSchema.parse(payload);
+    rawServerEvents.push(parsed);
+    const { occurredAt: _occurredAt, ...withoutTimestamp } = parsed;
+    sentServerEvents.push(withoutTimestamp);
   });
 });
 
@@ -240,6 +245,32 @@ describe("server-side onboarding funnel events", () => {
       { event: "onboarding_opened", step: "create_agent" },
       { event: "onboarding_step_viewed", step: "create_agent" },
     ]);
+  });
+
+  it("stamps strictly increasing occurredAt timestamps on same-tick events to prevent funnel ordering races", () => {
+    const fixedNow = Date.parse("2026-12-08T12:00:00.000Z");
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+    try {
+      const wizard = renderWizard({ open: true, step: 3 });
+      act(() => wizard.result.current.opened(3, 3));
+      wizard.rerender({ open: true, step: 4, connectOutcome: "subscription" });
+
+      expect(rawServerEvents.map((e) => e.event)).toEqual([
+        "onboarding_opened",
+        "onboarding_step_viewed",
+        "onboarding_step_completed",
+        "onboarding_step_viewed",
+      ]);
+      const timestamps = rawServerEvents.map((e) => Date.parse(e.occurredAt!));
+      expect(timestamps).toEqual([
+        fixedNow,
+        fixedNow + 1,
+        fixedNow + 2,
+        fixedNow + 3,
+      ]);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it("captures a dismissal once and a reopen as a new session", () => {

@@ -660,16 +660,18 @@ the server preserves the managed binding and will not restore legacy fallback.
 
 Local installations do not need a sandbox to connect a subscription. Connections,
 onboarding, and agent setup share `LocalProviderLoginInstructions` and
-`useLocalAiLogin`. Claude and Codex start a local provider process behind the
-browser sign-in card. Claude accepts the authorization code in that card; Codex
-displays its device code there. The user does not run a shell command. Each
+`useLocalAiLogin`. Claude, Codex, and Grok start a local provider process behind
+the browser sign-in card. Claude accepts the authorization code in that card; Codex
+displays its device code there. Grok CLI 2.x opens a sign-in method menu; the
+runner chooses "Sign in with Grok" and shows the Cursor-hosted sign-in link,
+or the x.ai device code from older CLI releases. The user does not run a shell
+command. Each
 local runner requires Python 3 for its pseudo-terminal (included in the Docker
 image) and the corresponding provider CLI on the Paperclip host. Each
 attempt retains a private credential home. The home is never seeded with the
 operator's existing login: copying a rotating refresh token would
 allow managed runs to invalidate credentials still used by legacy agents or the
 operator's terminal. The user completes browser sign-in, then clicks Connect.
-Grok retains its terminal sign-in flow until it has a local browser login runner.
 
 Google Antigravity sign-in uses the pinned native ACP runtime installed with
 `paperclipai runtime setup antigravity`. Its browser redirect returns to a

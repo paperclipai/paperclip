@@ -70,6 +70,7 @@ import {
   type QualifiedAcpxProfile,
 } from "./qualified-profiles.js";
 import {
+  assertAcpxProviderLifetimeFence,
   createAcpxIdentityRecord,
   createAcpxRecoveryBinding,
   verifyExpectedAcpxIdentity,
@@ -203,7 +204,7 @@ export interface AcpxRuntimePort {
 
 export interface AcpxRuntimePortOpenOptions {
   /** A durable identity was admitted; restored native mode must already match. */
-  restoringSession?: boolean;
+  resumeIdentity?: AcpxRuntimePortIdentity;
   /** Ephemeral provider extension metadata; mandatory ACP caps remain host-owned. */
   clientCapabilities?: Record<string, unknown>;
   command: VerifiedAcpxCommandLease;
@@ -444,6 +445,7 @@ export class AcpxRuntimeHost {
           ...(options.harnessStateDirectory === undefined ? {} : { harnessStateDirectory: options.harnessStateDirectory }),
           normalizedSessionId: options.normalizedSessionId,
           workingDirectory: options.workingDirectory,
+          expectedRecordId: options.expectedIdentity?.acpxRecordId,
           profile,
           requestedModel: options.model,
           ...(options.agent === "pi" ? { providerConfigurationDigest: piProviderConfiguration(options.environment)?.digest } : {}),
@@ -771,6 +773,9 @@ export class AcpxRuntimeHost {
       if (admittedLifetime === null) {
         throw new Error("ACPX provider lifetime lease is unavailable");
       }
+      if (options.expectedIdentity) {
+        assertAcpxProviderLifetimeFence(options.expectedIdentity.providerLifetimeFenceCandidates, admittedLifetime.lifetimeFenceCandidates);
+      }
       admissionStage = "runtime";
       runtime = await acquireAbortableAdmissionResource({
         signal: options.signal,
@@ -791,7 +796,7 @@ export class AcpxRuntimeHost {
             ...(antigravityStateDirectory === null ? {} : { antigravityStateDirectory }),
             ...(swarmRoute && swarmBinding !== null ? { antigravitySwarm: swarmBinding } : {}),
             providerSessionKey: binding.profileSessionKey,
-            restoringSession: options.expectedIdentity !== undefined,
+            resumeIdentity: options.expectedIdentity,
             permissionMode: binding.permissionMode,
             readOnly: options.providerPolicy?.readOnly,
             mode: binding.mode,
