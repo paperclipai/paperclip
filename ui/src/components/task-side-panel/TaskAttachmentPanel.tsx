@@ -64,15 +64,16 @@ export function TaskAttachmentPanel({ issueId, attachmentId }: { issueId: string
   // Re-resolve against this task's authorized attachment list; never trust persisted URLs.
   const attachment = attachments.data?.find((item) => item.id === attachmentId);
   const eligible = attachment && isTextAttachment(attachment) && attachment.byteSize <= TEXT_PREVIEW_MAX_BYTES;
+  const viewer = useAttachmentViewerSlot(attachment);
+  const viewerShown = Boolean(viewer.slot && viewer.ready);
   const content = useQuery({
     queryKey: ["task-text-attachment", issueId, attachmentId],
     queryFn: async ({ signal }) => readTextPreview(await fetch(
       `/api/attachments/${encodeURIComponent(attachmentId)}/content`,
       { signal, credentials: "same-origin" },
     )),
-    enabled: Boolean(eligible),
+    enabled: Boolean(eligible) && !viewerShown,
   });
-  const viewer = useAttachmentViewerSlot(attachment);
   const attachmentsView = useQueryView(attachments);
   const contentView = useQueryView(content);
   if (attachments.isLoading || attachmentsView.kind === "reconnecting") return <p className="p-4 text-sm" role="status">Loading file…</p>;

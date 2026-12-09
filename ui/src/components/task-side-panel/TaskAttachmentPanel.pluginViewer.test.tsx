@@ -119,3 +119,29 @@ it("shows a readable message and keeps the download control when the viewer fail
   expect(container.querySelector("[role=alert]")?.textContent).toBe("Office viewer could not show this file. Download it instead.");
   expect(container.querySelector("a[aria-label='Download plan.docx']")).not.toBeNull();
 });
+
+const textAttachment = {
+  ...attachment, id: "att-2", contentType: "text/plain", byteSize: 64, originalFilename: "notes.txt",
+  contentPath: "/api/attachments/att-2/content",
+} as IssueAttachment;
+const textViewerSlot = { ...viewerSlot, attachmentMatch: { extensions: [".txt"] } } as ResolvedPluginSlot;
+const contentCalls = () => fetchMock.mock.calls.filter(([url]) => url === "/api/attachments/att-2/content");
+
+it("does not fetch a text file for the core preview when a ready viewer shows it", async () => {
+  state.slots = [textViewerSlot];
+  await render(textAttachment);
+  expect(container.querySelector("[data-testid=plugin-viewer]")?.textContent).toBe("Word viewer: notes.txt");
+  expect(contentCalls()).toHaveLength(0);
+  await state.received!.readContent();
+  expect(contentCalls()).toHaveLength(1);
+});
+
+it("fetches a text file for the core preview while the matching viewer loads", async () => {
+  state.slots = [textViewerSlot];
+  state.isLoading = true;
+  fetchMock.mockResolvedValue(new Response("hello", { status: 200 }));
+  await render(textAttachment);
+  expect(container.querySelector("[data-testid=plugin-viewer]")).toBeNull();
+  expect(container.querySelector("[aria-label='notes.txt raw text']")?.textContent).toBe("hello");
+  expect(contentCalls()).toHaveLength(1);
+});
