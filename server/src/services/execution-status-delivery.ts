@@ -53,19 +53,35 @@ export async function deliverExecutionStatuses(
   const redactedRunById = new Map<string, (typeof rows)[number]>();
   const redactions = createRunSecretRedactionRegistry(db);
   for (const [companyId, peers] of runsByCompany) {
-    const redact = await redactions.prepareRedactorForRuns(companyId, peers.map((run) => run.id), null, {
-      preloadedRegistries: new Map(peers.map((run) => [run.id, { contextSnapshot: run.contextSnapshot }])),
-    });
-    for (const redacted of redact(peers)) redactedRunById.set(redacted.id, redacted);
+    try {
+      const redact = await redactions.prepareRedactorForRuns(companyId, peers.map((run) => run.id), null, {
+        preloadedRegistries: new Map(peers.map((run) => [run.id, { contextSnapshot: run.contextSnapshot }])),
+      });
+      for (const redacted of redact(peers)) redactedRunById.set(redacted.id, redacted);
+    } catch (error) {
+      if (options.failpoint) throw error;
+      logger.warn(
+        { companyId, err: error },
+        "Execution status redaction preparation failed; those deliveries stay pending",
+      );
+    }
   }
   let delivered = 0;
   for (const run of rows) {
+    const redacted = redactedRunById.get(run.id);
+    if (!redacted) {
+      logger.warn(
+        { runId: run.id },
+        "Execution status delivery remains pending",
+      );
+      continue;
+    }
     try {
       (options.publish ?? publishLiveEvent)({
         companyId: run.companyId,
         type: "heartbeat.run.status",
         payload: {
-          ...buildHeartbeatRunStatusLiveEventPayload(redactedRunById.get(run.id) ?? run),
+          ...buildHeartbeatRunStatusLiveEventPayload(redacted),
           issueId: run.issueId,
           deliveryId: run.executionStatusDeliveryId,
         },

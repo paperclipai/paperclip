@@ -1241,7 +1241,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       publishLiveEvent({
         companyId: updated.companyId,
         type: "heartbeat.run.status",
-        payload: buildHeartbeatRunStatusLiveEventPayload(updated),
+        payload: {
+          ...buildHeartbeatRunStatusLiveEventPayload(updated),
+          deliveryId: updated.executionStatusDeliveryId,
+        },
       });
       await acknowledgeDeliveredRunStatus(updated);
       publishRunLifecyclePluginEvent(updated);
@@ -1406,7 +1409,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       publishLiveEvent({
         companyId: updated.companyId,
         type: "heartbeat.run.status",
-        payload: buildHeartbeatRunStatusLiveEventPayload(updated),
+        payload: {
+          ...buildHeartbeatRunStatusLiveEventPayload(updated),
+          deliveryId: updated.executionStatusDeliveryId,
+        },
       });
       await acknowledgeDeliveredRunStatus(updated);
       publishRunLifecyclePluginEvent(updated);
