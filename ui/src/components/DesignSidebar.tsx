@@ -2,6 +2,7 @@ import type { Issue } from "@paperclipai/shared";
 import { Boxes, CircleCheck, CirclePlus, FolderOpen, History, LayoutDashboard, MessageCircle, Package, Repeat, Search, Unplug, Users } from "lucide-react";
 import { useCompany } from "@/context/CompanyContext";
 import { SidebarAccountMenu } from "./SidebarAccountMenu";
+import { SidebarConnectApps } from "./SidebarConnectApps";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { SidebarSection } from "./SidebarSection";
@@ -53,6 +54,7 @@ export function DesignSidebar({ onNewTask, recentTasks = [] }: { onNewTask: () =
             </SidebarSection>
           </div> : null}
         </nav>
+        <SidebarConnectApps />
         <div className="design-sidebar-account"><SidebarAccountMenu /></div>
       </div>
     </TruncatedTextMarqueeProvider></FlyoutAppearanceProvider>
