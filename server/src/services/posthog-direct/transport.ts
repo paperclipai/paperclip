@@ -101,6 +101,7 @@ export type PostHogDirectTransport = TelemetryTransport & {
   /** Captures a Cloud-only direct PostHog event (not in the self-hosted collector contract). */
   captureCloudEvent(input: {
     event: string;
+    occurredAt?: string;
     properties?: Record<string, unknown>;
     contextOverride?: Partial<PostHogEventContext>;
     setOncePersonProperties?: Record<string, unknown>;
@@ -456,7 +457,7 @@ export function createPostHogDirectTransport(
       const message = buildCloudDirectEvent(
         {
           event: input.event,
-          occurredAt: now().toISOString(),
+          occurredAt: input.occurredAt ?? now().toISOString(),
           properties: input.properties,
           setOncePersonProperties: input.setOncePersonProperties,
         },

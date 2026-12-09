@@ -2,6 +2,7 @@ import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-s
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK, readDependencyWakeCircuit } from "./dependency-wake-circuit-breaker.js";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
@@ -676,6 +677,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment",
   "low_trust_runtime_services_denied",
+  ...TRUST_PRESET_DENY_REASONS,
 ]);
 
 // A continuation cancelled with this code is a *deliberate wait* (the latest run
@@ -2413,6 +2415,15 @@ export function recoveryService(
     const [result] = await db.execute<{ awaiting: boolean }>(sql`SELECT
       ${onboardingFirstTaskAwaitingUserSql(sql`${issue.companyId}`, sql`${issue.id}`, sql`${issue.originKind}`)} AS awaiting`);
     return result?.awaiting === true;
+  }
+
+  async function isCompanyPaused(companyId: string) {
+    const company = await db
+      .select({ status: companies.status })
+      .from(companies)
+      .where(eq(companies.id, companyId))
+      .then((rows) => rows[0] ?? null);
+    return company?.status === "paused";
   }
 
   async function readInvocationBudgetBlock(
@@ -5010,6 +5021,10 @@ export function recoveryService(
 
     for (const issue of candidates) {
       if (handledIssueIds.has(issue.id)) continue;
+      if (await isCompanyPaused(issue.companyId)) {
+        result.skipped += 1;
+        continue;
+      }
       if (issue.originKind === "chat_channel") {
         if (opts?.skipExternalConversationSettlement) {
 
@@ -5333,6 +5348,10 @@ export function recoveryService(
         }
       }
       const budgetBlock = await readInvocationBudgetBlock(issue, agentId);
+      if (budgetBlock?.cause === "company_paused") {
+        result.skipped += 1;
+        continue;
+      }
       // A temporary hold (accounting still settling) only delays the task's
       // start or continuation; it is not a reason to escalate. Leave the task
       // as it is: settling accounting wakes this recovery again, which then

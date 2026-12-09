@@ -51,13 +51,25 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     // The task's runs: two linked directly, one only through its activity.
     const [direct1, direct2, viaActivity] = await db.insert(heartbeatRuns).values([
       { companyId, agentId, issueId: task!.id, status: "succeeded", createdAt: new Date("2026-01-01T00:00:01Z") },
-      { companyId, agentId, issueId: task!.id, status: "succeeded", createdAt: new Date("2026-01-01T00:00:02Z") },
+      { companyId, agentId, issueId: task!.id, runtimeMode: "native", status: "succeeded", createdAt: new Date("2026-01-01T00:00:02Z") },
       { companyId, agentId, status: "succeeded", createdAt: new Date("2026-01-01T00:00:03Z") },
     ]).returning();
     await db.insert(activityLog).values({ companyId, actorType: "agent", actorId: agentId, action: "issue.updated",
       entityType: "issue", entityId: task!.id, runId: viaActivity!.id });
     await db.execute(sql`analyze heartbeat_runs`);
     await db.execute(sql`analyze activity_log`);
+
+    // A long text stream and a single search, on the very run both opens must return.
+    await db.execute(sql`insert into heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, payload)
+      select ${companyId}::uuid, ${direct2!.id}::uuid, ${agentId}::uuid, n, 'item.delta',
+        '{"prpEvent":{"schema":"paperclip.prp.event.v1","payload":{"channel":"final","text":"next word"}}}'::jsonb
+      from generate_series(1, 20000) n`);
+    await db.execute(sql`insert into heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, payload)
+      values (${companyId}, ${direct2!.id}, ${agentId}, 20001, 'research.completed',
+        jsonb_build_object('prpEvent', jsonb_build_object('schema','paperclip.prp.event.v1','schemaVersion',1,
+          'runId', ${direct2!.id}::text, 'eventType','research.completed','payload',
+          '{"schema":"paperclip.research.v1","researchId":"search","status":"completed"}'::jsonb)))`);
+    await db.execute(sql`analyze heartbeat_run_events`);
 
     capture = true;
     const recent = await activityService(db).runsForIssue(companyId, task!.id, null, 2, undefined, { skipLivenessBackfill: true });
@@ -69,19 +81,27 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
 
     const runReads = queries.filter(({ query }) => /from "heartbeat_runs"/.test(query));
     expect(runReads.length).toBeGreaterThan(0);
+    expect(recent.find(run => run.runId === direct2!.id)?.workPreview).toEqual([
+      expect.objectContaining({ kind: "progress", name: "research" }),
+    ]);
     let runRowsExamined = 0;
+    let eventRowsExamined = 0;
     for (const statement of runReads) {
       const result = await db.$client.unsafe("EXPLAIN (ANALYZE, FORMAT JSON) " + statement.query, statement.parameters as never[]);
       const visit = (node: Plan) => {
-        if (node["Relation Name"] === "heartbeat_runs") runRowsExamined += node["Actual Loops"]
+        const examined = node["Actual Loops"]
           * (node["Actual Rows"] + (node["Rows Removed by Filter"] ?? 0) + (node["Rows Removed by Index Recheck"] ?? 0));
+        if (node["Relation Name"] === "heartbeat_runs") runRowsExamined += examined;
+        if (node["Relation Name"] === "heartbeat_run_events") eventRowsExamined += examined;
         node.Plans?.forEach(visit);
       };
       visit((result[0]!["QUERY PLAN"] as Array<{ Plan: Plan }>)[0]!.Plan);
     }
-    process.stdout.write(JSON.stringify({ issueRunsReadCost: { companyRuns: 20003, runRowsExamined, queryCount: runReads.length } }) + "\n");
+    process.stdout.write(JSON.stringify({ issueRunsReadCost: { companyRuns: 20003, runRowsExamined, eventRowsExamined, queryCount: runReads.length } }) + "\n");
     // Two reads of a three-run task. The other task's 20,000 runs must not be scanned.
     expect(runRowsExamined).toBeLessThanOrEqual(100);
+    expect(eventRowsExamined).toBeGreaterThan(0);
+    expect(eventRowsExamined).toBeLessThanOrEqual(10);
   }, 120_000);
 
   it("keeps ID filters the same size across small, selected and full task histories", async () => {

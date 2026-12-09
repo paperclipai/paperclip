@@ -2619,6 +2619,64 @@ describe("PaperclipRunnerToolAuthority", () => {
     }
   });
 
+  it("prefixes mid-run unscoped low-trust policy denials with a stable machine code", async () => {
+    const [originalAgent] = await db.select({ permissions: agents.permissions })
+      .from(agents).where(eq(agents.id, agentId));
+    const isolatedIssueId = randomUUID();
+    const isolatedRunId = randomUUID();
+    await db.insert(issues).values({
+      id: isolatedIssueId,
+      companyId,
+      title: "Isolated mid-run low-trust test",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: isolatedRunId,
+      companyId,
+      agentId,
+      issueId: isolatedIssueId,
+      nativeIssueId: isolatedIssueId,
+      runtimeMode: "native",
+      status: "running",
+      invocationSource: "assignment",
+      contextSnapshot: { issueId: isolatedIssueId },
+    });
+    await db.update(issues).set({ executionRunId: isolatedRunId }).where(eq(issues.id, isolatedIssueId));
+    await db.update(agents).set({
+      permissions: {
+        trustPreset: LOW_TRUST_REVIEW_PRESET,
+        authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET },
+      },
+    }).where(eq(agents.id, agentId));
+    try {
+      const authority = new PaperclipRunnerToolAuthority(db, {
+        companyId,
+        agentId,
+        issueId: isolatedIssueId,
+        runId: isolatedRunId,
+      });
+      await expect(
+        authority.execute({
+          tool: "write_document",
+          callId: "mid-run-unscoped-low-trust",
+          arguments: {
+            key: "pmf-brief",
+            title: "PMF Brief",
+            body: "draft",
+            baseRevisionId: null,
+            idempotencyKey: "mid-run-unscoped-low-trust-1",
+          },
+        }),
+      ).rejects.toThrow("paperclip_runner_policy_restricted: Low-trust review requires a concrete project, root issue, or issue-id boundary.");
+    } finally {
+      await db.update(agents).set({ permissions: originalAgent?.permissions ?? {} }).where(eq(agents.id, agentId));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, isolatedIssueId));
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, isolatedRunId));
+      await db.delete(issues).where(eq(issues.id, isolatedIssueId));
+    }
+  });
+
   it("fails closed once the run is no longer active", async () => {
     await db
       .update(heartbeatRuns)
