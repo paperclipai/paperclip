@@ -7,13 +7,13 @@ import { slackRegistrationErrorMessage } from "@paperclipai/shared";
 import { bindAccount } from "@/lib/account-scope";
 import { chatEndpointsApi } from "@/api/chatEndpoints";
 import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
-import { AgentCharacter } from "@/components/AgentCharacter";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { SetupWizardFooter } from "@/components/SetupWizard";
 import type { OwnSlackAppSetup } from "./OwnSlackAppSetup";
+import { SlackConnectingCard, slackConnectingLabel } from "./SlackConnectingCard";
 import { sanitizedSetupErrorMessage } from "../chat-setup-error";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
@@ -131,65 +131,11 @@ export function ManagedSlackSetup({ endpoint, agent, disabled, saveDetails, onSa
     : slackRegistrationErrorMessage(code);
   const message = error ?? (endpoint.setup?.slackManagerError ? setupError(endpoint.setup.slackManagerError) : null) ?? ((choicesView.kind === "error") ? "Couldn't load your Slack workspaces. Try again." : registration?.errorCode ? setupError(registration.errorCode) : null);
   const resolvedAgent = agent ?? { id: endpoint.assignedAgentId, name: endpoint.assignedAgentName };
-  const connectingLabel = busy
-    ? needsAuthorization
-      ? "Opening Slack"
-      : "Connecting"
-    : creating
-      ? "Setting up your Slack app"
-      : "Loading Slack";
+  const connectingLabel = slackConnectingLabel({ busy, needsAuthorization, creating });
   return <div className="space-y-5">
     {authorizationWindow.fallback}
     {message && <p role="alert" className="text-sm text-destructive">{message}</p>}
-    {busy || choices.isPending || creating ? <Card
-        role="status"
-        aria-live="polite"
-        className="relative mx-auto flex w-full max-w-md flex-col items-center gap-6 overflow-hidden px-8 py-10 text-center"
-      >
-        <span aria-hidden="true" className="slack-connecting-sheen" />
-        <span aria-hidden="true" className="slack-connecting-glow" />
-        <div className="relative flex items-center justify-center gap-3">
-          <div className="relative">
-            <span aria-hidden="true" className="slack-connecting-ring" />
-            <div className={cn("relative flex size-16 items-center justify-center rounded-2xl border border-border bg-muted/40", ANALYTICS_MASK_CLASS)}>
-              <AgentCharacter
-                agent={resolvedAgent}
-                size={64}
-                state="loading"
-                followCursor={false}
-                followRotation={false}
-                className="size-14"
-              />
-            </div>
-          </div>
-          <div aria-hidden="true" className="slack-connecting-track">
-            <span className="slack-connecting-rail" />
-            <span className="slack-connecting-beam" />
-            <span className="relative flex items-center gap-2">
-              <span className="slack-connecting-dot" />
-              <span className="slack-connecting-dot slack-connecting-dot-2" />
-              <span className="slack-connecting-dot slack-connecting-dot-3" />
-            </span>
-          </div>
-          <div className="relative">
-            <span aria-hidden="true" className="slack-connecting-ring slack-connecting-ring-delayed" />
-            <div className="relative flex size-16 items-center justify-center rounded-2xl border border-border bg-muted/40">
-              <img src="/brands/apps/slack.svg" alt="" aria-hidden="true" className="size-9" />
-            </div>
-          </div>
-        </div>
-        <div className="relative w-full min-w-0 space-y-2">
-          <h2 className="text-xl font-semibold tracking-tight">
-            <span className="shimmer-text">{connectingLabel}</span>
-            <span aria-hidden="true" className="inline-flex">
-              <span className="slack-connecting-ellipsis-dot">.</span>
-              <span className="slack-connecting-ellipsis-dot slack-connecting-ellipsis-dot-2">.</span>
-              <span className="slack-connecting-ellipsis-dot slack-connecting-ellipsis-dot-3">.</span>
-            </span>
-          </h2>
-          <p className="text-xs text-muted-foreground">Please don&apos;t close this window</p>
-        </div>
-      </Card>
+    {busy || choices.isPending || creating ? <SlackConnectingCard agent={resolvedAgent} label={connectingLabel} />
       : !choices.data?.managedAvailable ? <p className="text-sm">Managed Slack setup is unavailable. Try again later.</p>
       : reconnectWorkspace || workspaces.length === 0 ? null : <Card className="mx-auto flex w-full max-w-md flex-col items-center gap-6 px-8 py-10 text-center">
         <div className="flex items-center justify-center gap-4">
