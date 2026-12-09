@@ -370,7 +370,7 @@ import {
   buildAnsweredQuestionsDeliveryText,
   buildIssueThreadInteractionSummary,
 } from "../lib/issue-thread-interactions";
-import { chatSidebarDocumentHash, resolveIssueDocumentDeepLink, sameIssueDocumentHash } from "../lib/issue-document-deep-link";
+import { chatSidebarDocumentHash, resolveIssueDocumentDeepLink, sameIssueDocumentHash, shouldDropDocumentHashOnPanelClose } from "../lib/issue-document-deep-link";
 import {
   buildIssueSiblingNavigation,
   shouldRenderRichSubIssuesSection,
@@ -6794,6 +6794,37 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     location.pathname,
     routeIssueDocumentDeepLink,
     clearPanelMaximizeRequest,
+  ]);
+
+  // Closing the side panel ends a document deep link too. Drop its hash so a
+  // reload does not reopen the panel the user just closed. The desktop panel
+  // closes from several places (breadcrumb toggle, pane header, `]`), so watch
+  // the visibility preference they all write rather than each handler. The
+  // account scope changes when the panel switches to the coordinator's
+  // visibility, which is not a close.
+  const taskSidePanelOpen = isMobile ? mobilePropsOpen : panelVisible;
+  const taskSidePanelScope = taskInterfaceSettingsLoaded && taskChatShellEnabled
+    ? `${isMobile ? "mobile" : "desktop"}:${taskPanelAccountScope}:${issue?.id ?? ""}`
+    : null;
+  const previousTaskSidePanelRef = useRef({ open: taskSidePanelOpen, scope: taskSidePanelScope });
+  useEffect(() => {
+    const previous = previousTaskSidePanelRef.current;
+    const current = { open: taskSidePanelOpen, scope: taskSidePanelScope };
+    previousTaskSidePanelRef.current = current;
+    if (!shouldDropDocumentHashOnPanelClose(previous, current, location.hash)) return;
+    navigate(`${location.pathname}${location.search}`, {
+      replace: true,
+      preventScrollReset: true,
+      state: location.state,
+    });
+  }, [
+    location.hash,
+    location.pathname,
+    location.search,
+    location.state,
+    navigate,
+    taskSidePanelOpen,
+    taskSidePanelScope,
   ]);
 
   // Leaving the issue page entirely also ends the deep link's lifetime.

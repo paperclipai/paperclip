@@ -2,7 +2,7 @@
 import { act, forwardRef, useImperativeHandle, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { BreadcrumbBar } from "../components/BreadcrumbBar";
@@ -424,6 +424,47 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     });
     await flush();
     expect(document.querySelector('[data-testid="mobile-task-side-panel"]')).not.toBeNull();
+  });
+
+  function HashProbe() {
+    return <span data-testid="location-hash">{useLocation().hash}</span>;
+  }
+
+  async function renderDocumentLink() {
+    await act(async () => {
+      root.render(
+        <Harness initialEntry="/PAP/issues/PAP-6794#document-notes">
+          <BreadcrumbBar showPropertiesToggle={false} />
+          <HashProbe />
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+  }
+
+  const locationHash = () => container.querySelector('[data-testid="location-hash"]')?.textContent;
+
+  async function clickHideProperties() {
+    const hideToggle = container.querySelector<HTMLButtonElement>('button[aria-label="Hide properties"]');
+    expect(hideToggle).not.toBeNull();
+    await act(async () => {
+      hideToggle!.click();
+    });
+    await flush();
+  }
+
+  it("drops the document hash when the user closes the mobile sheet opened from a document link", async () => {
+    await renderDocumentLink();
+    expect(document.querySelector('[data-testid="mobile-task-side-panel"]')).not.toBeNull();
+    expect(locationHash()).toBe("#document-notes");
+
+    await clickHideProperties();
+
+    expect(document.querySelector('[data-testid="mobile-task-side-panel"]')).toBeNull();
+    expect(locationHash()).toBe("");
   });
 
   it("changes task status from the breadcrumb status glyph like the task header", async () => {
