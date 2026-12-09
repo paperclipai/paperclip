@@ -11,6 +11,7 @@ import type {
   NativeSessionBackend,
   NativeSessionBackendDescriptor,
   NativeSessionRecoveryOptions,
+  NativeSessionRecoveryResult,
   NativeSessionSnapshotOptions,
   OpenNativeSessionInput,
   PersistedNativeSession,
@@ -83,7 +84,7 @@ export class HarnessDriverBackend implements NativeSessionBackend {
   async recoverSession(
     snapshot: PersistedNativeSession,
     options: NativeSessionRecoveryOptions,
-  ) {
+  ): Promise<NativeSessionRecoveryResult> {
     if (this.#driver.recoverSession === undefined) {
       return { recovered: false, reason: "driver does not support recovery" };
     }

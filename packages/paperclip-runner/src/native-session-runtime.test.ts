@@ -7378,7 +7378,6 @@ describe("executeNativeSession recovery", () => {
       expect(openRun, providerRecoveryPolicy).not.toHaveBeenCalled();
     }
 
-    // Untrusted plain text containing runner_revision_mismatch must NOT suppress replacement when policy allows it.
     const untrustedCheckpoint: PersistedNativeSession = {
       backendKind: "mock", sessionId: "driver-untrusted", identity,
       providerSessionId: "provider-untrusted", providerRecoveryPolicy: "allow_replacement_after_resume_failure",

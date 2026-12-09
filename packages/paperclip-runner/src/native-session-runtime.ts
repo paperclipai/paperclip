@@ -2772,9 +2772,6 @@ export async function executeNativeSession(
     if (!recovery.recovered || !recovery.session) {
       const recoveryErrorOptions =
         recovery.cause !== undefined ? { cause: recovery.cause } : undefined;
-      // A pre-turn Runner revision mismatch comes from environment-task control
-      // plane coordination before any Runner/provider turn starts. Preserve its
-      // typed cause and never replace the saved provider session for it.
       if (isEnvironmentTaskRunnerRevisionMismatch(recovery.cause)) {
         const failure = new Error(
           `native_session_recovery_failed: ${recovery.reason ?? "unknown"}`,

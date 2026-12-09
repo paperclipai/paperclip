@@ -588,7 +588,6 @@ export interface HarnessSessionRecoveryResult {
   recovered: boolean;
   session?: HarnessSession;
   reason?: string;
-  /** Original error that caused recovery to fail, preserved non-enumerably for typed upstream classification. */
   cause?: unknown;
   /** Closed runner class of a deterministic recovery failure. */
   failureClass?: RunnerRecoveryFailureClass;
@@ -599,9 +598,6 @@ export interface HarnessSessionRecoveryResult {
   runnerExitConfirmed?: true;
 }
 
-/** Attaches the original recovery failure as a non-enumerable `cause` so
- * upstream classifiers preserve typed error metadata without changing
- * enumerable `{ recovered, reason }` shapes. */
 export function withRecoveryCause<T extends { recovered: boolean }>(
   result: T,
   cause: unknown,
@@ -625,8 +621,6 @@ function ownDescriptorValue(value: unknown, key: string): unknown {
   }
 }
 
-/** Matches `@paperclipai/plugin-sdk`'s `readEnvironmentTaskErrorCode(error) === "runner_revision_mismatch"`
- * without adding a cross-package runtime dependency. Never trusts plain message text. */
 export function isEnvironmentTaskRunnerRevisionMismatch(error: unknown): boolean {
   for (
     let current = error, depth = 0;
