@@ -119,6 +119,25 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
       message: "Retry is waiting for the previous environment to stop. Your message is saved." });
   });
 
+  it("keeps the saved-message sentence for an overdue automatic retry that carries a person's message", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Overdue retry", issuePrefix: `O${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Retrying agent", adapterType: "process" });
+    const tasks = await db.insert(issues).values(["timer", "person"]
+      .map(title => ({ companyId, title, status: "in_progress", assigneeAgentId: agentId }))).returning();
+    const [timer, person] = tasks;
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId: person!.id, authorUserId: "board-user",
+      authorType: "user", body: "Please continue" }).returning();
+    for (const task of tasks) await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: task.id,
+      status: "scheduled_retry", errorCode: "adapter_failed", scheduledRetryAt: new Date(Date.now() - 60 * 60_000),
+      scheduledRetryAttempt: 1, scheduledRetryReason: "transient_failure",
+      contextSnapshot: { issueId: task.id, ...(task.id === person!.id ? { wakeCommentId: comment!.id } : {}) } });
+    const presentations = await taskInterruptionPresentations(db, companyId, tasks);
+    expect(presentations.get(person!.id)).toMatchObject({ state: "failed", canRetry: true, hasSavedInput: true });
+    expect(presentations.get(timer!.id)).toMatchObject({ state: "failed", canRetry: true });
+    expect(presentations.get(timer!.id)?.hasSavedInput).toBeUndefined();
+  });
+
   it("answers a refused Retry with the saved-message sentence only when a message was saved", async () => {
     const companyId = randomUUID(), agentId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Refused Retry", issuePrefix: `F${companyId.slice(0, 7)}` });
