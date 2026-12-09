@@ -35,6 +35,7 @@ import { waitForStoppedRuns } from "../../lib/wait-for-stopped-runs";
 import { getLastComposerEffort } from "../../lib/recent-composer-effort";
 import type { ComposerRunSettings } from "./composer-run-settings";
 import { issuesApi } from "@/api/issues";
+import { activityApi } from "@/api/activity";
 import { recallableInput, sentTaskCommentIds, useTaskChatInputHistory } from "./useTaskChatInputHistory";
 
 // The session lookup never answers on its own; tests set the account directly.
@@ -4554,5 +4555,94 @@ describe("task input history", () => {
     flushSync(() => goal!.click());
     await flushAsync();
     expect(editable().textContent).toBe(`/goal ${recalled}`);
+  });
+
+  it("bounds history work for hundreds of comments and activity records", async () => {
+    const total = 600;
+    const pageSize = 50;
+    const live = 200;
+    const work = { stamps: 0, events: 0 };
+    const limits = { stamps: Infinity, events: Infinity };
+    const spend = (kind: "stamps" | "events") => {
+      if (++work[kind] > limits[kind]) throw new Error(`history ${kind} exceeded ${limits[kind]}`);
+    };
+    const measure = (stamps: number, events: number) => {
+      Object.assign(work, { stamps: 0, events: 0 });
+      Object.assign(limits, { stamps, events });
+    };
+    const rows = Array.from({ length: total }, (_, index) => {
+      const legacy = index % 3 === 0;
+      const agent = index % 5 === 0;
+      const row = comment(`comment-${String(index).padStart(4, "0")}`, {
+        body: `Message ${index}`,
+        createdAt: new Date(Date.UTC(2026, 0, 1) - index * 60_000),
+        clientRequestId: legacy ? null : `request-${index}`,
+        ...(agent ? { authorType: "agent" as const, authorUserId: null, authorAgentId: "agent" } : {}),
+      });
+      return new Proxy(row, {
+        get(target, property, receiver) {
+          if (property === "createdAt") spend("stamps");
+          return Reflect.get(target, property, receiver);
+        },
+      });
+    });
+    const receipts = rows.filter((_, index) => index % 3 === 0).map((row, index) => ({
+      id: `receipt-${index}`, companyId: scope.companyId, entityType: "issue", entityId: scope.issueId,
+      action: "issue.comment_added", actorType: "user", actorId: scope.userId, agentId: null, runId: null,
+      createdAt: new Date(0), details: { commentId: row.id },
+    }) as ActivityEvent);
+    const noise = Array.from({ length: 400 }, (_, index) => ({
+      ...receipts[0]!, id: `noise-${index}`, action: "issue.updated", details: { commentId: `other-${index}` },
+    }) as ActivityEvent);
+    const activity = [...receipts, ...noise].map(event => new Proxy(event, {
+      get(target, property, receiver) {
+        spend("events");
+        return Reflect.get(target, property, receiver);
+      },
+    }));
+    const older = rows.slice(live);
+    const list = vi.spyOn(issuesApi, "listComments").mockImplementation(async (_issueId, options) => {
+      const start = options?.after ? older.findIndex(row => row.id === options.after) + 1 : 0;
+      return older.slice(start, start + pageSize);
+    });
+    const facts = vi.spyOn(activityApi, "inputFactsForIssue").mockImplementation(async (_issueId, ids) =>
+      receipts.filter(event => ids.includes(event.details!.commentId as string)));
+    let history!: ReturnType<typeof useTaskChatInputHistory>;
+    function Probe({ comments, events }: { comments: IssueComment[]; events: ActivityEvent[] }) {
+      history = useTaskChatInputHistory(scope, true, queued, comments, null, events, true);
+      return null;
+    }
+    const queued = new Set<string>();
+    const recent = rows.slice(0, live);
+    const expected = rows.filter((_, index) => index % 5 !== 0).length;
+    try {
+      render(<Probe comments={recent} events={activity} />);
+      for (let page = 0; history.list.length < expected; page++) {
+        expect(page).toBeLessThan(total / pageSize);
+        const before = history.list.length;
+        flushSync(() => history.loadListPage());
+        await vi.waitFor(() => expect(history.list.length).toBeGreaterThan(before));
+      }
+      expect(history.list).toHaveLength(expected);
+      expect(history.list[0]?.id).toBe(rows[1]!.id);
+      expect(history.list.at(-1)?.id).toBe(rows[total - 1]!.id);
+      expect(list.mock.calls.length).toBeGreaterThanOrEqual(older.length / pageSize);
+
+      measure(0, 0);
+      for (let pass = 0; pass < 5; pass++) render(<Probe comments={recent} events={activity} />);
+      expect(work).toEqual({ stamps: 0, events: 0 });
+      expect(history.list).toHaveLength(expected);
+
+      for (const next of [{ comments: [...recent], events: activity }, { comments: recent, events: [...activity] }]) {
+        measure(total + 2, 12 * activity.length);
+        render(<Probe {...next} />);
+        expect(work.stamps).toBeGreaterThanOrEqual(total);
+        expect(work.events).toBeGreaterThanOrEqual(activity.length);
+        expect(history.list).toHaveLength(expected);
+      }
+    } finally {
+      list.mockRestore();
+      facts.mockRestore();
+    }
   });
 });

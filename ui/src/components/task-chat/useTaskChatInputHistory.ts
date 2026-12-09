@@ -74,9 +74,14 @@ type PageCache = {
   boundary?: IssueComment;
 };
 
-function newestFirst(a: IssueComment, b: IssueComment) {
-  return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime() ||
-    (a.id === b.id ? 0 : a.id > b.id ? -1 : 1);
+type TimedRow = { row: IssueComment; time: number };
+
+function timed(row: IssueComment): TimedRow {
+  return { row, time: new Date(row.createdAt).getTime() };
+}
+
+function newestFirst(a: TimedRow, b: TimedRow) {
+  return b.time - a.time || (a.row.id === b.row.id ? 0 : a.row.id > b.row.id ? -1 : 1);
 }
 
 export function useTaskChatInputHistory(
@@ -105,19 +110,20 @@ export function useTaskChatInputHistory(
   const entries = useMemo(() => {
     if (!key || !scope) return [];
     const pages = cache?.key === key ? cache : undefined;
-    const rows = new Map(pages?.rows);
-    let visible = comments;
+    const rows = new Map<string, TimedRow>();
+    for (const row of pages?.rows.values() ?? []) rows.set(row.id, timed(row));
+    let visible = comments.map(timed);
     if (liveBoundary !== undefined && pages?.after !== null) {
-      const boundary = pages?.boundary && (!liveBoundary || newestFirst(pages.boundary, liveBoundary) > 0)
-        ? pages.boundary
-        : liveBoundary;
+      const cached = pages?.boundary ? timed(pages.boundary) : null;
+      const live = liveBoundary ? timed(liveBoundary) : null;
+      const boundary = cached && (!live || newestFirst(cached, live) > 0) ? cached : live;
       visible = boundary
-        ? comments.filter(row => newestFirst(row, boundary) <= 0)
-        : [...comments].sort(newestFirst).slice(0, COMPACT_WINDOW_SIZE);
+        ? visible.filter(item => newestFirst(item, boundary) <= 0)
+        : visible.sort(newestFirst).slice(0, COMPACT_WINDOW_SIZE);
     }
-    for (const row of visible) rows.set(row.id, row);
+    for (const item of visible) rows.set(item.row.id, item);
     const liveSentIds = sentTaskCommentIds(activity, scope);
-    return Array.from(rows.values()).sort(newestFirst).flatMap(row => {
+    return Array.from(rows.values()).sort(newestFirst).flatMap(({ row }) => {
       if (removedIds.has(row.id) || queuedIds?.has(row.id) || ("clientStatus" in row && row.clientStatus)) return [];
       const entry = recallableInput(row, scope, liveSentIds.has(row.id) || pages?.sentIds.has(row.id));
       return entry ? [entry] : [];
