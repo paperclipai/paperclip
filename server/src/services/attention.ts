@@ -2139,6 +2139,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             ? providerLimitForHold({ runId: run.id, agentId: run.agentId, agentName: run.agentName, account: run.account, taskId: issueId },
               { providerLimitResetAt: run.providerRetryAt }, "") : undefined);
           const dedupKey = `run:${run.id}`;
+          const failedAttemptCount = "failedAttemptCount" in run ? run.failedAttemptCount : undefined;
           if (!summaryOnly && issueId) {
             if (issue) contextIssueIdByDedupKey.set(dedupKey, issue.id);
             imageIssueIdByDedupKey.set(dedupKey, issueId);
@@ -2162,9 +2163,14 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 errorCode: run.errorCode,
                 error: run.error ? withoutSqlStatementText(run.error) : run.error,
                 retryExhaustedReason: run.exhaustionMessage,
+                failedAttemptCount,
               },
             },
-            whyNow: "Run failed after automatic retries were exhausted.",
+            whyNow: run.exhaustionMessage
+              ? "Run failed after automatic retries were exhausted."
+              : (failedAttemptCount ?? 0) > 1
+                ? `Run failed; the task now has ${failedAttemptCount} failed runs and no newer run replaced it.`
+                : "Run failed and no newer run replaced it.",
             // PAP-749 Rule 7: offer only what works. Retry uses the task retry
             // (POST /issues/:id/retry); reassigning happens on the task; hiding
             // the card is "Archive for me" in the Close… menu.
@@ -2177,7 +2183,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                   { id: "inspect", label: "Open run", description: "Open the run log to see why it failed." },
                 ),
             inlineResolvable: Boolean(issueId),
-            entryRule: "latest failed/timed_out run has a Bounded retry exhausted lifecycle event.",
+            entryRule: run.exhaustionMessage
+              ? "latest failed/timed_out run has a Bounded retry exhausted lifecycle event."
+              : "latest failed/timed_out run for the issue/agent pair.",
             exitRule: "A newer run exists for the same issue/agent pair or the row is dismissed.",
             dedupKey,
             severity: "high",
@@ -2189,6 +2197,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             detail: {
               kind: "failed_run",
               agentName: run.agentName,
+              failedAttemptCount,
               // Rows saved before SQL text was kept out of run errors still carry it.
               failureReasonExcerpt: excerpt((run.error ? withoutSqlStatementText(run.error) : null) ?? run.exhaustionMessage ?? run.errorCode),
               images: [],
