@@ -14,6 +14,8 @@ import { FilePreviewModeToggle, type FilePreviewMode } from "@/components/FilePr
 import { isHtmlPreview } from "@/lib/html-preview";
 import { attachmentDownloadPath, isMarkdownAttachment, isTextAttachment } from "@/lib/issue-attachments";
 import { queryKeys } from "@/lib/queryKeys";
+import { useAttachmentViewerSlot } from "@/plugins/attachment-viewer";
+import { PluginAttachmentViewer } from "./PluginAttachmentViewer";
 
 import { readTextPreview, TEXT_PREVIEW_MAX_BYTES } from "@/lib/text-preview";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
@@ -62,13 +64,15 @@ export function TaskAttachmentPanel({ issueId, attachmentId }: { issueId: string
   // Re-resolve against this task's authorized attachment list; never trust persisted URLs.
   const attachment = attachments.data?.find((item) => item.id === attachmentId);
   const eligible = attachment && isTextAttachment(attachment) && attachment.byteSize <= TEXT_PREVIEW_MAX_BYTES;
+  const viewer = useAttachmentViewerSlot(attachment);
+  const viewerShown = Boolean(viewer.slot && viewer.ready);
   const content = useQuery({
     queryKey: ["task-text-attachment", issueId, attachmentId],
     queryFn: async ({ signal }) => readTextPreview(await fetch(
       `/api/attachments/${encodeURIComponent(attachmentId)}/content`,
       { signal, credentials: "same-origin" },
     )),
-    enabled: Boolean(eligible),
+    enabled: Boolean(eligible) && !viewerShown,
   });
   const attachmentsView = useQueryView(attachments);
   const contentView = useQueryView(content);
@@ -85,6 +89,7 @@ export function TaskAttachmentPanel({ issueId, attachmentId }: { issueId: string
     );
   }
   if (!attachment) return <p className="p-4 text-sm" role="status">File no longer available. Close this tab or choose another file.</p>;
+  if (viewer.slot && viewer.ready) return <PluginAttachmentViewer key={`${attachment.id}:${viewer.slot.pluginId}`} slot={viewer.slot} attachment={attachment} />;
   const downloadUrl = attachmentDownloadPath(attachment);
   if (!eligible || contentView.kind === "error") {
     return (

@@ -1702,6 +1702,7 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "contextMenuItem",
   "commentAnnotation",
   "commentContextMenuItem",
+  "attachmentViewer",
   "settingsPage",
   "companySettingsPage",
 ] as const;

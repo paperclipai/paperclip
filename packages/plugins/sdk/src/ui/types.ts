@@ -271,6 +271,21 @@ export interface PluginDetailTabProps {
   };
 }
 
+export interface PluginAttachmentViewerProps {
+  context: PluginHostContext & {
+    entityId: string;
+    entityType: "issue";
+  };
+  attachment: {
+    id: string;
+    issueId: string;
+    filename: string;
+    contentType: string;
+    byteSize: number;
+    readContent(options?: { signal?: AbortSignal }): Promise<Blob>;
+  };
+}
+
 /** A single installed contribution replaces the organization menu. The host
  * reserves the trigger while loading and uses its built-in menu when absent,
  * ambiguous, or on render failure.
