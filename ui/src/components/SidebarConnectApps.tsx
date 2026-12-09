@@ -166,7 +166,7 @@ function FallbackGlyph({
   const initial = (label.trim()[0] ?? "?").toUpperCase();
   return (
     <span
-      className={cn("sidebar-connect-apps-fallback", className)}
+      className={cn("sidebar-connect-apps-fallback inline-flex", className)}
       data-slot="sidebar-connect-apps-fallback"
       aria-hidden="true"
     >

@@ -6399,7 +6399,6 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 }
 
 .sidebar-connect-apps-fallback {
-  display: inline-flex;
   align-items: center;
   justify-content: center;
   width: var(--connect-apps-tile-icon-size);

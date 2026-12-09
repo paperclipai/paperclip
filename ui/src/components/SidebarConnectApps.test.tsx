@@ -242,6 +242,24 @@ describe("SidebarConnectApps", () => {
       '[data-app-id="github"] [data-slot="sidebar-connect-apps-fallback"]',
     );
     expect(fallbackGlyph?.textContent).toBe("G");
+    // If the light asset fails while the dark variant still works, keep the dark <img>
+    // and hide the light-only fallback in dark mode.
+    const linearLightImg = container.querySelector<HTMLImageElement>(
+      '[data-app-id="linear"] img[src="/brands/apps/linear.svg"]',
+    );
+    expect(linearLightImg).not.toBeNull();
+    act(() => {
+      linearLightImg!.dispatchEvent(new Event("error"));
+    });
+    const linearFallback = container.querySelector(
+      '[data-app-id="linear"] [data-slot="sidebar-connect-apps-fallback"]',
+    );
+    expect(linearFallback?.textContent).toBe("L");
+    expect(linearFallback?.className).toContain("inline-flex");
+    expect(linearFallback?.className).toContain("dark:hidden");
+    expect(
+      container.querySelector('[data-app-id="linear"] img[src="/brands/apps/linear-dark.svg"]'),
+    ).not.toBeNull();
   });
 
   it("renders monogram fallbacks when the brand manifest fails to load", async () => {
