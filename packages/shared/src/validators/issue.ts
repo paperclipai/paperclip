@@ -2513,10 +2513,26 @@ export const upsertIssueDocumentSchema = z.object({
   baseRevisionId: z.string().guid().nullable().optional(),
 });
 
+export const issueDocumentAttachmentCreationSchema = upsertIssueDocumentSchema.extend({
+  sourceAttachmentId: z.string().uuid(),
+  baseRevisionId: z.null(),
+  format: z.literal("markdown"),
+});
+
+export const putIssueDocumentSchema = z.union([
+  z.object({ attachmentCreation: issueDocumentAttachmentCreationSchema }).strict(),
+  upsertIssueDocumentSchema.extend({
+    attachmentCreation: z.never().optional(),
+    sourceAttachmentId: z.never().optional(),
+  }),
+]);
+
 export const restoreIssueDocumentRevisionSchema = z.object({});
 
 export type IssueDocumentFormat = z.infer<typeof issueDocumentFormatSchema>;
 export type UpsertIssueDocument = z.infer<typeof upsertIssueDocumentSchema>;
+export type IssueDocumentAttachmentCreation = z.infer<typeof issueDocumentAttachmentCreationSchema>;
+export type PutIssueDocument = z.infer<typeof putIssueDocumentSchema>;
 export type RestoreIssueDocumentRevision = z.infer<
   typeof restoreIssueDocumentRevisionSchema
 >;

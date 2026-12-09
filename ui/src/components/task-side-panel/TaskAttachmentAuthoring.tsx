@@ -78,7 +78,7 @@ function AccountAttachmentAuthoring({ companyId, issueId, attachmentId, owner, o
     await verify();
   };
 
-  const isSourceDocument = (document: IssueDocument & { sourceAttachmentId?: string }) =>
+  const isSourceDocument = (document: IssueDocument) =>
     document.sourceAttachmentId === attachmentId && document.key === key && document.issueId === issueId &&
     document.companyId === companyId && document.format === "markdown" &&
     isUuidLike(document.id) && isUuidLike(document.latestRevisionId);

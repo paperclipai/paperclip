@@ -173,7 +173,7 @@ import {
   submitIssueThreadInteractionVerdictsSchema,
   updateIssueWorkProductSchema,
   updateDocumentAnnotationThreadSchema,
-  upsertIssueDocumentSchema,
+  putIssueDocumentSchema,
   updateIssueSchema,
   isClosedIsolatedExecutionWorkspace,
   isMarkdownArtifactWorkProduct,
@@ -12150,14 +12150,7 @@ export function issueRoutes(
 
   router.put(
     "/issues/:id/documents/:key",
-    validate(z.union([
-      z.object({ attachmentCreation: upsertIssueDocumentSchema.extend({
-        sourceAttachmentId: z.string().uuid(),
-        baseRevisionId: z.null(),
-        format: z.literal("markdown"),
-      }) }).strict(),
-      upsertIssueDocumentSchema.extend({ attachmentCreation: z.never().optional(), sourceAttachmentId: z.never().optional() }),
-    ])),
+    validate(putIssueDocumentSchema),
     async (req, res) => {
       const id = req.params.id as string;
       const issue = await getAccessibleResource(

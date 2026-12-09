@@ -39,6 +39,7 @@ import type {
   IssueTreeControlPreview,
   IssueTreeHold,
   IssueWatchdog,
+  IssueDocumentAttachmentCreation,
   IssueWorkProduct,
   RunnerGoalActionAccepted,
   RunnerGoalActionRequest,
@@ -765,20 +766,17 @@ export const issuesApi = {
       options,
     ),
   getAttachmentDocument: (id: string, key: string) =>
-    api.get<IssueDocument & { sourceAttachmentId?: string }>(
+    api.get<IssueDocument>(
       `/issues/${id}/documents/${encodeURIComponent(key)}`,
       { fresh: true, cache: "no-store" },
     ),
-  createAttachmentDocument: async (id: string, key: string, attachmentCreation: UpsertIssueDocument & {
-    sourceAttachmentId: string;
-    baseRevisionId: null;
-  }) => {
+  createAttachmentDocument: async (id: string, key: string, attachmentCreation: IssueDocumentAttachmentCreation) => {
     const response = await requestResponse(`/issues/${id}/documents/${encodeURIComponent(key)}`, {
       method: "PUT",
       body: JSON.stringify({ attachmentCreation }),
     });
     if (response.status !== 201) throw new Error("The document creation receipt could not be confirmed");
-    return readApiJson<IssueDocument & { sourceAttachmentId?: string }>(response);
+    return readApiJson<IssueDocument>(response);
   },
   upsertDocument: (id: string, key: string, data: UpsertIssueDocument) =>
     api.put<IssueDocument>(

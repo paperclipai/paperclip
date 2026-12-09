@@ -202,6 +202,7 @@ export interface IssueDocumentSummary {
 
 export interface IssueDocument extends IssueDocumentSummary {
   body: string;
+  sourceAttachmentId?: string;
 }
 
 /** Unreadable or nonexistent tasks are omitted. A readable task without the key has document: null. */
