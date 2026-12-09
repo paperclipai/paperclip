@@ -289,6 +289,18 @@ for the final proof before removal; a changed source or revoked grant retains st
 After archival, existing consent remains usable only for host-issued workspace
 inspection and removal. New provisioning and new consent remain blocked.
 
+A background refusal that only a person can clear carries a closed reason in the
+JSON-RPC error data: the project has no GitHub authorization, the selected
+authorization is gone, it does not include the repository, or its credential is
+unavailable. `readHostCallRefusalReason(error)` from `@paperclipai/plugin-sdk`
+returns `git_authorization_required` for these refusals and `null` for every
+other failure, including scope, trust-policy and transient errors. A credential
+lookup that fails temporarily, such as while another request refreshes the same
+OAuth grant, is a transient error and carries no reason. A storage
+provider can use it to report `credential_unavailable` instead of waiting for
+storage that cannot be provisioned until someone authorizes or reconnects GitHub.
+Core's message text stays in the RPC message; plugins must not parse it.
+
 The provider receives a transient GitHub token with its existing provider
 permissions. This is not a repository-scoped or read-only token minting API.
 Only grant-listed repositories can trigger background export. Plugins must never

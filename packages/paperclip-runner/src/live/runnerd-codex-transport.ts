@@ -5844,6 +5844,28 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return ticket;
   }
 
+  async #refreshWarmTransitionBootstrapTicket(
+    core: DurablePrpControlPlane,
+    warmRecovery: {
+      transitionId: string;
+      runnerState: Record<string, unknown>;
+    },
+  ): Promise<string> {
+    this.#assertStartupOpen();
+    await this.options.authorizeWarmTransitionRecovery?.("before_spawn");
+    this.#assertStartupOpen();
+    const ticket = core.issueWarmTransitionBootstrapTicket(
+      {
+        transitionId: warmRecovery.transitionId,
+        runnerState: warmRecovery.runnerState,
+      },
+      RUNNER_BOOTSTRAP_TICKET_TTL_MS,
+    );
+    await core.flushCheckpoint();
+    this.#assertStartupOpen();
+    return ticket;
+  }
+
   #assertStartupOpen(): void {
     if (this.#closed) throw new Error("runnerd transport closed during provider startup");
   }
@@ -6771,7 +6793,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await release?.();
     }
     this.#assertStartupOpen();
-    const admissionDeadline = this.#coldAdmissionDeadline();
     const bootstrapTicket = core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
     await core.flushCheckpoint();
     this.#assertStartupOpen();
@@ -6826,6 +6847,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#startPump();
     await this.#waitCommand("run.prepare", undefined, undefined, true);
     this.#startupSteps?.advance("runner.process.launch", "provider.session.load");
+    // Compute the cold admission deadline after registration and run.prepare so
+    // remote runtime staging does not spend the session.open budget.
+    const admissionDeadline = this.#coldAdmissionDeadline();
     await this.#waitCommand("session.open", undefined, admissionDeadline, true);
     await this.#waitForProviderIdentity(undefined, admissionDeadline);
     this.#startupSteps?.end();
@@ -7640,9 +7664,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     // A replacement executor restores its cold provider before acknowledging recovery.
     this.#assertStartupOpen();
-    const admissionDeadline = this.#sourceAttachmentDeadline === null
-      ? this.#coldAdmissionDeadline(adoptedRunner === undefined)
-      : Math.min(this.#waitNow() + 30_000, this.#onWaitClock(this.#sourceAttachmentDeadline));
     // An adopted runner is already live: no launch step (a launch span means a fresh process).
     if (adoptedRunner) this.#startupSteps?.end();
     else this.#startupSteps?.begin("runner.process.launch");
@@ -7686,7 +7707,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           diagnosticsDirectory: resolve(this.#root, "diagnostics"),
           processLauncher: this.options.runnerProcessLauncher,
           isRunnerConnected: () => core.activeRunnerConnectionCount() > 0,
-          ...(warmRecovery ? {} : { refreshBootstrapTicket: () => this.#refreshBootstrapTicket(core) }),
+          refreshBootstrapTicket: () => warmRecovery
+            ? this.#refreshWarmTransitionBootstrapTicket(core, warmRecovery)
+            : this.#refreshBootstrapTicket(core),
         });
     if (handle) {
       this.#handle = handle;
@@ -7799,6 +7822,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     // Only a replacement executor can be restoring a cold Pi process. Share
     // one deadline across every recovery barrier; live adoption stays at 30 s.
+    // Compute after registration readiness so remote runtime staging does not
+    // spend the cold recovery admission budget.
+    const admissionDeadline = this.#sourceAttachmentDeadline === null
+      ? this.#coldAdmissionDeadline(adoptedRunner === undefined)
+      : Math.min(this.#waitNow() + 30_000, this.#onWaitClock(this.#sourceAttachmentDeadline));
     if (runAttachment) {
       try {
         await this.#waitCommand("run.attach", runAttachment.commandId, admissionDeadline, true);
