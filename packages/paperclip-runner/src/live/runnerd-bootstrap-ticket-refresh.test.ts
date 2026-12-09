@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { chmod, cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,7 +12,9 @@ import type { NativeExecutionInput } from "../contracts/native-execution.js";
 import { QUALIFIED_ACPX_PROFILES } from "../drivers/acpx/qualified-profiles.js";
 import { codexSemanticToolSpecs } from "../drivers/codex/codex-app-server-driver.js";
 import { createNativeSessionBackend } from "../index.js";
-import type { RunnerProcessLaunchSpec } from "../control-plane/durable-prp-control-plane.js";
+import * as durableControlPlane from "../control-plane/durable-prp-control-plane.js";
+import type { DurablePrpControlPlane, RunnerProcessLaunchSpec } from "../control-plane/durable-prp-control-plane.js";
+import { committableStore } from "../../test/support/runnerd-transport.js";
 import { createRunnerProviderLaunch, runnerLaunchRequirementsDigest,
   type RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
 import { createCapabilityRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "./runnerd-codex-transport.js";
@@ -353,3 +356,212 @@ it("gives a cold ACPX Pi recovery respawn its full admission deadline after slow
     await rm(root, { recursive: true, force: true });
   }
 }, 45_000);
+
+it.each(["succeeds", "denied"] as const)(
+  "refreshes the warm-transition bootstrap ticket after slow remote staging (%s)",
+  async (mode) => {
+    const root = await mkdtemp(join(tmpdir(), `runner-warm-ticket-refresh-${mode}-`));
+    const binary = defaultCapabilityRunnerdBinary();
+    const oldIdentity = {
+      runnerInstanceId: "runner-warm-refresh",
+      environmentLeaseId: "lease-warm-refresh",
+      runId: "run-warm-1",
+      normalizedSessionId: "session-warm-refresh",
+      turnId: "turn-warm-1",
+      itemId: "item-warm-1",
+    };
+    const desired = {
+      ...oldIdentity,
+      runId: "run-warm-2",
+      turnId: "turn-warm-2",
+      itemId: "item-warm-2",
+    };
+    const cores: DurablePrpControlPlane[] = [];
+    const OriginalCore = durableControlPlane.DurablePrpControlPlane;
+    const coreSpy = vi
+      .spyOn(durableControlPlane, "DurablePrpControlPlane")
+      .mockImplementation(function (options: ConstructorParameters<typeof OriginalCore>[0]) {
+        const core = new OriginalCore(options);
+        cores.push(core);
+        return core;
+      } as unknown as typeof OriginalCore);
+
+    const sharedOptions = {
+      runnerBinary: binary,
+      codexCommand: fakeCodex,
+      codexArgs: ["--state-file", join(root, "fake-codex-state.json")],
+      stateDirectory: root,
+      lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 },
+      runnerReconnectGraceMs: 5_000,
+    };
+
+    const routes = new Map<string, { core: DurablePrpControlPlane; generation: symbol }>();
+    const routeServer = createServer((_request, response) => response.writeHead(404).end());
+    routeServer.on("upgrade", (request, socket, head) => {
+      const entry = routes.get(request.url ?? "");
+      if (!entry) {
+        socket.destroy();
+        return;
+      }
+      entry.core.handleUpgrade(request, socket, request.url!, head);
+    });
+    await new Promise<void>(resolveListen => routeServer.listen(0, "127.0.0.1", resolveListen));
+    const routeAddress = routeServer.address();
+    const routePort = routeAddress && typeof routeAddress === "object" ? routeAddress.port : 0;
+    const registerRoute = (
+      core: DurablePrpControlPlane,
+      routeIdentity = core.store.state.identity,
+      ready?: () => Promise<void>,
+    ) => {
+      const path = `/api/runner/v1/connect/${routeIdentity.runId}`;
+      const generation = Symbol();
+      routes.set(path, { core, generation });
+      return {
+        connection: {
+          mode: "connect" as const,
+          connectUrl: `ws://127.0.0.1:${routePort}${path}`,
+        },
+        ...(ready ? { ready } : {}),
+        release: () => {
+          if (routes.get(path)?.generation === generation) routes.delete(path);
+        },
+      };
+    };
+
+    const first = createCapabilityRunnerdCodexTransport({
+      ...sharedOptions,
+      prpIdentity: oldIdentity,
+      controlPlaneRegistration: async (core, routeIdentity) => registerRoute(core, routeIdentity),
+    });
+    let openedThread!: { id: string; sessionId: string };
+    try {
+      await first.transport.request("initialize", {});
+      const started = await first.transport.request("thread/start", {
+        cwd: root,
+        dynamicTools: [],
+      });
+      openedThread = started.thread as { id: string; sessionId: string };
+      const firstPid = first.evidence().runnerPid!;
+      const core = cores[0]!;
+      const store = committableStore(core);
+      const commit = store.commit.bind(store);
+      let lossObserved = false;
+      let signalLoss!: () => void;
+      const loss = new Promise<void>(resolveLoss => { signalLoss = resolveLoss; });
+      let detached: Promise<void> | undefined;
+      const commitSpy = vi.spyOn(store, "commit").mockImplementation(candidate => {
+        if (lossObserved) throw new Error("fixture controller persistence unavailable after loss");
+        if (candidate.warmTransition?.phase === "prepared") {
+          lossObserved = true;
+          commit(candidate);
+          for (const [path, entry] of routes) {
+            if (entry.core === core) routes.delete(path);
+          }
+          core.disconnectActiveRunner();
+          detached = first.transport.detachControllerForRestart!();
+          signalLoss();
+          throw new Error("fixture interrupted exact result commit");
+        }
+        commit(candidate);
+      });
+      const attachment = first.transport.attachRun!({
+        runId: desired.runId,
+        turnId: desired.turnId,
+        itemId: desired.itemId,
+      });
+      void attachment.catch(() => undefined);
+      await loss;
+      await detached!;
+      commitSpy.mockRestore();
+      try { process.kill(firstPid, "SIGKILL"); } catch { /* already exited */ }
+    } finally {
+      coreSpy.mockRestore();
+      await first.transport.close().catch(() => undefined);
+    }
+
+    const runnerState = JSON.parse(await readFile(join(root, "runner", "runner-state.json"), "utf8"));
+    expect(runnerState.warmTransition?.phase).toBe("prepared");
+
+    const { advanceRunningTime } = createRunningClockAdvancer();
+    let markProcessStarted!: () => void;
+    const processStarted = new Promise<void>(resolveReady => { markProcessStarted = resolveReady; });
+    let beforeSpawnChecks = 0;
+    let spawnedProcesses = 0;
+    let refreshedTicket: string | undefined;
+    let initialTicket: string | undefined;
+
+    const resumed = createCapabilityRunnerdCodexTransport({
+      ...sharedOptions,
+      prpIdentity: desired,
+      resumeProviderSession: {
+        driverSessionId: openedThread.id,
+        providerSessionId: openedThread.sessionId,
+      },
+      warmTransitionRegistrationMode: "routed_connect",
+      readRunnerState: async () => JSON.parse(await readFile(join(root, "runner", "runner-state.json"), "utf8")),
+      authorizeWarmTransitionRecovery: async stage => {
+        if (stage === "before_spawn") {
+          beforeSpawnChecks += 1;
+          if (mode === "denied" && beforeSpawnChecks === 2) {
+            throw new Error("fixture warm recovery revoked during staging");
+          }
+        }
+      },
+      controlPlaneRegistration: async (core, routeIdentity) =>
+        registerRoute(core, routeIdentity, async () => { await processStarted; }),
+      runnerProcessLauncher: (spec: RunnerProcessLaunchSpec) => {
+        let kill: (signal?: NodeJS.Signals | number) => boolean = () => false;
+        const child = {
+          pid: undefined as number | undefined,
+          exitCode: null,
+          signalCode: null,
+          kill: (signal?: NodeJS.Signals | number) => kill(signal),
+        };
+        const completion = (async () => {
+          initialTicket = spec.environment.PAPERCLIP_RUNNER_BOOTSTRAP_TICKET;
+          await advanceRunningTime(STAGING_MS);
+          expect(spec.refreshBootstrapTicket).toBeTypeOf("function");
+          const ticket = await spec.refreshBootstrapTicket!();
+          refreshedTicket = ticket;
+          markProcessStarted();
+          spawnedProcesses += 1;
+          const runner = spawn(binary, [...spec.args], {
+            env: { ...spec.environment, PAPERCLIP_RUNNER_BOOTSTRAP_TICKET: ticket },
+            stdio: "ignore",
+          });
+          child.pid = runner.pid;
+          kill = signal => runner.kill(signal);
+          return await new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>(
+            (resolveExit, reject) => {
+              runner.once("error", reject);
+              runner.once("exit", (code, signal) => resolveExit({ code, signal, stdout: "", stderr: "" }));
+            },
+          );
+        })();
+        return { child: child as never, completion };
+      },
+    });
+    try {
+      await resumed.transport.request("initialize", {});
+      if (mode === "denied") {
+        await expect(resumed.transport.request("thread/read", {})).rejects.toThrow(
+          "fixture warm recovery revoked during staging",
+        );
+        expect(spawnedProcesses).toBe(0);
+        expect(beforeSpawnChecks).toBe(2);
+      } else {
+        const read = await resumed.transport.request("thread/read", {});
+        expect(read.thread).toMatchObject({ id: openedThread.id, sessionId: openedThread.sessionId });
+        expect(refreshedTicket).toBeDefined();
+        expect(refreshedTicket).not.toBe(initialTicket);
+        expect(spawnedProcesses).toBe(1);
+        expect(beforeSpawnChecks).toBe(2);
+      }
+    } finally {
+      await resumed.transport.close().catch(() => undefined);
+      await new Promise<void>(resolveClose => routeServer.close(() => resolveClose()));
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  45_000,
+);
