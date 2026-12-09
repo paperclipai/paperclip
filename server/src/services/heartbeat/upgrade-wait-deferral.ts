@@ -42,10 +42,6 @@ export interface PreTurnUpgradeWaitDeferralDependencies {
       payload: Record<string, unknown>;
     },
   ) => Promise<unknown>;
-  releaseIssueExecutionAndPromote: (
-    run: HeartbeatRun,
-    opts: { suppressImmediateRecovery: boolean },
-  ) => Promise<unknown>;
   finalizeAgentStatus: (
     agentId: string,
     outcome: "cancelled",
@@ -84,17 +80,63 @@ export async function deferPreTurnUpgradeWait(
   if (consumedAttempts >= retryConfig.maxAttempts) {
     return false;
   }
+  const currentRun = await deps.getRun(run.id).catch(() => null);
+  if (currentRun && currentRun.status !== "running") {
+    // If the native projection already committed this pre-turn upgrade wait as
+    // `failed`, let the caller fall through so it schedules the retry and
+    // settles the deferred Sentry decision report.
+    if (
+      currentRun.status === "failed" &&
+      (currentRun.errorCode === RUNNER_REVISION_MISMATCH_CODE ||
+        currentRun.errorCode === COMPUTER_UPDATING_CODE)
+    ) {
+      return false;
+    }
+    logger.info(
+      { runId: run.id, errorCode, currentStatus: currentRun.status },
+      "skipping upgrade-wait deferral finalization because the run already left running state",
+    );
+    return true;
+  }
+
+  const bootstrapResultJson = {
+    ...extraResultJson,
+    executionRecovery: {
+      kind: "bootstrap",
+      providerWorkStarted: false,
+    },
+  };
+  // Durably schedule the bounded successor BEFORE writing the quiet `cancelled`
+  // deferral. If scheduling fails or refuses (`not_scheduled` / `retry_exhausted`),
+  // return `false` so the caller runs the ordinary `failed` + Sentry + recovery path.
+  const candidateRun: HeartbeatRun = {
+    ...(currentRun ?? run),
+    errorCode,
+    error: UPGRADE_WAIT_CALM_MESSAGE,
+    resultJson: bootstrapResultJson,
+  };
+  const scheduleResult = await deps.scheduleBoundedRetryForRun(
+    candidateRun,
+    agent,
+    retryConfig,
+  ).catch((retryError) => {
+    logger.warn(
+      { err: retryError, runId: run.id, errorCode },
+      "failed to schedule bounded upgrade-wait retry before deferral; falling back to failed path",
+    );
+    return null;
+  });
+  if (scheduleResult?.outcome !== "scheduled") {
+    return false;
+  }
+
   const now = new Date();
   const cancelWrite = await deps.setRunStatusIfRunning(run.id, "cancelled", {
     error: UPGRADE_WAIT_CALM_MESSAGE,
     errorCode,
     finishedAt: now,
     resultJson: {
-      ...extraResultJson,
-      executionRecovery: {
-        kind: "bootstrap",
-        providerWorkStarted: false,
-      },
+      ...bootstrapResultJson,
       cancellation: {
         source: "control_plane",
         expected: true,
@@ -106,16 +148,6 @@ export async function deferPreTurnUpgradeWait(
     ...logPatch,
   });
   if (!cancelWrite.updated) {
-    // If the native projection already committed this pre-turn upgrade wait as
-    // `failed`, let the caller fall through so it schedules the retry and
-    // settles the deferred Sentry decision report.
-    if (
-      cancelWrite.run?.status === "failed" &&
-      (cancelWrite.run.errorCode === RUNNER_REVISION_MISMATCH_CODE ||
-        cancelWrite.run.errorCode === COMPUTER_UPDATING_CODE)
-    ) {
-      return false;
-    }
     logger.info(
       { runId: run.id, errorCode, currentStatus: cancelWrite.run?.status ?? null },
       "skipping upgrade-wait deferral finalization because the run already left running state",
@@ -128,48 +160,20 @@ export async function deferPreTurnUpgradeWait(
   }).catch(() => undefined);
 
   const cancelledRun = cancelWrite.run ?? (await deps.getRun(run.id).catch(() => null));
-  let scheduleOutcome: string | null = null;
   if (cancelledRun) {
-    const scheduleResult = await deps.scheduleBoundedRetryForRun(
-      cancelledRun,
-      agent,
-      retryConfig,
-    ).catch((retryError) => {
-      logger.warn(
-        { err: retryError, runId: cancelledRun.id, errorCode },
-        "failed to schedule bounded upgrade-wait retry after deferral",
-      );
-      return null;
-    });
-    scheduleOutcome = scheduleResult?.outcome ?? null;
-
     await deps.appendRunEvent(cancelledRun, {
       eventType: "lifecycle",
       stream: "system",
       level: "info",
-      message:
-        scheduleOutcome === "scheduled"
-          ? `Deferred: ${UPGRADE_WAIT_CALM_MESSAGE}. Retry ${consumedAttempts + 1} of ${retryConfig.maxAttempts} scheduled.`
-          : `Deferred: ${UPGRADE_WAIT_CALM_MESSAGE}. No retry could be scheduled; releasing the task.`,
+      message: `Deferred: ${UPGRADE_WAIT_CALM_MESSAGE}. Retry ${consumedAttempts + 1} of ${retryConfig.maxAttempts} scheduled.`,
       payload: {
         errorCode,
         retryReason: retryConfig.retryReason,
         attempt: consumedAttempts + 1,
         maxAttempts: retryConfig.maxAttempts,
-        retryScheduled: scheduleOutcome === "scheduled",
+        retryScheduled: true,
       },
     }).catch(() => undefined);
-
-    if (scheduleOutcome !== "scheduled") {
-      await deps.releaseIssueExecutionAndPromote(cancelledRun, {
-        suppressImmediateRecovery: true,
-      }).catch((releaseError) => {
-        logger.error(
-          { err: releaseError, runId: cancelledRun.id, errorCode },
-          "failed to release issue execution after upgrade-wait deferral",
-        );
-      });
-    }
   }
 
   await deps.finalizeAgentStatus(agent.id, "cancelled", null, {

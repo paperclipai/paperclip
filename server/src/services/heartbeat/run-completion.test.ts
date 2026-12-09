@@ -1762,7 +1762,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       expect.objectContaining({ error: "Computer is updating — waiting to start" }),
     );
     expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
-      expect.objectContaining({ id: f.run.id, errorCode: code, status: "cancelled" }),
+      expect.objectContaining({ id: f.run.id, errorCode: code }),
       f.agent,
       retryConfig,
     );
@@ -1770,6 +1770,54 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
     expect(f.deps.releaseIssueExecutionAndPromote).not.toHaveBeenCalled();
     expect(reportRunFailure).not.toHaveBeenCalled();
+  });
+
+  it.each(["not_scheduled", "scheduler_failed"] as const)(
+    "falls back to failed status and Sentry reporting when pre-turn upgrade retry is not scheduled: %s",
+    async (scenario) => {
+      const f = await fixture({ runtimeMode: "native" });
+      vi.mocked(reportRunFailure).mockClear();
+      const mismatch = Object.assign(
+        new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+        {
+          data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("computer_updating")),
+          pluginTaskError: { operation: "describe", errorCode: "computer_updating" },
+        },
+      );
+      if (scenario === "scheduler_failed") {
+        f.deps.scheduleBoundedRetryForRun.mockRejectedValue(new Error("fixture scheduler failure"));
+      } else {
+        f.deps.scheduleBoundedRetryForRun.mockResolvedValue({
+          outcome: "not_scheduled",
+          reason: "Agent paused",
+          issueId: null,
+        } as never);
+      }
+      await f.completion.failRun(f.failure(mismatch));
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "computer_updating" });
+      expect(reportRunFailure).toHaveBeenCalledWith(
+        db,
+        expect.objectContaining({ id: f.run.id, status: "failed", errorCode: "computer_updating" }),
+        expect.objectContaining({ phase: "execute", runnerRevisionRetry: "not_scheduled" }),
+      );
+      expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, "failed", expect.any(String), expect.any(Object));
+    },
+  );
+
+  it("exempts pre-dispatch computer_updating from legacy reconciliation even after prior failures", async () => {
+    const { legacyExecutionNeedsReconciliation } = await import("../legacy-execution-recovery.js");
+    expect(
+      legacyExecutionNeedsReconciliation({
+        runtimeMode: "legacy",
+        status: "cancelled",
+        errorCode: "computer_updating",
+        scheduledRetryAttempt: 2,
+        scheduledRetryReason: "transient_failure",
+        resultJson: {
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        },
+      }),
+    ).toBe(false);
   });
 
   it("defers calmly on setup computer_updating and schedules runtime_update_wait", async () => {
