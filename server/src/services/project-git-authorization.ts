@@ -15,7 +15,7 @@ import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { authorizationService } from "./authorization.js";
 import { forbidden, HttpError, notFound } from "../errors.js";
-import { resolveManagedGitHubCredential } from "./git-credentials.js";
+import { isGitHubHttpsRemoteUrl, resolveManagedGitHubCredential } from "./git-credentials.js";
 import { resolveGitHubOperationCredentials } from "./github-operation-credentials.js";
 import { normalizeProjectRepositoryUrl, projectRepositoryIsPrivate } from "./project-repositories.js";
 import { recordProjectLifecycleEvent } from "./resource-lifecycle-events.js";
@@ -107,7 +107,7 @@ export function projectGitAuthorizationService(db: Db) {
     const sourceNames = new Set<string>();
     const privateNames: string[] = [];
     for (const source of sources) {
-      if (!source.repoUrl) continue;
+      if (!source.repoUrl || !isGitHubHttpsRemoteUrl(source.repoUrl)) continue;
       const name = normalizeProjectRepositoryUrl(source.repoUrl).fullName.toLowerCase();
       sourceNames.add(name);
       let isPrivate = true;
@@ -134,7 +134,7 @@ export function projectGitAuthorizationService(db: Db) {
       const sources = await db.select().from(projectWorkspaces)
         .where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, projectId)));
       for (const source of sources) {
-        if (!source.repoUrl || !await projectRepositoryIsPrivate(db, companyId, source)) continue;
+        if (!source.repoUrl || !isGitHubHttpsRemoteUrl(source.repoUrl) || !await projectRepositoryIsPrivate(db, companyId, source)) continue;
         const repo = normalizeProjectRepositoryUrl(source.repoUrl);
         if (!selected.grant.providerTenant?.github?.repositories?.some(r => r.fullName.toLowerCase() === repo.fullName.toLowerCase()))
           throw forbidden("Project GitHub authorization does not include this repository; refresh Connector access");
@@ -155,7 +155,7 @@ export function projectGitAuthorizationService(db: Db) {
     const sources = await db.select().from(projectWorkspaces)
       .where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, projectId)));
     for (const source of sources) {
-      if (!source.repoUrl || !await projectRepositoryIsPrivate(db, companyId, source)) continue;
+      if (!source.repoUrl || !isGitHubHttpsRemoteUrl(source.repoUrl) || !await projectRepositoryIsPrivate(db, companyId, source)) continue;
       const repo = normalizeProjectRepositoryUrl(source.repoUrl);
       if (!selected?.grant.providerTenant?.github?.repositories?.some(r => r.fullName.toLowerCase() === repo.fullName.toLowerCase())) return true;
     }

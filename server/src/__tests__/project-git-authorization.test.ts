@@ -138,6 +138,24 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       expect((await f.service.options(f.input.companyId, "A")).map(option => option.grantId)).toHaveLength(2);
       expect((await f.service.read(f.input.companyId, f.project.id, "A")).options.map(option => option.grantId)).toEqual([alternate.id]);
     });
+    it.each([
+      "https://gitlab.com/fixture/other.git", "https://bitbucket.org/fixture/other.git",
+      "ssh://git@gitlab.com/fixture/other.git", "git@bitbucket.org:fixture/other.git",
+    ])("keeps GitHub consent usable alongside an unrelated repository: %s", async repoUrl => {
+      const f = await projectAuthorizationFixture();
+      const [unrelated] = await db.insert(projectWorkspaces).values({ companyId: f.input.companyId, projectId: f.project.id,
+        name: "Other host", repoUrl }).returning();
+      expect((await f.service.read(f.input.companyId, f.project.id, "A")).options.map(option => option.grantId)).toEqual([f.selected.id]);
+      expect(await f.service.requiresAuthorization(f.input.companyId, f.project.id)).toBe(true);
+      await f.service.set(f.input.companyId, f.project.id, "A", f.selected.id);
+      expect((await f.service.read(f.input.companyId, f.project.id, "A")).authorizedRepositoryIds).toEqual(["1"]);
+      expect(await f.service.requiresAuthorization(f.input.companyId, f.project.id)).toBe(false);
+      vault.resolveUserSecretValue.mockClear();
+      await expect(f.service.resolve({ ...f.request, workspaceId: unrelated.id }, f.scope)).rejects.toThrow("GitHub repository URL");
+      expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
+      await f.service.set(f.input.companyId, f.project.id, "A", null);
+      expect((await f.service.read(f.input.companyId, f.project.id, "A")).options.map(option => option.grantId)).toEqual([f.selected.id]);
+    });
     it("limits saved coverage to project sources and repositories visible to the viewer", async () => {
       const f = await projectAuthorizationFixture();
       const [saved] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, f.selected.id));
