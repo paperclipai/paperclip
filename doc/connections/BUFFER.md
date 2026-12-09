@@ -1,7 +1,12 @@
 # Buffer
 
-Updated: 2026-12-09. Status: `mcp-api-key` is the default, hosted-ready method
-(verified by official docs and deterministic gateway tests); `mcp-oauth`
+Updated: 2026-12-09. Status: `mcp-api-key` is the default method so hosted
+Paperclip deployments avoid Buffer's DCR redirect-URI allowlist; this default
+rests on Buffer's official `other-ai-tools.md` documentation
+(`Authorization: Bearer <key>` to `https://mcp.buffer.com/mcp`) plus
+deterministic Paperclip gateway tests only, with account-bound live API-key
+proof still pending (`liveProof: "not-run"` in
+`doc/connections/tool-method-permission-reviews.json`). `mcp-oauth`
 (DCR + PKCE `S256`) is live-qualified for loopback (`localhost`) callbacks
 against `https://mcp.buffer.com/mcp` and remains available as an advanced
 method because Buffer's DCR endpoint enforces a redirect-URI allowlist on
@@ -252,6 +257,18 @@ were split into separate light and dark SVG assets:
     and passed a subsequent live `get_account` read.
   - Secret scan across 4 live decrypted token canaries (pre- and post-rotation)
     found 0 leaks across connection, grants, catalog, activity, and server logs.
-- **`mcp-api-key`:** Verified against official docs and deterministic
-  `connector-tool-policy.test.ts` gateway coverage; account-bound live API-key
-  proof was not separately run.
+- **`mcp-api-key` (remaining risk, verification, and rollback):** Verified against
+  Buffer's official `other-ai-tools.md` documentation (`Authorization: Bearer
+  <key>` to `https://mcp.buffer.com/mcp`) and deterministic
+  `connector-tool-policy.test.ts` gateway coverage only; account-bound live
+  API-key proof (`liveProof: "not-run"`) has not yet been run.
+  - **First-use verification:** On first connect with a Buffer personal API key,
+    run `get_account` and `list_channels` from the connection's **Permissions →
+    Test** button and record the live proof in
+    `doc/connections/tool-method-permission-reviews.json`.
+  - **Fallback / rollback:** If Buffer rejects personal API keys as Bearer
+    tokens on `https://mcp.buffer.com/mcp`, local (`localhost`) or
+    Buffer-allowlisted deployments can expand **Advanced → Change** and use
+    **Sign in with Buffer** (`mcp-oauth`), or revert the method-order change in
+    `scripts/app-definition-overrides/buffer.json` and
+    `packages/shared/src/app-definitions/buffer.json`.

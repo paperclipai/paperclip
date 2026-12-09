@@ -3171,10 +3171,10 @@
         "https://developers.buffer.com/guides/authentication.html",
         "https://developers.buffer.com/guides/post-metrics.html"
       ],
-      "reviewedAt": "2026-12-08",
+      "reviewedAt": "2026-12-09",
       "liveProof": "not-run",
       "keyPermissions": "Create a personal API key in Buffer under Settings → API (https://publish.buffer.com/settings/api). Personal API keys act across every organization and channel in your Buffer account and include post metrics access.",
-      "evidenceLimit": "Public MCP and API documentation and schema validation verified; account-bound live API-key proof is pending."
+      "evidenceLimit": "Promoted to default on 2026-12-09 because Buffer's DCR endpoint rejects non-allowlisted HTTPS callback domains. Verified against official Buffer MCP docs (other-ai-tools.md) and deterministic gateway tests only; account-bound live API-key proof (get_account + list_channels) is still pending."
     }
   ]
 }
