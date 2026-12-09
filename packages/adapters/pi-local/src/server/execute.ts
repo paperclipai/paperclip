@@ -696,8 +696,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         if (extraArgs.length > 0) args.push(...extraArgs);
         args.push("--extension", attributionExtensionPath);
 
-        // Add the user prompt as the last argument
-        args.push(userPrompt);
+        // The user prompt is delivered via the child process stdin (see the
+        // runAdapterExecutionTargetProcess call below) instead of a single argv
+        // element. A composed wake prompt routinely exceeds the single-string
+        // argv limit on Linux (MAX_ARG_STRLEN, 131,072 bytes), which fails the
+        // spawn with E2BIG before the run even starts. pi CLI print mode (-p)
+        // already merges piped stdin content into the initial prompt, so no
+        // pi-side change is needed.
 
         return args;
       };
@@ -792,6 +797,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         });
         const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
           onProcessStopped: providerStop.beginInvocation(),
+          stdin: userPrompt,
           cwd,
           env: executionTargetIsRemote ? env : runtimeEnv,
           timeoutSec,
