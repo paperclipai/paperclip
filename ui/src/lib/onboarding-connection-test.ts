@@ -2,6 +2,11 @@ import { ADAPTER_AUTH_MISSING_CHECK_CODE, type AdapterEnvironmentTestResult } fr
 
 export const ONBOARDING_CONNECTION_TEST_TIMEOUT_MS = 120_000;
 
+const ADAPTER_MODEL_UNAVAILABLE_CHECK_CODES = new Set([
+  "opencode_hello_probe_model_unavailable",
+  "harness_model_unavailable",
+]);
+
 /**
  * Whether an adapter environment test result blocks creating the onboarding
  * agent. True on `status === "fail"` and on `warn`/`pass` results carrying
@@ -9,7 +14,11 @@ export const ONBOARDING_CONNECTION_TEST_TIMEOUT_MS = 120_000;
  */
 export function blocksAgentCreate(result: AdapterEnvironmentTestResult): boolean {
   if (result.status === "fail") return true;
-  return result.checks.some((check) => check.code === ADAPTER_AUTH_MISSING_CHECK_CODE);
+  return result.checks.some(
+    (check) =>
+      check.code === ADAPTER_AUTH_MISSING_CHECK_CODE ||
+      ADAPTER_MODEL_UNAVAILABLE_CHECK_CODES.has(check.code),
+  );
 }
 
 /** Bound the entire check, including environment preparation and response parsing. */

@@ -433,6 +433,39 @@ describe("server-side onboarding funnel events", () => {
     expect(blocksAgentCreate({ ...base, status: "pass", checks: [] })).toBe(false);
   });
 
+  it("blocksAgentCreate flags model-unavailable probe warnings", () => {
+    const base = {
+      adapterType: "opencode_local",
+      testedAt: "2026-01-01T00:00:00.000Z",
+    };
+    expect(
+      blocksAgentCreate({
+        ...base,
+        status: "warn",
+        checks: [
+          {
+            code: "opencode_hello_probe_model_unavailable",
+            level: "warn",
+            message: "The configured model was not found by the provider.",
+          },
+        ],
+      }),
+    ).toBe(true);
+    expect(
+      blocksAgentCreate({
+        ...base,
+        status: "pass",
+        checks: [
+          {
+            code: "harness_model_unavailable",
+            level: "warn",
+            message: "The configured model was not found.",
+          },
+        ],
+      }),
+    ).toBe(true);
+  });
+
   it("isReportableAdapterLoginFailure covers start/poll/timeout failures and excludes cancellation and retries", () => {
     expect(isReportableAdapterLoginFailure({ active: true, retrying: false, status: "failed", hasFailure: true })).toBe(true);
     expect(isReportableAdapterLoginFailure({ active: true, retrying: false, status: "timed_out", hasFailure: true })).toBe(true);
