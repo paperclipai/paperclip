@@ -106,8 +106,8 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
   assertRootDatabase(db);
   const records = agentRecords(db, effects);
   const store = createLifecycleStore(db, effects);
-  async function change(id: string, command: "pause" | "resume" | "terminate" | "retry", reason?: string) {
-    const result = await store.change(id, command, { reason });
+  async function change(id: string, command: "pause" | "resume" | "terminate" | "retry", reason?: string, responsibleUserId?: string | null) {
+    const result = await store.change(id, command, { reason, responsibleUserId });
     if (result) scheduleAgentLifecycle(db, id);
     return result ? records.getById(id) : null;
   }
@@ -153,7 +153,7 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
     pauseAgent: (id: string, reason = "manual") => change(id, "pause", reason),
     resumeAgent: (id: string, reason = "user") => change(id, "resume", reason),
     terminateAgent: (id: string) => change(id, "terminate"),
-    retry: (id: string) => change(id, "retry"),
+    retry: (id: string, responsibleUserId?: string | null) => change(id, "retry", undefined, responsibleUserId),
     clearError: records.clearError,
     purgeAgent: (id: string) => purgeAgent(db, effects, id),
   };
@@ -235,3 +235,4 @@ export function startAgentLifecycle(db: Db, effects: LifecycleEffects, driver: L
 }
 
 export { lifecycleFailureCode } from "./application/failure.js";
+export { detachDeletedSecretFromAgentConfig } from "./adapters/configuration.js";

@@ -1,5 +1,6 @@
 import { ModelSourceMark } from "./onboarding/ModelSourceMark";
 import { OnboardingSignInMark, OnboardingSignInRetry } from "./AdapterLoginChrome";
+import { selectOnboardingModel } from "../lib/onboarding-model-selection";
 import type { AiConnectionLoginIntent } from "@paperclipai/shared";
 import { cancelAdapterLoginSession, cancelPendingAdapterLogin, matchesAdapterLoginTarget } from "./useAdapterLoginCancellation";
 import { useQueryView } from "@/components/QueryView";
@@ -25,6 +26,7 @@ import { cloudInferenceApi } from "@/api/cloud-inference";
 import {
   FREE_INFERENCE_ONBOARDING_VARIANT,
   getCloudTrialOnboardingVariant,
+  shouldSkipEarlyOnboardingSetupDraft,
   type CloudTrialInferenceStatusCompat,
 } from "@/lib/cloud-trial-gate";
 import { aiProviderForAdapter } from "./ai-connections/AiConnectionField";
@@ -110,7 +112,7 @@ function resolveOnboardingConnectCta(input: {
     return { label: "Submit code", icon: "arrow", disabled: false };
   }
   if (input.connectPhase === "waiting") {
-    return { label: input.adapterType === "codex_local" ? "Waiting for auth…" : "Waiting for code…", icon: "spinner", disabled: true };
+    return { label: input.adapterType === "codex_local" || input.adapterType === "grok_local" ? "Waiting for auth…" : "Waiting for code…", icon: "spinner", disabled: true };
   }
   if (input.connectPhase !== "ready") return { label: "Next", icon: "arrow", disabled: true };
   if (input.connectStepNeedsLogin) {
@@ -169,7 +171,7 @@ import { buildFixedClaudeOAuthBinding, CLAUDE_OAUTH_TOKEN_ENV_KEY } from "./envi
 import { defaultCreateValues } from "./agent-config-defaults";
 import { onboardingDraftStorage, restoreOnboardingState } from "../lib/onboarding-state";
 import { selectDefaultCompanyGoalId } from "../lib/onboarding-launch";
-import { buildNewAgentRuntimeConfig } from "../lib/new-agent-runtime-config";
+import { buildNewAgentRuntimeConfig, buildOnboardingAgentRuntimeConfig } from "../lib/new-agent-runtime-config";
 import { DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX } from "@paperclipai/adapter-codex-local";
 import { DEFAULT_CURSOR_LOCAL_MODEL } from "@paperclipai/adapter-cursor-local";
 import { DEFAULT_GEMINI_LOCAL_MODEL } from "@paperclipai/adapter-gemini-local";
@@ -232,7 +234,7 @@ type Step = 0 | 1 | 2 | 3 | 4 | 5;
 // wizard's registry-driven approach rather than a fixed union.
 type AdapterType = string;
 
-const ONBOARDING_ADAPTER_TYPES = new Set(["claude_local", "codex_local"]);
+const ONBOARDING_ADAPTER_TYPES = new Set(["claude_local", "codex_local", "grok_local"]);
 
 function restoreOnboardingAdapterType(savedAdapterType: unknown, provider?: unknown, savedCopilot?: unknown): AdapterType {
   if (savedAdapterType === "paperclip_runner" && provider === "pi") return "pi_local";
@@ -279,6 +281,7 @@ function adapterConfigHasAnthropicApiKey(config: Record<string, unknown>): boole
 const API_KEY_ENV_KEYS: Record<string, string> = {
   claude_local: ANTHROPIC_API_KEY_ENV_KEY,
   codex_local: "OPENAI_API_KEY",
+  grok_local: "XAI_API_KEY",
 };
 
 function apiKeyEnvKeyFor(adapterType: string): string {
@@ -987,7 +990,7 @@ function OnboardingWizardInner({
     queryFn: () => instanceSettingsApi.getExperimental(),
     enabled: effectiveOnboardingOpen && step >= 3 && step <= 5,
   });
-  const { data: onboardingSession } = useQuery({
+  const { data: onboardingSession, isPending: onboardingSessionPending } = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
     enabled: effectiveOnboardingOpen,
@@ -997,17 +1000,21 @@ function OnboardingWizardInner({
     (onboardingSession as { browserAnalytics?: { onboardingVariant?: string } } | null | undefined)?.browserAnalytics?.onboardingVariant ??
     null;
   const cloudTrialInferenceEnabled = experimentalSettingsForLogin?.enableCloudTrialInference === true;
-  const { data: cloudTrialStatusRaw } = useQuery({
+  const cloudTrialStatusQueryEnabled =
+    effectiveOnboardingOpen &&
+    step >= 3 &&
+    Boolean(createdCompanyId) &&
+    (cloudTrialInferenceEnabled ||
+      Boolean(cloudInstance) ||
+      sessionOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT);
+  const { data: cloudTrialStatusRaw, isPending: cloudTrialStatusPending } = useQuery({
     queryKey: queryKeys.cloudInference.status(createdCompanyId ?? "__none__"),
     queryFn: () => cloudInferenceApi.getStatus(createdCompanyId!),
-    enabled:
-      effectiveOnboardingOpen &&
-      step >= 3 &&
-      Boolean(createdCompanyId) &&
-      (cloudTrialInferenceEnabled ||
-        Boolean(cloudInstance) ||
-        sessionOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT),
+    enabled: cloudTrialStatusQueryEnabled,
   });
+  const onboardingVariantPending =
+    (effectiveOnboardingOpen && onboardingSessionPending) ||
+    (cloudTrialStatusQueryEnabled && cloudTrialStatusPending);
   const cloudTrialStatus = cloudTrialStatusRaw as CloudTrialInferenceStatusCompat | undefined;
   const resolvedOnboardingVariant =
     cloudTrialStatus?.onboardingVariant
@@ -1314,7 +1321,7 @@ function OnboardingWizardInner({
     environmentId: candidateHostId,
     instanceDefaultEnvironmentId: instanceSettingsForLogin?.defaultEnvironmentId ?? null,
     settled: loginAgentSettled,
-    holdKey: adapterType,
+    holdKey: JSON.stringify([adapterType, model.trim()]),
   });
   const inLoginStep = effectiveOnboardingOpen && step === 4 && credentialMode !== "api" && connectPhase !== "idle";
   const host = useLoginAttemptHost(
@@ -1449,28 +1456,20 @@ function OnboardingWizardInner({
     isLocalAdapterCaps ||
     adapterType === "claude_local" ||
     adapterType === "codex_local" ||
+    adapterType === "grok_local" ||
     adapterType === "gemini_local" ||
     adapterType === "kimi_local" ||
     adapterType === "opencode_local" ||
     adapterType === "pi_local" ||
     adapterType === "cursor";
-  // Build adapter grids dynamically from the UI registry + display metadata.
-  // External/plugin adapters automatically appear with generic defaults, and
-  // server-disabled types are filtered out.
-  const { recommendedAdapters, moreAdapters } = useMemo(() => {
-    const all = listUIAdapters()
-      .filter((a) =>
-        ONBOARDING_ADAPTER_TYPES.has(a.type) &&
-        !disabledTypes.has(a.type) &&
-        isVisualAdapterChoice(a.type)
-      )
-      .map((a) => ({ ...getAdapterDisplay(a.type), type: a.type }));
-
-    return {
-      recommendedAdapters: all.filter((a) => a.recommended),
-      moreAdapters: all.filter((a) => !a.recommended),
-    };
-  }, [disabledTypes]);
+  const recommendedAdapters = useMemo(() => listUIAdapters()
+    .filter((a) =>
+      ONBOARDING_ADAPTER_TYPES.has(a.type) &&
+      !disabledTypes.has(a.type) &&
+      isVisualAdapterChoice(a.type)
+    )
+    .map((a) => ({ ...getAdapterDisplay(a.type), type: a.type })), [disabledTypes]);
+  const offeredSourceTypes = useMemo(() => new Set(recommendedAdapters.map((a) => a.type)), [recommendedAdapters]);
 
   /**
    * A source chosen from the visible row. Read off the row rather than off
@@ -1539,7 +1538,8 @@ function OnboardingWizardInner({
   useEffect(() => {
     if (step !== 3 || !createdCompanyId || !adapterRegistryLoaded || setupAgentId || createdAgentId
       || setupPrepared || preparingSetup.current.has(createdCompanyId) || earlySetupTried.current.has(createdCompanyId)
-      || setupError || mobileDesktopHandoffAvailable) return;
+      || setupError || mobileDesktopHandoffAvailable
+      || shouldSkipEarlyOnboardingSetupDraft({ isFreeInferenceOnboarding, onboardingVariantPending })) return;
     const companyId = createdCompanyId;
     earlySetupTried.current.add(companyId);
     preparingSetup.current.add(companyId);
@@ -1567,7 +1567,7 @@ function OnboardingWizardInner({
       preparingSetup.current.delete(companyId);
       setSetupAttempt(attempt => attempt + 1);
     });
-  }, [step, createdCompanyId, adapterRegistryLoaded, setupAgentId, createdAgentId, setupPrepared, setupError, mobileDesktopHandoffAvailable]);
+  }, [step, createdCompanyId, adapterRegistryLoaded, setupAgentId, createdAgentId, setupPrepared, setupError, mobileDesktopHandoffAvailable, isFreeInferenceOnboarding, onboardingVariantPending]);
 
   useEffect(() => {
     if (step !== 4 || !createdCompanyId || !agentName.trim() || !adapterRegistryLoaded
@@ -1759,7 +1759,7 @@ function OnboardingWizardInner({
     if (!effectiveOnboardingOpen || step !== 4 || connectPhase !== "ready" ||
         !connectStepReady || connectStepNeedsLogin || connectCredentialStored ||
         credentialMode !== "subscription" ||
-        (adapterType !== "claude_local" && adapterType !== "codex_local") ||
+        !ONBOARDING_ADAPTER_TYPES.has(adapterType) ||
         (!hasSavedSubscription && localLogin.status !== "ready" && authSignalStatus !== "present") ||
         loading || autoConnectStartedRef.current) return;
     autoConnectStartedRef.current = true;
@@ -1844,11 +1844,11 @@ function OnboardingWizardInner({
    * easing width so those changes read as one control rather than four.
    */
   const showApiAccountNote = credentialMode === "api" && !selectedApiKey && !hasGatewaySelection && !connectionModels &&
-    (adapterType === "claude_local" || adapterType === "codex_local");
+    ONBOARDING_ADAPTER_TYPES.has(adapterType);
   const showAdvancedSetup = sourceSelected && connectCardMounted && !connectProgress && credentialMode === "api" && createdCompanyId && (adapterType === "codex_local" || adapterType === "claude_local");
   const connectSourceLabel = CONNECT_SOURCE_NAMES[adapterType] ?? adapterType;
   const subscriptionSignIn = credentialMode === "subscription" &&
-    (adapterType === "claude_local" || adapterType === "codex_local");
+    ONBOARDING_ADAPTER_TYPES.has(adapterType);
   function prepareLocalLoginRetry() {
     setOpenedClaudeSessionId(null);
     autoConnectStartedRef.current = false;
@@ -2050,7 +2050,7 @@ function OnboardingWizardInner({
     // external adapter is indistinguishable from a disabled one - and snapping
     // would replace the customer's choice with a built-in and persist it.
     if (!adapterRegistryLoaded) return;
-    const visible = [...recommendedAdapters, ...moreAdapters].filter(
+    const visible = recommendedAdapters.filter(
       (a) => !a.comingSoon,
     );
     if (visible.length === 0) {
@@ -2080,7 +2080,7 @@ function OnboardingWizardInner({
       return;
     }
     setModel("");
-  }, [adapterRegistryLoaded, recommendedAdapters, moreAdapters, adapterType]);
+  }, [adapterRegistryLoaded, recommendedAdapters, adapterType]);
 
   const COMMAND_PLACEHOLDERS: Record<string, string> = {
     claude_local: "claude",
@@ -2088,6 +2088,7 @@ function OnboardingWizardInner({
     gemini_local: "gemini",
     kimi_local: "kimi",
     pi_local: "pi",
+    grok_local: "grok",
     cursor: "agent",
     opencode_local: "opencode",
   };
@@ -2107,9 +2108,9 @@ function OnboardingWizardInner({
   // key nothing ever tested.
   useEffect(() => {
     if (step !== 4) return;
-    setAdapterEnvResult(null);
+    if (adapterEnvResult !== null) setAdapterEnvResult(null);
     adapterEnvResultAppliedStoredLoginRef.current = false;
-    if (adapterEnvErrorSelectionRef.current !== adapterSetupSelectionRef.current) setAdapterEnvError(null);
+    if (adapterEnvError !== null && adapterEnvErrorSelectionRef.current !== adapterSetupSelectionRef.current) setAdapterEnvError(null);
   }, [step, adapterType, runner, model, command, args, url, credentialMode, apiKey, selectedSavedKey, selectedApiKey?.id, savedSubscription?.id, createdCompanyId, gatewayConnection, resolvedLoginEnvironmentId, runner === "auto" ? runnerDiscovery.data?.find(item => item.type === adapterType)?.defaultRunner : undefined]);
 
   /**
@@ -2556,11 +2557,14 @@ function OnboardingWizardInner({
     return config;
   }
 
-  function buildSetupRuntimeConfig(heartbeatEnabled: boolean, existingAgent?: Agent) {
+  function buildSetupRuntimeConfig(existingAgent?: Agent) {
     const savedAgent = existingAgent ?? restoredSetup;
-    const { aiConnection: _savedBinding, ...runtimeConfig } = savedAgent?.companyId === createdCompanyId ? savedAgent.runtimeConfig : {};
+    const runtimeConfig = buildOnboardingAgentRuntimeConfig(
+      savedAgent?.companyId === createdCompanyId ? savedAgent.runtimeConfig : {},
+      { preserveExisting: Boolean(existingAgent) },
+    );
     const binding = managedBindingForStep();
-    return { ...runtimeConfig, ...(!existingAgent ? buildNewAgentRuntimeConfig({ heartbeatEnabled }) : {}), ...(binding ? { aiConnection: binding } : {}) };
+    return { ...runtimeConfig, ...(binding ? { aiConnection: binding } : {}) };
   }
 
   const setupSnapshot = (step === 3 || step === 4) && setupPrepared && setupAgentId && !createdAgentId && !loading
@@ -2568,7 +2572,7 @@ function OnboardingWizardInner({
       ...(sourceSelected && runnerDiscoveryReady ? {
         adapterType, runner,
         adapterConfig: buildAdapterConfig(Boolean(apiKeySecretRef.current?.binding)),
-        defaultEnvironmentId: resolvedLoginEnvironmentId, runtimeConfig: buildSetupRuntimeConfig(false),
+        defaultEnvironmentId: resolvedLoginEnvironmentId, runtimeConfig: buildSetupRuntimeConfig(),
         metadata: { ...restoredSetup?.metadata, setupAdapterPending: false },
       } : {}),
     })
@@ -2600,6 +2604,7 @@ function OnboardingWizardInner({
     isCurrent = () => true,
     onQualifiedConfig?: (config: Record<string, unknown>, adapters: AdapterInfo[], environmentId: string | null) => void,
     existingAgent?: Agent,
+    onTestedConfig?: (config: Record<string, unknown>) => void,
   ): Promise<AdapterEnvironmentTestResult | null> {
     if (!runnerDiscoveryReady) return null;
     if (!createdCompanyId) {
@@ -2725,18 +2730,28 @@ function OnboardingWizardInner({
           };
           onQualifiedConfig?.(testedConfig, qualified.adapters, environmentId);
         }
-        const result = await agentsApi.testEnvironment(
-          createdCompanyId,
-          adapterType,
-          {
-            adapterConfig: testedConfig,
-            ...(savedAgent?.companyId === createdCompanyId ? { agentId: savedAgent.id } : {}),
-            ...(["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType) && testRunner !== "auto" ? { runner: testRunner } : {}),
-            ...(managedBindingForStep() ? { aiConnection: managedBindingForStep() } : {}),
-            environmentId,
+        const automaticSubscription = credentialMode === "subscription"
+          && ONBOARDING_ADAPTER_TYPES.has(adapterType);
+        const tested = await selectOnboardingModel({
+          explicitModel: automaticSubscription && !createdAgentId ? undefined
+            : typeof testedConfig.model === "string" ? testedConfig.model : undefined,
+          candidates: automaticSubscription ? localLoginHealth.data?.onboardingModels?.[adapterType] : undefined,
+          signal, isCurrent: testIsCurrent,
+          probe: async selectedModel => {
+            const config = selectedModel ? { ...testedConfig, model: selectedModel } : testedConfig;
+            const result = await agentsApi.testEnvironment(createdCompanyId, adapterType, {
+              adapterConfig: config,
+              ...(savedAgent?.companyId === createdCompanyId ? { agentId: savedAgent.id } : {}),
+              ...(["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType) && testRunner !== "auto" ? { runner: testRunner } : {}),
+              ...(managedBindingForStep() ? { aiConnection: managedBindingForStep() } : {}), environmentId,
+            }, { signal });
+            return result;
           },
-          { signal },
-        );
+        });
+        if (!tested || !testIsCurrent()) return null;
+        const result = tested.result;
+        if (tested.model) testedConfig = { ...testedConfig, model: tested.model };
+        if (!blocksAgentCreate(result)) onTestedConfig?.(testedConfig);
         if (!testIsCurrent()) return null;
         if (blocksAgentCreate(result)) {
           captureOnboardingStepFailed({
@@ -2956,7 +2971,7 @@ function OnboardingWizardInner({
         // stored login, would lock out a customer who has since fixed the
         // problem or signed in.
         const cachedUsable =
-          !needsClaudeSetupQualification({ adapterType, runner, savedAgentId: createdAgentId, environment: resolvedLoginEnvironment }) && adapterEnvResult &&
+          credentialMode !== "subscription" && !needsClaudeSetupQualification({ adapterType, runner, savedAgentId: createdAgentId, environment: resolvedLoginEnvironment }) && adapterEnvResult &&
           adapterEnvResultAppliedStoredLoginRef.current === shouldApplyStoredClaudeLogin &&
           !blocksAgentCreate(adapterEnvResult)
             ? adapterEnvResult
@@ -2964,16 +2979,16 @@ function OnboardingWizardInner({
         const result =
           cachedUsable ??
           (await runAdapterEnvironmentTest(hireAdapterConfig, shouldApplyStoredClaudeLogin, isCurrent,
-            (config, adapters, environmentId) => { hireAdapterConfig = config; qualifiedDiscovery = { adapters, environmentId }; }, existingAgent));
+            (config, adapters, environmentId) => { hireAdapterConfig = config; qualifiedDiscovery = { adapters, environmentId }; }, existingAgent, config => { hireAdapterConfig = config; }));
         if (!result || !isCurrent()) return;
         // Block the hire on a failed environment test. Also block it on a
         // pass or a warn result that reports missing authentication — the
         // agent cannot run without one of those.
         if (blocksAgentCreate(result)) {
-          const nativeCodexError = adapterType === "codex_local" && result.adapterType === "paperclip_runner"
+          const nativeConnectionError = ["codex_local", "claude_local"].includes(adapterType) && result.adapterType === "paperclip_runner"
             ? result.checks.find(check => check.level === "error")?.message : undefined;
           setError(
-            nativeCodexError || (result.status === "fail"
+            nativeConnectionError || (result.status === "fail"
               ? cloudInstance
                 ? "Paperclip couldn't finish connecting this agent. Try connecting again."
                 : "The environment test failed. Fix the reported checks before you hire this agent."
@@ -2996,7 +3011,7 @@ function OnboardingWizardInner({
           adapterType,
           adapterConfig: hireAdapterConfig,
           ...(["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType) && (runner !== "auto" || existingRunner) ? { runner: existingRunner ?? runner } : {}),
-          runtimeConfig: buildSetupRuntimeConfig(true, existingAgent),
+          runtimeConfig: buildSetupRuntimeConfig(existingAgent),
         }, createdCompanyId);
         if (!isCurrent()) return;
         rememberConnectedSelection(createdAgentId);
@@ -3054,7 +3069,7 @@ function OnboardingWizardInner({
         // The wizard no longer composes or overwrites it.
         onboardingFirstAgent: true,
         ...(restoredSetup?.companyId === createdCompanyId && restoredSetup.defaultEnvironmentId ? { defaultEnvironmentId: resolvedLoginEnvironmentId } : {}),
-        runtimeConfig: buildSetupRuntimeConfig(true)
+        runtimeConfig: buildSetupRuntimeConfig()
       });
       if (!isCurrent()) return;
       if (hire.approval) {
@@ -3639,7 +3654,7 @@ function OnboardingWizardInner({
 
                     {adapterRegistryLoaded && recommendedAdapters.length === 0 && (
                       <p role="status" className="text-sm text-muted-foreground">
-                        Claude and Codex are unavailable on this instance. Ask an administrator to enable one,
+                        Claude, Codex, and Grok are unavailable on this instance. Ask an administrator to enable one,
                         or exit setup and choose New Agent on the Agents page to use another provider.
                       </p>
                     )}
@@ -3759,6 +3774,7 @@ function OnboardingWizardInner({
                               setApiKey(value);
                             }}
                             onSubmit={() => handleConnectStepPrimary()}
+                            availableAdapterTypes={offeredSourceTypes}
                             onSwitchProvider={(targetAdapterType) => {
                               setAdapterType(targetAdapterType);
                               setRunner("auto");
@@ -4081,13 +4097,15 @@ function OnboardingWizardInner({
                                 ? `${effectiveAdapterCommand} -p "Respond with hello." --output-format stream-json`
                               : adapterType === "opencode_local"
                                 ? `${effectiveAdapterCommand} run --format json "Respond with hello."`
+                              : adapterType === "grok_local"
+                                ? `${effectiveAdapterCommand} --single "Respond with hello." --output-format streaming-json`
                               : `${effectiveAdapterCommand} --print - --output-format stream-json --verbose`}
                           </p>
                           <p className="text-muted-foreground">
                             Prompt:{" "}
                             <span className="font-mono">Respond with hello.</span>
                           </p>
-                          {adapterType === "claude_local" || adapterType === "codex_local" ? (
+                          {ONBOARDING_ADAPTER_TYPES.has(adapterType) ? (
                             <p className="text-muted-foreground">
                               If authentication fails, connect your subscription in the browser above or use an API key.
                             </p>

@@ -8,7 +8,8 @@ import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.
 import { AntigravityAcpError, openAntigravityAcpRuntime } from "./antigravity-acp-runtime.js";
 import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
 import { QUALIFIED_ACPX_PROFILES } from "./qualified-profiles.js";
-import type { AcpxRuntimePortOpenOptions } from "./runtime-host.js";
+import { acpxProviderSessionIdentity } from "./recovery-identity.js";
+import { AcpxRuntimeHost, type AcpxRuntimePortOpenOptions } from "./runtime-host.js";
 import { withAcpxTurnCancellation } from "./turn-cancellation.js";
 
 const roots: string[] = [];
@@ -300,9 +301,10 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
   it("resumes saved sessions and rejects incompatible saved state", async () => {
     const { stateDirectory, logFile, openOptions } = await makeFixture("ok");
     const runtime1 = await openAntigravityAcpRuntime(openOptions(), { awaitProviderOwnership: async () => undefined });
+    const resumeIdentity = await runtime1.identity();
     await runtime1.close({ reason: "test" });
 
-    const runtime2 = await openAntigravityAcpRuntime(openOptions({ restoringSession: true }), { awaitProviderOwnership: async () => undefined });
+    const runtime2 = await openAntigravityAcpRuntime(openOptions({ resumeIdentity }), { awaitProviderOwnership: async () => undefined });
     expect((await runtime2.identity()).backendSessionId).toBe("sess-ordinary-1");
     await runtime2.close({ reason: "test" });
 
@@ -310,7 +312,7 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     expect(rpc.some(m => m.method === "session/resume" && m.params.sessionId === "sess-ordinary-1")).toBe(true);
 
     // Changing readOnly scope invalidates saved session.
-    await expect(openAntigravityAcpRuntime(openOptions({ restoringSession: true, readOnly: true }), { awaitProviderOwnership: async () => undefined }))
+    await expect(openAntigravityAcpRuntime(openOptions({ resumeIdentity, readOnly: true }), { awaitProviderOwnership: async () => undefined }))
       .rejects.toBeInstanceOf(AntigravitySavedStateIncompatibleError);
 
     // Server-side resume failure also surfaces AntigravitySavedStateIncompatibleError.
@@ -321,7 +323,7 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       model: "gemini-4-argon-medium",
       readOnly: false,
     }));
-    await expect(openAntigravityAcpRuntime(openIncompat({ restoringSession: true }), { awaitProviderOwnership: async () => undefined }))
+    await expect(openAntigravityAcpRuntime(openIncompat({ resumeIdentity }), { awaitProviderOwnership: async () => undefined }))
       .rejects.toBeInstanceOf(AntigravitySavedStateIncompatibleError);
     void stateDirectory;
   });
@@ -478,7 +480,7 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       readOnly: false,
     };
     await writeFile(join(stateDirectory, "antigravity-session.json"), JSON.stringify(saved));
-    await expect(openAntigravityAcpRuntime(openOptions({ restoringSession: true }), { awaitProviderOwnership: async () => undefined }))
+    await expect(openAntigravityAcpRuntime(openOptions({ resumeIdentity: { acpxRecordId: "saved", backendSessionId: saved.sessionId, agentSessionId: saved.sessionId } }), { awaitProviderOwnership: async () => undefined }))
       .rejects.toMatchObject({ code: "ANTIGRAVITY_AUTH_REQUIRED" });
     const after = JSON.parse(await readFile(join(stateDirectory, "antigravity-session.json"), "utf8"));
     expect(after).toEqual(saved);
@@ -526,4 +528,180 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       await runtime.close({ reason: "cleanup" }).catch(() => undefined);
     }
   }, 15_000);
+
+  it("passes AcpxRuntimeHost admission and resume for ordinary turns without a provider mode", async () => {
+    const { root, cwd, logFile, openOptions } = await makeFixture("ok");
+    const runtimeDirectory = join(root, "runtime");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(runtimeDirectory, { recursive: true });
+    const baseCommand = openOptions().command;
+    let capturedBridge: { url: string; bearerToken?: string } | null = null;
+    const dependencies = {
+      verifyInstallation: async () => ({
+        commandDigest: QUALIFIED_ACPX_PROFILES.antigravity.commandDigest,
+        agentServerPackageJsonPath: null,
+        agentRuntimePackageJsonPath: null,
+        openCommand: async () => baseCommand,
+      }),
+      openRuntime: (opts: AcpxRuntimePortOpenOptions) => {
+        const paperclipServer = opts.mcpServers.find(server => "url" in server && server.name === "paperclip");
+        if (paperclipServer && "url" in paperclipServer) capturedBridge = { url: paperclipServer.url, bearerToken: paperclipServer.bearerToken };
+        return openAntigravityAcpRuntime(opts, { awaitProviderOwnership: async () => undefined });
+      },
+      reportRetainedCleanupFailure: () => undefined,
+    };
+    const hostOptions = {
+      runtimeDirectory,
+      normalizedSessionId: "antigravity-ordinary-host-session",
+      workingDirectory: cwd,
+      agent: "antigravity" as const,
+      model: "gemini-4-argon-medium",
+      permissionMode: "approve-all" as const,
+      environment: { GEMINI_API_KEY: "test-antigravity-key" },
+      semanticTools: {
+        tools: [{
+          name: "sample_tool",
+          description: "Sample tool.",
+          inputSchema: {
+            type: "object",
+            description: "Verbose schema description.",
+            properties: {
+              title: { type: "string", description: "Verbose property description.", minLength: 1 },
+            },
+            additionalProperties: false,
+          },
+        }],
+        handler: async () => ({ ok: true }),
+      },
+    };
+
+    const first = await AcpxRuntimeHost.open(hostOptions, dependencies);
+    let expectedIdentity: ReturnType<typeof acpxProviderSessionIdentity>;
+    try {
+      expect(first.identity().mode).toBeUndefined();
+      expect(first.identity().backendSessionId).toBe("sess-ordinary-1");
+      expectedIdentity = acpxProviderSessionIdentity(first.identity(), first.binding());
+      expect(expectedIdentity.mode).toBeUndefined();
+      expect(capturedBridge).not.toBeNull();
+      const listResponse = await fetch(capturedBridge!.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${capturedBridge!.bearerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      const listed = ((await listResponse.json()) as { result: { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> } }).result.tools;
+      const sample = listed.find(tool => tool.name === "paperclip_sample_tool" || tool.name === "sample_tool");
+      expect(sample?.inputSchema).toEqual({ type: "object", properties: { title: { type: "string" } } });
+      const finish = listed.find(tool => tool.name === "paperclip_finish");
+      expect(finish).toBeDefined();
+      expect(JSON.stringify(finish!.inputSchema).length).toBeLessThan(3_500);
+    } finally {
+      await first.close({ reason: "first turn done" });
+    }
+
+    const resumed = await AcpxRuntimeHost.open(
+      { ...hostOptions, expectedIdentity },
+      dependencies,
+    );
+    try {
+      expect(resumed.identity().mode).toBeUndefined();
+      expect(resumed.identity().backendSessionId).toBe("sess-ordinary-1");
+    } finally {
+      await resumed.close({ reason: "resumed turn done" });
+    }
+
+    const rpcLog = (await readFile(logFile, "utf8"))
+      .trim()
+      .split("\n")
+      .map(line => JSON.parse(line) as { method?: string; params?: { sessionId?: string } });
+    expect(rpcLog.filter(entry => entry.method === "session/new")).toHaveLength(1);
+    expect(rpcLog.filter(entry => entry.method === "session/resume")).toEqual([
+      expect.objectContaining({
+        method: "session/resume",
+        params: expect.objectContaining({ sessionId: "sess-ordinary-1" }),
+      }),
+    ]);
+
+    // Verify AcpxRuntimeHost reserves budget for attached stdio MCP servers so a
+    // multi-server Antigravity launch with a large catalog still keeps lifecycle tools.
+    const { createHash } = await import("node:crypto");
+    const { PAPERCLIP_SEMANTIC_ACTION_CATALOG } = await import("../../catalog/semantic-action-catalog.js");
+    const { antigravityBridgeToolListBudget, estimateToolListBytes } = await import("../tool-list-budget.js");
+    const { STDIO_MCP_BINDINGS_ENV } = await import("../stdio-mcp.js");
+    const largeRuntimeDirectory = join(root, "host-large-catalog-runtime");
+    await mkdir(largeRuntimeDirectory, { recursive: true });
+    const fakeStdioBin = join(root, "fake-stdio-mcp.sh");
+    await writeFile(fakeStdioBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const fakeStdioSha = `sha256:${createHash("sha256").update(await readFile(fakeStdioBin)).digest("hex")}`;
+    const multiServerBudget = antigravityBridgeToolListBudget(1);
+    const largeTools = [
+      ...Array.from({ length: 45 }, (_, index) => ({
+        name: `slack_tool_${index}`,
+        description: `Slack operation ${index}.`,
+        inputSchema: { type: "object", properties: { channel: { type: "string" }, text: { type: "string" }, endpointId: { type: "string" } } },
+      })),
+      ...PAPERCLIP_SEMANTIC_ACTION_CATALOG.map(action => ({
+        name: action.operationId,
+        description: action.description,
+        inputSchema: action.inputSchema as Record<string, unknown>,
+      })),
+    ];
+    let capturedServerCount = 0;
+    capturedBridge = null;
+    const multiServerHost = await AcpxRuntimeHost.open({
+      ...hostOptions,
+      runtimeDirectory: largeRuntimeDirectory,
+      normalizedSessionId: "antigravity-multi-server-budget-session",
+      assignedMcpTransport: "prp",
+      environment: {
+        ...hostOptions.environment,
+        PAPERCLIP_NATIVE_MCP_PROXY: fakeStdioBin,
+        [STDIO_MCP_BINDINGS_ENV]: JSON.stringify([{
+          name: "external_docs",
+          command: fakeStdioBin,
+          args: [],
+          env: {},
+          sha256: fakeStdioSha,
+          serialResource: fakeStdioBin,
+        }]),
+      },
+      semanticTools: { tools: largeTools, handler: async () => ({ ok: true }) },
+    }, {
+      ...dependencies,
+      openRuntime: (opts: AcpxRuntimePortOpenOptions) => {
+        capturedServerCount = opts.mcpServers.length;
+        return dependencies.openRuntime(opts);
+      },
+    });
+    try {
+      expect(capturedServerCount).toBe(2);
+      expect(capturedBridge).not.toBeNull();
+      const largeListResponse = await fetch(capturedBridge!.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${capturedBridge!.bearerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      const largeListed = ((await largeListResponse.json()) as { result: { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> } }).result.tools;
+      expect(estimateToolListBytes(largeListed, multiServerBudget.perToolOverheadBytes))
+        .toBeLessThanOrEqual(multiServerBudget.maxBytes);
+      const largeNames = new Set(largeListed.map(tool => tool.name));
+      expect(largeNames.has("paperclip_finish")).toBe(true);
+      expect(largeNames.has("paperclip_block")).toBe(true);
+      expect(largeNames.has("request_human_input")).toBe(true);
+    } finally {
+      await multiServerHost.close({ reason: "multi-server budget turn done" });
+    }
+  });
+
+  it("rejects non-empty provider mode passed directly to openAntigravityAcpRuntime", async () => {
+    const { openOptions } = await makeFixture("ok");
+    await expect(
+      openAntigravityAcpRuntime(openOptions({ mode: "swarm" }), { awaitProviderOwnership: async () => undefined }),
+    ).rejects.toThrow(/provider mode|ordinary/i);
+  });
 });

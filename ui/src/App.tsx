@@ -1,7 +1,7 @@
 import { AnnouncementVisitProvider } from "./context/AnnouncementVisitContext";
 import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceEnabled";
 import { AgentChats } from "./pages/AgentChats";
-import { lazy, Suspense, useEffect, type ReactNode } from "react";
+import { lazy, Suspense, useContext, useEffect, type ReactNode } from "react";
 import type { ToolConnectionCredentialSource } from "@paperclipai/shared";
 import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, useParams } from "@/lib/router";
 import { Button } from "@/components/ui/button";
@@ -35,9 +35,11 @@ import { useChatConnectorsEnabled } from "./hooks/useChatConnectorsEnabled";
 import { canEnterAppsConnect } from "./pages/apps/app-connect-policy";
 import { NotFoundPage } from "./pages/NotFound";
 import { useCompany } from "./context/CompanyContext";
+import { QueryClientContext } from "@tanstack/react-query";
+import { prefetchInboxMineIssues } from "./hooks/useInboxMineIssues";
 import { useDialogActions, useDialogState } from "./context/DialogContext";
 import { loadLastInboxTab } from "./lib/inbox";
-import { TASK_VIEW_PARAM, taskViewForInboxTab, type TaskViewKey } from "./lib/task-views";
+import { isLikelyMineRoute, TASK_VIEW_PARAM, taskViewForInboxTab, type TaskViewKey } from "./lib/task-views";
 import {
   isOnboardingWizardActive,
   onboardingStepForCompany,
@@ -783,7 +785,9 @@ function NoCompaniesStartPage() {
 }
 
 export function App() {
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
+  const queryClient = useContext(QueryClientContext);
+  const { selectedCompanyId } = useCompany();
   const { enabled: classicStreamlinedUiEnabled, loaded: classicStreamlinedUiLoaded } = useStreamlinedUiEnabled();
   const { enabled: coordinatorWorkspaceEnabled, loaded: coordinatorWorkspaceLoaded, userId } = useCoordinatorWorkspaceEnabled();
   const streamlinedUiEnabled = classicStreamlinedUiEnabled || coordinatorWorkspaceEnabled;
@@ -795,6 +799,14 @@ export function App() {
     if (/^\/[^/]+\/inbox(?:\/|$)/.test(pathname)) void loadInbox().catch(() => undefined);
     else if (/^\/[^/]+\/(issues|tasks)\/?$/.test(pathname)) void loadIssues().catch(() => undefined);
   }, [pathname]);
+  useEffect(() => {
+    // Start the Mine snapshot request as soon as company + identity resolve,
+    // without waiting for ShellConfigurationGate (workspace preferences) to settle.
+    if (!queryClient || !selectedCompanyId || !userId) return;
+    if (isLikelyMineRoute(pathname, search)) {
+      void prefetchInboxMineIssues(queryClient, selectedCompanyId, userId, { includeAuxiliary: true });
+    }
+  }, [pathname, queryClient, search, selectedCompanyId, userId]);
 
   // One route tree for both the router and the page-load measurement, so
   // every page is measured under its route pattern.

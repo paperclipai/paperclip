@@ -52,6 +52,11 @@ const SENSITIVE_KEYS = new Set<string>([
   "secret",
   "client_secret",
   "clientsecret",
+  "oauthclientsecret",
+  "oauth_client_secret",
+  "x-api-key",
+  "x-auth-token",
+  "x-access-token",
   "access_token",
   "accesstoken",
   "refresh_token",
@@ -133,7 +138,12 @@ const URLISH_KEYS = new Set<string>([
 ]);
 
 function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_KEYS.has(key.toLowerCase());
+  const lowered = key.toLowerCase();
+  if (SENSITIVE_KEYS.has(lowered)) return true;
+  if (!lowered.includes(".")) return false;
+  const segments = lowered.split(".");
+  if (segments[0] === "headers" && segments.length > 1) return true;
+  return segments.some((segment) => SENSITIVE_KEYS.has(segment));
 }
 
 function isUrlishKey(key: string): boolean {

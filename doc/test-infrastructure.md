@@ -581,3 +581,10 @@ regression holds a real table lock and checks the recomputed deadline.
 Heartbeat environment-inheritance tests drain active run executions before
 asserting terminal state. Instance-wide environment names include the fixture
 UUID so attempts cannot collide on the unique name.
+
+## Board attachment pending-save fixture
+
+The Board attachment pending-save fixture releases its response hold and waits
+for active route handlers before teardown. Observing the saved comment through
+a separate API request proves persistence, not completion of the intercepted
+POST response.

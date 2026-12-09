@@ -155,8 +155,8 @@ Saved OpenCode agents keep their runner and runtime policies.
 Plugin environment drivers can declare `requiresAgent: true` when their leases
 need an agent-owned resource. The host selects that plugin's lifecycle work only for
 agents on that environment. See [Required plugin work](./AGENT-LIFECYCLE.md#required-plugin-work).
-Moving a ready agent to an environment that needs a new plugin automatically
-pauses execution, waits for stop completion, starts the required resources, and
+Moving a ready agent to an environment that needs a new plugin, or another
+driver of the same plugin, automatically pauses execution, waits for stop completion, starts the required resources, and
 verifies the saved configuration before allowing work. Existing pause holds
 still apply; the user does not need to pause or resume the agent for this move.
 Setup saves the draft and environment, runs its
@@ -562,6 +562,14 @@ that classification finishes.
 - A runner that died before its first authenticated connection can restart on
   the same run only when its durable root proves that no provider authority or
   checkpoint exists. Paperclip quarantines the incomplete root first.
+- A sandbox startup that passes its deadline is cancelled, and its task is stopped.
+  Paperclip queues the same wake again when the provider confirms the stop and the
+  saved evidence shows no process request, session, turn, Runner checkpoint, or
+  result. The new run uses the interrupted preparation retry limits. It resumes
+  the saved session when the stopped task still holds the session state of the
+  earlier run. Otherwise, it starts a new session. Messages that wait behind the
+  cancelled run stay in order behind the new run. A startup that a person, a pause,
+  a budget, or a reassignment stopped is not queued again.
 - A live but mismatched or unverifiable process fails closed. Paperclip does not
   signal it or spawn a replacement.
 - A persisted proposed or terminal result is reconciled before any runner or
@@ -602,6 +610,23 @@ Only successful turns retain a live warm provider session. A structured failed
 or cancelled result must retire that session and collect its managed files before
 heartbeat stops the reusable sandbox. A later retry can resume the same sandbox
 without inheriting the stopped provider transport.
+
+A stopped run has no accepted result, so `publishStoppedNativeSession` moves the
+task's session link to it after its environment lease is released. It does so
+only for an acknowledged Stop whose turn the provider accepted and then ended
+with no request or background work waiting, whose controller journal is settled,
+and whose provider reports that the task stopped and kept its session state. An
+existing link is replaced only when its run belongs to the same task and agent
+and finished before the stopped run started, which is the rule for accepted
+results. A newer run, a reset, a conversation or any missing evidence leaves the
+link unchanged. A task without a link then starts a new session on its next run.
+The outcome is logged as `stopped run's task session`. If the provider later
+confirms that the retained state is gone, the next run retires the stopped run's
+controller state and starts a new session.
+
+A Stop that ends a wait for background work counts as a Stop of that turn: the
+saved session records it as cancelled and no longer waiting, and the closing
+Runner commits the run terminal that it held for the wait.
 
 A rejected warm-session close retains its owner, even when no managed instruction
 copy exists. Idle expiry, failed-turn release, and restart must not report that

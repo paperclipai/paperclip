@@ -153,6 +153,33 @@ describe("adapter routes", () => {
       expect(typeof adapter.capabilities.supportsAcp).toBe("boolean");
     }
   });
+
+  it("exposes Claude catalog refresh only when the active adapter can discover models", async () => {
+    const app = createApp();
+    const refreshable = async () => {
+      const response = await request(app).get("/api/adapters").expect(200);
+      return response.body.find((adapter: { type: string }) => adapter.type === "claude_local").modelCatalogRefreshable;
+    };
+    try {
+      vi.stubEnv("PAPERCLIP_ADAPTER_MODELS", undefined);
+      vi.stubEnv("ANTHROPIC_BEDROCK_BASE_URL", undefined);
+      vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", undefined);
+      vi.stubEnv("ANTHROPIC_API_KEY", undefined);
+      unregisterServerAdapter("claude_local");
+      expect(await refreshable()).toBe(false);
+      vi.stubEnv("ANTHROPIC_API_KEY", "fixture");
+      expect(await refreshable()).toBe(true);
+      vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "1");
+      expect(await refreshable()).toBe(false);
+      registerServerAdapter({ ...overridingConfigSchemaAdapter, listModels: async () => [] });
+      expect(await refreshable()).toBe(true);
+      vi.stubEnv("PAPERCLIP_ADAPTER_MODELS", JSON.stringify({ claude_local: [{ id: "declared" }] }));
+      expect(await refreshable()).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("omits candidateHarnesses when no candidate grant is active", async () => {
     const local = createApp({}, { resolveRunnerTarget: async () => ({ driver: "local" }) });
     const scoped = await request(local).get("/api/adapters?companyId=company-1");
