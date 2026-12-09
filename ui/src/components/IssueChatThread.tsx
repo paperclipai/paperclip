@@ -1,6 +1,6 @@
 import { useQuoteComposer } from "./SelectedCommentQuote";
 import { createUuid } from "@/lib/uuid";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 import { useCurrentAccountGuard } from "../hooks/useAccountBoundMutation";
 import { resolveIssueChatHumanAuthor } from "@/lib/issue-chat-human-author";
 import { useCurrentWorkspaceRetry, useWorkspaceBaseRefRecovery, useWorkspaceRetry } from "./WorkspaceBaseRefRecovery";
@@ -1043,14 +1043,26 @@ function commentDateLabel(date: Date | string | undefined): string {
   return formatShortDate(date);
 }
 
+/** Replay content of a chat message's text (see `chatReplayContent`). */
+function messageReplayContent(message: ThreadMessage) {
+  const custom = (message.metadata?.custom ?? {}) as Record<string, unknown>;
+  const commentMetadata = isIssueCommentMetadata(custom.commentMetadata) ? custom.commentMetadata : null;
+  return chatReplayContent({
+    sourceChannel: commentMetadata?.sourceChannel,
+    partial: message.role === "assistant" && message.status?.type === "running",
+  });
+}
+
 const IssueChatTextPart = memo(function IssueChatTextPart({
   text,
   recessed,
   onAccent,
+  replayContent,
 }: {
   text: string;
   recessed?: boolean;
   onAccent?: boolean;
+  replayContent: "customer" | "work";
 }) {
   const { onImageClick, externalReferences, linkCaseReferences } =
     useContext(IssueChatCtx);
@@ -1065,6 +1077,7 @@ const IssueChatTextPart = memo(function IssueChatTextPart({
   }
   return (
     <WorkspaceFileMarkdownBody
+      replayContent={replayContent}
       className={cn(
         "text-sm leading-6",
         onAccent && "paperclip-markdown-on-accent",
@@ -1878,6 +1891,7 @@ const IssueChatTextParts = memo(function IssueChatTextParts({
   recessed?: boolean;
   onAccent?: boolean;
 }) {
+  const replayContent = messageReplayContent(message);
   return (
     <>
       {message.content
@@ -1888,6 +1902,7 @@ const IssueChatTextParts = memo(function IssueChatTextParts({
             text={part.text}
             recessed={recessed}
             onAccent={onAccent}
+            replayContent={replayContent}
           />
         ))}
     </>
@@ -1945,6 +1960,7 @@ const IssueChatAssistantParts = memo(function IssueChatAssistantParts({
     () => groupAssistantParts(message.content),
     [message.content],
   );
+  const replayContent = messageReplayContent(message);
   return (
     <>
       {groupedParts.map((group) => {
@@ -1954,6 +1970,7 @@ const IssueChatAssistantParts = memo(function IssueChatAssistantParts({
               key={`${message.id}:text:${group.index}`}
               text={group.part.text}
               recessed={hasCoT}
+              replayContent={replayContent}
             />
           );
         }
