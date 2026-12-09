@@ -1,8 +1,11 @@
 # Buffer
 
-Updated: 2026-12-08. Status: live-qualified for `mcp-oauth` (DCR + PKCE `S256`)
-in an isolated Paperclip instance against `https://mcp.buffer.com/mcp`;
-`mcp-api-key` verified by official docs and deterministic gateway tests.
+Updated: 2026-12-09. Status: `mcp-api-key` is the default, hosted-ready method
+(verified by official docs and deterministic gateway tests); `mcp-oauth`
+(DCR + PKCE `S256`) is live-qualified for loopback (`localhost`) callbacks
+against `https://mcp.buffer.com/mcp` and remains available as an advanced
+method because Buffer's DCR endpoint enforces a redirect-URI allowlist on
+non-loopback HTTPS origins.
 
 Buffer (`buffer.com`) manages social media channels, post drafts, queues,
 schedules, content ideas, reusable post templates, and post analytics. It
@@ -14,15 +17,23 @@ provider-specific server adapter is required.
 Paperclip connects to Buffer's hosted MCP server at `https://mcp.buffer.com/mcp`
 (Streamable HTTP) with two methods:
 
-- `mcp-oauth` (default): browser sign-in through Buffer's dynamic client
-  registration (`https://auth.buffer.com/reg`) with PKCE `S256`. Manually
-  registered third-party Buffer App Clients are intentionally not offered on
-  this method because Buffer's `post-metrics.html` notes custom OAuth apps
-  cannot request `insightsRead` and require HTTPS redirect URIs.
-- `mcp-api-key`: a personal Buffer API key created in **Settings → API**
+- `mcp-api-key` (default): a personal Buffer API key created in **Settings → API**
   (`https://publish.buffer.com/settings/api`), sent in the
-  `Authorization: Bearer <key>` header. Works without OAuth app registration
-  and includes post metrics access.
+  `Authorization: Bearer <key>` header. Works on hosted Paperclip deployments
+  (including Cloud and staging) and local installs without OAuth allowlisting,
+  and includes post metrics access. Matches Buffer's official guidance for
+  non-listed AI tools (`other-ai-tools.html`).
+- `mcp-oauth` (advanced / local installs): browser sign-in through Buffer's
+  dynamic client registration (`https://auth.buffer.com/reg`) with PKCE `S256`.
+  Live probing on 2026-12-09 proved that `https://auth.buffer.com/reg` accepts
+  loopback (`http://localhost:...`) and Buffer-allowlisted partner web origins
+  (e.g., `https://claude.ai/api/mcp/auth_callback`), but rejects non-allowlisted
+  HTTPS callback origins (such as `https://paperclip.staging.paperclip.app/api/tools/oauth/callback`
+  and `https://paperclip.app/api/tools/oauth/callback`) with HTTP `400`
+  `{"error":"invalid_client_metadata","error_description":"Invalid public MCP client registration request"}`.
+  Manually registered third-party Buffer App Clients are intentionally not
+  offered on this method because Buffer's `post-metrics.html` notes custom OAuth
+  apps cannot request `insightsRead`.
 
 This curated connection is the preferred route for Buffer. Composio requires a
 custom Buffer OAuth app and cannot issue a hosted sign-in link; connection
@@ -88,11 +99,17 @@ Notes on Buffer's protocol behavior (verified 2026-12-08):
   the prior one; reusing an old refresh token revokes the entire grant.
   Paperclip serializes refreshes via `singleFlight` + database refresh leases
   and rotates the stored refresh secret on each refresh.
-- **Redirect URIs:** Buffer's `building-apps.html` notes that manually
-  registered OAuth apps require HTTPS redirect URIs, while live qualification
-  confirmed Buffer's DCR endpoint (`https://auth.buffer.com/reg`) accepts
-  loopback HTTP callbacks (e.g., `http://localhost:3101/api/tools/oauth/callback`).
-  `mcp-api-key` remains available as a direct Bearer-key alternative.
+- **Redirect URIs & DCR allowlist:** Live probing on 2026-12-09 confirmed that
+  `POST https://auth.buffer.com/reg` enforces a redirect-URI allowlist for
+  public MCP clients (`custom:client_category: "mcp"`): loopback HTTP callbacks
+  (e.g., `http://localhost:3101/api/tools/oauth/callback`) and Buffer-allowlisted
+  partner web origins (e.g., `https://claude.ai/api/mcp/auth_callback`) return
+  HTTP `201`, whereas non-allowlisted HTTPS origins (such as
+  `https://paperclip.staging.paperclip.app/api/tools/oauth/callback` and
+  `https://paperclip.app/api/tools/oauth/callback`) return HTTP `400`
+  `{"error":"invalid_client_metadata","error_description":"Invalid public MCP client registration request"}`.
+  Because hosted Paperclip deployments are not on Buffer's DCR allowlist,
+  `mcp-api-key` is the default method.
 
 ## Scopes
 
@@ -114,29 +131,29 @@ analytics should use `mcp-api-key`.
 
 ## Administrator setup
 
-Nothing needs to be registered in Buffer for automatic OAuth: Paperclip
-registers its own public client the first time someone connects over HTTPS.
+### Option 1: Use a Buffer API key (default, recommended for hosted & self-hosted deployments)
 
-### Option 1: Sign in with Buffer (OAuth, recommended)
-
-1. In Paperclip, open **Apps → Browse → Buffer** and select **Sign in with Buffer**.
-2. Sign in to Buffer and approve the requested scopes.
+1. In Buffer, open **Settings → API** (`https://publish.buffer.com/settings/api`)
+   and create a personal API key.
+2. In Paperclip, open **Apps → Browse → Buffer**, paste the key into
+   **Use a Buffer API key**, and connect.
 3. On the connection's **Permissions** screen, verify the discovered actions
    (read and write actions start **Allowed**; switch any write or delete action
-   to **Ask first** or **Off** if desired).
+   to **Ask first** or **Off** if desired) and optionally run `get_account` or
+   `list_channels` from its **Test** button.
 4. Optionally adjust standing **Agent instructions** on the connection's
    Permissions/settings screen (default instructions are enabled automatically
    when you connect; the editor is kept on the settings page rather than the
    initial connect screen).
 
-### Option 2: Use a Buffer API key (alternative for unattended access or guaranteed metrics)
+### Option 2: Sign in with Buffer (OAuth DCR — local `localhost` installs or allowlisted domains only)
 
-1. In Buffer, open **Settings → API** (`https://publish.buffer.com/settings/api`)
-   and create a personal API key.
-2. In Paperclip, open **Apps → Browse → Buffer**, choose **Use a Buffer API key**,
-   paste the key, and save.
-3. On the connection's **Permissions** screen, run `get_account` or
-   `list_channels` from its **Test** button to verify access.
+1. In Paperclip, open **Apps → Browse → Buffer**, expand **Advanced** /
+   **Change**, and select **Sign in with Buffer**.
+2. Sign in to Buffer and approve the requested scopes.
+3. On hosted Paperclip deployments that are not on Buffer's DCR allowlist,
+   Buffer's `/reg` endpoint returns `invalid_client_metadata`; use Option 1
+   (**Use a Buffer API key**) instead.
 
 To disconnect, remove the connection in Paperclip (and optionally revoke the
 app or key in Buffer **Settings → API**).

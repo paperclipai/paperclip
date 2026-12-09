@@ -160,7 +160,7 @@ describe("AppsConnect Antigravity routing and branding", () => {
     expect(host.textContent).not.toContain("Connect Google");
   });
 
-  it("omits the agent instructions editor on the connection setup page for apps with an instruction template", async () => {
+  it("defaults Buffer setup to API key (avoiding DCR allowlist failure on hosted origins) and omits the agent instructions editor", async () => {
     const buffer = getConnectableAppDefinition("buffer")!;
     vi.mocked(toolsApi.listGallery).mockResolvedValueOnce({
       apps: [buffer],
@@ -174,8 +174,10 @@ describe("AppsConnect Antigravity routing and branding", () => {
 
     await vi.waitFor(() => {
       expect(host.textContent).toContain("Connect Buffer");
-      expect(host.textContent).toContain("Continue to sign in");
+      expect(host.querySelector('input[type="password"][aria-label="Your Buffer key"]')).not.toBeNull();
     });
+    expect(host.querySelector('a[href="https://publish.buffer.com/settings/api"]')).not.toBeNull();
+    expect(host.textContent).not.toContain("Continue to sign in");
     expect(host.querySelector('section[aria-label="Agent instructions"]')).toBeNull();
     expect(host.textContent).not.toContain("Tell agents to use Buffer");
   });
