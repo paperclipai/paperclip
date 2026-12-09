@@ -1,4 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { ConnectionFailure } from "../connection-config.js";
 import { connectionRequestDiagnostic } from "../connection-target.js";
 import { editCreatedSkillThroughStudio } from "../skill-studio-flow.js";
@@ -6,11 +9,18 @@ import { AgentRunValidationError } from "./agent-flows.js";
 import { journeyFailure } from "./launch.js";
 
 describe("journeyFailure", () => {
-  it("keeps the run binding observation out of the public failure", () => {
+  it("writes the run binding observation to private evidence only", async () => {
     const issueId = "11111111-1111-4111-8111-111111111111";
     const error = new AgentRunValidationError("agent_run_binding_mismatch", issueId, { id: "private-value" }, ["model"]);
-    expect(error.observation).toEqual({ issueId, runId: null, fields: ["model"] });
     expect(journeyFailure(error)).toEqual({ outcome: "failed", code: "agent_run_binding_mismatch" });
+    const directory = await mkdtemp(path.join(tmpdir(), "journey-failure-"));
+    try {
+      await error.retainFailure!(directory);
+      expect(JSON.parse(await readFile(path.join(directory, "agent-run-validation.json"), "utf8")))
+        .toEqual({ code: "agent_run_binding_mismatch", issueId, runId: null, fields: ["model"] });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("keeps the controlled HTTP status code from a failed API request", () => {

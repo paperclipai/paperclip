@@ -88,12 +88,14 @@ function failedBeforeProviderSelection(run: Row) {
 export class AgentRunValidationError extends JourneyError {
   constructor(code: typeof environmentUnavailable | "agent_run_binding_mismatch", issueId: string, run: Row,
     fields: string[] = [], retry: Row | undefined = undefined) {
-    super("failed", code);
-    this.observation = { issueId: safeId(issueId), runId: safeId(run.id), fields,
+    const observation = { issueId: safeId(issueId), runId: safeId(run.id), fields,
       ...(retry ? { scheduledRetryRunId: safeId(retry.id) } : {}) };
+    super("failed", code, async directory => {
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      await writeFile(path.join(directory, "agent-run-validation.json"),
+        JSON.stringify({ code, ...observation }, null, 2), { mode: 0o600 });
+    });
   }
-
-  readonly observation: { issueId: string | null; runId: string | null; fields: string[]; scheduledRetryRunId?: string | null };
 }
 
 function safeId(value: unknown) {
@@ -117,11 +119,20 @@ export function validateAgentTaskBindings(context: JourneyContext, issueId: stri
   const scheduledRetries = new Map<Row, Row>();
   for (const run of state.taskRuns) {
     // The retired wake stays in the raw record and in the run limit above.
-    if (retiredBeforeProviderStart(run) || active(run) || startupFailures.has(run)) continue;
-    if (run.status === "scheduled_retry" && run.startedAt == null && run.finishedAt == null && runtimeNotSelected(run)
-      && run.execution?.phase === "retry_scheduled") {
+    if (retiredBeforeProviderStart(run) || active(run)) continue;
+    const environment = run.contextSnapshot?.paperclipEnvironment?.id;
+    const acquisitionEnvironment = run.resultJson?.environmentProvider?.environmentId;
+    if (startupFailures.has(run)) {
+      if ([environment, acquisitionEnvironment].some(id => id != null && id !== context.environmentId)) {
+        throw new AgentRunValidationError("agent_run_binding_mismatch", issueId, run, ["environmentId"]);
+      }
+      continue;
+    }
+    if (run.status === "scheduled_retry" && run.startedAt == null && run.finishedAt == null
+      && Number.isFinite(Date.parse(run.scheduledRetryAt)) && runtimeNotSelected(run)
+      && (environment == null || environment === context.environmentId)) {
       const source = [...startupFailures].find(row => row.id !== run.id && row.id === run.retryOfRunId
-        && row.id === run.contextSnapshot?.retryOfRunId && row.id === run.execution.predecessorRunId);
+        && row.id === run.contextSnapshot?.retryOfRunId);
       if (source && !scheduledRetries.has(source)) {
         scheduledRetries.set(source, run);
         continue;
@@ -130,14 +141,12 @@ export function validateAgentTaskBindings(context: JourneyContext, issueId: stri
     const provider = run.runnerProfileJson?.nativeExecutionInput?.provider;
     const fields = [
       ...(run.runtimeMode !== "native" ? ["runtimeMode"] : []),
-      ...(run.contextSnapshot?.paperclipEnvironment?.id !== context.environmentId ? ["environmentId"] : []),
+      ...(environment !== context.environmentId ? ["environmentId"] : []),
       ...(provider?.kind !== agent.provider ? ["provider"] : []),
       ...(provider?.model !== agent.model ? ["model"] : []),
     ];
     if (fields.length) throw new AgentRunValidationError("agent_run_binding_mismatch", issueId, run, fields);
   }
-  // A lease failure before runtime selection cannot attest a provider binding.
-  // Surface the infrastructure error without allowing the failed journey to pass.
   for (const run of startupFailures) {
     throw new AgentRunValidationError(environmentUnavailable, issueId, run, [], scheduledRetries.get(run));
   }

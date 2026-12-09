@@ -15,7 +15,7 @@ import { taskSearchFilter } from "./task-search-filter.js";
 import { askQuestion, taskCreate } from "./basic-flows.js";
 import { taskDocumentPersistence } from "./task-document-flow.js";
 import { projectTaskContext } from "./project-context-flow.js";
-import { AgentRunValidationError, runAgentJourney } from "./agent-flows.js";
+import { runAgentJourney } from "./agent-flows.js";
 import { retainHireRequestFailure } from "./hire-delegate-flow.js";
 import { runActiveFollowup } from "./active-followup-flow.js";
 import { runClarificationJourney } from "./clarification-flow.js";
@@ -356,13 +356,8 @@ export async function launchProductJourneys(args: string[], repositoryRoot: stri
         await captureProductScreenshot(ready.page, ready.api.origin, path.join(evidenceDir, `${id}.png`), deadlineAt);
         result.screenshots = [{ id, label: productJourneys.find(j => j.id === id)!.label, file: `${id}.png` }];
       } catch (error) {
-        if (error instanceof AgentRunValidationError) {
-          try {
-            const directory = path.join(outputDir, "private-stories", id);
-            await mkdir(directory, { recursive: true, mode: 0o700 });
-            await writeFile(path.join(directory, "agent-run-validation.json"),
-              JSON.stringify({ code: error.code, ...error.observation }, null, 2), { mode: 0o600 });
-          } catch { /* Preserve the original run failure if the receipt cannot be written. */ }
+        if (error instanceof JourneyError) {
+          await error.retainFailure?.(path.join(outputDir, "private-stories", id)).catch(() => undefined);
         }
         if (id === "hire-delegate-reuse" && phase === "setup") {
           await retainHireRequestFailure(path.join(outputDir, "private-stories", id), error);
