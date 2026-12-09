@@ -86,7 +86,9 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     unreadMessageCounts={unreadMessageCounts}
     pinnedAgentIds={pinnedAgentIds}
     onReorderPins={ids => agentChatPins.reorder(ids.map(id => agentChatPinKey(companyId!, id)))}
-    onCreateAgent={openNewAgent} renderAgentAction={agent => <AgentChatPin agent={agent} pins={agentChatPins}
+    onCreateAgent={openNewAgent}
+    onConfigureAgent={isMobile ? () => setSidebarOpen(false) : undefined}
+    renderAgentAction={agent => <AgentChatPin agent={agent} pins={agentChatPins}
       className={agentChatPins.keys.has(agentChatPinKey(agent.companyId, agent.id)) ? "right-10" : undefined} />}
     // Loaded chats stay listed through an outage (the banner covers it); an
     // outage before the first load is a skeleton, and only a real failure is an error.

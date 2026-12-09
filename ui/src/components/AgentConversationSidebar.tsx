@@ -1,14 +1,21 @@
 import { useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronsUpDown, PanelLeftOpen, Plus, Search, Users, X } from "lucide-react";
+import { ChevronsUpDown, MoreVertical, PanelLeftOpen, Plus, Search, Settings2, Users, X } from "lucide-react";
 import { SortablePinnedList, SortablePinnedRow } from "./PinnedNavigationList";
 import { Badge } from "./ui/badge";
 import type { Agent } from "@paperclipai/shared";
 import { AgentChatPicker } from "@/components/AgentChatPicker";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Link, useNavigate } from "@/lib/router";
 import { agentRouteRef, cn } from "@/lib/utils";
+import { agentDetailHref } from "@/pages/agent-detail-navigation";
 
 export interface AgentConversationSidebarProps {
   agents: Agent[];
@@ -33,6 +40,7 @@ export interface AgentConversationSidebarProps {
   historyError?: Error | null;
   onRetryHistory?: () => void;
   onCreateAgent?: () => void;
+  onConfigureAgent?: (agent: Agent) => void;
   renderAgentAction?: (agent: Agent) => ReactNode;
   pinnedAgentIds?: readonly string[];
   onReorderPins?: (ids: string[]) => void;
@@ -42,9 +50,10 @@ const NO_PINNED_AGENTS: readonly string[] = [];
 const contactRowClassName = "agent-pin-row agent-contact-pin-row group/agent-pin relative rounded-md";
 
 /** Searchable navigation for one conversation per agent. */
-export function AgentConversationSidebar({ agents, compact = false, mobileSwitcher = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, onReorderPins }: AgentConversationSidebarProps) {
+export function AgentConversationSidebar({ agents, compact = false, mobileSwitcher = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, onConfigureAgent, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, onReorderPins }: AgentConversationSidebarProps) {
   const navigate = useNavigate();
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [openMenuAgentId, setOpenMenuAgentId] = useState<string | null>(null);
   const [search, setSearch] = useState(initialSearch);
   const searchRef = useRef<HTMLInputElement>(null);
   const headingId = useId();
@@ -167,8 +176,20 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
           const unreadCount = unreadMessageCounts?.get(agent.id) ?? 0;
           const hasUnread = unreadCount > 0 || unreadIds.has(agent.id);
           const canReorder = pinnedIds.has(agent.id) && !!onReorderPins;
+          const actionCount = 1 + (renderAgentAction ? 1 : 0) + (canReorder ? 1 : 0);
+          const menuOpen = openMenuAgentId === agent.id;
+          const menuRightClass = canReorder
+            ? (renderAgentAction ? "right-18" : "right-10")
+            : (renderAgentAction ? "right-10" : "right-2");
           const routeRef = encodeURIComponent(agent.status === "terminated" ? agent.id : agentRouteRef(agent));
-          const content = <><div className={cn("agent-contact-row relative flex min-w-0 items-center gap-3 rounded-md px-2.5 py-3 text-left transition-colors", renderAgentAction && hasUnread && "pr-12", canReorder && "pr-20", activeId === agent.id ? "bg-accent text-accent-foreground" : "group-hover/agent-pin:bg-accent/60 group-focus-within/agent-pin:bg-accent/60")}>
+          const configureHref = agentDetailHref(routeRef, "runtime");
+          const content = <><div className={cn(
+            "agent-contact-row relative flex min-w-0 items-center gap-3 rounded-md px-2.5 py-3 text-left transition-colors",
+            hasUnread && (actionCount === 3 ? "pointer-coarse:pr-28" : actionCount === 2 ? "pointer-coarse:pr-20" : "pointer-coarse:pr-12"),
+            activeId === agent.id
+              ? "bg-accent text-accent-foreground"
+              : "group-hover/agent-pin:bg-accent/60 group-focus-within/agent-pin:bg-accent/60 group-data-[menu-open=true]/agent-pin:bg-accent/60",
+          )}>
           <Link to={`/chats/${routeRef}`}
             aria-label={`Open chat with ${agent.name}`}
             aria-current={activeId === agent.id ? "page" : undefined}
@@ -181,12 +202,48 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
             <span className="truncate text-sm font-medium">{agent.name}</span>
             <span className="truncate text-xs text-muted-foreground">{agent.status === "terminated" ? "Terminated" : agent.title ?? agent.role}</span>
           </span>
-          {unreadCount > 0 ? <Badge variant="ghost" aria-label={`${unreadCount} unread ${unreadCount === 1 ? "message" : "messages"} from ${agent.name}`} className="shrink-0 bg-primary font-mono tabular-nums text-primary-foreground">{unreadCount}</Badge>
-            : unreadIds.has(agent.id) && <span role="img" aria-label={`Unread messages from ${agent.name}`} className="size-2 shrink-0 rounded-full bg-primary" />}
-        </div>{renderAgentAction?.(agent)}</>;
+          {unreadCount > 0 ? <Badge variant="ghost" aria-label={`${unreadCount} unread ${unreadCount === 1 ? "message" : "messages"} from ${agent.name}`} className="shrink-0 bg-primary font-mono tabular-nums text-primary-foreground transition-opacity group-hover/agent-pin:opacity-0 group-focus-within/agent-pin:opacity-0 group-data-[menu-open=true]/agent-pin:opacity-0 pointer-coarse:opacity-100">{unreadCount}</Badge>
+            : unreadIds.has(agent.id) && <span role="img" aria-label={`Unread messages from ${agent.name}`} className="size-2 shrink-0 rounded-full bg-primary transition-opacity group-hover/agent-pin:opacity-0 group-focus-within/agent-pin:opacity-0 group-data-[menu-open=true]/agent-pin:opacity-0 pointer-coarse:opacity-100" />}
+        </div>
+        <DropdownMenu
+          open={menuOpen}
+          onOpenChange={open => {
+            setOpenMenuAgentId(current => (open ? agent.id : current === agent.id ? null : current));
+          }}
+        >
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              aria-label={`More actions for ${agent.name}`}
+              title={`More actions for ${agent.name}`}
+              onClick={event => event.stopPropagation()}
+              className={cn(
+                "agent-chat-pin absolute top-1/2 flex size-8 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover/agent-pin:opacity-100 group-focus-within/agent-pin:opacity-100 group-data-[menu-open=true]/agent-pin:opacity-100 data-[state=open]:opacity-100 data-[state=open]:text-foreground pointer-coarse:opacity-100",
+                menuRightClass,
+              )}
+            >
+              <MoreVertical aria-hidden="true" className="size-4" />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="max-w-72">
+            <DropdownMenuItem asChild>
+              <Link
+                to={configureHref}
+                onClick={() => {
+                  onConfigureAgent?.(agent);
+                }}
+              >
+                <Settings2 aria-hidden="true" className="size-4" />
+                <span className="truncate">Configure {agent.name}</span>
+              </Link>
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+        {renderAgentAction?.(agent)}</>;
           return <SortablePinnedRow key={agent.id} id={agent.id} label={agent.name} disabled={!canReorder} className={contactRowClassName}
             data-selected={activeId === agent.id || undefined} data-has-unread={hasUnread || undefined}
-            handleClassName="agent-chat-pin right-2 size-8 focus-visible:outline-none group-hover/agent-pin:opacity-100 group-focus-within/agent-pin:opacity-100" handleIconClassName="size-4">{content}</SortablePinnedRow>;
+            data-menu-open={menuOpen || undefined} data-action-count={actionCount}
+            handleClassName="agent-chat-pin right-2 size-8 focus-visible:outline-none group-hover/agent-pin:opacity-100 group-focus-within/agent-pin:opacity-100 group-data-[menu-open=true]/agent-pin:opacity-100" handleIconClassName="size-4">{content}</SortablePinnedRow>;
         })}
         </SortablePinnedList>
       </nav> : !agents.length && (historyLoading || historyError) ? null : <div className="flex flex-col items-start gap-2 px-2 py-6">
