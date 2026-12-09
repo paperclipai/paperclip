@@ -872,7 +872,7 @@ describe("ssh env-lab fixture", () => {
     const config = await buildSshEnvLabFixtureConfig(started);
     const input = { spec: { ...config, remoteCwd: started.workspaceDir }, localDir,
       remoteDir: started.workspaceDir, workspaceFileMode: "all" as const };
-    expect(await prepareWorkspaceForSshExecution(input)).toEqual({ gitBacked: false });
+    expect(await prepareWorkspaceForSshExecution(input)).toEqual({ gitBacked: false, buildOutputExclude: [], repositoryBuildOutputExcludes: {} });
     expect(await readFile(path.join(started.workspaceDir, "node_modules", "personal.bin"))).toEqual(binary);
     await rm(path.join(localDir, "removed.txt"));
     await prepareWorkspaceForSshExecution(input);
@@ -994,6 +994,115 @@ describe("ssh env-lab fixture", () => {
 
     await expect(readFile(path.join(localRepo, "run-a.txt"), "utf8")).resolves.toBe("from run a\n");
     await expect(readFile(path.join(localRepo, "run-b.txt"), "utf8")).resolves.toBe("from run b\n");
+  }, SSH_FIXTURE_TEST_TIMEOUT_MS);
+
+  it("keeps build output and Git-ignored paths out of SSH sync in both directions, at any depth", async () => {
+    const rootDir = await createFixtureRootDir();
+    const statePath = path.join(rootDir, "state.json");
+    const localRoot = path.join(rootDir, "issue-dir");
+    const clone = path.join(localRoot, "cd");
+    await mkdir(path.join(clone, "vendor"), { recursive: true });
+    await git(clone, ["init", "-b", "main"]);
+    await writeFile(path.join(clone, ".gitignore"), "target/\n.devenv/\n*.log\n", "utf8");
+    await writeFile(path.join(clone, "main.rs"), "fn main() {}\n", "utf8");
+    await writeFile(path.join(clone, "vendor", "kept.rs"), "tracked vendor\n", "utf8");
+    await git(clone, ["add", "."]);
+    await git(clone, ["-c", "user.name=Paperclip Test", "-c", "user.email=test@paperclip.dev", "commit", "-m", "initial"]);
+    await mkdir(path.join(clone, "cd-builtins", "target", "debug"), { recursive: true });
+    await writeFile(path.join(clone, "cd-builtins", "target", "debug", "old.bin"), "local build\n", "utf8");
+    await mkdir(path.join(clone, ".devenv"), { recursive: true });
+    await writeFile(path.join(clone, ".devenv", "state"), "devenv\n", "utf8");
+    await writeFile(path.join(clone, "build.log"), "log\n", "utf8");
+    await mkdir(path.join(localRoot, "node_modules", "pkg"), { recursive: true });
+    await writeFile(path.join(localRoot, "node_modules", "pkg", "index.js"), "module\n", "utf8");
+    await writeFile(path.join(localRoot, "notes.md"), "notes\n", "utf8");
+
+    const started = await startSshEnvLabFixtureOrSkip(statePath, "SSH build output skip test");
+    if (!started) return;
+    const config = await buildSshEnvLabFixtureConfig(started);
+    const spec = { ...config, remoteCwd: started.workspaceDir } as const;
+
+    const prepared = await prepareRemoteManagedRuntime({
+      spec,
+      runId: "run-build-output",
+      adapterKey: "test-adapter",
+      workspaceLocalDir: localRoot,
+    });
+    const remote = prepared.workspaceRemoteDir;
+    const listing = await runSshCommand(
+      config,
+      `cd ${JSON.stringify(remote)} && find . -path ./.paperclip-runtime -prune -o -type f -print | sort`,
+    );
+    expect(listing.stdout).toContain("./notes.md");
+    expect(listing.stdout).toContain("./cd/main.rs");
+    expect(listing.stdout).toContain("./cd/vendor/kept.rs");
+    expect(listing.stdout).not.toContain("target");
+    expect(listing.stdout).not.toContain(".devenv");
+    expect(listing.stdout).not.toContain("build.log");
+    expect(listing.stdout).not.toContain("node_modules");
+
+    await runSshCommand(
+      config,
+      [
+        `cd ${JSON.stringify(remote)}`,
+        `mkdir -p cd/cd-builtins/target/release cd/target node_modules/new`,
+        `printf "remote build\\n" > cd/cd-builtins/target/release/new.bin`,
+        `printf "remote build\\n" > cd/target/top.bin`,
+        `printf "module\\n" > node_modules/new/index.js`,
+        `printf "fn main() { run(); }\\n" > cd/main.rs`,
+        `printf "added\\n" > cd/new.rs`,
+      ].join(" && "),
+    );
+
+    await prepared.restoreWorkspace();
+
+    await expect(readFile(path.join(clone, "main.rs"), "utf8")).resolves.toBe("fn main() { run(); }\n");
+    await expect(readFile(path.join(clone, "new.rs"), "utf8")).resolves.toBe("added\n");
+    await expect(readFile(path.join(clone, "vendor", "kept.rs"), "utf8")).resolves.toBe("tracked vendor\n");
+    await expect(readFile(path.join(clone, "cd-builtins", "target", "debug", "old.bin"), "utf8")).resolves.toBe("local build\n");
+    await expect(readFile(path.join(clone, ".devenv", "state"), "utf8")).resolves.toBe("devenv\n");
+    await expect(readFile(path.join(clone, "build.log"), "utf8")).resolves.toBe("log\n");
+    await expect(readFile(path.join(localRoot, "node_modules", "pkg", "index.js"), "utf8")).resolves.toBe("module\n");
+    await expect(stat(path.join(clone, "cd-builtins", "target", "release"))).rejects.toThrow();
+    await expect(stat(path.join(clone, "target"))).rejects.toThrow();
+    await expect(stat(path.join(localRoot, "node_modules", "new"))).rejects.toThrow();
+  }, SSH_FIXTURE_TEST_TIMEOUT_MS);
+
+  it("keeps Git-ignored build output out of SSH sync for a Git workspace root", async () => {
+    const rootDir = await createFixtureRootDir();
+    const statePath = path.join(rootDir, "state.json");
+    const localRepo = path.join(rootDir, "local-workspace");
+    await mkdir(path.join(localRepo, "target"), { recursive: true });
+    await git(localRepo, ["init", "-b", "main"]);
+    await writeFile(path.join(localRepo, ".gitignore"), "target/\n", "utf8");
+    await writeFile(path.join(localRepo, "lib.rs"), "base\n", "utf8");
+    await git(localRepo, ["add", "."]);
+    await git(localRepo, ["-c", "user.name=Paperclip Test", "-c", "user.email=test@paperclip.dev", "commit", "-m", "initial"]);
+    await writeFile(path.join(localRepo, "target", "old.bin"), "local build\n", "utf8");
+
+    const started = await startSshEnvLabFixtureOrSkip(statePath, "SSH git root build output skip test");
+    if (!started) return;
+    const config = await buildSshEnvLabFixtureConfig(started);
+    const spec = { ...config, remoteCwd: started.workspaceDir } as const;
+
+    const prepared = await prepareRemoteManagedRuntime({
+      spec,
+      runId: "run-git-build-output",
+      adapterKey: "test-adapter",
+      workspaceLocalDir: localRepo,
+    });
+    const remote = prepared.workspaceRemoteDir;
+    expect((await runSshCommand(config, `test -e ${JSON.stringify(path.posix.join(remote, "target"))} && echo present || echo absent`)).stdout.trim()).toBe("absent");
+
+    await runSshCommand(
+      config,
+      `cd ${JSON.stringify(remote)} && mkdir -p target && printf "remote\\n" > target/new.bin && printf "edited\\n" > lib.rs`,
+    );
+    await prepared.restoreWorkspace();
+
+    await expect(readFile(path.join(localRepo, "lib.rs"), "utf8")).resolves.toBe("edited\n");
+    await expect(readFile(path.join(localRepo, "target", "old.bin"), "utf8")).resolves.toBe("local build\n");
+    await expect(stat(path.join(localRepo, "target", "new.bin"))).rejects.toThrow();
   }, SSH_FIXTURE_TEST_TIMEOUT_MS);
 
   it("round-trips project repositories nested in .paperclip-repositories across consecutive SSH runs", async () => {
@@ -1129,7 +1238,7 @@ describe("ssh env-lab fixture", () => {
       localDir: localRepo,
       remoteDir: started.workspaceDir,
     });
-    expect(prepared).toEqual({ gitBacked: true, repositories: [nestedRelative] });
+    expect(prepared).toEqual({ gitBacked: true, repositories: [nestedRelative], buildOutputExclude: [], repositoryBuildOutputExcludes: { [nestedRelative]: [] } });
 
     await runSshCommand(
       config,
