@@ -8,7 +8,7 @@ const UNSTARTED_SUPERSEDED_RUN_CODES = [
   "issue_execution_lock_changed",
   "issue_disposition_repair_superseded",
 ];
-const PRE_DISPATCH_SUPPRESSED_REPAIR_CODE = "legacy_disposition_repair_suppressed";
+export const PRE_DISPATCH_SUPPRESSED_REPAIR_CODE = "legacy_disposition_repair_suppressed";
 
 export function isSuppressedDispositionRepairRun(run: {
   status: string;
