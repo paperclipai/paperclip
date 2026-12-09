@@ -89,7 +89,6 @@ describe("signed bootstrap diagnostics", () => {
       res.emit("close");
       expect(records.map(record => record.state)).toEqual(["started", "client_disconnected"]);
       expect(records[1]?.phases[0]).toMatchObject({ running: 1 });
-      // Wall-clock changes cannot make durations negative or look like a day.
       vi.setSystemTime(new Date("2099-01-01T00:00:00Z"));
       end();
       end(true);

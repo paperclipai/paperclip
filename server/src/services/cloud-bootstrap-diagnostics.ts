@@ -4,7 +4,6 @@ import { performance } from "node:perf_hooks";
 import type { RequestHandler, Response } from "express";
 import { logger } from "../middleware/logger.js";
 
-// Closed vocabulary: neither identifiers nor SQL can become diagnostic fields.
 const PHASES = [
   "identity.transaction_open", "identity.read", "identity.write", "identity.read_back",
   "identity.transaction_settle", "owner.authentication", "owner.memberships_read",
@@ -64,7 +63,6 @@ function emit(scope: Context, state: "started" | "client_disconnected" | "comple
       clientDisconnected: trace.disconnected,
       phases: [...trace.phases].map(([name, stats]) => ({ name, ...stats })),
       ...(initial && current ? {
-        // Process-wide deltas include unrelated concurrent work.
         processWindow: {
           cpuUserMs: rounded((current.resources.userCPUTime - initial.resources.userCPUTime) / 1000),
           cpuSystemMs: rounded((current.resources.systemCPUTime - initial.resources.systemCPUTime) / 1000),
@@ -77,17 +75,14 @@ function emit(scope: Context, state: "started" | "client_disconnected" | "comple
       } : {}),
     }, "Cloud signed bootstrap diagnostics");
   } catch {
-    // Diagnostics must never change bootstrap's result, even if logging fails.
   }
 }
 
-/** Allocate no collector, listeners or resource samples unless verification succeeds. */
 export function withCloudBootstrapDiagnostics<T>(response: Response, action: () => T): T {
   if (process.env.PAPERCLIP_CLOUD_BOOTSTRAP_DIAGNOSTICS !== "1") return action();
   return context.run({ response, started: performance.now() }, action);
 }
 
-/** Call only after the signed identity's signature, binding and lifetime are verified. */
 export function activateCloudBootstrapDiagnostics() {
   const scope = context.getStore();
   if (!scope || scope.trace || activeTraces >= MAX_ACTIVE_TRACES) return;
@@ -100,7 +95,6 @@ export function activateCloudBootstrapDiagnostics() {
       if (scope.response.writableFinished || trace.done || trace.disconnected) return;
       trace.disconnected = true;
       emit(scope, "client_disconnected");
-      // A disconnected socket does not cancel SQL or mean the backend is done.
     };
     const onFinish = () => finishCloudBootstrapDiagnostics(
       scope.response.statusCode >= 400 ? "failed" : trace.outcome, scope,
@@ -119,7 +113,6 @@ export function activateCloudBootstrapDiagnostics() {
   }
 }
 
-/** Idempotent, with elapsed times from a monotonic clock, including driver/network waits. */
 export function beginCloudBootstrapPhase(name: Phase): (failed?: boolean) => void {
   const scope = context.getStore();
   const trace = scope?.trace;
@@ -174,7 +167,6 @@ export function finishCloudBootstrapDiagnostics(outcome?: Outcome, scope = conte
   }
 }
 
-/** Finish from the handler, even when a disconnected response never emits finish. */
 export function observeCloudBootstrapHealth(handler: RequestHandler): RequestHandler {
   return async (req, res, next) => {
     try {

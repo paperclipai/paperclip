@@ -378,7 +378,7 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
       "x-paperclip-cloud-stack-id": STACK_ID,
       "x-paperclip-cloud-stack-role": "owner",
     } });
-    client.on("error", () => {}); // Expected socket hangup when the caller aborts.
+    client.on("error", () => {});
     try {
       await entered.promise;
       client.destroy();
@@ -403,7 +403,6 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
       client.destroy();
       server.closeAllConnections();
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
-      // This suite owns its disposable database; restore the empty-pool fixture.
       await db.execute(sql`TRUNCATE TABLE companies, "user" CASCADE`);
     }
   });

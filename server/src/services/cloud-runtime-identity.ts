@@ -407,7 +407,6 @@ export async function applyCloudRuntimeIdentityAssertion(input: {
   const canonicalOrigin = claims.canonicalOrigin;
 
   activateCloudBootstrapDiagnostics();
-  // Opening includes pool/connection/type setup and BEGIN; it is not pure SQL time.
   const opened = beginCloudBootstrapPhase("identity.transaction_open");
   let settled = (_failed = false) => {};
   let transactionFailed = true;
