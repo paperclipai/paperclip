@@ -174,7 +174,11 @@ test.describe("Onboarding wizard", () => {
       const response = await route.fetch();
       const adapters = await response.json();
       await route.fulfill({ response, json: adapters.map((adapter: { type: string }) =>
-        adapter.type === "codex_local" || adapter.type === "grok_local" ? { ...adapter, disabled: true } : adapter,
+        adapter.type === "codex_local" || adapter.type === "grok_local"
+          ? { ...adapter, disabled: true }
+          : adapter.type === "paperclip_runner"
+            ? { ...adapter, supportedAdapters: [] }
+            : adapter,
       ) });
     });
     await page.emulateMedia({ reducedMotion: "no-preference" });
