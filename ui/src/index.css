@@ -5868,41 +5868,30 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 .agent-contact-pin-row:is(:hover, :focus-within, [data-menu-open="true"]) { --agent-pin-surface: color-mix(in srgb, var(--accent) 60%, var(--background)); }
 .agent-contact-pin-row[data-selected="true"] { --agent-pin-surface: var(--accent); }
 .agent-roster-pin-row:is(:hover, :focus-within) { --agent-pin-surface: color-mix(in srgb, var(--accent) 50%, var(--background)); }
-.agent-chat-pin {
+.agent-chat-pin,
+.agent-contact-actions {
   background: var(--agent-pin-surface, transparent);
 }
-.agent-contact-pin-row[data-menu-open="true"] .agent-chat-pin {
-  opacity: 1;
+.agent-contact-actions::before {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 100%;
+  width: calc(var(--spacing) * 5);
+  background: linear-gradient(to right, transparent, var(--agent-pin-surface, transparent));
 }
-.agent-pin-row:is(:hover, :focus-within) .agent-pin-text {
+.agent-pin-row:not(.agent-contact-pin-row):is(:hover, :focus-within) .agent-pin-text {
   mask-image: linear-gradient(to right, var(--foreground) calc(100% - var(--spacing) * 10), transparent calc(100% - var(--spacing) * 2));
-}
-.agent-contact-pin-row[data-action-count="1"][data-menu-open="true"] .agent-pin-text {
-  mask-image: linear-gradient(to right, var(--foreground) calc(100% - var(--spacing) * 10), transparent calc(100% - var(--spacing) * 2));
-}
-.agent-contact-pin-row[data-action-count="2"]:is(:hover, :focus-within, [data-menu-open="true"]) .agent-pin-text {
-  mask-image: linear-gradient(to right, var(--foreground) calc(100% - var(--spacing) * 18), transparent calc(100% - var(--spacing) * 14));
-}
-.agent-contact-pin-row[data-action-count="3"]:is(:hover, :focus-within, [data-menu-open="true"]) .agent-pin-text {
-  mask-image: linear-gradient(to right, var(--foreground) calc(100% - var(--spacing) * 26), transparent calc(100% - var(--spacing) * 22));
 }
 .agent-contact-create {
   border-radius: var(--agent-contact-top-radius) var(--agent-contact-top-radius) var(--radius-sm) var(--radius-sm);
 }
 :root { --agent-contact-top-radius: 50%; }
 @media (pointer: coarse) {
-  .agent-pin-row .agent-pin-text {
+  .agent-pin-row:not(.agent-contact-pin-row) .agent-pin-text {
     mask-image: linear-gradient(to right, var(--foreground) calc(100% - var(--spacing) * 10), transparent calc(100% - var(--spacing) * 2));
-  }
-  .agent-contact-pin-row[data-action-count="2"] .agent-pin-text {
-    mask-image: linear-gradient(to right, var(--foreground) calc(100% - var(--spacing) * 18), transparent calc(100% - var(--spacing) * 14));
-  }
-  .agent-contact-pin-row[data-action-count="3"] .agent-pin-text {
-    mask-image: linear-gradient(to right, var(--foreground) calc(100% - var(--spacing) * 26), transparent calc(100% - var(--spacing) * 22));
-  }
-  .agent-contact-pin-row[data-has-unread="true"] .agent-pin-text,
-  .agent-contact-pin-row[data-has-unread="true"]:is(:hover, :focus-within, [data-menu-open="true"]) .agent-pin-text {
-    mask-image: none;
   }
 }
 

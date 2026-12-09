@@ -174,76 +174,73 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
         <SortablePinnedList keys={visiblePinnedIds} onReorder={onReorderPins}>
         {visible.map(agent => {
           const unreadCount = unreadMessageCounts?.get(agent.id) ?? 0;
-          const hasUnread = unreadCount > 0 || unreadIds.has(agent.id);
           const canReorder = pinnedIds.has(agent.id) && !!onReorderPins;
-          const actionCount = 1 + (renderAgentAction ? 1 : 0) + (canReorder ? 1 : 0);
           const menuOpen = openMenuAgentId === agent.id;
-          const menuRightClass = canReorder
-            ? (renderAgentAction ? "right-18" : "right-10")
-            : (renderAgentAction ? "right-10" : "right-2");
           const routeRef = encodeURIComponent(agent.status === "terminated" ? agent.id : agentRouteRef(agent));
           const configureHref = agentDetailHref(routeRef, "runtime");
-          const content = <><div className={cn(
-            "agent-contact-row relative flex min-w-0 items-center gap-3 rounded-md px-2.5 py-3 text-left transition-colors",
-            hasUnread && (actionCount === 3 ? "pointer-coarse:pr-28" : actionCount === 2 ? "pointer-coarse:pr-20" : "pointer-coarse:pr-12"),
-            activeId === agent.id
-              ? "bg-accent text-accent-foreground"
-              : "group-hover/agent-pin:bg-accent/60 group-focus-within/agent-pin:bg-accent/60 group-data-[menu-open=true]/agent-pin:bg-accent/60",
-          )}>
-          <Link to={`/chats/${routeRef}`}
-            aria-label={`Open chat with ${agent.name}`}
-            aria-current={activeId === agent.id ? "page" : undefined}
-            title={`${agent.name}${agent.title ? ` · ${agent.title}` : ""}`}
-            onClick={event => { if (onSelect) { event.preventDefault(); onSelect(agent); } }}
-            className="shrink-0 after:absolute after:inset-0 after:rounded-md focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring">
-            <AgentAvatar agent={agent} size={40} />
-          </Link>
-          <span className="agent-pin-text pointer-events-none relative flex min-w-0 flex-1 flex-col gap-0.5">
-            <span className="truncate text-sm font-medium">{agent.name}</span>
-            <span className="truncate text-xs text-muted-foreground">{agent.status === "terminated" ? "Terminated" : agent.title ?? agent.role}</span>
-          </span>
-          {unreadCount > 0 ? <Badge variant="ghost" aria-label={`${unreadCount} unread ${unreadCount === 1 ? "message" : "messages"} from ${agent.name}`} className="shrink-0 bg-primary font-mono tabular-nums text-primary-foreground transition-opacity group-hover/agent-pin:opacity-0 group-focus-within/agent-pin:opacity-0 group-data-[menu-open=true]/agent-pin:opacity-0 pointer-coarse:opacity-100">{unreadCount}</Badge>
-            : unreadIds.has(agent.id) && <span role="img" aria-label={`Unread messages from ${agent.name}`} className="size-2 shrink-0 rounded-full bg-primary transition-opacity group-hover/agent-pin:opacity-0 group-focus-within/agent-pin:opacity-0 group-data-[menu-open=true]/agent-pin:opacity-0 pointer-coarse:opacity-100" />}
-        </div>
-        <DropdownMenu
-          open={menuOpen}
-          onOpenChange={open => {
-            setOpenMenuAgentId(current => (open ? agent.id : current === agent.id ? null : current));
-          }}
-        >
-          <DropdownMenuTrigger asChild>
-            <button
-              type="button"
-              aria-label={`More actions for ${agent.name}`}
-              title={`More actions for ${agent.name}`}
-              onClick={event => event.stopPropagation()}
-              className={cn(
-                "agent-chat-pin absolute top-1/2 flex size-8 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover/agent-pin:opacity-100 group-focus-within/agent-pin:opacity-100 group-data-[menu-open=true]/agent-pin:opacity-100 data-[state=open]:opacity-100 data-[state=open]:text-foreground pointer-coarse:opacity-100",
-                menuRightClass,
-              )}
-            >
-              <MoreVertical aria-hidden="true" className="size-4" />
-            </button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="max-w-72">
-            <DropdownMenuItem asChild>
-              <Link
-                to={configureHref}
-                onClick={() => {
-                  onConfigureAgent?.(agent);
-                }}
-              >
-                <Settings2 aria-hidden="true" className="size-4" />
-                <span className="truncate">Configure {agent.name}</span>
-              </Link>
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
-        {renderAgentAction?.(agent)}</>;
           return <SortablePinnedRow key={agent.id} id={agent.id} label={agent.name} disabled={!canReorder} className={contactRowClassName}
-            data-selected={activeId === agent.id || undefined} data-has-unread={hasUnread || undefined}
-            data-menu-open={menuOpen || undefined} data-action-count={actionCount}
-            handleClassName="agent-chat-pin right-2 size-8 focus-visible:outline-none group-hover/agent-pin:opacity-100 group-focus-within/agent-pin:opacity-100 group-data-[menu-open=true]/agent-pin:opacity-100" handleIconClassName="size-4">{content}</SortablePinnedRow>;
+            data-selected={activeId === agent.id || undefined}
+            data-menu-open={menuOpen || undefined}
+            handleClassName="static right-auto top-auto translate-y-0 size-8 pointer-coarse:size-7 opacity-100 focus-visible:outline-none" handleIconClassName="size-4">
+            {handle => <>
+              <div className={cn(
+                "agent-contact-row relative flex min-w-0 items-center gap-3 pointer-coarse:gap-2 rounded-md px-2.5 py-3 text-left transition-colors",
+                activeId === agent.id
+                  ? "bg-accent text-accent-foreground"
+                  : "group-hover/agent-pin:bg-accent/60 group-focus-within/agent-pin:bg-accent/60 group-data-[menu-open=true]/agent-pin:bg-accent/60",
+              )}>
+                <Link to={`/chats/${routeRef}`}
+                  aria-label={`Open chat with ${agent.name}`}
+                  aria-current={activeId === agent.id ? "page" : undefined}
+                  title={`${agent.name}${agent.title ? ` · ${agent.title}` : ""}`}
+                  onClick={event => { if (onSelect) { event.preventDefault(); onSelect(agent); } }}
+                  className="shrink-0 after:absolute after:inset-0 after:rounded-md focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring">
+                  <AgentAvatar agent={agent} size={40} />
+                </Link>
+                <span className="agent-pin-text pointer-events-none relative flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className="truncate text-sm font-medium">{agent.name}</span>
+                  <span className="truncate text-xs text-muted-foreground">{agent.status === "terminated" ? "Terminated" : agent.title ?? agent.role}</span>
+                </span>
+                {unreadCount > 0 ? <Badge variant="ghost" aria-label={`${unreadCount} unread ${unreadCount === 1 ? "message" : "messages"} from ${agent.name}`} className="shrink-0 bg-primary font-mono tabular-nums text-primary-foreground transition-opacity group-hover/agent-pin:opacity-0 group-focus-within/agent-pin:opacity-0 group-data-[menu-open=true]/agent-pin:opacity-0 pointer-coarse:pointer-events-none pointer-coarse:absolute pointer-coarse:left-9 pointer-coarse:top-1.5 pointer-coarse:z-10 pointer-coarse:h-4 pointer-coarse:min-w-4 pointer-coarse:px-1 pointer-coarse:py-0 pointer-coarse:text-(length:--text-nano) pointer-coarse:leading-none pointer-coarse:ring-2 pointer-coarse:ring-background pointer-coarse:opacity-100">{unreadCount}</Badge>
+                  : unreadIds.has(agent.id) && <span role="img" aria-label={`Unread messages from ${agent.name}`} className="size-2 shrink-0 rounded-full bg-primary transition-opacity group-hover/agent-pin:opacity-0 group-focus-within/agent-pin:opacity-0 group-data-[menu-open=true]/agent-pin:opacity-0 pointer-coarse:pointer-events-none pointer-coarse:absolute pointer-coarse:left-11 pointer-coarse:top-2.5 pointer-coarse:z-10 pointer-coarse:ring-2 pointer-coarse:ring-background pointer-coarse:opacity-100" />}
+              </div>
+              <div className="agent-contact-actions pointer-events-none absolute inset-y-1 right-2 pointer-coarse:right-1 flex items-center rounded-md opacity-0 transition-opacity group-hover/agent-pin:pointer-events-auto group-hover/agent-pin:opacity-100 group-focus-within/agent-pin:pointer-events-auto group-focus-within/agent-pin:opacity-100 group-data-[menu-open=true]/agent-pin:pointer-events-auto group-data-[menu-open=true]/agent-pin:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100">
+                <DropdownMenu
+                  open={menuOpen}
+                  onOpenChange={open => {
+                    setOpenMenuAgentId(current => (open ? agent.id : current === agent.id ? null : current));
+                  }}
+                >
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      type="button"
+                      aria-label={`More actions for ${agent.name}`}
+                      title={`More actions for ${agent.name}`}
+                      onClick={event => event.stopPropagation()}
+                      className="flex size-8 pointer-coarse:size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:text-foreground"
+                    >
+                      <MoreVertical aria-hidden="true" className="size-4" />
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="max-w-72">
+                    <DropdownMenuItem asChild>
+                      <Link
+                        to={configureHref}
+                        onClick={() => {
+                          onConfigureAgent?.(agent);
+                        }}
+                      >
+                        <Settings2 aria-hidden="true" className="size-4" />
+                        <span className="truncate">Configure {agent.name}</span>
+                      </Link>
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+                {renderAgentAction?.(agent)}
+                {handle}
+              </div>
+            </>}
+          </SortablePinnedRow>;
         })}
         </SortablePinnedList>
       </nav> : !agents.length && (historyLoading || historyError) ? null : <div className="flex flex-col items-start gap-2 px-2 py-6">

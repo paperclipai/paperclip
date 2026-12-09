@@ -78,7 +78,6 @@ describe("AgentConversationSidebar row kebab menu", () => {
                       <button
                         type="button"
                         aria-label={`Pin ${agent.name}`}
-                        className="agent-chat-pin right-2"
                       />
                     )}
                     {...props}
@@ -112,12 +111,14 @@ describe("AgentConversationSidebar row kebab menu", () => {
     expect(nav?.querySelectorAll("a")).toHaveLength(2);
 
     const trigger = openMenu("Antigravity");
-    expect(trigger.className).toContain("right-10");
     expect(onSelect).not.toHaveBeenCalled();
 
     const row = trigger.closest(".agent-contact-pin-row");
     expect(row?.getAttribute("data-menu-open")).toBe("true");
-    expect(row?.getAttribute("data-action-count")).toBe("2");
+    const actionLabels = [...(row?.querySelectorAll(".agent-contact-actions button") ?? [])].map((button) =>
+      button.getAttribute("aria-label"),
+    );
+    expect(actionLabels).toEqual(["More actions for Antigravity", "Pin Antigravity"]);
 
     const items = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')];
     expect(items).toHaveLength(1);
@@ -132,18 +133,43 @@ describe("AgentConversationSidebar row kebab menu", () => {
     expect(container.querySelector('[data-testid="location"]')?.textContent).toBe("/PAP/agents/antigravity/runtime");
   });
 
-  it("shifts the kebab menu left of the pin on pinned rows with drag handles", () => {
+  it("orders kebab, pin, and drag handle in one action cluster on pinned rows", () => {
     renderSidebar({
       pinnedAgentIds: ["agent-1"],
       onReorderPins: vi.fn(),
     });
 
-    const pinnedTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="More actions for Antigravity"]');
-    const unpinnedTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="More actions for Former Helper"]');
-    expect(pinnedTrigger?.className).toContain("right-18");
-    expect(pinnedTrigger?.closest(".agent-contact-pin-row")?.getAttribute("data-action-count")).toBe("3");
-    expect(unpinnedTrigger?.className).toContain("right-10");
-    expect(unpinnedTrigger?.closest(".agent-contact-pin-row")?.getAttribute("data-action-count")).toBe("2");
+    const pinnedRow = container
+      .querySelector<HTMLButtonElement>('button[aria-label="More actions for Antigravity"]')
+      ?.closest(".agent-contact-pin-row");
+    const unpinnedRow = container
+      .querySelector<HTMLButtonElement>('button[aria-label="More actions for Former Helper"]')
+      ?.closest(".agent-contact-pin-row");
+    expect(
+      [...(pinnedRow?.querySelectorAll(".agent-contact-actions button") ?? [])].map((button) =>
+        button.getAttribute("aria-label"),
+      ),
+    ).toEqual(["More actions for Antigravity", "Pin Antigravity", "Reorder pinned Antigravity"]);
+    expect(
+      [...(unpinnedRow?.querySelectorAll(".agent-contact-actions button") ?? [])].map((button) =>
+        button.getAttribute("aria-label"),
+      ),
+    ).toEqual(["More actions for Former Helper", "Pin Former Helper"]);
+  });
+
+  it("keeps kebab left of pin without overlap when pinnedAgentIds is passed without onReorderPins", () => {
+    renderSidebar({
+      pinnedAgentIds: ["agent-1"],
+    });
+
+    const pinnedRow = container
+      .querySelector<HTMLButtonElement>('button[aria-label="More actions for Antigravity"]')
+      ?.closest(".agent-contact-pin-row");
+    expect(
+      [...(pinnedRow?.querySelectorAll(".agent-contact-actions button") ?? [])].map((button) =>
+        button.getAttribute("aria-label"),
+      ),
+    ).toEqual(["More actions for Antigravity", "Pin Antigravity"]);
   });
 
   it("routes terminated agents to their configuration page by id", () => {
@@ -154,5 +180,20 @@ describe("AgentConversationSidebar row kebab menu", () => {
     expect(items).toHaveLength(1);
     expect(items[0]?.textContent).toBe("Configure Former Helper");
     expect(items[0]?.getAttribute("href")).toBe("/PAP/agents/agent-2/runtime");
+  });
+
+  it("keeps pinned unread rows readable on touch pointers by anchoring the badge to the avatar", () => {
+    renderSidebar({
+      pinnedAgentIds: ["agent-1"],
+      onReorderPins: vi.fn(),
+      unreadMessageCounts: new Map([["agent-1", 12]]),
+    });
+
+    const row = container.querySelector(".agent-contact-row");
+    expect(row?.className).not.toContain("pointer-coarse:pr-");
+
+    const badge = container.querySelector('[aria-label="12 unread messages from Antigravity"]');
+    expect(badge?.className).toContain("pointer-coarse:absolute");
+    expect(badge?.className).toContain("pointer-coarse:pointer-events-none");
   });
 });
