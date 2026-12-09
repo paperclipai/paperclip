@@ -113,6 +113,27 @@ describe("MobileBottomNav", () => {
     }
   });
 
+  it.each(["coordinator", "classic"])("counts a large chat list in one pass in %s navigation", (workspace) => {
+    flags.coordinator = workspace === "coordinator";
+    flags.agentChat = !flags.coordinator;
+    const size = 1_000;
+    let reads = 0;
+    const chats = Array.from({ length: size }, (_, index) => ({
+      get isUnreadForMe() {
+        if (++reads > size) throw new Error("Unread count exceeded one read per conversation");
+        return index % 2 === 0;
+      },
+    }));
+    client.setQueryData(queryKeys.auth.session, { user: { id: "viewer" } });
+    client.setQueryData(queryKeys.agentChats.list("company-1", "viewer"), chats);
+
+    renderNav();
+
+    const chat = container.querySelector('a[href$="/chats"]');
+    expect(chat?.getAttribute("aria-label")).toBe("Chat, 500 unread conversations");
+    expect(reads).toBeLessThanOrEqual(size);
+  });
+
   it("anchors the unread badge to the top-right edge so two-digit counts expand outward without covering the icon center", () => {
     renderNav();
 
