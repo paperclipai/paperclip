@@ -79,7 +79,7 @@
     "packages/shared/src/app-definitions-url.test.ts": "55623564f905d85200a0ff5ab35c059a5234326f",
     "packages/shared/src/app-definitions.generated.ts": "ce5c0630c469b74eca964130115f9838b4c34a15",
     "packages/shared/src/app-definitions.ingestion-report.json": "a7b60c7c16a484a411989315e9f08d48258fa647",
-    "packages/shared/src/app-definitions.test.ts": "96adcc26ffcb14bd48008308defe0d49339fabd2",
+    "packages/shared/src/app-definitions.test.ts": "31e638965bf2ac9c7a8ab51d19a4d74f37974148",
     "packages/shared/src/app-definitions.ts": "8b5f32a9205f52e8541fb3e5391504e5316169fb",
     "packages/shared/src/app-definitions/1password.json": "c11a4777de2c78805b2d391da5eb075a9511e0f8",
     "packages/shared/src/app-definitions/agentmail.json": "edd0799b1980d0f5f43b89c8f7a1173dc623f7fa",
