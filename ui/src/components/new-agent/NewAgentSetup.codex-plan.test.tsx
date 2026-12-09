@@ -12,7 +12,7 @@ vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompan
 vi.mock("@/context/DialogContext", () => ({ useDialogActions: () => ({}) }));
 vi.mock("@/hooks/useCloudInstance", () => ({ useCloudInstance: () => null }));
 vi.mock("../AgentCharacter", () => ({ AgentCharacter: () => null }));
-vi.mock("../AgentConfigForm", () => ({ AdapterLoginPanel: () => null }));
+vi.mock("../AgentConfigForm", () => ({ AdapterLoginPanel: () => null, ModelDropdown: () => null }));
 vi.mock("@/api/health", () => ({ healthApi: { get: vi.fn() } }));
 
 const mocks = vi.hoisted(() => ({

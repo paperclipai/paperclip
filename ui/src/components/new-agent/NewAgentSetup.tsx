@@ -201,30 +201,6 @@ function Setup({
   const aiBinding = runtimeAiBinding ?? connection?.aiConnection;
   const connectionModels = useConnectionModels(companyId, aiBinding, brandType);
   const codexPlanType = useCodexPlanType(companyId, aiBinding, brandType === "codex_local");
-  const resolvedCodexConnection =
-    aiBinding?.mode === "responsible_user"
-      ? codexResponsibleAccounts.data?.connections.find(
-          (c) =>
-            c.provider === aiBinding.provider
-            && c.isDefault
-            && c.ownerUserId === codexResponsibleAccounts.data?.currentUserId
-            && c.ownership === "personal",
-        )
-      : undefined;
-  const resolvedCodexConnectionId =
-    aiBinding?.mode === "responsible_user"
-      ? resolvedCodexConnection?.id ?? null
-      : aiBinding?.connectionId ?? null;
-  const resolvedCodexGrantId =
-    aiBinding?.mode === "responsible_user"
-      ? resolvedCodexConnection?.grantId ?? undefined
-      : aiBinding?.grantId ?? undefined;
-  const codexUsage = useQuery({
-    queryKey: ["ai-connection-usage", companyId, resolvedCodexConnectionId, resolvedCodexGrantId ?? null],
-    queryFn: () => aiConnectionsApi.probeUsage(companyId!, resolvedCodexConnectionId!, resolvedCodexGrantId),
-    enabled: Boolean(companyId && brandType === "codex_local" && resolvedCodexConnectionId),
-    staleTime: 60_000,
-  });
   const [repository, setRepository] = useState("");
   const [branch, setBranch] = useState("");
   const [createdInSession, setCreated] = useState<Agent | null>(null);
