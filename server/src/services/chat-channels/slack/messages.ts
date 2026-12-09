@@ -101,7 +101,8 @@ export function slackOrphanFollowUp(threadId: string, messageId: string): boolea
 }
 
 export function stripSlackTitleMentions(text: string): string {
-  return text.replace(/<@[A-Z0-9]+>/gi, "");
+  // Slack user IDs, plus Discord role (<@&id>) and nickname (<@!id>) mentions.
+  return text.replace(/<@[!&]?[A-Z0-9]+>/gi, "");
 }
 
 export function slackMessageMeetsMentionRequirement(
