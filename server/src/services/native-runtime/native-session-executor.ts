@@ -17188,6 +17188,7 @@ async function createRunnerdBackendWithinSessionClaim(
     assignedMcpTools,
     assignedToolResultPresentation: input.execution.provider.kind === "acpx" && input.execution.provider.agent === "claude"
       ? "claude" : undefined,
+    assignedToolResultImages: input.execution.provider.kind === "acpx" && !pluginTask,
     companyId: input.execution.binding.companyId,
     issueId: input.execution.binding.issueId,
     runId: input.execution.binding.runId,

@@ -91,6 +91,7 @@ export { AntigravityRuntimeUnavailableError } from "./drivers/acpx/antigravity-r
 export {
   GENERATED_ANTIGRAVITY_SWARM_CHANNELS, GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD, GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL,
   readGeneratedAntigravitySwarmCredentialFacts, type GeneratedAntigravitySwarmChannel, type GeneratedAntigravitySwarmCredentialFacts,
+  GENERATED_ACPX_TOOL_RESULT_IMAGES_SCHEMA, GENERATED_ACPX_TOOL_RESULT_MAX_IMAGES, readGeneratedAcpxToolResultImage, type GeneratedAcpxToolResultImage,
 } from "./drivers/acpx/generated-sidecar-contract.js";
 export { AntigravityModelDiscoveryCleanupError, discoverAntigravityModels, type AntigravityModelCatalog } from "./drivers/acpx/antigravity-models.js";
 export { AntigravityCliRuntimeError, resolveAntigravityCliLaunch, type AntigravityCliLaunch, type AntigravityCliLaunchOptions, type AntigravityCliRuntimeErrorCode } from "./drivers/acpx/antigravity-cli-installation.js";

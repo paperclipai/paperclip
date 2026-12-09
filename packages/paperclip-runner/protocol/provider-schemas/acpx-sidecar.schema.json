@@ -29,6 +29,30 @@
       },
       "additionalProperties": false
     },
+    "toolResultImages": {
+      "description": "A `tool.resolve` result that carries images. The controller sends it only for a connection tool whose MCP result has image blocks. `result` is the tool result without those blocks, and the tool bridge encodes it as it encodes every other result. The bridge then returns each entry of `images` to the provider as an MCP image content block. A sidecar without this definition returns the whole object as text.",
+      "type": "object",
+      "required": ["schema", "result", "images"],
+      "properties": {
+        "schema": { "const": "paperclip.tool_result_images.v1" },
+        "result": true,
+        "images": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": ["data", "mimeType"],
+            "properties": {
+              "data": { "type": "string", "minLength": 4, "pattern": "^[A-Za-z0-9+/]+={0,2}$" },
+              "mimeType": { "enum": ["image/png", "image/jpeg", "image/webp", "image/gif"] }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "turnDispatchJournalFile": {
       "description": "File name of the sidecar's prompt-dispatch journal in the session runtime directory. It holds turnDispatchJournalRecord lines for the latest turn only.",
       "const": "paperclip-turn-dispatch.jsonl"
