@@ -136,7 +136,7 @@ import { createNativeToolTrace, type NativeToolTrace } from "./native-tool-trace
 import { createNativeProviderFailureObservation, nativeProviderUsageLimitFromEvent } from "./native-provider-failure.js";
 import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
-import { admitIncompletePluginBootstrapRetry, admitUnclaimedNativeBootstrapRetry } from "./native-bootstrap-retry.js";
+import { admitUnclaimedNativeBootstrapRetry, recoverConfirmedStoppedPluginBootstrap } from "./native-bootstrap-retry.js";
 import { attemptLaunchesFreshBootstrap, RUNNERD_CONTROL_PLANE_STATE_SCHEMAS, runnerdStateIsIncompleteBootstrap,
   runnerdStateHasNoProviderTurn, runnerdStateIsOpenedSessionBeforeTurn, runnerdStateIsUnconnectedBootstrap } from "./native-bootstrap-proof.js";
 import { createNativeDeliverableTextObservation } from "./native-deliverable-text.js";
@@ -6905,15 +6905,19 @@ async function migrateRunnerdStateRoot(input: {
         try {
           await readAndSavePluginRunnerCheckpoint(scoped, taskTarget.runnerTask, identity, resumeFrom);
         } catch (error) {
-          if (!input.retainedWarmOwnerRunId && input.bootstrapRetryLeaseOwner
-            && isConfirmedStoppedUnavailablePluginCheckpoint(error)
-            && runnerdAuthorityLifecycle(scoped, identity) === "absent"
-            && runnerdStateProvesIncompleteBootstrap(scoped, { localProcesses: false })
-            && await admitIncompletePluginBootstrapRetry({ db: input.db, execution: input.execution,
-              leaseOwner: input.bootstrapRetryLeaseOwner, runnerInstanceId: identity.runnerInstanceId,
-              environmentLeaseId: identity.environmentLeaseId,
-              preparedExecutionAdmission: input.preparedExecutionAdmission })) {
-            quarantineRunnerdStateRoot(scoped, "bootstrap_retry_retired");
+          if (await recoverConfirmedStoppedPluginBootstrap({
+            db: input.db,
+            execution: input.execution,
+            error,
+            retainedWarmOwnerRunId: input.retainedWarmOwnerRunId,
+            bootstrapRetryLeaseOwner: input.bootstrapRetryLeaseOwner,
+            authorityAbsent: runnerdAuthorityLifecycle(scoped, identity) === "absent",
+            incompleteBootstrap: runnerdStateProvesIncompleteBootstrap(scoped, { localProcesses: false }),
+            runnerInstanceId: identity.runnerInstanceId,
+            environmentLeaseId: identity.environmentLeaseId,
+            preparedExecutionAdmission: input.preparedExecutionAdmission,
+            retireRoot: () => quarantineRunnerdStateRoot(scoped, "bootstrap_retry_retired"),
+          }) === "retired") {
             return;
           }
           throw error;

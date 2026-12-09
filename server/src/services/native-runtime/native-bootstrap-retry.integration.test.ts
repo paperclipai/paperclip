@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
 import {
@@ -30,6 +30,7 @@ import { materializeAsset } from "./runtime-context.js";
 import { canonicalNativeRuntimeContextDigest } from "../../vendor/paperclip-runner/index.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { admitUnclaimedNativeBootstrapRetry } from "./native-bootstrap-retry.js";
+import { nativeHarnessBackupExpirationService } from "./native-harness-backup-expiration.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import {
   createRunnerdBackend,
@@ -320,6 +321,7 @@ describeEmbeddedPostgres("plugin task bootstrap retry and checkpoint authority",
       lease2Id,
       leaseOwner,
       scoped,
+      stateBase,
       stateContents,
       credentialHome,
     };
@@ -629,5 +631,71 @@ describeEmbeddedPostgres("plugin task bootstrap retry and checkpoint authority",
         } as never,
       }),
     ).rejects.toThrow("checkpoint_status_unconfirmed");
+  });
+
+  it("expires bootstrap_retry_retired quarantine directories after retention elapses", async () => {
+    const scenario = await seedPluginBootstrapScenario("quarantine-expiration");
+    const { db, execution, lease2Id, leaseOwner, scoped } = scenario;
+    const runnerStateBase = dirname(scoped);
+
+    const task = vi.fn(async () => ({
+      kind: "description",
+      taskId: "task-l2",
+      launchPreparationVersion: 1,
+      projectAuthCheckVersion: 1,
+      runner: ARTIFACT,
+    }));
+
+    await migrateRunnerdStateRootForExecution({
+      db,
+      execution,
+      allowVerifiedBackup: true,
+      allowLocalRecovery: false,
+      bootstrapRetryLeaseOwner: leaseOwner,
+      runnerExecutionTarget: {
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: ".",
+        leaseId: lease2Id,
+        runnerTask: task,
+        sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "task-l2" },
+      } as never,
+    });
+
+    const quarantineDir = join(runnerStateBase, "quarantine");
+    const retiredPrefix = `${basename(scoped)}.bootstrap_retry_retired.`;
+    const before = (await readdir(quarantineDir)).filter(name => name.startsWith(retiredPrefix));
+    expect(before).toHaveLength(1);
+
+    await db.update(heartbeatRuns).set({
+      status: "succeeded",
+      finishedAt: new Date(),
+    }).where(eq(heartbeatRuns.id, execution.binding.runId));
+    await db.update(nativeRunFinalizations).set({
+      phase: "committed",
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    }).where(eq(nativeRunFinalizations.runId, execution.binding.runId));
+    await db.update(environmentLeases).set({
+      status: "released",
+      releasedAt: new Date(),
+    }).where(eq(environmentLeases.id, lease2Id));
+    await db.update(issues).set({
+      status: "done",
+      executionRunId: null,
+      checkoutRunId: null,
+    }).where(eq(issues.id, execution.binding.issueId));
+
+    const expiration = nativeHarnessBackupExpirationService(db, {
+      duty: "evidence",
+      stateBase: runnerStateBase,
+      evidenceRetentionDays: 7,
+      isSessionBusy: () => false,
+    });
+    const future = new Date(Date.now() + 8 * 24 * 60 * 60 * 1000);
+    await expiration.tick({ now: future });
+
+    const after = (await readdir(quarantineDir)).filter(name => name.startsWith(retiredPrefix));
+    expect(after).toEqual([]);
   });
 });

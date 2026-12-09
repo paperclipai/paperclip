@@ -8,6 +8,7 @@ import {
   loadNativeUnclaimedBootstrapCheckpoint,
   nativeRunnerCheckpointRemoteBootstrapProof,
 } from "./native-runner-checkpoint.js";
+import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
 import { isUnusedNativeSessionBootstrap, nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { readNativeSessionResumptionAgent } from "./native-session-resumption-admission.js";
@@ -112,4 +113,40 @@ export async function admitIncompletePluginBootstrapRetry(input: {
     });
     return proof === "bootstrap_incomplete";
   });
+}
+
+/**
+ * Decides whether a failed plugin `read_state` call during same-run migration
+ * can safely retire a confirmed-stopped pre-session bootstrap root or must
+ * fail closed and rethrow the original error.
+ */
+export async function recoverConfirmedStoppedPluginBootstrap(input: {
+  db: Db;
+  execution: NativeExecutionInput;
+  error: unknown;
+  retainedWarmOwnerRunId?: string;
+  bootstrapRetryLeaseOwner?: string;
+  authorityAbsent: boolean;
+  incompleteBootstrap: boolean;
+  runnerInstanceId: string;
+  environmentLeaseId: string;
+  preparedExecutionAdmission?: { admissionSha256: string; preparedSha256: string };
+  retireRoot: () => void;
+}): Promise<"retired" | "rethrow"> {
+  if (input.retainedWarmOwnerRunId || !input.bootstrapRetryLeaseOwner
+    || !isConfirmedStoppedUnavailablePluginCheckpoint(input.error)
+    || !input.authorityAbsent || !input.incompleteBootstrap) {
+    return "rethrow";
+  }
+  const admitted = await admitIncompletePluginBootstrapRetry({
+    db: input.db,
+    execution: input.execution,
+    leaseOwner: input.bootstrapRetryLeaseOwner,
+    runnerInstanceId: input.runnerInstanceId,
+    environmentLeaseId: input.environmentLeaseId,
+    preparedExecutionAdmission: input.preparedExecutionAdmission,
+  });
+  if (!admitted) return "rethrow";
+  input.retireRoot();
+  return "retired";
 }
