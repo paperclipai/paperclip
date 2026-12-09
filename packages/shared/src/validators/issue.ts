@@ -1109,6 +1109,15 @@ export const updateIssueSchema = objectWithoutDefaults(
   });
 
 export type UpdateIssue = z.infer<typeof updateIssueSchema>;
+
+export const updateIssueRequestSchema = z.union([
+  updateIssueSchema.omit({ expectedStatusVersion: true }).strict(),
+  z.strictObject({
+    status: z.literal("todo"),
+    expectedStatusVersion: updateIssueSchema.shape.expectedStatusVersion.unwrap(),
+  }),
+]);
+
 export type IssueExecutionWorkspaceSettings = z.infer<
   typeof issueExecutionWorkspaceSettingsSchema
 >;

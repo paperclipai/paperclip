@@ -22,6 +22,8 @@ import { RUNNER_API_RESPONSE_MAX_BYTES } from "./runner-api-response-limits.js";
 import { runnerBridgeDefinitions } from "./runner-bridge-tools.js";
 import { CAPABILITY_SEMANTIC_TOOL_CATALOG } from "../../vendor/paperclip-runner/index.js";
 
+const AjvCtor = ((Ajv as unknown as { default?: typeof Ajv }).default ?? Ajv) as unknown as new (options: object) => { validate(schema: unknown, data: unknown): boolean; errorsText(): string };
+
 const context = {
   companyId: "company-a",
   issueId: "issue-a",
@@ -891,8 +893,24 @@ describe("runner API request boundary", () => {
     expect(example).toEqual({ operationId: "PATCH /api/issues/{id}", pathParams: { id: "issue-a" }, body: { title: "<title>" } });
     expect(updateIssueSchema.safeParse(example.body).success).toBe(true);
   });
+  it("advertises the version guard only for status-only backlog promotion", () => {
+    const operationId = "PATCH /api/issues/{id}";
+    const operation = searchRunnerApi({ query: operationId }).results.find(result => result.operationId === operationId);
+    const schema = operation?.requestBody?.content?.["application/json"]?.schema;
+    expect(schema).toBeDefined();
+    const ajv = new AjvCtor({ strict: false, validateFormats: false });
+    const jsonSchema = jsonSchemaFromOpenApi(schema);
+    const validate = (body: unknown) => ajv.validate(jsonSchema, body);
+
+    expect(validate({ status: "done", expectedStatusVersion: 2 })).toBe(false);
+    expect(validate({ expectedStatusVersion: 0 })).toBe(false);
+    expect(validate({ status: "todo", expectedStatusVersion: 0, comment: "Start" })).toBe(false);
+    expect(validate({ status: "todo", expectedStatusVersion: -1 })).toBe(false);
+    expect(validate({ status: "todo", expectedStatusVersion: 0 })).toBe(true);
+    expect(validate({ status: "todo" })).toBe(true);
+    expect(validate({ status: "done", comment: "Completed" })).toBe(true);
+  });
   it("gives every write that requires a body an example its request schema accepts", () => {
-    const AjvCtor = ((Ajv as unknown as { default?: typeof Ajv }).default ?? Ajv) as unknown as new (options: object) => { validate(schema: unknown, data: unknown): boolean; errorsText(): string };
     const ajv = new AjvCtor({ strict: false, validateFormats: false, allErrors: true });
     const rejected: string[] = [];
     let checked = 0;
