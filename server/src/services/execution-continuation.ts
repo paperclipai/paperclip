@@ -146,6 +146,42 @@ const object = (v: unknown): Record<string, unknown> =>
     : {};
 const string = (v: unknown) =>
   typeof v === "string" && v.length > 0 ? v : null;
+// The continuation envelope embeds every issue comment in `messages`. Large
+// threads made the composed wake prompt exceed child process size limits
+// (Linux MAX_ARG_STRLEN), so the spawn failed with E2BIG before the run
+// started — and because the spawn never produced a previousContextRunId, the
+// resume-delta path never engaged, making the failure self-sustaining. Bound
+// the embedded history by bytes, dropping the oldest messages first; the full
+// thread remains on the issue itself.
+const CONTINUATION_MESSAGES_BYTE_BUDGET = 64 * 1024;
+const continuationMessageBytes = (message: unknown) =>
+  Buffer.byteLength(JSON.stringify(message), "utf8");
+/**
+ * Keep the newest messages that fit the byte budget. The newest message is
+ * always kept, even if alone it exceeds the budget: authority and the
+ * objective cursor travel outside `messages` (humanResponses, objective), so a
+ * single oversized message cannot lose the wake's context — it only makes that
+ * one envelope larger.
+ */
+function boundContinuationMessages(
+  messages: unknown[],
+  budget: number = CONTINUATION_MESSAGES_BYTE_BUDGET,
+): { messages: unknown[]; truncated: boolean } {
+  if (!Array.isArray(messages) || messages.length === 0)
+    return { messages, truncated: false };
+  const total = messages.reduce((sum, message) => sum + continuationMessageBytes(message), 0);
+  if (total <= budget) return { messages, truncated: false };
+  const kept: unknown[] = [];
+  let used = 0;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const size = continuationMessageBytes(messages[index]);
+    if (kept.length > 0 && used + size > budget) break;
+    kept.push(messages[index]);
+    used += size;
+  }
+  kept.reverse();
+  return { messages: kept, truncated: true };
+}
 const historyResult = sql<Record<string, unknown> | null>`case
   when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then (
     select coalesce(jsonb_object_agg(field.key, case
@@ -662,9 +698,16 @@ export async function buildExecutionContinuation(input: {
   const priorityRecoveryRunIds = new Set(
     [sourceRunId, interruptedRunId, explicitUserSource].filter((id): id is string => Boolean(id)),
   );
+  // Apply the byte budget after all authority-bearing derivations (objective,
+  // objectiveSource, resume delta, origin checks) read the full history; only
+  // the embedded payload is bounded.
+  const boundedMessages = boundContinuationMessages(messages);
+  const boundedResumeDelta = resumeDelta
+    ? { ...resumeDelta, messages: boundContinuationMessages(resumeDelta.messages).messages }
+    : undefined;
   return {
     ...(interruptedRunId ? { interruptedRunId } : {}),
-    ...(resumeDelta ? { resumeDelta } : {}),
+    ...(boundedResumeDelta ? { resumeDelta: boundedResumeDelta } : {}),
     recoveryOutcomes: selectBoundedRecoveryOutcomes(reconciliations, priorityRecoveryRunIds),
     version: 1,
     companyId,
@@ -678,7 +721,7 @@ export async function buildExecutionContinuation(input: {
     originCommentIds,
     objective: latestRequest?.body ?? issue.description ?? issue.title,
     objectiveSource,
-    messages,
+    messages: boundedMessages.messages,
     humanResponses: interactions.flatMap(row => {
       const response = projectHumanInteractionResponse(row);
       return response ? [response] : [];
@@ -702,9 +745,16 @@ export async function buildExecutionContinuation(input: {
       .filter((row) => row.status === "pending")
       .map((row) => row.id),
     coverage: {
-      kind: "full_task_history",
+      kind: boundedMessages.truncated ? "bounded_recent_history" : "full_task_history",
       throughCommentId: messages.at(-1)?.id ?? null,
       summaryThroughCommentId: null,
+      ...(boundedMessages.truncated
+        ? {
+            throughKeptFromCommentId: boundedMessages.messages[0]?.id ?? null,
+            omittedMessageCount: messages.length - boundedMessages.messages.length,
+            note: `Older messages were omitted to fit the ${CONTINUATION_MESSAGES_BYTE_BUDGET}-byte continuation history budget; only the newest ${boundedMessages.messages.length} of ${messages.length} messages are embedded. The full, authoritative thread remains on the issue.`,
+          }
+        : {}),
     },
   };
 }

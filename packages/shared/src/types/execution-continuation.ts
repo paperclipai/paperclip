@@ -75,9 +75,16 @@ export interface ExecutionContinuationEnvelope {
   };
   unresolvedInteractionIds: string[];
   coverage: {
-    kind: "full_task_history" | "task_history_delta";
+    kind: "full_task_history" | "task_history_delta" | "bounded_recent_history";
     baseRunId?: string;
     throughCommentId: string | null;
     summaryThroughCommentId: null;
+    /** Present only when kind is "bounded_recent_history": the embedded
+     * history was truncated to a byte budget, oldest messages dropped first.
+     * throughKeptFromCommentId is the oldest embedded message id; every
+     * message before it was omitted. The full thread remains on the issue. */
+    throughKeptFromCommentId?: string;
+    omittedMessageCount?: number;
+    note?: string;
   };
 }
