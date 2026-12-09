@@ -4475,4 +4475,84 @@ describe("task input history", () => {
       list.mockRestore();
     }
   });
+
+  function recall(props: Partial<ComponentProps<typeof TaskChatComposer>>, recalled: string) {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.auth.session, { user: { id: scope.userId } });
+    render(
+      <QueryClientProvider client={client}>
+        <TaskChatComposer workMode="standard" onAdd={vi.fn()} {...props}
+          inputHistorySource={{ scope, queuedIds: new Set(), comments: [comment("sent", { body: recalled })], activity: [] }} />
+      </QueryClientProvider>,
+    );
+    window.getSelection()!.collapse(editable(), 0);
+    pressKey("ArrowUp");
+    expect(editable().textContent).toBe(recalled);
+  }
+
+  it.each(["paste", "pick", "drop"] as const)("keeps recalled text as the draft when a file is added (%s)", async (how) => {
+    const recalled = "Attach the report to this.";
+    const onAdd = vi.fn<NonNullable<ComponentProps<typeof TaskChatComposer>["onAdd"]>>(async () => {});
+    const onAttachImage = vi.fn(async () => ({ id: "attachment", contentPath: "/notes.txt", originalFilename: "notes.txt" }) as never);
+    recall({ onAdd, onAttachImage }, recalled);
+    const file = new File(["notes"], "notes.txt", { type: "text/plain" });
+    if (how === "paste") pasteFiles([file]);
+    else if (how === "pick") {
+      const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+      Object.defineProperty(input, "files", { value: [file], configurable: true });
+      flushSync(() => input.dispatchEvent(new Event("change", { bubbles: true })));
+    } else {
+      const drop = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(drop, "dataTransfer", { value: { files: [file], types: ["Files"] } });
+      flushSync(() => editable().dispatchEvent(drop));
+    }
+    await flushAsync();
+    expect(onAttachImage).toHaveBeenCalledTimes(1);
+    expect(editable().textContent).toBe(recalled);
+    pressKey("Escape");
+    expect(editable().textContent).toBe(recalled);
+    flushSync(() => sendButton().click());
+    await flushAsync();
+    expect(onAdd.mock.calls[0]?.[0]).toBe(`${recalled}\n\n[notes.txt](/notes.txt)`);
+  });
+
+  it("keeps a recalled command as the draft when the agent cannot run it", async () => {
+    const recalled = "/goal Ship the feature";
+    const onAdd = vi.fn(async () => {});
+    recall({
+      onAdd,
+      runnerGoalCapability: {
+        availability: "unsupported", verified: true, actions: [], autonomousUpdates: false,
+        persistentAcrossResume: false, maxObjectiveChars: 4_000, tokenBudgetControl: false,
+        usageReporting: false, reason: "Unsupported by OpenCode.",
+      },
+      onRunnerGoalCommand: vi.fn(),
+    }, recalled);
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Unsupported by OpenCode");
+    expect(onAdd).not.toHaveBeenCalled();
+    expect(editable().textContent).toBe(recalled);
+    pressKey("Escape");
+    expect(editable().textContent).toBe(recalled);
+  });
+
+  it("keeps recalled text when Goal prepares the command", async () => {
+    const recalled = "Ship the feature";
+    recall({
+      onWorkModeChange: vi.fn(),
+      runnerGoalCapability: {
+        availability: "available", verified: true, actions: ["set", "pause", "resume", "clear"],
+        autonomousUpdates: true, persistentAcrossResume: true, maxObjectiveChars: 4_000,
+        tokenBudgetControl: true, usageReporting: true,
+      },
+      onRunnerGoalCommand: vi.fn(),
+    }, recalled);
+    openComposerAddMenu();
+    const goal = document.querySelector<HTMLElement>('[data-testid="composer-add-goal"]');
+    expect(goal).not.toBeNull();
+    flushSync(() => goal!.click());
+    await flushAsync();
+    expect(editable().textContent).toBe(`/goal ${recalled}`);
+  });
 });

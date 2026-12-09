@@ -510,6 +510,11 @@ export function TaskChatComposer({
       requestOwner: pending.requestOwner,
     });
   }
+  function adoptRecalledInput() {
+    const recalled = inputHistory.active?.body;
+    if (recalled !== undefined) changeBody(recalled);
+    return bodyRef.current;
+  }
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const queuedEditRef = useRef(queuedEdit);
   queuedEditRef.current = queuedEdit;
@@ -833,6 +838,7 @@ export function TaskChatComposer({
         evt.target.value = "";
         return;
       }
+      adoptRecalledInput();
       void (async () => {
         for (const file of Array.from(files)) await attachPickedFile(file);
       })();
@@ -841,7 +847,7 @@ export function TaskChatComposer({
   }
 
   function prepareGoal() {
-    const current = bodyRef.current.trim();
+    const current = adoptRecalledInput().trim();
     changeBody(/^\/goal(?:\s|$)/.test(current) ? current : `/goal ${current}`);
     setActionError(null);
     requestAnimationFrame(() => editorRef.current?.focus());
@@ -857,6 +863,7 @@ export function TaskChatComposer({
       creation.onSelectFiles(files);
       return;
     }
+    adoptRecalledInput();
     for (const file of files) void attachPickedFile(file);
   }
 
@@ -939,14 +946,13 @@ export function TaskChatComposer({
       return;
     }
     if (!onAdd) return;
+    const submittedBody = adoptRecalledInput();
     const retained =
       draftKey && !queuedEdit ? loadDraftSubmission(draftKey) : null;
     if (retained && !submitting) {
       setUncertainSubmission(retained);
       return;
     }
-    const submittedBody = inputHistory.active?.body ?? bodyRef.current;
-    inputHistory.cancel();
     const submittedAttachments = attachmentsRef.current;
     const submittedAssignee = pendingAssigneeRef.current;
     const submittedModeGeneration = modeChoiceGeneration.current;
@@ -1337,7 +1343,10 @@ export function TaskChatComposer({
         newTask={Boolean(creation)}
         onFiles={(files) => {
           if (creation) creation.onSelectFiles(files);
-          else for (const file of files) void attachPickedFile(file);
+          else {
+            adoptRecalledInput();
+            for (const file of files) void attachPickedFile(file);
+          }
         }}
       />
       {takeoverVisible && takeover ? (
