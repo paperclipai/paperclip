@@ -181,9 +181,14 @@ function agentConfigDigest(agent: typeof agents.$inferSelect): string {
     adapterType: agent.adapterType,
     adapterConfig: agent.adapterConfig,
     runtimeConfig: agent.runtimeConfig,
+    defaultEnvironmentId: agent.defaultEnvironmentId,
     lifecycleState: agent.lifecycleState,
     lifecycleHolds: agent.lifecycleHolds,
+    lifecycleRequiredPluginIds: agent.lifecycleRequiredPluginIds,
+    harnessVerifiedDigest: agent.harnessVerifiedDigest,
     pauseReason: agent.pauseReason,
+    budgetMonthlyCents: agent.budgetMonthlyCents,
+    permissions: agent.permissions,
   })).digest("hex").slice(0, 16);
 }
 

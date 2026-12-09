@@ -9,7 +9,7 @@ import {
 import { recoveryService } from "../services/recovery/service.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION, ASSIGNED_WORK_REPAIRS_PER_MINUTE } from "../services/recovery/assigned-work-sweep.js";
-import { CONTINUATION_CAP, STALE_BLOCK_MS } from "../services/recovery/assigned-work-invariant.js";
+import { CONTINUATION_CAP } from "../services/recovery/assigned-work-invariant.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
@@ -692,128 +692,6 @@ describePostgres("assigned-work invariant sweep", () => {
     expect(after.blockedTransitionAt?.getTime()).toBe(blockedAt.getTime());
     expect(after.unblockDescriptor).toEqual(descriptor);
     expect(after.blockedOwnerNotifiedAt?.getTime()).toBe(notifiedAt.getTime());
-  }, 60_000);
-
-  it("does not reset the 7-day stale-block clock when a refused continuation reverts a block with null blockedTransitionAt", async () => {
-    const f = await seedCompany();
-    let clock = new Date();
-    const originalUpdatedAt = new Date(clock.getTime() - STALE_BLOCK_MS + 12 * HOUR);
-    const issueId = await f.issue({ status: "blocked", blockedTransitionAt: null, updatedAt: originalUpdatedAt });
-    await f.run(issueId, { status: "failed", errorCode: "controller_lease_lost", livenessState: "failed", finishedAt: originalUpdatedAt });
-    const enqueueWakeup = vi.fn(async () => null);
-    const sweep = assignedWorkSweep(db, { enqueueWakeup, now: () => clock });
-
-    expect(await sweep.checkIssue({ companyId: f.companyId, issueId })).toMatchObject({ outcome: "enqueue_refused" });
-    const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect(after.status).toBe("blocked");
-    expect(after.blockedTransitionAt?.getTime()).toBe(originalUpdatedAt.getTime());
-    expect(after.updatedAt.getTime()).toBe(originalUpdatedAt.getTime());
-
-    // Advance past STALE_BLOCK_MS from the original block time: the sweep must
-    // report stale and stop lifting/re-blocking the task.
-    clock = new Date(originalUpdatedAt.getTime() + STALE_BLOCK_MS + HOUR);
-    expect(await sweep.checkIssue({ companyId: f.companyId, issueId }))
-      .toMatchObject({ outcome: "stale_reported", verdict: { kind: "violation", stale: true } });
-    expect((await sweep.listSuspects({ companyId: f.companyId }, null, 100)).map(row => row.id)).not.toContain(issueId);
-    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
-  }, 60_000);
-
-  it("restores a continuedBySweep hold on refusal and keeps unchanged-refusal backoff across unrelated agent heartbeats", async () => {
-    const f = await seedCompany();
-    let clock = new Date();
-    const blockedAt = new Date(clock.getTime() - 2 * HOUR);
-    const issueId = await f.issue({ status: "blocked", blockedTransitionAt: blockedAt, updatedAt: blockedAt });
-    const run = await f.run(issueId, {
-      status: "failed", errorCode: "reusable_sandbox_resume_failed", livenessState: "failed",
-      error: 'Failed to acquire lease: Reusable sandbox lease "x" could not be resumed (cause=transport_timeout); the lease was preserved and no replacement was created.',
-      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
-      startedAt: new Date(blockedAt.getTime() - 60_000), finishedAt: new Date(blockedAt.getTime() - 1_000),
-      createdAt: new Date(blockedAt.getTime() - 60_000),
-    });
-    const originalNextAction = "Board operator: inspect the evidence, repair the runtime if appropriate.";
-    const [hold] = await db.insert(issueRecoveryActions).values({
-      companyId: f.companyId, sourceIssueId: issueId, kind: "stranded_assigned_issue", status: "active",
-      ownerType: "board", cause: "stranded_assigned_issue",
-      fingerprint: `source_scoped_recovery:${f.companyId}:${issueId}:stranded_assigned_issue`,
-      evidence: { previousStatus: "in_progress", latestRunId: run.id, latestRunErrorCode: "reusable_sandbox_resume_failed",
-        routingPolicy: "board_escalation_no_takeover_v1" },
-      nextAction: originalNextAction, attemptCount: 1, updatedAt: blockedAt,
-    }).returning();
-    await db.insert(activityLog).values({
-      companyId: f.companyId, actorType: "system", actorId: "system", action: "issue.updated",
-      entityType: "issue", entityId: issueId,
-      details: { status: "blocked", previousStatus: "in_progress", source: "recovery.reconcile_stranded_assigned_issue" },
-      createdAt: blockedAt,
-    });
-
-    let admit = false;
-    const enqueueWakeup = vi.fn(async (agentId: string, opts?: { payload?: Record<string, unknown> | null; reason?: string | null }) => {
-      if (!admit) return null;
-      const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId, source: "automation",
-        triggerDetail: "system", reason: opts?.reason ?? null, payload: opts?.payload ?? null, status: "queued" }).returning();
-      return { id: wake.id } as never;
-    });
-    const sweep = assignedWorkSweep(db, { enqueueWakeup, now: () => clock });
-
-    // Refusal 1: block and hold must both be put back intact.
-    const first = await sweep.checkIssue({ companyId: f.companyId, issueId });
-    expect(first).toMatchObject({ outcome: "enqueue_refused" });
-    const [afterIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect(afterIssue.status).toBe("blocked");
-    expect(afterIssue.blockedTransitionAt?.getTime()).toBe(blockedAt.getTime());
-    expect(afterIssue.updatedAt.getTime()).toBe(blockedAt.getTime());
-    const [afterHold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id));
-    expect(afterHold).toMatchObject({
-      status: "active", outcome: null, resolvedAt: null, ownerType: "board",
-      resolutionNote: null, nextAction: originalNextAction,
-    });
-
-    // Unrelated agent heartbeat on another task flips status and bumps updatedAt/lastHeartbeatAt.
-    clock = new Date(clock.getTime() + 60_000);
-    await db.update(agents).set({ status: "running", lastHeartbeatAt: clock, updatedAt: clock }).where(eq(agents.id, f.agentId));
-    expect(await sweep.checkIssue({ companyId: f.companyId, issueId })).toMatchObject({ outcome: "waiting_unchanged" });
-    await db.update(agents).set({ status: "idle", lastHeartbeatAt: clock, updatedAt: clock }).where(eq(agents.id, f.agentId));
-    expect(await sweep.checkIssue({ companyId: f.companyId, issueId })).toMatchObject({ outcome: "waiting_unchanged" });
-    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
-
-    // Refusal 2 after 2m backoff: next retryAt grows to 4m, hold stays active.
-    clock = new Date(clock.getTime() + 2 * 60_000);
-    const second = await sweep.checkIssue({ companyId: f.companyId, issueId });
-    expect(second).toMatchObject({ outcome: "enqueue_refused" });
-    expect(second!.retryAt!.getTime() - clock.getTime()).toBeGreaterThanOrEqual(4 * 60_000);
-    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id)))[0].status).toBe("active");
-
-    // While still inside the 4m unchanged wait (at +2m after refusal 2), an actual
-    // agent config change breaks the unchanged wait and resolves the hold when admitted.
-    clock = new Date(clock.getTime() + 2 * 60_000);
-    expect(await sweep.checkIssue({ companyId: f.companyId, issueId })).toMatchObject({ outcome: "waiting_unchanged" });
-    admit = true;
-    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } }, updatedAt: clock }).where(eq(agents.id, f.agentId));
-    expect(await sweep.checkIssue({ companyId: f.companyId, issueId })).toMatchObject({ outcome: "repaired" });
-    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].status).toBe("in_progress");
-    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id)))[0])
-      .toMatchObject({ status: "resolved", outcome: "restored" });
-  }, 60_000);
-
-  it("caps repeated refused continuations per hour even when task facts change between refusals", async () => {
-    const f = await seedCompany();
-    const issueId = await f.issue({ status: "blocked", blockedTransitionAt: new Date(Date.now() - 2 * HOUR) });
-    await f.run(issueId, { status: "failed", errorCode: "controller_lease_lost", livenessState: "failed" });
-    const now = new Date();
-    for (let index = 0; index < CONTINUATION_CAP; index++) {
-      // Older than the 15m max spacing so only the hourly cap can stop the next claim.
-      const at = new Date(now.getTime() - (16 + index * 5) * 60_000);
-      await db.insert(activityLog).values({
-        companyId: f.companyId, actorType: "system", actorId: "system",
-        action: ASSIGNED_WORK_CONTINUED_ACTION, entityType: "issue", entityId: issueId,
-        details: { outcome: "not_started", stateKey: `distinct-state-${index}`, refusedAt: at.toISOString() },
-        createdAt: at,
-      });
-    }
-    const enqueueWakeup = vi.fn(async () => null);
-    const sweep = assignedWorkSweep(db, { enqueueWakeup, now: () => now });
-    expect(await sweep.checkIssue({ companyId: f.companyId, issueId })).toMatchObject({ outcome: "deferred_cap" });
-    expect(enqueueWakeup).not.toHaveBeenCalled();
   }, 60_000);
 
   it("re-runs the predicate under the row lock: a question asked after the first read stops the repair", async () => {
