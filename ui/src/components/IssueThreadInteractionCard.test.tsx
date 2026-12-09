@@ -295,6 +295,26 @@ describe("IssueThreadInteractionCard", () => {
     expect(label.querySelector("div")?.closest("p")).toBeNull();
   });
 
+  it.each([
+    { presentationVariant: "coordinator-decision", fixture: pendingAskUserQuestionsInteraction },
+    { presentationVariant: "coordinator-decision", fixture: pendingRequestCheckboxConfirmationInteraction },
+    { presentationVariant: "default", fixture: pendingAskUserQuestionsInteraction },
+  ] as const)("renders Markdown in the $presentationVariant $fixture.kind summary", ({ presentationVariant, fixture }) => {
+    const setupUrl = "https://example.com/setup?open=true";
+    const summary = `Open [the setup page](${setupUrl}).\n\n- Add the **OAuth configuration**.\n- Select \`Save\`.`;
+    const host = renderCard({
+      presentationVariant,
+      interaction: { ...fixture, summary },
+    });
+
+    const link = host.querySelector(`a[href="${setupUrl}"]`);
+    expect(link?.textContent).toBe("the setup page");
+    const note = link?.closest(".paperclip-markdown");
+    expect(note?.querySelectorAll("li")).toHaveLength(2);
+    expect(note?.querySelector("strong")?.textContent).toBe("OAuth configuration");
+    expect(note?.querySelector("code")?.textContent).toBe("Save");
+  });
+
   it.each(["default", "coordinator-decision"] as const)("treats Other as a radio choice that reveals its text field (%s)", async (presentationVariant) => {
     const question = { ...pendingAskUserQuestionsInteraction.payload.questions[0]!, required: true };
     const interaction = { ...pendingAskUserQuestionsInteraction, payload: { ...pendingAskUserQuestionsInteraction.payload, questions: [question] } };

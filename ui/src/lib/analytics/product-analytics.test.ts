@@ -5,6 +5,7 @@ import type { BrowserAnalyticsConfig } from "@paperclipai/shared";
 import {
   buildPostHogInitOptions,
   cancelPendingProductAnalytics,
+  captureProductAnalyticsEvent,
   resetProductAnalyticsForTest,
   scrubCapturedEvent,
   setProductAnalyticsUser,
@@ -119,6 +120,42 @@ describe("product analytics", () => {
     expect(client.identify).toHaveBeenLastCalledWith("user-2", {});
   });
 
+  it("binds queued first displays to the original identity and honors consent and reload receipts", async () => {
+    const capture = vi.fn();
+    const optedOut = vi.fn(() => false);
+    Object.assign(client, { capture, has_opted_out_capturing: optedOut });
+    const scope = { userId: "owner", onceKey: "fixture:first-display" };
+    const send = () => captureProductAnalyticsEvent("display", {}, scope);
+    const start = async (userId: string) => {
+      setProductAnalyticsUser({ id: userId, email: null, name: null });
+      startProductAnalytics(config, { load, schedule });
+      scheduled!();
+      await flush();
+    };
+    try {
+      send();
+      await start("other");
+      expect(capture).not.toHaveBeenCalled();
+      setProductAnalyticsUser({ id: "owner", email: null, name: null });
+      localStorage.setItem("paperclip.analyticsConsent", "denied");
+      send();
+      localStorage.removeItem("paperclip.analyticsConsent");
+      optedOut.mockReturnValue(true);
+      send();
+      expect(capture).not.toHaveBeenCalled();
+      optedOut.mockReturnValue(false);
+      send();
+      send();
+      resetProductAnalyticsForTest();
+      await start("owner");
+      send();
+      expect(capture).toHaveBeenCalledTimes(1);
+    } finally {
+      localStorage.removeItem(scope.onceKey);
+      localStorage.removeItem("paperclip.analyticsConsent");
+    }
+  });
+
   it("does not reset an anonymous visitor", async () => {
     startProductAnalytics(config, { load, schedule });
     scheduled!();
@@ -144,9 +181,10 @@ describe("product analytics", () => {
       tracing_headers: ["acme.paperclip.app"],
       session_recording: { maskAllInputs: true, blockClass: "ph-no-capture" },
     });
-    // Replay masks text only inside customer content, secrets and editable content.
-    expect(options.session_recording?.maskTextSelector).toBe(".ph-mask, .ph-sensitive, .ph-no-capture, [contenteditable]:not([contenteditable=\"false\"])");
-    expect(options.session_recording).not.toHaveProperty("maskTextFn");
+    // Replay masks text only inside customer content, secrets, editable content
+    // and work content; maskTextFn shows work content when the page allows it.
+    expect(options.session_recording?.maskTextSelector).toBe(".ph-mask, .ph-sensitive, .ph-no-capture, [contenteditable]:not([contenteditable=\"false\"]), .ph-work-content");
+    expect(options.session_recording?.maskTextFn).toBeTypeOf("function");
     expect(options.session_recording?.maskAttributeFn).toBeTypeOf("function");
     expect(options).toMatchObject({ disable_surveys: true, disable_product_tours: true, disable_web_experiments: true, disable_conversations: true });
     expect(buildPostHogInitOptions({ ...config, replayEnabled: false }, "x").disable_session_recording).toBe(true);
@@ -215,6 +253,35 @@ describe("product analytics", () => {
       "user-9",
       { email: "alex@example.com", name: "Alex" },
       { cloud_trial_inference_cohort: "treatment" },
+    );
+  });
+
+  it("registers multi-variant onboarding-flow super properties and initial_onboarding_variant on identify", async () => {
+    const variantConfig = {
+      ...config,
+      cloudTrialInferenceEnabled: true,
+      onboardingVariant: "free_inference_1",
+    } as BrowserAnalyticsConfig;
+    setProductAnalyticsUser({ id: "user-10", email: "sam@example.com", name: "Sam" });
+    startProductAnalytics(variantConfig, { load, schedule });
+    scheduled!();
+    await flush();
+
+    expect(client.register).toHaveBeenCalledWith({
+      deployment_source: "cloud",
+      environment: "staging",
+      cloud_trial_inference_enabled: true,
+      "$feature/cloud-trial-inference": "treatment",
+      onboarding_variant: "free_inference_1",
+      "$feature/onboarding-flow": "free_inference_1",
+    });
+    expect(client.identify).toHaveBeenCalledWith(
+      "user-10",
+      { email: "sam@example.com", name: "Sam" },
+      {
+        cloud_trial_inference_cohort: "treatment",
+        initial_onboarding_variant: "free_inference_1",
+      },
     );
   });
 });
