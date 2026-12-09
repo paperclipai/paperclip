@@ -73,4 +73,28 @@ describe("JavaScript restore statements", () => {
 
     expect(await restore(body)).toEqual(["SELECT 0;", insert, "SELECT 1;"]);
   });
+
+  it("scans a long single-line value once instead of once per stream chunk", async () => {
+    const longValue = "y".repeat(8 * 1024 * 1024);
+    const insert = `INSERT INTO "public"."notes" ("body") VALUES ($paperclip$${longValue}$paperclip$);`;
+    const body = `SELECT 0;\n${BREAKPOINT}\n${insert}\n${BREAKPOINT}\nSELECT 1;\n`;
+    const indexOf = String.prototype.indexOf;
+    let scanned = 0;
+    const spy = vi.spyOn(String.prototype, "indexOf").mockImplementation(function (
+      this: string,
+      search: string,
+      position?: number,
+    ) {
+      const found = indexOf.call(this, search, position);
+      if (search === "\n") scanned += (found === -1 ? this.length : found + 1) - (position ?? 0);
+      return found;
+    });
+
+    try {
+      expect(await restore(body)).toEqual(["SELECT 0;", insert, "SELECT 1;"]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(scanned).toBeLessThan(2 * body.length);
+  });
 });

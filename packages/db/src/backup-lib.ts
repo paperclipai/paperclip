@@ -414,7 +414,7 @@ async function* readRestoreStatements(backupFile: string): AsyncGenerator<string
   const stream = backupFile.endsWith(".gz") ? raw.pipe(createGunzip()) : raw;
   stream.setEncoding("utf8");
   let statement = "";
-  let pending = "";
+  let pendingParts: string[] = [];
 
   const isBreakpoint = (line: string) =>
     line === `${STATEMENT_BREAKPOINT}\n` ||
@@ -429,11 +429,13 @@ async function* readRestoreStatements(backupFile: string): AsyncGenerator<string
 
   try {
     for await (const chunk of stream) {
-      pending += String(chunk);
+      const text = String(chunk);
       let lineStart = 0;
-      let newline = pending.indexOf("\n", lineStart);
+      let newline = text.indexOf("\n", lineStart);
       while (newline !== -1) {
-        const line = pending.slice(lineStart, newline + 1);
+        pendingParts.push(text.slice(lineStart, newline + 1));
+        const line = pendingParts.length === 1 ? pendingParts[0]! : pendingParts.join("");
+        pendingParts = [];
         lineStart = newline + 1;
         if (isBreakpoint(line)) {
           const flushed = flushStatement();
@@ -441,15 +443,15 @@ async function* readRestoreStatements(backupFile: string): AsyncGenerator<string
         } else {
           statement += line;
         }
-        newline = pending.indexOf("\n", lineStart);
+        newline = text.indexOf("\n", lineStart);
       }
-      pending = pending.slice(lineStart);
+      if (lineStart < text.length) pendingParts.push(text.slice(lineStart));
     }
 
-    if (isBreakpoint(pending)) {
-      pending = "";
+    const pending = pendingParts.join("");
+    if (!isBreakpoint(pending)) {
+      statement += pending;
     }
-    statement += pending;
     const trailingStatement = flushStatement();
     if (trailingStatement.length > 0) {
       yield trailingStatement;
