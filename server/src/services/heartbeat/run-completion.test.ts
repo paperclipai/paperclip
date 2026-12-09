@@ -22,6 +22,8 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import * as usageReceipts from "../usage-receipts.js";
+import { tokenAccountingProvenance } from "../token-usage-provenance.js";
+import { NATIVE_LOST_TURN_USAGE_EVIDENCE } from "../native-runtime/native-usage-accounting.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { UnresolvedWorkspaceBaseRefError } from "../workspace-runtime.js";
 import { LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
@@ -470,6 +472,30 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
     expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0]?.status).toBe("in_progress");
   });
+
+  it.each([
+    ["a complete receipt", undefined, true],
+    ["a receipt with a turn lost on restore", NATIVE_LOST_TURN_USAGE_EVIDENCE, false],
+  ] as const)("marks native per-run usage from %s through run completion", async (_name, lostEvidence, known) => {
+    const f = await fixture({ runtimeMode: "native" });
+    const sourceId = randomUUID();
+    await db.update(heartbeatRuns).set({ usageJson: { accountingReceiptOwner: "native_producer", accountingReceiptSourceId: sourceId,
+      accountingReceiptSequence: 0, accountingReceiptReady: false } }).where(eq(heartbeatRuns.id, f.run.id));
+    await usageReceipts.persistUsageReceipt(db, { schema: "paperclip/accounting-receipt/v1", id: randomUUID(),
+      companyId: f.run.companyId, runId: f.run.id, sourceId, sequence: 1, receivedAt: new Date().toISOString(), adapterType: "paperclip_runner",
+      receipt: { usage: { inputTokens: 20, cachedInputTokens: 5, outputTokens: 8 }, usageBasis: "per_run", complete: true,
+        provider: "acpx", biller: "acpx", billingType: "api", model: "test-model", costUsd: 0.01,
+        ...(lostEvidence ? { pricingProvenance: { source: "provider_reported", version: "accounting-receipt/v1", evidence: lostEvidence } } : {}) } });
+
+    await f.completion.completeRun(f.input);
+
+    const usage = (await read(f.run.id)).usageJson;
+    expect(usage).toMatchObject({ accountingReceiptReady: true, usageSource: "per_run", accountingVersion: "adapter-reported/v1" });
+    expect(tokenAccountingProvenance(usage) !== undefined).toBe(known);
+    const events = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, f.run.id));
+    expect(events).toHaveLength(1);
+    expect(events[0]!.pricingProvenance?.tokenAccounting !== undefined).toBe(known);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("persists usage, accounting, final logs, presentation and the next task session", async () => {
     const f = await fixture();

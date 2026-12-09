@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { adapterTokenAccounting } from "./adapter-token-certification.js";
+import { NATIVE_LOST_TURN_USAGE_EVIDENCE } from "./native-runtime/native-usage-accounting.js";
 import { hasCompleteTokenAccounting, preserveTokenAccounting, tokenAccountingProvenance } from "./token-usage-provenance.js";
 
 describe("token usage provenance", () => {
@@ -32,6 +33,16 @@ describe("token usage provenance", () => {
     }
     expect(tokenAccountingProvenance({ usageSource: "per_run", accountingReceiptReady: true,
       inputTokens: 1, cachedInputTokens: 0, outputTokens: 1 })).toBeUndefined();
+  });
+
+  it("judges receipt-backed usage on the receipt, not on the completion adapter fields", () => {
+    const receipt = { usageSource: "per_run", accountingReceiptReady: true, accountingReceiptId: "receipt-1",
+      inputTokens: 120, cachedInputTokens: 40, outputTokens: 12 };
+    expect(tokenAccountingProvenance({ ...receipt, accountingVersion: "adapter-reported/v1", usageCompleteness: "unverified" }))
+      .toEqual({ version: "per-run/v1", completeness: "complete" });
+    const lost = { source: "provider_reported", version: "accounting-receipt/v1", evidence: NATIVE_LOST_TURN_USAGE_EVIDENCE };
+    expect(tokenAccountingProvenance({ ...receipt, pricingProvenance: lost })).toBeUndefined();
+    expect(tokenAccountingProvenance({ ...receipt, accountingVersion: "adapter-reported/v1", pricingProvenance: lost })).toBeUndefined();
   });
 
   it("keeps the marker through a price correction", () => {

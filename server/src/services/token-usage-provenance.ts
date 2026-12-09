@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import { costEvents } from "@paperclipai/db";
+import { NATIVE_LOST_TURN_USAGE_EVIDENCE } from "./native-runtime/native-usage-accounting.js";
 
 const PER_RUN_MARKER = { version: "per-run/v1", completeness: "complete" } as const;
 
@@ -9,10 +10,15 @@ export function tokenAccountingProvenance(usage: unknown): typeof PER_RUN_MARKER
   if (row.usageSource !== "per_run" || row.accountingReceiptReady !== true || row.accountingCaptureFailed === true) return undefined;
   if (![row.inputTokens, row.cachedInputTokens, row.outputTokens]
     .every(value => typeof value === "number" && Number.isFinite(value) && value >= 0)) return undefined;
-  const certified = row.accountingVersion !== undefined || row.usageCompleteness !== undefined
-    ? row.accountingVersion === "per-run/v1" && row.usageCompleteness === "complete"
-    : typeof row.accountingReceiptId === "string";
-  return certified ? PER_RUN_MARKER : undefined;
+  if (typeof row.accountingReceiptId === "string") return receiptUsageLost(row) ? undefined : PER_RUN_MARKER;
+  return row.accountingVersion === "per-run/v1" && row.usageCompleteness === "complete" ? PER_RUN_MARKER : undefined;
+}
+
+function receiptUsageLost(row: Record<string, unknown>): boolean {
+  const provenance = row.pricingProvenance;
+  if (!provenance || typeof provenance !== "object" || Array.isArray(provenance)) return false;
+  const evidence = (provenance as Record<string, unknown>).evidence;
+  return typeof evidence === "string" && evidence.includes(NATIVE_LOST_TURN_USAGE_EVIDENCE);
 }
 
 export function hasCompleteTokenAccounting(provenance: unknown): boolean {
