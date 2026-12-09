@@ -101,6 +101,17 @@ export function projectGitAuthorizationService(db: Db) {
         grant.providerTenant.github.installationCount > 0,
     );
   }
+  async function currentConsentActor(userId: string, originalActor?: AuthorizationActor): Promise<AuthorizationActor> {
+    const cloud = isCloudManagedInstance() || originalActor?.source === "cloud_tenant";
+    const actor: AuthorizationActor = originalActor ?? { type: "board", userId,
+      source: cloud ? "cloud_tenant" : "session", ignoreInstanceAdmin: true };
+    if (actor.type !== "board" || actor.userId !== userId) throw forbidden("A person must choose their own GitHub connection");
+    if (!cloud) return actor;
+    const isInstanceAdmin = !actor.ignoreInstanceAdmin && actor.source !== "mcp_oauth" &&
+      await isCurrentCloudOwnerInstanceAdmin(db, userId, await loadCurrentCloudOwnerAuthority(userId));
+    return { ...actor, source: actor.source === "local_implicit" ? "session" : actor.source,
+      isInstanceAdmin, ignoreInstanceAdmin: !isInstanceAdmin };
+  }
   async function options(companyId: string, userId: string): Promise<ProjectGitAuthorization["options"]> {
     return (await eligible(companyId, userId)).map(({ grant, connection }) => ({
       grantId: grant.id, connectionName: connection.name, login: grant.providerTenant!.github!.login,
@@ -196,8 +207,7 @@ export function projectGitAuthorizationService(db: Db) {
         return;
       }
       if (!actor.userId || actor.agentId) throw forbidden("Repository access request is unavailable");
-      const decision = await authorizationService(db).decide({ actor: actor.authorizationActor ?? { type: "board", userId: actor.userId,
-        source: isCloudManagedInstance() ? "cloud_tenant" : "session", ignoreInstanceAdmin: true }, action: "project:read",
+      const decision = await authorizationService(db).decide({ actor: await currentConsentActor(actor.userId, actor.authorizationActor), action: "project:read",
         resource: { type: "project", companyId, projectId } });
       if (!decision.allowed) throw forbidden(decision.explanation);
     },
@@ -234,11 +244,7 @@ export function projectGitAuthorizationService(db: Db) {
         status: "resolved", outcome: "restored", resolutionNote: "The project editor authorized GitHub access. Resume workspace preparation." }));
     },
     async authorizeInteraction(companyId: string, projectId: string, userId: string, grantId: string, originalActor?: AuthorizationActor) {
-      const actor: AuthorizationActor = originalActor ?? { type: "board", userId,
-        source: isCloudManagedInstance() ? "cloud_tenant" : "session", ignoreInstanceAdmin: true };
-      if (actor.type !== "board" || actor.userId !== userId) throw forbidden("A person must choose their own GitHub connection");
-      const currentActor = actor.source === "cloud_tenant" ? { ...actor, isInstanceAdmin: !actor.ignoreInstanceAdmin &&
-        await isCurrentCloudOwnerInstanceAdmin(db, userId, await loadCurrentCloudOwnerAuthority(userId)) } : actor;
+      const currentActor = await currentConsentActor(userId, originalActor);
       for (const action of ["project:read", "project:write_workspace"] as const) {
         const decision = await authorizationService(db).decide({ actor: currentActor, action,
           resource: { type: action === "project:write_workspace" ? "issue" : "project", companyId, projectId, assigneeAgentId: null }, scope: { projectId, assigneeAgentId: null } });

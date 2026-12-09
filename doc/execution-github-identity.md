@@ -265,8 +265,12 @@ failure. Accepting the card rechecks project read/write access and grant ownersh
 records consent and the interaction verdict in one transaction, and uses the
 normal durable interaction continuation to resume the task. Declining does not
 authorize the project or resume execution. A plain chat confirmation cannot grant
-this access. Approval preserves the caller's authentication source and scoped-key
-restrictions. Failure settlement checks the accepted card and current repository
+this access. Approval preserves authenticated sources and scoped-key/OAuth
+restrictions. On Cloud, consent requests and approval recheck current owner
+authority and the managed elevation setting for every authentication path.
+Cached flags and saved local admin roles cannot confer Cloud owner access;
+ordinary project permissions still apply when elevation is unavailable.
+Failure settlement checks the accepted card and current repository
 coverage under the task lock, so approval can arrive before or after preparation
 fails. An early approval keeps its durable continuation and does not create a
 new configuration block. Repository visibility uses one indexed catalog snapshot
