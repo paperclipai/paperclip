@@ -359,6 +359,8 @@ export {
   isConnectorFeatureEnabled,
   nativeConnectorRequiresCustomerOAuthApp,
   nativeConnectorYieldsToAggregators,
+  type NativeConnectorYieldOptions,
+  type NativeConnectorYieldOverride,
 } from "./connector-availability.js";
 export { getAppDefinitionForApplicationKey } from "./connector-identity.js";
 export {

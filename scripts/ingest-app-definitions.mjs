@@ -406,6 +406,7 @@ const apps = [
         },
       ),
     ],
+    { preferNativeSetup: true },
   ],
   [
     "slackbot",

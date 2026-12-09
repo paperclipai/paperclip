@@ -394,31 +394,26 @@ describe("AppDefinition catalog", () => {
         credentials: ["botToken", "signingSecret"],
         publicFields: [],
         resources: ["workspace", "channel"],
-        tool: false,
       },
       "github-code-review-bot": {
         credentials: ["appId", "privateKey"],
         publicFields: ["appId"],
         resources: ["organization", "repository"],
-        tool: false,
       },
       discord: {
         credentials: ["botToken", "applicationId", "guildId"],
         publicFields: ["applicationId", "guildId"],
         resources: ["channel"],
-        tool: false,
       },
       "microsoft-teams": {
         credentials: ["clientId", "tenantId", "clientSecret"],
         publicFields: ["clientId", "tenantId"],
         resources: ["team", "channel", "chat"],
-        tool: false,
       },
       telegram: {
         credentials: ["botToken"],
         publicFields: [],
         resources: ["chat", "group", "topic"],
-        tool: false,
       },
     } as const;
     for (const [slug, contract] of Object.entries(expected)) {
@@ -460,17 +455,7 @@ describe("AppDefinition catalog", () => {
         app?.methods.filter(
           (candidate) => (candidate.purpose ?? "tool") === "tool",
         ) ?? [];
-      expect(toolMethods.length > 0, `${slug}: tool surface`).toBe(
-        contract.tool,
-      );
-      if (contract.tool)
-        expect(
-          toolMethods.some(
-            (candidate) =>
-              candidate.label === "Use this connection as an agent tool",
-          ),
-          slug,
-        ).toBe(true);
+      expect(toolMethods, `${slug}: dedicated chat connector has no tool surface`).toEqual([]);
     }
   });
   it("documents the minimum provider-owned chat app setup without broader permissions", () => {

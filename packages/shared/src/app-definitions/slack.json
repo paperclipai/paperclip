@@ -72,5 +72,6 @@
         "channel"
       ]
     }
-  ]
+  ],
+  "preferNativeSetup": true
 }

@@ -22,6 +22,7 @@ const fixtures = vi.hoisted(() => ({
   fullGallery: false,
   tailscaleConnections: { canManage: false, data: [] },
   connectorEnabled: () => true,
+  nativeConnectorYieldOverrides: undefined as Record<string, "native" | "yield"> | undefined,
 }));
 
 vi.mock("./chat/chat-plugin", { spy: true });
@@ -34,7 +35,10 @@ vi.mock("@/context/CompanyContext", () => ({
 }));
 
 vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => ({ managed: true }),
+  useCloudInstance: () => ({
+    managed: true,
+    nativeConnectorYieldOverrides: fixtures.nativeConnectorYieldOverrides,
+  }),
 }));
 
 vi.mock("@/hooks/useChatConnectorsEnabled", async (importOriginal) => {
@@ -139,6 +143,7 @@ beforeEach(() => {
   fixtures.chatEndpoints = [];
   fixtures.chatEnabled = false;
   fixtures.fullGallery = false;
+  fixtures.nativeConnectorYieldOverrides = undefined;
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -299,6 +304,23 @@ describe("Browse aggregator connect dialog navigation", () => {
     });
     expect(host.querySelector('[data-testid="connect-destination"]')?.textContent).toBe(
       "/PAP/apps/connect?source=slack",
+    );
+  });
+
+  it("honors deployment-configured nativeConnectorYieldOverrides on Cloud", async () => {
+    fixtures.nativeConnectorYieldOverrides = { slack: "yield" };
+    await renderBrowseAt("/PAP/apps/plugin/aggregator%3Aslack");
+
+    await vi.waitFor(() => {
+      expect(findButton("Connect Slack", host)).toBeDefined();
+    });
+
+    await act(async () => {
+      findButton("Connect Slack", host)!.click();
+    });
+
+    expect(host.querySelector('[data-testid="connect-destination"]')?.textContent).toBe(
+      "/PAP/apps/connect?source=arcade&targetToolkit=slack",
     );
   });
 
