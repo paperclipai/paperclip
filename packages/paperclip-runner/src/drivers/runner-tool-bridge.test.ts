@@ -391,6 +391,35 @@ describe("runner semantic MCP bridge", () => {
     expect(handler).toHaveBeenCalledTimes(1);
   });
 
+  it("returns the images of a connection tool result as image blocks after its text, bound into the receipt", async () => {
+    const images = [{ data: "iVBORw0KGgo=", mimeType: "image/png" }, { data: "AAAA", mimeType: "image/jpeg" }];
+    const handler = vi.fn(async () => ({ schema: "paperclip.tool_result_images.v1", result: { content: [{ type: "text", text: "screenshot" }] }, images }));
+    const receipts: SemanticToolReceipt[] = [];
+    const bridge = await startRunnerToolBridge({ tools: [tool("documents.read")], handler, captureSemanticReceipt: () => receipt => receipts.push(receipt) });
+    bridges.push(bridge);
+    const request = { id: "image-result", method: "tools/call", params: { name: "documents.read", arguments: {} } };
+    const body = await (await rpc(bridge, request)).json() as { result: { content: Array<Record<string, string>> } };
+    expect(body.result.content.map(({ type }) => type)).toEqual(["text", "image", "image", "text"]);
+    expect(JSON.parse(body.result.content[0]!.text!)).toEqual({ content: [{ type: "text", text: "screenshot" }] });
+    expect(body.result.content.slice(1, 3)).toEqual(images.map((image) => ({ type: "image", ...image })));
+    expect(readNativeSemanticReceipt({ contents: body.result.content })).toEqual(receipts[0]);
+    expect(readNativeSemanticReceipt({ contents: body.result.content.map((block) => block.type === "image" ? { ...block, data: "BBBB" } : block) })).toBeNull();
+    expect(await (await rpc(bridge, request)).json()).toEqual(body);
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { schema: "paperclip.tool_result_images.v1", result: {}, images: [{ data: "AAAA", mimeType: "image/svg+xml" }] },
+    { schema: "paperclip.tool_result_images.v1", result: {}, images: [{ data: "not base64!", mimeType: "image/png" }] },
+    { schema: "paperclip.tool_result_images.v1", result: {}, images: [{ data: "AAAA", mimeType: "image/png" }], extra: true },
+    { schema: "paperclip.tool_result_images.v1", result: {}, images: [] },
+  ])("returns a malformed image result as text (%#)", async (value) => {
+    const bridge = await startRunnerToolBridge({ tools: [tool("documents.read")], handler: async () => value });
+    bridges.push(bridge);
+    const body = await (await rpc(bridge, { id: 1, method: "tools/call", params: { name: "documents.read", arguments: {} } })).json() as { result: { content: Array<Record<string, string>> } };
+    expect(body.result.content).toEqual([{ type: "text", text: JSON.stringify(value) }]);
+  });
+
   it("returns a complete tagged receipt for cyclic results without re-executing", async () => {
     const cyclic: Record<string, unknown> = {};
     cyclic.self = cyclic;

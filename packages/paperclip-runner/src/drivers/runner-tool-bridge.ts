@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { compactToolDescription, compactToolInputSchema, re2PortableSchema } from "./re2-schema-patterns.js";
+import { readGeneratedAcpxToolResultImages, type GeneratedAcpxToolResultImage } from "./acpx/generated-sidecar-contract.js";
 import { appendSemanticToolReceipt, semanticCanonicalJson as canonicalJson, semanticInputSha256, type SemanticToolReceipt } from "./semantic-tool-receipt.js";
 import {
   createServer,
@@ -121,7 +122,7 @@ interface RunnerToolTextContent {
 
 interface RunnerToolCallResult {
   isError?: boolean;
-  content: RunnerToolTextContent[];
+  content: Array<RunnerToolTextContent | ({ type: "image" } & GeneratedAcpxToolResultImage)>;
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -816,6 +817,11 @@ function successfulToolResult(
   callId: string,
   value: unknown,
 ): RunnerToolCallResult {
+  const withImages = readGeneratedAcpxToolResultImages(value);
+  if (withImages) {
+    const text = successfulToolResult(tool, callId, withImages.result);
+    return { ...text, content: [...text.content, ...withImages.images.map((image) => ({ type: "image" as const, ...image }))] };
+  }
   const json = strictJson(value);
   if (json !== null) return chunkedToolResult(tool, callId, "json", json);
   const representation = JSON.stringify({
