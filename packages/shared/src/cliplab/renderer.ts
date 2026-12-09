@@ -285,10 +285,6 @@ export function drawProp(ctx: CanvasRenderingContext2D, prop: Pose['prop'], colo
   ctx.restore()
 }
 
-// three.js adds its context listeners to the canvas before it creates the
-// context. When creation then fails (no context, or one lost at creation), its
-// restore listener stays behind and reads renderer state that was never set.
-// A listener added first stops that one for the life of the failed canvas.
 function createWebGLRenderer(canvas: HTMLCanvasElement) {
   const stopRestore = (event: Event) => event.stopImmediatePropagation()
   canvas.addEventListener('webglcontextrestored', stopRestore)
