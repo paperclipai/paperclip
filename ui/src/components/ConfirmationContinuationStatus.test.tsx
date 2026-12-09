@@ -36,3 +36,35 @@ it("resolves each accepted card independently and suppresses only ambiguous matc
     new Map([[other.id, "Response received · run completed"]]),
   );
 });
+
+it("keeps lookup work linear across an expanded history of hundreds of runs and cards", () => {
+  const cardCount = 400;
+  const extraRuns = 1600;
+  let reads = 0;
+  const limit = 12 * (cardCount * 2 + extraRuns + cardCount);
+  const counted = <T extends object>(value: T): T => new Proxy(value, {
+    get(target, key, receiver) {
+      if (typeof key === "string" && ++reads > limit) throw new Error(`lookup work exceeded ${limit} reads`);
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const statuses = ["queued", "running", "succeeded", "failed", "cancelled"] as const;
+  const cards = Array.from({ length: cardCount }, (_, i) => counted({ ...card, id: `card-${i}` }));
+  const runs = [
+    ...Array.from({ length: extraRuns }, (_, i) => counted({ ...run, runId: `history-${i}`, confirmationInteractionId: null, status: "succeeded" })),
+    ...Array.from({ length: cardCount }, (_, i) => counted({ ...run, runId: `run-${i}`, confirmationInteractionId: `card-${i}`, status: statuses[i % statuses.length] })),
+  ];
+  const liveRuns = Array.from({ length: cardCount }, (_, i) => i % statuses.length < 2
+    ? counted({ ...live, id: `run-${i}`, status: statuses[i % statuses.length], processStartedAt: "2026-01-01T00:00:00Z" })
+    : counted({ ...live, id: `finished-${i}`, status: "running" }));
+
+  const result = confirmationContinuation({ ...input, cards, runs, liveRuns });
+
+  expect(result.size).toBe(cardCount);
+  expect(result.get("card-0")).toBe("Response received · queued");
+  expect(result.get("card-1")).toBe("Response received · process started");
+  expect(result.get("card-2")).toBe("Response received · run completed");
+  expect(result.get("card-3")).toBe("Response received · run failed");
+  expect(result.get(`card-${cardCount - 1}`)).toBe("Response received · run cancelled");
+  expect(reads).toBeLessThanOrEqual(limit);
+});
