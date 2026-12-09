@@ -1018,9 +1018,13 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
     const before = (await db.select().from(issues).where(eq(issues.id, issueId)))[0];
     const wakeId = await seedDeferredWake({ companyId, agentId, issueId });
-    const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
-    const result = await adapter.withIssueExecutionLock({ companyId, runId, now: new Date() }, async () => { throw new Error("must not restart the outgoing owner"); });
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, stubDeps),
+      recovery: { escalateStrandedAssignedIssue: async () => { throw new Error("must not escalate a stopped run"); },
+        escalateStrandedRecoveryIssueInPlace: async () => { throw new Error("must not escalate a stopped run"); } },
+    });
+    const result = await release({ companyId, runId, now: new Date() });
     expect(result).toMatchObject({ outcome: { kind: "released" }, postCommitEffects: [] });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(1);
     expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({
       status: "in_progress", statusVersion: before.statusVersion, assigneeAgentId: agentId, executionRunId: null, checkoutRunId: null,
     });
@@ -1118,8 +1122,12 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
     const before = (await db.select().from(issues).where(eq(issues.id, issueId)))[0];
     const wakeId = await seedDeferredWake({ companyId, agentId, issueId });
-    const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
-    await adapter.withIssueExecutionLock({ companyId, runId, now: new Date() }, async () => { throw new Error("must not restart the stopped run"); });
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, stubDeps),
+      recovery: { escalateStrandedAssignedIssue: async () => { throw new Error("must not escalate a stopped run"); },
+        escalateStrandedRecoveryIssueInPlace: async () => { throw new Error("must not escalate a stopped run"); } },
+    });
+    expect(await release({ companyId, runId, now: new Date() })).toMatchObject({ outcome: { kind: "released" }, postCommitEffects: [] });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(1);
     expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({
       status: "in_progress", statusVersion: before.statusVersion, executionRunId: null, checkoutRunId: null,
     });
@@ -1128,6 +1136,223 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
       phase: "observed", leaseOwner: "settling-executor", leaseExpiresAt, recoveryState: null,
     });
     expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId)))[0].status).toBe("deferred_issue_execution");
+  });
+
+  it("runs another agent's parked wake after an acknowledged interrupt Stop and keeps the stopped agent's own wake", async () => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent({ companyId });
+    const mentionedAgentId = await seedAgent({ companyId, name: "Mentioned" });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_progress" });
+    const runId = await seedRun({ companyId, agentId, status: "cancelled", contextSnapshot: { issueId } });
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId, errorCode: "operator_interrupted", resultJson: {
+      operatorInterrupted: true, interruptionSource: "issue_comment_interrupt", interruptedIssueId: issueId,
+      interruptedByActorType: "user", interruptedByActorId: "board-user",
+      cancelledByActorType: "user", cancelledByUserId: "board-user",
+      nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId, companyId, issueId,
+        scope: "run", reasonCode: "cancellation_run_only", dispatchState: "acknowledged", dispatched: true,
+        intentAuditId: randomUUID(), acknowledgementAuditId: randomUUID() },
+    } }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    const ownWakeId = await seedDeferredWake({ companyId, agentId, issueId });
+    const mentionWakeId = await seedDeferredWake({ companyId, agentId: mentionedAgentId, issueId });
+    await db.update(agentWakeupRequests).set({ reason: "issue_comment_mentioned" })
+      .where(eq(agentWakeupRequests.id, mentionWakeId));
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, stubDeps),
+      recovery: { escalateStrandedAssignedIssue: async () => { throw new Error("must not escalate a stopped run"); },
+        escalateStrandedRecoveryIssueInPlace: async () => { throw new Error("must not escalate a stopped run"); } },
+    });
+
+    const result = await release({ companyId, runId, now: new Date() });
+
+    expect(result.outcome.kind).toBe("promoted");
+    const mentionedRuns = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, mentionedAgentId)));
+    expect(mentionedRuns).toHaveLength(1);
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, mentionWakeId)))[0])
+      .toMatchObject({ status: "queued", runId: mentionedRuns[0]!.id });
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, ownWakeId)))[0].status)
+      .toBe("deferred_issue_execution");
+    expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, agentId)))).toHaveLength(1);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toHaveLength(0);
+  });
+
+  async function seedAcknowledgedStop(input: { companyId: string; agentId: string; issueId: string }): Promise<string> {
+    const { companyId, agentId, issueId } = input;
+    const runId = await seedRun({ companyId, agentId, status: "cancelled", contextSnapshot: { issueId } });
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId, errorCode: "operator_interrupted",
+      finishedAt: new Date(), resultJson: {
+        operatorInterrupted: true, interruptionSource: "issue_comment_interrupt", interruptedIssueId: issueId,
+        interruptedByActorType: "user", interruptedByActorId: "board-user",
+        cancelledByActorType: "user", cancelledByUserId: "board-user",
+        nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId, companyId, issueId,
+          scope: "run", reasonCode: "cancellation_run_only", dispatchState: "acknowledged", dispatched: true,
+          intentAuditId: randomUUID(), acknowledgementAuditId: randomUUID() },
+      } }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    return runId;
+  }
+
+  function createRecordingRelease() {
+    const escalations: string[] = [];
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, stubDeps),
+      recovery: {
+        escalateStrandedAssignedIssue: async () => { escalations.push("assigned"); return null as never; },
+        escalateStrandedRecoveryIssueInPlace: async () => { escalations.push("in_place"); return null as never; },
+      },
+    });
+    return { release, escalations };
+  }
+
+  it("keeps the stopped agent's saved comment parked when the other agent's promoted run finishes", async () => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent({ companyId });
+    const mentionedAgentId = await seedAgent({ companyId, name: "Mentioned" });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_progress" });
+    const [comment] = await db.insert(issueComments).values({
+      companyId, issueId, authorType: "user", authorUserId: "board-user", body: "Please also check the tests.",
+    }).returning();
+    const ownWakeId = await seedDeferredWake({ companyId, agentId, issueId,
+      payload: withQueuedCommentIdsInWakePayload({ issueId, commentId: comment.id }, [comment.id]) });
+    const mentionWakeId = await seedDeferredWake({ companyId, agentId: mentionedAgentId, issueId });
+    await db.update(agentWakeupRequests).set({ reason: "issue_comment_mentioned" })
+      .where(eq(agentWakeupRequests.id, mentionWakeId));
+    const stoppedRunId = await seedAcknowledgedStop({ companyId, agentId, issueId });
+    const { release, escalations } = createRecordingRelease();
+
+    expect((await release({ companyId, runId: stoppedRunId, now: new Date() })).outcome.kind).toBe("promoted");
+    const [mentionedRun] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, mentionedAgentId)));
+    expect(mentionedRun).toBeDefined();
+    await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, mentionedRun!.id));
+    await db.update(issues).set({ executionRunId: mentionedRun!.id }).where(eq(issues.id, issueId));
+
+    const later = await release({ companyId, runId: mentionedRun!.id, now: new Date() });
+
+    expect(later).toMatchObject({ outcome: { kind: "released" }, postCommitEffects: [] });
+    expect(escalations).toEqual([]);
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, ownWakeId)))[0])
+      .toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, agentId)))).toHaveLength(1);
+  });
+
+  it("runs a comment the stopped agent receives after the Stop when the other agent's run finishes", async () => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent({ companyId });
+    const mentionedAgentId = await seedAgent({ companyId, name: "Mentioned" });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_progress" });
+    const ownWakeId = await seedDeferredWake({ companyId, agentId, issueId });
+    const mentionWakeId = await seedDeferredWake({ companyId, agentId: mentionedAgentId, issueId });
+    await db.update(agentWakeupRequests).set({ reason: "issue_comment_mentioned" })
+      .where(eq(agentWakeupRequests.id, mentionWakeId));
+    const stoppedRunId = await seedAcknowledgedStop({ companyId, agentId, issueId });
+    await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 60_000) }).where(eq(heartbeatRuns.id, stoppedRunId));
+    await db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() - 120_000) })
+      .where(eq(agentWakeupRequests.id, ownWakeId));
+    const { release } = createRecordingRelease();
+
+    expect((await release({ companyId, runId: stoppedRunId, now: new Date() })).outcome.kind).toBe("promoted");
+    const [mentionedRun] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, mentionedAgentId)));
+    const [comment] = await db.insert(issueComments).values({
+      companyId, issueId, authorType: "user", authorUserId: "board-user", body: "Please continue now.",
+    }).returning();
+    const newWakeId = await seedDeferredWake({ companyId, agentId, issueId,
+      payload: withQueuedCommentIdsInWakePayload({ issueId, commentId: comment.id }, [comment.id]) });
+    await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, mentionedRun!.id));
+    await db.update(issues).set({ executionRunId: mentionedRun!.id }).where(eq(issues.id, issueId));
+
+    expect((await release({ companyId, runId: mentionedRun!.id, now: new Date() })).outcome.kind).toBe("promoted");
+    const ownRuns = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "queued")));
+    expect(ownRuns).toHaveLength(1);
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, newWakeId)))[0])
+      .toMatchObject({ status: "queued", runId: ownRuns[0]!.id });
+  });
+
+  it("runs a manual wake merged into the stopped agent's saved wake after the Stop, and holds one merged before it", async () => {
+    for (const mergedAfterStop of [true, false]) {
+      const companyId = await seedCompany();
+      const agentId = await seedAgent({ companyId });
+      const mentionedAgentId = await seedAgent({ companyId, name: "Mentioned" });
+      const issueId = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_progress" });
+      const ownWakeId = await seedDeferredWake({ companyId, agentId, issueId });
+      await db.update(agentWakeupRequests).set({ reason: "issue_assigned", requestedAt: new Date(Date.now() - 120_000) })
+        .where(eq(agentWakeupRequests.id, ownWakeId));
+      const mentionWakeId = await seedDeferredWake({ companyId, agentId: mentionedAgentId, issueId });
+      await db.update(agentWakeupRequests).set({ reason: "issue_comment_mentioned" })
+        .where(eq(agentWakeupRequests.id, mentionWakeId));
+      const mergeManualWake = async () => {
+        const [prior] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, ownWakeId));
+        await db.transaction(async (tx) => {
+          await createWakeAdmissionWriter(tx, companyId).mergeIntoExistingDeferredWake({
+            companyId,
+            existingDeferredWakeId: ownWakeId,
+            mergedPayload: { ...(prior!.payload ?? {}), issueId },
+            nextCoalescedCount: prior!.coalescedCount + 1,
+            manualUserWakeActorId: "board-user",
+          });
+        });
+      };
+      if (!mergedAfterStop) await mergeManualWake();
+      const stoppedRunId = await seedAcknowledgedStop({ companyId, agentId, issueId });
+      if (mergedAfterStop) await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 60_000) }).where(eq(heartbeatRuns.id, stoppedRunId));
+      const { release, escalations } = createRecordingRelease();
+
+      expect((await release({ companyId, runId: stoppedRunId, now: new Date() })).outcome.kind).toBe("promoted");
+      const [mentionedRun] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.agentId, mentionedAgentId)));
+      expect(mentionedRun).toBeDefined();
+      if (mergedAfterStop) await mergeManualWake();
+      await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, mentionedRun!.id));
+      await db.update(issues).set({ executionRunId: mentionedRun!.id }).where(eq(issues.id, issueId));
+
+      const later = await release({ companyId, runId: mentionedRun!.id, now: new Date() });
+
+      expect(escalations).toEqual([]);
+      const queuedOwnRuns = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "queued")));
+      const [ownWake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, ownWakeId));
+      if (mergedAfterStop) {
+        expect(later.outcome.kind).toBe("promoted");
+        expect(queuedOwnRuns).toHaveLength(1);
+        expect(ownWake).toMatchObject({ status: "queued", runId: queuedOwnRuns[0]!.id });
+      } else {
+        expect(later).toMatchObject({ outcome: { kind: "released" }, postCommitEffects: [] });
+        expect(queuedOwnRuns).toHaveLength(0);
+        expect(ownWake).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      }
+    }
+  });
+
+  it("leaves a mentioned agent's wake parked when that agent already has a queued or retrying run on the task", async () => {
+    for (const existingStatus of ["queued", "scheduled_retry"]) {
+      const companyId = await seedCompany();
+      const agentId = await seedAgent({ companyId });
+      const mentionedAgentId = await seedAgent({ companyId, name: "Mentioned" });
+      const issueId = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_progress" });
+      const existingRunId = await seedRun({ companyId, agentId: mentionedAgentId, status: existingStatus,
+        contextSnapshot: { issueId } });
+      const mentionWakeId = await seedDeferredWake({ companyId, agentId: mentionedAgentId, issueId });
+      await db.update(agentWakeupRequests).set({ reason: "issue_comment_mentioned" })
+        .where(eq(agentWakeupRequests.id, mentionWakeId));
+      const stoppedRunId = await seedAcknowledgedStop({ companyId, agentId, issueId });
+      const { release, escalations } = createRecordingRelease();
+
+      const result = await release({ companyId, runId: stoppedRunId, now: new Date() });
+
+      expect(result.outcome.kind).toBe("released");
+      expect(escalations).toEqual([]);
+      const mentionedRuns = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.agentId, mentionedAgentId)));
+      expect(mentionedRuns.map((row) => row.id)).toEqual([existingRunId]);
+      expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, mentionWakeId)))[0])
+        .toMatchObject({ status: "deferred_issue_execution", runId: null });
+    }
   });
 
   // H1 bug B: a budget pause stopped the agent's run, and the release blocked
