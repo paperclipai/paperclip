@@ -3422,6 +3422,10 @@ export function accessRoutes(
         {
           name: "paperclip-converting-plans-to-tasks",
           path: "/api/skills/paperclip-converting-plans-to-tasks"
+        },
+        {
+          name: "paperclip-proactive-automation",
+          path: "/api/skills/paperclip-proactive-automation"
         }
       ]
     });

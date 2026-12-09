@@ -431,3 +431,23 @@ describe("missing local skill reconciliation", () => {
     expect(missingIds).toEqual(["skill-1"]);
   });
 });
+
+describe("bundled proactive automation skill package", () => {
+  it("imports paperclip-proactive-automation and its channel index reference cleanly", async () => {
+    const skillDir = path.resolve(import.meta.dirname, "../../../skills/paperclip-proactive-automation");
+    const imported = await readLocalSkillImportFromDirectory(
+      "11111111-1111-1111-1111-111111111111",
+      skillDir,
+      { metadata: { sourceKind: "paperclip_bundled" } },
+    );
+
+    expect(imported.slug).toBe("paperclip-proactive-automation");
+    expect(imported.key).toBe("paperclipai/paperclip/paperclip-proactive-automation");
+    expect(imported.trustLevel).toBe("markdown_only");
+    expect(imported.description).toContain("Introspect how a person uses Paperclip");
+    expect(imported.fileInventory.map((entry) => entry.path).sort()).toEqual([
+      "SKILL.md",
+      "references/channel-state-index.md",
+    ]);
+  });
+});
