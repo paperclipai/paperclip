@@ -118,6 +118,22 @@ so clippy runs the same compiler as the build; otherwise E0514 stale-artifact er
   missing-endpoint 404; existing endpoints proxy; switches CHAT_ENDPOINT*). Every wiring
   certified green: replay 1114/1114 after each group. Core tests: 117 + the 1,694-case
   redaction replay.
+- Sixth-session additions: auth W5 — `clippy_core::auth::credentials`: `verifyLocalAgentJwt`
+  (HS256, per-instance/per-company derived key + raw-master legacy fallback with the disable
+  env, all claims incl. the absent-vs-empty `responsible_user_id` distinction and the
+  conditional iss/aud/instance checks), `mint_local_agent_jwt` for parity, board API keys
+  (sha256-hex lookup, revoked/unexpired checks, `resolveBoardAccess`, the 60s/1000-entry
+  `touchBoardApiKey` debounce, the key-restriction collapse forcing
+  `isInstanceAdmin:false + ignoreInstanceAdmin`), agent API keys (state gates with the
+  verbatim 401 messages, mandatory responsible-user 403 + `auth.agent_key_missing_responsible_user`
+  audit row), the JWT chain (header-mismatch 422 `agent_jwt_run_id_mismatch` + audit row with
+  the FK-guarded run_id, `loadAgentRunAuthentication` + the
+  `agent_run_cancelled`/`conversation_turn_cancelled`/`agent_run_superseded` 403 family,
+  responsible-user memberships, agent_jwt/board_key actors). Muse `authorizing_user_id`
+  recheck stubbed to proxy (documented). No route wiring: no recorded case reaches these
+  envelopes — the wiring point is `local_board`'s fallback (any request with an
+  `Authorization: Bearer` header should consult `credentials::` before proxying once a
+  recorded bearer case exists). Core tests: 132. Replay 1114/1114 unchanged.
 - Fifth-session additions: `GET /api/companies/:companyId/chats` (empty-list envelope, switch
   COMPANY_CHATS; non-empty conversation lists proxy through the issue:read batch + read-state
   enrichment). Core tests: 125 + the 1,694-case redaction replay. Replay 1114/1114 after each

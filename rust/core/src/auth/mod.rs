@@ -6,6 +6,7 @@ pub mod actor;
 pub mod authz;
 pub mod bearer;
 pub mod boundary;
+pub mod credentials;
 pub mod session;
 
 pub use actor::{Actor, ActorSource, AgentActor, BoardActor, KeyScopes, Membership, Resolution};
