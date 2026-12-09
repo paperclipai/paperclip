@@ -100,7 +100,19 @@ describe("codex environment test with PAPERCLIP_CODEX_PROVIDERS", () => {
     expect(await fs.readFile(path.join(process.env.CODEX_HOME!, "config.toml"), "utf8")).toBe("model = \"gpt-5\"\n");
   });
 
+  it("leaves a caller-owned CODEX_HOME as is, like a run does", async () => {
+    const result = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "codex_local",
+      config: { engine: "cli", command: "codex", cwd: os.tmpdir(),
+        env: { CODEX_HOME: process.env.CODEX_HOME!, PAPERCLIP_CODEX_PROVIDERS: providers, GATEWAY_API_KEY: "gw-key" } },
+    });
+    expect(result.checks.map((check) => check.code)).not.toContain("codex_custom_provider_configured");
+    expect(probeCalls.every((call) => call.env.CODEX_HOME === process.env.CODEX_HOME)).toBe(true);
+  });
+
   it("warns when the custom provider's key is not set", async () => {
+    vi.stubEnv("GATEWAY_API_KEY", "");
     const result = await testEnvironment({
       companyId: "company-1",
       adapterType: "codex_local",

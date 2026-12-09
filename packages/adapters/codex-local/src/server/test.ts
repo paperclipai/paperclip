@@ -392,8 +392,9 @@ export async function testEnvironment(
   const hostOpenAiKey = targetIsRemote || Object.hasOwn(env, "OPENAI_API_KEY")
     ? undefined : process.env.OPENAI_API_KEY;
   // A custom provider from PAPERCLIP_CODEX_PROVIDERS authenticates with its own
-  // env_key; a run merges it into config.toml, so the probe does the same.
-  const customProvider = config.managedAiRouting || config.managedAiConnection || targetIsRemote
+  // env_key; a run merges it into config.toml, so the probe does the same. A
+  // caller-owned CODEX_HOME is left untouched by a run, so it is probed as is.
+  const customProvider = config.managedAiRouting || config.managedAiConnection || targetIsRemote || isNonEmpty(env.CODEX_HOME)
     ? null : activeCodexCustomProvider(env);
   if (config.managedAiRouting) {
     checks.push({
