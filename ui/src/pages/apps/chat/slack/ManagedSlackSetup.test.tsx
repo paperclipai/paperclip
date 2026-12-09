@@ -216,4 +216,48 @@ describe("ManagedSlackSetup popup handling", () => {
     expect(apiMock.authorizeSlackManager).toHaveBeenCalledTimes(1);
     expect(authWindowMock.reserve).toHaveBeenCalledTimes(1);
   });
+
+  it("renders the centered animated connecting card with agent avatar and wait notice while connecting", async () => {
+    let resolveProvision: (() => void) | undefined;
+    apiMock.provisionManagedSlack.mockImplementationOnce(
+      () => new Promise<Record<string, never>>(resolve => { resolveProvision = () => resolve({}); }),
+    );
+
+    await renderSetup(makeEndpoint());
+    const continueButton = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Continue"));
+    expect(continueButton).toBeTruthy();
+
+    await act(async () => { continueButton!.click(); });
+
+    const statusCard = container.querySelector('[data-slot="card"][role="status"]');
+    expect(statusCard).toBeTruthy();
+    expect(statusCard?.textContent).toContain("Connecting");
+    expect(statusCard?.textContent).toContain("Please don't close this window");
+    const maskSelector = ANALYTICS_MASK_CLASS.split(/\s+/).map(token => `.${token}`).join("");
+    const avatar = statusCard?.querySelector('[data-slot="agent-avatar"]');
+    expect(avatar).toBeTruthy();
+    expect(avatar?.closest(maskSelector)).toBeTruthy();
+    expect(statusCard?.querySelector('img[src="/brands/apps/slack.svg"]')).toBeTruthy();
+    expect(statusCard?.querySelector(".slack-connecting-track")).toBeTruthy();
+
+    await act(async () => {
+      resolveProvision?.();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+  });
+
+  it("renders the animated card while a Slack app registration is creating", async () => {
+    await renderSetup(makeEndpoint({
+      slackRegistration: {
+        status: "creating",
+        managerGrantId: GRANT_ID,
+      },
+    }));
+
+    const statusCard = container.querySelector('[data-slot="card"][role="status"]');
+    expect(statusCard).toBeTruthy();
+    expect(statusCard?.textContent).toContain("Setting up your Slack app");
+    expect(statusCard?.textContent).toContain("Please don't close this window");
+    expect(statusCard?.querySelector('[data-slot="agent-avatar"]')).toBeTruthy();
+  });
 });
