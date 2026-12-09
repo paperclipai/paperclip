@@ -100,17 +100,19 @@ describe("AgentGroups page", () => {
     container.remove();
   });
 
-  async function renderPage() {
+  async function renderPage(renderCount = 1) {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     root = createRoot(container);
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <AgentGroups />
-        </QueryClientProvider>,
-      );
-    });
-    await flushReact();
+    for (let render = 0; render < renderCount; render += 1) {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <AgentGroups />
+          </QueryClientProvider>,
+        );
+      });
+      await flushReact();
+    }
   }
 
   it("shows each group's agents, connections and missing access", async () => {
@@ -162,5 +164,38 @@ describe("AgentGroups page", () => {
 
     expect(container.textContent).toContain("No agent groups yet");
     expect(buttonNamed(container, "New group")).toBeDefined();
+  });
+
+  it("keeps agent lookups proportional to the visible members at company size", async () => {
+    const agentCount = 400;
+    const groupCount = 100;
+    const membersPerGroup = 40;
+    const renderCount = 5;
+    const agentIdReads = { count: 0, limit: 5_000 };
+    const agents = Array.from({ length: agentCount }, (_, index) => {
+      const agentId = `agent-${index}`;
+      return Object.defineProperty({ name: `Agent ${index}`, urlKey: agentId, status: "idle" }, "id", {
+        enumerable: true,
+        get() {
+          agentIdReads.count += 1;
+          if (agentIdReads.count > agentIdReads.limit) throw new Error("Agent groups page exceeded its agent lookup work limit");
+          return agentId;
+        },
+      });
+    });
+    const groups = Array.from({ length: groupCount }, (_, groupIndex): AgentGroup => ({
+      ...routineGroup,
+      id: `group-${groupIndex}`,
+      name: `Group ${groupIndex}`,
+      agentIds: Array.from({ length: membersPerGroup }, (_, memberIndex) => `agent-${(groupIndex + memberIndex) % agentCount}`),
+    }));
+    listAgentsMock.mockResolvedValue(agents);
+    listGroupsMock.mockResolvedValue(groups);
+
+    await renderPage(renderCount);
+
+    expect(container.textContent).toContain("Group 99");
+    expect(container.textContent).toContain("+32 more");
+    expect(agentIdReads.count).toBeGreaterThan(0);
   });
 });

@@ -352,4 +352,23 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(assigned.status).toBe(409);
     expect(assigned.body.error).toBe("Connect the dedicated account before you assign this connection to a group");
   });
+
+  it("changes members of a dedicated account group after a shared agent is terminated", async () => {
+    const company = await seedCompany();
+    const dedicated = await seedDedicatedConnection(company.companyId, company.botAgent);
+    await db.insert(connectionGrantDelegations).values({
+      companyId: company.companyId, grantId: dedicated.grantId, agentId: company.thirdAgent,
+      createdByUserId: `${company.companyId}-admin`,
+    });
+    const created = await createGroup(company.companyId, "Routines", [company.firstAgent]);
+    await request(app(company.companyId, "admin"))
+      .put(`/api/agent-groups/${created.body.id}/connections/${dedicated.connectionId}`);
+    await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, company.thirdAgent));
+
+    const grown = await request(app(company.companyId, "admin"))
+      .put(`/api/agent-groups/${created.body.id}/members`).send({ agentIds: [company.firstAgent, company.secondAgent] });
+
+    expect(grown.status).toBe(200);
+    expect(await sharedAgentIds(dedicated.grantId)).toEqual([company.firstAgent, company.secondAgent].sort());
+  });
 });

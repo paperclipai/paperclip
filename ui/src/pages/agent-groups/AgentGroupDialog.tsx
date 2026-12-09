@@ -118,7 +118,7 @@ export function AgentGroupDialog({
           <label className="block space-y-1.5">
             <span className="text-xs font-medium text-muted-foreground">Description (optional)</span>
             <textarea
-              className={`min-h-16 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ${ANALYTICS_MASK_CLASS}`}
+              className={`min-h-16 w-full rounded-md border border-input bg-background px-3 py-2 text-base md:text-sm ${ANALYTICS_MASK_CLASS}`}
               value={description}
               maxLength={AGENT_GROUP_DESCRIPTION_MAX_LENGTH}
               onChange={(event) => setDescription(event.target.value)}
@@ -151,7 +151,7 @@ export function AgentGroupDialog({
               {error}
             </InlineBanner>
           ) : null}
-          <DialogFooter>
+          <DialogFooter className="flex-row items-center justify-between sm:justify-between">
             <Button type="button" variant="ghost" disabled={pending} onClick={() => onOpenChange(false)}>
               Cancel
             </Button>

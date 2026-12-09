@@ -94,17 +94,19 @@ describe("AgentGroupsSection", () => {
     container.remove();
   });
 
-  async function renderSection() {
+  async function renderSection(renderCount = 1) {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     root = createRoot(container);
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <AgentGroupsSection connection={personalGitHub} />
-        </QueryClientProvider>,
-      );
-    });
-    await flushReact();
+    for (let render = 0; render < renderCount; render += 1) {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <AgentGroupsSection connection={personalGitHub} />
+          </QueryClientProvider>,
+        );
+      });
+      await flushReact();
+    }
   }
 
   it("lists only the groups that use this connection and explains the identity", async () => {
@@ -130,5 +132,33 @@ describe("AgentGroupsSection", () => {
     await flushReact();
 
     expect(assignConnectionMock).toHaveBeenCalledWith("group-2", "connection-1");
+  });
+
+  it("matches groups to the connection once across repeated renders at company size", async () => {
+    const groupCount = 300;
+    const connectionsPerGroup = 20;
+    const connectionIdReads = { count: 0, limit: groupCount * connectionsPerGroup };
+    const groups = Array.from({ length: groupCount }, (_, groupIndex) => {
+      const connectionIds = Array.from({ length: connectionsPerGroup }, (_, connectionIndex) =>
+        groupIndex % 2 === 0 && connectionIndex === connectionsPerGroup - 1 ? "connection-1" : `connection-${groupIndex}-${connectionIndex}`,
+      );
+      const groupRow = group(`group-${groupIndex}`, `Group ${groupIndex}`, connectionIds);
+      groupRow.connections = groupRow.connections.map((item) => Object.defineProperty({ ...item }, "connectionId", {
+        enumerable: true,
+        get() {
+          connectionIdReads.count += 1;
+          if (connectionIdReads.count > connectionIdReads.limit) throw new Error("Agent groups section exceeded its connection match work limit");
+          return item.connectionId;
+        },
+      }));
+      return groupRow;
+    });
+    listGroupsMock.mockResolvedValue(groups);
+
+    await renderSection(5);
+
+    expect(container.textContent).toContain("Group 298");
+    expect(container.textContent).not.toContain("Group 299");
+    expect(connectionIdReads.count).toBeGreaterThan(0);
   });
 });

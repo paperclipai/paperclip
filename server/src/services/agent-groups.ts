@@ -12,6 +12,8 @@ import {
   toolApplications,
   toolConnectionInstalls,
   toolConnections,
+  toolProfileBindings,
+  toolProfiles,
 } from "@paperclipai/db";
 import type {
   AgentGroup,
@@ -22,6 +24,7 @@ import type {
 } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { lockToolConnectionRuntimeInputs, toolAccessService } from "./tool-access.js";
+import { lockToolAssignmentAgents } from "./tool-access/assignment-locks.js";
 import { createAgentGrantStore } from "./tool-access/connections/agent-grant.js";
 import type { ActorInfo } from "./tool-access/types.js";
 
@@ -260,11 +263,13 @@ function createAccessSync(tx: Db, actor: AgentGroupActor) {
       .select({ id: connectionGrantDelegations.id, agentId: connectionGrantDelegations.agentId })
       .from(connectionGrantDelegations)
       .where(and(eq(connectionGrantDelegations.companyId, companyId), eq(connectionGrantDelegations.grantId, grant.id)));
+    const keptAgentIds = current.filter((row) => !removedDelegationIds.has(row.id)).map((row) => row.agentId);
+    const liveKeptAgentIds = await liveAgentIds(tx, companyId, keptAgentIds);
     const delegations = await agentGrants.replaceSharedAgents({
       companyId,
       connectionId: access.connection.id,
       grantId: grant.id,
-      agentIds: [...current.filter((row) => !removedDelegationIds.has(row.id)).map((row) => row.agentId), ...shareAgentIds],
+      agentIds: [...keptAgentIds.filter((agentId) => liveKeptAgentIds.has(agentId)), ...shareAgentIds],
       actorUserId: actor.userId,
       actor: actor.actorInfo,
       mayShare: () => true,
@@ -284,6 +289,34 @@ function createAccessSync(tx: Db, actor: AgentGroupActor) {
       .for("update", { of: toolApplications });
   }
 
+  async function lockPlanAgents(companyId: string, plans: AccessPlan[]) {
+    const connectionIds = plans.map((accessPlan) => accessPlan.access.connection.id);
+    const installs = await tx
+      .select({ targetType: toolConnectionInstalls.targetType, targetId: toolConnectionInstalls.targetId })
+      .from(toolConnectionInstalls)
+      .where(and(eq(toolConnectionInstalls.companyId, companyId), inArray(toolConnectionInstalls.connectionId, connectionIds)));
+    const bindings = await tx
+      .select({ targetType: toolProfileBindings.targetType, targetId: toolProfileBindings.targetId })
+      .from(toolProfileBindings)
+      .innerJoin(toolProfiles, eq(toolProfiles.id, toolProfileBindings.profileId))
+      .where(and(
+        eq(toolProfileBindings.companyId, companyId),
+        eq(toolProfiles.companyId, companyId),
+        inArray(toolProfiles.profileKey, connectionIds.map((connectionId) => `app:${connectionId}`)),
+      ));
+    const planAgentIds = plans.flatMap((accessPlan) => [
+      ...accessPlan.installAgentIds,
+      ...accessPlan.shareAgentIds,
+      ...accessPlan.access.sharedAgentIds,
+    ]);
+    const actorAgentId = actor.actorInfo.actorType === "agent" ? actor.actorInfo.actorId : null;
+    await lockToolAssignmentAgents(tx, companyId, [
+      ...installs,
+      ...bindings,
+      ...planAgentIds.map((agentId) => ({ targetType: "agent", targetId: agentId })),
+    ], actorAgentId);
+  }
+
   async function sync(
     companyId: string,
     connectionIds: string[],
@@ -300,6 +333,7 @@ function createAccessSync(tx: Db, actor: AgentGroupActor) {
     }
     const changedAgentIds = new Set(plans.flatMap((accessPlan) => [...accessPlan.changedAgentIds]));
     if (changedAgentIds.size === 0) return;
+    await lockPlanAgents(companyId, plans);
     await authorize(tx, [...changedAgentIds]);
     for (const accessPlan of plans) {
       await writeInstalls(companyId, accessPlan);

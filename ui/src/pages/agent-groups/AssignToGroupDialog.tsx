@@ -73,7 +73,7 @@ export function AssignToGroupDialog({
               <label className="block space-y-1.5">
                 <span className="text-xs font-medium text-muted-foreground">{choiceLabel}</span>
                 <select
-                  className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                  className="w-full rounded-md border border-input bg-background px-3 py-2 text-base md:text-sm"
                   value={selected}
                   disabled={pending}
                   onChange={(event) => setSelected(event.target.value)}
@@ -96,7 +96,7 @@ export function AssignToGroupDialog({
           </InlineBanner>
         ) : null}
 
-        <DialogFooter>
+        <DialogFooter className="flex-row items-center justify-between sm:justify-between">
           <Button variant="ghost" onClick={onCancel} disabled={pending}>
             Cancel
           </Button>
