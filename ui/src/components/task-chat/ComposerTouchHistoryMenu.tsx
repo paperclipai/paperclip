@@ -3,6 +3,8 @@ import { History, X } from "lucide-react";
 import { useCurrentAccountGuard } from "@/hooks/useAccountBoundMutation";
 import { useMobileEntityPickerViewportStyle } from "@/hooks/useMobileEntityPickerViewportStyle";
 import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 import type { MarkdownEditorRef } from "../MarkdownEditor";
 import type { useTaskChatInputHistory } from "./useTaskChatInputHistory";
 
@@ -42,7 +44,7 @@ export function ComposerTouchHistoryMenu({ historyKey, panel, inputHistory, edit
         </button>
       </DialogTrigger>
       <DialogContent aria-describedby={undefined} showCloseButton={false} style={historyViewportStyle}
-        className="composer-mobile-dialog flex flex-col translate-y-0 gap-0 overflow-hidden p-0 md:translate-y-0"
+        className={cn("composer-mobile-dialog flex flex-col translate-y-0 gap-0 overflow-hidden p-0 md:translate-y-0", ANALYTICS_MASK_CLASS)}
         onCloseAutoFocus={event => {
           const choice = historyChoice.current;
           historyChoice.current = null;
