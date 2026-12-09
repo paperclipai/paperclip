@@ -3,10 +3,12 @@ import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceE
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
 import { focusPlanPane, scheduleTaskPaneScroll } from "./task-pane-focus";
-import { useQueryView } from "@/components/QueryView";
+import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useTaskBrowsers } from "@/hooks/useTaskBrowsers";
 import { notifyTaskPluginPanelClosed, taskPluginPanelActivationKey, taskPluginPanelId, type TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
-import { PluginSlotMount } from "@/plugins/slots";
+import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
+import { api } from "@/api/client";
+import { describeError } from "@/api/errors";
 import { TaskBrowserPanel } from "./TaskBrowserPanel";
 import {
   useCallback,
@@ -18,13 +20,14 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import {
   isArtifactReviewDocumentKey,
   type Issue,
   type IssueDocument,
 } from "@paperclipai/shared";
 import {
+  AlertCircle,
   Globe,
   AppWindow,
   Box,
@@ -263,8 +266,11 @@ export function TaskSidePanel(props: TaskSidePanelProps) {
   return <TaskSidePanelForScope key={JSON.stringify([props.accountScope, props.issue.companyId, props.issue.id])} {...props} />;
 }
 
+const PLUGIN_RETRY_PREFIX = "plugin-availability-retry:";
+const PLUGIN_AVAILABILITY_ACTION = "load this view";
+
 function TaskSidePanelForScope({
-  pluginPanels = EMPTY_PLUGIN_PANELS,
+  pluginPanels: agentPanels = EMPTY_PLUGIN_PANELS,
   pluginPanelsLoading = false,
   openedPluginPanelKeys,
   dismissedPluginPanelKeys,
@@ -311,6 +317,38 @@ function TaskSidePanelForScope({
   const { enabled: coordinatorWorkspaceEnabled } = useCoordinatorWorkspaceEnabled();
   const conversationAgentId = agentChatEnabled ? issue.conversationAgentId ?? null : null;
   const showRelatedTasks = showSubtasksTab && !conversationAgentId;
+  const { slots: taskSlots, isLoading: taskSlotsLoading } = usePluginSlots({
+    slotTypes: ["detailTab"], entityType: "issue", taskSidePanel: true,
+    companyId: issue.companyId, enabled: !conversationAgentId && !issue.id.startsWith("chat:"),
+  });
+  const manualSlots = useMemo(() => conversationAgentId || issue.id.startsWith("chat:") ? [] :
+    taskSlots.filter(slot => slot.entityTypes?.length === 1 && slot.entityTypes[0] === "issue" && slot.taskSidePanel),
+    [conversationAgentId, issue.id, taskSlots]);
+  const availability = useQueries({
+    queries: manualSlots.map(slot => ({
+      queryKey: ["task-plugin-availability", accountScope, issue.companyId, issue.id, slot.pluginId, slot.id, slot.pluginVersion],
+      queryFn: ({ signal }: { signal: AbortSignal }) => api.get<{ available: boolean }>(
+        `/plugins/${encodeURIComponent(slot.pluginId)}/api${slot.taskSidePanel!.availabilityPath.replace(":entityId", encodeURIComponent(issue.id))}`,
+        { signal, cache: "no-store" },
+      ),
+    })),
+    combine: results => ({
+      available: results.map(result => result.data?.available === true),
+      failed: results.map(result => result.status === "error" && result.data === undefined ? result.error : null),
+      refetch: results.map(result => result.refetch),
+      pending: results.some(result => result.isPending),
+    }),
+  });
+  const manualPanels = useMemo<TaskPluginPanel[]>(() => manualSlots.map(slot =>
+    ({ slot, entityId: issue.id, entityType: "issue" as const, autoOpen: false })), [issue.id, manualSlots]);
+  const pluginPanels = useMemo<TaskPluginPanel[]>(() => [
+    ...agentPanels,
+    ...manualPanels.filter((_, index) => availability.available[index]),
+  ], [agentPanels, availability.available, manualPanels]);
+  const failedPanelIndex = useMemo(() => new Map(manualPanels.flatMap((panel, index) =>
+    availability.failed[index] ? [[taskPluginPanelId(panel), index] as const] : [])), [availability.failed, manualPanels]);
+  const waitForPluginPanels = pluginPanelsLoading || taskSlotsLoading || availability.pending;
+
   const viewer = useTaskSidePanelFileRouting();
   const artifactUploads = useIssueArtifactUploads(issue);
   const { data: documentsData } = useIssueDocuments(issue.id);
@@ -386,9 +424,9 @@ function TaskSidePanelForScope({
   const dismissedPluginPanels = dismissedPluginPanelKeys ?? localDismissedPluginPanels.current;
   const pluginPanelKey = useCallback((panel: TaskPluginPanel) => taskPluginPanelActivationKey(panel, accountScope, issue), [accountScope, issue.companyId, issue.id]);
   useEffect(() => {
-    const ids = new Set(pluginPanels.map(taskPluginPanelId));
+    const ids = new Set([...pluginPanels.map(taskPluginPanelId), ...failedPanelIndex.keys()]);
     for (const tab of controller.tabs) {
-      if (!pluginPanelsLoading && tab.payload.kind === "plugin-panel" && !ids.has(tab.id)) controller.closeTab(tab.id);
+      if (!waitForPluginPanels && tab.payload.kind === "plugin-panel" && !ids.has(tab.id)) controller.closeTab(tab.id);
     }
     for (const panel of pluginPanels) {
       if (!panel.autoOpen || !panel.runId) continue;
@@ -400,7 +438,7 @@ function TaskSidePanelForScope({
       if (firstArrival) setLauncherOpen(false);
       controller.openTab(taskPanelPluginTab(panel), firstArrival);
     }
-  }, [dismissedPluginPanels, openedPluginPanels, pluginPanelKey, pluginPanels, pluginPanelsLoading, controller.tabs, controller.closeTab, controller.openTab]);
+  }, [dismissedPluginPanels, openedPluginPanels, pluginPanelKey, pluginPanels, failedPanelIndex, waitForPluginPanels, controller.tabs, controller.closeTab, controller.openTab]);
   const browsersQuery = useTaskBrowsers(issue.id, issue.companyId);
   const newestLiveBrowser = browsersQuery.data?.findLast((browser) => browser.status === "running" || browser.status === "idle");
   useEffect(() => {
@@ -678,7 +716,13 @@ function TaskSidePanelForScope({
     for (const [index, browser] of (browsersQuery.data ?? []).entries()) {
       primary.push({ id: `browser:${browser.id}`, label: (browsersQuery.data?.length ?? 0) > 1 ? `Browser ${index + 1}` : "Browser", description: browser.status, icon: <Globe />, alreadyOpen: controller.tabs.some(tab => tab.id === `browser:${browser.id}`) });
     }
-    for (const panel of pluginPanels) primary.push({ id: taskPluginPanelId(panel), label: panel.slot.displayName, icon: <AppWindow />, alreadyOpen: controller.tabs.some(tab => tab.id === taskPluginPanelId(panel)) });
+    for (const panel of pluginPanels) primary.push({ id: taskPluginPanelId(panel), label: panel.slot.taskSidePanel?.launcherLabel ?? panel.slot.displayName, icon: <AppWindow />, alreadyOpen: controller.tabs.some(tab => tab.id === taskPluginPanelId(panel)) });
+    for (const [index, slot] of manualSlots.entries()) {
+      const error = availability.failed[index];
+      if (!error) continue;
+      primary.push({ id: `${PLUGIN_RETRY_PREFIX}${slot.pluginId}:${slot.id}`, label: slot.taskSidePanel?.launcherLabel ?? slot.displayName,
+        description: `${describeError(error, { action: PLUGIN_AVAILABILITY_ACTION }).title} · Select to retry`, searchText: "retry", icon: <AlertCircle /> });
+    }
     if (fileTabsEnabled) {
       primary.push({ id: "files", label: "Files", icon: <FolderOpen />, shortcut: "G F", alreadyOpen: controller.tabs.some((tab) => tab.id === "files") });
     }
@@ -726,11 +770,15 @@ function TaskSidePanelForScope({
       });
     }
     return sections;
-  }, [pluginPanels, browsersQuery.data, conversationAgentId, taskCount, taskLabel, tasksTab?.hasError, controller.tabs, documents, fileTabsEnabled, planDocument, recentFilesQuery.data, recentFilesView.kind, recentFilesQuery.isLoading, subtasksAvailable]);
+  }, [pluginPanels, manualSlots, availability.failed, browsersQuery.data, conversationAgentId, taskCount, taskLabel, tasksTab?.hasError, controller.tabs, documents, fileTabsEnabled, planDocument, recentFilesQuery.data, recentFilesView.kind, recentFilesQuery.isLoading, subtasksAvailable]);
 
   function selectLauncherItem(item: SidePanelLauncherItem) {
     markInteracted();
-    if (item.id.startsWith("browser:")) controller.openTab(taskPanelBrowserTab(item.id.slice(8)));
+    if (item.id.startsWith(PLUGIN_RETRY_PREFIX)) {
+      const index = manualSlots.findIndex(slot => `${PLUGIN_RETRY_PREFIX}${slot.pluginId}:${slot.id}` === item.id);
+      if (index >= 0) void availability.refetch[index]?.();
+    }
+    else if (item.id.startsWith("browser:")) controller.openTab(taskPanelBrowserTab(item.id.slice(8)));
     else if (item.id.startsWith("plugin:")) {
       const panel = pluginPanels.find(panel => taskPluginPanelId(panel) === item.id);
       if (panel) {
@@ -826,8 +874,16 @@ function TaskSidePanelForScope({
     content = null; // Mounted below independently of the selected tab.
   } else if (activeTab.payload.kind === "plugin-panel") {
     const panel = pluginPanels.find(panel => taskPluginPanelId(panel) === activeTab.id);
+    const failedIndex = failedPanelIndex.get(activeTab.id);
     content = panel ? (
-      <PluginSlotMount key={taskPluginPanelId(panel)} slot={panel.slot} context={{ companyId: issue.companyId, projectId: issue.projectId, entityId: panel.entityId, entityType: "agent" }} />
+      <PluginSlotMount key={taskPluginPanelId(panel)} slot={panel.slot} context={{ companyId: issue.companyId, projectId: issue.projectId, entityId: panel.entityId, entityType: panel.entityType ?? "agent" }} />
+    ) : failedIndex !== undefined ? (
+      <QueryErrorState
+        className="m-3"
+        error={availability.failed[failedIndex]}
+        action={PLUGIN_AVAILABILITY_ACTION}
+        onRetry={() => void availability.refetch[failedIndex]?.()}
+      />
     ) : null;
   } else if (activeTab.payload.kind === "properties") {
     content = (
