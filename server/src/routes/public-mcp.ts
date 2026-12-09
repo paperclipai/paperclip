@@ -42,12 +42,11 @@ function authRateLimit(): RequestHandler {
 
 export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnType<typeof createPublicMcpExecutor>, events?: PublicMcpEvents, extension?: PublicMcpToolExtension) {
   const router = Router();
-  const { origin, resource } = oauth.config;
-  const endpoint = new URL(resource).pathname;
+  const endpoint = new URL(oauth.config.resource).pathname;
   const agentConnection = endpoint === DOT_RUNNER_MCP_PATH;
   const oauthPath = agentConnection ? endpoint + "/oauth" : "/mcp/oauth";
   const metadataPath = "/.well-known/oauth-authorization-server" + (agentConnection ? oauthPath : "");
-  const resourceMetadata = origin + "/.well-known/oauth-protected-resource" + endpoint;
+  const resourceMetadata = () => oauth.config.origin + "/.well-known/oauth-protected-resource" + endpoint;
   if (!agentConnection) router.get(["/mcp/setup", "/mcp/setup.md"], async (req, res) => {
     await oauth.assertEnabled();
     const company = z.uuid().optional().safeParse(req.query.company);
@@ -58,8 +57,8 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
     res.setHeader("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
     res.vary("Accept");
     if (req.path.endsWith(".md") || req.accepts(["html", "text/markdown"]) === "text/markdown") {
-      res.type("text/markdown").send(mcpSetupMarkdown(resource, company.data));
-    } else res.type("html").send(renderMcpSetup(resource, company.data));
+      res.type("text/markdown").send(mcpSetupMarkdown(oauth.config.resource, company.data));
+    } else res.type("html").send(renderMcpSetup(oauth.config.resource, company.data));
   });
   router.use([oauthPath, endpoint], (_req, res, next) => {
     res.setHeader("Cache-Control", "no-store");
@@ -70,8 +69,24 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
     await oauth.assertEnabled();
     next();
   });
-  for (const entry of mcpDiscoveryDocuments({ origin, authorizationOrigin: oauth.config.authorizationOrigin ?? origin,
-    profiles: [agentConnection ? "dot-mcp" : "personal-mcp"] })) router.get(entry.path, (_req,res) => res.json(entry.document));
+  const discoveryProfile = agentConnection ? "dot-mcp" : "personal-mcp";
+  let cachedDiscovery: { key: string; entries: ReturnType<typeof mcpDiscoveryDocuments>; byPath: Map<string, Record<string, unknown>> } | null = null;
+  const loadDiscovery = () => {
+    const origin = oauth.config.origin;
+    const authorizationOrigin = oauth.config.authorizationOrigin ?? origin;
+    const key = `${origin}\0${authorizationOrigin}`;
+    if (cachedDiscovery?.key === key) return cachedDiscovery;
+    const entries = mcpDiscoveryDocuments({ origin, authorizationOrigin, profiles: [discoveryProfile] });
+    cachedDiscovery = { key, entries, byPath: new Map(entries.map((entry) => [entry.path, entry.document])) };
+    return cachedDiscovery;
+  };
+  for (const entry of loadDiscovery().entries) {
+    router.get(entry.path, (_req, res) => {
+      const document = loadDiscovery().byPath.get(entry.path);
+      if (!document) { res.status(404).end(); return; }
+      res.json(document);
+    });
+  }
   router.use(oauthPath, authRateLimit(), express.urlencoded({ extended: false, limit: "16kb" }));
   router.post(oauthPath + "/register", async (req, res) => res.status(201).json(await oauth.register(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown")));
   router.post(oauthPath + "/device_authorization", async (req, res) => res.json(await oauth.deviceAuthorize(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown",verifyMcpDeviceMintContext(req,oauth.config.resource))));
@@ -82,12 +97,12 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
     await oauth.revokeToken(req.body.token, req.body.client_id); res.status(200).end();
   });
   router.all(endpoint, async (req, res) => {
-    if (req.headers.origin && req.headers.origin !== origin) { res.status(403).json({ error: "Invalid origin" }); return; }
+    if (req.headers.origin && req.headers.origin !== oauth.config.origin) { res.status(403).json({ error: "Invalid origin" }); return; }
     const token = /^Bearer (\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
     let principal;
     try { if (!token) throw new Error(); principal = await oauth.authenticate(token); }
     catch {
-      res.setHeader("WWW-Authenticate", `Bearer resource_metadata="${resourceMetadata}", scope="${agentConnection ? DOT_RUNNER_MCP_SCOPES.join(" ") : "paperclip:read paperclip:write paperclip:configure"}", error="invalid_token"`);
+      res.setHeader("WWW-Authenticate", `Bearer resource_metadata="${resourceMetadata()}", scope="${agentConnection ? DOT_RUNNER_MCP_SCOPES.join(" ") : "paperclip:read paperclip:write paperclip:configure"}", error="invalid_token"`);
       res.status(401).json({ error: "invalid_token" }); return;
     }
     if (req.method !== "POST") { res.setHeader("Allow", "POST"); res.status(405).end(); return; }
@@ -199,7 +214,12 @@ export function publicMcpManagementRoutes(oauth: PublicMcpOAuth, agentOAuth?: Pu
     next();
   };
   const sameOrigin: RequestHandler = (req, _res, next) => {
-    const origin = req.headers.origin ?? (req.headers.referer ? new URL(req.headers.referer).origin : "");
+    let origin = "";
+    if (typeof req.headers.origin === "string") {
+      origin = req.headers.origin;
+    } else if (typeof req.headers.referer === "string") {
+      try { origin = new URL(req.headers.referer).origin; } catch { origin = ""; }
+    }
     if (origin !== oauth.config.origin && origin !== oauth.config.authorizationOrigin) throw new McpOAuthError("access_denied", "Connection changes require the Paperclip browser origin.", 403);
     next();
   };

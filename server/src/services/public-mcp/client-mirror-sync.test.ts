@@ -8,8 +8,24 @@ import { prepareMcpClientMutation } from "./client-mirror-mutations.js";
 import { startMcpClientMirrorSync } from "./client-mirror-sync.js";
 import { readIdleMcpClientMirror } from "./idle-client-mirror.js";
 
-const managed = vi.hoisted(() => ({ value: null as { stackId: string; canonicalOrigin: string } | null }));
-vi.mock("../cloud-runtime-identity.js", () => ({ getCloudRuntimeIdentity: () => managed.value }));
+const managed = vi.hoisted(() => {
+  const listeners = new Set<(identity: { stackId: string; canonicalOrigin: string }) => void>();
+  return {
+    value: null as { stackId: string; canonicalOrigin: string } | null,
+    listeners,
+    emit(identity: { stackId: string; canonicalOrigin: string }) {
+      managed.value = identity;
+      for (const listener of listeners) listener({ ...identity });
+    },
+  };
+});
+vi.mock("../cloud-runtime-identity.js", () => ({
+  getCloudRuntimeIdentity: () => managed.value,
+  onCloudRuntimeIdentityChange: (listener: (identity: { stackId: string; canonicalOrigin: string }) => void) => {
+    managed.listeners.add(listener);
+    return () => { managed.listeners.delete(listener); };
+  },
+}));
 vi.mock("../paperclip-cloud-connector.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../paperclip-cloud-connector.js")>();
   return { ...actual, paperclipCloudConnectorConfigFromEnv: () => undefined, createPaperclipCloudConnector: vi.fn() };
@@ -404,5 +420,40 @@ describe("MCP client mirror sync backoff and recovery", () => {
     expect(harness.getRow()?.receipt?.revision).toBe(1);
     expect(coordinator.nextWakeAt()).toBeNull();
     await coordinator.stop();
+  });
+
+  it("wakes and publishes with the live origin after a warm-pool claim without manual wake when warm standby is off", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const harness = createMirrorHarness();
+    let liveOrigin = "https://pool-0a1b2c.example.test";
+    managed.value = null;
+    const publishedOrigins: string[] = [];
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: harness.db,
+      canRun: () => true,
+      onError: () => {},
+    });
+    const { worker } = startMcpClientMirrorSync(harness.db, coordinator, () => liveOrigin, {
+      instanceId,
+      publish: async request => {
+        if (request.operation === "begin") publishedOrigins.push(request.origin);
+        return completeMirrorPublish(request);
+      },
+    });
+    await worker.ready;
+    expect(publishedOrigins).toEqual([]);
+    expect(coordinator.nextWakeAt()).toBeNull();
+    expect(managed.listeners.size).toBe(1);
+
+    liveOrigin = origin;
+    managed.emit({ stackId, canonicalOrigin: origin });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(publishedOrigins).toEqual([origin]);
+    expect(harness.getRow()?.receipt?.origin).toBe(origin);
+    expect(coordinator.nextWakeAt()).toBeNull();
+
+    await coordinator.stop();
+    expect(managed.listeners.size).toBe(0);
   });
 });
