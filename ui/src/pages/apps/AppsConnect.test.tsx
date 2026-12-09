@@ -147,3 +147,20 @@ describe("AppsConnect Antigravity routing and branding", () => {
     expect(primarySignIn!.disabled).toBe(false);
   });
 });
+
+describe("AppsConnect QwenCloud preset", () => {
+  it("prefills the QwenCloud international base URL for source=qwencloud", async () => {
+    mocks.searchParams = new URLSearchParams({ source: "qwencloud" });
+    renderAppsConnect();
+
+    await vi.waitFor(() => {
+      const inputs = Array.from(host.querySelectorAll("input")) as HTMLInputElement[];
+      expect(
+        inputs.some(
+          (input) =>
+            input.value === "https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1",
+        ),
+      ).toBe(true);
+    });
+  });
+});
