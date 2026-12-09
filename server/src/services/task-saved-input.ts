@@ -23,7 +23,7 @@ export function hasSavedRunInput(issueId: SQL<string>) {
   const refs = sql`${jsonArray(sql`${run.contextSnapshot}->'wakeCommentIds'`)}
     || coalesce(${acceptedFirstTurnCommentIdsSql(run)}, '[]'::jsonb)
     || jsonb_build_array(${run.contextSnapshot}->>'commentId', ${run.contextSnapshot}->>'wakeCommentId')`;
-  return sql<boolean>`case when ${run.status} in ('failed', 'cancelled', 'interrupted', 'timed_out')
+  return sql<boolean>`case when ${run.status} in ('failed', 'cancelled', 'interrupted', 'timed_out', 'scheduled_retry')
     then ${persistedUserInput(issueId, run.companyId, refs)}
     else false end`;
 }
