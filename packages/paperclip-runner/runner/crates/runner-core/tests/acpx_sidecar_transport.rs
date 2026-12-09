@@ -826,7 +826,7 @@ fn host_credential_file_reaches_only_file_credential_sidecars() {
     }
     if !matches!(agent.as_str(), "codex" | "grok") {
         let error = started.err().expect("other agents fail closed");
-        assert!(error.to_string().contains("Codex or Grok ACPX"), "{error}");
+        assert!(error.to_string().contains("supported ACPX"), "{error}");
         return;
     }
     let mut transport = started.unwrap();

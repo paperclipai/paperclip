@@ -3,6 +3,11 @@ import request from "supertest";
 import { isAcknowledgedNativeStop } from "../services/acknowledged-native-stop.js";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("../services/claude-code-version-failure.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/claude-code-version-failure.js")>(),
+  readTaskClaudeCodeRetryBlock: vi.fn(async () => undefined),
+}));
+
 vi.mock("../services/activity-log.js", () => ({
   logActivity: vi.fn(async () => undefined),
   publishActivity: vi.fn(),

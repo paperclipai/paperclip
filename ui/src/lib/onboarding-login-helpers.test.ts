@@ -52,7 +52,23 @@ describe("API key helpers", () => {
     expect(detectMismatchedApiKeyProvider("sk-or-v1-abcdef123456", "claude_local")).toBeNull();
   });
 
-  it("returns provider API key help URLs for OpenAI, Anthropic, and Gemini", () => {
+  it("detects xAI keys pasted into other sources and other keys pasted into Grok", () => {
+    const grok = { targetAdapterType: "grok_local", detectedLabel: "xAI" };
+    expect(detectMismatchedApiKeyProvider("xai-abcdef1234567890", "claude_local")).toEqual(grok);
+    expect(detectMismatchedApiKeyProvider("xai-abcdef1234567890", "codex_local")).toEqual(grok);
+    expect(detectMismatchedApiKeyProvider("xai-abcdef1234567890", "grok_local")).toBeNull();
+    expect(detectMismatchedApiKeyProvider("sk-ant-api03-abcdef1234", "grok_local")).toEqual({
+      targetAdapterType: "claude_local",
+      detectedLabel: "Anthropic",
+    });
+    expect(detectMismatchedApiKeyProvider("sk-proj-abcdef123456", "grok_local")).toEqual({
+      targetAdapterType: "codex_local",
+      detectedLabel: "OpenAI",
+    });
+  });
+
+  it("returns provider API key help URLs for OpenAI, Anthropic, xAI, and Gemini", () => {
+    expect(providerApiKeysHelp("grok_local")?.url).toBe("https://console.x.ai");
     expect(providerApiKeysHelp("codex_local")?.url).toBe("https://platform.openai.com/api-keys");
     expect(providerApiKeysHelp("claude_local")?.url).toBe("https://console.anthropic.com/settings/keys");
     expect(providerApiKeysHelp("gemini_local")?.url).toBe("https://aistudio.google.com/apikey");

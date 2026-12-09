@@ -22,6 +22,7 @@ import {
   issueRelations,
   issues,
   issueThreadInteractions,
+  primeDatabaseWorkTransactionId,
   projects,
 } from "@paperclipai/db";
 import {
@@ -56,6 +57,7 @@ import {
   updateChannel,
 } from "../services/headless-channel-admin.js";
 import {
+  createActivityDetailsRedactor,
   logActivity,
   publishActivity,
   type ActivityPublication,
@@ -88,13 +90,18 @@ import {
   getLatestCompanyEventCursor,
   loadHeadlessIssueView,
   loadHeadlessIssueViews,
+  mintTimeOrderedUuid,
   publishCommittedBoardEvent,
   resolveHeadlessActor,
   resolveHeadlessIssueReadCondition,
   resolveIssueByIdOrIdentifier,
+  resolveIssueCommentTarget,
   resolveProjectReference,
   serializeCommentView,
+  touchChannelsLastActivity,
 } from "../services/headless-common.js";
+import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
+import { emitChatStartedIfFirstOwnerTurn } from "../services/product-telemetry.js";
 import {
   createBatchIssuesPlan,
   mutateIssueKvLabels,
@@ -562,9 +569,9 @@ export function headlessChannelsSchemasRoutes(
       const hasProfileHeader = Boolean(req.header("x-paperclip-actor-profile"));
       const isExplicitHeadless = hasHeadlessBody || hasProfileHeader;
 
-      let targetIssue: typeof issues.$inferSelect;
+      let targetIssue: Awaited<ReturnType<typeof resolveIssueCommentTarget>>;
       try {
-        targetIssue = await resolveIssueByIdOrIdentifier(
+        targetIssue = await resolveIssueCommentTarget(
           db,
           req.params.id as string,
         );
@@ -633,11 +640,14 @@ export function headlessChannelsSchemasRoutes(
           data: schemaInput.data as Record<string, unknown>,
         });
       }
-      const validatedBlocks = await validateSchemaBlocks(
-        db,
-        targetIssue.companyId,
-        combinedBlocks,
-      );
+      const validatedBlocks =
+        combinedBlocks.length > 0
+          ? await validateSchemaBlocks(
+              db,
+              targetIssue.companyId,
+              combinedBlocks,
+            )
+          : [];
 
       let bodyText =
         typeof b.body === "string" && b.body.length > 0
@@ -671,15 +681,40 @@ export function headlessChannelsSchemasRoutes(
       const authorUserId = actor.agentId ? null : (actor.userId ?? "local-board");
       const identifier = targetIssue.identifier ?? targetIssue.id;
 
+      const needsSerializedThreadCheck =
+        Boolean(clientRequestId) || afterCursor !== undefined;
+
+      if (!needsSerializedThreadCheck) {
+        const coalesced = await executeCoalescedHeadlessComment(
+          db,
+          targetIssue.companyId,
+          {
+            actor,
+            targetIssue,
+            channelPath,
+            authorUserId,
+            bodyText,
+            mergedKvLabels,
+            validatedBlocks,
+            internal: Boolean(b.internal),
+          },
+        );
+        res.status(coalesced.created ? 201 : 200).json(coalesced.comment);
+        return;
+      }
+
+      const activityRedactor = await createActivityDetailsRedactor(db);
       const publications: ActivityPublication[] = [];
       let committedEvent: BoardEventView | null = null;
 
       const txResult = await db.transaction(async (tx) => {
-        await tx
-          .select({ id: issues.id })
-          .from(issues)
-          .where(eq(issues.id, targetIssue.id))
-          .for("update");
+        if (needsSerializedThreadCheck) {
+          await tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(eq(issues.id, targetIssue.id))
+            .for("update");
+        }
 
         if (clientRequestId) {
           const [existing] = await tx
@@ -740,6 +775,7 @@ export function headlessChannelsSchemasRoutes(
         const [inserted] = await tx
           .insert(issueComments)
           .values({
+            id: mintTimeOrderedUuid(now.getTime()),
             companyId: targetIssue.companyId,
             issueId: targetIssue.id,
             authorAgentId: actor.agentId,
@@ -754,19 +790,39 @@ export function headlessChannelsSchemasRoutes(
             createdAt: now,
             updatedAt: now,
           })
-          .returning();
+          .returning({
+            id: issueComments.id,
+            issueId: issueComments.issueId,
+            body: issueComments.body,
+            authorType: issueComments.authorType,
+            authorUserId: issueComments.authorUserId,
+            authorAgentId: issueComments.authorAgentId,
+            actorProfile: issueComments.actorProfile,
+            kvLabels: issueComments.kvLabels,
+            schemaBlocks: issueComments.schemaBlocks,
+            noSync: issueComments.noSync,
+            createdAt: issueComments.createdAt,
+            xid: sql<string>`pg_current_xact_id()::text`,
+          });
+
+        if (inserted?.xid) {
+          primeDatabaseWorkTransactionId(tx, inserted.xid);
+        }
 
         await tx
           .update(issues)
           .set({ updatedAt: now })
           .where(eq(issues.id, targetIssue.id));
 
-        if (targetIssue.channelId) {
-          await tx
-            .update(channels)
-            .set({ lastActivityAt: now, updatedAt: now })
-            .where(eq(channels.id, targetIssue.channelId));
+        if (inserted && !actor.agentId) {
+          await emitChatStartedIfFirstOwnerTurn(tx as unknown as Db, {
+            issueId: targetIssue.id,
+            actor: { userId: authorUserId },
+            commentIds: [inserted.id],
+          });
         }
+
+        await touchChannelsLastActivity(tx, [targetIssue.channelId], now);
 
         await logActivity(
           tx as unknown as Db,
@@ -787,9 +843,12 @@ export function headlessChannelsSchemasRoutes(
               commentId: inserted!.id,
               identifier,
               internal: Boolean(b.internal),
+              source: "headless",
+              ...(actor.actorProfile ? { actorProfile: actor.actorProfile } : {}),
             },
           },
           publications,
+          { redactor: activityRedactor },
         );
 
         committedEvent = await appendBoardEvent(tx, {
@@ -853,9 +912,9 @@ export function headlessChannelsSchemasRoutes(
         return;
       }
 
-      let targetIssue: typeof issues.$inferSelect;
+      let targetIssue: Awaited<ReturnType<typeof resolveIssueCommentTarget>>;
       try {
-        targetIssue = await resolveIssueByIdOrIdentifier(
+        targetIssue = await resolveIssueCommentTarget(
           db,
           req.params.id as string,
         );
@@ -1524,9 +1583,9 @@ export function headlessChannelsSchemasRoutes(
       const isBrowserRequest =
         Boolean(req.header("referer")) || Boolean(req.header("sec-fetch-mode"));
 
-      let targetIssue: typeof issues.$inferSelect;
+      let targetIssue: Awaited<ReturnType<typeof resolveIssueCommentTarget>>;
       try {
-        targetIssue = await resolveIssueByIdOrIdentifier(
+        targetIssue = await resolveIssueCommentTarget(
           db,
           req.params.id as string,
         );

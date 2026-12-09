@@ -44,7 +44,7 @@ import {
   cancelSchedule,
   confirmOnIssue,
   createSchedule,
-  eventMatchesFiltersAndAccess,
+  filterBoardEventsBatchForSubscriber,
   getCurrentCompanyMaxEventSeq,
   listSchedules,
   parseBoardEventFilters,
@@ -662,48 +662,57 @@ export function headlessQueuesEventsRoutes(
     let replaying = true;
     let lastSentSeq = parsedFilters.afterSeq;
     const buffered: BoardEventView[] = [];
-    const issueLabelCache = new Map<
-      string,
-      { kvLabels: Record<string, string>; tagLabels: string[] }
-    >();
+    const pendingLiveEvents: BoardEventView[] = [];
+    let drainingLive = false;
+    const drainLiveEvents = async () => {
+      if (drainingLive || closed) return;
+      drainingLive = true;
+      try {
+        while (!closed && pendingLiveEvents.length > 0) {
+          const rawBatch = pendingLiveEvents.splice(0, 256);
+          const unseenBatch = rawBatch.filter((ev) => ev.seq > lastSentSeq);
+          if (unseenBatch.length === 0) continue;
 
-    // Serialize live filter checks and writes so SSE frames preserve order.
-    let writeChain = Promise.resolve();
+          const matched = await filterBoardEventsBatchForSubscriber(
+            db,
+            companyId,
+            actor,
+            unseenBatch,
+            parsedFilters,
+            req.actor,
+            undefined,
+            pendingLiveEvents,
+          );
+          if (closed) break;
 
-    const deliverEvent = async (ev: BoardEventView) => {
-      if (ev.type === "labels.changed" && ev.issueId) {
-        issueLabelCache.delete(ev.issueId);
+          const frames: string[] = [];
+          for (const ev of matched) {
+            if (ev.seq <= lastSentSeq) continue;
+            lastSentSeq = ev.seq;
+            frames.push(formatSseFrame(ev));
+          }
+          if (frames.length > 0 && !closed) {
+            res.write(frames.join(""));
+          }
+        }
+      } catch (err) {
+        void err;
+      } finally {
+        drainingLive = false;
+        if (!closed && pendingLiveEvents.length > 0) {
+          void drainLiveEvents();
+        }
       }
-      if (closed || ev.seq <= lastSentSeq) return;
-      // Evaluate channel access fresh on live events so revoked channel membership applies immediately.
-      const matches = await eventMatchesFiltersAndAccess(
-        db,
-        companyId,
-        actor,
-        ev,
-        parsedFilters,
-        undefined,
-        issueLabelCache,
-        undefined,
-        req.actor,
-      );
-      if (closed || !matches || ev.seq <= lastSentSeq) return;
-      lastSentSeq = ev.seq;
-      res.write(formatSseFrame(ev));
     };
 
     const unsubscribe = subscribeCompanyBoardEvents(companyId, (ev) => {
       if (closed) return;
-      if (ev.type === "labels.changed" && ev.issueId) {
-        issueLabelCache.delete(ev.issueId);
-      }
       if (replaying) {
         buffered.push(ev);
         return;
       }
-      writeChain = writeChain
-        .then(() => deliverEvent(ev))
-        .catch(() => {});
+      pendingLiveEvents.push(ev);
+      void drainLiveEvents();
     });
 
     const keepaliveTimer = setInterval(() => {
@@ -753,13 +762,14 @@ export function headlessQueuesEventsRoutes(
         parsedFilters.afterSeq = maxSeq;
         lastSentSeq = maxSeq;
       }
-      replaying = false;
-
       if (!closed && buffered.length > 0) {
         buffered.sort((a, b) => a.seq - b.seq);
-        for (const ev of buffered) {
-          await deliverEvent(ev);
-        }
+        pendingLiveEvents.push(...buffered);
+      }
+      replaying = false;
+
+      if (!closed && pendingLiveEvents.length > 0) {
+        await drainLiveEvents();
       }
     } catch {
       cleanup();

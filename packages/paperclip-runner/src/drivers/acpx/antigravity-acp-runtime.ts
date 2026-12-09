@@ -201,6 +201,9 @@ export async function openAntigravityAcpRuntime(
   if (options.profile.agent !== "antigravity") {
     throw new Error("The Antigravity ACP runtime serves only the Antigravity profile");
   }
+  if (options.mode !== undefined) {
+    throw new Error("The Antigravity ACP runtime serves only ordinary turns without a provider mode");
+  }
   options.signal?.throwIfAborted();
   const requestTimeoutMs = dependencies.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const readbackTimeoutMs = dependencies.readbackTimeoutMs ?? DEFAULT_READBACK_TIMEOUT_MS;
@@ -318,7 +321,7 @@ export async function openAntigravityAcpRuntime(
       ? { antigravity: { systemPrompt: { append: options.systemInstructions } } }
       : undefined;
     let opened: Json;
-    if (options.restoringSession === true) {
+    if (options.resumeIdentity !== undefined) {
       const saved = await readSavedSession(options.stateDirectory);
       if (!saved || saved.cwd !== options.cwd || saved.readOnly !== (options.readOnly === true)) {
         throw new AntigravitySavedStateIncompatibleError("the saved Antigravity conversation is missing or changed scope");
@@ -559,7 +562,6 @@ export async function openAntigravityAcpRuntime(
   return {
     async identity(): Promise<AcpxRuntimePortIdentity> {
       return {
-        mode: "persistent",
         acpxRecordId: `antigravity-cli:${options.providerSessionKey}`,
         backendSessionId: sessionId,
         agentSessionId: sessionId,

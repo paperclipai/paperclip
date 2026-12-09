@@ -314,6 +314,7 @@ import {
   verifyToolArgumentsSignature,
 } from "./tool-content-guards.js";
 import { extendApprovedExecutionWaitDeadline } from "./approved-execution-wait.js";
+import { agentGrantPreference, agentGrantScope } from "./tool-access/connections/agent-grant.js";
 
 const DEFAULT_SESSION_TTL_MS = 15 * 60 * 1000;
 const MAX_SESSION_TTL_MS = 60 * 60 * 1000;
@@ -1712,11 +1713,31 @@ export function createToolGatewayService(
     await connectionManagementService(database).authorize(actor, "connections:gateway", resource, { mutation: false });
     await connectionManagementService(database).authorize(actor, "connections:test", resource, { mutation: false });
   }
+  const INVALID_CONTEXT_DENIAL_CODES = new Set([
+    "deny_missing_agent",
+    "deny_run_context_mismatch",
+    "deny_company_boundary",
+    "deny_missing_tool",
+  ]);
+
   async function recordToolInvocation(
     input: ToolAccessDecisionInput,
     decision: ToolAccessDecision,
     recordOptions?: { claimIdempotencyKey?: boolean },
   ) {
+    if (!decision.allowed && INVALID_CONTEXT_DENIAL_CODES.has(decision.reasonCode)) {
+      await policyService.writeAudit(input, decision);
+      throw new ToolGatewayHttpError(
+        policyErrorStatus(decision),
+        decision.explanation,
+        decision.reasonCode,
+        {
+          tool: input.request.toolName,
+          decision: decision.decision,
+          matchedPolicyIds: decision.matchedPolicyIds,
+        },
+      );
+    }
     try {
       return await policyService.recordInvocation(input, decision, recordOptions);
     } catch (error) {
@@ -2423,7 +2444,7 @@ export function createToolGatewayService(
           "run_context_mismatch",
         );
       }
-      if (projectId && issue.projectId && projectId !== issue.projectId) {
+      if (projectId && projectId !== issue.projectId) {
         throw new ToolGatewayHttpError(
           403,
           "Project context does not match issue context",
@@ -5592,10 +5613,11 @@ export function createToolGatewayService(
             eq(connectionGrants.companyId, connection.companyId),
             eq(connectionGrants.connectionId, connection.id),
             eq(connectionGrants.kind, "agent"),
-            eq(connectionGrants.subjectAgentId, session.agentId),
+            agentGrantScope(db, session.agentId),
             eq(connectionGrants.status, "active"),
           ),
         )
+        .orderBy(...agentGrantPreference(session.agentId))
         .limit(1);
       if (!agentGrant) {
         throw new ToolGatewayHttpError(
@@ -14222,15 +14244,30 @@ export function createToolGatewayService(
             },
           );
         }
-        await db
+        const [started] = await db
           .update(toolInvocations)
           .set({
             status: "executing",
             ...(retryingGitHubPublication || retryingMcpTask ? { errorCode: null, errorMessage: null, completedAt: null } : {}),
+            executionRunId: session.runId ?? null,
             startedAt: new Date(),
             updatedAt: new Date(),
           })
-          .where(eq(toolInvocations.id, invocationId));
+          .where(and(
+            eq(toolInvocations.id, invocationId),
+            recorded.replayed
+              ? sql`coalesce(${toolInvocations.resultSummary}->>'contentDeletedAt', ${toolInvocations.argumentsSummary}->>'contentDeletedAt') is null`
+              : undefined,
+          ))
+          .returning({ id: toolInvocations.id });
+        if (!started) {
+          throw new ToolGatewayHttpError(
+            409,
+            "The saved data of this call was deleted, so it cannot continue. Call the tool again with a new idempotency key to start over.",
+            "tool_call_content_deleted",
+            { invocationId, tool: tool.name },
+          );
+        }
       }
 
       await writeAudit({

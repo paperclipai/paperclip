@@ -1,9 +1,12 @@
+import { execFileSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { loadShardDurations, partitionGeneralServerSuites } from "./general-server-shard.mjs";
+import { selectionEligibility } from "./ci/selection-eligibility.mjs";
+import { productInputs } from "../.github/scripts/ci-inputs.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "..");
@@ -130,6 +133,22 @@ export function selectE2eShard(files, shardIndex, shardCount, durations = {}, op
   return partitionE2eShards(files, shardCount, durations, options)[shardIndex].files;
 }
 
+const unrelatedOnboardingInputs = new Set([
+  "ui/src/pages/Costs.tsx",
+  "ui/src/pages/Approvals.tsx",
+]);
+
+export function selectE2eSpecsForPlan(files, serializedPlan, head) {
+  try {
+    const plan = JSON.parse(serializedPlan);
+    if (!/^[a-f0-9]{40}$/.test(head ?? "") || plan?.diff?.head !== head
+      || selectionEligibility(plan, REPO_ROOT)) return files;
+    const unrelated = productInputs(plan.changed).every(file =>
+      unrelatedOnboardingInputs.has(file) || /\.test\.[cm]?[jt]sx?$/.test(file));
+    return unrelated ? files.filter(file => file !== "tests/e2e/release-onboarding.spec.ts") : files;
+  } catch { return files; }
+}
+
 function parseArgs(argv) {
   const args = { shardIndex: 0, shardCount: 1, parallelSpeedup: null, serialSlowdown: null };
   for (let index = 0; index < argv.length; index += 1) {
@@ -164,7 +183,13 @@ function main(argv) {
         ? envSlowdown
         : resolveSerialSlowdown();
 
-  const specs = listE2eSpecs();
+  let head;
+  try {
+    if (process.env.CI_PLAN) head = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch {}
+  const specs = selectE2eSpecsForPlan(listE2eSpecs(), process.env.CI_PLAN, head);
   const durations = loadShardDurations(DURATIONS_MANIFEST);
   process.stdout.write(
     `${selectE2eShard(specs, shardIndex, shardCount, durations, {

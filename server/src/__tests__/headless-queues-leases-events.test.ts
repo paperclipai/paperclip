@@ -15,6 +15,7 @@ import {
   agents,
   authUsers,
   boardEvents,
+  channelAccessMembers,
   channels,
   companies,
   companyMemberships,
@@ -28,6 +29,7 @@ import {
   issueThreadInteractions,
   issueTreeHolds,
   issueWorkProducts,
+  labels,
   projectAccessMembers,
   projects,
   reconcileDatabaseWork,
@@ -45,6 +47,7 @@ import {
 import { parseSseEventStream } from "@paperclipai/shared/sdk/sse";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
+import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
@@ -55,6 +58,7 @@ import {
 import { createScheduledBoardPostsWorker } from "../services/headless-events-schedules-interactions.js";
 import { createClaimLeaseExpiryWorker } from "../services/headless-task-queue.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { issueService } from "../services/issues.js";
 import { recoveryService } from "../services/recovery/service.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -93,6 +97,7 @@ function createTestServer(db: Db) {
     }
     next();
   });
+  app.use("/api", headlessChannelsSchemasRoutes(db));
   app.use("/api", headlessQueuesEventsRoutes(db));
   app.use(errorHandler);
   return createServer(app);
@@ -1561,5 +1566,525 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
     expect(wokenClaimRes.status).toBe(200);
     const wokenClaim = (await wokenClaimRes.json()) as TaskClaimView;
     expect(wokenClaim.issue.id).toBe(poolDep.id);
+  });
+
+  it("11. drains live SSE bursts in strict seq order with payload.labels filtering and immediate private-channel revocation", async () => {
+    const { company, channel: openCh, agent } = await seedCompanyAndChannel("sse-burst");
+    const [privCh] = await db
+      .insert(channels)
+      .values({
+        companyId: company.id,
+        path: "sec/live",
+        visibility: "private",
+        createdByUserId: "owner-user",
+      })
+      .returning();
+    await db.insert(channelAccessMembers).values({
+      companyId: company.id,
+      channelId: privCh!.id,
+      subjectType: "agent",
+      subjectId: agent.id,
+    });
+
+    const openIssue = await seedTask(company.id, company.issuePrefix, {
+      title: "Open burst thread",
+      channelId: openCh.id,
+    });
+    const [privIssue] = await db
+      .insert(issues)
+      .values({
+        companyId: company.id,
+        channelId: privCh!.id,
+        visibility: "private",
+        title: "Private burst thread",
+        status: "backlog",
+        scope: "channel",
+        issueNumber: ++issueSeq + 5000,
+        identifier: `${company.issuePrefix}-${issueSeq + 5000}`,
+        createdByUserId: "owner-user",
+      })
+      .returning();
+    await db
+      .update(issues)
+      .set({ privacyRootIssueId: privIssue!.id })
+      .where(eq(issues.id, privIssue!.id));
+
+    const ac = new AbortController();
+    const res = await fetch(
+      `${baseUrl}/api/companies/${company.id}/events/stream?label=env%3Dprod`,
+      {
+        headers: {
+          "x-test-actor-type": "agent",
+          "x-test-agent-id": agent.id,
+          "x-test-company-id": company.id,
+        },
+        signal: ac.signal,
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(res.body).not.toBeNull();
+
+    const received: BoardEventView[] = [];
+    const readerDone = (async () => {
+      for await (const ev of parseSseEventStream(res.body!, ac.signal)) {
+        received.push(ev);
+      }
+    })().catch(() => {});
+
+    try {
+      await new Promise((r) => setTimeout(r, 50));
+
+      const expectedSeqs: number[] = [];
+      for (let i = 0; i < 25; i += 1) {
+        const matchEv = await appendBoardEvent(db, {
+          companyId: company.id,
+          type: "thread.posted",
+          channelId: openCh.id,
+          channelPath: openCh.path,
+          issueId: openIssue.id,
+          identifier: openIssue.identifier,
+          actor: {
+            principalType: "user",
+            userId: "owner-user",
+            agentId: null,
+            agentName: null,
+            actorProfile: "burst-bot",
+          },
+          payload: { title: `Burst #${i}`, labels: { env: "prod", idx: String(i) } },
+        });
+        expectedSeqs.push(matchEv.seq);
+        publishCommittedBoardEvent(matchEv);
+
+        if (i < 10) {
+          const skipEv = await appendBoardEvent(db, {
+            companyId: company.id,
+            type: "thread.posted",
+            channelId: openCh.id,
+            channelPath: openCh.path,
+            issueId: openIssue.id,
+            identifier: openIssue.identifier,
+            actor: {
+              principalType: "user",
+              userId: "owner-user",
+              agentId: null,
+              agentName: null,
+              actorProfile: "burst-bot",
+            },
+            payload: { title: `Skip #${i}`, labels: { env: "staging" } },
+          });
+          publishCommittedBoardEvent(skipEv);
+        }
+      }
+
+      const allowedPrivEv = await appendBoardEvent(db, {
+        companyId: company.id,
+        type: "thread.posted",
+        channelId: privCh!.id,
+        channelPath: privCh!.path,
+        issueId: privIssue!.id,
+        identifier: privIssue!.identifier,
+        actor: {
+          principalType: "user",
+          userId: "owner-user",
+          agentId: null,
+          agentName: null,
+          actorProfile: "owner",
+        },
+        payload: { title: "Before revocation", labels: { env: "prod" } },
+      });
+      expectedSeqs.push(allowedPrivEv.seq);
+      publishCommittedBoardEvent(allowedPrivEv);
+
+      await vi.waitFor(() => {
+        expect(received.map((e) => e.seq)).toEqual(expectedSeqs);
+      });
+
+      await db
+        .delete(channelAccessMembers)
+        .where(
+          and(
+            eq(channelAccessMembers.channelId, privCh!.id),
+            eq(channelAccessMembers.subjectId, agent.id),
+          ),
+        );
+
+      const revokedPrivEv = await appendBoardEvent(db, {
+        companyId: company.id,
+        type: "thread.posted",
+        channelId: privCh!.id,
+        channelPath: privCh!.path,
+        issueId: privIssue!.id,
+        identifier: privIssue!.identifier,
+        actor: {
+          principalType: "user",
+          userId: "owner-user",
+          agentId: null,
+          agentName: null,
+          actorProfile: "owner",
+        },
+        payload: { title: "After revocation", labels: { env: "prod" } },
+      });
+      publishCommittedBoardEvent(revokedPrivEv);
+
+      const sentinelEv = await appendBoardEvent(db, {
+        companyId: company.id,
+        type: "thread.posted",
+        channelId: openCh.id,
+        channelPath: openCh.path,
+        issueId: openIssue.id,
+        identifier: openIssue.identifier,
+        actor: {
+          principalType: "user",
+          userId: "owner-user",
+          agentId: null,
+          agentName: null,
+          actorProfile: "burst-bot",
+        },
+        payload: { title: "Sentinel after revocation", labels: { env: "prod" } },
+      });
+      expectedSeqs.push(sentinelEv.seq);
+      publishCommittedBoardEvent(sentinelEv);
+
+      await vi.waitFor(() => {
+        expect(received.map((e) => e.seq)).toEqual(expectedSeqs);
+      });
+    } finally {
+      ac.abort();
+      await readerDone;
+    }
+
+    const [urgentLabelRow] = await db
+      .insert(labels)
+      .values({
+        companyId: company.id,
+        name: "urgent",
+        color: "#ef4444",
+      })
+      .returning();
+
+    const [maxBeforeRealBurst] = await db
+      .select({ maxSeq: sql<number>`coalesce(max(${boardEvents.seq}), 0)::int` })
+      .from(boardEvents)
+      .where(eq(boardEvents.companyId, company.id));
+    const afterBeforeRealBurst = `evt_${maxBeforeRealBurst?.maxSeq ?? 0}`;
+
+    const claimOnlyAc = new AbortController();
+    const claimOnlyRes = await fetch(
+      `${baseUrl}/api/companies/${company.id}/events/stream?event=task.claimed&label=urgent`,
+      {
+        headers: {
+          "x-test-actor-type": "agent",
+          "x-test-agent-id": agent.id,
+          "x-test-company-id": company.id,
+        },
+        signal: claimOnlyAc.signal,
+      },
+    );
+    expect(claimOnlyRes.status).toBe(200);
+    const claimOnlyReceived: BoardEventView[] = [];
+    const claimOnlyDone = (async () => {
+      for await (const ev of parseSseEventStream(claimOnlyRes.body!, claimOnlyAc.signal)) {
+        claimOnlyReceived.push(ev);
+      }
+    })().catch(() => {});
+
+    const existsAc = new AbortController();
+    const existsRes = await fetch(
+      `${baseUrl}/api/companies/${company.id}/events/stream?label=urgent`,
+      {
+        headers: {
+          "x-test-actor-type": "agent",
+          "x-test-agent-id": agent.id,
+          "x-test-company-id": company.id,
+        },
+        signal: existsAc.signal,
+      },
+    );
+    expect(existsRes.status).toBe(200);
+    const existsReceived: BoardEventView[] = [];
+    const existsReaderDone = (async () => {
+      for await (const ev of parseSseEventStream(existsRes.body!, existsAc.signal)) {
+        existsReceived.push(ev);
+      }
+    })().catch(() => {});
+
+    try {
+      await new Promise((r) => setTimeout(r, 50));
+
+      const untaggedCreateRes = await fetch(
+        `${baseUrl}/api/companies/${company.id}/channels/posts`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            channel: "burst/open/real-1",
+            status: "todo",
+            title: "Initially untagged task",
+          }),
+        },
+      );
+      expect(untaggedCreateRes.status).toBe(201);
+      const untaggedTask = (await untaggedCreateRes.json()) as HeadlessIssueView;
+
+      await issueService(db).update(untaggedTask.id, {
+        labelIds: [urgentLabelRow!.id],
+      });
+
+      const untaggedClaimRes = await fetch(
+        `${baseUrl}/api/companies/${company.id}/tasks/claim`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-test-actor-type": "agent",
+            "x-test-agent-id": agent.id,
+            "x-test-company-id": company.id,
+          },
+          body: JSON.stringify({ channel: "burst/open/real-1" }),
+        },
+      );
+      expect(untaggedClaimRes.status).toBe(200);
+      const untaggedClaim = (await untaggedClaimRes.json()) as TaskClaimView;
+      expect(untaggedClaim.issue.id).toBe(untaggedTask.id);
+
+      await vi.waitFor(() => {
+        expect(
+          claimOnlyReceived.map((e) => `${e.issueId}:${e.type}`),
+        ).toContain(`${untaggedTask.id}:task.claimed`);
+        expect(
+          existsReceived.map((e) => `${e.issueId}:${e.type}`),
+        ).toContain(`${untaggedTask.id}:task.claimed`);
+      });
+      expect(
+        claimOnlyReceived.find((e) => e.issueId === untaggedTask.id)?.payload.tagLabels,
+      ).toEqual(["urgent"]);
+
+      await issueService(db).update(untaggedTask.id, { labelIds: [] });
+
+      const untaggedReleaseRes = await fetch(
+        `${baseUrl}/api/issues/${untaggedTask.id}/claim/release`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-paperclip-claim-token": untaggedClaim.claimToken,
+            "x-test-actor-type": "agent",
+            "x-test-agent-id": agent.id,
+            "x-test-company-id": company.id,
+          },
+          body: JSON.stringify({ claimEpoch: untaggedClaim.claimEpoch }),
+        },
+      );
+      expect(untaggedReleaseRes.status).toBe(200);
+
+      const taggedCreateRes = await fetch(
+        `${baseUrl}/api/companies/${company.id}/channels/posts`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            channel: "burst/open/real-2",
+            status: "todo",
+            title: "Tagged lifecycle task",
+            tagLabels: ["urgent"],
+          }),
+        },
+      );
+      expect(taggedCreateRes.status).toBe(201);
+      const taggedTask = (await taggedCreateRes.json()) as HeadlessIssueView;
+
+      const taggedClaimRes = await fetch(
+        `${baseUrl}/api/companies/${company.id}/tasks/claim`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-test-actor-type": "agent",
+            "x-test-agent-id": agent.id,
+            "x-test-company-id": company.id,
+          },
+          body: JSON.stringify({ channel: "burst/open/real-2" }),
+        },
+      );
+      expect(taggedClaimRes.status).toBe(200);
+      const taggedClaim = (await taggedClaimRes.json()) as TaskClaimView;
+      expect(taggedClaim.issue.id).toBe(taggedTask.id);
+
+      const taggedCommentRes = await fetch(
+        `${baseUrl}/api/issues/${taggedTask.id}/comments`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ body: "Unlabeled comment while issue has urgent tag" }),
+        },
+      );
+      expect(taggedCommentRes.status).toBe(201);
+
+      await vi.waitFor(() => {
+        expect(
+          existsReceived.map((e) => `${e.issueId}:${e.type}`),
+        ).toContain(`${taggedTask.id}:comment.posted`);
+      });
+      expect(
+        existsReceived.find(
+          (e) => e.issueId === taggedTask.id && e.type === "task.claimed",
+        )?.payload.tagLabels,
+      ).toEqual(["urgent"]);
+      expect(
+        existsReceived.find(
+          (e) => e.issueId === taggedTask.id && e.type === "comment.posted",
+        )?.payload.tagLabels,
+      ).toEqual(["urgent"]);
+
+      await issueService(db).update(taggedTask.id, { labelIds: [] });
+
+      const taggedReleaseRes = await fetch(
+        `${baseUrl}/api/issues/${taggedTask.id}/claim/release`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-paperclip-claim-token": taggedClaim.claimToken,
+            "x-test-actor-type": "agent",
+            "x-test-agent-id": agent.id,
+            "x-test-company-id": company.id,
+          },
+          body: JSON.stringify({ claimEpoch: taggedClaim.claimEpoch }),
+        },
+      );
+      expect(taggedReleaseRes.status).toBe(200);
+
+      const kvCreateRes = await fetch(
+        `${baseUrl}/api/companies/${company.id}/channels/posts`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            channel: "burst/open/real-3",
+            status: "todo",
+            title: "KV urgent lifecycle task",
+            labels: { urgent: "1" },
+          }),
+        },
+      );
+      expect(kvCreateRes.status).toBe(201);
+      const kvTask = (await kvCreateRes.json()) as HeadlessIssueView;
+
+      const kvClaimRes = await fetch(
+        `${baseUrl}/api/companies/${company.id}/tasks/claim`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-test-actor-type": "agent",
+            "x-test-agent-id": agent.id,
+            "x-test-company-id": company.id,
+          },
+          body: JSON.stringify({ channel: "burst/open/real-3" }),
+        },
+      );
+      expect(kvClaimRes.status).toBe(200);
+      const kvClaim = (await kvClaimRes.json()) as TaskClaimView;
+      expect(kvClaim.issue.id).toBe(kvTask.id);
+
+      const [legacyPreDeployRow] = await db
+        .insert(boardEvents)
+        .values({
+          companyId: company.id,
+          eventType: "task.lease_renewed",
+          channelId: openCh.id,
+          channelPath: "burst/open/real-3",
+          issueId: kvTask.id,
+          identifier: kvTask.identifier,
+          actorType: "agent",
+          actorId: agent.id,
+          actorName: agent.name,
+          payload: { leaseExpiresAt: "2099-01-01T00:00:00.000Z" },
+        })
+        .returning();
+
+      const kvUnsetRes = await fetch(
+        `${baseUrl}/api/issues/${kvTask.id}/kv-labels`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ unset: ["urgent"] }),
+        },
+      );
+      expect(kvUnsetRes.status).toBe(200);
+
+      const kvReleaseRes = await fetch(
+        `${baseUrl}/api/issues/${kvTask.id}/claim/release`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-paperclip-claim-token": kvClaim.claimToken,
+            "x-test-actor-type": "agent",
+            "x-test-agent-id": agent.id,
+            "x-test-company-id": company.id,
+          },
+          body: JSON.stringify({ claimEpoch: kvClaim.claimEpoch }),
+        },
+      );
+      expect(kvReleaseRes.status).toBe(200);
+
+      const expectedLivePairs = [
+        `${untaggedTask.id}:task.claimed`,
+        `${taggedTask.id}:task.created`,
+        `${taggedTask.id}:task.ready`,
+        `${taggedTask.id}:task.claimed`,
+        `${taggedTask.id}:comment.posted`,
+        `${kvTask.id}:task.created`,
+        `${kvTask.id}:task.ready`,
+        `${kvTask.id}:task.claimed`,
+      ];
+
+      await vi.waitFor(() => {
+        expect(existsReceived.map((e) => `${e.issueId}:${e.type}`)).toEqual(
+          expectedLivePairs,
+        );
+      });
+
+      const expectedReplayPairs = [
+        ...expectedLivePairs,
+        `${kvTask.id}:task.lease_renewed`,
+      ];
+      expect(legacyPreDeployRow).toBeDefined();
+
+      const replayAc = new AbortController();
+      const replayRes = await fetch(
+        `${baseUrl}/api/companies/${company.id}/events/stream?after=${encodeURIComponent(afterBeforeRealBurst)}&label=urgent`,
+        {
+          headers: {
+            "x-test-actor-type": "agent",
+            "x-test-agent-id": agent.id,
+            "x-test-company-id": company.id,
+          },
+          signal: replayAc.signal,
+        },
+      );
+      expect(replayRes.status).toBe(200);
+      const replayReceived: BoardEventView[] = [];
+      const replayDone = (async () => {
+        for await (const ev of parseSseEventStream(replayRes.body!, replayAc.signal)) {
+          replayReceived.push(ev);
+        }
+      })().catch(() => {});
+      try {
+        await vi.waitFor(() => {
+          expect(replayReceived.map((e) => `${e.issueId}:${e.type}`)).toEqual(
+            expectedReplayPairs,
+          );
+        });
+      } finally {
+        replayAc.abort();
+        await replayDone;
+      }
+    } finally {
+      claimOnlyAc.abort();
+      existsAc.abort();
+      await Promise.all([claimOnlyDone, existsReaderDone]);
+    }
   });
 });
