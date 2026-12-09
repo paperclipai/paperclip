@@ -149,6 +149,7 @@ export type AssignedWorkFacts = {
   latestRun: {
     id: string;
     status: string;
+    runtimeMode?: string | null;
     errorCode: string | null;
     finishedAt: Date | null;
     /** Another server still holds this run's controller lease to settle it. */
