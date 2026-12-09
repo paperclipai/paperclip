@@ -6,6 +6,7 @@ import {
   $createParagraphNode, $createTextNode, $getRoot, createEditor, HISTORY_MERGE_TAG, HISTORY_PUSH_TAG,
   type LexicalEditor,
 } from "lexical";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createQuoteQueue, insertPlainQuote, insertRichQuote, plainQuote, type DraftQuote } from "./editor-quote";
 
@@ -55,7 +56,20 @@ function textarea(value: string) {
 describe("plainQuote", () => {
   it("escapes Markdown in every quoted line and links the source comment", () => {
     expect(plainQuote({ text: "a *b* [c](d)\n# e", href: "https://example.test/x#comment-1" }))
-      .toBe("> a \\*b\\* \\[c\\]\\(d\\)\n> \\# e [Original comment](<https://example.test/x#comment-1>)");
+      .toBe("> a \\*b\\* \\[c\\]\\(d\\)\\\n> \\# e [Original comment](<https://example.test/x#comment-1>)");
+  });
+
+  it("keeps selected line breaks as hard breaks and blank lines as paragraph breaks", () => {
+    const markdown = plainQuote({ text: "first\nsecond\n\nthird\nfourth", href: "https://example.test/x#comment-1" });
+    const [block] = fromMarkdown(markdown).children;
+    expect(block?.type).toBe("blockquote");
+    const paragraphs = block?.type === "blockquote" ? block.children : [];
+    expect(paragraphs.map((paragraph) => paragraph.type === "paragraph"
+      ? paragraph.children.map((child) => child.type === "text" ? child.value : child.type)
+      : [paragraph.type])).toEqual([
+      ["first", "break", "second"],
+      ["third", "break", "fourth ", "link"],
+    ]);
   });
 });
 

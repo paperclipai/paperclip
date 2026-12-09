@@ -62,8 +62,9 @@ export function insertRichQuote(editor: LexicalEditor, quote: DraftQuote, atEnd:
 }
 
 export function plainQuote({ text, href }: DraftQuote) {
-  const escaped = text.replace(/[\\`*_{}\[\]()<>#+\-.!|~&]/g, "\\$&");
-  return `${escaped.split("\n").map(line => `> ${line}`).join("\n")} [Original comment](<${href}>)`;
+  const lines = text.replace(/[\\`*_{}\[\]()<>#+\-.!|~&]/g, "\\$&").split("\n");
+  const quoted = lines.map((line, index) => line.trim() && lines[index + 1]?.trim() ? `> ${line}\\` : `> ${line}`);
+  return `${quoted.join("\n")} [Original comment](<${href}>)`;
 }
 
 export function insertPlainQuote(textarea: HTMLTextAreaElement, quote: DraftQuote, atEnd: boolean) {
