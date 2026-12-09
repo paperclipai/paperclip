@@ -42,7 +42,7 @@ describe("canonical native event UI boundary corpus", () => {
       }
 
       const transcript = nativeRunEventsToTranscript(persistedEvents, profile.originProvider === "claude" ? {
-        accountingVersion: "per-run/v1", usageSource: "per_run", usageCompleteness: "complete", accountingReceiptReady: true,
+        usageSource: "per_run", accountingReceiptReady: true,
         inputTokens: 20, outputTokens: 6, cachedInputTokens: 2, costUsd: 0.01, costStatus: "reported",
       } : undefined);
       const assistant = transcript.filter(

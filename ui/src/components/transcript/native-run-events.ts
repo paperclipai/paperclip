@@ -1266,8 +1266,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
 
     if (event.eventType === "usage.reported") {
       const provider = text(payload.provider);
-      const certified = provider === "acpx" && runUsage?.accountingVersion === "per-run/v1"
-        && runUsage.usageSource === "per_run" && runUsage.usageCompleteness === "complete"
+      const certified = provider === "acpx" && runUsage?.usageSource === "per_run"
         && runUsage.accountingReceiptReady === true
         && [runUsage.inputTokens, runUsage.outputTokens, runUsage.cachedInputTokens].every(value => typeof value === "number" && Number.isFinite(value) && value >= 0);
       if (certified) {

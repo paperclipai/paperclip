@@ -395,6 +395,9 @@ describeEmbeddedPostgres("activity service", () => {
         cache_read_input_tokens: 3,
         billingType: "metered",
         costUsd: 0.42,
+        usageSource: "per_run",
+        accountingReceiptReady: true,
+        costStatus: "reported",
         enormousBlob: "x".repeat(256_000),
       },
       resultJson: {
@@ -440,6 +443,9 @@ describeEmbeddedPostgres("activity service", () => {
       costUsd: 0.42,
       cost_usd: 0.42,
       total_cost_usd: 0.42,
+      usageSource: "per_run",
+      accountingReceiptReady: true,
+      costStatus: "reported",
     });
     expect(runs[0]?.resultJson).toEqual({
       conversationReset: true,

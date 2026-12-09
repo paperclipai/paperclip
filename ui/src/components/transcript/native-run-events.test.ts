@@ -85,9 +85,31 @@ it.each(["codex", "acpx"])('does not present %s last values as a run total', pro
 it("preserves certified ACPX token usage while leaving an unavailable price unknown", () => {
   const transcript = nativeRunEventsToTranscript([
     event(1, "usage.reported", { provider: "acpx", runDeltaAvailable: true, runDelta: { inputTokens: 100, outputTokens: 10 } }),
-  ], { accountingVersion: "per-run/v1", usageSource: "per_run", usageCompleteness: "complete", accountingReceiptReady: true,
-    inputTokens: 8, cachedInputTokens: 2, outputTokens: 3, costStatus: "unpriced", costUsd: null });
+  ], { usageSource: "per_run", accountingReceiptReady: true,
+    inputTokens: 8, cachedInputTokens: 2, outputTokens: 3, costStatus: "unpriced" });
   expect(transcript).toContainEqual(expect.objectContaining({ kind: "result", inputTokens: 8, cachedTokens: 2, outputTokens: 3, costUsd: null }));
+});
+
+it("shows the server's ACPX run totals and price from the saved accounting fields", () => {
+  const transcript = nativeRunEventsToTranscript([
+    event(1, "usage.reported", { provider: "acpx", runDeltaAvailable: true, runDelta: { inputTokens: 100, outputTokens: 10 } }),
+  ], { usageSource: "per_run", accountingReceiptReady: true, inputTokens: 120, cachedInputTokens: 40, outputTokens: 12,
+    costStatus: "reported", costUsd: 0.05 });
+  expect(transcript).toContainEqual(expect.objectContaining({ kind: "result", inputTokens: 120, cachedTokens: 40, outputTokens: 12, costUsd: 0.05 }));
+  expect(transcript.some(entry => entry.kind === "provider_activity" && entry.title === "Token usage unknown")).toBe(false);
+});
+
+it.each([
+  ["a receipt that is not ready", { usageSource: "per_run", accountingReceiptReady: false }],
+  ["session-cumulative usage", { usageSource: "session_cumulative", accountingReceiptReady: true }],
+  ["usage with no source", { accountingReceiptReady: true }],
+  ["missing token counts", { usageSource: "per_run", accountingReceiptReady: true, inputTokens: undefined }],
+])("keeps ACPX usage unknown for %s", (_name, override) => {
+  const transcript = nativeRunEventsToTranscript([
+    event(1, "usage.reported", { provider: "acpx", runDeltaAvailable: true, runDelta: { inputTokens: 100, outputTokens: 10 } }),
+  ], { inputTokens: 8, cachedInputTokens: 2, outputTokens: 3, costStatus: "reported", costUsd: 0.01, ...override });
+  expect(transcript.some(entry => entry.kind === "result")).toBe(false);
+  expect(transcript).toContainEqual(expect.objectContaining({ kind: "provider_activity", title: "Token usage unknown" }));
 });
 
 describe("provider notice presentation", () => {

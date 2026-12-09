@@ -44,8 +44,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const nativeRunsKey = runs
     .filter((run) => run.runtimeMode === "native")
     .map((run) => `${run.id}:${run.status}:${Boolean(run.conversationOnly)}:${JSON.stringify([
-      run.usageJson?.accountingVersion, run.usageJson?.usageSource, run.usageJson?.usageCompleteness,
-      run.usageJson?.accountingReceiptReady, run.usageJson?.inputTokens, run.usageJson?.cachedInputTokens,
+      run.usageJson?.usageSource, run.usageJson?.accountingReceiptReady, run.usageJson?.inputTokens, run.usageJson?.cachedInputTokens,
       run.usageJson?.outputTokens, run.usageJson?.costUsd, run.usageJson?.costStatus,
     ])}`)
     .sort()
