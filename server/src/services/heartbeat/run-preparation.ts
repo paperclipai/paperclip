@@ -915,7 +915,7 @@ export async function buildPaperclipRuntimeMcpServers(input: {
   expectedAssignmentDigest?: string | null;
 }): Promise<AdapterRuntimeMcpServer[]> {
   const access = toolAccessService(input.db);
-  const [effective, pluginToolNames] = await Promise.all([
+  const [effective, discoveredPluginToolNames] = await Promise.all([
     access.getEffectiveToolAssignmentsForAgent(input.agent.companyId, input.agent.id),
     listRegisteredPluginToolNames(input.db, { companyId: input.agent.companyId, agentId: input.agent.id, runId: input.runId }),
   ]);
@@ -1014,6 +1014,32 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     assignedConnectionIds.has(tool.connectionId),
   );
   const service = getRegisteredToolGateway(input.db) ?? createToolGatewayService(input.db);
+  let pluginToolNames = discoveredPluginToolNames;
+  const assignment = {
+    version: 1,
+    agentId: input.agent.id,
+    connections: assignedConnections.map((connection) => connection.id).sort(),
+    tools: assignedTools.map((tool) => tool.id).sort(),
+    ...(pluginToolNames.length ? { pluginTools: pluginToolNames } : {}),
+  };
+  let assignmentDigest = createHash("sha256")
+    .update(JSON.stringify(assignment))
+    .digest("hex");
+  if (
+    pluginToolNames.length > 0 &&
+    input.expectedAssignmentDigest !== undefined &&
+    input.expectedAssignmentDigest !== assignmentDigest
+  ) {
+    const connectionAssignment = { ...assignment };
+    delete connectionAssignment.pluginTools;
+    const connectionAssignmentDigest = createHash("sha256")
+      .update(JSON.stringify(connectionAssignment))
+      .digest("hex");
+    if (input.expectedAssignmentDigest === connectionAssignmentDigest) {
+      pluginToolNames = [];
+      assignmentDigest = connectionAssignmentDigest;
+    }
+  }
   if (assignedConnections.length === 0 && pluginToolNames.length === 0) {
     await service.recordRuntimeMcpDeliveryDiagnostic({
       companyId: input.agent.companyId,
@@ -1023,16 +1049,6 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     });
     return [];
   }
-  const assignment = {
-    version: 1,
-    agentId: input.agent.id,
-    connections: assignedConnections.map((connection) => connection.id).sort(),
-    tools: assignedTools.map((tool) => tool.id).sort(),
-    ...(pluginToolNames.length ? { pluginTools: pluginToolNames } : {}),
-  };
-  const assignmentDigest = createHash("sha256")
-    .update(JSON.stringify(assignment))
-    .digest("hex");
   // Native runs may lose access after their immutable context is captured, but
   // they must never gain a new or changed assignment during dispatch.
   if (

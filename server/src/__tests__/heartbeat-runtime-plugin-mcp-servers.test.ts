@@ -141,7 +141,13 @@ describeEmbeddedPostgres("heartbeat runtime plugin MCP servers", () => {
     return actions;
   }
 
-  it.each([true, false])("preserves the original assignment when plugin discovery fails with a remote connection: %s", async withConnection => {
+  it.each([
+    { withConnection: true, discoveryRecovers: false, revokeConnection: false },
+    { withConnection: false, discoveryRecovers: false, revokeConnection: false },
+    { withConnection: true, discoveryRecovers: true, revokeConnection: false },
+    { withConnection: false, discoveryRecovers: true, revokeConnection: false },
+    { withConnection: true, discoveryRecovers: true, revokeConnection: true },
+  ])("preserves the original assignment with a remote connection: $withConnection, discovery recovery: $discoveryRecovers, revocation: $revokeConnection", async ({ withConnection, discoveryRecovers, revokeConnection }) => {
     const f = await pluginRun();
     let connectionId: string | undefined;
     if (withConnection) {
@@ -167,6 +173,10 @@ describeEmbeddedPostgres("heartbeat runtime plugin MCP servers", () => {
         companyId: f.company.id, connectionId, targetType: "agent", targetId: f.agent.id,
       });
     }
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id, name: "Allow plugin", policyType: "allow", selectors: { toolNames: [f.name] },
+    });
+    expect((await f.gateway.listPluginToolsForAgent({ companyId: f.company.id, agentId: f.agent.id })).map(tool => tool.name)).toEqual([f.name]);
     const listPluginTools = vi.spyOn(f.gateway, "listPluginToolsForAgent").mockResolvedValue([]);
     const original = await resolveNativeRuntimeMcpSnapshot({ db, agent: f.agent, runId: f.run.id });
     const originalServers = await buildPaperclipRuntimeMcpServers({ db, agent: f.agent, runId: f.run.id });
@@ -185,9 +195,14 @@ describeEmbeddedPostgres("heartbeat runtime plugin MCP servers", () => {
       "Could not discover plugin tools for runtime MCP assignment",
     );
     warn.mockClear();
+    if (discoveryRecovers) listPluginTools.mockRestore();
+    if (revokeConnection) await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, connectionId!));
     const diagnostic = vi.spyOn(f.gateway, "recordRuntimeMcpDeliveryDiagnostic");
     const servers = await buildPaperclipRuntimeMcpServers({ db, agent: f.agent, runId: f.run.id, expectedAssignmentDigest: digest });
-    if (withConnection) {
+    if (revokeConnection) {
+      expect(servers).toEqual([]);
+      expect(diagnostic).not.toHaveBeenCalled();
+    } else if (withConnection) {
       expect(servers).toHaveLength(1);
       expect(servers[0]).toMatchObject({
         name: "paperclip-assigned", connectionId: `assignment:${digest}`, url: originalServers[0]!.url,
@@ -205,10 +220,14 @@ describeEmbeddedPostgres("heartbeat runtime plugin MCP servers", () => {
       });
       expect(await db.select().from(toolMcpGateways)).toEqual([]);
     }
-    expect(warn).toHaveBeenCalledExactlyOnceWith(
-      { err: error, companyId: f.company.id, agentId: f.agent.id, runId: f.run.id },
-      "Could not discover plugin tools for runtime MCP assignment",
-    );
+    if (discoveryRecovers) {
+      expect(warn).not.toHaveBeenCalled();
+    } else {
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        { err: error, companyId: f.company.id, agentId: f.agent.id, runId: f.run.id },
+        "Could not discover plugin tools for runtime MCP assignment",
+      );
+    }
   });
 
   it.each(["planning", "ask", "skill_test"] as const)("withholds plugin tools and rejects HTTP calls when the task changes to %s", async workMode => {
