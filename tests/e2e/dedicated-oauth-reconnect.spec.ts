@@ -43,6 +43,8 @@ test("OAuth reconnect keeps the dedicated agent and fails closed without it", as
   retainAgent = false;
   await page.reload();
   await page.getByRole("button", { name: "Reconnect", exact: true }).click();
-  await expect(page.getByText("The dedicated agent identity could not be found. Reload the page to try again.")).toBeVisible();
+  // The card keeps the failure inline and a toast repeats it, so scope the assertion to the card.
+  const reconnectCard = page.getByRole("heading", { name: "Reconnect required" }).locator("..");
+  await expect(reconnectCard.getByText("The dedicated agent identity could not be found. Reload the page to try again.")).toBeVisible();
   expect(requests).toEqual([{ asAgentId: agent.id }]);
 });
