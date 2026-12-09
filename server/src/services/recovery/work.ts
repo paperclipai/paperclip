@@ -257,7 +257,7 @@ export function registerIssueRecoveryWork(
   }
   function register(queue: DeliveryQueue, statuses: string[] | null, check: (scope: Scope) => Promise<unknown>, eligible?: SQL) {
     const isStrandedQueue = queue === DELIVERY_QUEUES.strandedAssignments;
-    const cursors = new Map<string, { id: string; updatedAt: Date }>();
+    const cursors = new Map<string, { id: string; updatedAtText: string }>();
     const passes = fullPasses(queue);
     let enabled = false;
     let pass = createRecoveryPassReads();
@@ -281,17 +281,19 @@ export function registerIssueRecoveryWork(
         if (scope?.issueIds?.length === 0) return { rows: [], complete: true };
         const cursor = cursors.get(key);
         const changed = await passes.filter(scope, key, !cursor);
-        const rows = await db.select({ id: issues.id, companyId: issues.companyId, updatedAt: issues.updatedAt }).from(issues).where(and(
+        const rows = await db.select({
+          id: issues.id,
+          companyId: issues.companyId,
+          updatedAt: issues.updatedAt,
+          updatedAtText: sql<string>`${issues.updatedAt}::text`,
+        }).from(issues).where(and(
           scope && !scope.reload ? eq(issues.companyId, scope.companyId) : undefined,
           changed ?? undefined,
           scope?.issueId ? eq(issues.id, scope.issueId) : undefined,
           scope?.issueIds ? inArray(issues.id, scope.issueIds) : undefined,
           cursor
             ? (isStrandedQueue
-                ? or(
-                    gt(issues.updatedAt, cursor.updatedAt),
-                    and(eq(issues.updatedAt, cursor.updatedAt), gt(issues.id, cursor.id)),
-                  )
+                ? sql`(${issues.updatedAt}, ${issues.id}) > (${cursor.updatedAtText}::timestamptz, ${cursor.id}::uuid)`
                 : gt(issues.id, cursor.id))
             : undefined,
           statuses ? inArray(issues.status, statuses) : or(isNotNull(issues.checkoutRunId), isNotNull(issues.executionRunId)),
@@ -304,7 +306,7 @@ export function registerIssueRecoveryWork(
         if (complete) cursors.delete(key);
         else {
           const last = rows.at(-1)!;
-          cursors.set(key, { id: last.id, updatedAt: last.updatedAt });
+          cursors.set(key, { id: last.id, updatedAtText: last.updatedAtText });
         }
         passes.seen(key, rows.map(row => row.id));
         await passes.loaded(scope, key, complete);
