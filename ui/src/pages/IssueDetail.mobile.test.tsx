@@ -357,8 +357,6 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     }
   }
 
-  // Stands in for the layout's desktop panel host, which only hides its
-  // content with CSS on mobile, so anything opened there stays mounted.
   function DesktopPanelHost() {
     const { panelContent } = usePanel();
     return <div data-testid="desktop-panel-host">{panelContent}</div>;

@@ -332,10 +332,6 @@ function TaskSidePanelForScope({
         { signal, cache: "no-store" },
       ),
     })),
-    // A failed refresh keeps the last answer, so an open view survives a
-    // brief outage; only an explicit `{ available: false }` removes it. A
-    // check that failed before any answer stays in the launcher as an error
-    // the person can retry, rather than silently dropping the view.
     combine: results => ({
       available: results.map(result => result.data?.available === true),
       failed: results.map(result => result.status === "error" && result.data === undefined ? result.error : null),
@@ -349,7 +345,6 @@ function TaskSidePanelForScope({
     ...agentPanels,
     ...manualPanels.filter((_, index) => availability.available[index]),
   ], [agentPanels, availability.available, manualPanels]);
-  // Tabs whose first availability check failed stay open with a retry.
   const failedPanelIndex = useMemo(() => new Map(manualPanels.flatMap((panel, index) =>
     availability.failed[index] ? [[taskPluginPanelId(panel), index] as const] : [])), [availability.failed, manualPanels]);
   const waitForPluginPanels = pluginPanelsLoading || taskSlotsLoading || availability.pending;
