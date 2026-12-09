@@ -12733,7 +12733,6 @@ export function issueService(db: Db) {
       };
       const publishTransitions = () => publications.forEach(publishActivity);
 
-      const now = new Date();
       const activePauseHold = await treeControlSvc.getActivePauseHoldGate(
         issueCompany.companyId,
         id,
@@ -12808,6 +12807,7 @@ export function issueService(db: Db) {
         });
         const previous = await tx.select({ status: issues.status }).from(issues)
           .where(eq(issues.id, id)).for("update").then(rows => rows[0]);
+        const now = new Date();
         await notifyStatusCardIssueChange(tx, issueCompany.companyId);
         await notifyIssueAttentionRetentionWork(tx, { companyId: issueCompany.companyId, issueId: id });
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
@@ -12947,25 +12947,25 @@ export function issueService(db: Db) {
           .where(eq(heartbeatRuns.id, current.executionRunId)).then(rows => rows[0] ?? null);
         const stale = !executionRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(executionRun.status);
         if (stale && !isExplicitContinuationRetryClaim({ ...current, companyId: issueCompany.companyId }, executionRun)) {
-          const now = new Date();
-          const adoptionSet: Record<string, unknown> = {
-            assigneeAgentId: agentId,
-            checkoutRunId,
-            executionRunId: checkoutRunId,
-            executionAgentNameKey: null,
-            executionLockedAt: now,
-            status: "in_progress",
-            updatedAt: now,
-          };
-          if (current.status !== "in_progress") {
-            adoptionSet.startedAt = now;
-          }
           const staleExecutionRunId = current.executionRunId;
           const adopted = await db.transaction(async tx => {
             const previous = await tx.select({ status: issues.status }).from(issues)
               .where(eq(issues.id, id)).for("update").then(rows => rows[0]);
             if (await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
               { companyId: issueCompany.companyId, runId: staleExecutionRunId, issueId: id })) return null;
+            const now = new Date();
+            const adoptionSet: Record<string, unknown> = {
+              assigneeAgentId: agentId,
+              checkoutRunId,
+              executionRunId: checkoutRunId,
+              executionAgentNameKey: null,
+              executionLockedAt: now,
+              status: "in_progress",
+              updatedAt: now,
+            };
+            if (current.status !== "in_progress") {
+              adoptionSet.startedAt = now;
+            }
             await notifyStatusCardIssueChange(tx, issueCompany.companyId);
             await notifyIssueAttentionRetentionWork(tx, { companyId: issueCompany.companyId, issueId: id });
             await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
