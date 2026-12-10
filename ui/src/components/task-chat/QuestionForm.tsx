@@ -62,7 +62,6 @@ export interface QuestionFormProps {
   onCancel?: () => void | Promise<void>;
 }
 
-// Keep unfinished Other text in the draft even while a preset is selected.
 function activeAnswer(answer: Answer, customActive: boolean | undefined): Answer {
   if (customActive || answer.customText === undefined) return answer;
   const { customText: _hidden, ...active } = answer;
@@ -267,7 +266,7 @@ function QuestionFormForRequest({
   // A provider default is an editable draft only. An existing response or
   // saved draft, including an explicitly cleared value, always wins. State
   // initialization runs once so request refreshes cannot replace user edits.
-  const { draft: { page, answers, customActive }, update } = useQuestionDraft(
+  const { draft: { page, answers, customActive }, latestDraft, update } = useQuestionDraft(
     draftKey, draftView, questionSet.questions.length, () => ({
       page: 0,
       answers: initialResponse?.answers ?? Object.fromEntries(questionSet.questions
@@ -374,10 +373,10 @@ function QuestionFormForRequest({
     }, active);
   }
 
-  async function submit(draftAnswers: Record<string, Answer> = answers) {
+  async function submit(draft = latestDraft()) {
     if (disabled || working || inputUploading) return;
-    const responseAnswers = Object.fromEntries(Object.entries(draftAnswers)
-      .map(([id, answer]) => [id, activeAnswer(answer, customActive[id])]));
+    const responseAnswers = Object.fromEntries(Object.entries(draft.answers)
+      .map(([id, answer]) => [id, activeAnswer(answer, draft.customActive[id])]));
     const invalidIndex = questionSet.questions.findIndex(
       (candidate) =>
         answerError(candidate, responseAnswers[candidate.id]) != null,
@@ -447,10 +446,15 @@ function QuestionFormForRequest({
   /** Leaves the current question unanswered and moves on (or sends). */
   function skipQuestion() {
     if (busy) return;
-    const { [question.id]: _skipped, ...rest } = answers;
-    update(current => ({ ...current, answers: rest, customActive: { ...current.customActive, [question.id]: false } }));
-    if (isLastPage) void submit(rest);
-    else setPage(page + 1);
+    const next = update(current => {
+      const { [question.id]: _skipped, ...remaining } = current.answers;
+      return {
+        page: isLastPage ? page : page + 1,
+        answers: remaining,
+        customActive: { ...current.customActive, [question.id]: false },
+      };
+    });
+    if (isLastPage) void submit(next);
   }
   const pagination =
     questionSet.questions.length > 1 ? (

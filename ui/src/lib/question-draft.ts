@@ -12,8 +12,6 @@ export type QuestionDraft = {
   customActive: Record<string, boolean>;
 };
 
-// Browsers may disable storage or hit their quota. Keep that draft usable
-// during same-tab navigation, and release it on settlement or a successful save.
 const unsaved = new Map<string, QuestionDraft>();
 const changeEvent = "paperclip:question-draft-changed";
 
@@ -30,7 +28,7 @@ export function interactionQuestionDraftKey(interaction: AskUserQuestionsInterac
 export function retireQuestionDraft(key?: string) {
   if (key) {
     unsaved.delete(key);
-    try { sessionStorage.removeItem(key + ":departure"); } catch { /* Storage is optional. */ }
+    try { sessionStorage.removeItem(key + ":departure"); } catch {}
     clearDraft(key);
     window.dispatchEvent(new CustomEvent(changeEvent, { detail: key }));
   }
@@ -45,8 +43,6 @@ function formState(saved: QuestionDraft, count: number): QuestionDraft {
   return { page: Math.min(Math.max(saved.page, 0), Math.max(count - 1, 0)), answers: saved.answers, customActive: saved.customActive };
 }
 
-/** The caller keys its form by decision and viewer. Writes happen in edit handlers,
- * so navigating away cannot race a debounced save or an old mount effect. */
 export function useQuestionDraft(key: string | undefined, view: QuestionView | undefined, count: number, initial: () => QuestionDraft) {
   const [starting] = useState(initial);
   const [draft, setDraft] = useState(() => formState(readDraft(key) ?? starting, count));
@@ -65,8 +61,6 @@ export function useQuestionDraft(key: string | undefined, view: QuestionView | u
     if (!view) return;
 
     const departureKey = key + ":departure";
-    // hashKey serializes with stable object key order. This exact snapshot of
-    // the rendered form stays in this tab and is consumed on the next arrival.
     try {
       const stored = sessionStorage.getItem(departureKey);
       sessionStorage.removeItem(departureKey);
@@ -75,13 +69,13 @@ export function useQuestionDraft(key: string | undefined, view: QuestionView | u
         const match = !!saved && previous.state === hashKey([displayed.current]);
         captureProductAnalyticsEvent("question_draft_restored", { from: previous.view, to: view, match: String(match) });
       }
-    } catch { /* A browser can disable tab storage. */ }
+    } catch {}
 
     function rememberDeparture() {
       if (!edited.current) return;
       try {
         sessionStorage.setItem(departureKey, JSON.stringify({ view, state: hashKey([displayed.current]) }));
-      } catch { /* Draft persistence is independent of measuring restoration. */ }
+      } catch {}
     }
     window.addEventListener("pagehide", rememberDeparture);
     return () => {
@@ -97,7 +91,6 @@ export function useQuestionDraft(key: string | undefined, view: QuestionView | u
       if (event.type === "storage") unsaved.delete(key);
       const saved = readDraft(key);
       edited.current = !!saved;
-      // Existing forms share answers, but paging is local until a form opens.
       const next = formState(saved ? { ...saved, page: current.current.page } : starting, count);
       current.current = next;
       setDraft(next);
@@ -110,9 +103,13 @@ export function useQuestionDraft(key: string | undefined, view: QuestionView | u
     };
   }, [key, count, starting]);
 
-  function update(change: (latest: QuestionDraft) => QuestionDraft, isAnswerEdit = true) {
+  function latestDraft() {
     const shared = readDraft(key) ?? current.current;
-    const next = formState(change({ ...shared, page: current.current.page }), count);
+    return { ...shared, page: current.current.page };
+  }
+
+  function update(change: (latest: QuestionDraft) => QuestionDraft, isAnswerEdit = true) {
+    const next = formState(change(latestDraft()), count);
     current.current = next;
     setDraft(next);
     edited.current ||= isAnswerEdit;
@@ -121,7 +118,8 @@ export function useQuestionDraft(key: string | undefined, view: QuestionView | u
       else unsaved.set(key, next);
       window.dispatchEvent(new CustomEvent(changeEvent, { detail: key }));
     }
+    return next;
   }
 
-  return { draft: formState(draft, count), update };
+  return { draft: formState(draft, count), latestDraft, update };
 }

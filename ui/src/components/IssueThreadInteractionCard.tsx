@@ -1220,8 +1220,6 @@ function AskUserQuestionsCard({
   ) => Promise<void> | void;
   externalReferences?: MarkdownExternalReferenceMap;
 }) {
-  // The older form shows all questions together. Remember the most recently
-  // edited question so its paginated task counterpart opens at the same one.
   const legacyKey = !interaction.payload.questionSet && !isOnboardingWelcomeChoice(interaction) && interaction.status === "pending" ? draftKey : undefined;
   const { draft, update } = useQuestionDraft(legacyKey, questionView, interaction.payload.questions.length, () => ({
     page: 0,

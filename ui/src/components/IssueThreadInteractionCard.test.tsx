@@ -10,6 +10,7 @@ import { ApiError } from "../api/client";
 import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
 import { AttentionInteractionResolver } from "./AttentionInteractionResolver";
 import { TaskChatCompactInteractionCard } from "./task-chat/TaskChatCompactInteractionCard";
+import { interactionQuestionDraftKey } from "@/lib/question-draft";
 import { questionSetForInteraction } from "./task-chat/InteractionQuestionForm";
 import { ThemeProvider } from "../context/ThemeContext";
 import { TooltipProvider } from "./ui/tooltip";
@@ -213,6 +214,45 @@ describe("IssueThreadInteractionCard", () => {
       textarea.dispatchEvent(new Event("input", { bubbles: true }));
     });
   }
+
+  it("skips optional questions using edits saved by another tab before its storage event arrives", async () => {
+    const base = pendingAskUserQuestionsInteraction;
+    const questionSet = questionSetForInteraction(base);
+    const interaction = { ...base, payload: { ...base.payload, questionSet: {
+      ...questionSet,
+      questions: [...questionSet.questions, { id: "extra", prompt: "Any final note?", answerMode: "text" as const }]
+        .map(question => ({ ...question, required: false })),
+    } } };
+    const key = interactionQuestionDraftKey(interaction, issueThreadInteractionFixtureMeta.currentUserId)!;
+    const saved = {
+      page: 1,
+      answers: { "collapse-depth": { selectedOptionIds: ["visible-root"] }, "post-submit-summary": { customText: "Skip me" }, extra: { text: "Skip me too" } },
+      customActive: { "collapse-depth": false, "post-submit-summary": true },
+    };
+    localStorage.setItem(key, JSON.stringify(saved));
+    const submit = vi.fn();
+    const host = renderCard({ interaction, onSubmitInteractionAnswers: submit });
+    const skip = () => act(() => [...host.querySelectorAll("button")].find(button => button.textContent === "Skip")!.click());
+
+    const remote = { selectedOptionIds: [], customText: "First edit from the task" };
+    localStorage.setItem(key, JSON.stringify({ ...saved, answers: { ...saved.answers, "collapse-depth": remote },
+      customActive: { ...saved.customActive, "collapse-depth": true } }));
+    await skip();
+    const afterSkip = JSON.parse(localStorage.getItem(key)!);
+    expect(afterSkip.page).toBe(2);
+    expect(afterSkip.answers).toEqual({ "collapse-depth": remote, extra: saved.answers.extra });
+    expect(submit).not.toHaveBeenCalled();
+
+    const preset = { selectedOptionIds: ["collapse-all"], customText: remote.customText };
+    localStorage.setItem(key, JSON.stringify({ ...afterSkip, answers: { ...afterSkip.answers, "collapse-depth": preset },
+      customActive: { ...afterSkip.customActive, "collapse-depth": false } }));
+    await skip();
+    expect(submit).toHaveBeenCalledExactlyOnceWith(interaction, [
+      { questionId: "collapse-depth", optionIds: ["collapse-all"] },
+      { questionId: "post-submit-summary", optionIds: [] },
+      { questionId: "extra", optionIds: [] },
+    ]);
+  });
 
   it.each(["current", "older"])("restores the %s question card from inbox to task and back, sending only active answers", async (format) => {
     const base = pendingAskUserQuestionsInteraction;
