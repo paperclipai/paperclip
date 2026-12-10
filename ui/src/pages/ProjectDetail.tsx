@@ -1,8 +1,9 @@
 import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
+import { configurationWarningMessages } from "../lib/configuration-warnings";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary } from "@paperclipai/shared";
+import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type Project } from "@paperclipai/shared";
 import { budgetsApi } from "../api/budgets";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { instanceSettingsApi } from "../api/instanceSettings";
@@ -28,10 +29,12 @@ import { PageTabBar } from "../components/PageTabBar";
 import { ProjectWorkspacesContent } from "../components/ProjectWorkspacesContent";
 import { SummarySlotCard } from "../components/SummarySlotCard";
 import { MembershipAction } from "../components/MembershipAction";
+import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { StarToggle } from "../components/StarToggle";
 import { buildProjectWorkspaceSummaries } from "../lib/project-workspaces-tab";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { projectRouteRef } from "../lib/utils";
+import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
 import { PROJECT_ICONS } from "../lib/project-icons";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { Button } from "@/components/ui/button";
@@ -246,6 +249,7 @@ function ProjectIssuesList({ projectId, companyId }: { projectId: string; compan
       liveIssueIds={liveIssueIds}
       projectId={projectId}
       enableAgentCreatedVisibilityFilter
+      toolbarPresentation="collection"
       viewStateKey="paperclip:project-issues-view"
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
     />
@@ -318,6 +322,7 @@ function ProjectPluginOperationsList({
       projects={projects}
       liveIssueIds={liveIssueIds}
       projectId={projectId}
+      toolbarPresentation="collection"
       viewStateKey={`paperclip:project-plugin-operations-view:${pluginKey}`}
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
     />
@@ -333,6 +338,8 @@ export function ProjectDetail() {
     filter?: string;
   }>();
   const { companies, selectedCompanyId, setSelectedCompanyId } = useCompany();
+  const workspace = useCoordinatorWorkspaceEnabled();
+  const classicWorkspace = workspace.loaded && !workspace.enabled;
   const { closePanel } = usePanel();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToastActions();
@@ -456,8 +463,23 @@ export function ProjectDetail() {
     setSelectedCompanyId(project.companyId, { source: "route_sync" });
   }, [project?.companyId, selectedCompanyId, setSelectedCompanyId]);
 
-  const invalidateProject = () => {
-    queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(routeProjectRef) });
+  const [projectResponseOrder] = useState(createProjectResponseOrder);
+  // Save callbacks can outlive the render that started them; read the live route.
+  const liveRouteRef = useRef({ routeProjectRef, lookupCompanyId, pathname: location.pathname, search: location.search });
+  liveRouteRef.current = { routeProjectRef, lookupCompanyId, pathname: location.pathname, search: location.search };
+
+  const invalidateProject = (updated?: Project | null) => {
+    const route = liveRouteRef.current;
+    // An older save response arriving after a newer one must not move the URL back or
+    // refetch a route ref the newer rename replaced; the newer response handled both.
+    const isLatestSave = !updated || projectResponseOrder.accept(updated.updatedAt);
+    // A rename changes the name-derived URL key, so the old route ref would 404 on refetch.
+    const redirected = updated && isLatestSave
+      ? syncProjectRouteAfterRename(queryClient, navigate, { ...route, updated })
+      : false;
+    if (!redirected && isLatestSave) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(route.routeProjectRef) });
+    }
     queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(projectLookupRef) });
     if (resolvedCompanyId) {
       queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(resolvedCompanyId) });
@@ -467,8 +489,10 @@ export function ProjectDetail() {
   const updateProject = useMutation({
     mutationFn: (data: Record<string, unknown>) =>
       projectsApi.update(projectLookupRef, data, resolvedCompanyId ?? lookupCompanyId),
-    onSuccess: (_project, data) => {
-      invalidateProject();
+    onSuccess: (updated, data) => {
+      const notice = configurationWarningMessages(updated);
+      if (notice) pushToast({ title: "Project saved", body: notice, tone: "warn" });
+      invalidateProject(updated);
       if (data.visibility !== undefined) queryClient.invalidateQueries({ queryKey: ["issues"] });
     },
   });
@@ -481,7 +505,7 @@ export function ProjectDetail() {
         resolvedCompanyId ?? lookupCompanyId,
       ),
     onSuccess: (updatedProject, archived) => {
-      invalidateProject();
+      invalidateProject(archived ? null : updatedProject);
       const name = updatedProject?.name ?? project?.name ?? "Project";
       if (archived) {
         pushToast({ title: `"${name}" has been archived`, tone: "success" });
@@ -599,8 +623,10 @@ export function ProjectDetail() {
     fieldSaveRequestIds.current[field] = requestId;
     setFieldState(field, "saving");
     try {
-      await projectsApi.update(projectLookupRef, data, resolvedCompanyId ?? lookupCompanyId);
-      invalidateProject();
+      const updated = await projectsApi.update(projectLookupRef, data, resolvedCompanyId ?? lookupCompanyId);
+      const notice = configurationWarningMessages(updated);
+      if (notice) pushToast({ title: "Project saved", body: notice, tone: "warn" });
+      invalidateProject(updated);
       if (data.visibility !== undefined) queryClient.invalidateQueries({ queryKey: ["issues"] });
       if (fieldSaveRequestIds.current[field] !== requestId) return;
       setFieldState(field, "saved");
@@ -611,7 +637,7 @@ export function ProjectDetail() {
       scheduleFieldReset(field, 3000);
       throw error;
     }
-  }, [invalidateProject, lookupCompanyId, projectLookupRef, queryClient, resolvedCompanyId, scheduleFieldReset, setFieldState]);
+  }, [invalidateProject, lookupCompanyId, projectLookupRef, pushToast, queryClient, resolvedCompanyId, scheduleFieldReset, setFieldState]);
 
   const projectBudgetSummary = useMemo(() => {
     const matched = budgetOverview?.policies.find(
@@ -709,7 +735,7 @@ export function ProjectDetail() {
   }
   if (!project) return null;
   const showLeftProjectNotice =
-    projectMembershipState === "left" && !dismissedLeftProjectIds.has(project.id);
+    classicWorkspace && projectMembershipState === "left" && !dismissedLeftProjectIds.has(project.id);
   const projectMembershipPending =
     membershipMutation.isPending &&
     membershipMutation.variables?.resourceType === "project" &&
@@ -743,7 +769,7 @@ export function ProjectDetail() {
   return (
     <div className="space-y-6">
       {showLeftProjectNotice ? (
-        <div className="flex items-center gap-3 border border-yellow-300/35 bg-yellow-300/10 px-3 py-2 text-sm text-yellow-900 dark:text-yellow-100">
+        <div className="flex flex-wrap items-center gap-3 border border-yellow-300/35 bg-yellow-300/10 px-3 py-2 text-sm text-yellow-900 dark:text-yellow-100">
           <p className="min-w-0 flex-1">
             You left this project. It no longer appears in your sidebar.
           </p>
@@ -805,20 +831,22 @@ export function ProjectDetail() {
             </div>
           ) : null}
         </div>
-        <div className="ml-auto flex items-center gap-2">
-          <StarToggle
-            size="button"
-            starred={projectStarred}
-            pending={projectStarPending}
-            resourceName={project.name}
-            onToggle={(next) => membershipMutation.mutate({
-              resourceType: "project",
-              resourceId: project.id,
-              resourceName: project.name,
-              starred: next,
-            })}
-          />
-        </div>
+        {classicWorkspace && (
+          <div className="ml-auto flex items-center gap-2">
+            <StarToggle
+              size="button"
+              starred={projectStarred}
+              pending={projectStarPending}
+              resourceName={project.name}
+              onToggle={(next) => membershipMutation.mutate({
+                resourceType: "project",
+                resourceId: project.id,
+                resourceName: project.name,
+                starred: next,
+              })}
+            />
+          </div>
+        )}
       </div>
 
       <SummarySlotCard

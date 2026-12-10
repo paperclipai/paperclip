@@ -183,6 +183,26 @@ describe("shared Runner execution driver", () => {
     expect(transport.connect.mock.results[0].value.close).toHaveBeenCalledOnce();
   });
 
+  it("quiesces its ingress when the Runner's exit is committed, before release closes it", async () => {
+    const quiesce = vi.fn();
+    const close = vi.fn(async () => {});
+    transport.connect.mockReturnValue({ ready: Promise.resolve(), quiesce, close });
+    const driver = createNativeRunnerExecutionDriver({
+      target: { ...sandbox(), getRunnerIngressEndpoint: async () => endpoint() } as AdapterExecutionTarget,
+      binding, runnerIngressAuthorized: true, prepareRemote: async () => {}, processStarted: Promise.resolve(),
+    });
+    const connection = await driver.controlPlaneRegistration!(authority);
+    connection.quiesce!();
+    expect(quiesce).not.toHaveBeenCalled();
+    await connection.activate!();
+    await connection.ready!();
+    connection.quiesce!();
+    expect(quiesce).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+    await connection.release();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
   it("does not fall back to outbound WSS when sandbox ingress is unauthorized", async () => {
     const prepare = vi.fn();
     const acquire = vi.fn();
@@ -234,6 +254,25 @@ describe("shared Runner execution driver", () => {
     });
     const connection = await driver.controlPlaneRegistration!(authority);
     await expect(connection.ready!()).rejects.toThrow("process_identity_invalid");
+  });
+
+  it("waits for remote process dispatch before marking direct outbound registration ready", async () => {
+    let started!: () => void;
+    const processStarted = new Promise<void>(resolve => { started = resolve; });
+    const driver = createNativeRunnerExecutionDriver({
+      target: sandbox(false), binding, runnerPublicUrl: "wss://core.example",
+      prepareRemote: async () => {}, processStarted,
+    });
+    const connection = await driver.controlPlaneRegistration!(authority);
+    expect(connection.connection?.mode).toBe("connect");
+    expect(connection.ready).toBeTypeOf("function");
+    let readyResolved = false;
+    const readyPromise = connection.ready!().then(() => { readyResolved = true; });
+    await Promise.resolve();
+    expect(readyResolved).toBe(false);
+    started();
+    await readyPromise;
+    expect(readyResolved).toBe(true);
   });
 });
 

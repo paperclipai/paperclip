@@ -758,6 +758,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let expected_canonical_task_context_file =
         argument(&args, "--expected-canonical-task-context-file");
     let emit_tool_call = args.iter().any(|value| value == "--emit-tool-call");
+    let tool_burst_count = argument(&args, "--tool-burst-count")
+        .map(|value| value.parse::<u64>())
+        .transpose()?
+        .unwrap_or_default();
     let terminal_result = argument(&args, "--terminal-result-file")
         .map(|path| -> Result<Value, Box<dyn std::error::Error>> {
             Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
@@ -1172,6 +1176,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     "failed"
                 },
+            )?;
+            continue;
+        }
+        if let Some(id) = message
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| message.get("method").is_none() && id.starts_with("tool-burst-"))
+        {
+            let success = message.pointer("/result/success") == Some(&json!(true));
+            let retryable = message
+                .pointer("/result/contentItems/0/text")
+                .and_then(Value::as_str)
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .is_some_and(|body| body.pointer("/error/retryable") == Some(&json!(true)));
+            log_call(
+                call_log.as_deref(),
+                &format!("{id}:success={success}:retryable={retryable}"),
             )?;
             continue;
         }
@@ -1989,7 +2010,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 // A loaded host can accept a turn long before it starts it.
                 if let Some(delay) = argument(&args, "--turn-started-delay-ms") {
-                    thread::sleep(Duration::from_millis(delay.parse()?));
+                    let delay = Duration::from_millis(delay.parse()?);
+                    let started = Instant::now();
+                    if let Some(interval) = argument(&args, "--turn-started-progress-ms") {
+                        let interval = Duration::from_millis(interval.parse()?);
+                        let mut server = 0;
+                        while started.elapsed() + interval < delay {
+                            thread::sleep(interval);
+                            server += 1;
+                            send(
+                                json!({"method": "mcpServer/startupStatus/updated", "params": {
+                                    "name": format!("startup-{server}"),
+                                    "status": "failed",
+                                    "error": "fixture server unavailable"
+                                }}),
+                            )?;
+                        }
+                    }
+                    thread::sleep(delay.saturating_sub(started.elapsed()));
                 }
                 // A test can hold the start until it has detached the controller.
                 if let Some(gate) = argument(&args, "--turn-started-gate").map(PathBuf::from) {
@@ -2222,7 +2260,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 "version":1,"supersedeOnUserComment":false}
                         }}),
                     )?;
-                } else if let Some(result) = &terminal_result {
+                } else if tool_burst_count > 0 && turn_start_count == 1 {
+                    for index in 0..tool_burst_count {
+                        let id = format!("tool-burst-{index}");
+                        send(json!({
+                            "id": id,
+                            "method": "item/tool/call",
+                            "params": {
+                                "threadId": state.thread_id, "turnId": provider_turn_id,
+                                "callId": id, "tool": "get_task_context", "arguments": {}
+                            }
+                        }))?;
+                    }
+                    if let Some(result) = &terminal_result {
+                        let id = format!("tool-burst-{tool_burst_count}");
+                        send(json!({
+                            "id": id, "method": "item/tool/call",
+                            "params": { "threadId": state.thread_id, "turnId": provider_turn_id,
+                                "callId": id, "tool": "paperclip_finish", "arguments": result }
+                        }))?;
+                    }
+                } else if let Some(result) =
+                    terminal_result.as_ref().filter(|_| tool_burst_count == 0)
+                {
                     send(json!({
                         "id": "terminal-result-request", "method": "item/tool/call",
                         "params": { "threadId": state.thread_id, "turnId": provider_turn_id,

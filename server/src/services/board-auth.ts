@@ -1,8 +1,10 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, eq, gt, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
+  agentApiKeys,
+  agents,
   authUsers,
   boardApiKeys,
   cliAuthChallenges,
@@ -10,8 +12,16 @@ import {
   companyMemberships,
   instanceUserRoles,
 } from "@paperclipai/db";
-import { conflict, forbidden, notFound } from "../errors.js";
+import {
+  AGENT_ROLES,
+  deriveAgentUrlKey,
+  type AgentRole,
+  type ClientScopes,
+} from "@paperclipai/shared";
+import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { createHeadlessAgentInTransaction } from "./agent-lifecycle.js";
+import { authorizationService } from "./authorization.js";
 import { logger } from "../middleware/logger.js";
 
 export const BOARD_API_KEY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -35,8 +45,20 @@ export function createBoardApiToken() {
   return `pcp_board_${randomBytes(24).toString("hex")}`;
 }
 
+export function createAgentApiToken() {
+  return `pcp_${randomBytes(24).toString("hex")}`;
+}
+
 export function createCliAuthSecret() {
   return `pcp_cli_auth_${randomBytes(24).toString("hex")}`;
+}
+
+function normalizeAgentRole(rawRole?: string | null): AgentRole {
+  const candidate = rawRole?.trim().toLowerCase() ?? "";
+  if ((AGENT_ROLES as readonly string[]).includes(candidate)) {
+    return candidate as AgentRole;
+  }
+  return "general";
 }
 
 export function boardApiKeyExpiresAt(nowMs: number = Date.now()) {
@@ -50,7 +72,12 @@ export function cliAuthChallengeExpiresAt(nowMs: number = Date.now()) {
 function challengeStatusForRow(row: typeof cliAuthChallenges.$inferSelect): CliAuthChallengeStatus {
   if (row.cancelledAt) return "cancelled";
   if (row.expiresAt.getTime() <= Date.now()) return "expired";
-  if (row.approvedAt && row.boardApiKeyId) return "approved";
+  if (
+    row.approvedAt &&
+    (row.challengeKind === "agent_key" ? Boolean(row.approvedAgentId) : Boolean(row.boardApiKeyId))
+  ) {
+    return "approved";
+  }
   return "pending";
 }
 
@@ -220,12 +247,18 @@ export function boardAuthService(db: Db) {
     userId: string;
     name: string;
     expiresAt?: Date | null;
+    companyId?: string | null;
+    lockedProfile?: string | null;
+    scopes?: ClientScopes | null;
   }) {
     const token = createBoardApiToken();
     const created = await db
       .insert(boardApiKeys)
       .values({
         userId: input.userId,
+        companyId: input.companyId ?? null,
+        lockedProfile: input.lockedProfile?.trim() || null,
+        scopes: input.scopes ?? null,
         name: input.name.trim(),
         keyHash: hashBearerToken(token),
         expiresAt: input.expiresAt === undefined ? boardApiKeyExpiresAt() : input.expiresAt,
@@ -235,6 +268,9 @@ export function boardAuthService(db: Db) {
 
     return {
       id: created.id,
+      companyId: created.companyId,
+      lockedProfile: created.lockedProfile,
+      scopes: created.scopes,
       name: created.name,
       token,
       createdAt: created.createdAt,
@@ -294,15 +330,29 @@ export function boardAuthService(db: Db) {
     clientName?: string | null;
     requestedAccess: "board" | "instance_admin_required";
     requestedCompanyId?: string | null;
+    challengeKind?: "board" | "agent_key";
+    agentName?: string | null;
+    agentRole?: string | null;
   }) {
+    const challengeKind = input.challengeKind === "agent_key" ? "agent_key" : "board";
+    const requestedAgentName = input.agentName?.trim() || null;
+    if (challengeKind === "agent_key" && !requestedAgentName) {
+      throw badRequest("agentName is required when challengeKind is 'agent_key'");
+    }
+    const requestedAgentRole =
+      challengeKind === "agent_key" ? input.agentRole?.trim() || "general" : null;
+
     const challengeSecret = createCliAuthSecret();
-    const pendingBoardToken = createBoardApiToken();
+    const pendingBoardToken =
+      challengeKind === "agent_key" ? createAgentApiToken() : createBoardApiToken();
     const expiresAt = cliAuthChallengeExpiresAt();
     const labelBase = input.clientName?.trim() || "paperclipai cli";
     const pendingKeyName =
-      input.requestedAccess === "instance_admin_required"
-        ? `${labelBase} (instance admin)`
-        : `${labelBase} (board)`;
+      challengeKind === "agent_key"
+        ? `${labelBase} (@${requestedAgentName})`
+        : input.requestedAccess === "instance_admin_required"
+          ? `${labelBase} (instance admin)`
+          : `${labelBase} (board)`;
 
     const created = await db
       .insert(cliAuthChallenges)
@@ -311,6 +361,9 @@ export function boardAuthService(db: Db) {
         command: input.command.trim(),
         clientName: input.clientName?.trim() || null,
         requestedAccess: input.requestedAccess,
+        challengeKind,
+        requestedAgentName,
+        requestedAgentRole,
         requestedCompanyId: input.requestedCompanyId?.trim() || null,
         pendingKeyHash: hashBearerToken(pendingBoardToken),
         pendingKeyName,
@@ -353,14 +406,24 @@ export function boardAuthService(db: Db) {
           .where(eq(companies.id, challenge.requestedCompanyId!)).then(rows => rows[0] ?? null)
       : null;
 
+    const status = challengeStatusForRow(challenge);
     return {
       id: challenge.id,
-      status: challengeStatusForRow(challenge),
+      status,
       command: challenge.command,
       clientName: challenge.clientName ?? null,
       requestedAccess: challenge.requestedAccess as "board" | "instance_admin_required",
+      challengeKind: (challenge.challengeKind ?? "board") as "board" | "agent_key",
+      requestedAgentName: challenge.requestedAgentName ?? null,
+      requestedAgentRole: challenge.requestedAgentRole ?? null,
       requestedCompanyId: challenge.requestedCompanyId ?? null,
       requestedCompanyName: company?.name ?? null,
+      ...(challenge.challengeKind === "agent_key" && status === "approved"
+        ? {
+            agentId: challenge.approvedAgentId ?? null,
+            companyId: challenge.requestedCompanyId ?? null,
+          }
+        : {}),
       approvedAt: challenge.approvedAt?.toISOString() ?? null,
       cancelledAt: challenge.cancelledAt?.toISOString() ?? null,
       expiresAt: challenge.expiresAt.toISOString(),
@@ -404,6 +467,168 @@ export function boardAuthService(db: Db) {
 
       if (challenge.requestedAccess === "instance_admin_required" && !access.isInstanceAdmin) {
         throw forbidden("Instance admin required");
+      }
+
+      if (challenge.challengeKind === "agent_key") {
+        const requestedName = challenge.requestedAgentName?.trim();
+        if (!requestedName) {
+          throw badRequest("Agent name is missing on agent_key challenge");
+        }
+
+        let targetCompanyId = challenge.requestedCompanyId;
+        if (!targetCompanyId) {
+          const candidateCompanies =
+            access.companyIds.length > 0
+              ? await tx
+                  .select({ id: companies.id })
+                  .from(companies)
+                  .where(
+                    and(
+                      inArray(companies.id, access.companyIds),
+                      eq(companies.status, "active"),
+                    ),
+                  )
+                  .orderBy(asc(companies.createdAt))
+                  .limit(1)
+              : access.isInstanceAdmin
+                ? await tx
+                    .select({ id: companies.id })
+                    .from(companies)
+                    .where(eq(companies.status, "active"))
+                    .orderBy(asc(companies.createdAt))
+                    .limit(1)
+                : [];
+          targetCompanyId = candidateCompanies[0]?.id ?? null;
+        }
+        if (!targetCompanyId) {
+          throw notFound("No accessible active company found for agent approval");
+        }
+
+        const [targetCompany] = await tx
+          .select({
+            id: companies.id,
+            requireBoardApprovalForNewAgents: companies.requireBoardApprovalForNewAgents,
+          })
+          .from(companies)
+          .where(eq(companies.id, targetCompanyId))
+          .limit(1);
+        if (!targetCompany) {
+          throw notFound("Company not found");
+        }
+
+        const authActor = {
+          type: "board" as const,
+          userId,
+          isInstanceAdmin: access.isInstanceAdmin,
+          companyIds: access.companyIds,
+          memberships: access.memberships,
+          source: "session" as const,
+        };
+        const authz = authorizationService(tx as unknown as Db);
+        const createDecision = await authz.decide({
+          actor: authActor,
+          action: "agents:create",
+          resource: { type: "company", companyId: targetCompanyId },
+        });
+        if (!createDecision.allowed) {
+          throw forbidden(
+            createDecision.explanation ?? "Missing permission: agents:create",
+            { code: "forbidden", reason: createDecision.reason },
+          );
+        }
+
+        const existingCompanyAgents = await tx
+          .select()
+          .from(agents)
+          .where(
+            and(
+              eq(agents.companyId, targetCompanyId),
+              ne(agents.status, "terminated"),
+            ),
+          );
+        const lowerTarget = requestedName.toLowerCase();
+        let agent = existingCompanyAgents.find(
+          (row) =>
+            row.name.trim().toLowerCase() === lowerTarget ||
+            deriveAgentUrlKey(row.name, row.id).toLowerCase() === lowerTarget,
+        );
+
+        if (agent) {
+          if (agent.status === "pending_approval") {
+            throw conflict(
+              "Agent is pending board approval and cannot receive an API key until approved.",
+              { code: "board_approval_required" },
+            );
+          }
+          const configureDecision = await authz.decide({
+            actor: authActor,
+            action: "agent_config:update",
+            resource: { type: "agent", companyId: targetCompanyId, agentId: agent.id },
+          });
+          if (!configureDecision.allowed) {
+            throw forbidden(
+              configureDecision.explanation ??
+                "Missing permission to manage the target agent",
+              { code: "forbidden", reason: configureDecision.reason },
+            );
+          }
+        } else {
+          if (targetCompany.requireBoardApprovalForNewAgents) {
+            throw conflict(
+              "Direct agent creation requires board approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
+              { code: "board_approval_required" },
+            );
+          }
+          agent = await createHeadlessAgentInTransaction(tx as unknown as Db, {
+            companyId: targetCompanyId,
+            name: requestedName,
+            role: normalizeAgentRole(challenge.requestedAgentRole),
+            createdByUserId: userId,
+          });
+        }
+
+        const [createdAgentKey] = await tx
+          .insert(agentApiKeys)
+          .values({
+            agentId: agent.id,
+            companyId: targetCompanyId,
+            name: challenge.pendingKeyName,
+            keyHash: challenge.pendingKeyHash,
+            responsibleUserId: userId,
+          })
+          .returning();
+
+        const approvedAt = challenge.approvedAt ?? new Date();
+        const updated = await tx
+          .update(cliAuthChallenges)
+          .set({
+            approvedByUserId: userId,
+            approvedAgentId: agent.id,
+            requestedCompanyId: targetCompanyId,
+            approvedAt,
+            updatedAt: new Date(),
+          })
+          .where(eq(cliAuthChallenges.id, challenge.id))
+          .returning()
+          .then((rows) => rows[0] ?? challenge);
+
+        await logActivity(tx as unknown as Db, {
+          companyId: targetCompanyId,
+          actorType: "user",
+          actorId: userId,
+          action: "agent_api_key.created",
+          entityType: "agent",
+          entityId: agent.id,
+          details: {
+            agentId: agent.id,
+            agentName: agent.name,
+            agentApiKeyId: createdAgentKey.id,
+            name: createdAgentKey.name,
+            challengeId: updated.id,
+          },
+        }, publications);
+
+        return { status: "approved" as const, challenge: updated, created: true };
       }
 
       let boardKeyId = challenge.boardApiKeyId;

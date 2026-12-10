@@ -1,3 +1,5 @@
+import { dashboardConversationCondition, dashboardConversationReadable } from "./responsibility-privacy.js";
+import { readOncePerAuthorizationCheck, readOncePerRequest } from "./authorization-read-scope.js";
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
@@ -10,6 +12,8 @@ import {
   approvals,
   issueApprovals,
   authUsers,
+  channelAccessMembers,
+  channels,
   companyMemberships,
   chatConversations,
   chatDeliveries,
@@ -171,6 +175,7 @@ export type AuthorizationDecision = {
     | "deny_agent_interaction"
     | "deny_low_trust_boundary"
     | "deny_issue_private"
+    | "deny_dashboard_conversation_private"
     | "deny_project_private"
     | "deny_scope"
     | "deny_unsupported_action";
@@ -188,6 +193,54 @@ type PrincipalGrantDecision = AuthorizationDecision & {
 
 function companyIdForResource(resource: AuthorizationResource) {
   return resource.companyId;
+}
+
+function plainAuthorizationActionPhrase(action: AuthorizationAction): string {
+  switch (action) {
+    case "tasks:assign": return "assign this task";
+    case "issue:mutate": return "change this task";
+    case "issue:comment": return "comment on this task";
+    case "issue:read": return "view this task";
+    case "agent_config:read": return "view this agent's settings";
+    case "agent_config:update": return "change this agent's settings";
+    case "agent_instructions:update": return "change this agent's instructions";
+    case "skill_config:update": return "change skills";
+    case "secrets:read": return "read secrets";
+    case "secrets:propose": return "propose secrets";
+    case "project:read": return "view this project";
+    case "project:write_workspace": return "change this project's workspace";
+    default: return "do this";
+  }
+}
+
+const lowerFirst = (text: string) => `${text.charAt(0).toLowerCase()}${text.slice(1)}`;
+
+type AuthorizationDenialReason = Exclude<AuthorizationDecision["reason"], `allow_${string}`>;
+
+const PLAIN_DELEGATED_USER_DENIALS: Record<AuthorizationDenialReason, (subject: string, action: string) => string> = {
+  deny_missing_membership: (subject) => `${subject} is no longer an active member of this company.`,
+  deny_company_boundary: (subject) => `${subject} cannot act in this company.`,
+  deny_unauthenticated: (subject) => `Paperclip could not confirm who ${lowerFirst(subject)} is.`,
+  deny_missing_grant: (subject, action) => `${subject} does not have permission to ${action}.`,
+  deny_no_grant: (subject, action) => `${subject} does not have permission to ${action}.`,
+  deny_scope: (subject, action) => `${subject} does not have permission to ${action}.`,
+  deny_unsupported_action: (subject, action) => `${subject} does not have permission to ${action}.`,
+  deny_missing_consent: (subject) => `${subject} can propose this change, but it needs approval before it is applied.`,
+  deny_policy_restricted: (subject, action) => `This company's access policy does not let ${lowerFirst(subject)} ${action}.`,
+  deny_low_trust_boundary: (subject, action) => `This company's limits for this agent do not let ${lowerFirst(subject)} ${action}.`,
+  deny_agent_interaction: (_subject, action) => `Agents are not allowed to ${action} in this company; a person who manages permissions can change this.`,
+  deny_issue_private: (subject) => `${subject} cannot see this private task.`,
+  deny_dashboard_conversation_private: (subject) => `${subject} cannot see this personal dashboard conversation.`,
+  deny_project_private: (subject) => `${subject} cannot see this private project.`,
+  inbox_target_user_unresolved: () => "Paperclip could not tell whose inbox this is.",
+  inbox_management_disabled: () => "This person has turned off agent management of their inbox.",
+  inbox_agent_not_allowed: () => "This agent is not on the list of agents this person allows to manage their inbox.",
+};
+
+export function plainDelegatedUserDenial(subject: string, decision: Pick<AuthorizationDecision, "reason">, action: AuthorizationAction): string {
+  const phrase = plainAuthorizationActionPhrase(action);
+  const explain = decision.reason.startsWith("allow_") ? null : PLAIN_DELEGATED_USER_DENIALS[decision.reason as AuthorizationDenialReason];
+  return explain ? explain(subject, phrase) : `${subject} does not have permission to ${phrase}.`;
 }
 
 function permissionForAction(action: AuthorizationAction): PermissionKey | null {
@@ -304,6 +357,8 @@ type IssueAuthorizationRow = {
   parentId: string | null;
   assigneeAgentId: string | null;
   assigneeUserId: string | null;
+  conversationAgentId: string | null;
+  conversationUserId: string | null;
   checkoutRunId: string | null;
   status: string;
   executionPolicy: unknown;
@@ -311,7 +366,7 @@ type IssueAuthorizationRow = {
   originId: string | null;
 };
 
-function evaluateAuthorizationPolicyForAssignment(
+export function evaluateAuthorizationPolicyForAssignment(
   policy: Record<string, unknown> | null | undefined,
   label: string,
 ): AssignmentPolicyEffect {
@@ -610,16 +665,36 @@ export async function canActorReadProjectPrivacy(db: Db | DbTransaction, actor: 
     .limit(1).then(rows => rows.length > 0);
 }
 
+type IssuePrivacyPrincipal = NonNullable<ReturnType<typeof issuePrivacyPrincipal>>;
+
+function implicitIssueOwnerCondition(
+  columns: {
+    responsibleUserId: SQL;
+    createdByUserId: SQL;
+    assigneeUserId: SQL;
+    assigneeAgentId: SQL;
+  },
+  principal: IssuePrivacyPrincipal | null,
+): SQL<boolean> {
+  if (!principal) return sql<boolean>`false`;
+  const match = principal.type === "agent"
+    ? sql`${columns.assigneeAgentId} = ${principal.id}`
+    : sql`(${columns.responsibleUserId} = ${principal.id} or ${columns.createdByUserId} = ${principal.id} or ${columns.assigneeUserId} = ${principal.id})`;
+  // Strictly true or false: callers like approvalReadSqlCondition negate this predicate.
+  return sql<boolean>`coalesce(${match}, false)`;
+}
+
 /** One predicate for direct reads and SQL pushdown. Grants flow only from a task
  * to its privacy descendants, never from a child to its ancestors or siblings.
  * UNION bounds traversal even if historical data contains a cycle. */
 function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean> {
   const principal = issuePrivacyPrincipal(actor);
-  const implicit = principal?.type === "agent"
-    ? sql`n.assignee_agent_id = ${principal.id}`
-    : principal?.type === "user"
-      ? sql`(n.responsible_user_id = ${principal.id} or n.created_by_user_id = ${principal.id} or n.assignee_user_id = ${principal.id})`
-      : sql`false`;
+  const implicit = implicitIssueOwnerCondition({
+    responsibleUserId: sql`n.responsible_user_id`,
+    createdByUserId: sql`n.created_by_user_id`,
+    assigneeUserId: sql`n.assignee_user_id`,
+    assigneeAgentId: sql`n.assignee_agent_id`,
+  }, principal);
   const grant = principal ? sql`exists (
     select 1 from ${issueAccessGrants} g where g.issue_id = n.id
       and g.subject_type = ${principal.type} and g.subject_id = ${principal.id}
@@ -631,7 +706,40 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
     where p.id = n.project_id and p.company_id = n.company_id and p.visibility = 'private'
       and m.subject_type = ${principal.type} and m.subject_id = ${principal.id}
   )` : sql`false`;
-  return sql<boolean>`exists (
+  const issueChannelMember = principal ? sql`exists (
+    select 1 from ${channels} ch
+    where ch.id = ${issues.channelId} and ch.company_id = ${issues.companyId} and ch.visibility = 'private'
+      and (
+        ${principal.type === "agent" ? sql`ch.created_by_agent_id = ${principal.id}` : sql`ch.created_by_user_id = ${principal.id}`}
+        or exists (
+          select 1 from ${channelAccessMembers} cm
+          where cm.channel_id = ch.id and cm.subject_type = ${principal.type} and cm.subject_id = ${principal.id}
+        )
+      )
+  )` : sql`false`;
+  const channelPrivacyGate = sql<boolean>`(${issues.channelId} is null or not exists (
+    select 1 from ${channels} ch
+    where ch.id = ${issues.channelId} and ch.company_id = ${issues.companyId} and ch.visibility = 'private'
+  ) or ${issueChannelMember})`;
+  // A task with no private ancestor (open, no privacy parent, and either no
+  // project or a non-private project) — or one where this principal already
+  // holds implicit access directly on the row — satisfies the privacy check
+  // without running the recursive ancestor walk per row. Private channel gates
+  // stay outside this OR so channel privacy is always enforced, and every branch
+  // is strictly two-valued so `NOT (readable)` never collapses to NULL.
+  const directImplicit = implicitIssueOwnerCondition({
+    responsibleUserId: sql`${issues.responsibleUserId}`,
+    createdByUserId: sql`${issues.createdByUserId}`,
+    assigneeUserId: sql`${issues.assigneeUserId}`,
+    assigneeAgentId: sql`${issues.assigneeAgentId}`,
+  }, principal);
+  const openUnrestricted = sql<boolean>`coalesce(${issues.visibility} = 'open'
+    and ${issues.privacyParentIssueId} is null
+    and (${issues.projectId} is null or not exists (
+      select 1 from ${projects} pp
+      where pp.id = ${issues.projectId} and pp.company_id = ${issues.companyId} and pp.visibility = 'private'
+    )), false)`;
+  return sql<boolean>`coalesce(${channelPrivacyGate} and (${openUnrestricted} or ${directImplicit} or exists (
     with recursive privacy_ancestors as (
       select p.id, p.company_id, p.privacy_parent_issue_id, p.visibility, p.project_id,
         p.responsible_user_id, p.created_by_user_id, p.assignee_user_id, p.assignee_agent_id
@@ -652,13 +760,21 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
     )
     select 1 from privacy_ancestors n
     where ${implicit} or ${grant} or ${projectMember}
+      or (n.id = ${issues.id} and ${issueChannelMember}
+        and not exists (select 1 from projects pp where pp.id = n.project_id and pp.company_id = n.company_id and pp.visibility = 'private')
+        and not exists (
+          select 1 from privacy_ancestors restricted
+          left join projects private_project on private_project.id = restricted.project_id
+            and private_project.company_id = restricted.company_id
+          where restricted.id <> n.id and (restricted.visibility = 'private' or private_project.visibility = 'private')
+        ))
       or not exists (
         select 1 from privacy_ancestors restricted
         left join projects private_project on private_project.id = restricted.project_id
           and private_project.company_id = restricted.company_id
         where restricted.visibility = 'private' or private_project.visibility = 'private'
       )
-  )`;
+  )), false)`;
 }
 
 function issuePrivacyCondition(actor: AuthorizationActor): SQL<boolean> {
@@ -678,15 +794,23 @@ export async function canActorReadIssuePrivacy(db: Db | DbTransaction, actor: Au
 }
 
 /** Filter every externally reachable task query with the same privacy predicate. */
+export async function readInstanceAdmin(db: Db | DbTransaction, userId: string): Promise<boolean> {
+  return db
+    .select({ id: instanceUserRoles.id })
+    .from(instanceUserRoles)
+    .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
+    .limit(1)
+    .then((rows) => rows.length > 0);
+}
+
 export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
-  if (actor.authorizingUserId) return issuePrivacyCondition(actor);
-  if (issuePrivacyMode() !== "enforce") return sql<boolean>`true`;
-  if (actor.source === "local_implicit" || actor.isInstanceAdmin) return sql<boolean>`true`;
+  const personal = dashboardConversationCondition(actor);
+  if (actor.authorizingUserId) return sql<boolean>`(${personal} and ${issuePrivacyCondition(actor)})`;
+  if (issuePrivacyMode() !== "enforce") return personal;
+  if (actor.source === "local_implicit" || actor.isInstanceAdmin) return personal;
   if (actor.type === "board" && !actor.ignoreInstanceAdmin && actor.source !== "cloud_tenant"
-    && await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
-      .where(and(eq(instanceUserRoles.userId, actor.userId ?? ""), eq(instanceUserRoles.role, "instance_admin")))
-      .limit(1).then(rows => rows.length > 0)) return sql<boolean>`true`;
-  return issuePrivacyCondition(actor);
+    && await readOncePerRequest(`admin:${actor.userId ?? ""}`, () => readInstanceAdmin(db, actor.userId ?? ""))) return personal;
+  return sql<boolean>`(${personal} and ${issuePrivacyCondition(actor)})`;
 }
 
 /** SQL equivalent used for project list/search pushdown. */
@@ -698,15 +822,7 @@ export async function projectReadSqlCondition(db: Db | DbTransaction, actor: Aut
     actor.type === "board"
     && !actor.ignoreInstanceAdmin
     && actor.source !== "cloud_tenant"
-    && Boolean(await db
-      .select({ id: instanceUserRoles.id })
-      .from(instanceUserRoles)
-      .where(and(
-        eq(instanceUserRoles.userId, actor.userId ?? ""),
-        eq(instanceUserRoles.role, "instance_admin"),
-      ))
-      .limit(1)
-      .then((rows) => rows[0] ?? null))
+    && await readOncePerRequest(`admin:${actor.userId ?? ""}`, () => readInstanceAdmin(db, actor.userId ?? ""))
   ) return sql<boolean>`true`;
   return projectPrivacyCondition(actor);
 }
@@ -844,7 +960,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     for (let offset = 0; offset < issueIds.length; offset += 500) {
       const rows = await db.select({
         id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
-        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, checkoutRunId: issues.checkoutRunId,
+        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+        conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
+        checkoutRunId: issues.checkoutRunId,
         status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
         visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
         responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
@@ -881,18 +999,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
 
   async function isInstanceAdmin(userId: string | null | undefined): Promise<boolean> {
     if (!userId) return false;
-    return batchRead(`admin:${userId}`, async () => {
-      if (
-        await db
-          .select({ id: instanceUserRoles.id })
-          .from(instanceUserRoles)
-          .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
-          .then((rows) => rows[0] ?? null)
-      ) {
-        return true;
-      }
-      return false;
-    });
+    return batchRead(`admin:${userId}`, () => readOncePerRequest(`admin:${userId}`, () => readInstanceAdmin(db, userId)));
   }
 
   async function getActiveMembership(
@@ -900,7 +1007,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     principalType: PrincipalType,
     principalId: string,
   ) {
-    return batchRead(`membership:${companyId}:${principalType}:${principalId}`, async () => {
+    const key = `membership:${companyId}:${principalType}:${principalId}`;
+    return batchRead(key, () => readOncePerRequest(key, async () => {
       return db
         .select()
         .from(companyMemberships)
@@ -913,7 +1021,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           ),
         )
         .then((rows) => rows[0] ?? null);
-    });
+    }));
   }
 
   async function loadResponsibleUserSnapshot(companyId: string, userId: string): Promise<ResponsibleUserSnapshot> {
@@ -990,7 +1098,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     principalId: string,
     permissionKey: PermissionKey,
   ) {
-    return db
+    return readOncePerAuthorizationCheck(`grant:${companyId}:${principalType}:${principalId}:${permissionKey}`, () => db
       .select()
       .from(principalPermissionGrants)
       .where(
@@ -1001,7 +1109,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           eq(principalPermissionGrants.permissionKey, permissionKey),
         ),
       )
-      .then((rows) => rows[0] ?? null);
+      .then((rows) => rows[0] ?? null));
   }
 
   async function decidePrincipalGrant(input: {
@@ -1017,7 +1125,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       return deny({
         action: input.action,
         reason: "deny_missing_membership",
-        explanation: `${input.principalType} principal ${input.principalId} is not an active member of company ${input.companyId}.`,
+        explanation: input.principalType === "agent" ? "This agent is not an active member of this company." : "This user is not an active member of this company.",
       });
     }
 
@@ -1114,6 +1222,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         parentId: issues.parentId,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
+        conversationAgentId: issues.conversationAgentId,
+        conversationUserId: issues.conversationUserId,
         checkoutRunId: issues.checkoutRunId,
         status: issues.status,
         executionPolicy: issues.executionPolicy,
@@ -1415,6 +1525,18 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           input.resource.issueId === input.resolution.humanDirectedIssueId) {
         return lowTrustAllow("Allowed on the exact task directed by an authenticated human.");
       }
+      if (input.resource.issueId) {
+        const targetIssue = await loadIssue(input.resource.issueId);
+        if (
+          targetIssue &&
+          targetIssue.companyId === boundary.companyId &&
+          targetIssue.conversationAgentId === input.actorAgentId &&
+          Boolean(targetIssue.conversationUserId) &&
+          (!input.actor.onBehalfOfUserId || targetIssue.conversationUserId === input.actor.onBehalfOfUserId)
+        ) {
+          return lowTrustAllow("Allowed on the actor's own agent conversation.");
+        }
+      }
       if (input.action === "issue:comment" && input.directParentReportTarget) {
         if (
           input.resource.issueId &&
@@ -1449,7 +1571,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       return lowTrustDeny("Issue is outside this low-trust boundary.");
     }
 
-    if (input.action === "tasks:assign" || input.action === "project:write_workspace") {
+    if (input.action === "project:write_workspace") {
+      return lowTrustDeny("Low-trust agents cannot modify project workspaces.");
+    }
+
+    if (input.action === "tasks:assign") {
       if (input.resource.type !== "issue") {
         return lowTrustDeny("Low-trust task assignment is missing an issue resource.");
       }
@@ -2223,7 +2349,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           return deny({
             action: input.action,
             reason: "deny_missing_membership",
-            explanation: `user principal ${input.actor.userId} is not an active member of company ${companyId}.`,
+            explanation: "This user is not an active member of this company.",
           });
         }
         if (
@@ -2265,7 +2391,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           return deny({
             action: input.action,
             reason: "deny_missing_membership",
-            explanation: `user principal ${input.actor.userId} is not an active member of company ${companyId}.`,
+            explanation: "This user is not an active member of this company.",
           });
         }
         return deny({
@@ -2441,7 +2567,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         return deny({
           action: input.action,
           reason: "deny_missing_membership",
-          explanation: `Inbox target user ${targetUserId} is not an active member of company ${companyId}.`,
+          explanation: "The person whose inbox was requested is not an active member of this company.",
         });
       }
 
@@ -2486,14 +2612,14 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           return deny({
             action: input.action,
             reason: "inbox_management_disabled",
-            explanation: `Inbox management is disabled for user ${targetUserId}.`,
+            explanation: "This person has turned off agent management of their inbox.",
           });
         }
         if (policy?.mode === "allowlist" && !policy.allowedAgentIds.includes(actorAgentId)) {
           return deny({
             action: input.action,
             reason: "inbox_agent_not_allowed",
-            explanation: `Agent ${actorAgentId} is not allowed to manage user ${targetUserId}'s inbox.`,
+            explanation: "This agent is not on the list of agents this person allows to manage their inbox.",
           });
         }
         if (policy?.mode === "open" || policy?.mode === "allowlist") {
@@ -2531,14 +2657,14 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         return deny({
           action: input.action,
           reason: "inbox_management_disabled",
-          explanation: `Inbox management is disabled for user ${targetUserId}.`,
+          explanation: "This person has turned off agent management of their inbox.",
         });
       }
       if (policy?.mode === "allowlist" && !policy.allowedAgentIds.includes(actorAgentId)) {
         return deny({
           action: input.action,
           reason: "inbox_agent_not_allowed",
-          explanation: `Agent ${actorAgentId} is not allowed to manage user ${targetUserId}'s inbox.`,
+          explanation: "This agent is not on the list of agents this person allows to manage their inbox.",
         });
       }
 
@@ -2822,7 +2948,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       : deny({
           action: input.action,
           reason: "deny_missing_membership",
-          explanation: `Responsible user ${responsibleUserId} is unavailable for company ${companyId}.`,
+          explanation: "The person this agent acts for is no longer an active member of this company.",
         });
 
     if (
@@ -2841,8 +2967,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       code: denyCode,
       explanation:
         denyCode === "RESPONSIBLE_USER_UNAVAILABLE"
-          ? `Responsible user ${responsibleUserId} is unavailable for company ${companyId}.`
-          : `Responsible user ${responsibleUserId} is not authorized for ${input.action}: ${userDecision.explanation}`,
+          ? "The person this agent acts for is no longer an active member of this company."
+          : plainDelegatedUserDenial("The person this agent acts for", userDecision, input.action),
       grant: userDecision.grant,
     });
 
@@ -2893,7 +3019,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return deny({
       action: input.action,
       reason: userDecision.reason,
-      explanation: `Authorizing user is not authorized for ${input.action}: ${userDecision.explanation}`,
+      explanation: plainDelegatedUserDenial("The person who authorized this agent", userDecision, input.action),
       grant: userDecision.grant,
     });
   }
@@ -2975,9 +3101,6 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       || input.resource.type !== "issue"
       || !input.resource.issueId
       || !intersectedDecision.allowed
-      || intersectedDecision.reason === "allow_instance_admin"
-      || intersectedDecision.reason === "allow_local_board"
-      || (!input.actor.authorizingUserId && issuePrivacyMode() === "off")
     ) return intersectedDecision;
 
     const resource = input.resource;
@@ -2987,6 +3110,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         .select({
           id: issues.id,
           companyId: issues.companyId,
+          originKind: issues.originKind, originId: issues.originId,
           visibility: issues.visibility,
           privacyRootIssueId: issues.privacyRootIssueId,
           responsibleUserId: issues.responsibleUserId,
@@ -2998,6 +3122,15 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         .from(issues)
         .where(and(eq(issues.id, resource.issueId!), eq(issues.companyId, resource.companyId)))
         .then((rows) => rows[0] ?? null);
+      if (issue && !dashboardConversationReadable(input.actor, issue)) {
+        return deny({
+          action: input.action,
+          reason: "deny_dashboard_conversation_private",
+          explanation: "This personal dashboard conversation is private.",
+        });
+      }
+      if (intersectedDecision.reason === "allow_instance_admin" || intersectedDecision.reason === "allow_local_board"
+        || (!input.actor.authorizingUserId && issuePrivacyMode() === "off")) return intersectedDecision;
       if (!issue || (retainedIssue?.companyId === resource.companyId
         ? retainedIssue.readable : await canActorReadIssuePrivacy(db, input.actor, issue))) return intersectedDecision;
 
@@ -3074,14 +3207,16 @@ export async function approvalReadSqlCondition(db: Db | DbTransaction, actor: Au
   return sql<boolean>`not exists (
     select 1 from (values (${approvals.payload}->>'issueId'), (${approvals.payload}->>'sourceIssueId')) claimed(id)
       where claimed.id is not null and not exists (
-        select 1 from ${issues} where ${issues.id}::text = claimed.id and ${issues.companyId} = ${approvals.companyId})
+        select 1 from ${issues}
+          where ${issues.id} = ${canonicalExecutionUuid(sql`claimed.id`)}
+            and ${issues.companyId} = ${approvals.companyId}
+            and ${readable})
   ) and not exists (
-    select 1 from ${issues} where ${issues.companyId} = ${approvals.companyId}
-      and (${issues.id}::text = ${approvals.payload}->>'issueId'
-        or ${issues.id}::text = ${approvals.payload}->>'sourceIssueId'
-        or exists (select 1 from ${issueApprovals} ia where ia.approval_id = ${approvals.id}
-          and ia.company_id = ${approvals.companyId} and ia.issue_id = ${issues.id}))
-      and not (${readable})
+    select 1 from ${issueApprovals} ia
+      inner join ${issues} on ${issues.id} = ia.issue_id and ${issues.companyId} = ${approvals.companyId}
+      where ia.approval_id = ${approvals.id}
+        and ia.company_id = ${approvals.companyId}
+        and not coalesce(${readable}, false)
   )`;
 }
 
@@ -3114,7 +3249,7 @@ export async function canPublishIssueToChatAudience(
       if (!conversation?.isDirectMessage) return false;
       const recipients = await tx.selectDistinct({ principalId: chatDeliveries.principalId }).from(chatDeliveries)
         .where(and(eq(chatDeliveries.conversationId, conversation.id), eq(chatDeliveries.companyId, publication.companyId),
-          inArray(chatDeliveries.eventKind, ["message", "mention"])));
+          inArray(chatDeliveries.eventKind, ["message", "mention", "direct_message"])));
       if (!recipients.length || recipients.some(recipient => !recipient.principalId)) return false;
       for (const recipient of recipients) {
         const [link] = await tx.select().from(chatIdentityLinks).where(and(
