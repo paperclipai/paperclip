@@ -12915,7 +12915,12 @@ async function executePaperclipNativeSessionAttempt(
       }
     }
     if (remoteWarmRecovery && !releasedRecoveryUnavailable) {
-      if (!recovered?.recovered || !recovered.session) throw new Error("runner_state_identity_mismatch: remote_warm_session_unproven");
+      if (!recovered?.recovered || !recovered.session) {
+        throw new Error(
+          "runner_state_identity_mismatch: remote_warm_session_unproven",
+          recovered?.cause !== undefined ? { cause: recovered.cause } : undefined,
+        );
+      }
       const movedSession = remoteWarmRecovery.portableSourceTaskId !== undefined;
       // A portable resume already starts a new Runner. Its run attachment
       // prepares the current tools and runtime on the verified target.

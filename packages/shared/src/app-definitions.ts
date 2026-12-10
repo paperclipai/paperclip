@@ -163,6 +163,39 @@ export function getAvailableConnectionMethods(app: AppDefinition): ConnectionMet
  * left every write action Off. Capability metadata is the durable signal; apps
  * without an explicit write/draft capability retain their declared order.
  */
+export function connectionMethodUsesManagedConnector(
+  method: ConnectionMethodDef | null | undefined,
+): boolean {
+  return method?.oauthStrategy === "paperclip_cloud_connector"
+    || method?.oauthStrategy === "paperclip_id_connector";
+}
+
+/**
+ * Resolve the alternate non-managed method offered on the Paperclip Cloud
+ * unavailable/enrollment screen when a managed OAuth profile is withheld.
+ *
+ * Reads availability-filtered methods from the runtime gallery entry so an
+ * unavailable ownership mode is never offered, preferring customer-owned OAuth
+ * apps first and falling back to an available tool API-key method.
+ */
+export function getManagedConnectorFallbackMethod(
+  app: AppDefinition | null | undefined,
+): ConnectionMethodDef | null {
+  if (!app) return null;
+  const availableMethods = getAvailableConnectionMethods(app);
+  const customOAuthMethod = availableMethods.find((candidate) =>
+    connectionMethodAcceptsCustomerOAuthClient(candidate)
+    && !connectionMethodSupportsAutomaticOAuth(candidate),
+  );
+  if (customOAuthMethod) return customOAuthMethod;
+  return availableMethods.find((candidate) =>
+    candidate.auth === "api_key"
+    && candidate.transport !== "runtime_auth"
+    && candidate.purpose !== "ai"
+    && candidate.purpose !== "channel",
+  ) ?? null;
+}
+
 export function getRecommendedConnectionMethod(
   methods: readonly ConnectionMethodDef[],
 ): ConnectionMethodDef | null {
@@ -170,10 +203,7 @@ export function getRecommendedConnectionMethod(
     const capabilityKey = method.capabilityProfile?.key;
     return capabilityKey === "write" || capabilityKey === "draft";
   });
-  const managedMethods = methods.filter((method) =>
-    method.oauthStrategy === "paperclip_cloud_connector"
-    || method.oauthStrategy === "paperclip_id_connector"
-  );
+  const managedMethods = methods.filter(connectionMethodUsesManagedConnector);
 
   // Prefer the permissions needed for agent work, then the simplest sign-in.
   // Explicit read-only selections pass their own capability group here.
@@ -196,7 +226,7 @@ export function getAvailableConnectionMethod(
 
 export function connectionMethodSupportsAutomaticOAuth(method: ConnectionMethodDef | null | undefined): boolean {
   return method?.auth === "oauth" && (
-    (method.oauthStrategy === "paperclip_cloud_connector" || method.oauthStrategy === "paperclip_id_connector")
+    connectionMethodUsesManagedConnector(method)
     || method.ownershipModes.includes("dcr")
   );
 }

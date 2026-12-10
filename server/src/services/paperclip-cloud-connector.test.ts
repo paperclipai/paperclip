@@ -475,6 +475,50 @@ describe("Paperclip Cloud connector", () => {
   });
 
   it.each([
+    ["https://auth.buffer.com/auth?client_id=client&state=broker-state", true],
+    ["https://mcp.buffer.com/auth", false],
+    ["https://auth.buffer.com/other", false],
+  ])("validates Buffer's exact authorization endpoint %s", async (authorizationUrl, accepted) => {
+    const keys = config();
+    const connector = createPaperclipCloudConnector({
+      config: keys.config,
+      request: vi.fn(async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        const claims = JSON.parse(Buffer.from(body.request.split(".")[1], "base64url").toString("utf8"));
+        expect(claims).toMatchObject({
+          prv: "buffer",
+          prf: "buffer.mcp",
+          scp: ["account:read", "posts:read", "posts:write", "ideas:read", "ideas:write", "offline_access"],
+        });
+        return Response.json({
+          confirmationUrl: "https://my.example.test/connections/confirm?session=test",
+          authorizationUrl,
+          expiresAt: "2099-01-01T00:00:00Z",
+        });
+      }) as typeof fetch,
+    });
+    const result = connector.startAuthorization({
+      subject,
+      companyId,
+      profile: "buffer.mcp",
+      returnUri: "https://paperclip.example.test/api/tools/oauth/cloud-connector/callback",
+      returnState: "state",
+    });
+    if (accepted) await expect(result).resolves.toMatchObject({ authorizationUrl });
+    else await expect(result).rejects.toMatchObject({ code: "CONNECTOR_BAD_RESPONSE" });
+  });
+
+  it("offers Buffer managed sign-in only when buffer.mcp is advertised and falls back to API key otherwise", () => {
+    const buffer = APP_DEFINITIONS.find((app) => app.slug === "buffer")!;
+    const advertised = appWithPaperclipCloudConnectorAvailability(buffer, ["buffer.mcp"], true);
+    expect(advertised.methods.map((method) => method.key)).toEqual(["managed", "mcp-api-key", "mcp-oauth"]);
+    expect(advertised.ownershipAvailability?.platform_shared).toBe(true);
+    const unavailable = appWithPaperclipCloudConnectorAvailability(buffer, [], true);
+    expect(unavailable.methods.map((method) => method.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
+    expect(unavailable.ownershipAvailability?.platform_shared).toBe(false);
+  });
+
+  it.each([
     ["https://www.linkedin.com/oauth/v2/authorization?client_id=client&state=broker-state", true],
     ["https://api.linkedin.com/oauth/v2/authorization", false],
     ["https://www.linkedin.com/other", false],
