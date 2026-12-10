@@ -3007,6 +3007,9 @@ fn pi_thinking_change_cannot_attach_to_an_existing_provider_identity() {
                 .contains("requires the same settled ACPX provider profile and session"),
             "unexpected thinking identity rejection: {error}"
         );
+        // The saved conversation is settled, so the controller may continue
+        // the task in a fresh provider session.
+        assert_eq!(error.classification(), Some(PROVIDER_STATE_INCOMPATIBLE));
         assert_eq!(fs::read(&state_path).unwrap(), prior);
     }
     executor

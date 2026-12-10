@@ -1724,4 +1724,236 @@ describe("issue execution policy routes", () => {
       expect.objectContaining({ expectedExecutionPolicy: issue.executionPolicy }),
     );
   });
+
+  describe("expectedExecutionStageId stage fencing on PATCH /issues/:id", () => {
+    const stage1Id = "11111111-1111-4111-8111-111111111111";
+    const stage2Id = "22222222-2222-4222-8222-222222222222";
+    const attempt1Id = "44444444-4444-4444-8444-444444444444";
+    const attempt2Id = "55555555-5555-4555-8555-555555555555";
+    const returnAgentId = "33333333-3333-4333-8333-333333333333";
+
+    const pendingHumanApprovalIssue = (overrides: Record<string, unknown> = {}) => {
+      const issue = {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        companyId: "company-1",
+        status: "in_review",
+        assigneeAgentId: null,
+        assigneeUserId: "local-board",
+        createdByUserId: "local-board",
+        identifier: "TASK-1",
+        title: "Review task updates",
+        executionPolicy: normalizeIssueExecutionPolicy({
+          stages: [
+            {
+              id: stage1Id,
+              type: "approval",
+              participants: [{ type: "user", userId: "local-board" }],
+            },
+            {
+              id: stage2Id,
+              type: "approval",
+              participants: [{ type: "user", userId: "other-approver" }],
+            },
+          ],
+        })!,
+        executionState: {
+          status: "pending",
+          currentStageId: stage1Id,
+          currentStageAttemptId: attempt1Id,
+          currentStageIndex: 0,
+          currentStageType: "approval",
+          currentParticipant: { type: "user", agentId: null, userId: "local-board" },
+          returnAssignee: { type: "agent", agentId: returnAgentId, userId: null },
+          reviewRequest: null,
+          completedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+        },
+        monitorAttemptCount: 0,
+        monitorNextCheckAt: null,
+        monitorLastTriggeredAt: null,
+        monitorNotes: null,
+        monitorScheduledBy: null,
+        ...overrides,
+      };
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...issue,
+        ...patch,
+        updatedAt: new Date(),
+      }));
+      mockIssueService.addComment.mockResolvedValue({
+        id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        companyId: "company-1",
+        issueId: issue.id,
+        authorAgentId: null,
+        authorUserId: "local-board",
+        body: "Approved after review",
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      return issue;
+    };
+
+    it("records a fenced approval decision and passes expectedExecutionStageId to svc.update", async () => {
+      pendingHumanApprovalIssue();
+
+      const res = await request(await createApp())
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({
+          status: "done",
+          comment: "Approved after review",
+          expectedExecutionStageId: stage1Id,
+          expectedExecutionStageAttemptId: attempt1Id,
+        });
+
+      expect(res.status).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        expect.objectContaining({
+          expectedExecutionStageId: stage1Id,
+          expectedExecutionStageAttemptId: attempt1Id,
+          status: "in_review",
+          assigneeUserId: "other-approver",
+        }),
+        expect.anything(),
+      );
+      expect(mockDbInsertValues).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stageId: stage1Id,
+          stageType: "approval",
+          actorUserId: "local-board",
+          outcome: "approved",
+          body: "Approved after review",
+        }),
+      );
+      expect(mockIssueService.addComment).toHaveBeenCalled();
+    });
+
+    it("returns 409 before writing when expectedExecutionStageId no longer matches the pending stage", async () => {
+      pendingHumanApprovalIssue({
+        executionState: {
+          status: "pending",
+          currentStageId: stage2Id,
+          currentStageIndex: 1,
+          currentStageType: "approval",
+          currentParticipant: { type: "user", agentId: null, userId: "other-approver" },
+          returnAssignee: { type: "agent", agentId: returnAgentId, userId: null },
+          reviewRequest: null,
+          completedStageIds: [stage1Id],
+          lastDecisionId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          lastDecisionOutcome: "approved",
+        },
+      });
+
+      const res = await request(await createApp())
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({
+          status: "done",
+          comment: "Duplicate approval click",
+          expectedExecutionStageId: stage1Id,
+        });
+
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe("execution_stage_changed");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+      expect(mockDbInsertValues).not.toHaveBeenCalled();
+    });
+
+    it("returns 409 with participant mismatch when another board member submits with the current stage id", async () => {
+      pendingHumanApprovalIssue();
+
+      const res = await request(await createApp({
+        type: "board",
+        userId: "other-board-member",
+        companyIds: ["company-1"],
+        source: "local_implicit",
+        isInstanceAdmin: true,
+      }))
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({
+          status: "done",
+          comment: "Not the active approver",
+          expectedExecutionStageId: stage1Id,
+        });
+
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe("execution_stage_participant_mismatch");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+      expect(mockDbInsertValues).not.toHaveBeenCalled();
+    });
+
+    it("propagates 409 and skips comment creation when the stage changes before the row lock", async () => {
+      pendingHumanApprovalIssue();
+      const { conflict } = await import("../errors.js");
+      mockIssueService.update.mockRejectedValue(
+        conflict("This review or approval stage has changed. Refresh the task to see its current state.", {
+          code: "execution_stage_changed",
+        }),
+      );
+
+      const res = await request(await createApp())
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({
+          status: "done",
+          comment: "Concurrent approval",
+          expectedExecutionStageId: stage1Id,
+        });
+
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe("execution_stage_changed");
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    });
+
+    it("returns 409 before writing when a stale tab submits a prior review round's attempt id for the same stage", async () => {
+      pendingHumanApprovalIssue({
+        executionState: {
+          status: "pending",
+          currentStageId: stage1Id,
+          currentStageAttemptId: attempt2Id,
+          currentStageIndex: 0,
+          currentStageType: "approval",
+          currentParticipant: { type: "user", agentId: null, userId: "local-board" },
+          returnAssignee: { type: "agent", agentId: returnAgentId, userId: null },
+          reviewRequest: null,
+          completedStageIds: [],
+          lastDecisionId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          lastDecisionOutcome: "changes_requested",
+        },
+      });
+
+      const res = await request(await createApp())
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({
+          status: "done",
+          comment: "Stale approval from round 1",
+          expectedExecutionStageId: stage1Id,
+          expectedExecutionStageAttemptId: attempt1Id,
+        });
+
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe("execution_stage_changed");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+      expect(mockDbInsertValues).not.toHaveBeenCalled();
+    });
+
+    it("returns 422 when expectedExecutionStageAttemptId is supplied without expectedExecutionStageId", async () => {
+      pendingHumanApprovalIssue();
+
+      const res = await request(await createApp())
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({
+          status: "done",
+          comment: "Missing stage id",
+          expectedExecutionStageAttemptId: attempt1Id,
+        });
+
+      expect(res.status).toBe(422);
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    });
+  });
 });

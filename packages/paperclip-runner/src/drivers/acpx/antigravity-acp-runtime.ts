@@ -321,7 +321,7 @@ export async function openAntigravityAcpRuntime(
       ? { antigravity: { systemPrompt: { append: options.systemInstructions } } }
       : undefined;
     let opened: Json;
-    if (options.restoringSession === true) {
+    if (options.resumeIdentity !== undefined) {
       const saved = await readSavedSession(options.stateDirectory);
       if (!saved || saved.cwd !== options.cwd || saved.readOnly !== (options.readOnly === true)) {
         throw new AntigravitySavedStateIncompatibleError("the saved Antigravity conversation is missing or changed scope");

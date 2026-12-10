@@ -74,13 +74,11 @@ import { Link, Navigate, useLocation, useNavigate, useParams } from "@/lib/route
 import { describeError } from "@/api/errors";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+import { appGalleryPluginKey, appPluginHref } from "../app-plugin-routes";
+import { chatPluginDefinition } from "./chat-plugin";
 
 const tabs = ["settings", "access", "reviews", "conversations", "activity"] as const;
 type ChatTab = (typeof tabs)[number];
-const tabItems = tabs.map((value) => ({
-  value,
-  label: value[0].toUpperCase() + value.slice(1),
-}));
 const providerNames: Record<ChatProvider, string> = {
   speko: "Speko",
   agentmail: "AgentMail",
@@ -273,6 +271,9 @@ export function ChatEndpointDetail() {
         : false,
   });
   const endpoint = endpointQuery.data;
+  const endpointName = endpoint?.provider === "github"
+    ? endpoint.botLabel ?? endpoint.assignedAgentName
+    : endpoint?.assignedAgentName;
   const endpointView = useQueryView(endpointQuery);
   const avatarAgent = useQuery({
     queryKey: queryKeys.agents.detail(endpoint?.assignedAgentId ?? ""),
@@ -288,20 +289,20 @@ export function ChatEndpointDetail() {
 
   useEffect(() => {
     if (!endpoint || !activeTab) return;
+    const definition = chatPluginDefinition(endpoint.provider);
+    const slug = definition?.slug ?? endpoint.provider;
+    const pluginName = definition?.name ?? providerNames[endpoint.provider] ?? slug;
+    const tabLabel = activeTab[0].toUpperCase() + activeTab.slice(1);
+    const label = `${endpointName} ${tabLabel}`;
     setBreadcrumbs([
       { label: "Plugins", href: "/apps" },
-      {
-        label: `${endpoint.assignedAgentName} · ${providerNames[endpoint.provider]}`,
-        href: `/apps/chat/${endpoint.id}/settings`,
-      },
-      ...(reviewId ? [{ label: "Reviews", href: `/apps/chat/${endpoint.id}/reviews` }, { label: "Review" }] : [{
-        label:
-          tabItems.find((item) => item.value === activeTab)?.label ??
-          "Settings",
-      }]),
+      { label: pluginName, href: appPluginHref(appGalleryPluginKey(slug)) },
+      ...(reviewId
+        ? [{ label, href: `/apps/chat/${endpoint.id}/reviews` }, { label: "Review" }]
+        : [{ label }]),
     ]);
     return () => setBreadcrumbs([]);
-  }, [activeTab, endpoint, reviewId, setBreadcrumbs]);
+  }, [activeTab, endpoint, endpointName, reviewId, setBreadcrumbs]);
 
   if (!activeTab)
     return <Navigate replace to={`/apps/chat/${endpointId}/settings`} />;
@@ -341,7 +342,7 @@ export function ChatEndpointDetail() {
           <div className="min-w-0">
           <h1 ref={heading} tabIndex={-1} className={endpoint.provider === "speko" ? "flex items-center gap-3 text-xl font-bold" : "text-xl font-bold"}>
             {endpoint.provider === "speko" && <AppLogo name="Speko" brandKey="speko" size={36} />}
-            {endpoint.provider === "github" ? (endpoint.botLabel ?? endpoint.assignedAgentName) : endpoint.assignedAgentName}{endpoint.provider === "speko" ? " in Speko" : ""}
+            {endpointName}{endpoint.provider === "speko" ? " in Speko" : ""}
           </h1>
           <p className={cn("mt-1 flex flex-wrap items-center gap-2 text-sm text-muted-foreground", ANALYTICS_MASK_CLASS)}>
             {endpoint.provider === "github" ? <><AppLogo name="GitHub" brandKey="github" compact className="size-4! rounded-sm bg-transparent" /><Link to={`/agents/${endpoint.assignedAgentId}`} className="hover:underline">{endpoint.assignedAgentName}</Link>{endpoint.providerAccountLabel && <span>· {endpoint.providerAccountLabel}</span>}</> : endpoint.providerAccountLabel ?? (endpoint.provider === "agentmail" ? endpoint.botExternalId ?? "Email connection" : "Chat connection")}
