@@ -118,7 +118,7 @@ describe("durable Dot Runner integration", () => {
     expect(() => resolveNativeRuntimeMode(input)).toThrow("experimental settings");
     expect(resolveNativeRuntimeMode({ ...input, enabled: false, dotEnabled: true })).toMatchObject({ kind: "native", profile: { backend: "openai_dot_mcp" } });
     expect(() => resolveNativeRuntimeMode({ ...input, enabled: false, dotEnabled: true,
-      adapterConfig: { provider: "acpx", acpxAgent: "grok", model: "anthropic/claude-sonnet-4-6" },
+      adapterConfig: { provider: "acpx", acpxAgent: "codex", model: "gpt-5.6-sol" },
     })).toThrow("Paperclip Runner is experimental and disabled");
     expect(resolveHeartbeatNativeRuntimeMode({ ...input, enabled: false, dotEnabled: false,
       persisted: { runtimeMode: "native", runtimeModeReason: null, runtimeModeResolvedAt: new Date(), driverKind: "openai_dot_mcp" },
@@ -1251,7 +1251,8 @@ describe("durable Dot Runner integration", () => {
       const [boundRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
       const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.id, boundRun!.completionContractId!));
       const runtimeContext = nativeRuntimeContextFixture();
-      await writeFile(join(root, "AGENTS.md"), "Use Paperclip tools to save the report.");
+      const agentInstructions = "Use Paperclip tools to save the report.";
+      await writeFile(join(root, "AGENTS.md"), provider === "openai_dot" ? `${agentInstructions}\n`.repeat(130) : agentInstructions);
       runtimeContext.instructions.bundle.rootPath = root;
       runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
       const execution = buildNativeExecutionInput({ companyId: f.company.id, agentId: f.agent.id, runId: run!.id, issue: issue!,
@@ -1297,6 +1298,12 @@ describe("durable Dot Runner integration", () => {
         expect(JSON.stringify(f.received)).not.toContain("17 + 25");
         const work = await f.broker.read(f.principal, assignment!.id) as Awaited<ReturnType<typeof f.broker.read>> & { tools: unknown };
         expect(work.accounting).toEqual({ usage: null, cost: null });
+        if (provider === "openai_dot") {
+          expect(work).toMatchObject({
+            instructions: expect.stringContaining("…[truncated]"),
+            completionInstructions: expect.stringMatching(/paperclip_dot_tool.*paperclip_finish.*paperclip_block.*paperclip_dot_finish/),
+          });
+        }
         expect(work.status).toBe("offered");
         expect(observed.filter(event => event.eventType === "turn.started")).toHaveLength(0);
         expect(JSON.stringify(work)).not.toContain(root);

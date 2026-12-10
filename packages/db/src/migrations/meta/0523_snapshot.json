@@ -1,5 +1,5 @@
 {
-  "id": "d12081d2-2499-4620-9137-a03a9473e267",
+  "id": "3fc0e194-e922-4e60-9237-00dd227a2bc8",
   "prevId": "4acccdbd-723c-4fa8-ba1f-3fcf08ca70ff",
   "version": "7",
   "dialect": "postgresql",
@@ -1270,12 +1270,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "api_key_id": {
-          "name": "api_key_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -9328,12 +9322,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "api_key_id": {
-          "name": "api_key_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -72303,6 +72291,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "dot_device_cutover": {
+          "name": "dot_device_cutover",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
         },
         "device_cutover_stack_id": {
           "name": "device_cutover_stack_id",

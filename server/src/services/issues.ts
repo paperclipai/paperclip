@@ -231,6 +231,7 @@ import {
 } from "./native-runtime/native-chat-review-presentation.js";
 import {
   applyIssueExecutionPolicyTransition,
+  assertExpectedExecutionStageMatch,
   buildInitialIssueMonitorFields,
   normalizeIssueExecutionPolicy,
 } from "./issue-execution-policy.js";
@@ -6132,7 +6133,7 @@ async function listIssueBlockedInboxAttentionMap(
                 userId: row.assigneeUserId,
                 label: null,
               }
-            : { type: "board", agentId: null, userId: null, label: "Board" },
+            : { type: "board", agentId: null, userId: null, label: "User input" },
           action: {
             label: isUserQuestion ? "Answer question" : "Answer confirmation",
             detail:
@@ -6154,7 +6155,7 @@ async function listIssueBlockedInboxAttentionMap(
           reason: "pending_board_decision",
           severity: "medium",
           stoppedSinceAt: approval.createdAt,
-          owner: { type: "board", agentId: null, userId: null, label: "Board" },
+          owner: { type: "board", agentId: null, userId: null, label: "User input" },
           action: {
             label: "Decide approval",
             detail:
@@ -11608,6 +11609,8 @@ export function issueService(db: Db) {
         companyGuard?: string;
         workspaceSelectionActor?: AuthorizationActor;
         expectedExecutionPolicy?: typeof issues.$inferInsert.executionPolicy;
+        expectedExecutionStageId?: string;
+        expectedExecutionStageAttemptId?: string | null;
         expectedStatusVersion?: number;
         /**
          * The execution lock the caller checked before allowing a status change
@@ -11714,6 +11717,8 @@ export function issueService(db: Db) {
         companyGuard,
         workspaceSelectionActor,
         expectedExecutionPolicy,
+        expectedExecutionStageId,
+        expectedExecutionStageAttemptId,
         expectedStatusVersion,
         expectedExecutionLock,
         parentDepthPolicy: _parentDepthPolicy,
@@ -11722,9 +11727,12 @@ export function issueService(db: Db) {
         originIssueId: _originIssueId,
         ...issueData
       } = data;
+      if (expectedExecutionStageAttemptId !== undefined && expectedExecutionStageId === undefined) {
+        throw unprocessable("expectedExecutionStageAttemptId requires expectedExecutionStageId");
+      }
       if (expectedStatusVersion !== undefined && (
         issueData.status !== "todo" || Object.keys(issueData).some(key => key !== "status") ||
-        nextLabelIds !== undefined || kvLabelsPatch !== undefined || blockedByIssueIds !== undefined || expectedExecutionPolicy !== undefined
+        nextLabelIds !== undefined || kvLabelsPatch !== undefined || blockedByIssueIds !== undefined || expectedExecutionPolicy !== undefined || expectedExecutionStageId !== undefined || expectedExecutionStageAttemptId !== undefined
       )) {
         throw unprocessable("expectedStatusVersion requires a status-only backlog-to-todo promotion");
       }
@@ -12096,6 +12104,14 @@ export function issueService(db: Db) {
         )) {
           throw conflict("The task execution settings changed. Try cancelling the monitor again.", {
             code: "execution_policy_changed",
+          });
+        }
+        if (expectedExecutionStageId !== undefined) {
+          assertExpectedExecutionStageMatch({
+            executionState: receiptExisting.executionState,
+            expectedStageId: expectedExecutionStageId,
+            expectedStageAttemptId: expectedExecutionStageAttemptId,
+            actor: { agentId: actorAgentId ?? null, userId: actorUserId ?? null },
           });
         }
         if (changesPrivacy) {

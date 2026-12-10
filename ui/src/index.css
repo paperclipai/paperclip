@@ -5383,8 +5383,10 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
   background-clip: padding-box;
 }
 .coordinator-workspace .sidebar-shell-panel .coordinator-sidebar { border-inline-end: 0; }
-html:not(.dark) .coordinator-workspace [data-sidebar-account] { background: var(--primary-sidebar-background); }
-html.dark .coordinator-workspace [data-sidebar-account] { background: var(--primary-sidebar-background); }
+html:not(.dark) .coordinator-workspace [data-sidebar-account],
+html:not(.dark) .coordinator-workspace [data-sidebar-connect-apps] { background: var(--primary-sidebar-background); }
+html.dark .coordinator-workspace [data-sidebar-account],
+html.dark .coordinator-workspace [data-sidebar-connect-apps] { background: var(--primary-sidebar-background); }
 .coordinator-sidebar, .coordinator-task-list {
   --font-weight-medium: var(--font-weight-normal);
   --font-mono: var(--font-paper-mono);
@@ -5865,13 +5867,24 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 :root { --agent-header-character-size: 102px; }
 .agent-header-character { width: var(--agent-header-character-size); height: var(--agent-header-character-size); }
 .agent-pin-row { --agent-pin-surface: var(--background); }
-.agent-contact-pin-row:is(:hover, :focus-within) { --agent-pin-surface: color-mix(in srgb, var(--accent) 60%, var(--background)); }
+.agent-contact-pin-row:is(:hover, :focus-within, [data-menu-open="true"]) { --agent-pin-surface: color-mix(in srgb, var(--accent) 60%, var(--background)); }
 .agent-contact-pin-row[data-selected="true"] { --agent-pin-surface: var(--accent); }
 .agent-roster-pin-row:is(:hover, :focus-within) { --agent-pin-surface: color-mix(in srgb, var(--accent) 50%, var(--background)); }
-.agent-chat-pin {
+.agent-chat-pin,
+.agent-contact-actions {
   background: var(--agent-pin-surface, transparent);
 }
-.agent-pin-row:is(:hover, :focus-within) .agent-pin-text {
+.agent-contact-actions::before {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 100%;
+  width: calc(var(--spacing) * 5);
+  background: linear-gradient(to right, transparent, var(--agent-pin-surface, transparent));
+}
+.agent-pin-row:not(.agent-contact-pin-row):is(:hover, :focus-within) .agent-pin-text {
   mask-image: linear-gradient(to right, var(--foreground) calc(100% - var(--spacing) * 10), transparent calc(100% - var(--spacing) * 2));
 }
 .agent-contact-create {
@@ -5879,11 +5892,10 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 }
 :root { --agent-contact-top-radius: 50%; }
 @media (pointer: coarse) {
-  .agent-pin-row .agent-pin-text {
+  .agent-pin-row:not(.agent-contact-pin-row) .agent-pin-text {
     mask-image: linear-gradient(to right, var(--foreground) calc(100% - var(--spacing) * 10), transparent calc(100% - var(--spacing) * 2));
   }
 }
-.agent-contact-pin-row[data-has-unread="true"] .agent-pin-text { mask-image: none; }
 
 /* Only the active row reserves space for its contextual Archive action. */
 .task-row-refreshed [data-task-archive] {
@@ -6101,3 +6113,357 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 }
 .routine-table { min-width: max-content; }
 .routine-table-grid { display: grid; align-items: center; gap: calc(var(--spacing) * 3); }
+
+/* Animated connecting card for managed Slack setup. */
+:root {
+  --slack-connecting-track-width: calc(var(--spacing) * 18);
+  --slack-connecting-dot-size: calc(var(--spacing) * 1.5);
+  --slack-connecting-glow-width: calc(var(--spacing) * 64);
+  --slack-connecting-glow-height: calc(var(--spacing) * 32);
+  --slack-connecting-pill-radius: 9999px;
+  --slack-connecting-ring-duration: 2.4s;
+  --slack-connecting-ring-delay: calc(var(--slack-connecting-ring-duration) * 0.5);
+  --slack-connecting-beam-duration: 1.8s;
+  --slack-connecting-dot-duration: 1.4s;
+  --slack-connecting-dot-delay-step: 0.22s;
+  --slack-connecting-ellipsis-duration: 1.5s;
+  --slack-connecting-ellipsis-delay-step: 0.25s;
+  --slack-connecting-sheen-duration: 2.6s;
+  --slack-connecting-glow-duration: 2.8s;
+  --slack-connecting-accent: color-mix(in oklab, var(--foreground) 26%, transparent);
+  --slack-connecting-glow: color-mix(in oklab, var(--foreground) 7%, transparent);
+  --slack-connecting-sheen: color-mix(in oklab, var(--foreground) 45%, transparent);
+}
+@keyframes slack-connecting-sheen {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(200%); }
+}
+@keyframes slack-connecting-glow-pulse {
+  0%, 100% { opacity: 0.45; transform: translateX(-50%) scale(0.96); }
+  50% { opacity: 1; transform: translateX(-50%) scale(1.04); }
+}
+@keyframes slack-connecting-ring {
+  0% { transform: scale(1); opacity: 0.55; }
+  75%, 100% { transform: scale(1.22); opacity: 0; }
+}
+@keyframes slack-connecting-beam {
+  0% { transform: translateX(-120%); opacity: 0; }
+  20% { opacity: 1; }
+  80% { opacity: 1; }
+  100% { transform: translateX(220%); opacity: 0; }
+}
+@keyframes slack-connecting-dot {
+  0%, 80%, 100% { opacity: 0.25; transform: scale(0.8); }
+  35% { opacity: 1; transform: scale(1.15); }
+}
+@keyframes slack-connecting-ellipsis {
+  0%, 75%, 100% { opacity: 0.2; }
+  30% { opacity: 1; }
+}
+.slack-connecting-sheen {
+  pointer-events: none;
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  height: 1px;
+  overflow: hidden;
+}
+.slack-connecting-sheen::after {
+  content: "";
+  display: block;
+  width: 50%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, var(--slack-connecting-sheen), transparent);
+  animation: slack-connecting-sheen var(--slack-connecting-sheen-duration) var(--motion-ease-standard) infinite;
+}
+.slack-connecting-glow {
+  pointer-events: none;
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: var(--slack-connecting-glow-width);
+  height: var(--slack-connecting-glow-height);
+  transform: translateX(-50%);
+  background: radial-gradient(ellipse at top, var(--slack-connecting-glow) 0%, transparent 72%);
+  animation: slack-connecting-glow-pulse var(--slack-connecting-glow-duration) var(--motion-ease-standard) infinite;
+}
+.slack-connecting-ring {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-2xl);
+  border: 1px solid var(--slack-connecting-accent);
+  animation: slack-connecting-ring var(--slack-connecting-ring-duration) var(--motion-ease-out-expo) infinite;
+}
+.slack-connecting-ring-delayed {
+  animation-delay: var(--slack-connecting-ring-delay);
+}
+.slack-connecting-track {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--slack-connecting-track-width);
+  height: calc(var(--spacing) * 6);
+  flex-shrink: 0;
+}
+.slack-connecting-rail {
+  position: absolute;
+  inset-inline: 0;
+  top: 50%;
+  height: 1px;
+  transform: translateY(-50%);
+  background: var(--border);
+}
+.slack-connecting-beam {
+  position: absolute;
+  inset-inline: 0;
+  top: 50%;
+  height: 2px;
+  transform: translateY(-50%);
+  overflow: hidden;
+  border-radius: var(--slack-connecting-pill-radius);
+}
+.slack-connecting-beam::after {
+  content: "";
+  display: block;
+  width: 45%;
+  height: 100%;
+  border-radius: var(--slack-connecting-pill-radius);
+  background: linear-gradient(90deg, transparent, var(--foreground), transparent);
+  animation: slack-connecting-beam var(--slack-connecting-beam-duration) var(--motion-ease-standard) infinite;
+}
+.slack-connecting-dot {
+  width: var(--slack-connecting-dot-size);
+  height: var(--slack-connecting-dot-size);
+  border-radius: var(--slack-connecting-pill-radius);
+  background: var(--foreground);
+  box-shadow: 0 0 0 2px var(--card);
+  animation: slack-connecting-dot var(--slack-connecting-dot-duration) var(--motion-ease-standard) infinite;
+}
+.slack-connecting-dot-2 { animation-delay: var(--slack-connecting-dot-delay-step); }
+.slack-connecting-dot-3 { animation-delay: calc(var(--slack-connecting-dot-delay-step) * 2); }
+.slack-connecting-ellipsis-dot {
+  animation: slack-connecting-ellipsis var(--slack-connecting-ellipsis-duration) var(--motion-ease-standard) infinite;
+}
+.slack-connecting-ellipsis-dot-2 { animation-delay: var(--slack-connecting-ellipsis-delay-step); }
+.slack-connecting-ellipsis-dot-3 { animation-delay: calc(var(--slack-connecting-ellipsis-delay-step) * 2); }
+@media (prefers-reduced-motion: reduce) {
+  .slack-connecting-sheen::after,
+  .slack-connecting-glow,
+  .slack-connecting-ring,
+  .slack-connecting-beam::after,
+  .slack-connecting-dot,
+  .slack-connecting-ellipsis-dot {
+    animation: none;
+  }
+  .slack-connecting-sheen::after,
+  .slack-connecting-ring,
+  .slack-connecting-beam::after {
+    opacity: 0;
+  }
+  .slack-connecting-dot {
+    opacity: 0.55;
+    transform: none;
+  }
+  .slack-connecting-ellipsis-dot {
+    opacity: 1;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Sidebar "Connect apps" pinned footer CTA
+   ---------------------------------------------------------------------------
+   Sits directly above SidebarAccountMenu so it remains visible even when the
+   Recent Tasks list scrolls. Tiles rotate with a staggered scale-blur-tilt
+   wave and fan subtly on hover/focus.
+--------------------------------------------------------------------------- */
+:root {
+  --connect-apps-surface: color-mix(in oklab, var(--background) 72%, var(--primary-sidebar-background));
+  --connect-apps-surface-hover: var(--sidebar-accent);
+  --connect-apps-border: color-mix(in oklab, var(--foreground) 10%, transparent);
+  --connect-apps-border-hover: color-mix(in oklab, var(--foreground) 20%, transparent);
+  --connect-apps-foreground: color-mix(in oklab, var(--foreground) 80%, transparent);
+  --connect-apps-foreground-hover: var(--sidebar-accent-foreground);
+  --connect-apps-tile-bg: var(--background);
+  --connect-apps-tile-border: color-mix(in oklab, var(--foreground) 12%, transparent);
+  --connect-apps-tile-ring: var(--connect-apps-surface);
+  --connect-apps-tile-size: calc(var(--spacing) * 5);
+  --connect-apps-tile-icon-size: calc(var(--spacing) * 3);
+  --connect-apps-tile-overlap: calc(var(--spacing) * -1.25);
+  --connect-apps-tile-overlap-hover: calc(var(--spacing) * -0.5);
+  --connect-apps-tile-lift-hover: calc(var(--spacing) * -0.125);
+  --motion-connect-apps-enter: 340ms;
+  --motion-connect-apps-exit: 220ms;
+  --motion-connect-apps-stagger: 90ms;
+  --motion-ease-connect-apps-in: cubic-bezier(0.22, 1.28, 0.36, 1);
+  --motion-ease-connect-apps-out: cubic-bezier(0.4, 0, 1, 1);
+}
+
+.dark {
+  --connect-apps-surface: color-mix(in oklab, var(--foreground) 4%, var(--primary-sidebar-background));
+  --connect-apps-border: color-mix(in oklab, var(--foreground) 11%, transparent);
+  --connect-apps-border-hover: color-mix(in oklab, var(--foreground) 22%, transparent);
+  --connect-apps-tile-bg: color-mix(in oklab, var(--background) 85%, var(--muted));
+  --connect-apps-tile-border: color-mix(in oklab, var(--foreground) 14%, transparent);
+}
+
+.design-sidebar [data-sidebar-connect-apps],
+.design-sidebar [data-sidebar-account] {
+  background: transparent;
+}
+
+.design-sidebar .sidebar-connect-apps-link,
+.coordinator-workspace .sidebar-connect-apps-link {
+  font-size: var(--design-sidebar-label-size);
+  line-height: var(--design-sidebar-label-leading);
+}
+
+.design-sidebar .sidebar-connect-apps-link {
+  --connect-apps-surface-hover: var(--design-sidebar-item-highlight);
+  --connect-apps-foreground: var(--design-sidebar-item-foreground);
+  --connect-apps-foreground-hover: var(--design-sidebar-item-active-foreground);
+}
+
+.sidebar-connect-apps-link {
+  border: var(--task-row-rule-width) solid var(--connect-apps-border);
+  background: var(--connect-apps-surface);
+  color: var(--connect-apps-foreground);
+  transition:
+    background-color var(--motion-duration-fast) var(--motion-ease-standard),
+    border-color var(--motion-duration-fast) var(--motion-ease-standard),
+    color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+
+.sidebar-connect-apps-link:is(:hover, :focus-visible),
+.sidebar-connect-apps-link-active {
+  border-color: var(--connect-apps-border-hover);
+  background: var(--connect-apps-surface-hover);
+  color: var(--connect-apps-foreground-hover);
+}
+
+.sidebar-connect-apps-stack {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+}
+
+.sidebar-connect-apps-tile {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--connect-apps-tile-size);
+  height: var(--connect-apps-tile-size);
+  border-radius: var(--radius-sm);
+  border: var(--task-row-rule-width) solid var(--connect-apps-tile-border);
+  background: var(--connect-apps-tile-bg);
+  box-shadow: 0 0 0 calc(var(--task-row-rule-width) * 1.5) var(--connect-apps-tile-ring);
+  overflow: hidden;
+  transition:
+    margin-inline-start var(--motion-duration-base) var(--motion-ease-out),
+    transform var(--motion-duration-base) var(--motion-ease-out),
+    box-shadow var(--motion-duration-fast) var(--motion-ease-standard);
+}
+
+.sidebar-connect-apps-tile + .sidebar-connect-apps-tile {
+  margin-inline-start: var(--connect-apps-tile-overlap);
+}
+
+.sidebar-connect-apps-tile[data-slot-index="0"] {
+  --connect-apps-slot-delay: 0ms;
+  z-index: 3;
+}
+
+.sidebar-connect-apps-tile[data-slot-index="1"] {
+  --connect-apps-slot-delay: var(--motion-connect-apps-stagger);
+  z-index: 2;
+}
+
+.sidebar-connect-apps-tile[data-slot-index="2"] {
+  --connect-apps-slot-delay: calc(var(--motion-connect-apps-stagger) * 2);
+  z-index: 1;
+}
+
+.sidebar-connect-apps-link:is(:hover, :focus-visible) .sidebar-connect-apps-tile {
+  box-shadow: 0 0 0 calc(var(--task-row-rule-width) * 1.5) var(--connect-apps-surface-hover);
+  transform: translateY(var(--connect-apps-tile-lift-hover));
+}
+
+.sidebar-connect-apps-link:is(:hover, :focus-visible) .sidebar-connect-apps-tile + .sidebar-connect-apps-tile {
+  margin-inline-start: var(--connect-apps-tile-overlap-hover);
+}
+
+.sidebar-connect-apps-glyph {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sidebar-connect-apps-mark {
+  width: var(--connect-apps-tile-icon-size);
+  height: var(--connect-apps-tile-icon-size);
+  object-fit: contain;
+}
+
+.sidebar-connect-apps-fallback {
+  align-items: center;
+  justify-content: center;
+  width: var(--connect-apps-tile-icon-size);
+  height: var(--connect-apps-tile-icon-size);
+  font-size: var(--text-nano);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1;
+  color: var(--muted-foreground);
+  user-select: none;
+}
+
+.sidebar-connect-apps-glyph-out {
+  will-change: transform, opacity, filter;
+  animation: connect-apps-logo-out var(--motion-connect-apps-exit) var(--motion-ease-connect-apps-out) var(--connect-apps-slot-delay) both;
+}
+
+.sidebar-connect-apps-glyph-in {
+  will-change: transform, opacity, filter;
+  animation: connect-apps-logo-in var(--motion-connect-apps-enter) var(--motion-ease-connect-apps-in) var(--connect-apps-slot-delay) both;
+}
+
+@keyframes connect-apps-logo-out {
+  from {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+    filter: blur(0px);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.68) rotate(-10deg);
+    filter: blur(2px);
+  }
+}
+
+@keyframes connect-apps-logo-in {
+  from {
+    opacity: 0;
+    transform: scale(0.68) rotate(10deg);
+    filter: blur(2px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+    filter: blur(0px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-connect-apps-link,
+  .sidebar-connect-apps-tile {
+    transition: none;
+  }
+  .sidebar-connect-apps-glyph-out,
+  .sidebar-connect-apps-glyph-in {
+    animation: none;
+    will-change: auto;
+  }
+}

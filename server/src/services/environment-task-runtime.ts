@@ -12,8 +12,11 @@ import { environmentLeases, executionWorkspaces, environments, heartbeatRuns, is
 import { freshWorkspaceSchema, environmentTaskOperationSchema, parseEnvironmentTaskResult,
   environmentTaskErrorData, readEnvironmentTaskErrorDiagnostic, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES,
   environmentTaskErrorCodeData, PluginEnvironmentTaskError, readEnvironmentTaskErrorCode, ENVIRONMENT_TASK_ERROR_CODES,
+  PluginWorkspaceOperationError, readWorkspaceOperationFailureReason, WORKSPACE_OPERATION_FAILURE_REASONS,
+  workspaceOperationErrorData,
   type HostToWorkerMethodName, type HostToWorkerMethods, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult,
-  type PluginEnvironmentTaskErrorCode } from "@paperclipai/plugin-sdk";
+  type PluginEnvironmentTaskErrorCode, type PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
+import { workspaceProviderFailureMessage } from "./workspace-provider-failure.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
@@ -56,6 +59,7 @@ export interface PluginTaskOperationErrorMetadata {
   operation: PluginEnvironmentTaskOperation["kind"];
   errorCode?: PluginEnvironmentTaskErrorCode;
   rpcErrorCode?: PluginTaskRpcErrorCodeName;
+  workspaceFailureReason?: PluginWorkspaceOperationFailureReason;
 }
 
 export interface PluginTaskCheckpointStatusMetadata {
@@ -116,10 +120,14 @@ export function readPluginTaskError(error: unknown): PluginTaskOperationErrorMet
         const rpcErrorCode = typeof record.rpcErrorCode === "string"
           && PLUGIN_RPC_ERROR_CODE_NAME_SET.has(record.rpcErrorCode)
           ? record.rpcErrorCode as PluginTaskRpcErrorCodeName : undefined;
+        const workspaceFailureReason = typeof record.workspaceFailureReason === "string"
+          && (WORKSPACE_OPERATION_FAILURE_REASONS as readonly string[]).includes(record.workspaceFailureReason)
+          ? record.workspaceFailureReason as PluginWorkspaceOperationFailureReason : undefined;
         return {
           operation,
           ...(errorCode ? { errorCode } : {}),
           ...(rpcErrorCode ? { rpcErrorCode } : {}),
+          ...(workspaceFailureReason ? { workspaceFailureReason } : {}),
         };
       }
     }
@@ -717,14 +725,24 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     // Worker errors and schema diagnostics can contain request credentials.
     const code = readEnvironmentTaskErrorCode(error);
     const rpcErrorCode = readPluginRpcErrorCodeName(error);
+    const workspaceFailureReason = readWorkspaceOperationFailureReason(error);
     const pluginTaskError: PluginTaskOperationErrorMetadata = {
       operation: operation.kind,
       ...(code ? { errorCode: code } : {}),
       ...(rpcErrorCode ? { rpcErrorCode } : {}),
+      ...(workspaceFailureReason ? { workspaceFailureReason } : {}),
     };
-    throw Object.assign(new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+    const message = !code && workspaceFailureReason
+      ? (workspaceProviderFailureMessage(workspaceFailureReason)
+        ?? "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying")
+      : "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying";
+    throw Object.assign(new Error(message),
       {
-        ...(code ? { data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError(code)) } : {}),
+        ...(code
+          ? { data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError(code)) }
+          : workspaceFailureReason
+            ? { data: workspaceOperationErrorData(new PluginWorkspaceOperationError(workspaceFailureReason)) }
+            : {}),
         pluginTaskError,
       });
   }

@@ -1,7 +1,7 @@
 import { TaskVoiceLauncher } from "@/components/voice/TaskVoiceLauncher";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ExternalLink, Paperclip, Radio } from "lucide-react";
+import { ExternalLink, Paperclip } from "lucide-react";
 import type {
   ChatPublicationState,
   ChatFileTransferPhase,
@@ -41,6 +41,7 @@ import {
 } from "./board-send-draft";
 
 import { LegacyBoardSendNotice } from "./LegacyBoardSendNotice";
+import { AppLogo } from "@/pages/apps/AppLogo";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 const providerNames: Record<ChatProvider, string> = {
@@ -68,7 +69,7 @@ const publicationFeedback: Record<ChatPublicationState, PublicationFeedback> = {
   },
   published: {
     title: "Sent to channel",
-    body: "The board update was published to the connected conversation.",
+    body: "The update was published to the connected conversation.",
     tone: "success",
   },
   pending: {
@@ -554,7 +555,13 @@ function ConnectedTaskComposer({
     >
       <div className="flex flex-wrap items-center gap-3">
         <div className="flex min-w-0 flex-1 basis-64 items-center gap-3">
-          <Radio className="h-4 w-4 shrink-0 text-muted-foreground" />
+          <AppLogo
+            name={providerNames[binding.provider]}
+            brandKey={binding.provider}
+            size={24}
+            compact
+            className="rounded-md"
+          />
           <div className="min-w-0 flex-1">
             <p className="font-medium">
               Connected to {providerNames[binding.provider]}
@@ -594,7 +601,7 @@ function ConnectedTaskComposer({
             className="text-xs font-medium"
             htmlFor="external-board-update"
           >
-            Board update
+            Task update
           </label>
           <Textarea
             id="external-board-update"
@@ -677,7 +684,7 @@ function ConnectedTaskComposer({
               </legend>
               <p className="text-xs text-muted-foreground">
                 {binding.provider === "github"
-                  ? "GitHub Apps cannot upload file bytes in comments. Checked files stay on the Paperclip task; GitHub receives an authenticated task link when this Board has a public URL, or a private-task notice otherwise."
+                  ? "GitHub Apps cannot upload file bytes in comments. Checked files stay on the Paperclip task; GitHub receives an authenticated task link when this instance has a public URL, or a private-task notice otherwise."
                   : binding.provider === "microsoft-teams" &&
                       !showingRetainedFiles
                     ? "In personal Teams chats, recipients accept each file before upload. Channels and group chats receive supported images directly; other files stay on the task, with a task link or private-task notice."
@@ -914,7 +921,7 @@ function ConnectedTaskComposer({
             <p className="text-xs text-muted-foreground">
               {binding.provider === "slack"
                 ? "Your message is posted to Slack with your name and starts the agent."
-                : "Ordinary board comments remain Paperclip-only."}
+                : "Ordinary task comments remain Paperclip-only."}
             </p>
             <Button
               size="sm"
