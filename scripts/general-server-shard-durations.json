@@ -186,6 +186,7 @@
     "server/src/__tests__/change-consent-gate.test.ts": 3035,
     "server/src/__tests__/chat-admission-condition.test.ts": 2827,
     "server/src/__tests__/chat-channels/board-and-shared-core.integration.test.ts": 45011,
+    "server/src/__tests__/chat-channels/discord-channel-refresh.integration.test.ts": 10956,
     "server/src/__tests__/chat-channels/discord-command-registration.integration.test.ts": 12500,
     "server/src/__tests__/chat-channels/discord-gateway-lease.integration.test.ts": 7200,
     "server/src/__tests__/chat-channels/discord-modals-and-publications.integration.test.ts": 6507,
