@@ -1,6 +1,6 @@
+import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import { useEffect, useMemo, useState, type ComponentProps, type ReactNode } from "react";
-import { ChevronRight } from "lucide-react";
-import { AgentIcon } from "@/components/AgentIconPicker";
+import { ChevronRight, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -8,7 +8,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 
-export interface AgentMultiSelectOption {
+export interface AgentMultiSelectOption extends AvatarAgent {
   id: string;
   name: string;
   title?: string | null;
@@ -23,6 +23,7 @@ export function AgentSelect({
   emptyMessage = "No agents yet.",
   disabled = false,
   triggerClassName,
+  addChip = false,
   id,
 }: {
   agents: AgentMultiSelectOption[];
@@ -32,6 +33,7 @@ export function AgentSelect({
   emptyMessage?: string;
   disabled?: boolean;
   triggerClassName?: string;
+  addChip?: boolean;
   id?: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -61,15 +63,20 @@ export function AgentSelect({
           variant="outline"
           size="sm"
           className={cn("w-full justify-between", triggerClassName)}
+          aria-label={addChip ? "Add agent" : undefined}
+          title={addChip ? "Add agent" : undefined}
           disabled={disabled}
         >
-          <span className={cn("min-w-0 truncate", !selectedAgent && "text-muted-foreground")}>
-            {selectedAgent?.name ?? placeholder}
+          {addChip ? <Plus className="size-3.5" aria-hidden /> : <>
+          <span className={cn("flex min-w-0 items-center gap-2", !selectedAgent && "text-muted-foreground")}>
+            {selectedAgent && <AgentAvatar agent={selectedAgent} size={20} />}
+            <span className="truncate">{selectedAgent?.name ?? placeholder}</span>
           </span>
           <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
+          </>}
         </Button>
       </PopoverTrigger>
-      <PopoverContent className="w-(--radix-popover-trigger-width) p-0" align="start">
+      <PopoverContent className={cn(addChip ? "w-64" : "w-(--radix-popover-trigger-width)", "p-0")} align="start">
         <div className="border-b border-border p-3">
           <Input
             value={filter}
@@ -91,10 +98,11 @@ export function AgentSelect({
                 aria-label={`Select ${agent.name}`}
                 onClick={() => {
                   onChange(agent.id);
+                  setFilter("");
                   setOpen(false);
                 }}
               >
-                <AgentIcon icon={agent.icon ?? null} className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
+                <AgentAvatar agent={agent} size={20} className="shrink-0" />
                 <span className="flex min-w-0 flex-col">
                   <span className="truncate text-sm font-medium text-foreground">{agent.name}</span>
                   {agent.title ? <span className="truncate text-xs text-muted-foreground">{agent.title}</span> : null}
@@ -261,7 +269,7 @@ export function AgentMultiSelect({
                       setSelection(next);
                     }}
                   />
-                  <AgentIcon icon={agent.icon ?? null} className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
+                  <AgentAvatar agent={agent} size={16} className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground"/>
                   <span className="flex min-w-0 flex-col">
                     <span className="flex items-center gap-1.5 text-sm font-medium text-foreground">
                       <span className="truncate">{agent.name}</span>
@@ -306,7 +314,7 @@ export function AgentMultiSelect({
         <div className="space-y-0.5">
           {selectedAgents.slice(0, 3).map((agent) => (
             <div key={agent.id} className="flex items-center gap-2 px-1.5 py-1 text-sm">
-              <AgentIcon icon={agent.icon ?? null} className="h-4 w-4 shrink-0 text-muted-foreground" />
+              <AgentAvatar agent={agent} size={16} className="h-4 w-4 shrink-0 text-muted-foreground"/>
               <span className="min-w-0 flex-1 truncate text-foreground">{agent.name}</span>
             </div>
           ))}

@@ -31,6 +31,13 @@ afterEach(async () => {
 });
 
 describe("local process sandbox", () => {
+  it.runIf(process.platform !== "linux")("rejects sandbox scopes on unsupported hosts", async () => {
+    await expect(buildLocalProcessSandboxSpawnTarget({
+      executable: process.execPath, args: ["-e", "process.exit(0)"], cwd: process.cwd(),
+      options: { workspaceDir: process.cwd(), networkScope: "deny" },
+    })).rejects.toThrow("supported only on Linux");
+  });
+
   it("parses read-only and writable extra paths", () => {
     expect(parseLocalProcessSandboxExtraPaths(["/opt/cache", { path: "/var/lib/tool", access: "rw" }])).toEqual([
       { path: "/opt/cache", access: "ro" },
@@ -52,7 +59,7 @@ describe("local process sandbox", () => {
     expect(() => parseLocalProcessNetworkScope("public")).toThrow('"deny" or "allowlist"');
   });
 
-  it("describes every valid allowlist input when no proxy rules remain", async () => {
+  it.runIf(process.platform === "linux")("describes every valid allowlist input when no proxy rules remain", async () => {
     const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-network-rules-"));
     cleanup.push(workspace);
 
@@ -69,7 +76,7 @@ describe("local process sandbox", () => {
     })).rejects.toThrow("valid networkAllowlist hostname or HTTP(S) networkTrustedUrl");
   });
 
-  it("builds a fresh-root bubblewrap command with workspace access", async () => {
+  it.runIf(process.platform === "linux")("builds a fresh-root bubblewrap command with workspace access", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-fs-sandbox-"));
     cleanup.push(root);
     const workspace = path.join(root, "workspace");
@@ -96,7 +103,33 @@ describe("local process sandbox", () => {
     expect(target.args.slice(-3)).toEqual([process.execPath, "-e", "console.log('ok')"]);
   });
 
-  it("binds a confined absolute alias to the synchronized workspace", async () => {
+  it.runIf(process.platform === "linux")("mounts /usr before the compatibility symlink targets", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-fs-usr-order-"));
+    cleanup.push(root);
+    const workspace = path.join(root, "workspace");
+    await fs.mkdir(workspace);
+
+    const target = await buildLocalProcessSandboxSpawnTarget({
+      executable: process.execPath,
+      args: ["-e", "process.exit(0)"],
+      cwd: workspace,
+      options: { workspaceDir: workspace, filesystemScope: "workspace" },
+    });
+
+    const bindIndex = (source: string) =>
+      target.args.findIndex((arg, index) =>
+        (arg === "--ro-bind" || arg === "--bind") &&
+        target.args[index + 1] === source &&
+        target.args[index + 2] === source);
+    const usrIndex = bindIndex("/usr");
+    expect(usrIndex).toBeGreaterThanOrEqual(0);
+    for (const compatibilityPath of ["/bin", "/sbin", "/lib", "/lib64"]) {
+      const index = bindIndex(compatibilityPath);
+      if (index >= 0) expect(index).toBeGreaterThan(usrIndex);
+    }
+  });
+
+  it.runIf(process.platform === "linux")("binds a confined absolute alias to the synchronized workspace", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-fs-alias-"));
     cleanup.push(root);
     const workspace = path.join(root, "workspace");
@@ -116,7 +149,7 @@ describe("local process sandbox", () => {
     expect(target.args).toEqual(expect.arrayContaining(["--bind", workspace, "/app"]));
   });
 
-  it("rejects writable out-of-tree paths without an outbound restore mapping", async () => {
+  it.runIf(process.platform === "linux")("rejects writable out-of-tree paths without an outbound restore mapping", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-fs-outbound-"));
     cleanup.push(root);
     const workspace = path.join(root, "workspace");
@@ -136,7 +169,7 @@ describe("local process sandbox", () => {
     })).rejects.toThrow("has no outbound restore mapping");
   });
 
-  it("builds a network-only namespace without changing filesystem visibility", async () => {
+  it.runIf(process.platform === "linux")("builds a network-only namespace without changing filesystem visibility", async () => {
     const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-network-sandbox-"));
     cleanup.push(workspace);
     const target = await buildLocalProcessSandboxSpawnTarget({
@@ -152,7 +185,7 @@ describe("local process sandbox", () => {
     expect(target.env?.HTTP_PROXY).toBeUndefined();
   });
 
-  it("forwards allowed proxy targets with a deep TMPDIR and rejects other hosts", async () => {
+  it.runIf(process.platform === "linux")("forwards allowed proxy targets with a deep TMPDIR and rejects other hosts", async () => {
     const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-network-proxy-"));
     cleanup.push(workspace);
     const deepTmpDir = path.join(workspace, ...Array.from({ length: 6 }, () => "deep-temporary-directory-segment"));
@@ -228,7 +261,76 @@ describe("local process sandbox", () => {
     }
   });
 
-  it("always permits trusted Paperclip control-plane URLs", async () => {
+  it.runIf(process.platform === "linux")("survives client resets on CONNECT tunnels and denied connections", async () => {
+    const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-network-proxy-reset-"));
+    cleanup.push(workspace);
+    const payload = Buffer.alloc(1024 * 1024, "x");
+    const plainServer = http.createServer((_request, response) => response.end("allowed-response"));
+    await new Promise<void>((resolve) => plainServer.listen(0, "127.0.0.1", resolve));
+    const plainAddress = plainServer.address();
+    if (!plainAddress || typeof plainAddress === "string") throw new Error("Expected TCP test server address.");
+    const tunnelSockets = new Set<net.Socket>();
+    const tunnelServer = net.createServer((socket) => {
+      tunnelSockets.add(socket);
+      socket.on("error", () => {});
+      socket.on("close", () => tunnelSockets.delete(socket));
+      socket.write(payload);
+    });
+    await new Promise<void>((resolve) => tunnelServer.listen(0, "127.0.0.1", resolve));
+    const tunnelAddress = tunnelServer.address();
+    if (!tunnelAddress || typeof tunnelAddress === "string") throw new Error("Expected TCP test server address.");
+    const target = await buildLocalProcessSandboxSpawnTarget({
+      executable: process.execPath,
+      args: ["-e", "process.exit(0)"],
+      cwd: workspace,
+      options: {
+        workspaceDir: workspace,
+        filesystemScope: "workspace",
+        networkScope: "allowlist",
+        networkAllowlist: [`127.0.0.1:${plainAddress.port}`, `127.0.0.1:${tunnelAddress.port}`],
+      },
+    });
+    const delimiterIndex = target.args.indexOf("--");
+    const socketPath = target.args[delimiterIndex + 3];
+
+    const resetAfterConnect = (requestLine: string) => new Promise<void>((resolve) => {
+      const socket = net.createConnection(socketPath, () => {
+        socket.write(requestLine);
+        setTimeout(() => {
+          socket.destroy();
+          resolve();
+        }, 300);
+      });
+      socket.on("error", () => {});
+    });
+
+    try {
+      await resetAfterConnect(`CONNECT 127.0.0.1:${tunnelAddress.port} HTTP/1.1\r\nHost: 127.0.0.1:${tunnelAddress.port}\r\n\r\n`);
+      await resetAfterConnect("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n");
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const response = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const outgoing = http.request({
+          socketPath,
+          path: `http://127.0.0.1:${plainAddress.port}/canary`,
+          headers: { host: `127.0.0.1:${plainAddress.port}` },
+        }, (incoming) => {
+          let body = "";
+          incoming.on("data", (chunk) => { body += chunk; });
+          incoming.on("end", () => resolve({ status: incoming.statusCode ?? 0, body }));
+        });
+        outgoing.on("error", reject);
+        outgoing.end();
+      });
+      expect(response).toEqual({ status: 200, body: "allowed-response" });
+    } finally {
+      await target.cleanup?.();
+      for (const socket of tunnelSockets) socket.destroy();
+      await new Promise<void>((resolve) => tunnelServer.close(() => resolve()));
+      await new Promise<void>((resolve) => plainServer.close(() => resolve()));
+    }
+  });
+
+  it.runIf(process.platform === "linux")("always permits trusted Paperclip control-plane URLs", async () => {
     const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-network-trusted-"));
     cleanup.push(workspace);
     const server = http.createServer((_request, response) => response.end("control-plane-response"));
