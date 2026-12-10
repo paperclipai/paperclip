@@ -70,7 +70,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           package-manager-cache: false
 
       - name: Set up Docker Buildx
@@ -146,7 +146,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
-          node-version: 24
+          node-version-file: .nvmrc
       - name: Stop images when source checks fail and report runner waits
         id: watch
         env:
@@ -170,7 +170,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
-          node-version: 24
+          node-version-file: .nvmrc
       - name: Login to GitHub Container Registry
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
         with:
@@ -231,7 +231,7 @@ jobs:
       actions: read # download a verified merge-queue image artifact of this commit
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           # Full history and tags so `git describe` below can compute the
           # release version to stamp into the image.
@@ -291,7 +291,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version-file: .nvmrc
 
       - name: Refresh lockfile for Docker build context
         if: needs.runner_image.outputs.mode != 'published'
@@ -371,6 +371,10 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
           ARCH: ${{ matrix.arch }}
+          # When master runs on the fast AWS release fleet, promote an already-
+          # completed merge-queue build immediately instead of stalling 3 minutes
+          # behind a slower GitHub-hosted merge-queue runner.
+          MERGE_GROUP_FIND_WAIT_MS: ${{ vars.CORE_RELEASE_AWS_ENABLED == 'true' && '0' || '180000' }}
         # Master's copy from before this push selects the run; see the promote
         # step below.
         run: |
@@ -613,7 +617,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
-          node-version: 24
+          node-version-file: .nvmrc
       - name: Require source proof and migrator admission before publication
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -660,7 +664,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
-          node-version: 24
+          node-version-file: .nvmrc
 
       - name: Compute schema migration labels
         id: schema

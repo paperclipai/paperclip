@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::credential_write_back::ACPX_AUTH_JSON_FILE_ENV;
 use crate::generated_acpx_sidecar_contract::{
     GeneratedAcpxSidecarCommand, GeneratedAcpxSidecarEventType,
     GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
@@ -142,10 +143,10 @@ pub struct AcpxSidecarTransport {
 
 // A fresh Pi process verifies and copies its native closure before ACP admission.
 // Reopen/recovery uses the same path. Ordinary sidecar requests retain their bound.
-// A cold Claude session.open exceeded 30 s on a loaded host; it shares Pi's
-// 60 s bound, matching the controller's cold admission budget.
+// Cold Claude and Antigravity session.open handshakes exceeded 30 s on loaded hosts;
+// they share Pi's 60 s bound, matching the controller's cold admission budget.
 fn session_open_timeout(agent: &str, ordinary: Duration) -> Duration {
-    if agent == "pi" || agent == "claude" {
+    if agent == "pi" || agent == "claude" || agent == "antigravity" {
         Duration::from_secs(60)
     } else {
         ordinary
@@ -399,6 +400,34 @@ impl AcpxSidecarTransport {
         if agent == "claude" && std::env::var_os("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME").is_some()
         {
             keys.push("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME");
+        }
+        if std::env::var_os(ACPX_AUTH_JSON_FILE_ENV).is_some_and(|value| !value.is_empty()) {
+            let conflicting: &[&str] = match agent {
+                "codex" => &[
+                    "PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET",
+                    "OPENAI_API_KEY",
+                    "CODEX_API_KEY",
+                ],
+                "antigravity" => &[
+                    "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
+                    "GEMINI_API_KEY",
+                ],
+                "grok" => &["PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET", "XAI_API_KEY"],
+                _ => {
+                    return Err(LocalRunnerError::invalid(
+                        "Managed credential files require a supported ACPX profile",
+                    ))
+                }
+            };
+            if conflicting
+                .iter()
+                .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+            {
+                return Err(LocalRunnerError::invalid(
+                    "Managed credential file source is ambiguous",
+                ));
+            }
+            keys.push(ACPX_AUTH_JSON_FILE_ENV);
         }
         keys.extend_from_slice(credential_keys);
         // Pi owns a native distribution copy, including a pending refresh at
@@ -1587,9 +1616,9 @@ mod tests {
     }
 
     #[test]
-    fn only_pi_and_claude_cold_open_get_the_longer_admission_budget() {
+    fn only_pi_claude_and_antigravity_cold_open_get_the_longer_admission_budget() {
         let ordinary = Duration::from_secs(30);
-        for agent in ["pi", "claude"] {
+        for agent in ["pi", "claude", "antigravity"] {
             assert_eq!(
                 session_open_timeout(agent, ordinary),
                 Duration::from_secs(60)

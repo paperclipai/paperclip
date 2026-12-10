@@ -21,6 +21,7 @@ import { McpApiError, createMcpApiDispatch, createPublicMcpExecutor, publicMcpCa
 import { publicMcpIngressRoutes, publicMcpManagementRoutes } from "../routes/public-mcp.js";
 import { authorizationService } from "../services/authorization.js";
 import { issueRoutes } from "../routes/issues.js";
+import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { activityRoutes } from "../routes/activity.js";
 import { accessRoutes } from "../routes/access.js";
 import { documentService } from "../services/documents.js";
@@ -1056,6 +1057,130 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
         await expect(f.storage.getObject(upload!.companyId, upload!.objectKey)).rejects.toThrow();
       } finally { await fresh.cleanup(); }
     } finally { await f.cleanup(); }
+  });
+
+  it("passes structured channel, kvLabels, resultSchemaRef, and schemaBlocks through Public MCP task and comment tools", async () => {
+    const f = await fixture("owner", true, false);
+    const storageDir = await mkdtemp(join(tmpdir(), "mcp-structured-"));
+    try {
+      const storage = createStorageService(createLocalDiskStorageProvider(storageDir));
+      const api = express.Router();
+      api.use(boardMutationGuard());
+      api.use(headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }));
+      api.use(issueRoutes(db, storage));
+      api.use(activityRoutes(db));
+      const execute = createPublicMcpExecutor(db, oauth, createMcpApiDispatch(api));
+      const call = (name: string, a: Record<string, unknown> = {}): Promise<Record<string, unknown>> =>
+        execute(f.tokens.access_token, name, { companyId: f.company.id, ...a });
+
+      const created = await call("paperclip_create_task", {
+        requestId: randomUUID(),
+        title: "Structured MCP task",
+        description: "Verify channel + kvLabels + resultSchemaRef + schemaBlocks passthrough",
+        channel: "#build/mcp",
+        kvLabels: { stage: "triage", source: "mcp" },
+        resultSchemaRef: "finding@1",
+        schemaBlocks: [
+          {
+            schema: "finding",
+            version: 1,
+            data: { severity: "low", title: "Initial MCP block" },
+          },
+        ],
+      });
+      const createdTask = created.task as Record<string, unknown>;
+      expect(createdTask).toMatchObject({
+        title: "Structured MCP task",
+        channelPath: "build/mcp",
+        kvLabels: { stage: "triage", source: "mcp" },
+        resultSchemaRef: "finding@1",
+        schemaBlocks: [
+          {
+            schema: "finding",
+            version: 1,
+            data: { severity: "low", title: "Initial MCP block" },
+          },
+        ],
+      });
+      const taskId = String(createdTask.id);
+
+      const searched = await call("paperclip_search_tasks", {
+        channel: "build/*",
+        kvLabel: "stage=triage",
+      });
+      const searchedTasks = searched.tasks as Array<Record<string, unknown>>;
+      expect(searchedTasks.map((t) => t.id)).toEqual([taskId]);
+      expect(searchedTasks[0]?.channelPath).toBe("build/mcp");
+
+      const readWithChannel = await call("paperclip_read_task", { taskId });
+      expect((readWithChannel.task as Record<string, unknown>).channelPath).toBe("build/mcp");
+
+      const commented = await call("paperclip_add_comment", {
+        taskId,
+        requestId: randomUUID(),
+        body: "Attached structured finding",
+        kvLabels: { verdict: "confirmed" },
+        schemaBlocks: [
+          {
+            schema: "finding",
+            version: 1,
+            data: { severity: "medium", title: "Checked via MCP" },
+          },
+        ],
+      });
+      expect(commented.comment).toMatchObject({
+        kvLabels: { verdict: "confirmed" },
+        schemaBlocks: [
+          {
+            schema: "finding",
+            version: 1,
+            data: { severity: "medium", title: "Checked via MCP" },
+          },
+        ],
+      });
+
+      const updated = await call("paperclip_update_task", {
+        taskId,
+        requestId: randomUUID(),
+        changes: {
+          kvLabels: { stage: "done", source: null },
+          resultSchemaRef: null,
+          channel: null,
+          schemaBlocks: [
+            {
+              schema: "finding",
+              version: 1,
+              data: { severity: "high", title: "Updated MCP block" },
+            },
+          ],
+        },
+      });
+      expect(updated.task).toMatchObject({
+        id: taskId,
+        channelId: null,
+        channelPath: null,
+        kvLabels: { stage: "done" },
+        resultSchemaRef: null,
+        schemaBlocks: [
+          {
+            schema: "finding",
+            version: 1,
+            data: { severity: "high", title: "Updated MCP block" },
+          },
+        ],
+      });
+
+      const readBack = await call("paperclip_read_task", { taskId });
+      expect(readBack.task).toMatchObject({
+        id: taskId,
+        kvLabels: { stage: "done" },
+      });
+      expect((readBack.comments as Array<Record<string, unknown>>)[0]).toMatchObject({
+        kvLabels: { verdict: "confirmed" },
+      });
+    } finally {
+      await rm(storageDir, { recursive: true, force: true });
+    }
   });
 
   it("exposes discovery and individually named protocol tools, with CSRF-protected management", async () => {

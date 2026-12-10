@@ -116,7 +116,7 @@ describe("native accepted confirmation replay", () => {
       version: 1, outcome: "accepted", [field]: { version: 1, status: "expired", updatedAt: new Date().toISOString() },
     } }).where(eq(issueThreadInteractions.id, f.accepted.id));
     await expect(f.authority.execute({ tool: "request_human_input", callId: randomUUID(), arguments: { ...f.input, payload } }))
-      .rejects.toThrow("Interaction idempotency key already exists for a different request");
+      .rejects.toThrow(`payload.${field} is server-owned metadata`);
   });
 
   it.each([

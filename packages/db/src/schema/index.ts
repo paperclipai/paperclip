@@ -137,6 +137,7 @@ export {
 } from "./decision_queues.js";
 export { feedbackExports } from "./feedback_exports.js";
 export { issueReadStates } from "./issue_read_states.js";
+export { userRecentTasks } from "./user_recent_tasks.js";
 export { assets } from "./assets.js";
 export { runnerApiResponseReservations } from "./runner_api_response_reservations.js";
 export { issueAttachments } from "./issue_attachments.js";
@@ -151,7 +152,7 @@ export { documentAnnotationComments } from "./document_annotation_comments.js";
 export { documentAnnotationCommentReactions } from "./document_annotation_comment_reactions.js";
 export { documentAnnotationAnchorSnapshots } from "./document_annotation_anchor_snapshots.js";
 export { heartbeatRuns, workspaceRestoreFailureCodesSql } from "./heartbeat_runs.js";
-export { heartbeatRunEvents } from "./heartbeat_run_events.js";
+export { heartbeatRunEvents, workPreviewEventTypesSql } from "./heartbeat_run_events.js";
 export { providerTraceRecords } from "./provider_trace_records.js";
 export { completionContracts } from "./completion_contracts.js";
 export { nativeRunResults } from "./native_run_results.js";
@@ -312,3 +313,6 @@ export {
   type AgentSetupProgressItemStatus,
   type AgentSetupProgressItemRecord,
 } from "./agent_setup_progress.js";
+export { channels, channelAccessMembers } from "./channels.js";
+export { companySchemas } from "./company_schemas.js";
+export { boardEvents, scheduledBoardPosts, issueBatchIdempotencyKeys } from "./headless_board.js";

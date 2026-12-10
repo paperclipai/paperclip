@@ -99,4 +99,28 @@ describe("Mine read composition", () => {
     await observed;
     expect(rejected).toHaveBeenCalledWith(expect.objectContaining({ message: "primary unavailable" }));
   });
+
+  it("starts parent caption reads as soon as onPageRows fires while primary enrichment is still in flight", async () => {
+    const primary = deferred<Row[]>(), parents = deferred<Row[]>();
+    const loadContext = vi.fn((_ids: string[], projection: string) =>
+      projection === "index" ? parents.promise : Promise.resolve([]),
+    );
+    const result = readInboxMine({
+      loadIssues: async (opts) => {
+        opts?.onPageRows?.([{ id: "child", parentId: "parent-1" }]);
+        return primary.promise;
+      },
+      loadFailures: async () => [],
+      loadContext,
+      sourceError,
+    });
+    await vi.waitFor(() => expect(loadContext).toHaveBeenCalledWith(["parent-1"], "index"));
+    parents.resolve([{ id: "parent-1" }]);
+    primary.resolve([{ id: "child", parentId: "parent-1" }]);
+    expect(await result).toMatchObject({
+      issues: [{ id: "child", parentId: "parent-1" }],
+      contextIssues: [{ id: "parent-1" }],
+      failureIssueIds: [],
+    });
+  });
 });
