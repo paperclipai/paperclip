@@ -1293,6 +1293,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     async (source) => {
       const { companyId, agentId } = await seedCompanyAndAgent({
         heartbeatConfig: {
+          enabled: true,
           maxDailyRuns: 1,
         },
       });
