@@ -84,7 +84,7 @@ export function SavedProviderKeySelect({
   kind?: "api" | "subscription";
 }) {
   return (
-    <div className="space-y-2">
+    <div className="space-y-2 empty:hidden">
       {options.length > 0 && (
         <label className="block space-y-2 text-sm">
           <span>{kind === "api" ? "API key" : "Subscription"}</span>

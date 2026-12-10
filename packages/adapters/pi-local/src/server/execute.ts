@@ -16,6 +16,7 @@ import {
   adapterExecutionTargetUsesPaperclipBridge,
   describeAdapterExecutionTarget,
   ensureAdapterExecutionTargetCommandResolvable,
+  ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetFile,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
   prepareAdapterExecutionTargetRuntime,
@@ -37,7 +38,6 @@ import {
   buildRuntimeToolsEnv,
   joinPromptSections,
   buildInvocationEnvForLogs,
-  ensureAbsoluteDirectory,
   ensurePaperclipSkillSymlink,
   ensurePathInEnv,
   refreshPaperclipWorkspaceEnvForExecution,
@@ -159,9 +159,9 @@ function buildSessionPath(agentId: string, timestamp: string): string {
   return path.join(PAPERCLIP_SESSIONS_DIR, `${safeTimestamp}-${agentId}.jsonl`);
 }
 
-function buildRemoteSessionPath(runtimeRootDir: string, agentId: string, timestamp: string): string {
+function buildRemoteSessionPath(sessionRootDir: string, agentId: string, timestamp: string): string {
   const safeTimestamp = timestamp.replace(/[:.]/g, "-");
-  return path.posix.join(runtimeRootDir, "sessions", `${safeTimestamp}-${agentId}.jsonl`);
+  return path.posix.join(sessionRootDir, "sessions", `${safeTimestamp}-${agentId}.jsonl`);
 }
 
 function normalizeExecutionCwd(candidate: string, remote: boolean): string {
@@ -268,7 +268,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const effectiveWorkspaceCwd = useConfiguredInsteadOfAgentHome ? "" : workspaceCwd;
   const cwd = effectiveWorkspaceCwd || configuredCwd || process.cwd();
   let effectiveExecutionCwd = adapterExecutionTargetRemoteCwd(executionTarget, cwd);
-  await ensureAbsoluteDirectory(cwd, { createIfMissing: true });
+  await ensureAdapterExecutionTargetLocalWorkspace(executionTarget, cwd);
 
   if (!executionTargetIsRemote) {
     await ensureSessionsDir();
@@ -392,25 +392,39 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       graceSec,
       onLog,
     });
-    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv, {
-      installCommand: SANDBOX_INSTALL_COMMAND,
-      timeoutSec,
-    });
+    try {
+      await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv, {
+        installCommand: SANDBOX_INSTALL_COMMAND,
+        timeoutSec,
+      });
+
+      if (!executionTargetIsRemote) {
+        await ensurePiModelConfiguredAndAvailable({
+          model,
+          command,
+          cwd,
+          env: runtimeEnv,
+        });
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      await onLog("stderr", `[paperclip] Pi cannot start: ${reason}\n`);
+      return {
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        provider,
+        model,
+        errorMessage: `Pi cannot start: ${reason}`,
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+      };
+    }
     const resolvedCommand = await resolveAdapterExecutionTargetCommandForLogs(command, executionTarget, cwd, runtimeEnv);
     let loggedEnv = buildInvocationEnvForLogs(env, {
       runtimeEnv,
       includeRuntimeKeys: ["HOME"],
       resolvedCommand,
     });
-
-    if (!executionTargetIsRemote) {
-      await ensurePiModelConfiguredAndAvailable({
-        model,
-        command,
-        cwd,
-        env: runtimeEnv,
-      });
-    }
 
     const extraArgs = (() => {
       const fromExtraArgs = asStringArray(config.extraArgs);
@@ -498,6 +512,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         }
       }
       const runtimeExecutionTarget = overrideAdapterExecutionTargetRemoteCwd(executionTarget, effectiveExecutionCwd);
+      const remoteSessionRootDir = executionTarget?.kind === "remote" && executionTarget.transport === "ssh"
+        && executionTarget.workspaceRealization?.mode === "in_place"
+        ? path.posix.join(effectiveExecutionCwd, ".paperclip", "pi") : remoteRuntimeRootDir;
       if (executionTargetIsRemote && adapterExecutionTargetUsesPaperclipBridge(runtimeExecutionTarget)) {
         paperclipBridge = await startAdapterExecutionTargetPaperclipBridge({
           runId,
@@ -555,8 +572,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         sessionHeaderCwdMatches;
       const sessionPath = canResumeSession
         ? runtimeSessionId
-        : executionTargetIsRemote && remoteRuntimeRootDir
-          ? buildRemoteSessionPath(remoteRuntimeRootDir, agent.id, new Date().toISOString())
+        : executionTargetIsRemote && remoteSessionRootDir
+          ? buildRemoteSessionPath(remoteSessionRootDir, agent.id, new Date().toISOString())
           : buildSessionPath(agent.id, new Date().toISOString());
 
       if (runtimeSessionId && !canResumeSession) {
@@ -891,8 +908,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           "stdout",
           `[paperclip] Pi session "${runtimeSessionId}" is unavailable; retrying with a fresh session.\n`,
         );
-        const newSessionPath = executionTargetIsRemote && remoteRuntimeRootDir
-          ? buildRemoteSessionPath(remoteRuntimeRootDir, agent.id, new Date().toISOString())
+        const newSessionPath = executionTargetIsRemote && remoteSessionRootDir
+          ? buildRemoteSessionPath(remoteSessionRootDir, agent.id, new Date().toISOString())
           : buildSessionPath(agent.id, new Date().toISOString());
         if (executionTargetIsRemote) {
           await ensureAdapterExecutionTargetFile(runId, executionTarget, newSessionPath, {

@@ -9,6 +9,7 @@ import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { randomUUID } from "node:crypto";
 import { logger } from "../middleware/logger.js";
 import { and, asc, eq, isNotNull, lte, sql } from "drizzle-orm";
+import { settledHeartbeat } from "./heartbeat/agent-status.js";
 import {
   agents,
   heartbeatRuns,
@@ -19,7 +20,7 @@ import {
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { hasLiveLegacyController } from "./legacy-controller-lease.js";
-import { reportRunFailure } from "./run-failure-report.js";
+import { emitTerminalRunFailure, isNewTerminalRunFailure } from "./run-failure-report.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
 import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED, EXECUTION_FINALIZATION_DEADLINE_MESSAGE,
@@ -267,7 +268,7 @@ export async function reconcileAbandonedExecutionControl(
           await notifyNativeEnvironmentSettlement(tx, { companyId: run.companyId, runId: run.id });
           await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
           await notifyUnsafeWorkspaceExportRunChange(tx, run);
-          await notifyExecutionRunWork(tx, { companyId: run.companyId });
+          await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
           const [updatedRun] = await tx
             .update(heartbeatRuns)
             .set({
@@ -287,12 +288,15 @@ export async function reconcileAbandonedExecutionControl(
             })
             .where(eq(heartbeatRuns.id, run.id))
             .returning();
-          if (updatedRun && updatedRun.status !== run.status) {
+          if (updatedRun && isNewTerminalRunFailure(run, updatedRun)) {
             terminalRunToReport = updatedRun;
           }
           await tx
             .update(agents)
-            .set({ status: "idle", updatedAt: now })
+            // A run settling records a heartbeat, as finalizeAgentStatus does, so
+            // the changed-rows agent rule (recovery/changed-tasks.ts) does not
+            // read it as a pause or resume and re-check the agent's whole backlog.
+            .set({ status: "idle", lastHeartbeatAt: settledHeartbeat(now), updatedAt: now })
             .where(
               and(
                 eq(agents.id, run.agentId),
@@ -356,7 +360,9 @@ export async function reconcileAbandonedExecutionControl(
           return true;
         });
         if (repaired) surfaced += 1;
-        if (terminalRunToReport) void reportRunFailure(db, terminalRunToReport);
+        if (terminalRunToReport) {
+          emitTerminalRunFailure(db, terminalRunToReport);
+        }
       } catch {
         logger.warn(
           { runId: candidate.runId },
