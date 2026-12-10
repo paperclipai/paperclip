@@ -1902,9 +1902,6 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     );
     expect(getAppDefinitionForUrl("https://mcp.buffer.com/mcp")?.slug).toBe("buffer");
     expect(getAppDefinitionForUrl("https://publish.buffer.com/settings/api")?.slug).toBe("buffer");
-    // Hosted Buffer deployments default directly to mcp-api-key because
-    // Buffer's DCR endpoint rejects non-allowlisted HTTPS origins and
-    // mcp.buffer.com rejects Buffer App Client OAuth tokens with HTTP 401.
     expect(buffer!.methods.map((method) => method.key)).toEqual([
       "mcp-api-key",
       "mcp-oauth",

@@ -3174,7 +3174,7 @@
       "reviewedAt": "2026-12-10",
       "liveProof": "not-run",
       "keyPermissions": "Create a personal API key in Buffer under Settings → API (https://publish.buffer.com/settings/api). Personal API keys act across every organization and channel in your Buffer account and include post metrics access.",
-      "evidenceLimit": "Acts as the automatic fallback default whenever Paperclip Cloud's buffer.mcp profile is not advertised (and the alternate method for post analytics insights:read). Verified against official Buffer MCP docs (other-ai-tools.md) and deterministic gateway tests only; account-bound live API-key proof (get_account + list_channels) is still pending."
+      "evidenceLimit": "Primary default Buffer connection method across hosted and self-hosted deployments with access to all 24 Buffer MCP tools, including post analytics (get_aggregated_post_metrics). Verified against official Buffer MCP docs (other-ai-tools.md) and deterministic gateway tests only; account-bound live API-key proof (get_account + list_channels) is still pending (liveProof: not-run)."
     }
   ]
 }
