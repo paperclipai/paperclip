@@ -5,7 +5,6 @@ import { expect, it, vi } from "vitest";
 import { FeedCard } from "./FeedCard";
 
 vi.mock("@/components/AgentAvatar", () => ({ AgentAvatar: () => null }));
-vi.mock("@paperclipai/shared", () => ({}));
 vi.mock("@/lib/router", () => ({
   Link: ({ to, children }: { to: string; children: ReactNode }) => <a href={to}>{children}</a>,
 }));
