@@ -313,12 +313,20 @@ function cutWholeCharacters(text: string, max: number): string {
   return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
 }
 
-export function summarizeToolValue(value: unknown) {
+export const TOOL_VALUE_SUMMARY_MAX_CHARS = 4000;
+
+export function redactedToolValueText(value: unknown) {
   const redacted = isPlainObject(value) ? redactEventPayload(value) : value;
   const serialized = stableSerialize(redacted);
-  const redactedText = redactSensitiveText(serialized);
+  return { serialized, redactedText: redactSensitiveText(serialized) };
+}
+
+export function summarizeToolValue(value: unknown) {
+  const { serialized, redactedText } = redactedToolValueText(value);
   return {
-    summary: redactedText.length > 4000 ? `${cutWholeCharacters(redactedText, 3997)}...` : redactedText,
+    summary: redactedText.length > TOOL_VALUE_SUMMARY_MAX_CHARS
+      ? `${cutWholeCharacters(redactedText, TOOL_VALUE_SUMMARY_MAX_CHARS - 3)}...`
+      : redactedText,
     sizeBytes: Buffer.byteLength(serialized, "utf8"),
     sha256: createHash("sha256").update(serialized).digest("hex"),
     redactedFields: redactedText.includes(REDACTED_EVENT_VALUE) ? ["sensitive_value"] : [],

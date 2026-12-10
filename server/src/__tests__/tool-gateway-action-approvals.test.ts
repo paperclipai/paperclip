@@ -45,6 +45,7 @@ import {
   toolActionRequests,
   toolCallEvents,
   toolGatewaySessions,
+  toolInvocationResultArtifacts,
   toolInvocations,
   toolPolicies,
   toolRateLimitCounters,
@@ -678,6 +679,34 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
       eq(toolCallEvents.reasonCode, "approved_action_executed"),
     ));
     expect(executionEvents).toHaveLength(1);
+  });
+
+  it("keeps a long approved result for the agent's replay when approval callers race, then falls back to the summary", async () => {
+    const { company, agent, run } = await createRunFixture(db);
+    await db.insert(toolPolicies).values(reviewNotePolicyRow(company));
+    const gateway = createTestToolGatewayService(db);
+    const session = await gateway.createSession(runSessionInput(company, agent, run));
+    const noteId = `${"n".repeat(6000)}-preview-tail`;
+    const call = () => gateway.executeTool({ sessionToken: session.token, tool: "mcp-remote-fixture:update_note", parameters: { noteId, body: "large" } });
+    await expect(call()).rejects.toMatchObject({ reasonCode: "approval_required" });
+    const [actionRequest] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, company.id));
+    const now = new Date();
+    await db.update(toolActionRequests).set({ status: "approved", decidedAt: now, resolvedAt: now }).where(eq(toolActionRequests.id, actionRequest.id));
+
+    const approve = () => gateway.approveActionRequest({ companyId: company.id, actionRequestId: actionRequest.id, actor: { userId: "reviewer" } });
+    await Promise.all([approve(), approve()]);
+    const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, actionRequest.invocationId));
+    expect(invocation.resultSummary?.summary).toHaveLength(4000);
+    const artifacts = () => db.select().from(toolInvocationResultArtifacts).where(eq(toolInvocationResultArtifacts.invocationId, invocation.id));
+    const [artifact] = await artifacts();
+    expect(artifact).toMatchObject({ id: invocation.resultArtifactId, companyId: company.id });
+    expect(artifact.content).toContain("-preview-tail");
+
+    expect((await call()).result).toMatchObject({ data: { noteId } });
+    expect(await artifacts()).toEqual([]);
+    const [consumed] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, invocation.id));
+    expect(consumed.resultArtifactId).toBeNull();
+    expect((await call()).result).toBe(invocation.resultSummary?.summary);
   });
 
   it("refuses to execute an approved action after its issue closes", async () => {
