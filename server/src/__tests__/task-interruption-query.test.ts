@@ -884,4 +884,51 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     const held = (await taskInterruptionPresentations(db, companyId, [issue!])).get(issue!.id);
     expect(held).toMatchObject({ state: "failed", canRetry: false });
   });
+
+  it.each([
+    "project_storage_environment_incompatible",
+    "remote_workspace_environment_incompatible",
+  ])("surfaces %s guidance from persisted runs without sending a generic task failure to Sentry", async reason => {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Storage mismatch", issuePrefix: `M${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Runner agent", adapterType: "paperclip_runner" });
+    const [issue] = await db.insert(issues).values({
+      companyId,
+      title: "Incompatible project storage task",
+      status: "blocked",
+      assigneeAgentId: agentId,
+    }).returning();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      nativeIssueId: issue!.id,
+      scopeKind: "issue",
+      runtimeMode: "native",
+      status: "failed",
+      errorCode: "configuration_incomplete",
+      error: "This project's workspace storage (Core / local) does not support the environment.",
+      finishedAt: new Date(),
+      resultJson: {
+        configurationIncomplete: {
+          reason,
+          actionUrl: `/agents/${agentId}/runtime`,
+        },
+      },
+    });
+    captureTaskInterruptionFailure.mockClear();
+    const list = (await taskInterruptionPresentations(db, companyId, [issue!])).get(issue!.id);
+    const detail = await taskInterruptionPresentation(db, issue!);
+    for (const presentation of [list, detail]) {
+      expect(presentation).toMatchObject({
+        responsibility: "system",
+        state: "failed",
+        canRetry: true,
+        retryWait: { reason },
+      });
+      expect(presentation?.retryWait?.message).toMatch(/workspace/i);
+      expect(presentation?.retryWait?.message).toMatch(/Retry/i);
+    }
+    expect(captureTaskInterruptionFailure).not.toHaveBeenCalled();
+  });
 });

@@ -14,7 +14,11 @@ import { captureTaskInterruptionFailure } from "../sentry.js";
 import { isAiAuthenticationBlocked } from "./ai-auth-failure.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
-import { describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
+import {
+  describeUnavailableCompanySecret,
+  describeWorkspaceEnvironmentIncompatibility,
+  isWorkspaceEnvironmentIncompatibilityReason,
+} from "./recovery/stranded-notice.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
@@ -475,6 +479,17 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       },
     };
   }
+  if (run.status === "failed" && run.errorCode === "configuration_incomplete") {
+    const workspaceEnvironmentFailure = describeWorkspaceEnvironmentIncompatibility(run.resultJson?.configurationIncomplete);
+    if (workspaceEnvironmentFailure) {
+      return {
+        ...base,
+        state: "failed",
+        canRetry: true,
+        retryWait: workspaceEnvironmentFailure,
+      };
+    }
+  }
   return { ...base, state: "failed", canRetry: true, ...(projectAccess ? { projectAccess } : {}) };
 }
 
@@ -899,6 +914,7 @@ export async function taskInterruptionPresentations(
     const runStatus = HEARTBEAT_RUN_STATUSES.find(status => status === run?.status);
     const changedAt = taskInterruptionChangedAt(facts);
     if (presentation?.responsibility === "system" && presentation.state === "failed" && run && runStatus
+        && !isWorkspaceEnvironmentIncompatibilityReason(presentation.retryWait?.reason)
         && (changedAt === null || changedAt > now - TASK_INTERRUPTION_REPORT_WINDOW_MS)) {
       captureTaskInterruptionFailure({ companyId, taskId: issue.id, agentId: run.agentId,
         runId: run.id, runStatus, intentId: presentation.intentId, runErrorCode: run.errorCode ?? null,
