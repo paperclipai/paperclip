@@ -1,4 +1,5 @@
 import { appendFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createActionsReader } from "./github-actions-reader.mjs";
 
@@ -20,27 +21,34 @@ function trusted(run, sha, workflow) {
     Number.isSafeInteger(run.id) && run.id > 0 && Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0;
 }
 
-async function producer(file, sha, api, status) {
+async function producer(file, sha, api, { status, listingAttempts = 1, sleep = delay } = {}) {
   assertSha(sha);
   if (!workflows.has(file)) throw new Error("Unknown release workflow.");
   const workflow = await api(`/repos/${repository}/actions/workflows/${file}`);
   if (workflow.path !== `.github/workflows/${file}` || !Number.isSafeInteger(workflow.id) || workflow.id < 1) throw new Error("Release workflow identity mismatch.");
-  const list = await api(`/repos/${repository}/actions/workflows/${workflow.id}/runs?branch=master&event=push&head_sha=${sha}&per_page=100${status ? `&status=${status}` : ""}`);
-  if (!Array.isArray(list.workflow_runs) || !Number.isSafeInteger(list.total_count) || list.total_count < 0 ||
-      list.total_count > 100 || list.workflow_runs.length !== list.total_count) throw new Error("Incomplete release workflow listing.");
-  const run = list.workflow_runs.filter(run => trusted(run, sha, workflow) && (!status || run.status === status)).sort((a, b) => b.id - a.id)[0];
-  return { workflow, run };
+  for (let attempt = 1; ; attempt++) {
+    const list = await api(`/repos/${repository}/actions/workflows/${workflow.id}/runs?branch=master&event=push&head_sha=${sha}&per_page=100${status ? `&status=${status}` : ""}`);
+    if (!Array.isArray(list.workflow_runs) || !Number.isSafeInteger(list.total_count) || list.total_count < 0 ||
+        list.total_count > 100) throw new Error("Incomplete release workflow listing.");
+    if (list.workflow_runs.length !== list.total_count) {
+      if (attempt >= listingAttempts) throw new Error(`Incomplete release workflow listing for ${file} (${list.workflow_runs.length} returned, ${list.total_count} expected).`);
+      await sleep(1_000 * attempt);
+      continue;
+    }
+    const run = list.workflow_runs.filter(run => trusted(run, sha, workflow) && (!status || run.status === status)).sort((a, b) => b.id - a.id)[0];
+    return { workflow, run };
+  }
 }
 
 // A retry is an explicit request for this exact immutable source. Normal push
 // work starts only for a candidate admitted by an image build or npm canary.
-export async function releaseAdmitted(sha, { api, event = "push", attempt = 1, imageOnly = false }) {
+export async function releaseAdmitted(sha, { api, event = "push", attempt = 1, imageOnly = false, sleep }) {
   assertSha(sha);
   if (!Number.isSafeInteger(attempt) || attempt < 1) throw new Error("Invalid release attempt.");
   if (!["push", "workflow_dispatch"].includes(event)) return false;
   if (event === "workflow_dispatch" || (Number.isSafeInteger(attempt) && attempt > 1)) return true;
   for (const file of imageOnly ? ["docker.yml"] : ["docker.yml", "release.yml"]) {
-    const { workflow, run } = await producer(file, sha, api, "in_progress");
+    const { workflow, run } = await producer(file, sha, api, { status: "in_progress", listingAttempts: 3, sleep });
     if (!run) continue;
     const current = await api(`/repos/${repository}/actions/runs/${run.id}`);
     if (current.id === run.id && trusted(current, sha, workflow) && current.run_attempt === run.run_attempt && current.status === "in_progress") return true;

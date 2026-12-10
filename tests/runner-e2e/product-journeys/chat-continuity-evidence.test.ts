@@ -31,9 +31,29 @@ describe("chat reload and new-session evidence", () => {
   it("never supplies the old phrase in the recall or fresh-context request", () => {
     const s = chatContinuityScenario("random-123");
     expect(s.remember).toContain(s.remembered);
+    expect(s.remember).toContain("Reply with only Acknowledged and do not repeat the phrase yet");
+    expect(s.remember).not.toContain(s.marker);
     expect(s.recall).not.toContain(s.remembered);
+    expect(s.recall).not.toContain(s.marker);
     expect(s.fresh).not.toContain(s.remembered);
+    expect(s.fresh).toContain(s.marker);
     expect(s.reset).toBe("/new");
+  });
+  it("derives deterministic, distinct, plain-word phrases per campaign without long digit runs or Markdown", () => {
+    const first = chatContinuityScenario("journey-1796380752123-a1b2c3d4");
+    const repeat = chatContinuityScenario("journey-1796380752123-a1b2c3d4");
+    const other = chatContinuityScenario("journey-1796380752124-b2c3d4e5");
+    expect(repeat).toEqual(first);
+    expect(first.remembered).not.toBe(first.marker);
+    expect(other.remembered).not.toBe(first.remembered);
+    expect(other.marker).not.toBe(first.marker);
+    expect(first.remembered).toMatch(/^OLDCONTEXT [a-z]+ [a-z]+ [a-z]+$/);
+    expect(first.marker).toMatch(/^CHAT [a-z]+ [a-z]+ [a-z]+$/);
+    for (const phrase of [first.remembered, first.marker, other.remembered, other.marker]) {
+      expect(phrase).toMatch(/^[A-Za-z0-9 ]+$/);
+      expect(phrase).not.toMatch(/\d/);
+      expect(phrase).not.toMatch(/[_*`~[\]()-]/);
+    }
   });
   it("registers the exact measured checks and counts all four persisted runs", () => {
     expect(journeyRequiredChecks["chat-continuity"]).toEqual(CHAT_CONTINUITY_CHECKS);

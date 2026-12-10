@@ -80,7 +80,10 @@ export function TrustPresetSection({
   const preset = getTrustPreset(permissions);
   const boundary = getLowTrustBoundary(permissions);
   const boundaryTarget = getSingleLowTrustBoundaryTarget(boundary);
-  const [targetType, setTargetType] = useState<LowTrustBoundaryTargetType>(boundaryTarget?.type ?? "project");
+  const defaultTargetType: LowTrustBoundaryTargetType =
+    boundaryTarget?.type ??
+    (projectCandidates.length === 0 && issueCandidates.length > 0 ? "root_issue" : "project");
+  const [targetType, setTargetType] = useState<LowTrustBoundaryTargetType>(defaultTargetType);
   const lowTrust = preset === "low_trust_review";
   const hasScope = lowTrustBoundaryHasScope(boundary);
   const boundaryEditable = isCeLowTrustBoundaryEditable(boundary);
@@ -93,6 +96,12 @@ export function TrustPresetSection({
   useEffect(() => {
     if (boundaryTarget) setTargetType(boundaryTarget.type);
   }, [boundaryTarget?.type]);
+
+  useEffect(() => {
+    if (!boundaryTarget && projectCandidates.length === 0 && issueCandidates.length > 0) {
+      setTargetType((current) => (current === "project" ? "root_issue" : current));
+    }
+  }, [boundaryTarget, projectCandidates.length, issueCandidates.length]);
 
   function handlePresetChange(value: string) {
     const nextPreset: TrustPreset = value === "low_trust_review" ? "low_trust_review" : "standard";

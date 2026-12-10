@@ -3,6 +3,7 @@ import { useContext, useEffect, type ReactNode } from "react";
 import { Brain, ChevronRight, CircleEllipsis } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { chatReplayContent } from "@/lib/analytics/privacy";
 import type { TaskChatActivityPhaseItem } from "./task-chat-model";
 import { protocolActivityPresentation } from "./task-chat-activity-presentation";
 import { toolTaxonomy, type ToolIcon } from "./tool-taxonomy";
@@ -83,9 +84,10 @@ export function TaskChatActivityPhase({
         <div
           className="min-w-0 px-1 text-sm text-foreground/90"
           data-testid="task-chat-phase-interstitial"
+          data-reply-run={item.interstitial.channel === "final" ? item.interstitial.sourceRunId : undefined}
           data-conversation-text={item.interstitial.channel === "final" ? "final" : "progress"}
         >
-          <MarkdownBody softBreaks linkIssueReferences>
+          <MarkdownBody softBreaks linkIssueReferences replayContent={chatReplayContent({ partial: item.interstitial.streaming })}>
             {item.interstitial.text}
           </MarkdownBody>
         </div>

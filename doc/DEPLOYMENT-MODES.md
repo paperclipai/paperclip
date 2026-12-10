@@ -120,6 +120,96 @@ routes, and child-runtime configuration, even when provider variables are
 temporarily stale. Self-hosted deployments continue to use their configured
 `PAPERCLIP_PUBLIC_URL` and do not participate in this protocol.
 
+### Signed bootstrap diagnostics
+
+Set `PAPERCLIP_CLOUD_BOOTSTRAP_DIAGNOSTICS=1` to enable local structured logs
+for verified signed bootstrap health requests. It is off by default. This flag
+adds no SQL probes, telemetry exporter, polling, or changes to activation limits.
+Unsigned, invalid, expired, cross-stack and wrong-endpoint requests emit no
+bootstrap diagnostics. At most eight verified requests have active collectors.
+
+Filter server logs on `event=cloud.bootstrap.diagnostics.v1`. Each collector
+uses a random `diagnosticId`, with `started`, optional `client_disconnected`,
+and `completed` records. No assertion, URL, SQL, result, user identifier, stack
+identifier or error message is included. `elapsedMs` uses a monotonic clock
+from signed-request middleware entry. The `started` record is emitted only
+after signature and claim validation, before the first identity SQL operation.
+
+A client disconnect records the current phases without ending collection or
+cancelling work. The health handler emits `completed` when it settles, even if
+the socket has closed. Its outcome is `ready`, `not_ready`, or `failed`, using
+the existing health status and bootstrap readiness rules. This describes the
+backend result, not proof that the caller received a response. Authentication
+or identity errors complete as `failed`. A response that finishes before the
+health handler completes also closes the collector. Work that never settles
+has a disconnect checkpoint but cannot have a completion record.
+
+Phases separate identity transaction opening, reads, write and transaction
+settlement; owner membership reads, user/company setup, membership transaction,
+permission grants and synchronization wait; and the health SQL probe and
+optional details. `identity.transaction_open` runs from the transaction call
+to callback entry. It includes pool acquisition, connection and driver setup,
+and BEGIN. `identity.transaction_settle` runs from callback exit to transaction
+settlement and includes COMMIT or ROLLBACK. Its failure count reflects rejection
+of the whole transaction, including errors inside the callback. Neither is a direct measurement of
+connection establishment alone. All phase times include driver, network,
+database and process scheduling waits, not just database execution time.
+
+Each phase has call, running and failure counts, its first start offset, total
+completed duration and maximum completed duration. Nested and parallel phases
+overlap; do not add them to calculate request latency. Retries accumulate in
+the same phase. A shared owner synchronization can start in another request;
+`owner.sync_wait` measures this caller's wait, while inner write phases belong
+to the request that started them. Background owner repairs can outlive health
+completion; their phases can still be running in the final snapshot.
+
+The same flag also enables `event=cloud.bootstrap.database.v1` while a verified
+collector is active. Match its `diagnosticId` to the phase records. Disconnect
+and completion checkpoints contain pages of at most 16 query records, with at
+most 128 queries per collector. The phase record reports captured and dropped
+query counts. A query's `sequence` is stable across checkpoints. A `pool` number
+identifies the same driver pool within that collector, without exposing its
+database address or credentials.
+Other work can occupy at most 64 slots, leaving space for bootstrap queries.
+
+Each query separates `poolWaitMs` (consumption until a connection starts or a
+ready connection accepts it), `connectionSetupMs` (new connection assignment
+until statement dispatch), and `roundTripMs` (dispatch until driver settlement).
+Connection setup includes connection backoff, DNS, TCP, TLS, authentication and
+driver type discovery. Round-trip time includes statement construction,
+protocol preparation, pipelining, database execution, network, decoding and
+process scheduling; it is not PostgreSQL execution time alone. Pending queries
+include elapsed time in their current state. `dispatches` counts dispatches of
+the same query, including any driver-controlled prepared-statement recovery.
+
+`source` distinguishes the collector's `bootstrap` work, `other_bootstrap`,
+known `background` delivery workers, `other_http`, and `unattributed` work.
+Background worker labels come from the fixed delivery-queue registry. Other
+labels and SQL text are never logged. Only the statement verb, an allowed phase
+name, timings and process-local sequence/pool numbers are included. Company
+insertion, name repair and defaults repair have separate phase names. Compare
+overlapping worker and bootstrap query intervals on the same pool to test for
+contention; overlap alone does not establish causation or per-worker CPU use.
+With the flag enabled, server startup retains operation labels before workers
+begin. A running worker keeps its label when a collector later activates, without
+recording queries or emitting logs before validation. Identity BEGIN and its
+COMMIT or ROLLBACK use separate query scopes; already recorded labels stay fixed.
+
+The driver publishes lifecycle hints only while a diagnostics-channel subscriber
+exists. Collection ends with the verified request, even after client disconnect.
+Queries consumed before activation, reserved-connection acquisition itself and
+streaming/cursor results are not measured. Work outside labeled delivery workers
+is `unattributed`; these logs cannot prove that all background work was absent.
+The collector issues no additional SQL and changes no pool limits, worker
+admission, query retries, or provisioning deadlines.
+
+`processWindow` reports process-wide CPU time, page fault and event-loop deltas
+since validation, plus current RSS. Other concurrent requests contribute to
+these values. They are clues to process pressure, not per-request CPU, swap
+latency, database lock time, or event-loop delay histograms. Unsupported
+resource snapshots are omitted. Compare these logs with provider database and
+container metrics before attributing a slow phase to a specific cause.
+
 ## 4. Onboarding UX Contract
 
 Default onboarding remains interactive and flagless:

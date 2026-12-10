@@ -193,7 +193,10 @@ describe("completedActivitySummary", () => {
     expect(completedActivitySummary([route, passed]).fullLabel).toBe("Switched models, ran checks");
     expect(completedActivitySummary([route, passed, failed]).fullLabel).toBe("Check failed, switched models, ran checks");
     const skipped = { ...provider("verification", "informational"), id: "check-3", details: [{ label: "Status", value: "not_run" }] };
-    expect(completedActivitySummary([skipped]).fullLabel).toBe("Skipped checks");
+    expect(completedActivitySummary([skipped]).fullLabel).toBe("Check not run");
+    const blocked = { ...skipped, summary: "pnpm test", details: [...skipped.details,
+      { label: "Detail", value: "Test database unavailable" }] };
+    expect(completedActivitySummary([blocked]).label).toBe("Check not run: pnpm test — Test database unavailable");
   });
 });
 
