@@ -296,10 +296,14 @@ describe("releaseIssueExecution", () => {
     { label: "a future monitor time", offsetMs: 30 * 60_000, cancelled: true },
     { label: "a past monitor time", offsetMs: -60_000, cancelled: false },
     { label: "no monitor", offsetMs: null, cancelled: false },
-  ])("handles a parked monitor wake when the issue has $label", async ({ offsetMs, cancelled }) => {
+    { label: "a future monitor time and merged comments", offsetMs: 30 * 60_000, cancelled: false, merged: true },
+  ])("handles a parked monitor wake when the issue has $label", async ({ offsetMs, cancelled, merged }) => {
     const now = new Date("2026-12-10T00:00:00Z");
     const monitorNextCheckAt = offsetMs === null ? null : new Date(now.getTime() + offsetMs);
-    const queue = [wakeCandidate({ id: "monitor-wake", reason: "issue_monitor_due", wakeReason: "issue_monitor_due" })];
+    const queue = [wakeCandidate({
+      id: "monitor-wake", reason: "issue_monitor_due", wakeReason: "issue_monitor_due",
+      ...(merged ? { deferredCommentIds: ["comment-1"] } : {}),
+    })];
     const transaction = createFakeTransaction({ findNextDeferredWake: vi.fn(async () => queue.shift() ?? null) });
     const release = createReleaseIssueExecution({
       issueLock: createFakeIssueLock(createFakeHost(), transaction, { ...ISSUE, monitorNextCheckAt }),

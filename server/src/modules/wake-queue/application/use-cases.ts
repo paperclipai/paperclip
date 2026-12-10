@@ -170,12 +170,12 @@ async function runReleaseDrain(
     }
     processedWakeIds.add(candidate.id);
 
-    // A parked monitor wake is stale once the monitor was re-armed for a
-    // later time while the wake waited behind the active run.
     if (
       (candidate.wakeReason ?? candidate.reason) === "issue_monitor_due" &&
       issue.monitorNextCheckAt &&
-      issue.monitorNextCheckAt.getTime() > input.now.getTime()
+      issue.monitorNextCheckAt.getTime() > input.now.getTime() &&
+      candidate.queuedCommentIds.length === 0 &&
+      candidate.deferredCommentIds.length === 0
     ) {
       await ports.transaction.cancelDeferredWake({
         companyId: run.companyId,
