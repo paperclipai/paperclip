@@ -472,7 +472,10 @@ export function localAiLoginService(db: Db) {
     const probe = await requireServerAdapter("claude_local").testEnvironment({
       companyId,
       adapterType: "claude_local",
-      config: { env: { ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "" } },
+      config: {
+        managedAiConnection: { method: "subscription" },
+        env: { ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_BASE_URL: "" },
+      },
     });
     const passed = probe.checks.some((check) => check.code === "claude_hello_probe_passed" && check.level === "info");
     if (!passed) {
