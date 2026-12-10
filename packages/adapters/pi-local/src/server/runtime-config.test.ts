@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { preparePiRuntimeConfig } from "./runtime-config.js";
@@ -242,6 +243,146 @@ describe("preparePiRuntimeConfig", () => {
     });
     expect(prepared.env.PI_CODING_AGENT_DIR).toBeUndefined();
     expect(prepared.notes).toEqual([]);
+    await prepared.cleanup();
+  });
+
+  it("is a no-op when neither providers nor runtime MCP servers are present", async () => {
+    const prepared = await preparePiRuntimeConfig({ env: { FOO: "bar" }, mcpServers: [] });
+    expect(prepared.env).toEqual({ FOO: "bar" });
+    expect(prepared.env.PI_CODING_AGENT_DIR).toBeUndefined();
+    expect(prepared.agentConfigDir).toBeNull();
+    expect(prepared.notes).toEqual([]);
+    await prepared.cleanup();
+  });
+
+  it("mounts runtime MCP servers into a managed mcp.json with ${ENV} header tokens", async () => {
+    const prepared = await preparePiRuntimeConfig({
+      env: { FOO: "bar" },
+      mcpServers: [
+        {
+          name: "Paperclip connections",
+          url: "https://paperclip.example/mcp/gateways/gw-1",
+          token: "gateway-token-1",
+          connectionId: "conn-1",
+        },
+        {
+          name: "Native Growth d7f32a99",
+          url: "https://paperclip.example/mcp/gateways/gw-2",
+          token: "gateway-token-2",
+          connectionId: "conn-2",
+        },
+      ],
+    });
+    const dir = prepared.env.PI_CODING_AGENT_DIR as string;
+    cleanupPaths.add(dir);
+    const raw = await fs.readFile(path.join(dir, "mcp.json"), "utf8");
+    expect(raw).not.toContain("gateway-token-1");
+    expect(raw).not.toContain("gateway-token-2");
+    const { mcpServers } = JSON.parse(raw) as { mcpServers: Record<string, any> };
+    expect(Object.keys(mcpServers).sort()).toEqual(["Native_Growth_d7f32a99", "Paperclip_connections"]);
+    expect(mcpServers["Paperclip_connections"]).toEqual({
+      type: "http",
+      url: "https://paperclip.example/mcp/gateways/gw-1",
+      headers: { Authorization: "Bearer ${PAPERCLIP_RUNTIME_MCP_TOKEN_1}" },
+    });
+    expect(prepared.env.PAPERCLIP_RUNTIME_MCP_TOKEN_1).toBe("gateway-token-1");
+    expect(prepared.env.PAPERCLIP_RUNTIME_MCP_TOKEN_2).toBe("gateway-token-2");
+    expect(prepared.env.PI_CODING_AGENT_DIR).toBe(dir);
+    expect(prepared.notes).toEqual([
+      "Mounted 2 runtime MCP server(s) into a managed mcp.json: Paperclip_connections, Native_Growth_d7f32a99.",
+    ]);
+    await prepared.cleanup();
+  });
+
+  it("sanitizes and de-duplicates runtime MCP server names for pi's naming rules", async () => {
+    const prepared = await preparePiRuntimeConfig({
+      env: {},
+      mcpServers: [
+        { name: "Paperclip connections", url: "https://a.example/mcp", token: "t1", connectionId: "c1" },
+        { name: "Paperclip_connections", url: "https://b.example/mcp", token: "t2", connectionId: "c2" },
+        { name: "   ", url: "https://c.example/mcp", token: "t3", connectionId: "c3" },
+        { name: "no-url", url: "   ", token: "t4", connectionId: "c4" },
+      ],
+    });
+    const dir = prepared.env.PI_CODING_AGENT_DIR as string;
+    cleanupPaths.add(dir);
+    const { mcpServers } = JSON.parse(
+      await fs.readFile(path.join(dir, "mcp.json"), "utf8"),
+    ) as { mcpServers: Record<string, any> };
+    expect(Object.keys(mcpServers).sort()).toEqual(["Paperclip_connections", "Paperclip_connections_2", "paperclip_mcp"]);
+    expect(prepared.env.PAPERCLIP_RUNTIME_MCP_TOKEN_3).toBe("t3");
+    expect(prepared.env.PAPERCLIP_RUNTIME_MCP_TOKEN_4).toBeUndefined();
+    await prepared.cleanup();
+  });
+
+  it("carries the existing agent dir's models.json into a managed dir created for runtime MCP mounts", async () => {
+    const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-compat-source-"));
+    cleanupPaths.add(sourceDir);
+    const existingModels = {
+      providers: {
+        tensorix: { baseUrl: "http://gw.example/anthropic", apiKey: "sk-host", models: [] },
+      },
+    };
+    await fs.writeFile(path.join(sourceDir, "models.json"), `${JSON.stringify(existingModels, null, 2)}\n`, "utf8");
+
+    const prepared = await preparePiRuntimeConfig({
+      env: { PI_CODING_AGENT_DIR: sourceDir },
+      mcpServers: [
+        { name: "Native Growth d7f32a99", url: "https://paperclip.example/mcp/gateways/gw-2", token: "t2", connectionId: "conn-2" },
+      ],
+    });
+    const dir = prepared.env.PI_CODING_AGENT_DIR as string;
+    cleanupPaths.add(dir);
+    expect(dir).not.toBe(sourceDir);
+    expect(await readModelsJson(dir)).toEqual(existingModels);
+    await expect(fs.access(path.join(dir, "mcp.json"))).resolves.toBeUndefined();
+    await prepared.cleanup();
+  });
+
+  it("keeps provider override semantics: an explicit PAPERCLIP_PI_PROVIDERS replaces an existing models.json", async () => {
+    const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-compat-source-"));
+    cleanupPaths.add(sourceDir);
+    await fs.writeFile(
+      path.join(sourceDir, "models.json"),
+      `${JSON.stringify({ providers: { host: { baseUrl: "http://host.example", models: [] } } }, null, 2)}\n`,
+      "utf8",
+    );
+
+    const providers = { tensorix: { baseUrl: "http://gw.example/anthropic", apiKey: "sk-literal", models: [] } };
+    const prepared = await preparePiRuntimeConfig({
+      env: {
+        PI_CODING_AGENT_DIR: sourceDir,
+        PAPERCLIP_PI_PROVIDERS: JSON.stringify(providers),
+      },
+      mcpServers: [
+        { name: "Native Growth d7f32a99", url: "https://paperclip.example/mcp/gateways/gw-2", token: "t2", connectionId: "conn-2" },
+      ],
+    });
+    const dir = prepared.env.PI_CODING_AGENT_DIR as string;
+    cleanupPaths.add(dir);
+    expect(await readModelsJson(dir)).toEqual({ providers });
+    await prepared.cleanup();
+  });
+
+  it("combines providers and runtime MCP servers into one managed agent dir", async () => {
+    const prepared = await preparePiRuntimeConfig({
+      env: {
+        PAPERCLIP_PI_PROVIDERS: JSON.stringify({
+          tensorix: { baseUrl: "http://gw.example/anthropic", apiKey: "sk-literal", models: [] },
+        }),
+      },
+      mcpServers: [
+        { name: "Native Growth d7f32a99", url: "https://paperclip.example/mcp/gateways/gw-2", token: "t2", connectionId: "conn-2" },
+      ],
+    });
+    const dir = prepared.env.PI_CODING_AGENT_DIR as string;
+    cleanupPaths.add(dir);
+    await expect(fs.access(path.join(dir, "models.json"))).resolves.toBeUndefined();
+    await expect(fs.access(path.join(dir, "mcp.json"))).resolves.toBeUndefined();
+    expect(prepared.notes).toEqual([
+      "Injected 1 custom Pi provider(s) from PAPERCLIP_PI_PROVIDERS into a managed models.json: tensorix.",
+      "Mounted 1 runtime MCP server(s) into a managed mcp.json: Native_Growth_d7f32a99.",
+    ]);
     await prepared.cleanup();
   });
 });
