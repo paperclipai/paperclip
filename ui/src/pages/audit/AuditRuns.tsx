@@ -19,6 +19,7 @@ import {
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useSearchParams } from "@/lib/router";
 import { relativeTime } from "@/lib/utils";
+import { AgentScopedRuns } from "./AgentScopedRuns";
 
 const ALL = "__all";
 const RUN_LIMIT = 200;
@@ -145,7 +146,7 @@ export function AuditRuns({
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId),
     queryFn: () => agentsApi.list(companyId),
-    enabled: !routineId,
+    enabled: !routineId && !lockedAgentId,
   });
   const runs = useQuery({
     queryKey: queryKeys.audit.runs(companyId, agentId === ALL ? null : agentId),
@@ -278,6 +279,8 @@ export function AuditRuns({
           icon={agentId !== ALL || status !== ALL ? CircleDotDashed : Activity}
           message={agentId !== ALL || status !== ALL ? "No runs match these filters." : "No runs yet."}
         />
+      ) : lockedAgentId ? (
+        <AgentScopedRuns companyId={companyId} runs={visibleRuns} />
       ) : (
         <ul className="divide-y divide-border border-y border-border" aria-label="Recent runs">
           {visibleRuns.map((run) => {
