@@ -6314,9 +6314,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       onConflict?: PackageSkillConflictStrategy;
       /** Managed plugin namespaces may share a slug while retaining separate canonical records. */
       allowSlugCollision?: boolean;
+      skipInventoryRefresh?: boolean;
     },
   ): Promise<ImportPackageSkillResult[]> {
-    await ensureSkillInventoryCurrent(companyId);
+    if (!options?.skipInventoryRefresh) await ensureSkillInventoryCurrent(companyId);
     const normalizedFiles = normalizePackageFileMap(files);
     const importedSkills = readInlineSkillImports(companyId, normalizedFiles);
     if (importedSkills.length === 0) return [];
@@ -6330,7 +6331,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     }
 
     const conflictStrategy = options?.onConflict ?? "skip";
-    const existingSkills = await listFull(companyId);
+    const existingSkills = await readFullSkillRows(companyId);
     const existingByKey = new Map(existingSkills.map((skill) => [skill.key, skill]));
     const existingBySlug = new Map(
       existingSkills.map((skill) => [normalizeSkillSlug(skill.slug) ?? skill.slug, skill]),
@@ -7641,6 +7642,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     browseProjectWorkspace,
     scanProjectWorkspaces,
     importPackageFiles,
+    refreshInventory: ensureSkillInventoryCurrent,
     auditSkill,
     installUpdate,
     resetSkill,

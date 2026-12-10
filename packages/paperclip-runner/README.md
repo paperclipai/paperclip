@@ -484,6 +484,8 @@ Remote Codex sessions relay assigned app tools through the server's configured
 gateway. Small catalogs are sent directly. When a catalog would exceed the
 runner's 256-operation or 768 KiB contract limit, the server exposes
 `paperclip_search_assigned_tools` and `paperclip_call_assigned_tool` instead.
+The server does the same when one tool description is over the runner's
+16 KiB contract limit.
 Search accepts a `limit` from 1 to 20 and defaults to 5 results per page.
 Use the returned `nextOffset` as `offset` to read the next page. The tool and
 parameter descriptions include these bounds for providers that render numeric
@@ -567,6 +569,20 @@ do not change workspace isolation or grant credentials or connection access.
 `approve-paperclip` remains an optional narrower mode for assigned planning and
 task tools; `approve-reads` allows assigned reads; `deny-all` rejects requests.
 None of these restrictive modes is the default.
+
+For Claude, the automatic rules apply to the exact tools assigned to the run
+on its Paperclip connection:
+
+| Mode | Examples of automatic actions when assigned |
+| --- | --- |
+| `approve-reads` | `get_task_context`, `get_task_history`, `read_document`, `get_approval` |
+| `approve-paperclip` | The same reads, plus workflow actions such as `report_progress`, `write_document`, `finish_task`, and `block_task` |
+
+Use `get_task_context` and `get_task_history` for the run's assigned task.
+The generic `call_api` tool still requires a permission decision, including
+for a GET request. The automatic workflow list also excludes
+`comment_on_task`. Company scope and action authorization apply to
+every call, including the automatic actions.
 
 `prepare_repository` requires a provider permission decision in restrictive
 modes, including `approve-paperclip`: repository acquisition can clone onto the
@@ -1137,6 +1153,12 @@ times. Any other failure to settle a refresh against the host file, or a host
 file that keeps changing, fails the command or turn that observed it: a rotated
 refresh token must never be lost quietly. When the consumer opted in to credential observation, the
 `auth.credentials.updated` event follows the write-back as before.
+
+For Antigravity, Runner reads either native Google token format and updates
+the refresh token in the bound host file. If a second rotation arrives while
+an update event is pending, Runner saves the token immediately and leaves that
+event available for replay. After acknowledgment, Runner sends one follow-up
+event for the latest rotation. This also applies to the final poll at shutdown.
 
 The host directory must allow the Runner user to create and rename files.
 

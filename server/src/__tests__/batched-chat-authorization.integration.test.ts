@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals,
-  chatIdentityLinks, chatMessageLinks, companyMemberships, createDb, issueComments, type Db } from "@paperclipai/db";
+  chatIdentityLinks, chatMessageLinks, companyMemberships, createDb, issueComments, toolApplications, toolConnections, type Db } from "@paperclipai/db";
 import { seedBoundChatAuthorization } from "./helpers/bound-chat-authorization.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { authorizeChatConversationForBoundRun, authorizeChatConversationsForBoundRuns,
@@ -163,7 +163,7 @@ describe("batched bound-chat authorization", () => {
       .rejects.toThrow("paperclip_runner_chat_authorization_batch_company_mismatch");
   });
 
-  it("reads the messages of all runs with one statement", async () => {
+  it("batches inbound-link and policy reads across multiple resources, endpoints, and principals", async () => {
     const statements: string[] = [];
     const counting = new Proxy(db, { get(target, key) {
       if (key !== "select") return Reflect.get(target, key);
@@ -176,19 +176,327 @@ describe("batched bound-chat authorization", () => {
         return builder;
       };
     } }) as Db;
-    await db.insert(chatIdentityLinks).values({ companyId: f.companyId, endpointId: f.endpointId,
-      principalId: other.principalId, paperclipUserId: f.userId, status: "linked" });
+
+    // Seed a second resource on the endpoint plus a direct-message conversation
+    // and an unlinked-people endpoint with sponsor membership so every batched
+    // policy branch is exercised in one pass and matched against single-run reads.
+    const secondResourceId = randomUUID();
+    const dmConversationId = randomUUID();
+    const dmCommentId = randomUUID();
+    const dmDeliveryId = randomUUID();
+    const sponsorApplicationId = randomUUID();
+    const sponsorConnectionId = randomUUID();
+    const sponsorEndpointId = randomUUID();
+    const sponsorResourceId = randomUUID();
+    const sponsorConversationId = randomUUID();
+    const sponsorPrincipalId = randomUUID();
+    const sponsorCommentId = randomUUID();
+    const sponsorDeliveryId = randomUUID();
+
+    await db.insert(chatEndpointResources).values({
+      id: secondResourceId,
+      companyId: f.companyId,
+      endpointId: f.endpointId,
+      providerResourceId: "channel-2",
+      label: "#second-channel",
+      type: "channel",
+      enabled: true,
+      availability: "available",
+    });
+    await db.update(chatConversations).set({ resourceId: secondResourceId })
+      .where(eq(chatConversations.id, other.conversationId));
+    await db.insert(chatIdentityLinks).values({
+      companyId: f.companyId,
+      endpointId: f.endpointId,
+      principalId: other.principalId,
+      paperclipUserId: f.userId,
+      status: "linked",
+    });
+    await db.insert(chatConversations).values({
+      id: dmConversationId,
+      companyId: f.companyId,
+      endpointId: f.endpointId,
+      resourceId: null,
+      issueId: f.issueId,
+      externalConversationId: "dm-1",
+      externalThreadId: "dm-thread-1",
+      externalLabel: "Direct message",
+      isDirectMessage: true,
+      state: "waiting",
+    });
+    await db.insert(issueComments).values({
+      id: dmCommentId,
+      companyId: f.companyId,
+      issueId: f.issueId,
+      authorType: "user",
+      authorUserId: f.userId,
+      body: "DM request",
+    });
+    await db.insert(chatDeliveries).values({
+      id: dmDeliveryId,
+      companyId: f.companyId,
+      endpointId: f.endpointId,
+      conversationId: dmConversationId,
+      principalId: f.principalId,
+      providerEventId: dmDeliveryId,
+      deduplicationKey: dmDeliveryId,
+      eventKind: "message",
+      normalizedEvent: {},
+      state: "processed",
+      processedAt: new Date(),
+    });
+    await db.insert(chatMessageLinks).values({
+      companyId: f.companyId,
+      endpointId: f.endpointId,
+      conversationId: dmConversationId,
+      deliveryId: dmDeliveryId,
+      commentId: dmCommentId,
+      providerMessageId: dmCommentId,
+      direction: "inbound",
+    });
+    await db.insert(toolApplications).values({
+      id: sponsorApplicationId,
+      companyId: f.companyId,
+      applicationKey: `chat:discord:${sponsorEndpointId}`,
+      name: "Sponsored Discord",
+      type: "chat",
+      status: "active",
+    });
+    await db.insert(toolConnections).values({
+      id: sponsorConnectionId,
+      companyId: f.companyId,
+      applicationId: sponsorApplicationId,
+      name: "Sponsored Discord",
+      uid: `chat-discord-${sponsorEndpointId}`,
+      connectionPurpose: "channel",
+      transport: "chat_sdk",
+      status: "active",
+      enabled: true,
+    });
+    await db.insert(chatEndpoints).values({
+      id: sponsorEndpointId,
+      companyId: f.companyId,
+      connectionId: sponsorConnectionId,
+      provider: "discord",
+      publicId: randomUUID(),
+      providerAccountId: "guild-2",
+      status: "active",
+      assignedAgentId: f.binding.agentId,
+      allowDirectMessages: true,
+      allowGroupChats: true,
+      allowUnlinkedPeople: true,
+      sponsorUserId: f.userId,
+    });
+    await db.insert(chatEndpointResources).values({
+      id: sponsorResourceId,
+      companyId: f.companyId,
+      endpointId: sponsorEndpointId,
+      providerResourceId: "discord-ch-1",
+      label: "#discord-channel",
+      type: "channel",
+      enabled: true,
+      availability: "available",
+    });
+    await db.insert(chatExternalPrincipals).values({
+      id: sponsorPrincipalId,
+      companyId: f.companyId,
+      provider: "discord",
+      providerAccountId: "guild-2",
+      externalId: "discord-user-1",
+      kind: "user",
+    });
+    await db.insert(chatConversations).values({
+      id: sponsorConversationId,
+      companyId: f.companyId,
+      endpointId: sponsorEndpointId,
+      resourceId: sponsorResourceId,
+      issueId: f.otherIssueId,
+      externalConversationId: "discord-ch-1",
+      externalThreadId: "discord-thread-1",
+      externalLabel: "Sponsored thread",
+      state: "waiting",
+    });
+    await db.insert(issueComments).values({
+      id: sponsorCommentId,
+      companyId: f.companyId,
+      issueId: f.otherIssueId,
+      authorType: "user",
+      authorUserId: f.userId,
+      body: "Sponsored request",
+    });
+    await db.insert(chatDeliveries).values({
+      id: sponsorDeliveryId,
+      companyId: f.companyId,
+      endpointId: sponsorEndpointId,
+      conversationId: sponsorConversationId,
+      principalId: sponsorPrincipalId,
+      providerEventId: sponsorDeliveryId,
+      deduplicationKey: sponsorDeliveryId,
+      eventKind: "message",
+      normalizedEvent: {},
+      state: "processed",
+      processedAt: new Date(),
+    });
+    await db.insert(chatMessageLinks).values({
+      companyId: f.companyId,
+      endpointId: sponsorEndpointId,
+      conversationId: sponsorConversationId,
+      deliveryId: sponsorDeliveryId,
+      commentId: sponsorCommentId,
+      providerMessageId: sponsorCommentId,
+      direction: "inbound",
+    });
+
     try {
-      const runs = [run(), otherRun(), run(), otherRun(), run()];
+      const dmRun = run({ context: { wakeCommentIds: [dmCommentId] } });
+      const sponsoredRun = run({
+        binding: { issueId: f.otherIssueId, runId: randomUUID() },
+        context: { source: "chat:discord", wakeCommentIds: [sponsorCommentId] },
+      });
+      const runs = [run(), otherRun(), dmRun, sponsoredRun, run(), otherRun()];
+      const separate = await Promise.all(runs.map(single));
       const outcomes = await authorizeChatConversationsForBoundRuns(counting, f.companyId, runs);
-      expect(outcomes.every(outcome => outcome !== null)).toBe(true);
-      // One message read; one resource read; per person a principal, link
-      // and membership read.
-      expect(statements.filter(name => name === "chat_message_links")).toHaveLength(1);
-      expect(statements.filter(name => name === "chat_endpoint_resources")).toHaveLength(1);
-      expect(statements.filter(name => name === "chat_external_principals")).toHaveLength(2);
+      expect(outcomes).toEqual(separate);
+      expect(outcomes[0]).toEqual({ conversationId: f.conversationId, endpointId: f.endpointId });
+      expect(outcomes[1]).toEqual({ conversationId: other.conversationId, endpointId: f.endpointId });
+      expect(outcomes[3]).toEqual({ conversationId: sponsorConversationId, endpointId: sponsorEndpointId });
+      // Inbound links and every 1:1 policy table (resources, principals,
+      // identity links, memberships) are read in a single consolidated SQL
+      // statement regardless of distinct resources, endpoints, or principals.
+      expect(statements).toEqual(["chat_message_links"]);
     } finally {
+      await db.update(chatConversations).set({ resourceId: f.resourceId })
+        .where(eq(chatConversations.id, other.conversationId));
+      await db.delete(chatMessageLinks).where(eq(chatMessageLinks.commentId, dmCommentId));
+      await db.delete(chatDeliveries).where(eq(chatDeliveries.id, dmDeliveryId));
+      await db.delete(chatConversations).where(eq(chatConversations.id, dmConversationId));
+      await db.delete(issueComments).where(eq(issueComments.id, dmCommentId));
+      await db.delete(chatMessageLinks).where(eq(chatMessageLinks.commentId, sponsorCommentId));
+      await db.delete(chatDeliveries).where(eq(chatDeliveries.id, sponsorDeliveryId));
+      await db.delete(chatConversations).where(eq(chatConversations.id, sponsorConversationId));
+      await db.delete(issueComments).where(eq(issueComments.id, sponsorCommentId));
+      await db.delete(chatExternalPrincipals).where(eq(chatExternalPrincipals.id, sponsorPrincipalId));
+      await db.delete(chatEndpointResources).where(eq(chatEndpointResources.id, sponsorResourceId));
+      await db.delete(chatEndpoints).where(eq(chatEndpoints.id, sponsorEndpointId));
+      await db.delete(toolConnections).where(eq(toolConnections.id, sponsorConnectionId));
+      await db.delete(toolApplications).where(eq(toolApplications.id, sponsorApplicationId));
+      await db.delete(chatEndpointResources).where(eq(chatEndpointResources.id, secondResourceId));
       await db.delete(chatIdentityLinks).where(eq(chatIdentityLinks.principalId, other.principalId));
+    }
+  });
+
+  it("verifies setup-test deliveries only when verifying and uses comment index despite conversation history", async () => {
+    const startedAt = new Date(Date.now() - 60_000);
+    const receivedAt = new Date(Date.now() - 30_000);
+    const processedAt = new Date(Date.now() - 10_000);
+    const validFingerprint = "a".repeat(64);
+    const extraDeliveryIds = Array.from({ length: 40 }, () => randomUUID());
+    const extraMessageIds = extraDeliveryIds.map((id, idx) => `extra-hist-${idx}-${id}`);
+    await db.insert(chatDeliveries).values(extraDeliveryIds.map((deliveryId) => ({
+      id: deliveryId,
+      companyId: f.companyId,
+      endpointId: f.endpointId,
+      conversationId: f.conversationId,
+      principalId: f.principalId,
+      providerEventId: deliveryId,
+      deduplicationKey: deliveryId,
+      eventKind: "message" as const,
+      normalizedEvent: {},
+      state: "processed" as const,
+      processedAt,
+    })));
+    await db.insert(chatMessageLinks).values(extraDeliveryIds.map((deliveryId, idx) => ({
+      companyId: f.companyId,
+      endpointId: f.endpointId,
+      conversationId: f.conversationId,
+      deliveryId,
+      commentId: null,
+      providerMessageId: extraMessageIds[idx]!,
+      direction: "inbound" as const,
+    })));
+    await db.$client.unsafe("analyze chat_message_links, chat_deliveries, chat_conversations, chat_endpoints");
+
+    try {
+      // Valid setup-test delivery on verifying endpoint must authorize identically.
+      await db.update(chatEndpoints).set({
+        status: "verifying",
+        setup: sql`${JSON.stringify({ step: "test", testStartedAt: startedAt.toISOString(), runtimeGeneration: 7 })}::jsonb`,
+      }).where(eq(chatEndpoints.id, f.endpointId));
+      await db.update(chatDeliveries).set({
+        receivedAt,
+        processedAt,
+        normalizedEvent: sql`${JSON.stringify({ runtimeContext: { generation: 7, credentialFingerprint: validFingerprint } })}::jsonb`,
+      }).where(eq(chatDeliveries.id, f.deliveryId));
+      expect(await expectSameOutcomes([run(), otherRun()])).toEqual([
+        { conversationId: f.conversationId, endpointId: f.endpointId },
+        null,
+      ]);
+
+      // Wrong generation on verifying endpoint must still be denied.
+      await db.update(chatDeliveries).set({
+        normalizedEvent: sql`${JSON.stringify({ runtimeContext: { generation: 6, credentialFingerprint: validFingerprint } })}::jsonb`,
+      }).where(eq(chatDeliveries.id, f.deliveryId));
+      expect(await expectSameOutcomes([run()])).toEqual([null]);
+
+      // Restore active endpoint and confirm the batched statement uses
+      // `chat_message_links_company_comment_idx` instead of scanning every
+      // message in the conversation via `chat_message_links_provider_message_uq`.
+      await db.update(chatEndpoints).set({ status: "active", setup: sql`'{}'::jsonb` })
+        .where(eq(chatEndpoints.id, f.endpointId));
+      await db.update(chatDeliveries).set({ normalizedEvent: sql`'{}'::jsonb` })
+        .where(eq(chatDeliveries.id, f.deliveryId));
+
+      const client = db.$client as unknown as { unsafe: (q: string, ...rest: unknown[]) => unknown };
+      const origUnsafe = client.unsafe.bind(client);
+      let captured: { sql: string; params: unknown[] } | null = null;
+      client.unsafe = (query: string, ...rest: unknown[]) => {
+        if (/from "chat_message_links"/i.test(query)) {
+          captured = { sql: query, params: Array.isArray(rest[0]) ? rest[0] : [] };
+        }
+        return origUnsafe(query, ...rest);
+      };
+      try {
+        expect(await authorizeChatConversationsForBoundRuns(db, f.companyId, [run()])).toEqual([
+          { conversationId: f.conversationId, endpointId: f.endpointId },
+        ]);
+      } finally {
+        client.unsafe = origUnsafe;
+      }
+      expect(captured).not.toBeNull();
+      const [plan] = await db.$client.begin(async (tx) => {
+        await tx.unsafe("set local enable_seqscan = off");
+        const [row] = await tx.unsafe(
+          `explain (analyze, format json) ${captured!.sql}`,
+          captured!.params as never[],
+        );
+        return row!["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>;
+      });
+      const linkIndexes: string[] = [];
+      const walk = (node: Record<string, unknown>) => {
+        if (node["Relation Name"] === "chat_message_links" && node["Index Name"]) {
+          linkIndexes.push(String(node["Index Name"]));
+        }
+        for (const child of (node["Plans"] as Array<Record<string, unknown>> | undefined) ?? []) walk(child);
+      };
+      walk(plan!.Plan);
+      expect(linkIndexes).toEqual(["chat_message_links_company_comment_idx"]);
+    } finally {
+      await db.update(chatEndpoints).set({ status: "active", setup: sql`'{}'::jsonb` })
+        .where(eq(chatEndpoints.id, f.endpointId));
+      await db.update(chatDeliveries).set({ normalizedEvent: sql`'{}'::jsonb` })
+        .where(eq(chatDeliveries.id, f.deliveryId));
+      for (const providerMessageId of extraMessageIds) {
+        await db.delete(chatMessageLinks).where(and(
+          eq(chatMessageLinks.companyId, f.companyId),
+          eq(chatMessageLinks.providerMessageId, providerMessageId),
+        ));
+      }
+      for (const deliveryId of extraDeliveryIds) {
+        await db.delete(chatDeliveries).where(and(
+          eq(chatDeliveries.companyId, f.companyId),
+          eq(chatDeliveries.id, deliveryId),
+        ));
+      }
     }
   });
 });

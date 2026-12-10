@@ -598,6 +598,7 @@ async function runReleaseRecoveryTail(
     HEARTBEAT_RUN_TERMINAL_STATUSES.has(run.status);
 
   const immediateApplies =
+    run.configurationRestored !== true &&
     (issue.status === "todo" || issue.status === "in_progress") &&
     !issue.assigneeUserId &&
     !issue.hiddenAt &&
@@ -629,6 +630,13 @@ async function runReleaseRecoveryTail(
           agentId: null,
         })
       : false;
+
+  const hasPendingWakeInteraction = reviewParticipantApplies
+    ? await transaction.hasPendingWakeInteraction({
+        companyId: issue.companyId,
+        issueId: issue.id,
+      })
+    : false;
 
   const hasExplicitBlockerPath =
     immediateApplies && !reviewParticipantApplies
@@ -669,6 +677,7 @@ async function runReleaseRecoveryTail(
       applies: reviewParticipantApplies,
       isExecutionReviewParticipantRecoveryRun:
         isExecutionReviewParticipantRecoveryRun(run),
+      hasPendingWakeInteraction,
     },
     immediate: {
       applies: immediateApplies,

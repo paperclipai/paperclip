@@ -223,7 +223,7 @@ export async function openAntigravitySwarmRuntime(
   if (options.readOnly === true) {
     throw new AntigravitySwarmError("ANTIGRAVITY_SWARM_UNAVAILABLE", "Swarm is not available while planning: helpers change files, and a planning run must not. Approve the plan first, then send /swarm.");
   }
-  if (options.restoringSession === true) {
+  if (options.resumeIdentity !== undefined) {
     // Typed so the server starts a fresh conversation instead of showing Retry:
     // a swarm's helpers are gone after an interruption and reload resets mode and model.
     throw new AntigravitySavedStateIncompatibleError("a swarm always starts in a fresh session");

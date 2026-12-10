@@ -47,7 +47,11 @@ import type { BrowserTracingConfig } from "@paperclipai/shared";
 import type { ApiResourceCollector, TracingSdkHandle } from "./controller";
 import type { PageLoadMeasurement, PageLoadRecorder } from "./page-load-recorder";
 import { OtlpFetchExporter } from "./otlp-fetch-exporter";
-import { SanitizingSpanExporter } from "./span-sanitizer";
+import {
+  SanitizingSpanExporter,
+  serverTimingMsFromHeader,
+  serverTimingMsFromResource,
+} from "./span-sanitizer";
 
 const TRACER_NAME = "paperclip.browser";
 
@@ -142,7 +146,7 @@ export const UNKNOWN_METHOD_SPAN_NAME = "HTTP";
  * the load's window and before `before` (from then on the live fetch spans
  * cover them). Windows do not overlap (an interrupted load ends where the
  * next one starts), so each request becomes exactly one span. The URL goes into `url.full` only for the sanitizer, which
- * turns it into `paperclip.api.area` and drops it, as for live fetch spans.
+ * turns it into `paperclip.api.area` and `paperclip.api.route` and drops it, as for live fetch spans.
  */
 function backfillApiSpans(
   tracer: ReturnType<WebTracerProvider["getTracer"]>,
@@ -163,6 +167,8 @@ function backfillApiSpans(
     // Only where the browser exposes it (Chromium); never guessed.
     const status = (entry as PerformanceResourceTiming & { responseStatus?: number }).responseStatus;
     if (typeof status === "number" && status > 0) attributes["http.response.status_code"] = status;
+    const serverMs = serverTimingMsFromResource(entry);
+    if (serverMs !== null) attributes["paperclip.api.server_ms"] = serverMs;
     const span = tracer.startSpan(UNKNOWN_METHOD_SPAN_NAME, { kind: SpanKind.CLIENT, startTime: entry.startTime, attributes }, parent);
     span.end(Math.max(entry.startTime, entry.responseEnd));
   }
@@ -245,6 +251,11 @@ export function startTracingSdk(
     // each stored as a separate event by Honeycomb, about 10x the volume of
     // the request span, and its duration already covers them.
     ignoreNetworkEvents: true,
+    applyCustomAttributesOnSpan: (span, _request, result) => {
+      if (!result || typeof result !== "object" || !("headers" in result) || typeof result.headers?.get !== "function") return;
+      const serverMs = serverTimingMsFromHeader(result.headers.get("server-timing"));
+      if (serverMs !== null) span.setAttribute("paperclip.api.server_ms", serverMs);
+    },
     enabled: false,
   });
   fetchInstrumentation.setTracerProvider(measuredRequestsOnly(provider, () => openPageSpan !== null));

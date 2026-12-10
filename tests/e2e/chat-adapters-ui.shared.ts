@@ -31,6 +31,7 @@ export type ProviderCase = {
   provider: Provider;
   slug: string;
   name: string;
+  catalogName?: string;
   accountLabel: string;
   botLabel: string;
   botUsername: string;
@@ -40,14 +41,14 @@ export type ProviderCase = {
   externalUrl: string;
   setupHeading: RegExp;
   setupButton: string;
-  chatAndTool: boolean;
 };
 
 export const PROVIDERS: ProviderCase[] = [
   {
     provider: "slack",
-    slug: "slack",
+    slug: "slackbot",
     name: "Slack",
+    catalogName: "Slackbot",
     accountLabel: "Acme Workspace",
     botLabel: "Maya",
     botUsername: "maya-paperclip",
@@ -57,12 +58,12 @@ export const PROVIDERS: ProviderCase[] = [
     externalUrl: "https://app.slack.com/client/T-E2E/C-E2E/thread/C-E2E-1",
     setupHeading: /Create a Slack app/i,
     setupButton: "Connect Slack app",
-    chatAndTool: true,
   },
   {
     provider: "github",
     slug: "github-code-review-bot",
     name: "GitHub",
+    catalogName: "GitHub Code Review Bot",
     accountLabel: "paperclip-ai",
     botLabel: "Maya",
     // GitHub's API returns the actor login with this suffix, while people
@@ -74,7 +75,6 @@ export const PROVIDERS: ProviderCase[] = [
     externalUrl: "https://github.com/paperclip-ai/paperclip/issues/123",
     setupHeading: /Create or connect a GitHub App/i,
     setupButton: "Connect and verify",
-    chatAndTool: false,
   },
   {
     provider: "microsoft-teams",
@@ -89,7 +89,6 @@ export const PROVIDERS: ProviderCase[] = [
     externalUrl: "https://teams.microsoft.com/l/message/19:e2e@thread.tacv2/1",
     setupHeading: /Connect Maya to Microsoft Teams/i,
     setupButton: "Verify Microsoft credentials",
-    chatAndTool: false,
   },
   {
     provider: "discord",
@@ -105,7 +104,6 @@ export const PROVIDERS: ProviderCase[] = [
       "https://discord.com/channels/1457808928258658549/1457808933082108089",
     setupHeading: /Connect Maya to Discord/i,
     setupButton: "Connect Discord bot",
-    chatAndTool: false,
   },
   {
     provider: "telegram",
@@ -120,7 +118,6 @@ export const PROVIDERS: ProviderCase[] = [
     externalUrl: "https://t.me/maya_paperclip_bot",
     setupHeading: /Create Maya in Telegram/i,
     setupButton: "Connect bot",
-    chatAndTool: false,
   },
 ];
 

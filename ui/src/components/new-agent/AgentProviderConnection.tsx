@@ -4,7 +4,7 @@ import { aiConnectionsApi } from "@/api/ai-connections";
 import { useLocalAiLogin } from "../ai-connections/useLocalAiLogin";
 import type { AiConnectionBinding, AiConnectionLoginIntent } from "@paperclipai/shared";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Cable, Cpu, Loader2 } from "lucide-react";
+import { Cable, Loader2 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { motion } from "motion/react";
 import {
@@ -25,7 +25,7 @@ import {
 } from "../AdapterLoginChrome";
 import { Button } from "../ui/button";
 import { ModelSourceMark } from "../onboarding/ModelSourceMark";
-import { ModelSourceTiles, type ModelConnectionMode } from "../onboarding/ModelSourceTiles";
+import { ModelSourceTiles, otherModelsTile, type ModelConnectionMode } from "../onboarding/ModelSourceTiles";
 import { useQueryView } from "../QueryView";
 import { CredentialModeLink } from "../onboarding/CredentialModeLink";
 import { FooterNav } from "../onboarding/FooterNav";
@@ -77,7 +77,10 @@ export function AgentProviderConnection({
   /** Connections supplies its access intent; presentation and login controllers stay shared. */
   managedAccount?: {
     defaultAccountDialog?: boolean;
-    inlineOpenAiSubscription?: boolean;
+    /** The Plugins connect page shares the dialog's inline sign-in card. */
+    connectPage?: boolean;
+    providerDialog?: boolean;
+    accessSettings?: ReactNode;
     preparingEnvironment?: boolean;
     draft?: {
       method: "subscription" | "api";
@@ -305,9 +308,8 @@ export function AgentProviderConnection({
     onBeforeRetry: () => setError(null),
   });
   const localLoginAction = localLoginPrimary.action;
-  const wizardCard = managedAccount?.defaultAccountDialog &&
-    (adapterType === "claude_local" || adapterType === "codex_local");
-  const inlineLogin = Boolean((wizardCard || managedAccount?.inlineOpenAiSubscription) && opened && method === "subscription");
+  const wizardCard = managedAccount?.defaultAccountDialog || managedAccount?.connectPage;
+  const inlineLogin = Boolean((wizardCard || managedAccount?.providerDialog) && opened && method === "subscription");
   const localReady = inlineLogin && !needsLogin && canUseLocalLogin && localLogin.status === "ready";
   const autoSaved = useRef(false);
   useEffect(() => {
@@ -318,9 +320,16 @@ export function AgentProviderConnection({
       void connect();
     }
   }, [localReady, managedAccount?.disabled, connect]);
-  const providerMark = wizardCard || inlineLogin
+  const providerMark = (wizardCard || managedAccount?.providerDialog) && (adapterType === "claude_local" || adapterType === "codex_local")
     ? <ModelSourceMark type={adapterType} Fallback={Loader2} />
-    : <AdapterMark type={adapterType} />;
+    : <AdapterMark type={adapterType} className={managedAccount?.providerDialog ? "size-full" : undefined} />;
+  const signInMark = adapterType === "claude_local" || adapterType === "codex_local" ? providerMark : (
+    <span className="grid size-full place-items-center">
+      {adapterType === "grok_local"
+        ? <span className="size-(--sz-22px)"><ModelSourceMark type={adapterType} Fallback={Loader2} /></span>
+        : <AdapterMark type={adapterType} className="size-5" />}
+    </span>
+  );
   const switchMode = (next: ModelConnectionMode) => {
     if (advancedConnection && next === (advanced ? "advanced" : method)) return;
     onDraftChanged?.();
@@ -337,7 +346,7 @@ export function AgentProviderConnection({
   return (
     <div className="min-w-0 max-w-full">
       <ModelSourceTiles
-        animateLayout={!wizardCard}
+        animateLayout={!wizardCard && !managedAccount?.providerDialog}
         label={advancedConnection ? "Connection type" : "Connect your model provider"}
         sources={advancedConnection ? [
           { id: "subscription", label: provider, icon: providerMark, credentialMode: "subscription" },
@@ -349,14 +358,14 @@ export function AgentProviderConnection({
             label: provider,
             icon: providerMark,
           },
-          ...(wizardCard && managedAccount?.onOtherModels ? [{ id: "other", label: "Other Models", icon: <Cpu className="size-5" /> }] : []),
+          ...(managedAccount?.onOtherModels ? [otherModelsTile] : []),
         ]}
         mode={advanced ? "advanced" : method}
         selectedId={advancedConnection ? (advanced ? "advanced" : method) : opened ? adapterType : null}
-        collapsed={!wizardCard && !advancedConnection && opened}
+        collapsed={!managedAccount?.providerDialog && !wizardCard && !advancedConnection && opened}
         onSelect={id => {
-          if (managedAccount?.disabled) return;
           if (id === "other") { managedAccount?.onOtherModels?.(); return; }
+          if (managedAccount?.disabled) return;
           if (advancedConnection) switchMode(id as ModelConnectionMode);
           else setOpened(true);
         }}
@@ -398,7 +407,7 @@ export function AgentProviderConnection({
             />
           </div>
         )}
-      <OnboardingSignInMark.Provider value={inlineLogin ? providerMark : null}>
+      <OnboardingSignInMark.Provider value={inlineLogin ? signInMark : null}>
       <motion.div
         initial={false}
         animate={{ height: opened ? "auto" : 0, opacity: opened ? 1 : 0 }}
@@ -412,7 +421,7 @@ export function AgentProviderConnection({
                 revealTogether={wizardCard}
                 instruction={wizardCard ? <span className="grid gap-1">
                   <span>Provide your {provider} API key to connect.</span>
-                  <span>This will be your default {provider} account.</span>
+                  {managedAccount?.defaultAccountDialog && <span>This will be your default {provider} account.</span>}
                 </span> :
                   savedKeys.options.length
                     ? "Choose a saved API key or enter a new one"
@@ -468,7 +477,7 @@ export function AgentProviderConnection({
               <OnboardingLoginCard revealTogether instruction={`Connect your ${provider} subscription.`}>
                 <Button type="button" disabled={managedAccount?.disabled} className="w-fit gap-1 rounded-full py-0 pl-3 pr-6"
                   onClick={() => setLoginRequested(true)}>
-                  <span className="size-(--sz-30px) shrink-0">{providerMark}</span>Prepare sign-in
+                  <span className="size-(--sz-30px) shrink-0">{signInMark}</span>Prepare sign-in
                 </Button>
               </OnboardingLoginCard>
             ) : needsLogin ? !awaitingLoginRequest && (
@@ -529,7 +538,7 @@ export function AgentProviderConnection({
                   ? "Use your saved Claude subscription for this agent."
                   : canLogin
                     ? "Use the existing provider connection for this environment."
-                    : "This environment does not support browser sign-in. Choose a sign-in environment or connect with an API key."}
+                    : "This environment does not support browser sign-in. Connect with an API key instead."}
               </p>
             )}
           </div>
@@ -549,12 +558,14 @@ export function AgentProviderConnection({
       {needsHealth && healthView.kind === "error" && (
         <p role="alert" className="mt-4 text-sm text-destructive">Could not prepare sign-in. Reload this page to try again.</p>
       )}
+      {managedAccount?.accessSettings && <div className="mt-6">{managedAccount.accessSettings}</div>}
       {managedAccount?.advancedProviders && <div className="pt-2">{managedAccount.advancedProviders}</div>}
-      <FooterNav
-        onBack={() => {
+      {(!inlineLogin || (localReady && error)) && <FooterNav
+        onBack={managedAccount?.onOtherModels || wizardCard || managedAccount?.providerDialog ? undefined : () => {
           if (opened && !advancedConnection) {
             localLoginPrimary.resetSubmitting();
             cancel();
+            if (managedAccount?.providerDialog) onBack();
           } else onBack();
         }}
         compact={Boolean(wizardCard)}
@@ -617,7 +628,7 @@ export function AgentProviderConnection({
             return;
           } else void connect();
         }}
-      />
+      />}
       </>}
     </div>
   );

@@ -464,6 +464,62 @@ describe("AgentConfigForm session replay masking", () => {
     }));
   });
 
+  it.each([
+    { cloud: true, refreshable: false, catalog: "claude", refreshVisible: false },
+    { cloud: true, refreshable: true, catalog: "claude", refreshVisible: true },
+    { cloud: false, refreshable: false, catalog: "claude", refreshVisible: true },
+    { cloud: true, refreshable: false, catalog: "openrouter", refreshVisible: true },
+    { cloud: true, refreshable: false, catalog: "antigravity", refreshVisible: true },
+    { cloud: true, refreshable: false, catalog: "copilot", refreshVisible: true },
+  ])("offers the right model refresh for $catalog (Cloud $cloud, adapter discovery $refreshable)", async ({ cloud, refreshable, catalog, refreshVisible }) => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    client.setQueryData(queryKeys.health, { status: "ok", cloud: cloud ? { managed: true } : null });
+    client.setQueryData(queryKeys.adapters.availability("company-1", null), [
+      { type: "claude_local", modelCatalogRefreshable: refreshable },
+    ]);
+    const routed = catalog === "openrouter";
+    const provider = routed ? "openrouter" : catalog === "antigravity" ? "google" : catalog === "copilot" ? "github" : "anthropic";
+    const binding = { mode: "responsible_user", provider, method: provider === "github" || routed ? "api_key" : "subscription" } as const;
+    const agent = makeAgent({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "acpx", acpxAgent: routed ? "claude" : catalog, model: "fixture-model" },
+      runtimeConfig: { aiConnection: binding },
+    });
+    mockAgentsApi.get.mockResolvedValue(agent);
+    const accounts = { currentUserId: "board", connections: [], pools: [] };
+    client.setQueryData(["ai-connections", "company-1"], accounts);
+    client.setQueryData(["ai-connections", "company-1", agent.id], accounts);
+    mockAgentsApi.adapterModels.mockResolvedValue([{ id: "fixture-model", label: "Fixture model" }]);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(() => root.render(
+      <QueryClientProvider client={client}><ToastProvider><TooltipProvider>
+        <AgentConfigForm mode="edit" agent={agent} onSave={vi.fn()} hidePromptTemplate />
+      </TooltipProvider></ToastProvider></QueryClientProvider>,
+    ));
+    await flushReact();
+    await act(() => container.querySelector<HTMLButtonElement>('button[aria-label="Model"]')!.click());
+    await flushReact();
+    const menu = document.querySelector<HTMLElement>('[role="listbox"][aria-label="Model"]')!;
+    expect(menu.textContent).toContain("Fixture model");
+    const refresh = Array.from(menu.querySelectorAll("button")).find(button => button.textContent === "Refresh models");
+    expect(Boolean(refresh)).toBe(refreshVisible);
+    if (refresh) {
+      mockAgentsApi.adapterModels.mockClear().mockResolvedValue([{ id: "new-model", label: "Discovered model" }]);
+      await act(() => refresh.click());
+      await flushReact();
+      expect(menu.textContent).toContain("Discovered model");
+      const accountBound = catalog === "copilot" || catalog === "antigravity";
+      expect(mockAgentsApi.adapterModels).toHaveBeenCalledWith("company-1",
+        routed ? "opencode_local" : accountBound ? "paperclip_runner" : "claude_local",
+        expect.objectContaining(routed ? { provider: "openrouter" } : accountBound
+          ? { refresh: true, aiConnection: binding, agentId: agent.id } : { refresh: true }));
+    }
+  });
+
   it("displays an existing Antigravity paperclip_runner agent as Google Antigravity without exposing internal runner harness pickers", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
@@ -552,6 +608,77 @@ describe("AgentConfigForm session replay masking", () => {
     // Re-selecting the active Copilot harness is a no-op and preserves the saved model.
     expect(container.textContent).toContain("gpt-5.4");
     expect(container.textContent).not.toContain("Unsaved changes");
+  });
+
+  it.each([
+    { name: "keeps refresh status and model choices with the selected Codex environment", returnToLocal: false },
+    { name: "shows a refresh error after returning to the original Codex environment", returnToLocal: true },
+  ])("$name", async ({ returnToLocal }) => {
+    let rejectLocalRefresh!: (error: Error) => void;
+    const localRefresh = new Promise((_, reject) => { rejectLocalRefresh = reject; });
+    mockAgentsApi.adapterModels.mockImplementation(async (_companyId, _adapterType, options) => {
+      if (options?.environmentId === "sandbox-1") {
+        return options.refresh
+          ? [{ id: "sandbox-new", label: "Refreshed sandbox model" }]
+          : [{ id: "sandbox-old", label: "Sandbox model" }];
+      }
+      if (options?.refresh) return localRefresh;
+      return [{ id: "local-old", label: "Local model" }];
+    });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(() => root.render(
+      <QueryClientProvider client={client}>
+        <ToastProvider>
+          <TooltipProvider>
+            <AgentConfigForm mode="edit" agent={makeAgent({
+              adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "local-old" },
+            })} onSave={vi.fn()} hidePromptTemplate />
+          </TooltipProvider>
+        </ToastProvider>
+      </QueryClientProvider>,
+    ));
+    await flushReact();
+
+    const modelPicker = container.querySelector<HTMLButtonElement>('button[aria-label="Model"]')!;
+    await act(() => modelPicker.click());
+    await clickByText(document.body, "Refresh models");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Refreshing..."));
+
+    const environmentPicker = container.querySelector<HTMLButtonElement>('button[aria-label="Environment override"]')!;
+    async function selectEnvironment(id: string) {
+      await act(() => environmentPicker.click());
+      await flushReact();
+      await act(() => document.body.querySelector<HTMLButtonElement>(`[data-value="${id}"]`)!.click());
+      await flushReact();
+      if (modelPicker.getAttribute("aria-expanded") !== "true") await act(() => modelPicker.click());
+    }
+    await selectEnvironment("sandbox-1");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Sandbox model"));
+
+    if (returnToLocal) {
+      await selectEnvironment("");
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Refreshing..."));
+      await act(() => rejectLocalRefresh(new Error("Local catalog refresh failed")));
+      await vi.waitFor(() => expect(container.textContent).toContain("Local catalog refresh failed"));
+      return;
+    }
+
+    const refresh = Array.from(document.body.querySelectorAll("button")).find(button => button.textContent?.trim() === "Refresh models");
+    expect(refresh?.disabled).toBe(false);
+    await act(() => refresh!.click());
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Refreshed sandbox model"));
+    expect(mockAgentsApi.adapterModels).toHaveBeenCalledWith("company-1", "codex_local", expect.objectContaining({
+      environmentId: "sandbox-1", provider: "codex", refresh: true,
+    }));
+
+    await act(() => rejectLocalRefresh(new Error("Local catalog refresh failed")));
+    await flushReact();
+    expect(container.textContent).not.toContain("Local catalog refresh failed");
+    await clickByText(document.body, "Refreshed sandbox model");
+    expect(modelPicker.textContent).toBe("Refreshed sandbox model");
   });
 
   it("keeps native ACPX harnesses opt-in on AdapterTypeDropdown so raw adapter callers never offer them", async () => {

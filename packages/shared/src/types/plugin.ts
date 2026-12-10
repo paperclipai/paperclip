@@ -197,6 +197,7 @@ export interface PluginEnvironmentDriverDeclaration {
   requiresAgent?: boolean;
   /** Provides Runner execution, resource preparation, and PRP connections via environmentTask. */
   supportsTasks?: boolean;
+  defaultMaxConcurrentRuns?: number;
   supportedAdapters?: string[];
   freshWorkspaceVersion?: 1;
   creationOperationVersion?: 1;
@@ -516,6 +517,7 @@ export interface PluginUiSlotDeclaration {
    */
   taskSidePanel?: {
     availabilityPath: string;
+    closePath?: string;
     /** Runtime activity that requests automatic opening; manual selection needs no mapping. */
     activation?: { namespace: string; activityKey: string };
   };

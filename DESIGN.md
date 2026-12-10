@@ -75,6 +75,14 @@ Mobile task conversations size their shell to the visible viewport, with one
 message scroller and a normal flex footer for the composer. Navigation stays at
 the layout viewport bottom, behind the keyboard.
 
+A task conversation is the one exception to stable page padding. Its message
+scroller drives the navigation, measured from the latest message. Reading back
+through the thread slides the composer and the navigation away together, and
+the thread takes the freed height. The chrome hides only after the reader is
+farther back than that freed height, so hiding never snaps the thread to the
+latest message. Moving back toward the latest message, or reaching it, brings
+both back. An open keyboard always keeps the composer on screen.
+
 Cold task opens reveal the instruction and recent conversation independently of
 recovery, related metadata, and historical run activity. Saved document cards,
 the saved plan, and the bounded latest turn arrive before first reveal so they
@@ -154,7 +162,8 @@ open task of the same routine, visible during admission. Admission normally star
 so this startup feedback lasts at most 30 seconds: a turn still queued after that
 with no named hold says `Waiting to start`, without spinner or shimmer.
 A queued turn's hold is named once, in the turn header; the turn body adds no
-second line for it.
+second line for it. This also applies to `Taking longer than usual…` while
+the submitted message is still waiting for a run.
 Once the run is claimed and until its agent's turn starts, the
 current-activity slot names the run's startup stage. The claim continues
 `Getting ready` without a change, then the stage moves on to `Waking up`,
@@ -190,7 +199,9 @@ the draft without discarding files added for the next message.
 Stream the provider's final reply as the conversational answer. Completion-tool
 reports remain inspectable run data while work continues. Use their summary as
 an answer fallback only after the run ends and its final transcript fetch
-completes without a provider reply. Preserve the reply through persistence.
+completes without a provider reply. Once the reader sees a final reply, keep one
+copy visible as the active run clears and the saved comment and run history
+arrive. Either read can finish first.
 
 Task chat shows execution errors and waits only while they remain relevant.
 Exhausted attempts use a padded, rounded notice with a destructive-tinted background,
@@ -776,9 +787,11 @@ Recents appears only when it contains entries, without an empty state.
 Task entries require the viewer's own participation under the Mine inbox rule,
 regardless of inbox archive state. Automated provenance, account ownership and
 read-only visits do not establish participation. A qualifying task's title and
-status stay current, but passive visits and background updates do not promote it
-above newer user activity. A first passive visit places a qualifying candidate
-below existing history. Readable subtasks remain contextual navigation under a
+status stay current, but clicking or passively visiting an existing entry and
+background updates do not promote it above newer user activity. A first passive
+visit seeds an unseen qualifying entry from its latest activity timestamp (or
+below existing history when unavailable) so newer items sort near the top
+without re-sorting on click. Readable subtasks remain contextual navigation under a
 qualifying parent.
 
 ### Reuse collection behavior as well as appearance

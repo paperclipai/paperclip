@@ -1986,12 +1986,22 @@ impl AcpxCommandExecutor {
             durable_descriptor.instructions = previous_descriptor.instructions.clone();
             durable_descriptor.runtime_context = previous_descriptor.runtime_context.clone();
         }
-        if !settled_checkpoint_blockers(state).is_empty()
-            || durable_descriptor != previous_descriptor
-        {
+        if !settled_checkpoint_blockers(state).is_empty() {
             return Err(DurableRunnerError::invalid(
                 "run.attach requires the same settled ACPX provider profile and session",
             ));
+        }
+        if durable_descriptor != previous_descriptor {
+            // The saved conversation is settled: no turn, provider exit or
+            // event is in flight. Its provider profile differs from this
+            // attachment's (a deploy or a configuration change), so this
+            // build cannot resume it, and retrying refuses the same way.
+            // Name the class so the controller can continue the task in a
+            // fresh provider session instead of leaving it for a person.
+            return Err(DurableRunnerError::invalid(
+                "run.attach requires the same settled ACPX provider profile and session",
+            )
+            .with_classification(PROVIDER_STATE_INCOMPATIBLE));
         }
         let different_run = state.descriptor.run_id != attachment_context.run_id;
         if !self.rebind_prepared_session(&descriptor, &tool_set, next_candidate.is_some()) {
@@ -4514,7 +4524,7 @@ mod tests {
         value["agentServerPackage"] = json!("pi-acp");
         value["agentServerVersion"] = json!("0.0.33");
         value["agentRuntimePackage"] = json!("@earendil-works/pi-coding-agent");
-        value["agentRuntimeVersion"] = json!("1.0.0");
+        value["agentRuntimeVersion"] = json!("1.7.0");
         value["piThinkingLevel"] = json!("low");
         value["providerPolicy"] = json!({"readOnly": true});
         value["commandDigest"] = json!(current_digest);
@@ -4523,7 +4533,7 @@ mod tests {
 
         // The last source-bound Pi identity is refused.
         value["commandDigest"] =
-            json!("sha256:faafb66c09c1efc7eb4eda6baaa5813c975e8a992f9cd333687695aa5522d7dc");
+            json!("sha256:42e186b921f36accf3087cf64986a88346dcdb0bdf78c2ef44a2c4f8abd3453a");
         let rejected: AcpxProviderDescriptor = serde_json::from_value(value).unwrap();
         assert!(rejected.validate(&context()).is_err());
     }
@@ -6163,6 +6173,9 @@ mod tests {
         assert!(attach_error
             .to_string()
             .contains("requires the same settled ACPX provider profile and session"));
+        // An unconfirmed provider exit may still own work; the controller must
+        // not replace this conversation automatically.
+        assert_eq!(attach_error.classification(), None);
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
         let cleanup = std::thread::spawn(move || {

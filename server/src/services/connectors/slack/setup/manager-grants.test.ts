@@ -1,0 +1,100 @@
+import { generateKeyPairSync } from "node:crypto";
+import { afterEach, describe, expect, it } from "vitest";
+import { createSlackManagerGrants } from "./manager-grants.js";
+import type { SlackRegistrationStore } from "./registration.js";
+
+const ENV_KEYS = [
+  "PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN",
+  "PAPERCLIP_MANAGED_CONFIG",
+  "PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED",
+  "PAPERCLIP_CLOUD_CONNECTOR_BASE_URL",
+  "PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT",
+  "PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID",
+  "PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY",
+  "PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY",
+] as const;
+
+const savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>> = {};
+
+function setEnv(values: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>>) {
+  for (const key of ENV_KEYS) {
+    if (!(key in savedEnv)) savedEnv[key] = process.env[key];
+    const next = values[key];
+    if (next === undefined) delete process.env[key];
+    else process.env[key] = next;
+  }
+}
+
+function rawPrivateKey(type: "ed25519" | "x25519") {
+  const { privateKey } = type === "ed25519" ? generateKeyPairSync("ed25519") : generateKeyPairSync("x25519");
+  return Buffer.from(privateKey.export({ format: "jwk" }).d as string, "base64url").toString("base64url");
+}
+
+function minimalStore(): SlackRegistrationStore {
+  return {
+    db: {} as SlackRegistrationStore["db"],
+    options: {
+      publicOrigin: () => "https://paperclip.paperclip.app",
+      webhookOrigin: () => "https://paperclip.paperclip.app",
+      withLock: async <T>(_id: string, fn: (lease: { assertOwned: () => Promise<void> }) => Promise<T>) => fn({ assertOwned: async () => {} }),
+    },
+    endpoint: async () => { throw new Error("unused"); },
+    origin: (value: string) => new URL(value).origin,
+    api: async () => { throw new Error("unused"); },
+  } as unknown as SlackRegistrationStore;
+}
+
+afterEach(() => {
+  for (const key of ENV_KEYS) {
+    if (key in savedEnv) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+      delete savedEnv[key];
+    }
+  }
+});
+
+describe("createSlackManagerGrants defaultMethod on Cloud vs self-hosted", () => {
+  it("selects managed setup on pre-pool Cloud stacks where isCloudManagedInstance is true without runtime identity", () => {
+    setEnv({
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-fixture",
+      PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: "true",
+      PAPERCLIP_CLOUD_CONNECTOR_BASE_URL: "https://my.paperclip.app",
+      PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT: "production",
+      PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID: "stack-paperclip",
+      PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: rawPrivateKey("ed25519"),
+      PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY: rawPrivateKey("x25519"),
+    });
+    const grants = createSlackManagerGrants(minimalStore());
+    expect(grants.defaultMethod()).toBe("managed");
+  });
+
+  it("stays automatic on self-hosted instances even when managed env flag is set", () => {
+    setEnv({
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: undefined,
+      PAPERCLIP_MANAGED_CONFIG: undefined,
+      PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: "true",
+      PAPERCLIP_CLOUD_CONNECTOR_BASE_URL: "https://my.paperclip.app",
+      PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT: "production",
+      PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID: "self-hosted-1",
+      PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: rawPrivateKey("ed25519"),
+      PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY: rawPrivateKey("x25519"),
+    });
+    const grants = createSlackManagerGrants(minimalStore());
+    expect(grants.defaultMethod()).toBe("automatic");
+  });
+
+  it("stays automatic on Cloud stacks when PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED is not true", () => {
+    setEnv({
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-fixture",
+      PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: "false",
+      PAPERCLIP_CLOUD_CONNECTOR_BASE_URL: "https://my.paperclip.app",
+      PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT: "production",
+      PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID: "stack-paperclip",
+      PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: rawPrivateKey("ed25519"),
+      PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY: rawPrivateKey("x25519"),
+    });
+    const grants = createSlackManagerGrants(minimalStore());
+    expect(grants.defaultMethod()).toBe("automatic");
+  });
+});
