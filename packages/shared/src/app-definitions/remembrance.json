@@ -56,7 +56,8 @@
       },
       "warnings": [
         "Remembrance stores each search with its task text. Do not include secrets, personal data, or proprietary code.",
-        "All agents behind one Paperclip server share the hosted endpoint's rate limit for each client address."
+        "All agents behind one Paperclip server share the hosted endpoint's rate limit for each client address.",
+        "After reconnecting through setup, review Permissions before running agents: the tested Paperclip build returned actions set to Off to Allowed."
       ]
     }
   ],
