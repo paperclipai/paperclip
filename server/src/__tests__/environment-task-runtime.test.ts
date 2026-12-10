@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { executionWorkspaces, environmentLeases, type Db } from "@paperclipai/db";
 import { environmentTaskErrorCodeData, environmentTaskOperationSchema, parseEnvironmentTaskResult, JsonRpcCallError, PluginEnvironmentTaskError,
-  readEnvironmentTaskErrorCode, readEnvironmentTaskErrorDiagnostic } from "@paperclipai/plugin-sdk";
+  PluginWorkspaceOperationError, readEnvironmentTaskErrorCode, readEnvironmentTaskErrorDiagnostic,
+  readWorkspaceOperationFailureReason, workspaceOperationErrorData } from "@paperclipai/plugin-sdk";
 import { executeEnvironmentTask, isSettledReadyRunnerState, settleDispatchedEnvironmentTask } from "../services/environment-task-runtime.js";
 import { NativeExecutionContext } from "../services/native-runtime/native-execution-context.js";
 import { beginRunStartupStages, clearAllRunStartupStages, getRunStartupStage, reportPluginStartupStage } from "../services/run-startup-stage.js";
@@ -772,6 +773,22 @@ describe("plugin-provided Runner execution", () => {
       rpcErrorCode: "worker_error",
     });
     expect(JSON.stringify({ ...mismatchError, message: mismatchError.message })).not.toContain("secret-revision-token-456");
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "secret-mount-token-789",
+      data: workspaceOperationErrorData(new PluginWorkspaceOperationError("storage_grant_unavailable")),
+    }));
+    const grantError = await executeEnvironmentTask(database().db, workers as never, { companyId: "company", leaseId, operation: submit }).catch(caught => caught);
+    expect(grantError.message).toBe("Project storage access is unavailable or out of date; reconcile the project's storage before retrying");
+    expect(readWorkspaceOperationFailureReason(grantError)).toBe("storage_grant_unavailable");
+    expect(grantError.pluginTaskError).toEqual({
+      operation: "submit",
+      rpcErrorCode: "worker_error",
+      workspaceFailureReason: "storage_grant_unavailable",
+    });
+    expect(JSON.stringify({ ...grantError, message: grantError.message })).not.toContain("secret-mount-token-789");
+    expect(grantError.cause).toBeUndefined();
   });
   it("accepts PRP identity characters and length limits", () => {
     for (const field of ["runnerId", "leaseId", "runId", "sessionId", "turnId", "itemId"]) {
