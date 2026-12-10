@@ -2,7 +2,7 @@
 
 PostSyncer is a social media scheduler for 14 networks. People write, schedule and publish posts on the social accounts they connect in PostSyncer, read post and account analytics, and answer comments and Google reviews. This document describes the curated Track A connector for PostSyncer's provider-hosted MCP server.
 
-Status: curated remote MCP definition, `catalogVisible: false`. Public discovery verified on 2026-12-04. Account-bound live proof is not run yet (see [Live proof status](#live-proof-status)).
+Status: curated remote MCP definition, connectable and kept out of Browse (`catalogVisible: false`, listed in `APP_STORE_HIDDEN_SLUGS`). Public discovery verified on 2026-12-04. Account-bound live proof ran on a local instance on 2026-12-10 for setup, consent, catalog and one safe read (see [Live proof status](#live-proof-status)).
 
 ## Vendor
 
@@ -63,7 +63,7 @@ sequenceDiagram
 
 ## Actions & Governance
 
-The catalog has up to 137 tools for OAuth connections. The 14 client approval tools show only in workspaces that have client approvals on. Every tool declares `readOnlyHint` or `destructiveHint`. The table lists the main ones; the full list with hints is at https://postsyncer.com/docs/mcp/tools-reference.
+The catalog has up to 148 tools for OAuth connections. The 14 client approval tools show only in workspaces that have client approvals on. Every tool declares `readOnlyHint` or `destructiveHint`. The table lists the main ones; the full list with hints is at https://postsyncer.com/docs/mcp/tools-reference.
 
 | Tool | Risk | Recommended status | Notes |
 | --- | --- | --- | --- |
@@ -94,10 +94,10 @@ When a tool can't do what was asked (a missing permission, a wrong field, a plan
 | Scenario | Result |
 | --- | --- |
 | Preflight (public metadata) | pass: `POST /mcp` without a token returns 401 with `WWW-Authenticate` and `resource_metadata`; protected-resource and authorization-server metadata fetched on 2026-12-04 |
-| Setup & consent | not run |
-| Authentication | not run |
-| Catalog & config | not run |
-| Allowed execution | not run |
+| Setup & consent | pass (2026-12-10, local instance): **Connect your own MCP server** with `https://postsyncer.com/mcp` detected browser sign-in, DCR registered Paperclip's own client, and PostSyncer's consent page asked for `mcp:use`. Connecting with `galleryKey: "postsyncer"` and method `mcp-oauth` created a draft whose sign-in URL requests `mcp:use` with `resource=https://postsyncer.com/mcp` |
+| Authentication | pass: authorization code exchange with PKCE S256 succeeded; the connection is active with scope `mcp:use` |
+| Catalog & config | pass: 148 actions (50 Read, 98 Write) for an account whose workspace has client approvals on |
+| Allowed execution | pass: `list-workspaces` from Permissions > Test returned 7 workspaces in 0.8s |
 | Denied execution | not run |
 | Runtime delivery | not run |
 | Refresh & recovery | not run |

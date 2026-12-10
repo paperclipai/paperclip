@@ -3090,8 +3090,8 @@
         "https://postsyncer.com/.well-known/oauth-authorization-server/mcp"
       ],
       "reviewedAt": "2026-12-04",
-      "liveProof": "not-run: public discovery only (POST /mcp without a token returns 401 with WWW-Authenticate and resource_metadata; protected-resource and authorization-server metadata fetched). No DCR, consent, catalog or tool call was run.",
-      "evidenceLimit": "Public metadata and provider documentation only. The protected-resource metadata advertises exactly mcp:use; the authorization server advertises DCR, PKCE S256 and the authorization_code and refresh_token grants. Account grant, authenticated catalog, safe read and governed write remain unverified."
+      "liveProof": "Local instance on 2026-12-10, through Connect your own MCP server with https://postsyncer.com/mcp: DCR registered Paperclip's own client, the consent page asked for mcp:use, the token exchange succeeded and the catalog listed 148 actions (50 Read/98 Write). list-workspaces from Permissions > Test returned 7 workspaces in 0.8s. Connecting with galleryKey postsyncer and method mcp-oauth created a draft whose sign-in URL requests mcp:use with resource https://postsyncer.com/mcp. No write action was run.",
+      "evidenceLimit": "One account grant, the authenticated catalog and one safe read on a local instance. The protected-resource metadata advertises exactly mcp:use; the authorization server advertises DCR, PKCE S256 and the authorization_code and refresh_token grants. Governed writes, denied execution and token refresh remain unverified."
     },
     {
       "app": "spreadjam",
