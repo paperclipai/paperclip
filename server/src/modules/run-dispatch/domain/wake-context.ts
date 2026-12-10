@@ -5,6 +5,9 @@
 // independently maintained copy in either file could silently drift out of
 // sync with the other and change only one of the two gates that read it.
 
+import { WAKE_COMMENT_IDS_KEY } from "../../../lib/queued-comment-context.js";
+export { WAKE_COMMENT_IDS_KEY } from "../../../lib/queued-comment-context.js";
+
 function parseObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -21,16 +24,17 @@ export const AI_CONNECTION_POOL_WAIT_RETRY_REASON = "ai_connection_pool_wait";
 export const AI_CONNECTION_BUSY_RETRY_REASON = "ai_connection_busy";
 export const RUNNER_REVISION_WAIT_RETRY_REASON = "runner_revision_wait";
 export const STORAGE_UNAVAILABLE_WAIT_RETRY_REASON = "storage_unavailable_wait";
+/** Waits for an agent computer that refused new workspaces while it updates. */
+export const RUNTIME_UPDATE_WAIT_RETRY_REASON = "runtime_update_wait";
 export const AGENT_DIRECTORY_BUSY_RETRY_REASON = "agent_directory_busy";
 export const PREPARATION_WAIT_RETRY_REASONS: ReadonlySet<string> = new Set([
-  RUNNER_REVISION_WAIT_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON,
+  RUNNER_REVISION_WAIT_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON,
 ]);
 export function isPreparationWaitRetryReason(reason: string | null | undefined): boolean {
   return typeof reason === "string" && PREPARATION_WAIT_RETRY_REASONS.has(reason);
 }
 export const INTERACTION_CONTINUATION_INFRA_RETRY_REASON = "interaction_continuation_infra_retry";
 export const INTERACTION_CONTINUATION_INFRA_WAKE_REASON = "interaction_continuation_infra_retry";
-export const WAKE_COMMENT_IDS_KEY = "wakeCommentIds";
 export const RESOLVED_INTERACTION_CONTINUATION_STATUSES = new Set([
   "accepted",
   "answered",
@@ -194,8 +198,14 @@ export function allowsDependencyBlockedWake(
   interactionWakeReasons: ReadonlySet<string>,
   verifiedBlockerStall: boolean,
   verifiedInteractionResponse = false,
+  verifiedIssueMonitor = false,
 ): boolean {
-  return allowsIssueInteractionWake(contextSnapshot, interactionWakeReasons) || verifiedBlockerStall || verifiedInteractionResponse;
+  return (
+    allowsIssueInteractionWake(contextSnapshot, interactionWakeReasons) ||
+    verifiedBlockerStall ||
+    verifiedInteractionResponse ||
+    verifiedIssueMonitor
+  );
 }
 
 export function isResolvedInteractionContinuationWakeContext(contextSnapshot: unknown): boolean {

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createIssueThreadInteractionSchema, pluginOperationIssueOriginKind } from "@paperclipai/shared";
 import type {
+  RunStartupStage,
   PaperclipPluginManifestV1,
   PluginCapability,
   PluginEventType,
@@ -34,6 +35,10 @@ import type {
   ScopeKey,
   ToolResult,
   ToolRunContext,
+  ToolRunConnection,
+  ConnectorToolRunContext,
+  ConnectorToolListConnection,
+  ConnectorToolDescriptor,
   PluginWorkspace,
   PluginExecutionWorkspaceMetadata,
   AgentSession,
@@ -142,12 +147,24 @@ export interface TestHarness {
   ): Promise<T>;
   /** Execute a registered tool handler via `ctx.tools.execute(...)`. */
   executeTool<T = ToolResult>(name: string, params: unknown, runCtx?: Partial<ToolRunContext>): Promise<T>;
+  /** Execute a `ctx.connectors.register(...)` handler on a test connection. */
+  executeConnectorTool<T = ToolResult>(
+    appSlug: string,
+    toolName: string,
+    params: unknown,
+    connection?: Partial<ToolRunConnection>,
+    runCtx?: Partial<ToolRunContext>,
+  ): Promise<T>;
+  /** Call a `ctx.connectors.listTools(...)` handler for a test connection. */
+  listConnectorTools(appSlug: string, connection?: Partial<ConnectorToolListConnection>): Promise<ConnectorToolDescriptor[]>;
   /** Read raw in-memory state for assertions. */
   getState(input: ScopeKey): unknown;
   /** Simulate a streaming event arriving for an active session. */
   simulateSessionEvent(sessionId: string, event: Omit<AgentSessionEvent, "sessionId">): void;
   logs: TestHarnessLogEntry[];
   activity: Array<{ message: string; entityType?: string; entityId?: string; metadata?: Record<string, unknown> }>;
+  /** Startup stages reported through `ctx.environmentTasks.reportStartupStage`, in order. */
+  startupStageReports: Array<{ taskId: string; stage: RunStartupStage }>;
   metrics: Array<{ name: string; value: number; tags?: Record<string, string> }>;
   telemetry: Array<{ eventName: string; dimensions?: Record<string, string | number | boolean> }>;
   dbQueries: Array<{ sql: string; params?: unknown[] }>;
@@ -496,6 +513,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
 
   const logs: TestHarnessLogEntry[] = [];
   const activity: TestHarness["activity"] = [];
+  const startupStageReports: TestHarness["startupStageReports"] = [];
   const metrics: TestHarness["metrics"] = [];
   const telemetry: TestHarness["telemetry"] = [];
   const dbQueries: TestHarness["dbQueries"] = [];
@@ -596,6 +614,8 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
     (params: Record<string, unknown>, context: PluginPerformActionContext) => Promise<unknown>
   >();
   const toolHandlers = new Map<string, (params: unknown, runCtx: ToolRunContext) => Promise<ToolResult>>();
+  const connectorToolHandlers = new Map<string, (params: unknown, runCtx: ConnectorToolRunContext) => Promise<ToolResult>>();
+  const connectorToolListers = new Map<string, (connection: ConnectorToolListConnection) => Promise<ConnectorToolDescriptor[]>>();
 
   function localFolderKey(companyId: string, folderKey: string): string {
     return `${companyId}:${folderKey}`;
@@ -963,6 +983,12 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       async log(entry) {
         requireCapability(manifest, capabilitySet, "activity.log.write");
         activity.push(entry);
+      },
+    },
+    environmentTasks: {
+      async reportStartupStage(input) {
+        requireCapability(manifest, capabilitySet, "environment.drivers.register");
+        startupStageReports.push({ ...input });
       },
     },
     state: {
@@ -2585,6 +2611,16 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         toolHandlers.set(name, fn);
       },
     },
+    connectors: {
+      register(appSlug, toolName, fn) {
+        requireCapability(manifest, capabilitySet, "connectors.provide");
+        connectorToolHandlers.set(`${appSlug}\u0000${toolName}`, fn);
+      },
+      listTools(appSlug, fn) {
+        requireCapability(manifest, capabilitySet, "connectors.provide");
+        connectorToolListers.set(appSlug, fn);
+      },
+    },
     metrics: {
       async write(name, value, tags) {
         requireCapability(manifest, capabilitySet, "metrics.write");
@@ -2722,6 +2758,41 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       };
       return await handler(params, ctxToPass) as T;
     },
+    async executeConnectorTool<T = ToolResult>(
+      appSlug: string,
+      toolName: string,
+      params: unknown,
+      connection: Partial<ToolRunConnection> = {},
+      runCtx: Partial<ToolRunContext> = {},
+    ) {
+      const handler = connectorToolHandlers.get(`${appSlug}\u0000${toolName}`);
+      if (!handler) throw new Error(`No connector tool handler registered for '${appSlug}/${toolName}'`);
+      return await handler(params, {
+        agentId: runCtx.agentId ?? "agent-test",
+        runId: runCtx.runId ?? randomUUID(),
+        companyId: runCtx.companyId ?? "company-test",
+        projectId: runCtx.projectId ?? "project-test",
+        connection: {
+          id: connection.id ?? "connection-test",
+          appSlug,
+          methodKey: connection.methodKey ?? "default",
+          grantId: connection.grantId ?? "grant-test",
+          settings: connection.settings ?? {},
+          ...(connection.credential ? { credential: connection.credential } : {}),
+        },
+      }) as T;
+    },
+    async listConnectorTools(appSlug: string, connection: Partial<ConnectorToolListConnection> = {}) {
+      const lister = connectorToolListers.get(appSlug);
+      if (!lister) throw new Error(`No connector tool list handler registered for '${appSlug}'`);
+      return lister({
+        id: connection.id ?? "connection-test",
+        appSlug,
+        methodKey: connection.methodKey ?? "default",
+        settings: connection.settings ?? {},
+        ...(connection.credential ? { credential: connection.credential } : {}),
+      });
+    },
     getState(input) {
       return state.get(stateMapKey(input));
     },
@@ -2732,6 +2803,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
     },
     logs,
     activity,
+    startupStageReports,
     metrics,
     telemetry,
     dbQueries,
