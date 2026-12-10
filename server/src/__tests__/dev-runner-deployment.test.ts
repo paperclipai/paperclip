@@ -23,6 +23,12 @@ function writeConfig(configPath: string, server: Record<string, unknown>) {
   fs.writeFileSync(configPath, JSON.stringify({ server }));
 }
 
+function writeEnvFile(configPath: string, contents: string) {
+  const envPath = path.join(path.dirname(configPath), ".env");
+  fs.writeFileSync(envPath, contents);
+  return envPath;
+}
+
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -92,6 +98,45 @@ describe("describeConfiguredDevMode", () => {
     ).toBe("local_trusted (bind=loopback)");
   });
 
+  it("lets the config's .env file override the config mode", () => {
+    const configPath = path.join(makeTempDir(), "config.json");
+    writeConfig(configPath, { deploymentMode: "authenticated", exposure: "private" });
+    const envPath = writeEnvFile(configPath, "# local\nPAPERCLIP_DEPLOYMENT_MODE=local_trusted\n");
+    expect(describeConfiguredDevMode(readConfiguredDevDeployment(configPath))).toBe(
+      `local_trusted (from ${envPath})`,
+    );
+  });
+
+  it("reads authenticated mode and exposure from the config's .env file", () => {
+    const configPath = path.join(makeTempDir(), "config.json");
+    writeConfig(configPath, { deploymentMode: "local_trusted" });
+    const envPath = writeEnvFile(
+      configPath,
+      "export PAPERCLIP_DEPLOYMENT_MODE=\"authenticated\"\nPAPERCLIP_DEPLOYMENT_EXPOSURE='public' # shared\n",
+    );
+    expect(describeConfiguredDevMode(readConfiguredDevDeployment(configPath))).toBe(
+      `authenticated/public (from ${envPath})`,
+    );
+  });
+
+  it("names both files when the mode and exposure come from different places", () => {
+    const configPath = path.join(makeTempDir(), "config.json");
+    writeConfig(configPath, { deploymentMode: "authenticated", exposure: "private" });
+    const envPath = writeEnvFile(configPath, "PAPERCLIP_DEPLOYMENT_EXPOSURE=public\n");
+    expect(describeConfiguredDevMode(readConfiguredDevDeployment(configPath))).toBe(
+      `authenticated/public (from ${configPath} and ${envPath})`,
+    );
+  });
+
+  it("ignores invalid values in the config's .env file", () => {
+    const configPath = path.join(makeTempDir(), "config.json");
+    writeConfig(configPath, { deploymentMode: "authenticated" });
+    writeEnvFile(configPath, "PAPERCLIP_DEPLOYMENT_MODE=bogus\n");
+    expect(describeConfiguredDevMode(readConfiguredDevDeployment(configPath))).toBe(
+      `authenticated/private (from ${configPath})`,
+    );
+  });
+
   it("treats an unreadable config as local_trusted", () => {
     const configPath = path.join(makeTempDir(), "config.json");
     fs.writeFileSync(configPath, "{not json");
@@ -120,6 +165,23 @@ describe("ignoredDeploymentEnvKeys", () => {
     ).toEqual(["PAPERCLIP_DEPLOYMENT_EXPOSURE"]);
   });
 
+  it("does not list a removed variable that the server reloads from the config's .env file", () => {
+    const configPath = path.join(makeTempDir(), "config.json");
+    writeEnvFile(configPath, "PAPERCLIP_DEPLOYMENT_MODE=authenticated\n");
+    const deployment = readConfiguredDevDeployment(configPath);
+    expect(ignoredDeploymentEnvKeys({ PAPERCLIP_DEPLOYMENT_MODE: "authenticated" }, {}, deployment)).toEqual([]);
+    expect(ignoredDeploymentEnvKeys({ PAPERCLIP_DEPLOYMENT_MODE: "local_trusted" }, {}, deployment)).toEqual([
+      "PAPERCLIP_DEPLOYMENT_MODE",
+    ]);
+    expect(
+      ignoredDeploymentEnvKeys(
+        { PAPERCLIP_DEPLOYMENT_MODE: "authenticated" },
+        { PAPERCLIP_DEPLOYMENT_MODE: "local_trusted" },
+        deployment,
+      ),
+    ).toEqual(["PAPERCLIP_DEPLOYMENT_MODE"]);
+  });
+
   it("ignores unset and empty variables", () => {
     expect(ignoredDeploymentEnvKeys({ PAPERCLIP_DEPLOYMENT_MODE: " " }, {})).toEqual([]);
     expect(ignoredDeploymentEnvKeys({}, { PAPERCLIP_DEPLOYMENT_MODE: "authenticated" })).toEqual([]);
@@ -136,7 +198,7 @@ describe("formatIgnoredDeploymentEnvWarning", () => {
       formatIgnoredDeploymentEnvWarning(["PAPERCLIP_DEPLOYMENT_MODE"], "/tmp/config.json"),
     ).toBe(
       "[paperclip] warning: the dev runner ignores PAPERCLIP_DEPLOYMENT_MODE. " +
-        "It sets the mode from --bind, or from server.deploymentMode and server.exposure in /tmp/config.json.",
+        "It sets the mode from --bind, or from server.deploymentMode and server.exposure in /tmp/config.json and the .env file next to it.",
     );
   });
 });

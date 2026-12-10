@@ -232,7 +232,7 @@ if (tailscaleAuth || bindMode) {
 }
 
 const ignoredDeploymentEnvWarning = formatIgnoredDeploymentEnvWarning(
-  ignoredDeploymentEnvKeys(process.env, env),
+  ignoredDeploymentEnvKeys(process.env, env, configuredDevDeployment),
   devRunnerConfigPath,
 );
 if (ignoredDeploymentEnvWarning) console.warn(ignoredDeploymentEnvWarning);

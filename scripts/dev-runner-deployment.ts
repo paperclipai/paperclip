@@ -1,13 +1,23 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { resolvePaperclipConfigPathForInstance } from "../packages/shared/src/home-paths.ts";
+import {
+  resolvePaperclipConfigPathForInstance,
+  resolvePaperclipEnvPathForConfig,
+} from "../packages/shared/src/home-paths.ts";
 
 const DEPLOYMENT_ENV_KEYS = ["PAPERCLIP_DEPLOYMENT_MODE", "PAPERCLIP_DEPLOYMENT_EXPOSURE"] as const;
+type DeploymentEnvKey = (typeof DEPLOYMENT_ENV_KEYS)[number];
+type DeploymentMode = "local_trusted" | "authenticated";
+type DeploymentExposure = "private" | "public";
 
 export interface ConfiguredDevDeployment {
   configPath: string;
-  mode: "local_trusted" | "authenticated" | null;
-  exposure: "private" | "public" | null;
+  envPath: string;
+  envFileValues: Partial<Record<DeploymentEnvKey, string>>;
+  mode: DeploymentMode | null;
+  exposure: DeploymentExposure | null;
+  modeSource: string | null;
+  exposureSource: string | null;
 }
 
 export function resolveDevRunnerConfigPath(env: NodeJS.ProcessEnv, cwd: string): string {
@@ -24,37 +34,91 @@ export function resolveDevRunnerConfigPath(env: NodeJS.ProcessEnv, cwd: string):
   });
 }
 
-export function readConfiguredDevDeployment(configPath: string): ConfiguredDevDeployment {
-  let server: unknown;
+function asMode(value: unknown): DeploymentMode | null {
+  return value === "authenticated" || value === "local_trusted" ? value : null;
+}
+
+function asExposure(value: unknown): DeploymentExposure | null {
+  return value === "public" || value === "private" ? value : null;
+}
+
+function readConfigServer(configPath: string): Record<string, unknown> {
   try {
-    server = (JSON.parse(readFileSync(configPath, "utf8")) as { server?: unknown } | null)?.server;
+    const server = (JSON.parse(readFileSync(configPath, "utf8")) as { server?: unknown } | null)?.server;
+    return server && typeof server === "object" ? (server as Record<string, unknown>) : {};
   } catch {
-    return { configPath, mode: null, exposure: null };
+    return {};
   }
-  const record = server && typeof server === "object" ? (server as Record<string, unknown>) : {};
-  const mode = record.deploymentMode === "authenticated" || record.deploymentMode === "local_trusted"
-    ? record.deploymentMode
-    : null;
-  const exposure = record.exposure === "public" || record.exposure === "private" ? record.exposure : null;
-  return { configPath, mode, exposure };
+}
+
+function readDeploymentEnvFile(envPath: string): Partial<Record<DeploymentEnvKey, string>> {
+  let contents: string;
+  try {
+    contents = readFileSync(envPath, "utf8");
+  } catch {
+    return {};
+  }
+  const values: Partial<Record<DeploymentEnvKey, string>> = {};
+  for (const line of contents.split(/\r?\n/)) {
+    const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+    if (!match || !(DEPLOYMENT_ENV_KEYS as readonly string[]).includes(match[1]!)) continue;
+    const raw = match[2]!.trim();
+    const quoted = /^(['"`])(.*?)\1/.exec(raw);
+    values[match[1] as DeploymentEnvKey] = quoted ? quoted[2]! : raw.replace(/\s+#.*$/, "").trim();
+  }
+  return values;
+}
+
+export function readConfiguredDevDeployment(configPath: string): ConfiguredDevDeployment {
+  const server = readConfigServer(configPath);
+  const envPath = resolvePaperclipEnvPathForConfig(configPath);
+  const envFileValues = readDeploymentEnvFile(envPath);
+  const envMode = asMode(envFileValues.PAPERCLIP_DEPLOYMENT_MODE);
+  const configMode = asMode(server.deploymentMode);
+  const envExposure = asExposure(envFileValues.PAPERCLIP_DEPLOYMENT_EXPOSURE);
+  const configExposure = asExposure(server.exposure);
+  return {
+    configPath,
+    envPath,
+    envFileValues,
+    mode: envMode ?? configMode,
+    exposure: envExposure ?? configExposure,
+    modeSource: envMode ? envPath : configMode ? configPath : null,
+    exposureSource: envExposure ? envPath : configExposure ? configPath : null,
+  };
 }
 
 export function describeConfiguredDevMode(
   deployment: ConfiguredDevDeployment,
   localTrustedLabel = "local_trusted (default)",
 ): string {
-  if (deployment.mode !== "authenticated") return localTrustedLabel;
-  return `authenticated/${deployment.exposure ?? "private"} (from ${deployment.configPath})`;
+  if (deployment.mode !== "authenticated") {
+    return deployment.mode === "local_trusted" && deployment.modeSource === deployment.envPath
+      ? `local_trusted (from ${deployment.envPath})`
+      : localTrustedLabel;
+  }
+  const sources = [deployment.modeSource, deployment.exposureSource].filter(
+    (source, index, all): source is string => Boolean(source) && all.indexOf(source) === index,
+  );
+  return `authenticated/${deployment.exposure ?? "private"} (from ${sources.join(" and ")})`;
 }
 
-export function ignoredDeploymentEnvKeys(before: NodeJS.ProcessEnv, after: NodeJS.ProcessEnv): string[] {
-  return DEPLOYMENT_ENV_KEYS.filter((key) => Boolean(before[key]?.trim()) && after[key] !== before[key]);
+export function ignoredDeploymentEnvKeys(
+  before: NodeJS.ProcessEnv,
+  after: NodeJS.ProcessEnv,
+  deployment?: ConfiguredDevDeployment,
+): string[] {
+  return DEPLOYMENT_ENV_KEYS.filter((key) => {
+    const value = before[key];
+    if (!value?.trim() || after[key] === value) return false;
+    return !(after[key] === undefined && deployment?.envFileValues[key] === value.trim());
+  });
 }
 
 export function formatIgnoredDeploymentEnvWarning(keys: string[], configPath: string): string | null {
   if (keys.length === 0) return null;
   return (
     `[paperclip] warning: the dev runner ignores ${keys.join(" and ")}. ` +
-    `It sets the mode from --bind, or from server.deploymentMode and server.exposure in ${configPath}.`
+    `It sets the mode from --bind, or from server.deploymentMode and server.exposure in ${configPath} and the .env file next to it.`
   );
 }
