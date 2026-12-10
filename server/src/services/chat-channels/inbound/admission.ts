@@ -84,6 +84,7 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
           requireAtMention: chatEndpoints.requireAtMention,
           allowGroupChats: chatEndpoints.allowGroupChats,
           botUsername: chatEndpoints.botUsername,
+          botExternalId: chatEndpoints.botExternalId,
         })
         .from(chatEndpoints)
         .where(eq(chatEndpoints.id, endpoint.id))

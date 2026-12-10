@@ -1,5 +1,9 @@
 import { authorizeSlackDocument } from "./slack-document.js";
 import { slackDelivery } from "./slack-delivery.js";
+import {
+  extractSlackForwardedMessages,
+  extractSlackMessageFiles,
+} from "./slack-forwarded-messages.js";
 import { slackMessage } from "./slack-message.js";
 import { executeSlackWrite } from "./slack-writes.js";
 import { slackBotCatalogIsCurrent, syncSlackBotTools } from "./slack-catalog.js";
@@ -112,24 +116,51 @@ export async function slackAssignedResource(
   }, endpoint));
 }
 
-const messageView = (message: SlackObject, team: string, channel: string) => ({
-  ts: message.ts,
-  threadTs: message.thread_ts,
-  user: message.user,
-  text: message.text,
-  subtype: message.subtype,
-  replyCount: message.reply_count,
-  files: objects(message.files).map((file) => ({
-    id: file.id,
-    name: file.name,
-    mimetype: file.mimetype,
-    size: file.size,
-  })),
-  sourceUrl:
-    typeof message.ts === "string"
-      ? `https://app.slack.com/client/${team}/${channel}/thread/${channel}-${message.thread_ts ?? message.ts}`
-      : undefined,
-});
+const messageView = (message: SlackObject, team: string, channel: string) => {
+  const { forwardedMessages } = extractSlackForwardedMessages(message);
+  const files = extractSlackMessageFiles(message, { includeForwarded: true }).map(
+    (file) => ({
+      id: file.id,
+      name: file.name,
+      mimetype: file.mimetype,
+      size: file.size,
+    }),
+  );
+  return {
+    ts: message.ts,
+    threadTs: message.thread_ts,
+    user: message.user,
+    text: message.text,
+    subtype: message.subtype,
+    replyCount: message.reply_count,
+    files,
+    ...(forwardedMessages.length > 0
+      ? {
+          forwardedMessages: forwardedMessages.map((forwarded) => ({
+            ...(forwarded.authorId ? { authorId: forwarded.authorId } : {}),
+            ...(forwarded.authorName ? { authorName: forwarded.authorName } : {}),
+            ...(forwarded.channelId ? { channelId: forwarded.channelId } : {}),
+            ...(forwarded.channelName ? { channelName: forwarded.channelName } : {}),
+            ...(forwarded.ts ? { ts: forwarded.ts } : {}),
+            ...(forwarded.threadTs ? { threadTs: forwarded.threadTs } : {}),
+            ...(forwarded.fromUrl ? { fromUrl: forwarded.fromUrl } : {}),
+            ...(forwarded.isReply ? { isReply: true } : {}),
+            text: forwarded.text,
+            files: forwarded.files.map((file) => ({
+              id: file.id,
+              name: file.name,
+              mimetype: file.mimetype,
+              size: file.size,
+            })),
+          })),
+        }
+      : {}),
+    sourceUrl:
+      typeof message.ts === "string"
+        ? `https://app.slack.com/client/${team}/${channel}/thread/${channel}-${message.thread_ts ?? message.ts}`
+        : undefined,
+  };
+};
 
 export async function executeSlackTool(
   db: Db,
@@ -259,16 +290,15 @@ export async function executeSlackTool(
           : {}),
       });
       const messages = objects(result.messages);
+      const needle = String(args.query).toLocaleLowerCase();
       const candidates =
         args.contentType === "files"
           ? messages.filter((m) =>
-              objects(m.files).some((f) =>
+              extractSlackMessageFiles(m, { includeForwarded: true }).some((f) =>
                 [f.name, f.title].some(
                   (v) =>
                     typeof v === "string" &&
-                    v
-                      .toLocaleLowerCase()
-                      .includes(String(args.query).toLocaleLowerCase()),
+                    v.toLocaleLowerCase().includes(needle),
                 ),
               ),
             )
@@ -277,9 +307,10 @@ export async function executeSlackTool(
         (m) =>
           (args.contentType === "files" ||
             (typeof m.text === "string" &&
-              m.text
-                .toLocaleLowerCase()
-                .includes(String(args.query).toLocaleLowerCase()))) &&
+              m.text.toLocaleLowerCase().includes(needle)) ||
+            extractSlackForwardedMessages(m).forwardedMessages.some((fwd) =>
+              fwd.text.toLocaleLowerCase().includes(needle),
+            )) &&
           (!args.author || m.user === args.author),
       );
       const selected = found.slice(0, Number(args.limit ?? 20));

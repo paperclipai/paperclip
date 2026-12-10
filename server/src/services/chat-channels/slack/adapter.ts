@@ -1,13 +1,125 @@
 import { createHash } from "node:crypto";
-import type { ModalElement } from "chat";
+import { Message, type AdapterPostableMessage, type LinkPreview, type ModalElement, type RawMessage } from "chat";
 import { slackDeferredCallbackActive } from "./cloud-callback.js";
 import { slackFormOpenContext } from "./cloud-forms.js";
 import { SlackCloudReceiptError } from "./cloud-event.js";
-import { SlackAdapter } from "@chat-adapter/slack";
-import type { AdapterPostableMessage, LinkPreview, RawMessage } from "chat";
+import { SlackAdapter, type SlackEvent } from "@chat-adapter/slack";
 import { slackSelectionMessage } from "./cards.js";
+import {
+  extractSlackForwardedMessages,
+  extractSlackForwardedOnlyFiles,
+  formatSlackForwardedMessage,
+  type SlackForwardedMessage,
+} from "../../connectors/slack-forwarded-messages.js";
 
 export class PaperclipSlackAdapter extends SlackAdapter {
+  private buildForwardedMessage(
+    event: SlackEvent,
+    parsed: Message<unknown>,
+    forwardedMessages: SlackForwardedMessage[],
+    renderedBodies: string[],
+  ): Message<unknown> {
+    const blocks = forwardedMessages.map((forwarded, index) =>
+      formatSlackForwardedMessage(forwarded, renderedBodies[index]),
+    );
+    const combinedText = [parsed.text.trimEnd(), ...blocks]
+      .filter((part) => part.length > 0)
+      .join("\n\n");
+    const formatted = {
+      ...parsed.formatted,
+      children: [
+        ...parsed.formatted.children,
+        ...blocks.map((value) => ({
+          type: "paragraph" as const,
+          children: [{ type: "text" as const, value }],
+        })),
+      ],
+    };
+    const teamId = event.team_id ?? event.team;
+    const forwardedAttachments = extractSlackForwardedOnlyFiles(event).map(
+      (file) =>
+        this.createAttachment(
+          {
+            id: file.id,
+            name: file.name ?? file.title,
+            mimetype: file.mimetype,
+            size: file.size,
+            original_w: file.original_w,
+            original_h: file.original_h,
+            url_private: file.url_private ?? file.url_private_download,
+          },
+          teamId,
+        ),
+    );
+    return new Message({
+      id: parsed.id,
+      threadId: parsed.threadId,
+      text: combinedText,
+      formatted,
+      raw: event,
+      author: parsed.author,
+      metadata: parsed.metadata,
+      attachments: [...parsed.attachments, ...forwardedAttachments],
+      links: this.extractLinks(event),
+      isMention: parsed.isMention,
+    });
+  }
+
+  protected override async parseSlackMessage(
+    event: SlackEvent,
+    threadId: string,
+    options?: { skipSelfMention?: boolean },
+  ): Promise<Message<unknown>> {
+    const { forwardedMessages, nonForwardedRawAttachments } =
+      extractSlackForwardedMessages(event);
+    if (forwardedMessages.length === 0) {
+      return super.parseSlackMessage(event, threadId, options);
+    }
+    const baseEvent: SlackEvent = {
+      ...event,
+      attachments: nonForwardedRawAttachments as SlackEvent["attachments"],
+    };
+    const parsed = await super.parseSlackMessage(baseEvent, threadId, options);
+    const renderedBodies = await Promise.all(
+      forwardedMessages.map(async (forwarded) => {
+        if (!forwarded.text) return "";
+        const resolved = await this.resolveInlineMentions(forwarded.text, false);
+        return this.formatConverter.toPlainText(resolved);
+      }),
+    );
+    return this.buildForwardedMessage(
+      event,
+      parsed,
+      forwardedMessages,
+      renderedBodies,
+    );
+  }
+
+  protected override parseSlackMessageSync(
+    event: SlackEvent,
+    threadId: string,
+  ): Message<unknown> {
+    const { forwardedMessages, nonForwardedRawAttachments } =
+      extractSlackForwardedMessages(event);
+    if (forwardedMessages.length === 0) {
+      return super.parseSlackMessageSync(event, threadId);
+    }
+    const baseEvent: SlackEvent = {
+      ...event,
+      attachments: nonForwardedRawAttachments as SlackEvent["attachments"],
+    };
+    const parsed = super.parseSlackMessageSync(baseEvent, threadId);
+    const renderedBodies = forwardedMessages.map((forwarded) =>
+      forwarded.text ? this.formatConverter.toPlainText(forwarded.text) : "",
+    );
+    return this.buildForwardedMessage(
+      event,
+      parsed,
+      forwardedMessages,
+      renderedBodies,
+    );
+  }
+
   override async openModal(triggerId: string, modal: ModalElement, contextId?: string): Promise<{ viewId: string }> {
     const current = slackFormOpenContext();
     if (!current) {

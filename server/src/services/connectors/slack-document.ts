@@ -4,10 +4,10 @@ import { forbidden } from "../../errors.js";
 import type { SlackTaskAuthority } from "./slack-authority.js";
 import {
   object,
-  objects,
   type slackClient,
   type SlackObject,
 } from "./slack-client.js";
+import { extractSlackMessageFiles } from "./slack-forwarded-messages.js";
 import { slackMessage } from "./slack-message.js";
 import { authorizeSlackWrite } from "./slack-access.js";
 
@@ -37,9 +37,12 @@ export async function authorizeSlackDocument(
     if (!args.ts)
       throw forbidden("Supply the message that links this document");
     const message = await slackMessage(api, args);
+    const linkedFiles = message
+      ? extractSlackMessageFiles(message, { includeForwarded: !write })
+      : [];
     if (
       !message ||
-      !objects(message.files).some((file) => file.id === args.file)
+      !linkedFiles.some((file) => file.id === args.file)
     )
       throw forbidden("Document must be linked from the authorized message");
   }

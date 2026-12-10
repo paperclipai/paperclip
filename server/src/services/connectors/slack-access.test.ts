@@ -5,6 +5,7 @@ import {
   recordSlackReadBoundary,
   slackPublicationAllowed,
 } from "./slack-access.js";
+import { authorizeSlackDocument } from "./slack-document.js";
 import { slackClient } from "./slack-client.js";
 import type { SlackTaskAuthority } from "./slack-authority.js";
 import type { Db } from "@paperclipai/db";
@@ -231,5 +232,75 @@ describe("Slack contracts and transport", () => {
       details: { retryAfterSeconds: 42 },
     });
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it("authorizes reading files linked from forwarded message attachments while rejecting unlinked files and keeping write authorization strict", async () => {
+    const forwardedMessage = {
+      ts: "1796875712.324919",
+      user: "U1",
+      text: "<@UBOT> take a look",
+      attachments: [
+        {
+          is_share: true,
+          is_msg_unfurl: true,
+          author_name: "reporter",
+          channel_id: "G0SUPPORT1",
+          channel_name: "customer-support",
+          ts: "1796875000.123456",
+          text: "Hi, this is top priority for us right now.",
+          files: [
+            {
+              id: "F0REPORT5",
+              name: "backup-report.txt",
+              mimetype: "text/plain",
+              size: 1024,
+            },
+          ],
+        },
+      ],
+    };
+    const api = vi.fn(async (method: string, args?: Record<string, unknown>) => {
+      if (method === "conversations.history") return { messages: [forwardedMessage] };
+      if (method === "files.info") {
+        return {
+          file: {
+            id: args?.file,
+            name: "backup-report.txt",
+            mimetype: "text/plain",
+            size: 1024,
+            shares: { private: { G0SUPPORT1: [{ ts: "1796875000.123456" }] } },
+          },
+        };
+      }
+      throw new Error(`Unexpected method ${method}`);
+    });
+    const file = await authorizeSlackDocument(
+      fakeDb([]),
+      authority,
+      api,
+      { channel: "C1", ts: "1796875712.324919", file: "F0REPORT5" },
+      false,
+    );
+    expect(file.id).toBe("F0REPORT5");
+
+    await expect(
+      authorizeSlackDocument(
+        fakeDb([]),
+        authority,
+        api,
+        { channel: "C1", ts: "1796875712.324919", file: "F0UNLINKED" },
+        false,
+      ),
+    ).rejects.toThrow("Document must be linked from the authorized message");
+
+    await expect(
+      authorizeSlackDocument(
+        fakeDb([]),
+        authority,
+        api,
+        { channel: "C1", ts: "1796875712.324919", file: "F0REPORT5" },
+        true,
+      ),
+    ).rejects.toThrow("Document must be linked from the authorized message");
   });
 });
