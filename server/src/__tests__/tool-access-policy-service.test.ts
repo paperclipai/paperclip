@@ -1431,6 +1431,84 @@ describeEmbeddedPostgres("tool access policy service", () => {
     })).toMatchObject({ decision: "deny", reasonCode: "deny_policy_block", matchedPolicyIds: [block.id] });
   });
 
+  it("does not exclude listing tools behind an argument-conditioned profile exclude", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { connection, catalogEntry } = await createTool(db, company.id);
+    const profile = await db.insert(toolProfiles).values({
+      companyId: company.id,
+      profileKey: `profile-${randomUUID()}`,
+      name: "All tools",
+      defaultAction: "allow",
+    }).returning().then((rows) => rows[0]!);
+    await db.insert(toolProfileBindings).values(agentProfileBindingRow(company, profile, agent));
+    await db.insert(toolProfileEntries).values({
+      companyId: company.id,
+      profileId: profile.id,
+      selectorType: "tool_name",
+      effect: "exclude",
+      toolName: "send_email",
+      conditions: { arguments: { fieldAbsent: ["labels"] } },
+    });
+    const svc = toolAccessPolicyService(db);
+    const input = sendEmailDecisionInput(company, agent, connection, catalogEntry);
+
+    expect(await svc.decide({
+      ...input,
+      request: { ...input.request, arguments: {}, argumentsUnknown: true },
+    })).toMatchObject({ allowed: true, decision: "allow" });
+
+    expect(await svc.decide({
+      ...input,
+      request: { ...input.request, arguments: {} },
+    })).toMatchObject({ allowed: false, decision: "deny", reasonCode: "deny_default" });
+    expect(await svc.decide({
+      ...input,
+      request: { ...input.request, arguments: { labels: ["ops"] } },
+    })).toMatchObject({ allowed: true, decision: "allow" });
+  });
+
+  it("does not consume argument-conditioned rate limits for listings", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { connection, catalogEntry } = await createTool(db, company.id);
+    await db.insert(principalPermissionGrants).values(sendEmailGrantRow(company, agent));
+    await db.insert(toolPolicies).values({
+      companyId: company.id,
+      name: "One unlabeled send per minute",
+      policyType: "rate_limit",
+      enabled: true,
+      priority: 10,
+      selectors: { toolName: "send_email" },
+      conditions: { arguments: { fieldAbsent: ["labels"] } },
+      config: { limit: 1, windowSeconds: 60, keyBy: ["agent", "tool"] },
+    });
+    const svc = toolAccessPolicyService(db);
+    const input = sendEmailDecisionInput(company, agent, connection, catalogEntry);
+
+    expect(await svc.decide({
+      ...input,
+      consumeRateLimit: true,
+      request: { ...input.request, arguments: {}, argumentsUnknown: true },
+    })).toMatchObject({ allowed: true });
+
+    expect(await svc.decide({
+      ...input,
+      consumeRateLimit: true,
+      request: { ...input.request, arguments: {} },
+    })).toMatchObject({ allowed: true });
+    expect(await svc.decide({
+      ...input,
+      consumeRateLimit: true,
+      request: { ...input.request, arguments: {} },
+    })).toMatchObject({ decision: "rate_limited", reasonCode: "rate_limited" });
+    expect(await svc.decide({
+      ...input,
+      consumeRateLimit: true,
+      request: { ...input.request, arguments: { labels: ["ops"] } },
+    })).toMatchObject({ allowed: true });
+  });
+
   it("does not retain rate admission for a mismatched or no-longer-authorized invocation", async () => {
     const { input, invocation, svc } = await admittedRateLimitedInvocation();
     const options = { admittedInvocationId: invocation.id };

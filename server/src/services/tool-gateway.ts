@@ -3498,7 +3498,6 @@ export function createToolGatewayService(
     projectId?: string | null;
     gatewayId?: string | null;
     sessionOpenedByUserId?: string | null;
-    argumentsUnknown?: boolean;
   }): ToolAccessDecisionInput {
     const actorType = input.actorType ?? (input.agentId ? "agent" : "system");
     const actorId =
@@ -3529,7 +3528,6 @@ export function createToolGatewayService(
         upstreamToolName: input.tool.upstreamToolName ?? input.tool.name,
         riskLevel: input.tool.risk,
         arguments: input.parameters ?? {},
-        argumentsUnknown: input.argumentsUnknown === true,
         idempotencyKey: input.idempotencyKey ?? null,
         sideEffecting: input.tool.risk !== "read",
       },
