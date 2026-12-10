@@ -12,6 +12,7 @@ import type {
   IssueCommentPresentationTone,
   IssueCommentPresentationDensity,
   IssueExecutionMonitorClearReason,
+  IssueExecutionMonitorForge,
   IssueExecutionMonitorKind,
   IssueExecutionMonitorRecoveryPolicy,
   IssueExecutionMonitorStateStatus,
@@ -776,6 +777,26 @@ export interface IssueExecutionStage {
   participants: IssueExecutionStageParticipant[];
 }
 
+/** A pull/merge request whose change state gates scheduled monitor wakes. */
+export interface IssueExecutionMonitorTarget {
+  forge: IssueExecutionMonitorForge;
+  /** `owner/name`, or `group/sub/project` on GitLab. */
+  repo: string;
+  /** Pull request number, or merge request IID on GitLab. */
+  pr: number;
+  /** API root for GitHub/GitLab (defaulted) or site root for Forgejo (required). */
+  baseUrl?: string | null;
+}
+
+/** What the change gate compares between scheduled checks. */
+export interface MonitorTargetFingerprint {
+  head: string | null;
+  state: "open" | "merged" | "closed";
+  ci: "none" | "pending" | "success" | "failure";
+  reviews: number;
+  base: string | null;
+}
+
 export interface IssueExecutionMonitorPolicy {
   nextCheckAt: string;
   notes: string | null;
@@ -786,6 +807,8 @@ export interface IssueExecutionMonitorPolicy {
   timeoutAt?: string | null;
   maxAttempts?: number | null;
   recoveryPolicy?: IssueExecutionMonitorRecoveryPolicy | null;
+  /** When set, scheduled checks skip the wake while every target is unchanged. */
+  targets?: IssueExecutionMonitorTarget[] | null;
 }
 
 export interface RequiredQualityReview {
@@ -831,6 +854,10 @@ export interface IssueExecutionMonitorState {
   recoveryPolicy?: IssueExecutionMonitorRecoveryPolicy | null;
   clearedAt: string | null;
   clearReason: IssueExecutionMonitorClearReason | null;
+  /** Target fingerprints from the last check that woke the agent, keyed by target. */
+  changeSnapshot?: Record<string, MonitorTargetFingerprint> | null;
+  /** When the current nextCheckAt was set; anchors the interval reused after a skip. */
+  scheduledAt?: string | null;
 }
 
 export interface IssueReviewRequest {
