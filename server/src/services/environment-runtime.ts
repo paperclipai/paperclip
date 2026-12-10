@@ -44,6 +44,7 @@ import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
 import { createHash, randomUUID } from "node:crypto";
 import { currentControllerProcess } from "./controller-process-identity.js";
+import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companySecrets, companySecretVersions, environmentLeases, heartbeatRuns } from "@paperclipai/db";
@@ -1332,6 +1333,15 @@ function adaptDuplexChannelHostSession(
   };
 }
 
+/** One automatic snapshot re-qualification per environment and company at a
+ * time in this process. Routes and services each build their own runtime, so
+ * the pending probes are shared across all of them: a burst of runs behind one
+ * stale proof boots one probe sandbox. */
+const sandboxSnapshotRequalifications = new Map<string, Promise<{ environment: Environment | null; reason: string | null }>>();
+/** A failed re-check answers later runs for the same saved config for this
+ * long, so a queue of runs behind a broken snapshot boots one probe, not one each. */
+const FAILED_SANDBOX_REQUALIFICATION_REUSE_MS = 2 * 60_000;
+
 function createSandboxEnvironmentDriver(
   db: Db,
   options: {
@@ -1665,6 +1675,39 @@ function createSandboxEnvironmentDriver(
     });
   }
 
+  function requalifyStaleSandboxSnapshot(environment: Environment, companyId: string) {
+    const environmentId = environment.id;
+    const key = `${environmentId}:${companyId}:${stableStringify(environment.config)}`;
+    const pending = sandboxSnapshotRequalifications.get(key);
+    if (pending) return pending;
+    const run = (async () => {
+      const environments = environmentService(db);
+      const current = await environments.getById(environmentId);
+      if (!current || current.driver !== "sandbox") return { environment: null, reason: null };
+      const { probeEnvironment } = await import("./environment-probe.js");
+      const result = await probeEnvironment(db, current, {
+        companyId, pluginWorkerManager, applyCustomImageTemplate: true,
+        acquireSandboxRuntimeLease: true, assertCompanyBinding: true,
+      });
+      // Only controlled diagnostics reach the run error; provider exception
+      // text can carry credentials and stays in the probe result.
+      const reason = result.ok
+        ? (typeof result.details?.platformQualificationDiagnostic === "string" ? result.details.platformQualificationDiagnostic : null)
+        : "The check sandbox could not start. Paperclip tries again in a few minutes.";
+      return { environment: await environments.getById(environmentId), reason,
+        recorded: result.ok && result.details?.platformQualificationRecorded === true };
+    })().then(
+      ({ recorded, ...outcome }) => {
+        if (recorded) sandboxSnapshotRequalifications.delete(key);
+        else setTimeout(() => sandboxSnapshotRequalifications.delete(key), FAILED_SANDBOX_REQUALIFICATION_REUSE_MS).unref?.();
+        return outcome;
+      },
+      (error: unknown) => { sandboxSnapshotRequalifications.delete(key); throw error; },
+    );
+    sandboxSnapshotRequalifications.set(key, run);
+    return run;
+  }
+
   return {
     driver: "sandbox",
 
@@ -1693,7 +1736,21 @@ function createSandboxEnvironmentDriver(
       if (input.adapterType === "paperclip_runner" && !usesManagedCloudSandboxImage(configuredEnvironment, selectedTemplate.value)) {
         pinnedSnapshotId = qualifiedSandboxSnapshotId(configuredEnvironment, input.companyId, parsed.config, selectedTemplate.value);
         if (!pinnedSnapshotId && hasSandboxSnapshotQualification(configuredEnvironment, input.companyId)) {
-          throw new Error("sandbox_snapshot_qualification_required: The snapshot qualification is missing or stale. Open the agent's Harness / Runtime page and select Run test before running Paperclip Runner.");
+          // A saved proof goes stale whenever its snapshot, config or captured
+          // image changes, or a probe is interrupted. Re-run the same check the
+          // agent's Run test performs instead of waiting for a person to click it.
+          // Another run may have just re-qualified it; read the saved proof first.
+          const saved = await environmentService(db).getById(configuredEnvironment.id);
+          pinnedSnapshotId = saved ? qualifiedSandboxSnapshotId(saved, input.companyId, parsed.config, selectedTemplate.value) : null;
+          if (!pinnedSnapshotId) {
+            const requalified = await requalifyStaleSandboxSnapshot(saved ?? configuredEnvironment, input.companyId);
+            if (requalified.environment) {
+              pinnedSnapshotId = qualifiedSandboxSnapshotId(requalified.environment, input.companyId, parsed.config, selectedTemplate.value);
+            }
+            if (!pinnedSnapshotId) {
+              throw new Error(`sandbox_snapshot_qualification_required: Paperclip could not re-check this sandbox image before starting Paperclip Runner.${requalified.reason ? ` ${requalified.reason}` : ""}`);
+            }
+          }
         }
       }
       if (input.configuredEnvironment) parsed.config = { ...parsed.config, reuseLease: storedParsed.config.reuseLease, archiveOnRelease: storedParsed.config.archiveOnRelease };
@@ -4399,6 +4456,91 @@ export function environmentRuntimeService(
         );
       }
       return await driver.retryPendingSandboxTeardown(input);
+    },
+
+    async settleRunPendingCleanup(input: {
+      companyId: string;
+      heartbeatRunId: string;
+      environment: Environment;
+      leaseIds: readonly string[];
+      onLeaseReleaseError?: (leaseId: string, error: unknown) => void;
+    }): Promise<void> {
+      if (input.leaseIds.length === 0) return;
+      for (const leaseId of input.leaseIds) {
+        const [pending] = await db.select().from(environmentLeases).where(and(
+          eq(environmentLeases.id, leaseId),
+          eq(environmentLeases.companyId, input.companyId),
+          eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
+          eq(environmentLeases.status, "pending_cleanup"),
+        ));
+        if (!pending) continue;
+        const snapshot = toEnvironmentLeaseSnapshot(pending);
+        const driver = getDriver(getLeaseDriverKey(snapshot, input.environment));
+        if (driver?.isPendingCleanupWorkerReady && !await driver.isPendingCleanupWorkerReady({
+          environment: input.environment,
+          lease: snapshot,
+        })) {
+          input.onLeaseReleaseError?.(leaseId, new Error("Pending cleanup plugin worker is unavailable."));
+          continue;
+        }
+        const attemptId = randomUUID();
+        const nowMs = Date.now();
+        const controller = { ...await currentControllerProcess(), attemptId };
+        const [claimed] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
+          metadata: sql`${pendingCleanupMetadataObjectSql()} || ${JSON.stringify({
+            pendingCleanupAttemptId: attemptId,
+            pendingCleanupInFlight: true,
+            pendingCleanupLeaseExpiresAtMs: nowMs + 15 * 60_000,
+            pendingCleanupController: controller,
+          })}::jsonb`,
+          updatedAt: new Date(nowMs),
+        }).where(and(
+          eq(environmentLeases.id, leaseId),
+          eq(environmentLeases.companyId, input.companyId),
+          eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
+          eq(environmentLeases.status, "pending_cleanup"),
+          or(
+            sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`,
+            sql`case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
+              then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric <= ${nowMs}
+              else true end`,
+          ),
+        )).returning(), { companyId: input.companyId, runId: input.heartbeatRunId });
+        if (!claimed) continue;
+        const renewal = renewCleanupClaim(claimed.id, attemptId, "same-run pending cleanup ownership renewal failed");
+        try {
+          const claimedLease = toEnvironmentLeaseSnapshot(claimed);
+          const receipt = await this.retryPendingSandboxTeardown({
+            environment: input.environment,
+            lease: claimedLease,
+          });
+          const termination = remoteTerminationReceipt(claimedLease, receipt);
+          if (!termination) {
+            throw new Error("Pending cleanup teardown did not return a bound termination receipt.");
+          }
+          const settled = await environmentsSvc.releaseLease(claimed.id, "released", {
+            expectedPendingCleanupAttemptId: attemptId,
+            cleanupStatus: "success",
+            remoteExecutionTermination: termination,
+          });
+          if (!settled) {
+            throw new Error("Pending cleanup settlement ownership changed.");
+          }
+        } catch (error) {
+          input.onLeaseReleaseError?.(leaseId, error);
+          await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
+            cleanupStatus: "failed",
+            metadata: sql`${pendingCleanupMetadataObjectSql()} || '{"pendingCleanupInFlight":false,"pendingCleanupLeaseExpiresAtMs":0}'::jsonb`,
+            updatedAt: new Date(),
+          }).where(and(
+            eq(environmentLeases.id, claimed.id),
+            eq(environmentLeases.status, "pending_cleanup"),
+            sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${attemptId}`,
+          )), { companyId: input.companyId, runId: input.heartbeatRunId });
+        } finally {
+          clearInterval(renewal);
+        }
+      }
     },
 
     // Report whether the provider worker can run an orphan teardown now. The

@@ -1321,7 +1321,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     const deps = callbacks(db);
     deps.getAgent.mockResolvedValue(agent);
     deps.budgets.getInvocationBlock.mockResolvedValue({ scopeType: "company", scopeId: company.id,
-      scopeName: company.name, reason: "Company cannot start work because its budget hard-stop is still exceeded." });
+      scopeName: company.name, cause: "budget_exhausted", reason: "Company cannot start work because its budget hard-stop is still exceeded." });
     deps.cancelRunInternal.mockImplementation(async (runId: string) => {
       await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     });
@@ -1333,7 +1333,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     // check and the cancel: the re-read finds no block, so the task runs.
     const { run, deps } = await admissionBudgetBlock({ openIncident: false });
     deps.budgets.getInvocationBlock.mockResolvedValueOnce({ scopeType: "company", scopeId: run.companyId,
-      scopeName: "Budget", reason: "Company cannot start work because its budget hard-stop is still exceeded." })
+      scopeName: "Budget", cause: "budget_exhausted", reason: "Company cannot start work because its budget hard-stop is still exceeded." })
       .mockResolvedValueOnce(null);
     expect(await createHeartbeatQueue(db, deps).claimQueuedRun({ ...run, responsibleUserId: "queue-test-user" })).toBeNull();
     expect(deps.cancelRunInternal).not.toHaveBeenCalled();
@@ -1633,5 +1633,14 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(cancelled, { suppressImmediateRecovery: true });
     expect(deps.treeControlSvc.getActivePauseHoldGate).not.toHaveBeenCalled();
     expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+});
+
+describe("a /swarm request survives wake coalescing", () => {
+  const swarm = { issueId: "issue-1", wakeReason: "issue_commented", wakeCommentId: "c-swarm", antigravitySwarmCommentId: "c-swarm" };
+  const ordinary = { issueId: "issue-1", wakeReason: "issue_commented", wakeCommentId: "c-later" };
+  it("keeps the swarm marker whichever comment arrived first, so the merged run selects its own swarm", () => {
+    expect(mergeCoalescedContextSnapshot(swarm, ordinary)).toMatchObject({ antigravitySwarmCommentId: "c-swarm" });
+    expect(mergeCoalescedContextSnapshot(ordinary, swarm)).toMatchObject({ antigravitySwarmCommentId: "c-swarm" });
   });
 });

@@ -106,10 +106,11 @@ Dismissed or historical ordinary questions remain answerable conversation
 data, without blocking current work; governed requests retain their gates.
 Assigned-work reconciliation leaves active question waits quiet, and the
 existing interaction-resolution notification makes them eligible for another
-check. The task and inbox show an active question as the current blocker,
-while older provider failures remain in run history.
-After a failed attempt, the question notice preserves an available manual
-Retry; automatic recovery still waits. Existing saved input prevents a
+check. The task's pending question card above the composer and the inbox show an
+active question as the current blocker, without adding a top Retry header on
+the task page, while older provider failures remain in run history.
+After a failed attempt, the server projection and inbox preserve an available
+manual Retry; automatic recovery still waits. Existing saved input prevents a
 duplicate Retry, and other current user gates retain their precedence.
 
 A provider-limit hold before provider work is scheduling, so it does not send

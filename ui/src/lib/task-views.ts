@@ -156,3 +156,33 @@ export function resolveInitialTaskView(
   if (hasOrganizationScopedParam && (!explicit || taskView(explicit).surface === "inbox")) return "all";
   return explicit ?? lastUsed;
 }
+
+/**
+ * Extracts the raw company prefix segment from a pathname + search when the URL
+ * targets the Mine inbox surface (`/inbox`, `/inbox/mine`, explicit `?view=mine`
+ * or `?view=inbox`, or bare `/issues`/`/tasks` without an explicit non-Mine
+ * view or organization-scoped query parameter).
+ */
+export function extractLikelyMineCompanyPrefix(pathname: string, search: string): string | null {
+  const parts = pathname.split("/").filter(Boolean);
+  if (parts.length < 2) return null;
+  const prefix = parts[0]!;
+  const second = parts[1];
+  if (second === "inbox") {
+    return parts.length === 2 || (parts.length === 3 && parts[2] === "mine") ? prefix : null;
+  }
+  if (parts.length === 2 && (second === "issues" || second === "tasks")) {
+    const params = new URLSearchParams(search);
+    const view = params.get(TASK_VIEW_PARAM);
+    if (view === "mine" || view === "inbox") return prefix;
+    if (view !== null) return null;
+    return ORGANIZATION_SCOPED_PARAMS.some((param) => (params.get(param) ?? "").length > 0)
+      ? null
+      : prefix;
+  }
+  return null;
+}
+
+export function isLikelyMineRoute(pathname: string, search: string): boolean {
+  return extractLikelyMineCompanyPrefix(pathname, search) !== null;
+}

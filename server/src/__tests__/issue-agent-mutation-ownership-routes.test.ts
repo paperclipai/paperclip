@@ -172,6 +172,7 @@ const mockObserveCrossIssueInfluence = vi.hoisted(() => vi.fn(async () => null))
 const mockRetryWorkspaceExport = vi.hoisted(() => vi.fn());
 const mockRequestWorkspaceRecovery = vi.hoisted(() => vi.fn());
 const mockRequestTaskRetry = vi.hoisted(() => vi.fn());
+const mockAgentTaskRetryActor = vi.hoisted(() => vi.fn());
 const mockOnboardingFirstTaskDependenciesAllowed = vi.hoisted(() => vi.fn(async () => undefined));
 const mockGetExperimental = vi.hoisted(() => vi.fn());
 const mockResumeWorkspaceFinalization = vi.hoisted(() => vi.fn());
@@ -185,6 +186,8 @@ function registerRouteMocks() {
     }) };
   });
   vi.doMock("../services/task-retry.js", () => ({ requestTaskRetry: mockRequestTaskRetry }));
+  vi.doMock("../services/agent-task-retry.js", () => ({ agentOwnsRun: async () => true,
+    agentTaskRetryActor: mockAgentTaskRetryActor, recordAgentTaskRetry: async () => undefined }));
   vi.doMock("../services/onboarding-first-task-admission.js", async () => ({
     ...await vi.importActual<typeof import("../services/onboarding-first-task-admission.js")>("../services/onboarding-first-task-admission.js"),
     assertOnboardingFirstTaskDependenciesAllowed: mockOnboardingFirstTaskDependenciesAllowed,
@@ -464,6 +467,9 @@ function createRunContextDb(
       }),
     })),
     insert: vi.fn(() => ({ values: vi.fn(async () => undefined) })),
+    update: vi.fn(() => ({
+      set: vi.fn(() => ({ where: vi.fn(async () => undefined) })),
+    })),
   };
   return dbStub;
 }
@@ -542,6 +548,7 @@ describe("agent issue mutation checkout ownership", () => {
     mockChatRunRetries.prepareFailedChatRunRetry.mockReset();
     mockChatRunRetries.processFailedChatRunRetry.mockReset();
     mockRequestTaskRetry.mockReset().mockResolvedValue({ requestId: recoveryActionId, accepted: true, stale: false });
+    mockAgentTaskRetryActor.mockReset().mockResolvedValue(null);
     mockGetExperimental.mockReset().mockResolvedValue({ enableAgentChat: true });
     mockAccessService.canUser.mockReset();
     mockAccessService.decide.mockReset();
@@ -918,7 +925,7 @@ describe("agent issue mutation checkout ownership", () => {
   it("admits ordinary Retry only for a board actor with task mutation permission", async () => {
     const body = { idempotencyKey: recoveryActionId, observedRunId: ownerRunId };
     const deniedAgent = await request(createApp(peerActor())).post(`/api/issues/${issueId}/retry`).send(body);
-    expect(deniedAgent.status).toBe(403);
+    expect(deniedAgent.status, JSON.stringify(deniedAgent.body)).toBe(403);
     expect(mockRequestTaskRetry).not.toHaveBeenCalled();
     mockAccessService.decide.mockImplementation(async (input: { action: string }) => ({
       allowed: input.action !== "issue:mutate", action: input.action, reason: "test_gate", explanation: "Task is read-only.",
@@ -932,6 +939,21 @@ describe("agent issue mutation checkout ownership", () => {
     expect(mockRequestTaskRetry).toHaveBeenCalledWith(expect.objectContaining({
       companyId, issueId, actorId: "board-user", actorSource: "local_implicit", ...body,
     }));
+  });
+
+  it("keeps a granted agent's own write boundary on Retry", async () => {
+    mockAgentTaskRetryActor.mockResolvedValue({ ...boardActor(), source: "board_key",
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }] });
+    mockAccessService.decide.mockImplementation(async (input: { action: string; actor: { type: string } }) =>
+      input.actor.type === "agent" && input.action === "issue:mutate"
+        ? { allowed: false, action: input.action, reason: "deny_low_trust_boundary", explanation: "Issue is outside this low-trust boundary." }
+        : { allowed: true, action: input.action, reason: "allow_test", explanation: "Allowed." });
+    const body = { idempotencyKey: recoveryActionId, observedRunId: ownerRunId };
+
+    const denied = await request(createApp(peerActor())).post(`/api/issues/${issueId}/retry`).send(body);
+
+    expect(denied.status, JSON.stringify(denied.body)).toBe(403);
+    expect(mockRequestTaskRetry).not.toHaveBeenCalled();
   });
 
   it("rejects client-selected workspace strategy and certifications on ordinary Retry", async () => {
@@ -1871,6 +1893,72 @@ describe("agent issue mutation checkout ownership", () => {
         unblockDescriptor: { owner: "board", action: "Review the blocker" },
       }),
     );
+  });
+
+  it("keeps a committed blocked PATCH successful when the owner wake fails", async () => {
+    const existing = makeIssue({
+      status: "in_progress",
+      assigneeAgentId: ownerAgentId,
+      blockedOwnerNotifiedAt: null,
+    });
+    mockIssueService.getById.mockResolvedValue(existing);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...existing,
+      ...patch,
+      blockedTransitionAt: new Date(),
+    }));
+    mockHeartbeatService.wakeup.mockRejectedValueOnce(new Error("wake dispatch failed"));
+    const db = createRunContextDb();
+
+    const res = await request(await createApp(ownerActor(), db)).patch(`/api/issues/${issueId}`).send({
+      status: "blocked",
+      unblockDescriptor: { owner: { agentId: ownerAgentId }, action: "Review the blocker" },
+    });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body).toMatchObject({
+      status: "blocked",
+      blockedOwnerNotifiedAt: null,
+      unblockDescriptor: { owner: { agentId: ownerAgentId }, action: "Review the blocker" },
+    });
+    expect(mockHeartbeatService.wakeup).toHaveBeenCalledOnce();
+    expect(db.update).not.toHaveBeenCalled();
+  });
+
+  it("keeps a committed blocked PATCH successful when the notification marker write fails", async () => {
+    const existing = makeIssue({
+      status: "in_progress",
+      assigneeAgentId: ownerAgentId,
+      blockedOwnerNotifiedAt: null,
+    });
+    mockIssueService.getById.mockResolvedValue(existing);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...existing,
+      ...patch,
+      blockedTransitionAt: new Date(),
+    }));
+    const db = createRunContextDb();
+    db.update.mockImplementationOnce(() => ({
+      set: vi.fn(() => ({
+        where: vi.fn(async () => {
+          throw new Error("delivery marker write failed");
+        }),
+      })),
+    }));
+
+    const res = await request(await createApp(ownerActor(), db)).patch(`/api/issues/${issueId}`).send({
+      status: "blocked",
+      unblockDescriptor: { owner: { agentId: ownerAgentId }, action: "Review the blocker" },
+    });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body).toMatchObject({
+      status: "blocked",
+      blockedOwnerNotifiedAt: null,
+      unblockDescriptor: { owner: { agentId: ownerAgentId }, action: "Review the blocker" },
+    });
+    expect(mockHeartbeatService.wakeup).toHaveBeenCalledOnce();
+    expect(db.update).toHaveBeenCalledOnce();
   });
 
   it.each(["bare blocked update", "human-owned inbox fixture"] as const)(
@@ -3144,6 +3232,17 @@ describe("agent issue mutation checkout ownership", () => {
       expect(res.body.details).toMatchObject({ code: "runner_goal_reassignment_stop_unconfirmed", runId: ownerRunId });
       expect(mockIssueService.update).not.toHaveBeenCalled();
     });
+
+    it("rejects a two-assignee update before it stops the outgoing run", async () => {
+      mockHeartbeatService.getRun.mockResolvedValue(nativeRun);
+      mockHeartbeatService.cancelRun.mockResolvedValue({ ...nativeRun, status: "cancelled" });
+
+      const res = await request(createApp(boardActor())).patch(`/api/issues/${issueId}`).send({ assigneeUserId: "board-user" });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
   });
 
   describe("native run changing its own task status", () => {
@@ -3485,7 +3584,15 @@ describe("agent issue mutation checkout ownership", () => {
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject({ status: "cancelled" });
-      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(ownerRunId);
+      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
+        ownerRunId,
+        "Cancelled because the issue was set to cancelled",
+        {
+          errorCode: "issue_cancelled",
+          eventMessage: "run cancelled because the issue was set to cancelled",
+          eventPayload: { issueId },
+        },
+      );
     });
 
     it.each(["succeeded", "failed", "cancelled"])("allows the change when the lock holder already %s", async (runStatus) => {

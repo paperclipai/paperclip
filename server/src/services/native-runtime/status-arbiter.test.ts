@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
-import { arbitrateNativeStatus } from "./status-arbiter.js";
+import type { PrpEvent, PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
+import { createNativeProviderFailureObservation } from "./native-provider-failure.js";
+import {
+  arbitrateNativeStatus,
+  NATIVE_RUN_FAILED_CONTINUATION_EXHAUSTED_ACTION,
+  NATIVE_RUN_FAILED_RETRY_CAUSE,
+} from "./status-arbiter.js";
 
 function assessment(
   overrides: Partial<NativeEvidenceAssessment> = {},
@@ -169,6 +175,47 @@ describe("native status authority", () => {
     expect(arbitrate({ terminalState: "cancelled", toolReceiptLimitStopped: true, failureRetryCount: 2 }).reasonCode).toBe("cancellation_run_only");
     expect(arbitrate({ terminalState: "cancelled", toolReceiptLimitStopped: true, priorIssueStatus: "blocked" }).reasonCode).toBe("cancellation_run_only");
     expect(arbitrate({ terminalState: "cancelled" }).reasonCode).toBe("cancellation_run_only");
+  });
+
+  it("retries a turn whose OpenCode server was killed exactly once per chain, then blocks with a board Retry", () => {
+    const killed: PrpEvent = {
+      schema: "paperclip.prp.event.v1", runId: "run", normalizedSessionId: "session", turnId: "turn",
+      sourceInstanceId: "runner", sourceEventId: "failure", sourceSeq: 1, sourceKind: "runner",
+      eventType: "turn.failed", schemaVersion: 1, priority: 0, emittedAt: "2026-01-01T00:00:00.000Z",
+      payload: { status: "failed", providerTerminalObserved: false, error: {
+        code: "opencode_server_exited", message: "OpenCode stopped while the turn was running.",
+        opencodeFailure: { kind: "server_exited", signal: "SIGKILL", connectionError: "ECONNREFUSED" },
+      } },
+    };
+    const terminal: PrpTerminalState = {
+      schema: "paperclip.prp.terminal.v1", turnTerminalState: "failed", runTerminalState: "failed", reportedWorkDisposition: "needs_review",
+    };
+    const observed = createNativeProviderFailureObservation({ kind: "opencode", model: "test-model" });
+    observed.observe(killed);
+    const providerFailure = observed.forTerminal("turn", terminal);
+    expect(providerFailure).toBeNull();
+    const failedRun = {
+      assessment: assessment({ reportedDisposition: "needs_review" }),
+      terminalState: "failed" as const,
+      providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded",
+      providerModelRejected: providerFailure?.errorCode === "native_provider_model_rejected",
+    };
+
+    const first = arbitrate({ ...failedRun, failedTurnContinuationUsed: false });
+    expect(first).toMatchObject({ statusAction: "preserve", toStatus: "in_progress", reasonCode: "run_failed_partial_evidence_preserved" });
+    expect(first.effects).toEqual([
+      expect.objectContaining({ kind: "schedule_retry", cause: NATIVE_RUN_FAILED_RETRY_CAUSE, agentId: "agent" }),
+    ]);
+
+    const second = arbitrate({ ...failedRun, failedTurnContinuationUsed: true });
+    expect(second).toMatchObject({
+      statusAction: "blocked", toStatus: "blocked", reasonCode: "native_run_failed_continuation_exhausted",
+      unblockDescriptor: { owner: "board", action: NATIVE_RUN_FAILED_CONTINUATION_EXHAUSTED_ACTION },
+    });
+    expect(second.effects).toEqual([
+      { kind: "bind_blocker", owner: "board", action: NATIVE_RUN_FAILED_CONTINUATION_EXHAUSTED_ACTION },
+    ]);
+    expect(second.effects.some((effect) => effect.kind === "schedule_retry")).toBe(false);
   });
 
   it("treats only the authorized Board response_wake as passive and preserves governance", () => {
@@ -820,5 +867,103 @@ describe("native status authority", () => {
     for (const held of [{ isConversation: true }, { agentBlockerRecoverable: false }]) {
       expect(arbitrate({ assessment: blocked("agent"), agentBlockerRecoverable: true, ...held })).toMatchObject({ reasonCode: "task_wide_blocker_bound" });
     }
+  });
+
+  it.each(["current_track", "task_wide"] as const)("falls back to board without reassigning when a non-dependency %s blocker names another agent", (scope) => {
+    const action = "Review the release notes draft.";
+    const decision = arbitrate({
+      agentBlockerRecoverable: true,
+      assessment: assessment({
+        reportedDisposition: "blocked",
+        hasBlockingRemainingWork: true,
+        blocker: { boardOwned: false, ownerKind: "agent", ownerAgentId: "reviewer", scope, unblockAction: action },
+      }),
+    });
+    expect(decision).toEqual(
+      expect.objectContaining({
+        toStatus: "blocked",
+        unblockDescriptor: { owner: "board", action },
+        effects: [{ kind: "bind_blocker", owner: "board", action }],
+      }),
+    );
+    expect("handoffAgentId" in decision).toBe(false);
+  });
+
+  it("keeps the reporting agent as owner on a dependency-gated block even when blocker.owner names another agent", () => {
+    const action = "Wait for the upstream dependency task to finish.";
+    const namedOther = assessment({
+      reportedDisposition: "blocked",
+      blocker: { boardOwned: false, ownerKind: "agent", ownerAgentId: "reviewer", scope: "current_track", unblockAction: action },
+    });
+    const decision = arbitrate({ assessment: namedOther, hasUnresolvedIssueBlockers: true });
+    expect(decision).toEqual(
+      expect.objectContaining({
+        toStatus: "blocked",
+        reasonCode: "durable_dependency_blocker_bound",
+        unblockDescriptor: { owner: { agentId: "agent" }, action },
+        effects: [],
+      }),
+    );
+    expect("handoffAgentId" in decision).toBe(false);
+
+    // An unresolved or deprecated agent name on a dependency-gated block also
+    // stays with the reporting agent rather than paging the board.
+    const unresolvedAgent = assessment({
+      reportedDisposition: "blocked",
+      blocker: { boardOwned: true, ownerKind: "agent", ownerAgentId: null, scope: "current_track", unblockAction: action },
+    });
+    const unresolvedDecision = arbitrate({ assessment: unresolvedAgent, hasUnresolvedIssueBlockers: true });
+    expect(unresolvedDecision).toEqual(
+      expect.objectContaining({
+        toStatus: "blocked",
+        reasonCode: "durable_dependency_blocker_bound",
+        unblockDescriptor: { owner: { agentId: "agent" }, action },
+        effects: [],
+      }),
+    );
+    expect("handoffAgentId" in unresolvedDecision).toBe(false);
+  });
+
+  it("preserves an authorized task monitor wait even when unresolved issue blockers exist", () => {
+    const monitorWait = assessment({
+      reportedDisposition: "yielded",
+      objectiveSatisfied: false,
+      allCriteriaSatisfied: false,
+      hasBlockingRemainingWork: true,
+      continuation: { kind: "monitor", summary: "Wait 15m for CI", idempotencyKey: "ci-wait" },
+    });
+    expect(arbitrate({ assessment: monitorWait, hasUnresolvedIssueBlockers: true, monitorWaitAuthorized: true }))
+      .toMatchObject({
+        statusAction: "preserve",
+        toStatus: "in_progress",
+        reasonCode: "scheduled_monitor_waiting",
+        effects: [{ kind: "release_checkout" }],
+      });
+    expect(arbitrate({
+      assessment: monitorWait,
+      hasUnresolvedIssueBlockers: true,
+      monitorWaitAuthorized: true,
+      publishedExternalReview: true,
+    })).toMatchObject({
+      statusAction: "in_review",
+      toStatus: "in_review",
+      reasonCode: "scheduled_monitor_waiting",
+      effects: [{ kind: "release_checkout" }],
+    });
+    expect(arbitrate({ assessment: monitorWait, hasUnresolvedIssueBlockers: true, monitorWaitDispatched: true }))
+      .toMatchObject({ statusAction: "preserve", toStatus: "in_progress", reasonCode: "scheduled_monitor_dispatched", effects: [] });
+    expect(arbitrate({ assessment: monitorWait, hasUnresolvedIssueBlockers: true, monitorWaitSuperseded: true }))
+      .toMatchObject({ statusAction: "preserve", toStatus: "in_progress", reasonCode: "scheduled_monitor_superseded", effects: [] });
+    expect(arbitrate({ assessment: monitorWait, hasUnresolvedIssueBlockers: true, monitorWaitPreserved: true }))
+      .toMatchObject({ statusAction: "preserve", toStatus: "in_progress", reasonCode: "scheduled_monitor_preserved", effects: [] });
+    expect(arbitrate({ assessment: monitorWait, hasUnresolvedIssueBlockers: true, monitorWaitAuthorized: false }))
+      .toMatchObject({ statusAction: "blocked", toStatus: "blocked", reasonCode: "durable_dependency_blocker_bound", effects: [] });
+    expect(arbitrate({ assessment: monitorWait, hasUnresolvedIssueBlockers: true }))
+      .toMatchObject({ statusAction: "blocked", toStatus: "blocked", reasonCode: "durable_dependency_blocker_bound", effects: [] });
+    expect(arbitrate({
+      assessment: { ...monitorWait, reportedDisposition: "done" },
+      hasUnresolvedIssueBlockers: true,
+      monitorWaitAuthorized: true,
+    })).toMatchObject({ statusAction: "blocked", toStatus: "blocked", reasonCode: "durable_dependency_blocker_bound", effects: [] });
   });
 });

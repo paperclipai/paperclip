@@ -3,8 +3,15 @@ import { api, type RequestOptions } from "./client";
 
 export type { RunLivenessState } from "@paperclipai/shared";
 
+export interface RunWorkMark {
+  at: string;
+  name: string | null;
+  kind: "tool" | "check" | "progress";
+}
+
 export interface RunForIssue {
   runId: string;
+  workPreview?: RunWorkMark[];
   execution?: ExecutionProjection | null;
   runtimeMode?: "legacy" | "native";
   wakeupRequestId?: string | null;
@@ -37,6 +44,7 @@ export interface RunForIssue {
   continuationAttempt?: number;
   lastUsefulActionAt?: string | null;
   nextAction?: string | null;
+  triggeringChatInputId?: string | null;
   wakeCommentIds?: string[] | null;
   /** Queued messages this run's first provider turn took while it was starting. */
   firstTurnCommentIds?: string[] | null;
@@ -91,7 +99,8 @@ export const activityApi = {
     const batches: Promise<ActivityEvent[]>[] = [];
     for (let start = 0; start < commentIds.length; start += 100) {
       const params = new URLSearchParams({ view: "comment-inputs", commentIds: commentIds.slice(start, start + 100).join(",") });
-      batches.push(api.get<ActivityEvent[]>(`/issues/${issueId}/activity?${params}`));
+      // A steer can replace an in-flight batch. The new query must read the committed receipt.
+      batches.push(api.get<ActivityEvent[]>(`/issues/${issueId}/activity?${params}`, { fresh: true }));
     }
     return (await Promise.all(batches)).flat();
   },

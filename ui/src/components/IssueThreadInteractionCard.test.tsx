@@ -161,6 +161,29 @@ afterEach(() => {
 });
 
 describe("IssueThreadInteractionCard", () => {
+  it("renders a GitHub account chooser instead of a generic approval for project access", async () => {
+    const { projectsApi } = await import("@/api/projects");
+    const options = vi.spyOn(projectsApi, "gitAuthorization").mockResolvedValue({ grantId: null, authorizedByUserId: null,
+      options: [{ grantId: "grant", connectionName: "GitHub", login: "test-octo" }] });
+    const interaction = { ...pendingRequestConfirmationInteraction,
+      payload: { ...pendingRequestConfirmationInteraction.payload,
+        projectGitAuthorization: { version: 1 as const, projectId: "project" } } };
+    const accept = vi.fn();
+    try {
+      const host = renderCard({ interaction, onAcceptInteraction: accept });
+      await vi.waitFor(async () => {
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+        expect(host.querySelector('option[value="grant"]')).not.toBeNull();
+      });
+      const select = host.querySelector<HTMLSelectElement>('select[aria-label="GitHub account for project"]')!;
+      expect(select).not.toBeNull();
+      await act(async () => { select.value = "grant"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+      const button = [...host.querySelectorAll("button")].find(button => button.textContent === "Authorize and continue")!;
+      await act(async () => button.click());
+      expect(accept).toHaveBeenCalledWith(interaction, undefined, ["grant"]);
+    } finally { options.mockRestore(); }
+  });
+
   const canonicalDraftInteraction = {
     ...pendingAskUserQuestionsInteraction,
     payload: {
@@ -293,6 +316,26 @@ describe("IssueThreadInteractionCard", () => {
     expect(label.querySelector("strong")?.textContent).toBe("Which option?");
     expect(label.querySelectorAll("li")).toHaveLength(2);
     expect(label.querySelector("div")?.closest("p")).toBeNull();
+  });
+
+  it.each([
+    { presentationVariant: "coordinator-decision", fixture: pendingAskUserQuestionsInteraction },
+    { presentationVariant: "coordinator-decision", fixture: pendingRequestCheckboxConfirmationInteraction },
+    { presentationVariant: "default", fixture: pendingAskUserQuestionsInteraction },
+  ] as const)("renders Markdown in the $presentationVariant $fixture.kind summary", ({ presentationVariant, fixture }) => {
+    const setupUrl = "https://example.com/setup?open=true";
+    const summary = `Open [the setup page](${setupUrl}).\n\n- Add the **OAuth configuration**.\n- Select \`Save\`.`;
+    const host = renderCard({
+      presentationVariant,
+      interaction: { ...fixture, summary },
+    });
+
+    const link = host.querySelector(`a[href="${setupUrl}"]`);
+    expect(link?.textContent).toBe("the setup page");
+    const note = link?.closest(".paperclip-markdown");
+    expect(note?.querySelectorAll("li")).toHaveLength(2);
+    expect(note?.querySelector("strong")?.textContent).toBe("OAuth configuration");
+    expect(note?.querySelector("code")?.textContent).toBe("Save");
   });
 
   it.each(["default", "coordinator-decision"] as const)("treats Other as a radio choice that reveals its text field (%s)", async (presentationVariant) => {
@@ -1536,6 +1579,51 @@ describe("IssueThreadInteractionCard tool-action card", () => {
     expect(manage?.getAttribute("href")).toBe(`/apps/${interaction.payload.toolAction.connectionId}/permissions`);
     expect(host.textContent).not.toContain("Retry");
     expect(host.textContent).not.toContain("Approve & run");
+  });
+
+  it("explains an unreachable external repository without offering misleading Manage GitHub access advice", () => {
+    const interaction = { ...failedToolActionInteraction,
+      payload: { ...failedToolActionInteraction.payload, toolAction: {
+        ...failedToolActionInteraction.payload.toolAction!, appDisplayName: "GitHub",
+        toolName: "mcp.github:create_issue", toolDisplayName: "Create issue",
+      } },
+      result: { ...failedToolActionInteraction.result!, toolAction: {
+        ...failedToolActionInteraction.result!.toolAction!, errorCode: "github_repo_outside_app_installations",
+        errorMessage: "failed to create issue: POST https://api.github.com/repos/external-org/public-repo/issues: 403 Resource not accessible by integration []",
+      } },
+    };
+    const host = renderCard({ interaction });
+    const alert = host.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("Repository outside GitHub App access");
+    expect(alert?.textContent).toMatch(/not installed/i);
+    expect(alert?.textContent).toMatch(/post on GitHub directly|personal access token/i);
+    expect(host.textContent).not.toContain("GitHub access needed");
+    expect(host.textContent).not.toContain("Manage GitHub access");
+    expect(host.textContent).not.toContain("Retry");
+    expect(host.textContent).not.toContain("Approve & run");
+    expect(host.textContent).toContain(interaction.result.toolAction.errorMessage);
+    expect(host.querySelector("details")?.hasAttribute("open")).toBe(false);
+  });
+
+  it("offers unsuspend guidance and Manage GitHub access when the GitHub App installation is suspended", () => {
+    const interaction = { ...failedToolActionInteraction,
+      payload: { ...failedToolActionInteraction.payload, toolAction: {
+        ...failedToolActionInteraction.payload.toolAction!, appDisplayName: "GitHub",
+        toolName: "mcp.github:create_issue", toolDisplayName: "Create issue",
+      } },
+      result: { ...failedToolActionInteraction.result!, toolAction: {
+        ...failedToolActionInteraction.result!.toolAction!, errorCode: "github_app_installation_suspended",
+        errorMessage: "failed to create issue: POST https://api.github.com/repos/suspended-org/app/issues: 403 Resource not accessible by integration []",
+      } },
+    };
+    const host = renderCard({ interaction });
+    const alert = host.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("GitHub App installation suspended");
+    expect(alert?.textContent).toMatch(/unsuspend/i);
+    const manage = Array.from(host.querySelectorAll("a")).find(link => link.textContent === "Manage GitHub access");
+    expect(manage?.getAttribute("href")).toBe(`/apps/${interaction.payload.toolAction.connectionId}/permissions`);
+    expect(host.textContent).not.toContain("Repository outside GitHub App access");
+    expect(host.querySelector("details")?.hasAttribute("open")).toBe(false);
   });
 
   it("renders the expired state without decision controls", () => {

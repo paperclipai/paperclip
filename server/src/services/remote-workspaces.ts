@@ -10,6 +10,7 @@ import path from "node:path";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { sandboxDiskFullFaultTarget } from "./sandbox-disk-full-fault.js";
+import { REUSABLE_SANDBOX_MIN_FREE_BYTES, retireFullReusableSandbox, retireLowSpaceReusableSandbox } from "./full-reusable-sandbox.js";
 import {
   companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, workspaceOperations, type Db,
 } from "@paperclipai/db";
@@ -26,13 +27,13 @@ import { logger } from "../middleware/logger.js";
 import { createGitRemoteAuthProvider } from "./git-credentials.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAccess } from "./task-workspace-access.js";
-import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, type RemoteWorkspaceWriter } from "./remote-workspace-writer-hold.js";
+import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, type RemoteWorkspaceWriter } from "./remote-workspace-writer-hold.js";
 import { persistActivity } from "./activity-log.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import {
   captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, remoteWorkspaceRepositoryPath,
   RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, remoteWorkspaceFailureCause, hasRemoteRecoveryAttachment,
-  requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, type RemoteWorkspaceRestoreStep,
+  requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, type RemoteWorkspaceRestoreStep,
   type RemoteWorkspaceSavePhaseTiming, syncRemoteWorkspaceRecoveryDirectory,
 } from "./remote-workspace-transport.js";
 import {
@@ -47,13 +48,18 @@ import { attachPreservedRemoteWorkspaceSnapshots, retainRemoteRecoveryAttachment
 import { notifyRemoteWorkspaceSnapshots } from "./remote-workspace-snapshot-retention.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { preserveRemoteWorkspacePreparationFailure } from "./native-runtime/native-workspace-finalization-state.js";
-import { proveRemoteWorkspaceUnchanged, readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
+import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
   type UnchangedBaseline } from "./remote-workspace-unchanged-proof.js";
+import {
+  isSavedWorkspaceRepository, persistRunReference, releaseUnchangedRemoteWorkspaceWriter,
+  releaseUnchangedRemoteWorkspaceWriterById, remoteWorkspaceRunReference as reference,
+} from "./remote-workspace-unchanged-release.js";
 import { wakeWorkspaceBusyWaitersInTx } from "../modules/run-dispatch/index.js";
 
 export { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority, type RemoteWorkspaceSource } from "@paperclipai/shared";
 export { remoteWorkspaceRepositoryPath } from "./remote-workspace-transport.js";
 export { clearRemoteWorkspaceLocationForReleasedLease } from "./remote-workspace-snapshot-retention.js";
+export { releaseUnchangedRemoteWorkspaceWriter, releaseUnchangedRemoteWorkspaceWriterById } from "./remote-workspace-unchanged-release.js";
 type Workspace = Pick<typeof executionWorkspaces.$inferSelect, "id" | "companyId" | "metadata" | "sourceIssueId" | "projectId" | "projectWorkspaceId">;
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -98,12 +104,16 @@ export function supportsSshRemoteWorkspace(adapterType: string, environmentDrive
   return environmentDriver === "ssh" && adapterSupportsRemoteManagedEnvironments(adapterType);
 }
 
+export function supportsRemoteWorkspaceExecution(adapterType: string, environmentDriver: string | null | undefined) {
+  return adapterType === "paperclip_runner" && environmentDriver === "sandbox"
+    || supportsSshRemoteWorkspace(adapterType, environmentDriver);
+}
+
 export function shouldUseRemoteWorkspaces(input: {
   adapterType: string; environmentDriver: string | null; experimentalEnabled: boolean; existingWorkspace?: { metadata?: Record<string, unknown> | null } | null;
 }) {
   const enrolled = readRemoteWorkspaceAuthority(input.existingWorkspace?.metadata) !== null;
-  const supported = input.adapterType === "paperclip_runner" && input.environmentDriver === "sandbox"
-    || supportsSshRemoteWorkspace(input.adapterType, input.environmentDriver);
+  const supported = supportsRemoteWorkspaceExecution(input.adapterType, input.environmentDriver);
   if (enrolled && !supported) {
     throw conflict("This workspace requires a supported remote execution environment.", { code: "remote_workspace_execution_required" });
   }
@@ -158,13 +168,6 @@ export function assertRemoteWorkspacePersistence(storage: StorageService = getSt
   return persistence;
 }
 
-function reference(workspaceId: string, authority: RemoteWorkspaceAuthority, state: "prepared" | "saved"): RemoteWorkspaceRunReference {
-  if (!authority.location) throw new Error("remote_workspace_location_missing");
-  return { schema: "paperclip.remote-workspace-run.v1", workspaceId, epoch: authority.epoch,
-    leaseId: authority.location.leaseId, providerLeaseId: authority.location.providerLeaseId,
-    remoteCwd: authority.location.remoteCwd, state, snapshotId: authority.snapshotId };
-}
-
 async function currentWorkspace(tx: Transaction, companyId: string, workspaceId: string) {
   const [workspace] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, workspaceId),
     eq(executionWorkspaces.companyId, companyId))).for("update");
@@ -192,6 +195,12 @@ async function lockWorkspaceRunParents(tx: Transaction, companyId: string, runId
   const currentIssueId = current?.nativeIssueId ?? current?.issueId ?? (typeof current?.contextIssueId === "string" ? current.contextIssueId : null);
   if (!current || currentIssueId !== issueId) throw new Error("remote_workspace_run_binding_changed");
   return issueId;
+}
+
+// An archived workspace, or one whose cleanup failed, is retired. A run never
+// writes to it again; the task continues in a new workspace instead.
+export function isRetiredExecutionWorkspaceStatus(status: string | null | undefined) {
+  return status === "archived" || status === "cleanup_failed";
 }
 
 export class RemoteWorkspaceWriterActiveError extends HttpError {
@@ -225,6 +234,13 @@ export async function reserveRemoteWorkspace(input: {
     if (input.fresh && (issue.executionWorkspaceId !== input.fresh.previousWorkspaceId
       || issue.workspaceBindingRevision !== input.fresh.expectedBindingRevision)) throw conflict("The task workspace selection changed.");
     let selected = input.fresh ? input.fresh.attemptId : input.existingWorkspaceId ?? issue.executionWorkspaceId;
+    // Without a workspace chosen by the caller, a task still bound to a retired
+    // workspace gets a new one. The retired row and its snapshot stay unchanged.
+    if (!input.fresh && !input.existingWorkspaceId && selected) {
+      const [bound] = await tx.select({ status: executionWorkspaces.status }).from(executionWorkspaces).where(and(
+        eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, selected))).for("update");
+      if (bound && isRetiredExecutionWorkspaceStatus(bound.status)) selected = null;
+    }
     let selectedSharedSource = false;
     if (!selected && input.mode === "shared_workspace" && input.projectWorkspaceId) {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`remote-shared-workspace:${input.companyId}:${input.projectWorkspaceId}`}, 0))`);
@@ -242,7 +258,7 @@ export async function reserveRemoteWorkspace(input: {
     let authority = readRemoteWorkspaceAuthority(existing?.metadata);
     if (existing && !authority) throw conflict("Import this existing workspace before enabling remote storage.", { code: "remote_workspace_migration_required" });
     if (existing && authority) {
-      if (["archived", "cleanup_failed"].includes(existing.status)) throw conflict("Workspace ownership changed.");
+      if (isRetiredExecutionWorkspaceStatus(existing.status)) throw conflict("Workspace ownership changed.", { code: "remote_workspace_retired" });
       if (existing.sourceIssueId !== input.issueId) {
         const actor = { type: "agent", source: "agent_jwt", companyId: input.companyId,
           agentId: input.agentId, runId: input.runId,
@@ -269,8 +285,12 @@ export async function reserveRemoteWorkspace(input: {
       }
       // An ended writer that provably changed nothing hands the workspace on
       // at its saved version, so this run is admitted instead of waiting.
+      // Likewise, a dirty epoch whose ended writer was already superseded by a
+      // finished successor is abandoned cleanly so the next run restores the
+      // last committed snapshot into a new root.
       if (authority.dirty && authority.writerRunId && authority.writerRunId !== input.runId) {
-        const released = await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace: existing, authority, wakeWaiters: false });
+        const released = await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace: existing, authority, wakeWaiters: false })
+          ?? await releaseSupersededRemoteWorkspaceWriter(tx, { workspace: existing, authority, callerRunId: input.runId, wakeWaiters: false });
         if (released) ({ workspace: existing, authority } = released);
       }
       const hold = await readRemoteWorkspaceWriterHold(tx as unknown as Db, { companyId: input.companyId, authority, runId: input.runId });
@@ -309,17 +329,6 @@ export async function reserveRemoteWorkspace(input: {
     if (provenProvisions.length > 0) await settleProvenProvisions(input.db, input.companyId, provenProvisions, input.runId);
     throw error;
   });
-}
-
-async function persistRunReference(tx: Transaction, companyId: string, runId: string, value: RemoteWorkspaceRunReference) {
-  const [run] = await tx.select({ profile: heartbeatRuns.runnerProfileJson, nativeIssueId: heartbeatRuns.nativeIssueId,
-    issueId: heartbeatRuns.issueId, contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'` }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).for("update");
-  if (!run) throw new Error("remote_workspace_run_missing");
-  await notifyCancelledWorkspacePreservation(tx, { companyId, runId });
-  await tx.update(heartbeatRuns).set({ runnerProfileJson: { ...run.profile, remoteWorkspace: value }, updatedAt: new Date() })
-    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-  return run.nativeIssueId ?? run.issueId ?? (typeof run.contextIssueId === "string" ? run.contextIssueId : null);
 }
 
 /** Retry acknowledged or explicitly retired exports, never active captures. */
@@ -364,23 +373,6 @@ async function cleanupSavedExports(input: { db: Db; companyId: string; workspace
       if (!cleaned) return false;
     }
   }
-}
-
-/** The caller retains execution admission and provider ownership; this owns file authority. */
-function isSavedWorkspaceRepository(workspace: Workspace, authority: RemoteWorkspaceAuthority,
-  repository: NonNullable<RemoteWorkspaceSource["repositories"]>[number]) {
-  if (authority.snapshotId === null) return false;
-  const receipt = workspace.metadata?.remoteWorkspaceSnapshotRepositories;
-  let repositories = authority.source.repositories ?? [];
-  if (receipt !== undefined) {
-    const saved = object(receipt);
-    if (saved.snapshotId !== authority.snapshotId || !Array.isArray(saved.repositories)) throw new Error("remote_workspace_snapshot_source_mismatch");
-    repositories = remoteWorkspaceSourceSchema.parse({ kind: "empty", repositories: saved.repositories }).repositories ?? [];
-  }
-  return repositories.some(saved =>
-    saved.id === repository.id && saved.relativePath === repository.relativePath && saved.repoUrl === repository.repoUrl
-    && (saved.ref ?? "HEAD") === (repository.ref ?? "HEAD") && saved.pinnedCommit === repository.pinnedCommit
-    && (saved.readOnly ?? false) === (repository.readOnly ?? false));
 }
 
 function publishedWorkspaceDirectory(workspace: Workspace & Pick<typeof executionWorkspaces.$inferSelect, "providerRef">,
@@ -448,7 +440,10 @@ export async function prepareRemoteWorkspace(input: {
   await input.assertOwned?.();
   const sameAllocation = initial.location?.providerLeaseId === input.lease.providerLeaseId
     && initial.location?.environmentId === input.lease.environmentId;
-  if (initial.location && !sameAllocation && initial.dirty) throw conflict("The prior workspace has unsaved work; recover it before replacing its allocation.");
+  if (initial.location && !sameAllocation && initial.dirty) {
+    throw conflict("The prior workspace has unsaved work; recover it before replacing its allocation.",
+      { code: "remote_workspace_prior_allocation_unsaved" });
+  }
   const migration = input.workspace.metadata?.nativeWorkspaceMigration
     ? await readNativeWorkspaceMigration(input.db, input.workspace) : null;
   if (migration && migration.remoteCwd !== target.remoteCwd) throw new Error("native_workspace_migration_target_changed");
@@ -493,8 +488,11 @@ export async function prepareRemoteWorkspace(input: {
         // saved version; a failed restore never publishes over existing files.
         // A sandbox refusal that names its reason (an occupied folder, a changed
         // owner, a rejected archive) repeats on retry, so it goes to the board.
+        // A full disk on a reused sandbox leaves reuse, so the retry gets a new sandbox.
         let retryable = false;
-        const refused = error instanceof Error && / (?:reason|archive)=[a-z_]+/.test(error.message)
+        const movedOffFullSandbox = step === "sandbox_restore" && isRemoteWorkspaceRestoreDiskFull(error)
+          && await retireFullReusableSandbox(input.db, input.lease, input.runId);
+        const refused = error instanceof Error && / (?:reason|archive)=[a-z_]+/.test(error.message) && !movedOffFullSandbox
           && !(step === "sandbox_restore" && /; remote_workspace_restore_failed: stage=restore_lock reason=restore_lock_busy$/.test(error.message));
         if (step !== "snapshot_lookup" && !refused) {
           const [latest] = await input.db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
@@ -759,57 +757,6 @@ async function settleSaveInvocation(input: { db: Db; workspace: Workspace; runId
   });
 }
 
-/**
- * Hand a workspace on at its saved version when its writer ended without
- * changing it (see proveRemoteWorkspaceUnchanged). The caller holds the
- * workspace row lock. Returns null, changing nothing, when the proof fails or
- * the writer run is locked by another transaction; its full save still applies.
- */
-export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, input: {
-  workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority;
-  callerOwnsWriter?: boolean; wakeWaiters?: boolean;
-}): Promise<{ workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority } | null> {
-  const { workspace, authority } = input;
-  const runId = authority.writerRunId;
-  if (!runId || !authority.dirty || !authority.snapshotId || !readUnchangedBaseline(workspace.metadata)) return null;
-  // Never wait on a writer run another transaction holds; that owner settles it.
-  const [writer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, workspace.companyId), eq(heartbeatRuns.id, runId))).for("update", { skipLocked: true });
-  if (!writer) return null;
-  const proof = await proveRemoteWorkspaceUnchanged(tx as unknown as Db, { workspace, authority,
-    callerOwnsWriter: input.callerOwnsWriter, isSavedRepository: repository => isSavedWorkspaceRepository(workspace, authority, repository) });
-  if (!proof.proven) {
-    logger.info({ runId, workspaceId: workspace.id, reason: proof.reason }, "Remote workspace keeps its full save");
-    return null;
-  }
-  const at = new Date();
-  const released: RemoteWorkspaceAuthority = { ...authority, dirty: false, writerRunId: null };
-  const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: released,
-    [UNCHANGED_BASELINE_KEY]: { ...proof.baseline, releasedAt: at.toISOString() } }, updatedAt: at })
-    .where(eq(executionWorkspaces.id, workspace.id)).returning();
-  await persistRunReference(tx, workspace.companyId, runId, reference(workspace.id, released, "saved"));
-  await notifyRemoteWorkspaceSnapshots(tx, `workspace:${workspace.id}`);
-  await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
-  await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionReplacement);
-  if (input.wakeWaiters !== false) await wakeWorkspaceBusyWaitersInTx(tx as unknown as Db, { companyId: workspace.companyId,
-    runId, contextSnapshot: null, scheduledRetryReason: null, now: at });
-  await persistActivity(tx as unknown as Db, { companyId: workspace.companyId, actorType: "system", actorId: "remote-workspaces",
-    action: "workspace.snapshot_skipped_unchanged", entityType: "execution_workspace", entityId: workspace.id, runId,
-    details: { snapshotId: authority.snapshotId, epoch: authority.epoch } });
-  return { workspace: saved!, authority: released };
-}
-
-/** Locks the workspace and releases `runId` as its unchanged ended writer, if provable. */
-export async function releaseUnchangedRemoteWorkspaceWriterById(tx: Transaction, input: {
-  companyId: string; workspaceId: string; runId: string;
-}) {
-  const [workspace] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, input.companyId),
-    eq(executionWorkspaces.id, input.workspaceId))).for("update");
-  const authority = readRemoteWorkspaceAuthority(workspace?.metadata);
-  if (!workspace || !authority || authority.writerRunId !== input.runId) return null;
-  return releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority });
-}
-
 export async function saveRemoteWorkspace(input: {
   db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   assertOwned: () => Promise<void>; storage?: StorageService; boundary?: string;
@@ -835,7 +782,7 @@ export async function saveRemoteWorkspace(input: {
       const replayed = baseline?.releasedAt && baseline.runId === input.runId && baseline.epoch === current.epoch
         && baseline.snapshotId === current.snapshotId && !current.dirty && current.writerRunId === null;
       const released = replayed ? { authority: current } : current.writerRunId === input.runId
-        ? await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority: current, callerOwnsWriter: true }) : null;
+        ? await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority: current, callerOwnsWriter: true, allowWithRequiredWorkspaceRecovery: true }) : null;
       if (released?.authority.snapshotId) {
         const [snapshot] = await tx.select().from(executionWorkspaceSnapshots).where(and(
           eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
@@ -1019,6 +966,15 @@ export async function saveRemoteWorkspace(input: {
         eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id)));
     });
     timing.publishMs = Math.max(0, Math.round(performance.now() - publishStarted));
+    if (boundary === "final" && captured && (captured.usedReadOnlyFallback
+      || (typeof captured.sandboxAvailableBytes === "number" && captured.sandboxAvailableBytes < REUSABLE_SANDBOX_MIN_FREE_BYTES))) {
+      await retireLowSpaceReusableSandbox(
+        input.db,
+        input.lease,
+        input.runId,
+        captured.usedReadOnlyFallback ? "sandbox_disk_full" : "sandbox_low_space",
+      );
+    }
     return { snapshotId: saved.id, generation: saved.generation, sha256: saved.sha256, savedAt: at.toISOString(),
       ...(unchanged ? { unchanged: true as const } : {}) };
   } catch (error) {

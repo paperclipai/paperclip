@@ -88,13 +88,17 @@ waiting for each network batch. At capacity it waits for space; admission beyond
 the bounded waiting allowance is rejected without poisoning accepted batches.
 Transient network, 409, 429 and server errors receive bounded retries. A 412
 or a changed head fences the stale writer; a 409 alone does not prove ownership
-loss or conditional-write support. Live log messages and progress are published
-after storage confirmation. Finalization rejects new enqueue calls and drains
-already-started bounded admissions, including calls waiting for capacity, before
-closing and hashing the stream. Logging failure reports incomplete persistence and
-leaves the final size/digest unknown rather than claiming a complete snapshot.
-The original progress projection remains coarsely throttled; concurrent batch
-completions share a single progress write.
+loss or conditional-write support. A claim can lose the head race to the writer
+it supersedes, for example a server that flushes and closes its log while it
+shuts down. That head keeps its generation and owner, so the claim claims again
+from it and keeps its bytes, within the same 60-second claim deadline. A head
+from another claim, or a deletion, still fails the claim. Live log messages and
+progress are published after storage confirmation. Finalization rejects new
+enqueue calls and drains already-started bounded admissions, including calls
+waiting for capacity, before closing and hashing the stream. Logging failure
+reports incomplete persistence and leaves the final size/digest unknown rather
+than claiming a complete snapshot. The original progress projection remains
+coarsely throttled; concurrent batch completions share a single progress write.
 
 Defaults and fixed safeguards:
 
@@ -289,6 +293,19 @@ The canonical importer retains its strict native coverage checks. Both the
 background worker and online preparation may delegate a settled native source
 with unproven coverage to the guarded read-only archive path.
 Rollbacks after enrollment require readers that support `s3_archive`.
+
+A finalized local log can grow after its size and SHA-256 were recorded, for
+example when a later attempt of the same run appended to the file. When the
+recorded size and SHA-256 match a prefix of the current file, both the online
+and offline paths archive every current byte as a read-only `s3_archive` log,
+update the run's size and SHA-256 to the archived bytes, and record the original
+prefix proof and the archived proof in a `run.historical_log_archived` activity
+entry in the same transaction. When the recorded proof matches no prefix of the
+file, the log stays on the volume and is reported as
+`legacy_recorded_log_not_a_prefix`. The longer bytes must come from the local file;
+a longer mirror copy stays blocked as `mirror_completeness_unproven`. While the
+run still has a pending or leased attempt, the log stays blocked as
+`legacy_writer_retry_pending`, and the publication rechecks this condition.
 
 An interrupted trace import keeps an `s3-import-v1:` reference: reads still use
 the original local sidecars, while deletion and expiry retain responsibility for

@@ -1,5 +1,5 @@
 import { photonAnswersMatch } from "../photon/interactions.js";
-import { and, or, eq, lte, inArray, notExists, sql } from "drizzle-orm";
+import { and, or, eq, lte, inArray, not, notExists, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -249,8 +249,8 @@ async function resolveQuestionResponseChain(
   const [run] = await (lockMode === "read"
     ? runQuery
     : lockMode === "nonblocking"
-      ? runQuery.for("update", { noWait: true })
-      : runQuery.for("update"));
+      ? runQuery.for("share", { noWait: true })
+      : runQuery.for("share"));
   if (!run?.wakeupRequestId) return null;
   const admitted = record(run.contextSnapshot);
   for (const key of [...EXTERNAL_CHAT_ANSWER_ADMISSION_KEYS, "wakeReason"]) {
@@ -318,8 +318,8 @@ async function resolveQuestionResponseChain(
   const rows = await (lockMode === "read"
     ? query
     : lockMode === "nonblocking"
-      ? query.for("update", { noWait: true })
-      : query.for("update"));
+      ? query.for("share", { noWait: true })
+      : query.for("share"));
   if (rows.length !== 1) return null;
   const { interaction, delivery, source, wake } = rows[0]!;
   if (
@@ -714,6 +714,10 @@ async function resolveQuestionResponseChain(
                   "question_answer",
                   "question_form_submit",
                 ]),
+                not(and(
+                  eq(chatActions.status, "expired"),
+                  sql`${chatActions.result}->>'code' = 'interaction_resolved_elsewhere'`,
+                )!),
               ),
             ),
         ),
@@ -737,11 +741,11 @@ async function resolveQuestionResponseChain(
     const key = `chat-identity:${binding.companyId}:${expectedPrincipalId}`;
     if (lockMode === "blocking") {
       await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`,
+        sql`select pg_advisory_xact_lock_shared(hashtextextended(${key}, 0))`,
       );
     } else {
       const [lock] = await tx.execute(
-        sql`select pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) as acquired`,
+        sql`select pg_try_advisory_xact_lock_shared(hashtextextended(${key}, 0)) as acquired`,
       );
       if (!lock?.acquired)
         throw Object.assign(
@@ -753,8 +757,8 @@ async function resolveQuestionResponseChain(
   const actions = await (lockMode === "read"
     ? evidenceQuery
     : lockMode === "nonblocking"
-      ? evidenceQuery.for("update", { noWait: true })
-      : evidenceQuery.for("update"));
+      ? evidenceQuery.for("share", { noWait: true })
+      : evidenceQuery.for("share"));
   // One exact provider response, never whichever responder happened to be last.
   if (
     actions.length !== 1 ||
@@ -784,18 +788,47 @@ async function resolveQuestionResponseChain(
     return null;
   const boardRuntime = record(record(inbound.normalizedEvent).runtimeContext);
   const boardGeneration = record(endpoint.setup).runtimeGeneration;
+  const undelivered = !action && publication.state === "cancelled" && publication.publishedAt === null && publication.providerMessageId === null;
   if (!action) {
     const card = record(record(publication.payload).card);
     const links = Array.isArray(card.actions) ? card.actions.map(record) : [];
+    const supersededActionIds = new Set(
+      provider === "slack" && links.some((link) => link.type === "callback")
+        ? (
+            await tx
+              .select({ providerActionId: chatActions.providerActionId })
+              .from(chatActions)
+              .where(
+                and(
+                  eq(chatActions.companyId, binding.companyId),
+                  eq(chatActions.endpointId, endpoint.id),
+                  eq(chatActions.conversationId, conversation.id),
+                  inArray(chatActions.kind, ["question_answer", "question_form_open"]),
+                  eq(chatActions.status, "expired"),
+                  sql`${chatActions.result}->>'code' = 'interaction_resolved_elsewhere'`,
+                  sql`${chatActions.payload}->>'interactionId' = ${interaction.id}`,
+                  sql`${chatActions.payload}->>'publicationId' = ${publication.id}::text`,
+                ),
+              )
+          ).map((row) => row.providerActionId)
+        : [],
+    );
     if (
       !boardAnswer ||
       interaction.resolvedByRunId !== null ||
       publication.payload.progressState !== "waiting_for_input" ||
       card.kind !== "question" ||
       (card.actions !== undefined && !Array.isArray(card.actions)) ||
-      links.some((link) => link.type !== "link") ||
-      !publication.publishedAt ||
-      publication.publishedAt > interaction.resolvedAt ||
+      links.some(
+        (link) =>
+          link.type !== "link" &&
+          !(
+            link.type === "callback" &&
+            typeof link.actionId === "string" &&
+            supersededActionIds.has(link.actionId)
+          ),
+      ) ||
+      (!undelivered && (!publication.publishedAt || publication.publishedAt > interaction.resolvedAt)) ||
       (provider === "github" && (
         typeof boardGeneration !== "number" ||
         !Number.isSafeInteger(boardGeneration) ||
@@ -855,8 +888,7 @@ async function resolveQuestionResponseChain(
     endpoint.assignedAgentId !== binding.agentId ||
     (endpoint.status !== "active" &&
       !(provider === "imessage-photon" && endpoint.status === "verifying" && record(endpoint.setup).step === "test")) ||
-    publication.state !== "published" ||
-    !publication.providerMessageId ||
+    (!undelivered && (publication.state !== "published" || !publication.providerMessageId)) ||
     publication.issueId !== binding.issueId ||
     record(publication.payload).interactionId !== interaction.id ||
     identity.status !== "linked" ||
