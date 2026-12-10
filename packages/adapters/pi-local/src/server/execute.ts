@@ -339,6 +339,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const preparedRuntimeConfig = await preparePiRuntimeConfig({
     env,
     mcpServers: ctx.runtimeMcp?.getServers() ?? [],
+    remote: executionTargetIsRemote,
   });
   Object.assign(env, preparedRuntimeConfig.env);
   const localAgentConfigDir = preparedRuntimeConfig.agentConfigDir ?? "";

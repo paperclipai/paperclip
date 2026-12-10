@@ -339,6 +339,31 @@ describe("preparePiRuntimeConfig", () => {
     await prepared.cleanup();
   });
 
+  it("does not stage host models.json for remote runs so host API keys never reach the sandbox", async () => {
+    const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-compat-source-"));
+    cleanupPaths.add(sourceDir);
+    await fs.writeFile(
+      path.join(sourceDir, "models.json"),
+      `${JSON.stringify({ providers: { tensorix: { baseUrl: "http://gw.example/anthropic", apiKey: "sk-host" } } }, null, 2)}\n`,
+      "utf8",
+    );
+
+    const prepared = await preparePiRuntimeConfig({
+      env: { PI_CODING_AGENT_DIR: sourceDir },
+      remote: true,
+      mcpServers: [
+        { name: "Native Growth d7f32a99", url: "https://paperclip.example/mcp/gateways/gw-2", token: "t2", connectionId: "conn-2" },
+      ],
+    });
+    const dir = prepared.env.PI_CODING_AGENT_DIR as string;
+    cleanupPaths.add(dir);
+    expect(dir).not.toBe(sourceDir);
+    await expect(fs.access(path.join(dir, "models.json"))).rejects.toThrow();
+    await expect(fs.access(path.join(dir, "mcp.json"))).resolves.toBeUndefined();
+    expect(prepared.notes.join(" ")).toContain("host models.json was not carried");
+    await prepared.cleanup();
+  });
+
   it("keeps provider override semantics: an explicit PAPERCLIP_PI_PROVIDERS replaces an existing models.json", async () => {
     const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-compat-source-"));
     cleanupPaths.add(sourceDir);

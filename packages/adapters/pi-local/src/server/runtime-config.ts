@@ -148,6 +148,7 @@ export async function preparePiRuntimeConfig(input: {
   env: Record<string, string>;
   /** Run-scoped runtime MCP servers to mount as pi HTTP MCP entries. */
   mcpServers?: readonly AdapterRuntimeMcpServer[];
+  remote?: boolean;
 }): Promise<PreparedPiRuntimeConfig> {
   const resolveEnv = (name: string): string | undefined => input.env[name] ?? process.env[name];
   const { providers, warning } = parseProviderConfig(
@@ -180,16 +181,21 @@ export async function preparePiRuntimeConfig(input: {
     }
     }
   }
+  const notes: string[] = [];
   const agentConfigDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-pi-agent-config-"));
   try {
     if (!providers && hasRuntimeMcp) {
-      const sourceAgentDir = input.env.PI_CODING_AGENT_DIR
-        ?? process.env.PI_CODING_AGENT_DIR
-        ?? path.join(os.homedir(), ".pi", "agent");
-      const sourceModelsJson = path.join(sourceAgentDir, "models.json");
-      const sourceIsFile = await fs.stat(sourceModelsJson).then((stats) => stats.isFile()).catch(() => false);
-      if (sourceIsFile) {
-        await fs.copyFile(sourceModelsJson, path.join(agentConfigDir, "models.json"));
+      if (input.remote) {
+        notes.push("Remote execution target: host models.json was not carried into the staged agent config dir; set PAPERCLIP_PI_PROVIDERS to provide models for remote runs.");
+      } else {
+        const sourceAgentDir = input.env.PI_CODING_AGENT_DIR
+          ?? process.env.PI_CODING_AGENT_DIR
+          ?? path.join(os.homedir(), ".pi", "agent");
+        const sourceModelsJson = path.join(sourceAgentDir, "models.json");
+        const sourceIsFile = await fs.stat(sourceModelsJson).then((stats) => stats.isFile()).catch(() => false);
+        if (sourceIsFile) {
+          await fs.copyFile(sourceModelsJson, path.join(agentConfigDir, "models.json"));
+        }
       }
     }
     if (providers) {
@@ -220,6 +226,7 @@ export async function preparePiRuntimeConfig(input: {
       PI_CODING_AGENT_DIR: agentConfigDir,
     },
     notes: [
+      ...notes,
       ...(warning ? [warning] : []),
       ...(providers
         ? [`Injected ${Object.keys(providers).length} custom Pi provider(s) from PAPERCLIP_PI_PROVIDERS into a managed models.json: ${Object.keys(providers).join(", ")}.`]
