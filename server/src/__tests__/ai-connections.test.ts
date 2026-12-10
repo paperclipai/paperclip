@@ -1786,8 +1786,8 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
   });
 
   it("leaves archived connections out of the selectable list", async () => {
-    const base = { provider: "openai", method: "api_key", ownership: "personal", allAgents: true, agentIds: [] } as const;
-    const routing = (host: string) => ({ kind: "gateway", protocol: "chat", auth: "bearer", baseUrl: `https://${host}.example/v1`, models: [{ id: "m" }] }) as const;
+    const base = { provider: "openai" as const, method: "api_key" as const, ownership: "personal" as const, allAgents: true, agentIds: [] };
+    const routing = (host: string) => ({ kind: "gateway" as const, protocol: "chat" as const, auth: "bearer" as const, baseUrl: `https://${host}.example/v1`, models: [{ id: "m" }] });
     await service.save(companyId, "alice", { ...base, name: "Archived list kept", routing: routing("list-kept") }, "kept-credential");
     const removed = await service.save(companyId, "alice", { ...base, name: "Archived list removed", routing: routing("list-removed") }, "removed-credential");
     await db.update(toolConnections).set({ status: "archived", enabled: false }).where(eq(toolConnections.id, removed.connectionId));
