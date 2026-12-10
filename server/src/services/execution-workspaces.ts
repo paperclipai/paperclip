@@ -1646,7 +1646,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     const trust = resolveCoreTrustPreset({ companyId: input.companyId, agent,
       project: organization, workspaceSourceProject: { companyId: input.companyId, executionWorkspacePolicy: input.executionWorkspacePolicy },
       issue: { companyId: input.companyId, executionPolicy: task ? task.executionPolicy : input.executionPolicy } });
-    if (trust.kind === "denied") throw forbidden(trust.detail);
+    if (trust.kind === "denied") throw forbidden(trust.detail, { code: trust.reason });
     const resolvedMode = resolveExecutionWorkspaceMode({ projectPolicy, issueSettings, legacyUseProjectWorkspace: overrides?.useProjectWorkspace ?? null });
     const mode = trust.kind === "low_trust_review" && resolvedMode === "shared_workspace" ? "isolated_workspace" : resolvedMode;
     const config = buildExecutionWorkspaceAdapterConfig({ agentConfig: parseObject(agent?.adapterConfig), projectPolicy, issueSettings, mode,
@@ -4983,7 +4983,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           }
           const trust = resolveCoreTrustPreset({ companyId: row.companyId, agent: assignee, issue: boundTask,
             project: organization, workspaceSourceProject: sourceProject });
-          if (trust.kind === "denied") throw forbidden(trust.detail);
+          if (trust.kind === "denied") throw forbidden(trust.detail, { code: trust.reason });
           const copyOnlyProvisioning = await workspaceRequiresCopyOnlyProvisioning(tx, {
             companyId: row.companyId, task: boundTask, sourceProjectId: row.projectId,
             sourceWorkspaceId: row.projectWorkspaceId, boundWorkspace: row,

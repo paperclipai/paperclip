@@ -30,7 +30,7 @@
     "packages/plugins/sdk/src/ui/index.ts": "f7d1cee64a8f0c924bd10a1bd20745a52fe2060e",
     "packages/plugins/sdk/src/ui/runtime.ts": "998428e9701eba3b762d3417236d32c2d0d5763d",
     "packages/plugins/sdk/src/ui/types.ts": "5a5644acf6554d2e5e1d000bfd03b97d57001eb2",
-    "packages/plugins/sdk/src/worker-rpc-host.ts": "2cda1ac290a942f4d17655b8daf27f4dbf329883",
+    "packages/plugins/sdk/src/worker-rpc-host.ts": "bb7008c1f135bed9b76c12581fbd76643e5cf6fa",
     "packages/plugins/sdk/src/workspace-operation-error.ts": "6bee7252ff52d755e0207c72219c1964bbc63796",
     "packages/plugins/sdk/src/workspace-provider.ts": "38e945b807f22150710c11b136af0a28aab2cb7c",
     "packages/plugins/sdk/tsconfig.json": "d62ebdff94bc4b75dabf1fcad187e1e7a90fc794",
