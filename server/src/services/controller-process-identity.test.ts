@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { currentControllerBootId, processExists, processStartsDefinitelyDiffer, serverDatabaseClientOptions } from "./controller-process-identity.js";
+import { currentControllerBootId, legacyMacProcessSpaceNames, processExists, processStartsDefinitelyDiffer, serverDatabaseClientOptions } from "./controller-process-identity.js";
 import { isPidAlive, isProcessGroupAlive } from "./local-service-supervisor.js";
 import { readProcessStartedAt } from "./hot-restart.js";
 import { recoveryProcessMayBeAlive } from "./native-runtime/native-session-executor.js";
@@ -15,6 +15,22 @@ describe("server database client options", () => {
 
   it("keeps an operator's DATABASE_APPLICATION_NAME", () => {
     expect(serverDatabaseClientOptions({ DATABASE_APPLICATION_NAME: "paperclip-web" }).applicationName).toBe("paperclip-web");
+  });
+});
+
+describe("legacy macOS PID-space names", () => {
+  it("reproduces the earlier scheme for this boot, one rounding bucket either side", () => {
+    const bootTimeMs = 1_796_086_915_979; // bucket 2993478
+    expect(legacyMacProcessSpaceNames(bootTimeMs, "host-a")).toEqual([
+      "1477984c5f68f0e266358f4705d22a4e",
+      "ede5c945e2bfbcd3c6fca13d5432b8fa",
+      "fbb262b3e96ea9ebec974f4711c3b3fb",
+    ]);
+  });
+
+  it("names nothing without a hostname or a boot time", () => {
+    expect(legacyMacProcessSpaceNames(1_796_086_915_979, "")).toEqual([]);
+    expect(legacyMacProcessSpaceNames(Number.NaN, "host-a")).toEqual([]);
   });
 });
 

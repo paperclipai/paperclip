@@ -84,6 +84,30 @@ describe("proveOwnerGone: local owners", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
+  it("judges a row saved under this boot's earlier space name locally, on single-host servers only", async () => {
+    const renamed = stamp({ host: null, processSpace: "space-a-old-name" });
+    const legacyProcessSpaces = ["space-a-old-name"];
+    expect(await proveOwnerGone(renamed, probe({ legacyProcessSpaces })))
+      .toEqual({ verdict: "gone", reason: "pid_dead", legacyHostFallback: true });
+    expect(await proveOwnerGone(renamed, probe({ legacyProcessSpaces, alive: [4242], starts: { 4242: at(0) } })))
+      .toEqual({ verdict: "alive", reason: "pid_alive" });
+    expect(await proveOwnerGone(renamed, probe({ legacyProcessSpaces, alive: [4242], starts: { 4242: at(60_000) } })))
+      .toEqual({ verdict: "gone", reason: "pid_reused", legacyHostFallback: true });
+    expect(await proveOwnerGone(stamp({ host: "host-b", processSpace: "space-a-old-name" }), probe({ legacyProcessSpaces })))
+      .toEqual({ verdict: "unprovable", reason: "different_host" });
+    expect(await proveOwnerGone(stamp({ host: null, processSpace: "space-b-old-name" }), probe({ legacyProcessSpaces })))
+      .toEqual({ verdict: "unprovable", reason: "different_process_space" });
+    const pidExists = vi.fn(() => false);
+    expect(await proveOwnerGone(stamp({ host: null, processSpace: "space-a-old-name", requireRecordedProcessSpace: true }),
+      probe({ legacyProcessSpaces, pidExists }))).toEqual({ verdict: "unprovable", reason: "different_process_space" });
+    expect(pidExists).not.toHaveBeenCalled();
+    vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true");
+    try {
+      expect(await proveOwnerGone(renamed, probe({ legacyProcessSpaces })))
+        .toEqual({ verdict: "unprovable", reason: "different_process_space" });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("accepts a board attestation that this exact recorded owner stopped", async () => {
     expect(await proveOwnerGone(stamp({ processSpace: "operator_attested" }), probe({ alive: [4242], starts: { 4242: at(0) } })))
       .toEqual({ verdict: "gone", reason: "operator_attested" });
