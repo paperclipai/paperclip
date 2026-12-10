@@ -52,8 +52,14 @@ async function waitFor<T>(read: () => T | null | undefined, label: string): Prom
 }
 
 function button(label: string) {
-  return [...document.querySelectorAll("button")]
-    .find((candidate) => (candidate.getAttribute("aria-label") ?? candidate.textContent?.trim()) === label);
+  const expected = label.replace(/\s+/g, "");
+  return [...document.querySelectorAll("button")].find((candidate) => {
+    const accessibleName = candidate.getAttribute("aria-label");
+    const visibleText = candidate.textContent;
+    return [accessibleName, visibleText].some(
+      (value) => value?.replace(/\s+/g, "").trim() === expected,
+    );
+  });
 }
 
 function OpenOnConnectStep() {
