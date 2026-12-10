@@ -467,7 +467,7 @@
     "packages/shared/src/types/folder.ts": "451856a6720f91525b846d91ec25f7eff110dba5",
     "packages/shared/src/types/github-app-setup.ts": "8235e3eec2d2c88e4f113f0a487aae786937620b",
     "packages/shared/src/types/goal.ts": "29100192bcc3e0c4c4904e59b5d84874952e67a2",
-    "packages/shared/src/types/heartbeat.ts": "68fed072e37ad155b22e3ddf03b6af60411aba24",
+    "packages/shared/src/types/heartbeat.ts": "f7f24c1fdf487c5c40996398915ad773f5cf359c",
     "packages/shared/src/types/inbox-agent-policy.ts": "cb9d41d9681e80b834889268ad96015a39df92f6",
     "packages/shared/src/types/inbox-dismissal.ts": "58fb7013847396ac9971eb5799dd0bf0486e0371",
     "packages/shared/src/types/inbox-mine.ts": "990588299c5c493cb6ab85d878949472c26bb4f4",
