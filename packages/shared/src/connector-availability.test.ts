@@ -40,6 +40,13 @@ describe("connector availability", () => {
       expect(getConnectableAppDefinition(slug)?.experimentalFeatureKey).toBeUndefined();
     }
   });
+
+  it("gates Dreamdata by default while Dreamdata OAuth client allowlist approval is pending", () => {
+    const dreamdata = getConnectableAppDefinition("dreamdata")!;
+    expect(dreamdata.experimentalFeatureKey).toBe("enableDreamdataConnector");
+    expect(isConnectorFeatureEnabled(dreamdata, instanceExperimentalSettingsSchema.parse({}))).toBe(false);
+    expect(isConnectorFeatureEnabled(dreamdata, { enableDreamdataConnector: true })).toBe(true);
+  });
 });
 
 describe("Slack tool connection guidance", () => {

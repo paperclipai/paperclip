@@ -3241,7 +3241,7 @@
       ],
       "reviewedAt": "2026-12-10",
       "liveProof": "not-run",
-      "evidenceLimit": "Added on 2026-12-10 with companion Paperclip Cloud broker profile dreamdata.mcp (fixed callbacks https://my-staging.paperclip.app/v1/connector/oauth/dreamdata/callback and https://my.paperclip.app/v1/connector/oauth/dreamdata/callback) so hosted deployments satisfy Dreamdata's OAuth client allowlist. Public MCP 401 WWW-Authenticate, RFC 9728 protected-resource metadata, and RFC 8414 authorization-server metadata verified live on 2026-12-10; managed method remains withheld by appWithPaperclipCloudConnectorAvailability until Dreamdata allowlists the Cloud callbacks (via mcp-feedback@dreamdata.io) and Paperclip Cloud enables dreamdata.mcp. Account-bound live OAuth, catalog discovery, read/save, refresh, and revocation proof pending allowlist approval."
+      "evidenceLimit": "Added on 2026-12-10 behind the default-off experimentalFeatureKey enableDreamdataConnector with companion Paperclip Cloud broker profile dreamdata.mcp (fixed callbacks https://my-staging.paperclip.app/v1/connector/oauth/dreamdata/callback and https://my.paperclip.app/v1/connector/oauth/dreamdata/callback) so hosted deployments satisfy Dreamdata's OAuth client allowlist. Public MCP 401 WWW-Authenticate, RFC 9728 protected-resource metadata, and RFC 8414 authorization-server metadata verified live on 2026-12-10; managed method also remains withheld by appWithPaperclipCloudConnectorAvailability until Dreamdata allowlists the Cloud callbacks (via mcp-feedback@dreamdata.io) and Paperclip Cloud enables dreamdata.mcp. Account-bound live OAuth, catalog discovery, read/save, refresh, and revocation proof pending allowlist approval."
     },
     {
       "app": "dreamdata",

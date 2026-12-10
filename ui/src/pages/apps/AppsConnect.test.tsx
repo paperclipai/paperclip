@@ -5,6 +5,7 @@ import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toolsApi } from "@/api/tools";
+import { instanceSettingsApi } from "@/api/instanceSettings";
 import { AppsConnect } from "./AppsConnect";
 
 const mocks = vi.hoisted(() => ({
@@ -106,6 +107,7 @@ let root: Root;
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({} as never);
   mocks.params = {};
   mocks.searchParams = new URLSearchParams();
   host = document.createElement("div");
@@ -324,6 +326,9 @@ describe("AppsConnect Antigravity routing and branding", () => {
   });
 
   it("defaults to managed Dreamdata sign-in when dreamdata.mcp is advertised and omits the agent instructions editor", async () => {
+    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
+      enableDreamdataConnector: true,
+    } as never);
     const baseDreamdata = getConnectableAppDefinition("dreamdata")!;
     const dreamdataWithManaged = {
       ...baseDreamdata,
@@ -351,6 +356,9 @@ describe("AppsConnect Antigravity routing and branding", () => {
   });
 
   it("offers Use your own OAuth app when managed dreamdata.mcp is unavailable and can switch to local DCR OAuth", async () => {
+    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
+      enableDreamdataConnector: true,
+    } as never);
     const baseDreamdata = getConnectableAppDefinition("dreamdata")!;
     const dreamdataWithoutManaged = {
       ...baseDreamdata,
@@ -391,6 +399,9 @@ describe("AppsConnect Antigravity routing and branding", () => {
   });
 
   it("reaches Dreamdata local DCR OAuth directly via ?method=mcp-oauth when managed dreamdata.mcp is withheld", async () => {
+    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
+      enableDreamdataConnector: true,
+    } as never);
     const baseDreamdata = getConnectableAppDefinition("dreamdata")!;
     const dreamdataWithoutManaged = {
       ...baseDreamdata,

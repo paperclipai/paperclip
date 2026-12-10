@@ -4,6 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { connectorToolPolicy } from "../services/connectors/tool-policy.js";
 import { DAYTONA_API_URL, DAYTONA_METHOD } from "../services/daytona.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { classifyRisk, toolAccessService, type McpToolDescriptor } from "../services/tool-access.js";
 import { RAILWAY_MCP_URL } from "../services/railway.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -524,6 +525,19 @@ const support = await getEmbeddedPostgresTestSupport();
       paperclipCloudConnector: cloudConnector as never,
     });
     const actor = { actorType: "user" as const, actorId: "dreamdata-operator" };
+    await expect(
+      service.connectGalleryApp(
+        company!.id,
+        {
+          galleryKey: "dreamdata",
+          connectionMethodKey: "managed",
+          grantKind: "user",
+        },
+        actor,
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await instanceSettingsService(db).updateExperimental({ enableDreamdataConnector: true });
     const connected = await service.connectGalleryApp(
       company!.id,
       {

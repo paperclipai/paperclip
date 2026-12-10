@@ -1,5 +1,6 @@
 {
   "schemaVersion": 1,
+  "experimentalFeatureKey": "enableDreamdataConnector",
   "slug": "dreamdata",
   "name": "Dreamdata",
   "description": "Run and build Analytics Hub reports, query and save B2B audiences, inspect multi-touch company journeys, and create dashboards in Dreamdata.",
@@ -111,7 +112,6 @@
       "defaults": {
         "serverUrl": "https://mcp.dreamdata.io/mcp",
         "discoveryUrl": "https://mcp.dreamdata.io/.well-known/oauth-protected-resource/mcp",
-        "authorizationEndpoint": "https://authenticate.dreamdata.io/oauth/2.1/authorize",
         "tokenEndpoint": "https://authenticate.dreamdata.io/oauth/2.1/token",
         "scopesHint": [
           "read",

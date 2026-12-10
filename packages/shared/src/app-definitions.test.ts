@@ -2026,6 +2026,7 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     const dreamdata = getConnectableAppDefinition("dreamdata");
     expect(dreamdata).toBeDefined();
     expect(dreamdata!.name).toBe("Dreamdata");
+    expect(dreamdata!.experimentalFeatureKey).toBe("enableDreamdataConnector");
     expect(dreamdata!.branding).toEqual({
       logoUrl: "/brands/apps/dreamdata.png",
     });
@@ -2113,7 +2114,6 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       defaults: {
         serverUrl: "https://mcp.dreamdata.io/mcp",
         discoveryUrl: "https://mcp.dreamdata.io/.well-known/oauth-protected-resource/mcp",
-        authorizationEndpoint: "https://authenticate.dreamdata.io/oauth/2.1/authorize",
         tokenEndpoint: "https://authenticate.dreamdata.io/oauth/2.1/token",
         scopesHint: ["read", "reports:write", "audiences:write", "dashboards:write"],
       },
