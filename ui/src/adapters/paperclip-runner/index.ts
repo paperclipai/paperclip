@@ -585,8 +585,8 @@ function parseQuestionSet(value: unknown): PaperclipQuestionSet | null {
       required: question.required === true,
       answerMode,
       ...(answerMode !== "text" ? { options } : {}),
-      ...(customAnswer.enabled === true ? { customAnswer: {
-        enabled: true as const,
+      ...(typeof customAnswer.enabled === "boolean" ? { customAnswer: {
+        enabled: customAnswer.enabled,
         ...(nullableText(customAnswer.label) ? { label: text(customAnswer.label).slice(0, 1_000) } : {}),
         ...(nullableText(customAnswer.placeholder) ? { placeholder: text(customAnswer.placeholder).slice(0, 1_000) } : {}),
       } } : {}),

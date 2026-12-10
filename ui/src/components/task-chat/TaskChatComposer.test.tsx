@@ -155,6 +155,7 @@ vi.mock("@mdxeditor/editor", async () => {
     realmPlugin: (plugin: unknown) => () => plugin,
     tablePlugin: () => ({}),
     thematicBreakPlugin: () => ({}),
+    toolbarPlugin: () => ({}),
   };
 });
 

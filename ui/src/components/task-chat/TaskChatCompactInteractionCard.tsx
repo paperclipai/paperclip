@@ -29,10 +29,6 @@ import {
   Zap,
 } from "lucide-react";
 import type { IssueDocument } from "@paperclipai/shared";
-import type {
-  PaperclipQuestionResponse,
-  PaperclipQuestionSet,
-} from "@paperclipai/adapter-utils";
 import { InteractionPreparationNotice } from "@/components/InteractionPreparationNotice";
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
 import { ToolActionAuditHashCopy } from "@/components/ToolActionAuditHashCopy";
@@ -73,6 +69,9 @@ import {
 import { claimReviseDraftWork, clearReviseDraft, getReviseDraft, releaseReviseDraftWork, reviseDraftKey, updateReviseDraft, useReviseDraft } from "@/lib/revise-draft-store";
 import { cn } from "@/lib/utils";
 import { isOnboardingWelcomeChoice } from "@/lib/onboarding-chat";
+import { questionResponseForInteraction, questionSetForInteraction } from "@/lib/question-card";
+import { QuestionAnswerValue } from "./QuestionAnswerValue";
+import { hasTextConstraints } from "@/lib/question-card";
 import { QuestionForm } from "./QuestionForm";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskCommitment } from "@/components/coordinator/CoordinatorTaskCommitment";
@@ -460,9 +459,6 @@ function ReceiptDisclosure({
               question.options?.find((option) => option.id === optionId)
                 ?.label ?? optionId,
           );
-          const values = [...selected, answer?.text, answer?.customText].filter(
-            (value): value is string => Boolean(value),
-          );
           return (
             <div key={question.id}>
               {question.header ? (
@@ -476,9 +472,10 @@ function ReceiptDisclosure({
                   {question.helpText}
                 </p>
               ) : null}
-              <p className="mt-1 text-sm font-medium text-foreground">
-                Answer: {values.length > 0 ? values.join(", ") : "No answer"}
-              </p>
+              <div className="mt-1 text-sm text-foreground">
+                <span className="font-medium">Answer: </span>
+                <QuestionAnswerValue choices={selected} written={answer?.text ?? answer?.customText} plain={hasTextConstraints(question)} />
+              </div>
             </div>
           );
         })}
@@ -738,78 +735,6 @@ function ReceiptDisclosure({
   );
 }
 
-function questionSetForInteraction(
-  interaction: AskUserQuestionsInteraction,
-): PaperclipQuestionSet {
-  if (interaction.payload.questionSet) return interaction.payload.questionSet;
-  return {
-    schema: "paperclip.question_set.v1",
-    ...(interaction.title ? { title: interaction.title } : {}),
-    ...(interaction.payload.submitLabel
-      ? { submitLabel: interaction.payload.submitLabel }
-      : {}),
-    questions: interaction.payload.questions.map((question) => {
-      const freeText = question.options.find(
-        (option) => option.freeText === true,
-      );
-      return {
-        id: question.id,
-        prompt: question.prompt,
-        ...(question.helpText ? { helpText: question.helpText } : {}),
-        required: question.required === true,
-        answerMode:
-          question.selectionMode === "multi"
-            ? ("multi_select" as const)
-            : ("single_select" as const),
-        options: question.options
-          .filter((option) => option.freeText !== true)
-          .map((option) => ({
-            id: option.id,
-            label: option.label,
-            ...(option.description ? { description: option.description } : {}),
-          })),
-        ...(freeText
-          ? {
-              customAnswer: {
-                enabled: true as const,
-                label: freeText.label,
-                ...(freeText.description
-                  ? { placeholder: freeText.description }
-                  : {}),
-              },
-            }
-          : {}),
-      };
-    }),
-  };
-}
-
-function questionResponseForInteraction(
-  interaction: AskUserQuestionsInteraction,
-  questionSet: PaperclipQuestionSet,
-): PaperclipQuestionResponse | null {
-  if (!interaction.result?.answers) return null;
-  return {
-    schema: "paperclip.question_response.v1",
-    answers: Object.fromEntries(
-      interaction.result.answers.map((answer) => {
-        const question = questionSet.questions.find(
-          (candidate) => candidate.id === answer.questionId,
-        );
-        return [
-          answer.questionId,
-          question?.answerMode === "text"
-            ? { ...(answer.otherText ? { text: answer.otherText } : {}) }
-            : {
-                selectedOptionIds: answer.optionIds,
-                ...(answer.otherText ? { customText: answer.otherText } : {}),
-              },
-        ];
-      }),
-    ),
-  };
-}
-
 function AskUserQuestionsCard({
   interaction,
   onSubmitInteractionAnswers,
@@ -833,14 +758,7 @@ function AskUserQuestionsCard({
     ? startingPoint?.options?.find(option => option.id === "do_task")
     : undefined;
   const inlineTask = startingPoint && taskOption && taskDescription?.id === "task_description";
-  const formSet = inlineTask ? {
-    ...questionSet,
-    questions: [{
-      ...startingPoint,
-      options: startingPoint.options?.filter(option => option.id !== taskOption.id),
-      customAnswer: { enabled: true as const, label: taskOption.label, placeholder: taskDescription.prompt },
-    }],
-  } : questionSet;
+  const formSet = inlineTask ? { ...questionSet, questions: [startingPoint] } : questionSet;
   const initialResponse = questionResponseForInteraction(
     interaction,
     questionSet,
@@ -850,7 +768,8 @@ function AskUserQuestionsCard({
       id={interaction.id}
       questionSet={formSet}
       initialResponse={initialResponse}
-      implicitCustomAnswer={interaction.payload.questionSet === undefined}
+      implicitCustomAnswer={Boolean(inlineTask)}
+      inlineTextOption={inlineTask ? { questionId: startingPoint.id, optionId: taskOption.id, followUp: taskDescription } : undefined}
       draftKey={draftKey}
       disabled={!onSubmitInteractionAnswers}
       imageUploadHandler={onUploadImage}
@@ -863,10 +782,10 @@ function AskUserQuestionsCard({
               question.answerMode === "text"
                 ? (interaction.payload.questionSet ? answer?.text : answer?.text?.trim())
                 : answer?.customText?.trim();
-            if (inlineTask && otherText) {
+            if (inlineTask && answer?.selectedOptionIds?.includes(taskOption.id)) {
               return [
                 { questionId: question.id, optionIds: [taskOption.id] },
-                { questionId: taskDescription.id, optionIds: [], otherText },
+                { questionId: taskDescription.id, optionIds: [], otherText: response.answers[taskDescription.id]?.text?.trim() },
               ];
             }
             return {
@@ -882,7 +801,7 @@ function AskUserQuestionsCard({
         try {
           await onSubmitInteractionAnswers?.(interaction, answers);
         } catch (error) {
-          throw new Error(errorMessage(error));
+          throw new Error(errorMessage(error), { cause: error });
         }
       }}
       onCancel={

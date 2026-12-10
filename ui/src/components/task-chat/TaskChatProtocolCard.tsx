@@ -49,7 +49,8 @@ import type {
   TaskChatWorkspaceChangeItem,
   TaskChatWorkspaceFileItem,
 } from "./task-chat-model";
-import { QuestionForm, QuestionResponseSummary } from "./QuestionForm";
+import { QuestionForm } from "./QuestionForm";
+import { QuestionResponseSummary } from "./QuestionAnswerValue";
 import { TaskChatComposerTakeoverHeader, TaskChatRequestHistoryContext } from "./TaskChatComposerTakeoverContext";
 import { RichWorkProductCard } from "./RichWorkProductCard";
 import { planPreviewContent, TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
@@ -792,6 +793,7 @@ function RuntimeRequestCard({
       if (draftKey) clearDraft(draftKey);
     } catch (cause) {
       setSubmitting(false);
+      if ("response" in decision && decision.response) throw cause;
       setError(
         cause instanceof Error
           ? cause.message

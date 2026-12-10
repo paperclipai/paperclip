@@ -115,7 +115,7 @@
     {
       "path": "schemas/question-set.schema.json",
       "id": "https://paperclip.dev/schemas/prp/v1/question-set.schema.json",
-      "sha256": "81dc76610e40665dbc4a42e4029296dffc597ba0bbee1fe92a130dffc0c07cba"
+      "sha256": "d6010b0b1ae6c556c43d29b69eae9f1162a31358449bacca9999ea3c4851b7b3"
     },
     {
       "path": "schemas/request.schema.json",
@@ -190,7 +190,7 @@
     },
     {
       "path": "fixtures/evals/native-execution-seeded.json",
-      "sha256": "683413a8c2a69dda41b1302bd7dd9c06e124c107ec753e281f079165441b2fee",
+      "sha256": "dc631eabb27c8c02c82a12f9a2f623f39ba5725cb78bc69094fb465e108ae8d1",
       "expectation": "accept",
       "compatibilityCase": "canonical"
     },
