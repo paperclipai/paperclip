@@ -90,6 +90,7 @@ function ModelSourceTile({
   selected,
   tabbable,
   onSelect,
+  onFocus,
   buttonRef,
   settling,
   animateLayout,
@@ -99,6 +100,7 @@ function ModelSourceTile({
   selected: boolean;
   tabbable: boolean;
   onSelect: () => void;
+  onFocus: () => void;
   buttonRef: (node: HTMLButtonElement | null) => void;
   settling: boolean;
   animateLayout: boolean;
@@ -112,6 +114,7 @@ function ModelSourceTile({
       aria-label={mode ? `${source.label} ${CREDENTIAL_TAG_LABEL[mode]}` : source.label}
       tabIndex={tabbable ? 0 : -1}
       onClick={onSelect}
+      onFocus={onFocus}
       className={cn(
         "flex min-w-0 flex-1 cursor-pointer flex-col items-center gap-1.5 self-stretch rounded-md border p-3",
         // Longer while the row is settling back to its default. Dropping the
@@ -272,6 +275,7 @@ export function ModelSourceTiles({
               selected={source.id === selectedId}
               tabbable={source.id === tabStopId}
               onSelect={() => onSelect(source.id)}
+              onFocus={() => setFocusedId(source.id)}
               animateLayout={animateLayout}
               settling={settling}
               buttonRef={(node) => {
