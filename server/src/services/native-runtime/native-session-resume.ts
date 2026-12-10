@@ -99,6 +99,7 @@ export const NATIVE_TOOL_CONTRACT_FINGERPRINT =
 /** The runner proved that this run's saved provider session cannot be
  * restored by the current runner build. Its checkpoint is not resumable. */
 export const NATIVE_PROVIDER_STATE_INCOMPATIBLE = "native_provider_state_incompatible";
+export const NATIVE_PROVIDER_TERMINAL_FAILED = "native_provider_terminal_failed";
 /**
  * `runnerProfileJson` key on a run whose result was accepted but whose
  * provider state backup was not saved. Its per-turn sandbox is released after
@@ -652,6 +653,7 @@ export function rebindNativeSessionCheckpoint(input: {
   // Generic Retry is blocked until an operator reconciles that action; the
   // reconciled continuation then starts a fresh session in the same workspace.
   if (input.previousRun.errorCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING) return null;
+  if (input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED) return null;
   const previousProfile = record(input.previousRun.runnerProfileJson);
   // The source's result was accepted, but its provider state was never saved
   // and its sandbox is gone. Resuming would only fail, so start fresh now.
