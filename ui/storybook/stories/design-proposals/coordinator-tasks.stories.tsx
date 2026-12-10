@@ -3,6 +3,7 @@ import { CoordinatorSidebar } from "@/components/CoordinatorSidebar";
 import { CoordinatorTasks } from "@/pages/CoordinatorTasks";
 import { DesignPageShell } from "@/components/DesignPageShell";
 import { SidebarAccountMenu } from "@/components/SidebarAccountMenu";
+import { SidebarConnectApps } from "@/components/SidebarConnectApps";
 import { NewIssueDialog } from "@/components/NewIssueDialog";
 import { initialItems } from "../../support/design-proposals/task-page-data";
 import { DesignProposalAccess } from "../../support/design-proposals/DesignProposalAccess";
@@ -11,7 +12,7 @@ import { storybookIssueLabels } from "../../fixtures/paperclipData";
 
 function CoordinatorTasksPreview() {
   return <DesignProposalAccess><div className="coordinator-workspace"><DesignPageShell title="Tasks"
-    sidebar={<><CoordinatorSidebar /><div className="design-sidebar-account"><SidebarAccountMenu /></div></>}
+    sidebar={<><CoordinatorSidebar /><SidebarConnectApps /><div className="design-sidebar-account"><SidebarAccountMenu /></div></>}
     sidebarStorageKey="paperclip.storybook.coordinator-sidebar-width"><CoordinatorTasks /></DesignPageShell><NewIssueDialog /></div></DesignProposalAccess>;
 }
 

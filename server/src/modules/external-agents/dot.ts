@@ -1,6 +1,7 @@
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { withExternalAdmissionGuard, withExternalExecutionAdmission } from "./admission.js";
+import { fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 import { createNativeExternalBroker } from "./native-broker.js";
 import { uploadSchema, type PublicMcpTransfers } from "../../services/public-mcp/file-transfers.js";
 import { grokRoutineService, grokWakeAcknowledgementSchema, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
@@ -134,7 +135,7 @@ function createBroker(db: Db) {
       return db.transaction(tx => withExternalAdmissionGuard(tx, candidate.companyId, candidate.agentId, async () => {
         const [b] = await tx.select().from(bindings).where(and(eq(bindings.pairingCodeHash, hash(code)),
           eq(bindings.companyId, principal.grant.companyId), eq(bindings.operatorId, principal.grant.userId), isNull(bindings.revokedAt))).for("update");
-        if (!b || !await enabled(b.providerKind) || b.status !== "pairing" || !b.pairingExpiresAt || b.pairingExpiresAt <= new Date()) throw fail("Pairing code expired or was consumed.");
+        if (!b || !await externalBotEnabled(db, b.providerKind, tx) || b.status !== "pairing" || !b.pairingExpiresAt || b.pairingExpiresAt <= new Date()) throw fail("Pairing code expired or was consumed.");
         if (b.providerKind === "grok_bot") await authorizeExternalBotOperator(tx as unknown as Db, b.companyId, b.operatorId);
         const [agent] = await tx.select().from(agents).where(and(eq(agents.id, b.agentId), eq(agents.companyId, b.companyId))).for("update");
         const [grant] = await tx.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id, principal.grant.id), isNull(mcpOauthGrants.revokedAt))).for("update");
@@ -169,33 +170,8 @@ function createBroker(db: Db) {
         assignment: active ? { ...active, attentionRequired: active.status === "accepted" && active.lastActivityAt.getTime() < Date.now() - 15 * 60_000 } : null };
     },
     async reconcileTerminalAssignments(companyId: string, agentId: string, bindingId: string) {
-      // A controller can fail before reconnecting to the Runner. Its terminal
-      // run already denies tools, but the mailbox must also retire that offer.
-      // This is an authority fence, never evidence that OpenAI stopped work.
-      return db.transaction(async tx => {
-        const [binding] = await tx.select().from(bindings).where(and(
-          eq(bindings.id, bindingId),
-          eq(bindings.companyId, companyId), eq(bindings.agentId, agentId), isNull(bindings.revokedAt))).for("update");
-        if (!binding) return;
-        const terminal = await tx.select({ assignment: assignments }).from(assignments)
-          .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, assignments.runId),
-            eq(heartbeatRuns.companyId, assignments.companyId), eq(heartbeatRuns.agentId, assignments.agentId)))
-          .where(and(eq(assignments.companyId, companyId), eq(assignments.agentId, agentId),
-            eq(assignments.bindingId, binding.id), eq(assignments.bindingGeneration, binding.generation),
-            inArray(assignments.status, ["offered", "accepted"]),
-            inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out"])));
-        for (const { assignment } of terminal) {
-          await tx.update(assignments).set({ status: "fenced" }).where(eq(assignments.id, assignment.id));
-          if (binding.providerKind === "grok_bot") await tx.update(grokBotRoutines).set({ recoveryRequiredAt: new Date(), recoveryReason: "work_session", updatedAt: new Date() }).where(eq(grokBotRoutines.bindingId, binding.id));
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `binding:${bindingId}`);
-          await tx.insert(mailbox).values({ companyId, bindingId, bindingGeneration: binding.generation,
-            assignmentId: assignment.id, kind: "authority_revoked", sourceEventId: randomUUID(),
-            references: { assignmentId: assignment.id, runId: assignment.runId, externalStopConfirmed: false } });
-          await logActivity(tx as unknown as Db, { companyId, actorType: "system", actorId: "dot-runner",
-            action: "dot.assignment_fenced", entityType: "agent", entityId: agentId,
-            details: { assignmentId: assignment.id, runId: assignment.runId, reason: "run_terminal", externalStopConfirmed: false } });
-        }
-      });
+      await db.transaction(tx => withExternalAdmissionGuard(tx, companyId, agentId,
+        () => fenceTerminalDotAssignments(tx, { companyId, agentId, bindingId })));
     },
     async canStartNewWork(companyId: string, agentId: string, bindingId: string): Promise<boolean> {
       try {

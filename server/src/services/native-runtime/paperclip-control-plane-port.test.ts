@@ -5,7 +5,7 @@ import { plugins } from "@paperclipai/db";
 import { readTaskPanelActivations } from "../plugin-task-panels.js";
 import { startServerMetrics, stopServerMetrics } from "../server-metrics.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -2592,6 +2592,42 @@ describe("PaperclipControlPlanePort conformance", () => {
       .resolves.toMatchObject({ childReviewOutcomes: expect.arrayContaining([expect.objectContaining({
         ...expectedChildReview, result: expect.objectContaining(expectedChildReview.result),
       })]) });
+    // Review outcomes have their own query and can refer to children outside
+    // the 100 task rows. Cached pages must retain those resource boundaries.
+    const newerChildIds = Array.from({ length: 100 }, () => randomUUID());
+    await db.insert(issues).values(newerChildIds.map((id, index) => ({
+      id, companyId: identity.companyId, parentId, title: `Newer task ${index}`,
+      description: "Current task context. ".repeat(100), status: "todo",
+      createdAt: new Date("2099-01-01T00:00:00.000Z"),
+    })));
+    type ContextPage = { jsonText: string; contextDigest: string; nextOffset: number | null };
+    const readPage = (input: { offset?: number; contextDigest?: string } = {}) => parentAuthority.execute({
+      tool: "get_task_context", callId: randomUUID(), arguments: { view: "full", ...input },
+    }) as Promise<ContextPage>;
+    try {
+      const first = await readPage();
+      expect(first.nextOffset).not.toBeNull();
+      let text = first.jsonText;
+      for (let offset = first.nextOffset; offset !== null;) {
+        const page = await readPage({ offset, contextDigest: first.contextDigest });
+        text += page.jsonText;
+        offset = page.nextOffset;
+      }
+      const full = JSON.parse(text) as { childTasks: Array<{ id: string }>; childReviewOutcomes: unknown[] };
+      expect(full.childTasks).toHaveLength(100);
+      expect(full.childTasks.some(child => child.id === issueId)).toBe(false);
+      expect(full.childReviewOutcomes).toContainEqual(expect.objectContaining({ id: agentReview.id }));
+      const beforeRevocation = await readPage();
+      await db.update(issues).set({ visibility: "private", privacyRootIssueId: issueId }).where(eq(issues.id, issueId));
+      expect(await childReviewOutcomes(db, identity.companyId, parentId, {
+        type: "agent", agentId: reviewerAgentId, companyId: identity.companyId,
+      })).not.toContainEqual(expect.objectContaining({ id: agentReview.id }));
+      await expect(readPage({ offset: beforeRevocation.nextOffset!, contextDigest: beforeRevocation.contextDigest }))
+        .rejects.toThrow("snapshot is no longer accessible");
+    } finally {
+      await db.update(issues).set({ visibility: "open", privacyRootIssueId: null }).where(eq(issues.id, issueId));
+      await db.delete(issues).where(inArray(issues.id, newerChildIds));
+    }
     const answerId = "39000000-0000-4000-8000-000000000024";
     const answers = [{ questionId: "delivery", optionIds: ["zip"], otherText: null }];
     await db.insert(issueThreadInteractions).values({

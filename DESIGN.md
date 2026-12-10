@@ -162,7 +162,8 @@ open task of the same routine, visible during admission. Admission normally star
 so this startup feedback lasts at most 30 seconds: a turn still queued after that
 with no named hold says `Waiting to start`, without spinner or shimmer.
 A queued turn's hold is named once, in the turn header; the turn body adds no
-second line for it.
+second line for it. This also applies to `Taking longer than usual…` while
+the submitted message is still waiting for a run.
 Once the run is claimed and until its agent's turn starts, the
 current-activity slot names the run's startup stage. The claim continues
 `Getting ready` without a change, then the stage moves on to `Waking up`,
@@ -198,7 +199,9 @@ the draft without discarding files added for the next message.
 Stream the provider's final reply as the conversational answer. Completion-tool
 reports remain inspectable run data while work continues. Use their summary as
 an answer fallback only after the run ends and its final transcript fetch
-completes without a provider reply. Preserve the reply through persistence.
+completes without a provider reply. Once the reader sees a final reply, keep one
+copy visible as the active run clears and the saved comment and run history
+arrive. Either read can finish first.
 
 Task chat shows execution errors and waits only while they remain relevant.
 Exhausted attempts use a padded, rounded notice with a destructive-tinted background,

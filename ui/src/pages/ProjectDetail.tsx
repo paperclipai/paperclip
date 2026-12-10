@@ -3,7 +3,7 @@ import { configurationWarningMessages } from "../lib/configuration-warnings";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary } from "@paperclipai/shared";
+import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type Project } from "@paperclipai/shared";
 import { budgetsApi } from "../api/budgets";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { instanceSettingsApi } from "../api/instanceSettings";
@@ -34,6 +34,7 @@ import { StarToggle } from "../components/StarToggle";
 import { buildProjectWorkspaceSummaries } from "../lib/project-workspaces-tab";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { projectRouteRef } from "../lib/utils";
+import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
 import { PROJECT_ICONS } from "../lib/project-icons";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { Button } from "@/components/ui/button";
@@ -462,8 +463,23 @@ export function ProjectDetail() {
     setSelectedCompanyId(project.companyId, { source: "route_sync" });
   }, [project?.companyId, selectedCompanyId, setSelectedCompanyId]);
 
-  const invalidateProject = () => {
-    queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(routeProjectRef) });
+  const [projectResponseOrder] = useState(createProjectResponseOrder);
+  // Save callbacks can outlive the render that started them; read the live route.
+  const liveRouteRef = useRef({ routeProjectRef, lookupCompanyId, pathname: location.pathname, search: location.search });
+  liveRouteRef.current = { routeProjectRef, lookupCompanyId, pathname: location.pathname, search: location.search };
+
+  const invalidateProject = (updated?: Project | null) => {
+    const route = liveRouteRef.current;
+    // An older save response arriving after a newer one must not move the URL back or
+    // refetch a route ref the newer rename replaced; the newer response handled both.
+    const isLatestSave = !updated || projectResponseOrder.accept(updated.updatedAt);
+    // A rename changes the name-derived URL key, so the old route ref would 404 on refetch.
+    const redirected = updated && isLatestSave
+      ? syncProjectRouteAfterRename(queryClient, navigate, { ...route, updated })
+      : false;
+    if (!redirected && isLatestSave) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(route.routeProjectRef) });
+    }
     queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(projectLookupRef) });
     if (resolvedCompanyId) {
       queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(resolvedCompanyId) });
@@ -476,7 +492,7 @@ export function ProjectDetail() {
     onSuccess: (updated, data) => {
       const notice = configurationWarningMessages(updated);
       if (notice) pushToast({ title: "Project saved", body: notice, tone: "warn" });
-      invalidateProject();
+      invalidateProject(updated);
       if (data.visibility !== undefined) queryClient.invalidateQueries({ queryKey: ["issues"] });
     },
   });
@@ -489,7 +505,7 @@ export function ProjectDetail() {
         resolvedCompanyId ?? lookupCompanyId,
       ),
     onSuccess: (updatedProject, archived) => {
-      invalidateProject();
+      invalidateProject(archived ? null : updatedProject);
       const name = updatedProject?.name ?? project?.name ?? "Project";
       if (archived) {
         pushToast({ title: `"${name}" has been archived`, tone: "success" });
@@ -610,7 +626,7 @@ export function ProjectDetail() {
       const updated = await projectsApi.update(projectLookupRef, data, resolvedCompanyId ?? lookupCompanyId);
       const notice = configurationWarningMessages(updated);
       if (notice) pushToast({ title: "Project saved", body: notice, tone: "warn" });
-      invalidateProject();
+      invalidateProject(updated);
       if (data.visibility !== undefined) queryClient.invalidateQueries({ queryKey: ["issues"] });
       if (fieldSaveRequestIds.current[field] !== requestId) return;
       setFieldState(field, "saved");

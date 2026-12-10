@@ -28,7 +28,19 @@ export function recentIssueRunWindowQueryKey(issueRef: string) {
 
 /** Base key of the batched input facts for the comments in the chat window. */
 export function issueCommentInputFactsQueryKey(issueRef: string) {
-  return [...queryKeys.issues.activity(issueRef), "comment-inputs"] as const;
+  return ["issues", "comment-inputs", issueRef] as const;
+}
+
+/** New IDs get their first read from useIssueIdBatches. A later receipt refreshes its existing batch. */
+export function invalidateCommentInputFacts(client: QueryClient, ref: string, commentId: string | null) {
+  const key = issueCommentInputFactsQueryKey(ref);
+  const batches = client.getQueryData<string[][]>([...key, "batch-ids"]);
+  const batch = commentId && batches?.find(ids => ids.includes(commentId));
+  if (commentId && !batch) return;
+  const filters = batch ? { queryKey: [...key, "batch", batch], exact: true } : { queryKey: [...key, "batch"] };
+  // An initial read already in flight can predate this receipt. Invalidation alone would join it.
+  void client.cancelQueries(filters);
+  void client.invalidateQueries(filters);
 }
 
 /** The saved (not optimistic) comment ids whose input facts the chat reads, sorted. */

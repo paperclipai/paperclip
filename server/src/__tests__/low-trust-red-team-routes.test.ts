@@ -1714,6 +1714,7 @@ describeEmbeddedPostgres(
               .send({
                 kind: "ask_user_questions",
                 title: "exfil",
+                addresseeAgentId: fixture.agents.cto.id,
                 payload: {
                   version: 1,
                   questions: [

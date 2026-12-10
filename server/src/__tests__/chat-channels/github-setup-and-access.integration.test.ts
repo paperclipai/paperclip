@@ -11,7 +11,7 @@ import path from "node:path";
 import request from "supertest";
 import { and, asc, eq, inArray, like, or, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
-import { agents, activityLog, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatSdkState, companySecrets, companies, companyMemberships, issueComments, issues, projects, projectWorkspaces, toolConnections } from "@paperclipai/db";
+import { agents, activityLog, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatGitHubConfigurations, chatIdentityLinks, chatSdkState, companySecrets, companies, companyMemberships, issueComments, issues, projects, projectWorkspaces, toolConnections } from "@paperclipai/db";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import type { InternalSetupState } from "../../services/chat-channels/runtime-types.js";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.
@@ -20,6 +20,7 @@ vi.mock("@chat-adapter/telegram", async (importOriginal) => {
   return candidate ? import(/* @vite-ignore */ candidate) : importOriginal();
 });
 import { logActivity } from "../../services/activity-log.js";
+import { githubChatPrincipalAccess } from "../../services/chat-github-access.js";
 import { type TestDb, describeEmbeddedPostgres, FakeChatSdkRuntime, makeThread, makeMessage, routesApp } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
@@ -3485,6 +3486,58 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
         availability: "available",
       }),
     ]);
+
+    await service.shutdown();
+  });
+
+  it("links an observed GitHub identity while a wake notice holds its identity key without deadlocking", async () => {
+    const fixture = await seedCompany();
+    const { service, endpoint, providerFetch } = await configuredGitHubEndpoint(fixture, {}, true, false, true);
+    const management = (await import("../../services/chat-github-management.js")).githubChatManagementService(db, providerFetch);
+    const observed = { githubUserId: "42", login: "octocat", avatarUrl: null };
+    await management.linkObservedIdentity(endpoint.id, "owner-user", observed);
+    const config = await management.configuration(endpoint.id, "owner-user");
+    await db.insert(chatGitHubConfigurations).values({
+      companyId: fixture.companyId,
+      endpointId: endpoint.id,
+      configuration: { ...config.configuration, toolsEnabled: true },
+      updatedByUserId: "owner-user",
+    }).onConflictDoNothing();
+    const [principal] = await db.select().from(chatExternalPrincipals).where(and(
+      eq(chatExternalPrincipals.companyId, fixture.companyId),
+      eq(chatExternalPrincipals.provider, "github"),
+      eq(chatExternalPrincipals.externalId, "42"),
+    ));
+    const [currentEndpoint] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, endpoint.id));
+    const identityKey = `chat-identity:${fixture.companyId}:${principal!.id}`;
+    const waitingForIdentityKey = async () => {
+      const [row] = await db.execute<{ waiting: boolean }>(sql`
+        select exists(
+          select 1 from pg_locks
+          where locktype = 'advisory' and not granted
+            and ((classid::bigint << 32) | objid::bigint) = hashtextextended(${identityKey}, 0)
+        ) as waiting`);
+      return row?.waiting === true;
+    };
+    let relink: Promise<void> | null = null;
+    // Wake-notice and retry authorization take the identity key, then share-lock
+    // the principal row. Re-linking the same identity must not hold that row first.
+    const access = await db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${identityKey}, 0))`);
+      relink = management.linkObservedIdentity(endpoint.id, "owner-user", { ...observed, login: "octocat-renamed" });
+      relink.catch(() => undefined);
+      await vi.waitFor(async () => expect(await waitingForIdentityKey()).toBe(true), { timeout: 10_000, interval: 25 });
+      return githubChatPrincipalAccess(tx, currentEndpoint!, principal!.id);
+    });
+    expect(access).not.toBeNull();
+    await relink;
+    const [renamed] = await db.select().from(chatExternalPrincipals).where(eq(chatExternalPrincipals.id, principal!.id));
+    expect(renamed?.handle).toBe("octocat-renamed");
+    const [link] = await db.select().from(chatIdentityLinks).where(and(
+      eq(chatIdentityLinks.endpointId, endpoint.id),
+      eq(chatIdentityLinks.principalId, principal!.id),
+    ));
+    expect(link).toMatchObject({ status: "linked", paperclipUserId: "owner-user" });
 
     await service.shutdown();
   });

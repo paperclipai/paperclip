@@ -1498,6 +1498,20 @@ function connectorEnrollmentPrincipal(req: Request): string {
       const details = callbackError instanceof HttpError && callbackError.details && typeof callbackError.details === "object"
         ? callbackError.details as Record<string, unknown>
         : null;
+      const cloudCallbackCode = typeof details?.code === "string"
+        ? details.code
+        : callbackError instanceof HttpError ? `oauth_callback_http_${callbackError.status}` : "oauth_callback_failed";
+      const cloudCallbackStatus = callbackError instanceof HttpError ? callbackError.status : 500;
+      logger.error(
+        {
+          err: callbackError,
+          connectionId: pendingState.connectionId,
+          companyId: pendingState.companyId,
+          code: cloudCallbackCode,
+          status: cloudCallbackStatus,
+        },
+        "Cloud OAuth callback failed",
+      );
       await logActivity(db, {
         companyId: pendingState.companyId,
         actorType: "user",
@@ -1506,10 +1520,8 @@ function connectorEnrollmentPrincipal(req: Request): string {
         entityType: "tool_connection",
         entityId: pendingState.connectionId,
         details: {
-          code: typeof details?.code === "string"
-            ? details.code
-            : callbackError instanceof HttpError ? `oauth_callback_http_${callbackError.status}` : "oauth_callback_failed",
-          status: callbackError instanceof HttpError ? callbackError.status : 500,
+          code: cloudCallbackCode,
+          status: cloudCallbackStatus,
           message: callbackError instanceof HttpError
             ? callbackError.message
             : "OAuth callback failed unexpectedly.",
@@ -1718,6 +1730,17 @@ function connectorEnrollmentPrincipal(req: Request): string {
       const callbackProviderError = safeOAuthProviderErrorCode(details?.providerError);
       const callbackFailureCode = callbackErrorCode
         ?? (callbackError instanceof HttpError ? `oauth_callback_http_${callbackError.status}` : "oauth_callback_failed");
+      logger.error(
+        {
+          err: callbackError,
+          connectionId: pendingState.connectionId,
+          companyId: pendingState.companyId,
+          code: callbackFailureCode,
+          ...(callbackProviderError ? { providerError: callbackProviderError } : {}),
+          status: callbackError instanceof HttpError ? callbackError.status : 500,
+        },
+        "OAuth callback failed",
+      );
       await logActivity(db, {
         companyId: pendingState.companyId,
         actorType: "user",
