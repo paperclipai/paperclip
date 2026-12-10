@@ -20,7 +20,7 @@ import type {
   PersistedHarnessTurnTerminal,
 } from "../../contracts/harness-driver.js";
 import { NativeSessionProtocolIntegrityError, isNativeProviderRecoveryDeadlineError, nativeRestartInterruptedTurnId } from "../../contracts/native-session-backend.js";
-import { HarnessReconciliationError, isRunnerResumeStateUnavailable, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE, runnerRecoveryFailureClass } from "../../contracts/harness-driver.js";
+import { HarnessReconciliationError, isRunnerResumeStateUnavailable, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE, runnerRecoveryFailureClass, withRecoveryCause } from "../../contracts/harness-driver.js";
 import {
   CODEX_CODEX_PROTOCOL_VERSION,
   CODEX_SKILLLESS_BASE_INSTRUCTIONS,
@@ -604,6 +604,8 @@ export class CodexAppServerDriver implements HarnessDriver {
         }
         recoveredActiveTurnId = active.length === 1 ? text(active[0]?.id) : recoveredActiveTurnId;
       }
+      const awaitingProviderTurn = snapshot.awaitingProviderTurn === true && snapshot.semanticResult == null
+        && recoveredActiveTurnId === null && (snapshot.terminalTurns?.length ?? 0) > 0;
       if (
         !recoveringAutonomousGoal &&
         !this.#direct() &&
@@ -639,7 +641,7 @@ export class CodexAppServerDriver implements HarnessDriver {
           );
         }
         const laterTurns =
-          lastKnownTerminalIndex < 0
+          lastKnownTerminalIndex < 0 || awaitingProviderTurn
             ? []
             : turns.slice(lastKnownTerminalIndex + 1);
         if (laterTurns.length > 1) {
@@ -716,6 +718,7 @@ export class CodexAppServerDriver implements HarnessDriver {
       let lostAcceptedTurnId: string | null = null;
       if (
         !recoveringAutonomousGoal &&
+        !awaitingProviderTurn &&
         recoveredActiveTurnId === null &&
         !reconcileUncheckpointedDispositionTurn &&
         snapshot.semanticResult == null
@@ -771,6 +774,7 @@ export class CodexAppServerDriver implements HarnessDriver {
         codexUsageBaseline: snapshot.codexUsageBaseline,
         dispositionOnlyRecoveryConsumed,
         dispositionOnlyRecoveryTurnId,
+        awaitingProviderTurn: snapshot.awaitingProviderTurn,
         adoptedAcceptedTurnId,
         lostAcceptedTurnId,
         stalePendingRuntimeRequests: snapshot.pendingRuntimeRequests ?? [],
@@ -796,6 +800,7 @@ export class CodexAppServerDriver implements HarnessDriver {
     } catch (error) {
       await cancellation.close(isTransientRunnerRecoveryFailure(error)).catch(() => {});
       if (error instanceof NativeSessionProtocolIntegrityError) throw error;
+      if (error instanceof Error && error.message === "native_runner_reuse_unavailable") throw error;
       if (options.signal.aborted) options.signal.throwIfAborted();
       // A Runner with no saved control-plane state for this session can never
       // resume it here. With nothing in flight, the runtime's recovery policy
@@ -805,13 +810,13 @@ export class CodexAppServerDriver implements HarnessDriver {
       const resumeStateUnavailable = !classified && isRunnerResumeStateUnavailable(error)
         && !persistedSessionInFlight(snapshot);
       const failureClass = classified ?? (resumeStateUnavailable ? PROVIDER_STATE_INCOMPATIBLE : undefined);
-      return {
+      return withRecoveryCause({
         recovered: false,
         reason: redactCodexDiagnostic(String(error)),
         ...(failureClass ? { failureClass } : {}),
         ...(resumeStateUnavailable ? { resumeStateUnavailable: true as const } : {}),
         ...(transport.runnerExitConfirmed?.() === true ? { runnerExitConfirmed: true as const } : {}),
-      };
+      }, error);
     } finally {
       cancellation.detach();
     }
@@ -1108,6 +1113,7 @@ export class CodexAppServerDriver implements HarnessDriver {
     codexUsageBaseline?: PersistedHarnessSession["codexUsageBaseline"];
     dispositionOnlyRecoveryConsumed?: boolean;
     dispositionOnlyRecoveryTurnId?: string | null;
+    awaitingProviderTurn?: boolean;
     adoptedAcceptedTurnId?: string | null;
     lostAcceptedTurnId?: string | null;
     stalePendingRuntimeRequests?: HarnessRuntimeRequest[];

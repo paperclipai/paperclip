@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, writeFile, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { pathToFileURL } from "node:url";
@@ -38,7 +38,7 @@ import { regenerateRunnerDashboard } from "../dashboard-regenerate.js";
 const roots: string[]=[];
 afterEach(async()=>{vi.useRealTimers(); vi.restoreAllMocks(); persistenceFault.kind=null; persistenceFault.active=false; persistenceFault.latestReport=null; process.exitCode=0; await Promise.all(roots.splice(0).map(root=>rm(root,{recursive:true,force:true})));});
 type Hook = "collect" | "release" | "stop" | "finalizeEvidence" | "checkpointEvidence";
-async function run(options:{search?:boolean;authFailure?:boolean;onboardingFailure?:boolean;preAcceptanceFailure?:boolean;missingArtifact?:boolean;drift?:boolean;cleanupFailure?:boolean;cleanupCode?:string;stopCode?:string;collectionFailure?:boolean;mini?:boolean;missingReceipt?:boolean;zeroRequests?:boolean;missingCheck?:boolean;finalizationFailure?:boolean;persistenceFailure?:"write"|"rename";persistenceAfter?:"collection"|"release";stallHook?:Hook;onHook?:(hook:Hook,signal?:AbortSignal)=>void}={}) {
+async function run(options:{search?:boolean;hireSetupFailure?:boolean;authFailure?:boolean;onboardingFailure?:boolean;preAcceptanceFailure?:boolean;missingArtifact?:boolean;drift?:boolean;cleanupFailure?:boolean;cleanupCode?:string;stopCode?:string;collectionFailure?:boolean;mini?:boolean;missingReceipt?:boolean;zeroRequests?:boolean;missingCheck?:boolean;finalizationFailure?:boolean;persistenceFailure?:"write"|"rename";persistenceAfter?:"collection"|"release";stallHook?:Hook;onHook?:(hook:Hook,signal?:AbortSignal)=>void}={}) {
   const root=await mkdtemp(path.join(os.tmpdir(),"journey-campaign-test-")); roots.push(root);
   const module=path.join(root,"provider.mjs");
   const proof = createConnectionProof();
@@ -50,7 +50,10 @@ const context={identity,company:{id:'company-1',issuePrefix:'QA'},api:{origin:id
 export const provider={version:1, async acquire(input){return {
 async authenticate(){${options.authFailure ? "throw {outcome:'failed',code:'login_code_expired'};" : ""}},
 async onboard(evidence){${options.preAcceptanceFailure ? `evidence.onboardingPreAcceptance=${JSON.stringify(preAcceptanceEvidence)};throw {outcome:'failed',code:'onboarding_work_before_acceptance'};` : options.onboardingFailure ? "throw {outcome:'failed',code:'onboarding_failed'};" : `${options.missingArtifact ? "" : `evidence.artifact=${JSON.stringify(artifact)};`}evidence.checks.push(...['fresh-workspace','ui-connection-and-native-agent','first-task-complete','downloadable-artifact-verified'${options.missingCheck ? "" : ",'native-trace-verified'"}].map(id=>({id,passed:true})));onboarded=true;return context;`}},
-async prepare(){throw Error('onboarding receipt was not reused')},
+async prepare(){${options.hireSetupFailure ? `class ConnectionFailure extends Error {
+  requestDiagnostic={method:'GET',operation:'/api/companies/:id',cause:'timeout',attempt:3,headers:'private fixture value'};
+}
+throw new ConnectionFailure('api_request_failed');` : "throw Error('onboarding receipt was not reused');"}},
 async identity(){return {...identity,commit:'${(options.drift?"b":"a").repeat(40)}'}},
 async collect(){${options.collectionFailure ? "throw Error('private collection error');" : options.missingReceipt ? "return [];" : `return onboarded?[{journeyId:'cloud-onboarding',runIds:['run-1'],usage:{runs:[{runId:'run-1',usage:{costUsd:0.01}}]},operations:{campaignId:input.campaignId,attemptId:input.campaignId+':cloud-onboarding:1',modelCostUsd:0.01,setupCostUsd:0.005,requestCount:${options.zeroRequests ? 0 : 2},feedback:{collection:'complete',complaints:0,suggestions:0},traceIds:['a'.repeat(32)]}}]:[];`}}, async own(){}, async release(){${options.cleanupFailure ? `throw Object.assign(Error('private raw error'),${JSON.stringify(options.cleanupCode ? { code: options.cleanupCode } : {})});` : "return 'released';"}}, async stop(){${options.stopCode ? `throw Object.assign(Error('private stop error'),${JSON.stringify({ code: options.stopCode })});` : ""}}
 , async finalizeEvidence(){
@@ -62,7 +65,7 @@ const report=JSON.parse(await readFile(input.outputDir+'/normalized-results.json
 if(report.results.some(r=>r.cleanup!=='failed'))throw Error('failure checkpoint preceded failure persistence');
 await writeFile(input.outputDir+'/failure-checkpoint.json',JSON.stringify(report));
 }}}};`);
-  const config={version:1,id:"qa",mode:"new-cloud",adapterModule:module,journeys:["cloud-onboarding",options.search?"task-search-filter":"task-properties"],executionEnvironment:"daytona",baseline:{features:{},connections:[]},limits:{durationMs:60000,modelBudgetCents:1000,maxRuns:1},...(options.mini?{modelProfileId:"runner-codex-mini"}:{})};
+  const config={version:1,id:"qa",mode:options.hireSetupFailure?"existing-cloud":"new-cloud",adapterModule:module,journeys:options.hireSetupFailure?["hire-delegate-reuse"]:["cloud-onboarding",options.search?"task-search-filter":"task-properties"],executionEnvironment:"daytona",baseline:{features:{},connections:[]},limits:{durationMs:60000,modelBudgetCents:1000,maxRuns:options.hireSetupFailure?7:1},...(options.mini?{modelProfileId:"runner-codex-mini"}:{})};
   const file=path.join(root,"target.json"),output=path.join(root,"report"); await writeFile(file,JSON.stringify(config));
   const lifecycle: string[] = [];
   let artifactBeforeRelease: unknown;
@@ -115,6 +118,19 @@ describe("product journey campaign boundary outcomes",()=>{
     const campaign=await run({authFailure:true});
     expect(campaign.results.map((r:any)=>r.productJourney.outcome)).toEqual(["failed","blocked"]);
     expect(campaign.results[0].productJourney.phases[0]).toEqual({phase:"authentication",outcome:"failed",code:"login_code_expired"});
+  });
+  it("retains a redacted hire setup transport failure without changing the grade", async () => {
+    const campaign = await run({ hireSetupFailure: true });
+    const [hire] = campaign.results;
+    expect(hire).toMatchObject({ caseId: "hire-delegate-reuse", status: "failed", error: "api_request_failed", cleanup: "passed" });
+    expect(hire.productJourney.phases).toContainEqual({ phase: "setup", outcome: "failed", code: "api_request_failed" });
+    expect(hire.productJourney.checks).toEqual([]);
+    expect(JSON.stringify(hire)).not.toContain("private fixture value");
+    const file = path.join(campaign.outputDir, "private-stories", "hire-delegate-reuse", "api-request-failure.json");
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({
+      method: "GET", operation: "/api/companies/:id", cause: "timeout", attempt: 3,
+    });
+    expect((await stat(file)).mode & 0o777).toBe(0o600);
   });
   it("does not turn onboarding failure into preconfigured-state success",async()=>{
     const campaign=await run({onboardingFailure:true});

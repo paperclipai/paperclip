@@ -69,6 +69,8 @@ export function buildIssuePropertiesPanelKey(
     executionState: issue.executionState
       ? {
           status: issue.executionState.status,
+          currentStageId: issue.executionState.currentStageId,
+          currentStageAttemptId: issue.executionState.currentStageAttemptId ?? null,
           currentStageType: issue.executionState.currentStageType,
           currentParticipant: issue.executionState.currentParticipant,
           returnAssignee: issue.executionState.returnAssignee,

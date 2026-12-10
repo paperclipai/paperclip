@@ -22,6 +22,7 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Textarea } from "./ui/textarea";
 import { MarkdownBody } from "./MarkdownBody";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 /**
  * Presentational card for a single Decisions-v1 decision (PAP-14966 / PAP-14939
@@ -321,17 +322,18 @@ export function DecisionCard({
   return (
     <div
       className={cn(
-        "rounded-2xl border bg-background/82 p-4 text-sm",
+        "min-w-0 rounded-2xl border bg-background/82 p-4 text-sm wrap-anywhere",
         SHELL[tone],
         dimmed && "opacity-80",
         className,
+        ANALYTICS_MASK_CLASS,
       )}
       data-decision-state={badgeLabel.toLowerCase()}
     >
       {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-2">
         <h3 className="min-w-0 flex-1 text-base font-semibold text-foreground">{decision.title}</h3>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           {open && hasCancelTree && (
             <span className={cn("inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-(length:--text-micro) font-semibold uppercase tracking-wide", BADGE.destructive)}>
               <ShieldAlert className="h-3 w-3" aria-hidden /> Destructive
@@ -462,8 +464,8 @@ export function DecisionCard({
                       : "border-border/70 bg-transparent text-foreground hover:border-sky-500/70 hover:bg-sky-500/10",
                   )}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className={cn("text-sm font-medium", destructive && "text-rose-700 dark:text-rose-300")}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className={cn("min-w-0 text-sm font-medium", destructive && "text-rose-700 dark:text-rose-300")}>
                       {option.label}
                     </span>
                     {blockedStale && (
@@ -532,7 +534,7 @@ export function DecisionCard({
                       autoFocus
                       className="mt-1"
                     />
-                    <div className="mt-2 flex justify-end gap-2">
+                    <div className="mt-2 flex flex-wrap justify-end gap-2">
                       <Button
                         variant="ghost"
                         size="sm"
