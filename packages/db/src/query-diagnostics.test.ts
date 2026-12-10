@@ -129,6 +129,11 @@ describe.skipIf(!support.supported)("driver query timing boundaries", () => {
       expect(queries.at(-1)).toMatchObject({ statement: "select", state: "rejected" });
       expect(queries.every(query => query.pool === 1)).toBe(true);
       expect(JSON.stringify(queries)).not.toContain("missing_fixture_column");
+      const auxiliary = driver({ ...sql.options, max: 1 } as unknown as postgres.Options<{}>);
+      try {
+        await auxiliary`select 5`;
+        expect(capture.snapshot().queries.at(-1)).toMatchObject({ pool: 2, state: "resolved" });
+      } finally { await auxiliary.end({ timeout: 1 }); }
     } finally {
       reserved?.release();
       capture.stop();
