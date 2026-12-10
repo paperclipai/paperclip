@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { getConnectableAppDefinition } from "./app-definitions.js";
-import { isConnectorFeatureEnabled, nativeConnectorRequiresCustomerOAuthApp } from "./connector-availability.js";
+import {
+  isConnectorFeatureEnabled,
+  nativeConnectorRequiresCustomerOAuthApp,
+  nativeConnectorYieldsToAggregators,
+} from "./connector-availability.js";
 import { appDefinitionSchema } from "./validators/app-definition.js";
 import { instanceExperimentalSettingsSchema } from "./validators/instance.js";
 
@@ -49,10 +53,24 @@ describe("Slack tool connection guidance", () => {
 });
 
 describe("native connectors that need a customer-created OAuth app", () => {
-  it("flags Slack only while its chat setup is unavailable", () => {
+  it("flags customer-OAuth-only connectors while respecting preferNativeSetup and deployment overrides", () => {
     const slack = getConnectableAppDefinition("slack")!;
+    const slackbot = getConnectableAppDefinition("slackbot")!;
+    expect(slack.preferNativeSetup).toBe(true);
     expect(nativeConnectorRequiresCustomerOAuthApp(slack, {})).toBe(true);
-    expect(nativeConnectorRequiresCustomerOAuthApp(slack, { enableChatConnectors: true })).toBe(false);
+    expect(nativeConnectorRequiresCustomerOAuthApp(slack, { enableChatConnectors: true })).toBe(true);
+    expect(nativeConnectorYieldsToAggregators(slack, {})).toBe(false);
+    expect(nativeConnectorYieldsToAggregators(slack, { enableChatConnectors: true })).toBe(false);
+    // Deployment configuration can override preferNativeSetup without a Core code change.
+    expect(nativeConnectorYieldsToAggregators(slack, {}, { overrides: { slack: "yield" } })).toBe(true);
+    expect(nativeConnectorRequiresCustomerOAuthApp(slackbot, {})).toBe(false);
+    expect(nativeConnectorRequiresCustomerOAuthApp(slackbot, { enableChatConnectors: true })).toBe(false);
+    expect(nativeConnectorYieldsToAggregators(slackbot, {})).toBe(false);
+    expect(nativeConnectorYieldsToAggregators(slackbot, { enableChatConnectors: true })).toBe(false);
+    expect(nativeConnectorYieldsToAggregators(slackbot, {}, { overrides: { slackbot: "yield" } })).toBe(false);
+    const customOAuthOnly = { ...slack, slug: "custom-oauth-only", preferNativeSetup: undefined };
+    expect(nativeConnectorYieldsToAggregators(customOAuthOnly, {})).toBe(true);
+    expect(nativeConnectorYieldsToAggregators(customOAuthOnly, {}, { overrides: { "custom-oauth-only": "native" } })).toBe(false);
     const githubBot = getConnectableAppDefinition("github-code-review-bot")!;
     expect(nativeConnectorRequiresCustomerOAuthApp(githubBot, {})).toBe(false);
     expect(nativeConnectorRequiresCustomerOAuthApp(githubBot, { enableGitHubReviewBots: false })).toBe(false);

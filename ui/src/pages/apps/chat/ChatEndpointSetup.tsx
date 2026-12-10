@@ -25,8 +25,8 @@ import {
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useQueryView } from "@/components/QueryView";
-import { AlertTriangle, CheckCircle2, Copy, CircleHelp, ExternalLink, Eye, EyeOff, Hammer, Loader2, X } from "lucide-react";
-import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
+import { AlertTriangle, CheckCircle2, Copy, CircleHelp, ExternalLink, Eye, EyeOff, Loader2 } from "lucide-react";
+import type { AvatarAgent } from "@/components/AgentAvatar";
 import { AgentCharacter } from "@/components/AgentCharacter";
 import { AgentSelect } from "@/components/AgentMultiSelect";
 import { Button } from "@/components/ui/button";
@@ -114,74 +114,6 @@ export function isChatEndpointRepairing(
   );
 }
 
-export function ChatConnectionPurpose({ provider, onChat, onTools, onClose, slackLabels }: {
-  provider: ChatProvider;
-  onChat: () => void;
-  onTools: () => void;
-  onClose?: () => void;
-  slackLabels?: string[];
-}) {
-  const { setBreadcrumbs } = useBreadcrumbs();
-  useEffect(() => {
-    setBreadcrumbs([{ label: "Plugins", href: "/apps" }, { label: "Choose connection" }]);
-    return () => setBreadcrumbs([]);
-  }, [setBreadcrumbs]);
-  return (
-      <div className="max-w-2xl space-y-6">
-        <ChatSetupNavigation labels={provider === "slack" ? slackLabels ?? ["Choose agent", "Connect"] : undefined} step={0} availableStep={0} onSelect={onChat} />
-        <div className="flex items-start justify-between gap-4">
-          <div className="min-w-0">
-            <h1 className="text-xl font-bold">Choose how to connect</h1>
-            <p className="mt-1 text-sm text-muted-foreground">
-              What should this {providerNames[provider]} connection do?
-            </p>
-          </div>
-          {onClose ? (
-            <Button type="button" variant="ghost" size="icon" className="-mt-1 -mr-2 shrink-0 text-muted-foreground" aria-label="Close" title="Close" onClick={onClose}>
-              <X aria-hidden />
-            </Button>
-          ) : null}
-        </div>
-        <div className="grid gap-3">
-          <button
-            type="button"
-            className="flex items-center gap-4 rounded-xl border border-border p-4 text-left hover:bg-accent/40"
-            onClick={onChat}
-          >
-            <AgentAvatar size={48} />
-            <span>
-              <span className="block text-sm font-semibold">
-                Chat with an agent
-              </span>
-              <span className="mt-1 block text-sm text-muted-foreground">
-                People in {providerNames[provider]} can start and continue
-                Paperclip tasks.
-              </span>
-            </span>
-          </button>
-          <button
-            type="button"
-            className="flex items-center gap-4 rounded-xl border border-border p-4 text-left hover:bg-accent/40"
-            onClick={onTools}
-          >
-            <span className="flex size-12 shrink-0 items-center justify-center text-muted-foreground" aria-hidden="true">
-              <Hammer className="size-8" />
-            </span>
-            <span>
-              <span className="block text-sm font-semibold">
-                Use this connection as an agent tool
-              </span>
-              <span className="mt-1 block text-sm text-muted-foreground">
-                Let agents use {providerNames[provider]} actions and data while
-                they work.
-              </span>
-            </span>
-          </button>
-        </div>
-      </div>
-  );
-}
-
 export function ChatEndpointSetup() {
   const [params] = useSearchParams();
   if (params.get("provider") === "github") return <GitHubChatSetup />;
@@ -199,13 +131,9 @@ function ChatSdkEndpointSetup() {
   const provider = isProvider(params.get("provider"))
     ? (params.get("provider") as ChatProvider)
     : null;
-  const toolHref = params.get("toolHref") || "/apps";
   const preselectedAgent = params.get("agentId") ?? "";
   const resumeEndpointId = params.get("resume") ?? "";
   const reconnectRequested = params.get("reconnect") === "1";
-  const [purpose, setPurpose] = useState<"choice" | "chat">(
-    params.get("purpose") === "chat" ? "chat" : "choice",
-  );
   const [agentId, setAgentId] = useState(preselectedAgent);
   const [slackCredentialsReady, setSlackCredentialsReady] = useState(params.get("stage") === "credentials");
   const [viewedStep, setViewedStep] = useState<number | null>(null);
@@ -244,7 +172,6 @@ function ChatSdkEndpointSetup() {
       return resumeQuery.data;
     });
     setAgentId(resumeQuery.data.assignedAgentId);
-    setPurpose("chat");
   }, [resumeQuery.data]);
   const githubVerificationQuery = useQuery({
     queryKey: ["chat-endpoint-github-webhook-verification", endpoint?.id],
@@ -557,10 +484,6 @@ function ChatSdkEndpointSetup() {
         Select an organization to connect chat.
       </p>
     );
-
-  if (purpose === "choice" && provider !== "speko") {
-    return <ChatConnectionPurpose provider={provider} slackLabels={slackNavigation.labels} onChat={() => setPurpose("chat")} onTools={() => navigate(toolHref)} onClose={() => navigate("/apps")} />;
-  }
 
   return (
     <div className={automaticSlackComplete && step === tryStep ? "mx-auto w-full max-w-2xl space-y-6" : "max-w-2xl space-y-6"}>

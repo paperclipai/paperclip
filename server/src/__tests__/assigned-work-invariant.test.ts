@@ -995,5 +995,472 @@ describePostgres("assigned-work invariant sweep", () => {
     expect(suspects.ms).toBeLessThan(1_000);
     expect(one.ms).toBeLessThan(1_000);
   }, 240_000);
+
+  describe("reconcileStrandedAssignedIssues after succeeded native runs", () => {
+    it("recovers an in_progress issue stranded past the idle window after a succeeded native run", async () => {
+      const f = await seedCompany();
+      const staleAt = new Date(Date.now() - 45 * 60_000);
+      const issueId = await f.issue({
+        status: "in_progress",
+        checkoutRunId: null,
+        executionRunId: null,
+        updatedAt: staleAt,
+      });
+      const run = await f.run(issueId, {
+        runtimeMode: "native",
+        status: "succeeded",
+        errorCode: null,
+        livenessState: null,
+        startedAt: new Date(staleAt.getTime() - 5 * 60_000),
+        finishedAt: staleAt,
+        updatedAt: staleAt,
+        contextSnapshot: { issueId, taskId: issueId },
+      });
+      const queue = wakeQueue();
+      const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+
+      const result = await recovery.reconcileStrandedAssignedIssues({
+        companyId: f.companyId,
+        issueId,
+        skipRelatedRecovery: true,
+      });
+      expect(result.continuationRequeued).toBe(1);
+      expect(result.escalated).toBe(0);
+      expect(result.issueIds).toEqual([issueId]);
+      expect(queue.calls).toEqual([
+        {
+          agentId: f.agentId,
+          issueId,
+          source: "issue.stranded_succeeded_in_progress_recovery",
+        },
+      ]);
+      const enqueueOpts = queue.enqueueWakeup.mock.calls[0]?.[1] as {
+        contextSnapshot?: Record<string, unknown>;
+        issueStateGuard?: Record<string, unknown>;
+      };
+      expect(enqueueOpts?.contextSnapshot).toMatchObject({
+        issueId,
+        retryOfRunId: run.id,
+        strandedSucceededAttempt: 1,
+        strandedSucceededMaxAttempts: 2,
+        strandedSucceededSourceRunId: run.id,
+      });
+      expect(enqueueOpts?.issueStateGuard).toMatchObject({
+        statuses: ["in_progress"],
+        assigneeAgentId: f.agentId,
+        withoutSuccessorOfRunId: run.id,
+      });
+    }, 60_000);
+
+    it("does not wake an in_progress issue after a succeeded native run when recently updated, blocked, or waiting on a human/dependency", async () => {
+      const f = await seedCompany();
+      const staleAt = new Date(Date.now() - 45 * 60_000);
+      const recentAt = new Date(Date.now() - 5 * 60_000);
+
+      async function seedSucceededNative(
+        issueOverrides: Partial<typeof issues.$inferInsert> = {},
+        runOverrides: Partial<typeof heartbeatRuns.$inferInsert> = {},
+      ) {
+        const issueId = await f.issue({
+          status: "in_progress",
+          checkoutRunId: null,
+          executionRunId: null,
+          updatedAt: staleAt,
+          ...issueOverrides,
+        });
+        const run = await f.run(issueId, {
+          runtimeMode: "native",
+          status: "succeeded",
+          errorCode: null,
+          livenessState: null,
+          startedAt: new Date(staleAt.getTime() - 5 * 60_000),
+          finishedAt: staleAt,
+          updatedAt: staleAt,
+          contextSnapshot: { issueId, taskId: issueId },
+          ...runOverrides,
+        });
+        return { issueId, run };
+      }
+
+      // 1. Recently updated (within 30-minute idle window) -> deferred, not woken
+      const recent = await seedSucceededNative(
+        { updatedAt: recentAt },
+        { finishedAt: recentAt, updatedAt: recentAt },
+      );
+      // 2. livenessState === "blocked" -> skipped
+      const blockedLiveness = await seedSucceededNative({}, { livenessState: "blocked" });
+      // 3. Pending question / interaction -> skipped
+      const withQuestion = await seedSucceededNative();
+      await db.insert(issueThreadInteractions).values({
+        companyId: f.companyId,
+        issueId: withQuestion.issueId,
+        kind: "ask_user_questions",
+        status: "pending",
+        payload: { questions: [{ id: "q1", prompt: "Proceed?" }] },
+      } as never);
+      // 4. Pending approval -> skipped
+      const withApproval = await seedSucceededNative();
+      const [approval] = await db.insert(approvals).values({
+        companyId: f.companyId,
+        type: "hire_agent",
+        status: "pending",
+        payload: {},
+      }).returning();
+      await db.insert(issueApprovals).values({
+        companyId: f.companyId,
+        issueId: withApproval.issueId,
+        approvalId: approval.id,
+      });
+      // 5. Pending execution/review stage -> skipped
+      const withReview = await seedSucceededNative({
+        executionState: {
+          status: "pending",
+          currentStageId: "review-1",
+          currentStageIndex: 0,
+          currentStageType: "review",
+          currentParticipant: { type: "user", userId: "reviewer-1" },
+          returnAssignee: { type: "agent", agentId: f.agentId },
+          completedStageIds: [],
+        },
+      });
+      // 6. Open blocker -> skipped
+      const withBlocker = await seedSucceededNative();
+      const blockerId = await f.issue({ status: "todo", assigneeAgentId: null });
+      await db.insert(issueRelations).values({
+        companyId: f.companyId,
+        issueId: blockerId,
+        relatedIssueId: withBlocker.issueId,
+        type: "blocks",
+      });
+      // 7. Open child issue -> skipped
+      const withChild = await seedSucceededNative();
+      await f.issue({ parentId: withChild.issueId, status: "in_progress", assigneeAgentId: null });
+      // 8. Scheduled monitor -> skipped
+      const withMonitor = await seedSucceededNative({
+        monitorNextCheckAt: new Date(Date.now() + 10 * 60_000),
+      });
+      // 9. Conversation issue -> skipped
+      const withConversation = await seedSucceededNative({
+        conversationAgentId: f.agentId,
+        conversationUserId: "user-1",
+        conversationState: "waiting",
+      });
+      // 10. Active recovery action -> skipped
+      const withActiveAction = await seedSucceededNative();
+      await db.insert(issueRecoveryActions).values({
+        companyId: f.companyId,
+        sourceIssueId: withActiveAction.issueId,
+        kind: "stranded_assigned_issue",
+        cause: "manual_investigation",
+        ownerType: "agent",
+        status: "active",
+        nextAction: "Inspect stranded issue",
+        fingerprint: `fp-${withActiveAction.issueId}`,
+      });
+      // 11. Paused agent -> skipped
+      const pausedAgentId = randomUUID();
+      await db.insert(agents).values({
+        id: pausedAgentId,
+        companyId: f.companyId,
+        name: "Paused Builder",
+        adapterType: "codex_local",
+        status: "paused",
+        lifecycleHolds: ["manual"],
+        adapterConfig: {},
+      });
+      const withPausedAgent = await seedSucceededNative(
+        { assigneeAgentId: pausedAgentId },
+        { agentId: pausedAgentId },
+      );
+
+      const queue = wakeQueue();
+      const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+      const deferredDeadlines: number[] = [];
+
+      const cases: Array<[string, string]> = [
+        ["recent", recent.issueId],
+        ["blockedLiveness", blockedLiveness.issueId],
+        ["withQuestion", withQuestion.issueId],
+        ["withApproval", withApproval.issueId],
+        ["withReview", withReview.issueId],
+        ["withBlocker", withBlocker.issueId],
+        ["withChild", withChild.issueId],
+        ["withMonitor", withMonitor.issueId],
+        ["withConversation", withConversation.issueId],
+        ["withActiveAction", withActiveAction.issueId],
+      ];
+      for (const [label, issueId] of cases) {
+        const res = await recovery.reconcileStrandedAssignedIssues({
+          companyId: f.companyId,
+          issueId,
+          skipRelatedRecovery: true,
+          onDeferredDeadline: (at) => deferredDeadlines.push(at),
+        });
+        expect(res.continuationRequeued, `case ${label} (${issueId}) must not be requeued`).toBe(0);
+        expect(res.escalated, `case ${label} (${issueId}) must not be escalated`).toBe(0);
+      }
+      // Paused agent with a succeeded run must not be woken either
+      const pausedRes = await recovery.reconcileStrandedAssignedIssues({
+        companyId: f.companyId,
+        issueId: withPausedAgent.issueId,
+        skipRelatedRecovery: true,
+      });
+      expect(pausedRes.continuationRequeued).toBe(0);
+      expect(queue.calls).toHaveLength(0);
+      expect(deferredDeadlines.length).toBeGreaterThanOrEqual(1);
+      expect(deferredDeadlines[0]).toBeGreaterThan(Date.now());
+    }, 60_000);
+
+    it("bounds repeated no-op succeeded native runs with exponential backoff and escalates to blocked at the cap", async () => {
+      const f = await seedCompany();
+      const issueId = await f.issue({
+        status: "in_progress",
+        checkoutRunId: null,
+        executionRunId: null,
+        updatedAt: new Date(Date.now() - 45 * 60_000),
+      });
+      const sourceRun = await f.run(issueId, {
+        runtimeMode: "native",
+        status: "succeeded",
+        errorCode: null,
+        livenessState: null,
+        finishedAt: new Date(Date.now() - 45 * 60_000),
+        updatedAt: new Date(Date.now() - 45 * 60_000),
+        contextSnapshot: { issueId, taskId: issueId },
+      });
+      const queue = wakeQueue();
+      const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+
+      // Attempt 1 succeeds after 30m idle window
+      const first = await recovery.reconcileStrandedAssignedIssues({
+        companyId: f.companyId,
+        issueId,
+        skipRelatedRecovery: true,
+      });
+      expect(first.continuationRequeued).toBe(1);
+
+      // Clear the queued wake and simulate attempt 1 finishing as a no-op succeeded run 45m ago
+      // (backoff for attempt 1 is 60m, so 45m must defer)
+      await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+      const attempt1At = new Date(Date.now() - 45 * 60_000);
+      await db.update(issues).set({ updatedAt: attempt1At }).where(eq(issues.id, issueId));
+      const attempt1Run = await f.run(issueId, {
+        runtimeMode: "native",
+        status: "succeeded",
+        errorCode: null,
+        livenessState: null,
+        createdAt: new Date(attempt1At.getTime() - 2 * 60_000),
+        startedAt: new Date(attempt1At.getTime() - 2 * 60_000),
+        finishedAt: attempt1At,
+        updatedAt: attempt1At,
+        contextSnapshot: {
+          issueId,
+          taskId: issueId,
+          source: "issue.stranded_succeeded_in_progress_recovery",
+          retryReason: "issue_continuation_needed",
+          retryOfRunId: sourceRun.id,
+          strandedSucceededAttempt: 1,
+          strandedSucceededMaxAttempts: 2,
+          strandedSucceededSourceRunId: sourceRun.id,
+        },
+      });
+
+      const deferred: number[] = [];
+      const duringBackoff = await recovery.reconcileStrandedAssignedIssues({
+        companyId: f.companyId,
+        issueId,
+        skipRelatedRecovery: true,
+        onDeferredDeadline: (at) => deferred.push(at),
+      });
+      expect(duringBackoff.continuationRequeued).toBe(0);
+      expect(duringBackoff.escalated).toBe(0);
+      expect(deferred).toHaveLength(1);
+
+      // Move attempt 1 past the 60m backoff -> attempt 2 is queued
+      const attempt1OldAt = new Date(Date.now() - 65 * 60_000);
+      await db.update(issues).set({ updatedAt: attempt1OldAt }).where(eq(issues.id, issueId));
+      await db.update(heartbeatRuns)
+        .set({ finishedAt: attempt1OldAt, updatedAt: attempt1OldAt })
+        .where(eq(heartbeatRuns.id, attempt1Run.id));
+
+      const second = await recovery.reconcileStrandedAssignedIssues({
+        companyId: f.companyId,
+        issueId,
+        skipRelatedRecovery: true,
+      });
+      expect(second.continuationRequeued).toBe(1);
+      expect(second.escalated).toBe(0);
+
+      // Simulate attempt 2 also finishing as a no-op succeeded run past backoff -> escalates to blocked
+      await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+      const attempt2OldAt = new Date(Date.now() - 130 * 60_000);
+      await db.update(issues).set({ updatedAt: attempt2OldAt }).where(eq(issues.id, issueId));
+      await f.run(issueId, {
+        runtimeMode: "native",
+        status: "succeeded",
+        errorCode: null,
+        livenessState: null,
+        createdAt: new Date(Date.now() - 1_000),
+        startedAt: new Date(attempt2OldAt.getTime() - 2 * 60_000),
+        finishedAt: attempt2OldAt,
+        updatedAt: attempt2OldAt,
+        contextSnapshot: {
+          issueId,
+          taskId: issueId,
+          source: "issue.stranded_succeeded_in_progress_recovery",
+          retryReason: "issue_continuation_needed",
+          retryOfRunId: attempt1Run.id,
+          strandedSucceededAttempt: 2,
+          strandedSucceededMaxAttempts: 2,
+          strandedSucceededSourceRunId: sourceRun.id,
+        },
+      });
+
+      const exhausted = await recovery.reconcileStrandedAssignedIssues({
+        companyId: f.companyId,
+        issueId,
+        skipRelatedRecovery: true,
+      });
+      expect(exhausted.continuationRequeued).toBe(0);
+      expect(exhausted.escalated).toBe(1);
+      const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(after?.status).toBe("blocked");
+    }, 60_000);
+
+    it("enforces the per-sweep cap oldest idle issue first", async () => {
+      const f = await seedCompany();
+      const agesMinutes = [120, 90, 60];
+      const issueIds: string[] = [];
+      for (const mins of agesMinutes) {
+        const at = new Date(Date.now() - mins * 60_000);
+        const issueId = await f.issue({
+          status: "in_progress",
+          checkoutRunId: null,
+          executionRunId: null,
+          updatedAt: at,
+        });
+        await f.run(issueId, {
+          runtimeMode: "native",
+          status: "succeeded",
+          errorCode: null,
+          livenessState: null,
+          finishedAt: at,
+          updatedAt: at,
+          contextSnapshot: { issueId, taskId: issueId },
+        });
+        issueIds.push(issueId);
+      }
+
+      const queue = wakeQueue();
+      const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+      const deferred: number[] = [];
+      const result = await recovery.reconcileStrandedAssignedIssues({
+        companyId: f.companyId,
+        skipRelatedRecovery: true,
+        succeededInProgressMaxPerSweep: 2,
+        onDeferredDeadline: (at) => deferred.push(at),
+      });
+
+      expect(result.continuationRequeued).toBe(2);
+      expect(result.issueIds).toEqual([issueIds[0], issueIds[1]]);
+      expect(deferred.length).toBeGreaterThanOrEqual(1);
+    }, 60_000);
+
+    it("enforces the per-sweep cap across per-issueId production checks and coordinates ownership and attempt limits with assignedWork", async () => {
+      const f = await seedCompany();
+      const staleAt = new Date(Date.now() - 45 * 60_000);
+      const issueIds: string[] = [];
+      for (let i = 0; i < 3; i += 1) {
+        const issueId = await f.issue({
+          status: "in_progress",
+          checkoutRunId: null,
+          executionRunId: null,
+          updatedAt: new Date(staleAt.getTime() - i * 60_000),
+        });
+        await f.run(issueId, {
+          runtimeMode: "native",
+          status: "succeeded",
+          errorCode: null,
+          livenessState: null,
+          finishedAt: staleAt,
+          updatedAt: staleAt,
+          contextSnapshot: { issueId, taskId: issueId },
+        });
+        issueIds.push(issueId);
+      }
+
+      const queue = wakeQueue();
+      const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+
+      // assignedWork leaves succeeded native in_progress tasks to the stranded sweep
+      const check = await recovery.assignedWork.checkIssue({
+        companyId: f.companyId,
+        issueId: issueIds[0]!,
+      });
+      expect(check).toMatchObject({ outcome: "left_to_hold_owner" });
+      expect(queue.calls).toHaveLength(0);
+
+      // Per-issueId calls (as work.ts invokes in production) share the process-wide cap
+      const deferred: number[] = [];
+      const r1 = await recovery.reconcileStrandedAssignedIssues({
+        companyId: f.companyId,
+        issueId: issueIds[0],
+        skipRelatedRecovery: true,
+        succeededInProgressMaxPerSweep: 2,
+        onDeferredDeadline: (at) => deferred.push(at),
+      });
+      const r2 = await recovery.reconcileStrandedAssignedIssues({
+        companyId: f.companyId,
+        issueId: issueIds[1],
+        skipRelatedRecovery: true,
+        succeededInProgressMaxPerSweep: 2,
+        onDeferredDeadline: (at) => deferred.push(at),
+      });
+      const r3 = await recovery.reconcileStrandedAssignedIssues({
+        companyId: f.companyId,
+        issueId: issueIds[2],
+        skipRelatedRecovery: true,
+        succeededInProgressMaxPerSweep: 2,
+        onDeferredDeadline: (at) => deferred.push(at),
+      });
+      expect(r1.continuationRequeued).toBe(1);
+      expect(r2.continuationRequeued).toBe(1);
+      expect(r3.continuationRequeued).toBe(0);
+      expect(deferred.length).toBeGreaterThanOrEqual(1);
+
+      // Durable attempt count prevents attempt reset even if a prior recovery run lacked strandedSucceededAttempt
+      const resetIssueId = await f.issue({
+        status: "in_progress",
+        checkoutRunId: null,
+        executionRunId: null,
+        updatedAt: new Date(Date.now() - 130 * 60_000),
+      });
+      for (let i = 0; i < 2; i += 1) {
+        const at = new Date(Date.now() - (140 - i * 10) * 60_000);
+        await f.run(resetIssueId, {
+          runtimeMode: "native",
+          status: "succeeded",
+          errorCode: null,
+          livenessState: null,
+          createdAt: at,
+          startedAt: at,
+          finishedAt: at,
+          updatedAt: at,
+          contextSnapshot: {
+            issueId: resetIssueId,
+            taskId: resetIssueId,
+            source: "issue.assigned_work_invariant",
+          },
+        });
+      }
+      const escalated = await recovery.reconcileStrandedAssignedIssues({
+        companyId: f.companyId,
+        issueId: resetIssueId,
+        skipRelatedRecovery: true,
+      });
+      expect(escalated.continuationRequeued).toBe(0);
+      expect(escalated.escalated).toBe(1);
+    }, 60_000);
+  });
 });
 

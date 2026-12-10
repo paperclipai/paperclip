@@ -311,6 +311,12 @@
       "localAsset": "/brands/apps/kernel.svg"
     },
     {
+      "slug": "kitful",
+      "provider": "Kitful",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/kitful.svg"
+    },
+    {
       "slug": "linear",
       "provider": "Linear",
       "catalogVisible": true,
@@ -466,6 +472,12 @@
     {
       "slug": "slack",
       "provider": "Slack",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/slack.svg"
+    },
+    {
+      "slug": "slackbot",
+      "provider": "Slackbot",
       "catalogVisible": true,
       "localAsset": "/brands/apps/slack.svg"
     },
@@ -770,6 +782,13 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/okara.svg",
       "darkAsset": "/brands/apps/okara-dark.svg"
+    },
+    {
+      "slug": "buffer",
+      "provider": "Buffer",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/buffer.svg",
+      "darkAsset": "/brands/apps/buffer-dark.svg"
     }
   ]
 }

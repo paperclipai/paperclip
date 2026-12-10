@@ -24,6 +24,7 @@ import {
   PROVIDER_ATTACH_REFUSED,
   PROVIDER_SIDE_EFFECT_PENDING,
   PROVIDER_STATE_INCOMPATIBLE,
+  isEnvironmentTaskRunnerRevisionMismatch,
   type HarnessThreadGoal,
 } from "./contracts/harness-driver.js";
 import {
@@ -2769,15 +2770,27 @@ export async function executeNativeSession(
             reason: "driver does not support recovery",
           };
     if (!recovery.recovered || !recovery.session) {
+      const recoveryErrorOptions =
+        recovery.cause !== undefined ? { cause: recovery.cause } : undefined;
+      if (isEnvironmentTaskRunnerRevisionMismatch(recovery.cause)) {
+        const failure = new Error(
+          `native_session_recovery_failed: ${recovery.reason ?? "unknown"}`,
+          recoveryErrorOptions,
+        );
+        if (recovery.runnerExitConfirmed === true) {
+          Object.defineProperty(failure, "runnerExitConfirmed", { value: true, enumerable: false });
+        }
+        throw failure;
+      }
       // A deterministic refusal left the saved state unchanged and repeats on
       // every retry. A replacement would archive that state and, with a pending
       // side-effecting call, could repeat or lose the external action. Stop here
       // for an operator regardless of the checkpoint's replacement policy.
       if (recovery.failureClass === PROVIDER_SIDE_EFFECT_PENDING) {
-        throw new NativeProviderSideEffectPendingError(recovery.reason ?? "unknown");
+        throw new NativeProviderSideEffectPendingError(recovery.reason ?? "unknown", recoveryErrorOptions);
       }
       if (recovery.failureClass === PROVIDER_ATTACH_REFUSED) {
-        throw new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown");
+        throw new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown", recoveryErrorOptions);
       }
       const governedWaitFollowUpLostState = !replacementAllowed && await governedWaitFollowUpMayStartFresh({
         input,
@@ -2793,10 +2806,11 @@ export async function executeNativeSession(
         runnerProvedSavedStateGone(providerRecoveryCheckpoint, recovery, Boolean(checkpointedInterruption));
       if (!replacementAllowed && !governedWaitFollowUpLostState && !confirmedStateLoss) {
         if (recovery.failureClass === PROVIDER_STATE_INCOMPATIBLE) {
-          throw new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown");
+          throw new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown", recoveryErrorOptions);
         }
         const failure = new Error(
           `native_session_recovery_failed: ${recovery.reason ?? "unknown"}`,
+          recoveryErrorOptions,
         );
         if (recovery.runnerExitConfirmed === true) {
           Object.defineProperty(failure, "runnerExitConfirmed", { value: true, enumerable: false });

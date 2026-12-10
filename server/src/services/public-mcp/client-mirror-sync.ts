@@ -1,5 +1,6 @@
 import { mcpClientMirrorClientPages, mcpClientMirrorDevicePages } from "./client-mirror-pages.js";
-import { getCloudRuntimeIdentity } from "../cloud-runtime-identity.js";
+import { getCloudRuntimeIdentity, onCloudRuntimeIdentityChange } from "../cloud-runtime-identity.js";
+import { resolveLiveOrigin, type LiveOrigin } from "../live-origin.js";
 import { mcpDeviceStatusEntrySchema,mcpDeviceStatusFingerprint,mcpDeviceStatusGeneration,mcpDeviceStatusKeyId } from "./device-status-contract.js";
 import { deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
 import { prepareMcpClientMutation } from "./client-mirror-mutations.js";
@@ -59,7 +60,7 @@ function nextClientMirrorRetryAt(consecutiveFailures: number, error: unknown, no
 }
 
 export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>,"register">,
-  origin: string | undefined, input: {authorizationOrigin?:string;instanceId?:string;publish?:(request:McpClientMirrorRequest)=>Promise<unknown>} = {}) {
+  originSource: LiveOrigin<string | undefined>, input: {authorizationOrigin?:string;instanceId?:string;publish?:(request:McpClientMirrorRequest)=>Promise<unknown>} = {}) {
   const config = paperclipCloudConnectorConfigFromEnv();
   const connector = config ? createPaperclipCloudConnector({config}) : undefined;
   const instanceId = input.instanceId ?? config?.instanceId;
@@ -67,10 +68,13 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
   let pending = true,refreshPublished=true,fullRecovery=false,reserveFullRevision=false;
   let consecutiveFailures=0,retryAt:number|null=null;
   let boundStackId=getCloudRuntimeIdentity()?.stackId;
+  let unsubscribeIdentityChange: (() => void) | undefined;
   const nextRunAt=()=>retryAt!==null?retryAt:pending?Date.now()+BASE_RETRY_MS:null;
   const registered=coordinator.register(DELIVERY_QUEUES.mcpClientMirror, {
     retryMs:BASE_RETRY_MS,pausePassiveMaintenance:true,onSettled:()=>{pending=true;},
+    onStop:()=>{unsubscribeIdentityChange?.();unsubscribeIdentityChange=undefined;},
     async run(signal) {
+      const origin = resolveLiveOrigin(originSource);
       const managedIdentity=getCloudRuntimeIdentity();
       if(!managedIdentity||!origin||!instanceId||!publish){
         pending=false;consecutiveFailures=0;retryAt=null;return;
@@ -213,6 +217,14 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
     },
     hasPending:async()=>false,nextRunAt,retryAtOnError:()=>retryAt,
   });
+  if (registered) {
+    unsubscribeIdentityChange = onCloudRuntimeIdentityChange(() => {
+      pending = true;
+      refreshPublished = true;
+      retryAt = null;
+      registered.wake();
+    });
+  }
   const worker=registered?{...registered,wake(){retryAt=null;registered.wake();}}:registered;
   return {worker,instanceId};
 }
