@@ -241,7 +241,7 @@ export async function loginBoardCli(params: {
       throw new BoardAuthRequestError(
         `The server at ${apiBase} rejected anonymous CLI login (${code}). ` +
           "The hosted instance may be asleep, mid-deploy, or behind an older gateway that does not allow CLI browser login yet. " +
-          `Open ${apiBase} in your browser to wake it and retry, or authenticate with --api-key.`,
+          `Open ${apiBase} in your browser to wake it and retry, or pass --api-key directly to CLI commands instead of interactive browser login.`,
         error.status,
         error.retryAfterMs,
       );

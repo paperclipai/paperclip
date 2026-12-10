@@ -261,6 +261,6 @@ describe("connect command real CLI-auth handshake", () => {
 
     const loggedErrors = errorSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
     expect(loggedErrors).toContain(`The server at ${API_BASE} rejected anonymous CLI login (tenant_session_required).`);
-    expect(loggedErrors).toContain(`Open ${API_BASE} in your browser to wake it and retry, or authenticate with --api-key.`);
+    expect(loggedErrors).toContain(`Open ${API_BASE} in your browser to wake it and retry, or pass --api-key directly to CLI commands instead of interactive browser login.`);
   });
 });

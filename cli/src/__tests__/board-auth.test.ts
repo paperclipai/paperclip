@@ -156,7 +156,7 @@ describe("board CLI polling backoff", () => {
         ).rejects.toThrow(
           `The server at ${apiBase} rejected anonymous CLI login (${errorCode}). ` +
             "The hosted instance may be asleep, mid-deploy, or behind an older gateway that does not allow CLI browser login yet. " +
-            `Open ${apiBase} in your browser to wake it and retry, or authenticate with --api-key.`,
+            `Open ${apiBase} in your browser to wake it and retry, or pass --api-key directly to CLI commands instead of interactive browser login.`,
         );
       } finally {
         fs.rmSync(path.dirname(authPath), { recursive: true, force: true });
