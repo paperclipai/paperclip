@@ -96,12 +96,15 @@ This hostname is not allowed for this Paperclip instance. If you want to allow a
 Allow the hostname in one of these ways, then restart the server, which reads
 the list only at startup:
 
-- `pnpm paperclipai allowed-hostname dev.example.com` adds it to
+- `npx paperclipai allowed-hostname dev.example.com` adds it to
   `server.allowedHostnames` in the instance config.
 - `PAPERCLIP_ALLOWED_HOSTNAMES=dev.example.com,other.example.com` sets a
   comma-separated list. When it is set, it replaces the config list instead of
   adding to it.
-- The hostname of `PAPERCLIP_PUBLIC_URL` is always allowed.
+- The hostname of the auth public URL is allowed too. That URL is the first one
+  set of `PAPERCLIP_AUTH_PUBLIC_BASE_URL`, `BETTER_AUTH_URL`,
+  `BETTER_AUTH_BASE_URL`, `PAPERCLIP_PUBLIC_URL`, and `auth.publicBaseUrl` in the
+  config, so `PAPERCLIP_PUBLIC_URL` counts only when the others are unset.
 
 ### 2. Switch to authenticated mode
 
@@ -143,13 +146,16 @@ depends on the instance's history:
   `"bootstrapStatus":"bootstrap_pending"`. Open the proxied URL, create an
   account, and choose **Claim this instance**. The first signed-in account to
   claim becomes the admin, so do this before you share the URL. As an
-  alternative, `pnpm paperclipai auth bootstrap-ceo` prints a one-time invite
-  URL.
+  alternative, `npx paperclipai auth bootstrap-ceo --base-url https://dev.example.com`
+  prints a one-time invite URL on the proxy's origin. The command reads the mode
+  from the instance config, not from a `--bind` flag, so it works only when the
+  config sets `"deploymentMode": "authenticated"`.
 - **Previously run in `local_trusted` mode.** The only admin is the built-in
   local board, so the server prints `BOARD CLAIM REQUIRED` and a one-time URL of
   the form `http://127.0.0.1:3100/board-claim/<token>?code=<code>` at startup.
-  Sign in through the proxy, then open that URL with its host replaced by
-  `dev.example.com`. The URL is valid for 24 hours, and each restart prints a new
+  Sign in through the proxy, then open that URL with its scheme, host, and port
+  replaced by the proxy's origin, for example
+  `https://dev.example.com/board-claim/<token>?code=<code>`. The URL is valid for 24 hours, and each restart prints a new
   one until the board is claimed.
 
 The claim URL and the bootstrap invite URL are secrets: whoever opens one while
