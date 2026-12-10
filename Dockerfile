@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1.20
-FROM node:24-trixie-slim AS base
+FROM node:24.24.0-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS base
 ARG USER_UID=1000
 ARG USER_GID=1000
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates gosu curl gh git wget ripgrep python3 tini \
+  && apt-get install -y --no-install-recommends ca-certificates gosu curl gh git wget ripgrep python3 tini lsof procps \
   && rm -rf /var/lib/apt/lists/* \
   && corepack enable
 
@@ -127,8 +127,9 @@ COPY scripts/create-provider-pack-archive.mjs scripts/link-plugin-dev-sdk.mjs sc
 COPY packages/paperclip-eval-kernel /packages/paperclip-eval-kernel
 COPY packages/paperclip-runner /packages/paperclip-runner
 # build:typescript checks the Runner's generated provider-failure contract
-# against this copy, which @paperclipai/shared owns.
-COPY packages/shared/src/provider-failure.generated.ts /packages/shared/src/
+# and the Antigravity model catalog against these copies, which
+# @paperclipai/shared owns.
+COPY packages/shared/src/provider-failure.generated.ts packages/shared/src/antigravity-models.generated.ts /packages/shared/src/
 
 # Debian bookworm is the oldest glibc any consumer runs, so a daemon compiled
 # here also runs on trixie. The pack copies this Node binary as its own
@@ -395,10 +396,11 @@ COPY scripts/docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 # Installed dependencies are ~2.9 GB of /app and change only with the lockfile.
-# Copied from the deps stage as their own layer, a commit that leaves the
-# lockfile alone does not push or pull them again. The build stage writes
-# nothing under the root node_modules, so the rest of /app is copied without it.
-COPY --chown=node:node --from=deps /app/node_modules /app/node_modules
+# Copied from the deps stage as their own linked layer so a commit that leaves
+# the lockfile alone neither re-copies 2.9 GB onto the parent layer nor pushes
+# or pulls them again. The build stage writes nothing under the root
+# node_modules, so the rest of /app is copied without it.
+COPY --link --chown=${USER_UID}:${USER_GID} --from=deps /app/node_modules /app/node_modules
 COPY --chown=node:node --exclude=node_modules --from=build /app /app
 
 # Large provider binaries first, linked so the layer does not depend on the

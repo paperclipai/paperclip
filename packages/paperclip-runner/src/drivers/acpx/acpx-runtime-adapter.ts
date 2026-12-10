@@ -1,3 +1,4 @@
+import { AcpxRecoveryIdentityMismatch, assertAcpxProviderSessionIds } from "./recovery-identity.js";
 import { admitAcpxSessionContext } from "./session-context-admission.js";
 import { createKimiInstructionAdmission } from "./kimi-instructions.js";
 import { kimiReadOnlyPermissionAllowed } from "./kimi-config.js";
@@ -8,7 +9,7 @@ import { createGrokSessionOpenGuard } from "./grok-session-rules.js";
 import { resolveClaudeEffort, createClaudeEffortAdmission } from "./claude-effort.js";
 import { CLAUDE_ASYNC_TASKS_CAPABILITY } from "./claude-background-tasks.js";
 import { ClaudeProviderCycles } from "./claude-provider-turns.js";
-import { acpxProviderFailure, acpxTypedSessionFailureClientCapabilities, acpxTypedTerminalSessionFailure, type AcpxTerminalSessionFailure } from "./provider-failure.js";
+import { ANTIGRAVITY_MODEL_UNAVAILABLE, acpxProviderFailure, acpxTypedSessionFailureClientCapabilities, acpxTypedTerminalSessionFailure, type AcpxTerminalSessionFailure } from "./provider-failure.js";
 import type { ProviderFailure } from "../../contracts/provider-failure.generated.js";
 import { createPiThinkingAdmission, resolvePiThinkingLevel } from "./pi-thinking.js";
 import { usesPreconfiguredHome } from "../preconfigured-home.js";
@@ -51,8 +52,10 @@ import { createAcpxEffectiveModelGate, type AcpxEffectiveModelGate, type AcpxMod
 import { AcpxApprovalRequiredError, decideAcpxPermission } from "./permission-policy.js";
 import { ACPX_CAPABILITY_PROFILES } from "./capability-profiles.js";
 import { createCursorInstructionAdmission } from "./cursor-instructions.js";
-import { createAntigravityAdmission } from "./antigravity-admission.js";
 import { createAcpxModeBinding } from "./provider-mode.js";
+import { openAntigravityAcpRuntime } from "./antigravity-acp-runtime.js";
+import { openAntigravitySwarmRuntime } from "./antigravity-swarm-runtime.js";
+import { isAntigravitySwarmRoute } from "./antigravity-swarm-route.js";
 import { isAcpPromptRequest, type AcpxTurnDispatchJournal } from "./turn-dispatch-journal.js";
 import { assertCopilotPromptPolicy, createCopilotPolicyEnforcement, type CopilotPolicyEnforcement } from "./copilot-policy.js";
 import { acpxElicitationHandler, createAcpxPermissionReplyConfirmations, withReturnedResponseDelivery, type AcpxHostExtensionRequestHandler, type AcpxHostPermissionHandler } from "./interaction-delivery.js";
@@ -223,6 +226,11 @@ export async function openQualifiedAcpxRuntime(
   // tree when Node cannot safely signal a verified provider process group.
   assertVerifiedAcpxProviderPlatform(dependencies.platform ?? process.platform);
   options.signal?.throwIfAborted();
+  // Antigravity runs Google's pinned `agy acp` CLI directly (never through ACPX):
+  // trusted `/swarm` turns use `antigravity-swarm-runtime.ts`, and ordinary turns
+  // use `antigravity-acp-runtime.ts`.
+  if (isAntigravitySwarmRoute(options.profile.agent, options.mode)) return openAntigravitySwarmRuntime(options);
+  if (options.profile.agent === "antigravity") return openAntigravityAcpRuntime(options);
   const credentialFenceFds = options.credentialFenceFds;
   if (
     !Array.isArray(credentialFenceFds) ||
@@ -413,7 +421,7 @@ export async function openQualifiedAcpxRuntime(
   const commandLaunches = { count: 0, refreshConsumedCommand: options.refreshConsumedCommand };
   const modeBinding = createAcpxModeBinding(options.profile.agent, options.mode);
   const selectedPiThinkingLevel = resolvePiThinkingLevel(options.profile.agent, options.piThinkingLevel);
-  const piThinking = selectedPiThinkingLevel ? createPiThinkingAdmission(selectedPiThinkingLevel, { restoring: options.restoringSession }) : undefined;
+  const piThinking = selectedPiThinkingLevel ? createPiThinkingAdmission(selectedPiThinkingLevel, { restoring: options.resumeIdentity !== undefined }) : undefined;
   const selectedClaudeEffort = resolveClaudeEffort(options.profile.agent, options.claudeEffort);
   const selectedGrokEffort = resolveGrokEffort(options.profile.agent, options.grokEffort);
   const grokDisableWebSearch = resolveGrokDisableWebSearch(options.profile.agent, options.grokDisableWebSearch);
@@ -424,10 +432,7 @@ export async function openQualifiedAcpxRuntime(
     : options.profile.agent === "cursor"
     ? createCursorInstructionAdmission(options.systemInstructions)
     : null;
-  const antigravityAdmission = options.profile.agent === "antigravity"
-    ? createAntigravityAdmission(options.systemInstructions, options.profile.reportedModelId)
-    : null;
-  const contextAdmission = instructionAdmission ?? antigravityAdmission;
+  const contextAdmission = instructionAdmission;
   const mcpBearerVariable = (index: number): string | undefined =>
     options.profile.agent === "claude" ? `PAPERCLIP_ACPX_MCP_BEARER_${index}` : undefined;
   const mcpBearerEnvironment = Object.fromEntries(options.mcpServers.flatMap((server, index) => {
@@ -471,7 +476,6 @@ export async function openQualifiedAcpxRuntime(
       const effort = effortAdmission?.createGuard();
       return (direction: "inbound" | "outbound", message: unknown) => { open(direction, message); effort?.(direction, message); };
     } } : effortAdmission ? { protocolGuardFactory: () => effortAdmission.createGuard() } : {}),
-    ...(antigravityAdmission ? { protocolGuardFactory: () => antigravityAdmission.createGuard() } : {}),
     sessionStore,
     agentRegistry: createRegistry({
       // Preserve Claude's ACP capability identity. This is metadata only: the
@@ -661,10 +665,24 @@ export async function openQualifiedAcpxRuntime(
 
   let handle: AcpRuntimeHandle | null = null;
   const ensuredSession = Promise.resolve()
-    .then(() => options.restoringSession ? undefined : resetAbandonedBootstrapRecord(baseStore, options.providerSessionKey))
+    .then(async () => {
+      const expected = options.resumeIdentity;
+      if (!expected) return resetAbandonedBootstrapRecord(baseStore, options.providerSessionKey);
+      if (expected.acpxRecordId !== options.providerSessionKey) {
+        throw new AcpxRecoveryIdentityMismatch("acpxRecordId");
+      }
+      const saved = await baseStore.load(options.providerSessionKey);
+      if (saved) {
+        assertPersistedSessionIdentity(saved, expected);
+        if (saved.acpx?.reset_on_next_ensure === true) {
+          throw new AcpxRecoveryIdentityMismatch("reset_on_next_ensure");
+        }
+      }
+    })
     .then(() =>
       runtime.ensureSession({
         sessionKey: options.providerSessionKey,
+        ...(options.resumeIdentity ? { resumeSessionId: options.resumeIdentity.backendSessionId } : {}),
         agent: options.profile.agent,
         mode: "persistent",
         cwd: options.cwd,
@@ -1944,6 +1962,14 @@ async function* eventsAfterLifetimeOwnership<T>(
   yield* events;
 }
 
+function assertPersistedSessionIdentity(record: AcpSessionRecord, identity: AcpxRuntimePortIdentity): void {
+  assertAcpxProviderSessionIds(identity, {
+    acpxRecordId: record.acpxRecordId,
+    backendSessionId: record.acpSessionId,
+    agentSessionId: nonEmptyRuntimeIdentity(record.agentSessionId) ?? record.acpSessionId,
+  });
+}
+
 async function persistedRuntimeStatus(
   sessionStore: AcpSessionStore,
   handle: AcpRuntimeHandle,
@@ -1957,30 +1983,19 @@ async function persistedRuntimeStatus(
       { code: "ACPX_PERSISTED_SESSION_MISSING" },
     );
   }
-  const persistedAgentSessionId =
-    nonEmptyRuntimeIdentity(record.agentSessionId) ?? record.acpSessionId;
-  if (
-    record.acpxRecordId !== identity.acpxRecordId ||
-    record.acpSessionId !== identity.backendSessionId ||
-    persistedAgentSessionId !== identity.agentSessionId
-  ) {
-    throw Object.assign(
-      new Error("The persisted ACPX session identity changed after admission"),
-      { code: "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH" },
-    );
-  }
+  assertPersistedSessionIdentity(record, identity);
   const currentModelId = record.acpx?.current_model_id;
   const availableModelIds = record.acpx?.available_models;
   return {
     summary: [
       `session=${record.acpxRecordId}`,
       `backendSessionId=${record.acpSessionId}`,
-      `agentSessionId=${persistedAgentSessionId}`,
+      `agentSessionId=${identity.agentSessionId}`,
       record.closed === true ? "closed" : "open",
     ].join(" "),
     acpxRecordId: record.acpxRecordId,
     backendSessionId: record.acpSessionId,
-    agentSessionId: persistedAgentSessionId,
+    agentSessionId: identity.agentSessionId,
     lastRequestId: record.lastRequestId,
     requestTokenUsage: structuredClone(record.request_token_usage ?? {}),
     promptMessageIds: (record.messages ?? []).flatMap(message => typeof message === "object" && message !== null && "User" in message ? [message.User.id] : []),
@@ -2579,7 +2594,7 @@ function definedEnvironment(
 }
 
 /** A typed AIR session failure fails the turn even though ACP reported a normal stop. */
-function typedTerminalTurnResult(
+export function typedTerminalTurnResult(
   result: AcpRuntimeTurnResult,
   onFailure?: (failure: AcpxTerminalSessionFailure) => void,
 ): AcpRuntimeTurnResult {
@@ -2590,6 +2605,15 @@ function typedTerminalTurnResult(
     onFailure?.(failure);
   } catch {
     // Diagnostics cannot change the failed terminal outcome.
+  }
+  const provider = failure.provider;
+  if (provider?.kind === "model_unavailable") {
+    // Permanent: never an accepted result and never retried as capacity. The
+    // server words it from these fields, without provider text.
+    const error = { message: "The selected model is not available for this connection.",
+      code: ANTIGRAVITY_MODEL_UNAVAILABLE, retryable: false,
+      ...(provider.model ? { model: provider.model } : {}), ...(provider.route ? { route: provider.route } : {}) };
+    return { status: "failed", error };
   }
   return { status: "failed", error: { message: `ACP agent reported a terminal ${failure.category} failure.`, code: "RUNTIME" } };
 }

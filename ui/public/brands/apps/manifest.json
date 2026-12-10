@@ -2,6 +2,17 @@
   "schemaVersion": 1,
   "providers": [
     {
+      "slug": "21st-dev",
+      "provider": "21st Dev",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/21st-dev.svg",
+      "aliases": [
+        "21st",
+        "21st.dev",
+        "Magic MCP"
+      ]
+    },
+    {
       "slug": "1password",
       "provider": "1Password",
       "catalogVisible": true,
@@ -26,6 +37,16 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/anthropic.svg",
       "darkAsset": "/brands/apps/anthropic-dark.svg"
+    },
+    {
+      "slug": "antigravity",
+      "provider": "Antigravity",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/antigravity.svg",
+      "aliases": [
+        "google antigravity",
+        "google antigravity and gemini"
+      ]
     },
     {
       "slug": "arcade",
@@ -215,7 +236,7 @@
     {
       "slug": "google",
       "provider": "Google",
-      "catalogVisible": true,
+      "catalogVisible": false,
       "localAsset": "/brands/apps/google.svg"
     },
     {
@@ -301,11 +322,23 @@
       "localAsset": "/brands/apps/kernel.svg"
     },
     {
+      "slug": "kitful",
+      "provider": "Kitful",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/kitful.svg"
+    },
+    {
       "slug": "linear",
       "provider": "Linear",
       "catalogVisible": true,
       "localAsset": "/brands/apps/linear.svg",
       "darkAsset": "/brands/apps/linear-dark.svg"
+    },
+    {
+      "slug": "linkedin",
+      "provider": "LinkedIn",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/linkedin.svg"
     },
     {
       "slug": "local-falcon",
@@ -450,6 +483,12 @@
     {
       "slug": "slack",
       "provider": "Slack",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/slack.svg"
+    },
+    {
+      "slug": "slackbot",
+      "provider": "Slackbot",
       "catalogVisible": true,
       "localAsset": "/brands/apps/slack.svg"
     },
@@ -741,6 +780,26 @@
       "provider": "Tailscale",
       "catalogVisible": false,
       "localAsset": "/brands/apps/tailscale.png"
+    },
+    {
+      "slug": "spreadjam",
+      "provider": "SpreadJam",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/spreadjam.svg"
+    },
+    {
+      "slug": "okara",
+      "provider": "Okara",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/okara.svg",
+      "darkAsset": "/brands/apps/okara-dark.svg"
+    },
+    {
+      "slug": "buffer",
+      "provider": "Buffer",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/buffer.svg",
+      "darkAsset": "/brands/apps/buffer-dark.svg"
     }
   ]
 }

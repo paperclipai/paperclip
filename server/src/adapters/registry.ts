@@ -2,6 +2,7 @@ import { pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-r
 import { HttpError } from "../errors.js";
 import type { AdapterRuntimeCommandSpec, ServerAdapterModule } from "./types.js";
 import { parseAdapterModelsEnv } from "../services/adapter-models-env.js";
+import { isAiKeyVerificationFailureCode } from "../services/ai-api-key-failures.js";
 import { validateAiApiKey } from "../services/ai-api-key-test.js";
 import type { AdapterEnvironmentTestResult } from "@paperclipai/shared";
 import { stampClaudeAgentIdHeader } from "./claude-agent-id-header.js";
@@ -17,6 +18,7 @@ import {
   execute as claudeExecute,
   listClaudeSkills,
   syncClaudeSkills,
+  canDiscoverClaudeModels,
   listClaudeModels,
   refreshClaudeModels,
   testEnvironment as claudeTestEnvironment,
@@ -169,9 +171,10 @@ async function verifyNativeAcpxApiKey(
   } catch (error) {
     const details = error && typeof error === "object" && "details" in error
       ? error.details as { code?: string } | undefined : undefined;
+    const code = isAiKeyVerificationFailureCode(details?.code) ? details.code : "ai_connection_verification_failed";
+    const reason = code !== "ai_connection_verification_failed" && error instanceof Error ? error.message : "Check the connection and try again.";
     return { ...result, status: "fail", checks: [...result.checks, {
-      code: details?.code === "ai_connection_api_key_rejected" ? details.code : "ai_connection_verification_failed",
-      level: "error", message: `Could not verify the ${account.name} API key. Check the connection and try again.`,
+      code, level: "error", message: `Could not verify the ${account.name} API key. ${reason}`,
     }] };
   }
 }
@@ -1009,6 +1012,29 @@ const piLocalAdapter: ServerAdapterModule = {
   agentConfigurationDoc: piAgentConfigurationDoc,
 };
 
+const headlessAdapter: ServerAdapterModule = {
+  type: "headless",
+  runtimeToolDelivery: "invocation_context",
+  execute: async (ctx) => {
+    ctx.onDispatch?.();
+    return { exitCode: 0, signal: null, timedOut: false };
+  },
+  testEnvironment: async () => ({
+    adapterType: "headless",
+    status: "pass",
+    checks: [],
+    testedAt: new Date().toISOString(),
+  }),
+  models: [],
+  supportsLocalAgentJwt: false,
+  agentConfigurationDoc: `# headless agent configuration
+
+Adapter: headless (Headless (CLI / SDK))
+
+Pull-only headless identity. Headless agents pull tasks and subscribe to board events using their agent API key rather than being spawned by the heartbeat runner.
+`,
+};
+
 const adaptersByType = new Map<string, ServerAdapterModule>();
 
 // For builtin types that are overridden by an external adapter, we keep the
@@ -1038,6 +1064,7 @@ function registerBuiltInAdapters() {
     openclawGatewayAdapter,
     processAdapter,
     httpAdapter,
+    headlessAdapter,
   ]) {
     adaptersByType.set(adapter.type, adapter);
   }
@@ -1138,7 +1165,7 @@ export function registerServerAdapter(adapter: ServerAdapterModule): void {
 
 export function unregisterServerAdapter(type: string): void {
   assertExternalAdapterCodeAllowed();
-  if (type === processAdapter.type || type === httpAdapter.type) return;
+  if (type === processAdapter.type || type === httpAdapter.type || type === headlessAdapter.type) return;
   if (builtinFallbacks.has(type)) {
     pausedOverrides.delete(type);
     const fallback = builtinFallbacks.get(type);
@@ -1203,6 +1230,14 @@ function declaredModelsForAdapter(type: string): { id: string; label: string }[]
     : null;
 }
 
+export function canRefreshAdapterModels(type: string): boolean {
+  if (getDeclaredAdapterModels()?.[type]?.length) return false;
+  const adapter = findActiveServerAdapter(type);
+  if (adapter === claudeLocalAdapter) return canDiscoverClaudeModels();
+  if (adapter === codexLocalAdapter) return false;
+  return Boolean(adapter?.refreshModels || adapter?.listModels);
+}
+
 export async function listAdapterModels(type: string): Promise<{ id: string; label: string }[]> {
   const declaredModels = declaredModelsForAdapter(type);
   if (declaredModels) return declaredModels;
@@ -1247,9 +1282,9 @@ export function listServerAdapters(): ServerAdapterModule[] {
  */
 export function listEnabledServerAdapters(disabled: string[]): ServerAdapterModule[] {
   const disabledSet = disabled.length > 0 ? new Set(disabled) : null;
-  return disabledSet
-    ? Array.from(adaptersByType.values()).filter((a) => !disabledSet.has(a.type))
-    : Array.from(adaptersByType.values());
+  return Array.from(adaptersByType.values()).filter(
+    (a) => a.type !== headlessAdapter.type && (!disabledSet || !disabledSet.has(a.type)),
+  );
 }
 
 export async function detectAdapterModel(

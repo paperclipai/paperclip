@@ -1,3 +1,4 @@
+import { ProjectGitAuthorizationRequestCard } from "@/components/ProjectGitAuthorizationRequestCard";
 import { itemVerdictHref } from "@/lib/item-verdict-links";
 import { Link } from "@/lib/router";
 import {
@@ -71,6 +72,7 @@ import {
 } from "@/lib/issue-thread-interactions";
 import { claimReviseDraftWork, clearReviseDraft, getReviseDraft, releaseReviseDraftWork, reviseDraftKey, updateReviseDraft, useReviseDraft } from "@/lib/revise-draft-store";
 import { cn } from "@/lib/utils";
+import { isOnboardingWelcomeChoice } from "@/lib/onboarding-chat";
 import { QuestionForm } from "./QuestionForm";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskCommitment } from "@/components/coordinator/CoordinatorTaskCommitment";
@@ -826,6 +828,19 @@ function AskUserQuestionsCard({
   mentions?: MentionOption[];
 }) {
   const questionSet = questionSetForInteraction(interaction);
+  const [startingPoint, taskDescription] = questionSet.questions;
+  const taskOption = isOnboardingWelcomeChoice(interaction)
+    ? startingPoint?.options?.find(option => option.id === "do_task")
+    : undefined;
+  const inlineTask = startingPoint && taskOption && taskDescription?.id === "task_description";
+  const formSet = inlineTask ? {
+    ...questionSet,
+    questions: [{
+      ...startingPoint,
+      options: startingPoint.options?.filter(option => option.id !== taskOption.id),
+      customAnswer: { enabled: true as const, label: taskOption.label, placeholder: taskDescription.prompt },
+    }],
+  } : questionSet;
   const initialResponse = questionResponseForInteraction(
     interaction,
     questionSet,
@@ -833,7 +848,7 @@ function AskUserQuestionsCard({
   return (
     <QuestionForm
       id={interaction.id}
-      questionSet={questionSet}
+      questionSet={formSet}
       initialResponse={initialResponse}
       implicitCustomAnswer={interaction.payload.questionSet === undefined}
       draftKey={draftKey}
@@ -841,13 +856,19 @@ function AskUserQuestionsCard({
       imageUploadHandler={onUploadImage}
       mentions={mentions}
       onSubmit={async (response) => {
-        const answers: AskUserQuestionsAnswer[] = questionSet.questions.map(
+        const answers: AskUserQuestionsAnswer[] = formSet.questions.flatMap(
           (question) => {
             const answer = response.answers[question.id];
             const otherText =
               question.answerMode === "text"
                 ? (interaction.payload.questionSet ? answer?.text : answer?.text?.trim())
                 : answer?.customText?.trim();
+            if (inlineTask && otherText) {
+              return [
+                { questionId: question.id, optionIds: [taskOption.id] },
+                { questionId: taskDescription.id, optionIds: [], otherText },
+              ];
+            }
             return {
               questionId: question.id,
               optionIds:
@@ -2046,7 +2067,7 @@ export function TaskChatCompactInteractionCard({
   if (coordinatorEnabled && presentation === "timeline" && ["accepted", "answered", "rejected"].includes(interaction.status)
     && interaction.kind !== "connection_intent"
     && interaction.kind !== "request_item_verdicts"
-    && !(interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.secretProposal || interaction.payload.connectionAuthorization))) {
+    && !(interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.secretProposal || interaction.payload.connectionAuthorization || interaction.payload.projectGitAuthorization))) {
     return <CoordinatorInteractionReceipt interaction={interaction} />;
   }
 
@@ -2118,6 +2139,10 @@ export function TaskChatCompactInteractionCard({
           onUploadImage={onUploadImage}
           mentions={mentions}
         />
+      ) : interaction.kind === "request_confirmation" && interaction.payload.projectGitAuthorization ? (
+        <ProjectGitAuthorizationRequestCard interaction={interaction} externalReferences={externalReferences}
+          onAccept={onAcceptInteraction ? grantId => onAcceptInteraction(interaction, undefined, [grantId]) : undefined}
+          onReject={onRejectInteraction ? () => onRejectInteraction(interaction) : undefined} />
       ) : interaction.kind === "request_confirmation" ? (
         <ConfirmationCard
           interaction={interaction}

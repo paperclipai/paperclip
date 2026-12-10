@@ -1,0 +1,29 @@
+name: Release parity qualification
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+    paths:
+      - .nvmrc
+      - Dockerfile
+      - .github/workflows/pr-trusted.yml
+      - .github/workflows/release-verify.yml
+      - .github/workflows/merge-queue-checks.yml
+      - .github/workflows/ci-release-qualification.yml
+      - .github/workflows/docker.yml
+      - .github/workflows/docker-merge-group.yml
+      - .github/workflows/macos-runner-runtime.yml
+      - scripts/application-node-policy*
+      - scripts/check-node-version-policy.mjs
+      - scripts/ci/merge-queue-health*
+      - scripts/ci/vitest-retry*
+      - scripts/__tests__/merge-queue-checks-workflow.test.mjs
+  workflow_dispatch: null
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qualification:
+    uses: ./.github/workflows/merge-queue-checks.yml

@@ -21,7 +21,7 @@ const mockSecretService = vi.hoisted(() => ({
   normalizeAdapterConfigForPersistence: vi.fn(async (_companyId: string, config: Record<string, unknown>) => config),
   resolveAdapterConfigForRuntime: vi.fn(async (_companyId: string, config: Record<string, unknown>) => ({ config })),
   collectMissingRuntimeBindings: vi.fn(async () => [] as Array<Record<string, unknown>>),
-  resolveEnvBindings: vi.fn(async () => ({
+  resolveEnvBindings: vi.fn(async (_companyId: string, _env: Record<string, unknown>) => ({
     env: {} as Record<string, string>,
     secretKeys: new Set<string>(),
     manifest: [],
@@ -761,7 +761,7 @@ describe("agent test-environment route", () => {
     expect(testEnvironmentSpy).not.toHaveBeenCalled();
   });
 
-  it.each(["CURSOR_API_KEY", "KIMI_MODEL_API_KEY", "ZAI_API_KEY", "KIMI_API_KEY", "MINIMAX_API_KEY"])("accepts %s as a probe-only credential", async (key) => {
+  it.each(["CURSOR_API_KEY", "KIMI_MODEL_API_KEY", "ZAI_API_KEY", "KIMI_API_KEY", "MINIMAX_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"])("accepts %s as a probe-only credential", async (key) => {
     const app = await createApp();
     const res = await request(app)
       .post("/api/companies/company-1/adapters/external_test/test-environment")
@@ -769,6 +769,61 @@ describe("agent test-environment route", () => {
     expect(res.status).toBe(200);
     expect(mockSecretService.normalizeAdapterConfigForPersistence.mock.calls[0]?.[1]).toEqual({});
     expect(testEnvironmentSpy.mock.calls[0]?.[0].config.env).toEqual({ [key]: "probe-only-key" });
+  });
+
+  it("strips stale secret refs overridden by testCredentials before persistence and runtime secret resolution", async () => {
+    const { HttpError } = await import("../errors.js");
+    const staleSecretId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const envId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    mockEnvironmentService.getById.mockResolvedValue({
+      id: envId,
+      companyId: "company-1",
+      name: "Local",
+      driver: "local",
+      status: "active",
+      config: {},
+      envVars: {
+        GEMINI_API_KEY: { type: "secret_ref", secretId: staleSecretId, version: "latest" },
+        GOOGLE_GENERATIVE_AI_API_KEY: { type: "secret_ref", secretId: staleSecretId, version: "latest" },
+        KEEP_ENV: { type: "plain", value: "keep-env-value" },
+      },
+    });
+    mockSecretService.normalizeAdapterConfigForPersistence.mockImplementation(async (_companyId, config) => {
+      const env = (config.env ?? {}) as Record<string, unknown>;
+      if ("GEMINI_API_KEY" in env || "GOOGLE_GENERATIVE_AI_API_KEY" in env) throw new HttpError(404, "Secret not found");
+      return config;
+    });
+    mockSecretService.resolveAdapterConfigForRuntime.mockImplementation(async (_companyId, config) => {
+      const env = (config.env ?? {}) as Record<string, unknown>;
+      if ("GEMINI_API_KEY" in env || "GOOGLE_GENERATIVE_AI_API_KEY" in env) throw new HttpError(404, "Secret not found");
+      return { config };
+    });
+    mockSecretService.resolveEnvBindings.mockImplementation(async (_companyId, env) => {
+      if ("GEMINI_API_KEY" in env || "GOOGLE_GENERATIVE_AI_API_KEY" in env) throw new HttpError(404, "Secret not found");
+      return { env: { KEEP_ENV: "keep-env-value" }, secretKeys: new Set<string>(), manifest: [] };
+    });
+    const app = await createApp();
+
+    const res = await request(app)
+      .post("/api/companies/company-1/adapters/external_test/test-environment")
+      .send({
+        environmentId: envId,
+        adapterConfig: {
+          env: {
+            GEMINI_API_KEY: { type: "secret_ref", secretId: staleSecretId, version: "latest" },
+            GOOGLE_GENERATIVE_AI_API_KEY: { type: "secret_ref", secretId: staleSecretId, version: "latest" },
+            OTHER_PLAIN: "other-value",
+          },
+        },
+        testCredentials: { GEMINI_API_KEY: "fresh-gemini-key" },
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(testEnvironmentSpy.mock.calls[0]?.[0].config.env).toEqual({
+      KEEP_ENV: "keep-env-value",
+      OTHER_PLAIN: "other-value",
+      GEMINI_API_KEY: "fresh-gemini-key",
+    });
   });
 
   it("maps the Hermes gateway probe key without passing it to persistence", async () => {

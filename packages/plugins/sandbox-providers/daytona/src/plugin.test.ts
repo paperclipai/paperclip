@@ -757,9 +757,9 @@ describe("Daytona sandbox provider plugin", () => {
 
   it("bumps the plugin version so the server reconciles the stored manifest", () => {
     // The bundled-plugin boot reconcile refreshes the stored manifest for an
-    // existing install only when the version changes. The acquisition budget needs
-    // the bump to reach an existing install.
-    expect(manifest.version).toBe("0.1.10");
+    // existing install only when the version changes. The acquisition budget and
+    // default disk size need the bump to reach an existing install.
+    expect(manifest.version).toBe("0.1.11");
   });
 
   it.each([false, true])("closes duplex routes on lease release even when bridge drain hangs: %s", async (hangDrain) => {
@@ -1747,6 +1747,84 @@ describe("Daytona sandbox provider plugin", () => {
       expect(readEnvironmentAcquisitionDiagnostic(failure)).toMatchObject({ phase: "create", providerState: "error" });
       expect(environmentAcquireErrorData(failure)).toMatchObject({
         schema: "paperclip/environment-acquire-error/v1", acquisitionDiagnostic: { phase: "create", providerState: "error" } });
+    });
+
+    it.each(["creating", "pending_build", "building_snapshot", "pulling_snapshot", "starting", "error"] as const)(
+      "reports a sandbox that failed during %s as a removed allocation with its observed step",
+      async (state) => {
+        const startError = new Error(
+          'Sandbox failed to start: Error response from daemon: Unavailable: connection error: desc = "transport: Error while dialing: dial unix:///run/containerd/containerd.sock: timeout"',
+        );
+        mockCreate.mockRejectedValue(startError);
+        let orphan: ReturnType<typeof ownedSandbox>;
+        mockGet.mockImplementation(async () => {
+          orphan = { ...ownedSandbox(), id: "private-sandbox-id", state };
+          orphan.delete.mockImplementation(async () => { orphan.state = "destroyed"; });
+          return orphan;
+        });
+        const failure = await plugin.definition.onEnvironmentAcquireLease!(params).catch(error => error);
+        expect(orphan!.delete).toHaveBeenCalledWith(10, true);
+        expect(failure).toBeInstanceOf(PluginEnvironmentAcquisitionError);
+        expect(failure.message).not.toContain("private-sandbox-id");
+        expect(failure.cause).toBe(startError);
+        expect(readEnvironmentCreationCleanupError(failure)).toBeNull();
+        expect(readEnvironmentAcquisitionDiagnostic(failure)).toMatchObject({ phase: "create", providerState: state });
+        expect(environmentAcquireErrorData(failure)).toMatchObject({
+          schema: "paperclip/environment-acquire-error/v1", acquisitionDiagnostic: { phase: "create", providerState: state },
+        });
+      },
+    );
+
+    it.each(["destroyed", "stopped", "unknown", undefined])(
+      "reports a removed sandbox in state %s as providerState other when create fails without an HTTP status",
+      async (state) => {
+        const startError = new Error(
+          'Sandbox failed to start: Error response from daemon: Unavailable: connection error: desc = "transport: Error while dialing: dial unix:///run/containerd/containerd.sock: timeout"',
+        );
+        mockCreate.mockRejectedValue(startError);
+        let orphan: ReturnType<typeof ownedSandbox>;
+        mockGet.mockImplementation(async () => {
+          orphan = { ...ownedSandbox(), id: "private-sandbox-id", state: state as string };
+          orphan.delete.mockImplementation(async () => { orphan.state = "destroyed"; });
+          return orphan;
+        });
+        const failure = await plugin.definition.onEnvironmentAcquireLease!(params).catch(error => error);
+        expect(orphan!.delete).toHaveBeenCalledWith(10, true);
+        expect(failure).toBeInstanceOf(PluginEnvironmentAcquisitionError);
+        expect(failure.message).not.toContain("private-sandbox-id");
+        expect(failure.cause).toBe(startError);
+        expect(readEnvironmentAcquisitionDiagnostic(failure)).toMatchObject({ phase: "create", providerState: "other" });
+        expect(environmentAcquireErrorData(failure)).toMatchObject({
+          schema: "paperclip/environment-acquire-error/v1", acquisitionDiagnostic: { phase: "create", providerState: "other" },
+        });
+      },
+    );
+
+    it.each([400, 401, 403, 404, 422])(
+      "keeps a deterministic HTTP %i create error when the removed sandbox was in error or creating",
+      async (statusCode) => {
+        const httpError = Object.assign(new Error(`HTTP ${statusCode} deterministic refusal`), { statusCode });
+        mockCreate.mockRejectedValue(httpError);
+        mockGet.mockImplementation(async () => ({ ...ownedSandbox(), state: "creating" }));
+        const failure = await plugin.definition.onEnvironmentAcquireLease!(params).catch(error => error);
+        expect(failure).toBe(httpError);
+        expect(failure).not.toBeInstanceOf(PluginEnvironmentAcquisitionError);
+        expect(environmentAcquireErrorData(failure)).toEqual({
+          schema: "paperclip/environment-acquire-error/v1",
+          providerDiagnostic: { httpStatus: statusCode },
+        });
+      },
+    );
+
+    it("preserves transport error codes when a removed creation failed with a Daytona connection error", async () => {
+      const connError = Object.assign(new Error("read EADDRNOTAVAIL"), { name: "DaytonaConnectionError", code: undefined });
+      mockCreate.mockRejectedValue(connError);
+      mockGet.mockImplementation(async () => ({ ...ownedSandbox(), state: "creating" }));
+      const failure = await plugin.definition.onEnvironmentAcquireLease!(params).catch(error => error);
+      expect(failure).toBeInstanceOf(PluginEnvironmentAcquisitionError);
+      expect(readEnvironmentAcquireErrorDiagnostic({ data: environmentAcquireErrorData(failure) }))
+        .toEqual({ errorCode: "CONNECTION_FAILED" });
+      expect(readEnvironmentAcquisitionDiagnostic(failure)).toMatchObject({ phase: "create", providerState: "creating" });
     });
 
     it.each(["build_failed", "started"])("keeps the create error when the removed sandbox was %s", async (state) => {
@@ -7884,8 +7962,49 @@ describe("daytona manifest form defaults", () => {
   it("pre-fills sizing and image fields for the environment form", () => {
     expect(properties.cpu?.default).toBe(4);
     expect(properties.memory?.default).toBe(4);
-    expect(properties.disk?.default).toBe(10);
+    expect(properties.disk?.default).toBe(20);
     expect(properties.image?.default).toBe("daytonaio/sandbox:0.8.0");
+  });
+
+  it("validates and passes the default 20 GiB disk size through image-backed sandbox creation", async () => {
+    process.env.DAYTONA_API_KEY = "host-key";
+    const sandbox = createMockSandbox();
+    mockCreate.mockResolvedValue(sandbox);
+    const defaultConfig = {
+      image: properties.image?.default,
+      cpu: properties.cpu?.default,
+      memory: properties.memory?.default,
+      disk: properties.disk?.default,
+      timeoutMs: 300000,
+      reuseLease: false,
+    };
+
+    const validation = await plugin.definition.onEnvironmentValidateConfig?.({
+      driverKey: "daytona",
+      config: defaultConfig,
+    });
+    expect(validation).toMatchObject({
+      ok: true,
+      normalizedConfig: { image: "daytonaio/sandbox:0.8.0", cpu: 4, memory: 4, disk: 20 },
+    });
+
+    const lease = await plugin.definition.onEnvironmentAcquireLease?.({
+      driverKey: "daytona",
+      companyId: "company-1",
+      environmentId: "env-1",
+      runId: "run-default-disk",
+      agentId: "agent-1",
+      executionWorkspaceId: "workspace-1",
+      adapterType: "paperclip_runner",
+      config: defaultConfig,
+    });
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+    const [createParams] = mockCreate.mock.calls[0] as [Record<string, unknown>];
+    expect(createParams).toMatchObject({
+      image: "daytonaio/sandbox:0.8.0",
+      resources: { cpu: 4, memory: 4, disk: 20, gpu: undefined },
+    });
+    expect(lease?.metadata).toMatchObject({ disk: 20 });
   });
 
   it("keeps each default within its own schema constraints", () => {
