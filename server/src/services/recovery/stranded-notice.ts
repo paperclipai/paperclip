@@ -169,13 +169,43 @@ export function buildWorkspaceValidationRecoveryNoticeSeed(): StrandedRecoveryNo
 }
 
 export const SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON = "sandbox_provider_plugin_not_ready";
+const REMOTE_WORKSPACE_ENVIRONMENT_BODY =
+  "The agent did not start because this task's saved workspace is kept in remote workspace storage, "
+  + "and the agent's environment cannot use it. Only a Paperclip Runner agent in a sandbox environment, or a supported agent in an SSH environment, can continue this workspace.";
 export const REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION = "Assign the task to an agent whose environment can use this saved workspace, or change this agent's environment, then press Retry.";
 // Only the owning agent continues a plugin workspace; another agent in that
 // environment detaches it and starts in a new workspace.
 export const RETAINED_WORKSPACE_OWNER_AGENT_NEXT_ACTION = "To continue the saved work, assign the task back to the agent that keeps its saved workspace, then press Retry. "
   + "Another agent in that environment starts in a new workspace.";
 export const RETAINED_WORKSPACE_ENVIRONMENT_NEXT_ACTION = "To continue the saved work, change this agent's environment back to the one that keeps its saved workspace, then press Retry.";
+const PROJECT_STORAGE_ENVIRONMENT_BODY =
+  "The agent did not start because the project that stores this task's files uses workspace storage that the agent's environment cannot use.";
 export const PROJECT_STORAGE_ENVIRONMENT_NEXT_ACTION = "Assign the task to an agent whose environment can use this project's workspace storage, or choose a workspace from a project for this agent's environment, then press Retry.";
+
+export function isWorkspaceEnvironmentIncompatibilityReason(reason: unknown): boolean {
+  return reason === PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE || reason === REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE;
+}
+
+export function describeWorkspaceEnvironmentIncompatibility(configuration: unknown): {
+  reason: typeof PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE | typeof REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE;
+  message: string;
+} | null {
+  if (!configuration || typeof configuration !== "object") return null;
+  const reason = readNonEmptyStringField(configuration as Record<string, unknown>, "reason");
+  if (reason === PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE) {
+    return {
+      reason,
+      message: `${PROJECT_STORAGE_ENVIRONMENT_BODY} ${PROJECT_STORAGE_ENVIRONMENT_NEXT_ACTION}`,
+    };
+  }
+  if (reason === REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE) {
+    return {
+      reason,
+      message: `${REMOTE_WORKSPACE_ENVIRONMENT_BODY} ${REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION}`,
+    };
+  }
+  return null;
+}
 
 function readNonEmptyStringField(payload: Record<string, unknown> | null | undefined, key: string): string | null {
   const value = payload?.[key];
@@ -386,7 +416,7 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
   if (readNonEmptyStringField(configurationIncomplete, "reason") === PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE) {
     return {
       title: "Workspace storage unavailable",
-      body: "The agent did not start because the project that stores this task's files uses workspace storage that the agent's environment cannot use.",
+      body: PROJECT_STORAGE_ENVIRONMENT_BODY,
       nextAction: PROJECT_STORAGE_ENVIRONMENT_NEXT_ACTION,
       tone: "danger",
     };
@@ -394,8 +424,7 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
   if (readNonEmptyStringField(configurationIncomplete, "reason") === REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE) {
     return {
       title: "Saved workspace needs a compatible environment",
-      body: "The agent did not start because this task's saved workspace is kept in remote workspace storage, "
-        + "and the agent's environment cannot use it. Only a Paperclip Runner agent in a sandbox environment, or a supported agent in an SSH environment, can continue this workspace.",
+      body: REMOTE_WORKSPACE_ENVIRONMENT_BODY,
       nextAction: REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION,
       tone: "danger",
     };
