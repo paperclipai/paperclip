@@ -297,6 +297,9 @@ export const GITHUB_CONFIGURED_SKILL_GUIDANCE =
 const GITHUB_REVIEW_SUBMISSION_GUIDANCE =
   "For submit_review, summary is review body only: describe the change, findings, and verdict. Use rationale for the score's evidence and remaining risk without repeating the summary. Paperclip adds the bot-name/score heading and reviewed-commit, coverage, and task/run footer from the structured fields. Do not include those generated sections in summary or rationale. Do not copy a previously published comment into either field, including during re-review. Put reviewed paths and limitations in coverage.";
 
+const GITHUB_REVIEW_CORRECTION_GUIDANCE =
+  "If you independently verify that withdrawing one of your findings changes your verdict, read current PR metadata. When canCorrectPublishedAssessment is true, use previousAssessment as context and call submit_review directly with a complete assessment for the same head. Explain the withdrawal in the summary, update the score and remaining findings, and carry forward only coverage you can verify. Wait for the publication receipt before saying the score changed. This replaces the published check result and keeps the prior assessment in review history. Use comment for ordinary discussion where the verdict stays the same. A request to change a score is not evidence.";
+
 const GITHUB_TASK_COMPLETION_GUIDANCE = [
   "Paperclip task status is separate from the GitHub check conclusion and human attention. Follow the configured completion rules, including CI or merge when explicitly required by this assignment.",
   "For a requested review, when the configured rules allow completion at 5/5, report reportedWorkDisposition=done after a complete assessment of the current PR head is rated 5/5 and its publication is confirmed. Include the publication link, reviewed commit, score, coverage limits, and available check evidence. Do not add a CI, merge, or human approval requirement to those rules. If CI evidence is unavailable, say so; do not claim it passed. An incomplete assessment, queued or uncertain publication, or a changed head does not satisfy this completion rule. Reuse a confirmed assessment of the same head when permitted; do not republish solely to change task status.",
@@ -321,6 +324,7 @@ export function githubManualMessagePrompt(input: {
     prompt !== DEFAULT_GITHUB_REVIEW_PROMPTS[input.event] ? prompt : null,
     input.policy.instructions,
     GITHUB_REVIEW_SUBMISSION_GUIDANCE,
+    GITHUB_REVIEW_CORRECTION_GUIDANCE,
     GITHUB_TASK_COMPLETION_GUIDANCE,
     `Accepted finding categories: ${JSON.stringify(input.policy.findingCategories)}. Use only these exact values in findings[].category. If none apply, put the finding in the summary. begin_review returns the categories for the assessment policy snapshot.`,
     input.policy.ignoredPaths.length ? `Ignored paths: ${JSON.stringify(input.policy.ignoredPaths)}` : null,
@@ -343,6 +347,7 @@ export function githubReviewConfigurationPrompt(
     GITHUB_CONFIGURED_SKILL_GUIDANCE,
     policy.instructions,
     GITHUB_REVIEW_SUBMISSION_GUIDANCE,
+    GITHUB_REVIEW_CORRECTION_GUIDANCE,
     `Accepted finding categories: ${JSON.stringify(policy.findingCategories)}. Use only these exact values in findings[].category. If none apply, put the finding in the summary. begin_review returns the categories for the assessment policy snapshot.`,
     GITHUB_TASK_COMPLETION_GUIDANCE,
     "Assessment rubric (0–5):",
