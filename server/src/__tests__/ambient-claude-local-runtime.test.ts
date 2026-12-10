@@ -51,7 +51,7 @@ describe("prepareManagedAiRuntime with ambientLocalLogin", () => {
       companyId: "company-1",
       agentId: "agent-1",
       adapterType: "claude_local",
-      binding: { provider: "anthropic", connectionId: mocks.selection.connection.id },
+      binding: { provider: "anthropic", method: "subscription", mode: "responsible_user" },
       config: { env: { ANTHROPIC_API_KEY: "stale-key", CUSTOM_VAR: "keep-me" } },
       actor: { responsibleUserId: "alice", actorType: "user", actorId: "alice" },
     });
