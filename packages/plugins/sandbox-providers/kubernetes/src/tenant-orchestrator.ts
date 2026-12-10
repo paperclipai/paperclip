@@ -1,4 +1,4 @@
-import type { KubeClients } from "./kube-client.js";
+import { kubernetesErrorStatus, type KubeClients } from "./kube-client.js";
 import { buildNetworkPolicyManifests } from "./network-policy.js";
 import { buildCiliumNetworkPolicyManifest } from "./cilium-network-policy.js";
 
@@ -276,15 +276,11 @@ async function ensureCiliumNetworkPolicy(
 }
 
 function isNotFound(err: unknown): boolean {
-  if (typeof err !== "object" || err === null) return false;
-  const e = err as { code?: number; statusCode?: number };
-  return e.code === 404 || e.statusCode === 404;
+  return kubernetesErrorStatus(err) === 404;
 }
 
 function isAlreadyExists(err: unknown): boolean {
-  if (typeof err !== "object" || err === null) return false;
-  const e = err as { code?: number; statusCode?: number };
-  return e.code === 409 || e.statusCode === 409;
+  return kubernetesErrorStatus(err) === 409;
 }
 
 // Two concurrent lease acquisitions for a brand-new tenant can both observe

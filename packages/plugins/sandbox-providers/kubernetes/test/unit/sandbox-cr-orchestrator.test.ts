@@ -8,6 +8,8 @@ import {
   waitForSandboxReady,
 } from "../../src/sandbox-cr-orchestrator.js";
 
+import { kubernetesErrorMessage, kubernetesErrorStatus } from "../../src/kube-client.js";
+
 const SANDBOX_GROUP = "agents.x-k8s.io";
 const SANDBOX_VERSION = "v1alpha1";
 const SANDBOX_PLURAL = "sandboxes";
@@ -22,6 +24,12 @@ function makeCr(phase: string, podName?: string): Record<string, unknown> {
     },
   };
 }
+
+it("reads the error code and message from a Kubernetes Status JSON body", () => {
+  const error = { body: '{"kind":"Status","status":"Failure","message":"Sandbox not found","code":404}' };
+  expect(kubernetesErrorStatus(error)).toBe(404);
+  expect(kubernetesErrorMessage(error)).toBe("Sandbox not found");
+});
 
 describe("createSandboxCr", () => {
   it("calls custom.createNamespacedCustomObject with the correct params", async () => {
@@ -213,6 +221,42 @@ describe("deleteSandboxCr", () => {
 });
 
 describe("waitForSandboxReady", () => {
+  it("returns a running lease for a v1beta1 Ready condition without phase", async () => {
+    const get = vi.fn().mockResolvedValue({
+      status: { conditions: [{ type: "Ready", status: "True", reason: "DependenciesReady" }] },
+    });
+    const clients = { custom: { getNamespacedCustomObject: get } };
+    await expect(waitForSandboxReady(clients as never, "ns", "pc-abc")).resolves.toMatchObject({
+      phase: "Running", active: 1,
+    });
+  });
+
+  it("reports the controller's terminal pod failure and message", async () => {
+    const get = vi.fn().mockResolvedValue({
+      status: { conditions: [
+        { type: "Ready", status: "False", reason: "PodFailed" },
+        { type: "Finished", status: "True", reason: "PodFailed", message: "Container exited" },
+      ] },
+    });
+    const clients = { custom: { getNamespacedCustomObject: get } };
+    await expect(waitForSandboxReady(clients as never, "ns", "pc-abc"))
+      .rejects.toThrow("PodFailed — Container exited");
+  });
+
+  it("uses the v1beta1 selector and ignores pods owned by a different Sandbox", async () => {
+    const get = vi.fn().mockResolvedValue({
+      metadata: { uid: "sandbox-uid" },
+      status: { selector: "agents.x-k8s.io/sandbox-name-hash=abc" },
+    });
+    const list = vi.fn().mockResolvedValue({ items: [
+      { metadata: { name: "other-pod", ownerReferences: [{ kind: "Sandbox", uid: "other-uid" }] } },
+      { metadata: { name: "sandbox-pod", ownerReferences: [{ kind: "Sandbox", uid: "sandbox-uid" }] } },
+    ] });
+    const clients = { custom: { getNamespacedCustomObject: get }, core: { listNamespacedPod: list } };
+    await expect(findPodForSandbox(clients as never, "ns", "pc-abc")).resolves.toBe("sandbox-pod");
+    expect(list).toHaveBeenCalledWith({ namespace: "ns", labelSelector: "agents.x-k8s.io/sandbox-name-hash=abc" });
+  });
+
   it("resolves immediately when Sandbox is already Ready", async () => {
     const get = vi.fn().mockResolvedValue(makeCr("Ready"));
     const clients = { custom: { getNamespacedCustomObject: get } };

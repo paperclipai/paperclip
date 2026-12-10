@@ -1,3 +1,4 @@
+import manifest from "../../src/manifest.js";
 import { describe, it, expect } from "vitest";
 import plugin from "../../src/plugin.js";
 
@@ -128,4 +129,12 @@ describe("plugin", () => {
       }),
     ).rejects.toThrow(/only supported on the sandbox-cr backend/);
   });
+});
+
+it("advertises both API versions in the environment and plugin configuration forms", () => {
+  const environmentSchema = manifest.environmentDrivers?.[0]?.configSchema as { properties?: Record<string, unknown> } | undefined;
+  const pluginSchema = manifest.instanceConfigSchema as { properties?: Record<string, unknown> } | undefined;
+  const options = ["v1alpha1", "v1beta1"];
+  expect(environmentSchema?.properties?.sandboxApiVersion).toMatchObject({ enum: options });
+  expect(pluginSchema?.properties?.sandboxApiVersion).toMatchObject({ enum: options, default: "v1alpha1" });
 });

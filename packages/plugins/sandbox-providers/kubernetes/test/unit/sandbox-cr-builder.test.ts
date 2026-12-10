@@ -27,6 +27,11 @@ describe("buildSandboxCrManifest", () => {
     expect(cr.kind).toBe("Sandbox");
   });
 
+  it("writes the selected beta version into the manifest", () => {
+    const cr = buildSandboxCrManifest({ ...baseInput, sandboxApiVersion: "v1beta1" });
+    expect(cr.apiVersion).toBe("agents.x-k8s.io/v1beta1");
+  });
+
   it("sets metadata name and namespace correctly", () => {
     const cr = buildSandboxCrManifest(baseInput);
     expect(cr.metadata.name).toBe(baseInput.sandboxName);

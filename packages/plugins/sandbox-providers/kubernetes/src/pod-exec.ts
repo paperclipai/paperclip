@@ -54,6 +54,20 @@ export function wrapCommandWithEnv(
   return ["/bin/sh", "-c", `${exports} exec ${command.map(shQuote).join(" ")}`];
 }
 
+function parseExecStatus(status: {
+  status?: string;
+  message?: string;
+  details?: { causes?: { reason?: string; message?: string }[] };
+}): { exitCode: number; diagnostic?: string } {
+  if (status.status === "Success") return { exitCode: 0 };
+  const message = status.details?.causes?.find((cause) => cause.reason === "ExitCode")?.message;
+  if (message && /^\d+$/.test(message)) {
+    const exitCode = Number(message);
+    if (exitCode >= 1 && exitCode <= 255) return { exitCode };
+  }
+  return { exitCode: 1, diagnostic: status.message };
+}
+
 export async function execInPod(
   kc: KubeConfig,
   namespace: string,
@@ -225,18 +239,9 @@ export async function execInPod(
         stdinStream,
         false, // tty=false: keep stdout/stderr on separate channels
         (status) => {
-          if (status.status === "Success") {
-            pendingExitCode = 0;
-          } else {
-            const causes = status.details?.causes ?? [];
-            const exitCodeCause = causes.find(
-              (c: { reason?: string; message?: string }) =>
-                c.reason === "ExitCode",
-            );
-            pendingExitCode = exitCodeCause?.message
-              ? Number(exitCodeCause.message)
-              : 1;
-          }
+          const result = parseExecStatus(status);
+          pendingExitCode = result.exitCode;
+          if (result.diagnostic && !stderrData) stderrData = result.diagnostic;
           tryFinish();
         },
       );
@@ -406,15 +411,9 @@ export async function execInPodStreaming(
       stdinStream,
       false, // tty=false: keep stdout/stderr on separate channels
       (status) => {
-        if (status.status === "Success") {
-          pendingExitCode = 0;
-        } else {
-          const causes = status.details?.causes ?? [];
-          const exitCodeCause = causes.find(
-            (c: { reason?: string; message?: string }) => c.reason === "ExitCode",
-          );
-          pendingExitCode = exitCodeCause?.message ? Number(exitCodeCause.message) : 1;
-        }
+        const result = parseExecStatus(status);
+        pendingExitCode = result.exitCode;
+        if (result.diagnostic && !stderrData) stderrData = result.diagnostic;
         tryFinish();
       },
     );

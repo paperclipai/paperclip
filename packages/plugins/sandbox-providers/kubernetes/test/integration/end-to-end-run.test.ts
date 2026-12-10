@@ -23,7 +23,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import plugin from "../../src/plugin.js";
 import { createKubeConfig } from "../../src/kube-client.js";
 import { execInPod } from "../../src/pod-exec.js";
-import { sandboxCrOrchestrator } from "../../src/sandbox-cr-orchestrator.js";
+import { createSandboxCrOrchestrator } from "../../src/sandbox-cr-orchestrator.js";
 import { deleteNamespaceIfExists, kubectl, readKindKubeconfig } from "./_kind-harness.js";
 
 const NAMESPACE = "paperclip-spike-e2e";
@@ -155,7 +155,7 @@ describe("plugin-kubernetes end-to-end", () => {
       const { makeKubeClients } = await import("../../src/kube-client.js");
       const clients = makeKubeClients(kc);
 
-      await sandboxCrOrchestrator.waitForCompletion(
+      await createSandboxCrOrchestrator("v1beta1").waitForCompletion(
         clients,
         NAMESPACE,
         providerLeaseId,
@@ -163,7 +163,7 @@ describe("plugin-kubernetes end-to-end", () => {
       );
 
       // Resolve the pod name
-      const podName = await sandboxCrOrchestrator.findPod(
+      const podName = await createSandboxCrOrchestrator("v1beta1").findPod(
         clients,
         NAMESPACE,
         providerLeaseId,

@@ -1,6 +1,6 @@
 /**
  * SandboxOrchestrator implementation backed by the kubernetes-sigs/agent-sandbox
- * Sandbox CRD (agents.x-k8s.io/v1alpha1).
+ * Sandbox CRD (agents.x-k8s.io/v1beta1).
  *
  * The Sandbox CR creates a long-lived pod that paperclip-server can exec into
  * for multi-command adapter-install workflows — the key architectural win over
@@ -21,12 +21,10 @@
  * should use execInPod() and capture its stdout/stderr directly.
  */
 
-import type { KubeClients } from "./kube-client.js";
+import { kubernetesErrorStatus, type KubeClients } from "./kube-client.js";
 import type { SandboxOrchestrator, SandboxStatus } from "./sandbox-orchestrator.js";
 
-const SANDBOX_GROUP = "agents.x-k8s.io";
-const SANDBOX_VERSION = "v1alpha1";
-const SANDBOX_PLURAL = "sandboxes";
+import { DEFAULT_SANDBOX_API_VERSION, SANDBOX_GROUP, SANDBOX_PLURAL, type SandboxApiVersion } from "./sandbox-cr-api.js";
 
 export class SandboxCrTimeoutError extends Error {
   constructor(namespace: string, name: string, timeoutMs: number) {
@@ -41,67 +39,44 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/**
- * Map a Sandbox CR status.phase value to our SandboxStatus shape.
- * Sandbox phases: Pending | Ready | Terminating | Failed
- */
-function mapSandboxPhase(
-  cr: Record<string, unknown>,
-): SandboxStatus {
-  const status = (cr.status as Record<string, unknown>) ?? {};
-  const phase = (status.phase as string) ?? "Pending";
+type SandboxCondition = { type?: string; status?: string; reason?: string; message?: string };
 
-  switch (phase) {
-    case "Ready":
-      return {
-        phase: "Running", // SandboxStatus.phase uses Job semantics; "Running" = active pod
-        complete: false,
-        active: 1,
-        succeeded: 0,
-        failed: 0,
-      };
-    case "Terminating":
-      return {
-        phase: "Running",
-        complete: false,
-        active: 0,
-        succeeded: 0,
-        failed: 0,
-        reason: "Terminating",
-      };
-    case "Failed": {
-      const conditions = (status.conditions as { type?: string; reason?: string; message?: string }[]) ?? [];
-      const failedCond = conditions.find((c) => c.type === "Failed");
-      return {
-        phase: "Failed",
-        complete: false,
-        active: 0,
-        succeeded: 0,
-        failed: 1,
-        reason: failedCond?.reason,
-        message: failedCond?.message,
-      };
-    }
-    default:
-      // "Pending" or unknown
-      return {
-        phase: "Pending",
-        complete: false,
-        active: 0,
-        succeeded: 0,
-        failed: 0,
-      };
+function mapSandboxPhase(cr: Record<string, unknown>): SandboxStatus {
+  const status = (cr.status as Record<string, unknown> | undefined) ?? {};
+  const conditions = Array.isArray(status.conditions) ? status.conditions as SandboxCondition[] : [];
+  const ready = conditions.find((condition) => condition?.type === "Ready");
+  const finished = conditions.find((condition) => condition?.type === "Finished" && condition.status === "True");
+  const failed = conditions.find((condition) => condition?.type === "Failed" && condition.status !== "False");
+  const failure = finished ?? failed ?? (ready?.status === "False" && ready.reason === "PodFailed" ? ready : undefined);
+
+  if (failure || status.phase === "Failed") {
+    return {
+      phase: "Failed", complete: false, active: 0, succeeded: 0, failed: 1,
+      reason: failure?.reason, message: failure?.message,
+    };
   }
+  if ((cr.metadata && typeof cr.metadata === "object" && "deletionTimestamp" in cr.metadata) || status.phase === "Terminating") {
+    return { phase: "Running", complete: false, active: 0, succeeded: 0, failed: 0, reason: "Terminating" };
+  }
+  if (ready?.status === "True" || (!ready && status.phase === "Ready")) {
+    return { phase: "Running", complete: false, active: 1, succeeded: 0, failed: 0 };
+  }
+  return {
+    phase: "Pending", complete: false, active: 0, succeeded: 0, failed: 0,
+    ...(ready?.reason ? { reason: ready.reason } : {}),
+    ...(ready?.message ? { message: ready.message } : {}),
+  };
 }
 
 export async function createSandboxCr(
   clients: KubeClients,
   namespace: string,
   manifest: Record<string, unknown>,
+  version: SandboxApiVersion = DEFAULT_SANDBOX_API_VERSION,
 ): Promise<{ uid: string }> {
   const result = await clients.custom.createNamespacedCustomObject({
     group: SANDBOX_GROUP,
-    version: SANDBOX_VERSION,
+    version,
     namespace,
     plural: SANDBOX_PLURAL,
     body: manifest,
@@ -115,10 +90,11 @@ export async function getSandboxCrStatus(
   clients: KubeClients,
   namespace: string,
   name: string,
+  version: SandboxApiVersion = DEFAULT_SANDBOX_API_VERSION,
 ): Promise<SandboxStatus> {
   const result = await clients.custom.getNamespacedCustomObject({
     group: SANDBOX_GROUP,
-    version: SANDBOX_VERSION,
+    version,
     namespace,
     plural: SANDBOX_PLURAL,
     name,
@@ -136,17 +112,27 @@ export async function findPodForSandbox(
   clients: KubeClients,
   namespace: string,
   name: string,
+  version: SandboxApiVersion = DEFAULT_SANDBOX_API_VERSION,
 ): Promise<string | null> {
   // Primary: read status.podName from the Sandbox CR
   const cr = await clients.custom.getNamespacedCustomObject({
     group: SANDBOX_GROUP,
-    version: SANDBOX_VERSION,
+    version,
     namespace,
     plural: SANDBOX_PLURAL,
     name,
   }) as Record<string, unknown>;
 
   const status = (cr.status as Record<string, unknown>) ?? {};
+  const uid = (cr.metadata as { uid?: string } | undefined)?.uid;
+  if (uid && typeof status.selector === "string" && status.selector) {
+    const { items } = await clients.core.listNamespacedPod({ namespace, labelSelector: status.selector });
+    const owned = items.filter((pod) => pod.metadata?.ownerReferences?.some(
+      (owner) => owner.kind === "Sandbox" && owner.uid === uid,
+    ));
+    const pod = owned.find((item) => item.status?.phase === "Running") ?? owned[0];
+    return pod?.metadata?.name ?? null;
+  }
   const podName = status.podName as string | undefined;
   if (podName && podName.trim().length > 0) {
     return podName;
@@ -224,10 +210,11 @@ export async function deleteSandboxCr(
   clients: KubeClients,
   namespace: string,
   name: string,
+  version: SandboxApiVersion = DEFAULT_SANDBOX_API_VERSION,
 ): Promise<void> {
   await clients.custom.deleteNamespacedCustomObject({
     group: SANDBOX_GROUP,
-    version: SANDBOX_VERSION,
+    version,
     namespace,
     plural: SANDBOX_PLURAL,
     name,
@@ -252,6 +239,7 @@ export async function waitForSandboxReady(
     timeoutMs: 120_000,
     pollMs: 2000,
   },
+  version: SandboxApiVersion = DEFAULT_SANDBOX_API_VERSION,
 ): Promise<SandboxStatus> {
   const deadline = Date.now() + opts.timeoutMs;
   const pollMs = opts.pollMs ?? 2000;
@@ -259,30 +247,20 @@ export async function waitForSandboxReady(
   while (Date.now() < deadline) {
     const cr = await clients.custom.getNamespacedCustomObject({
       group: SANDBOX_GROUP,
-      version: SANDBOX_VERSION,
+      version,
       namespace,
       plural: SANDBOX_PLURAL,
       name,
     }) as Record<string, unknown>;
 
-    const status = (cr.status as Record<string, unknown>) ?? {};
-    // agent-sandbox v1alpha1 uses status.conditions[type=Ready,status=True],
-    // not status.phase. Fall back to phase for forward-compat.
-    const conditions = Array.isArray(status.conditions) ? status.conditions as Array<Record<string, unknown>> : [];
-    const readyCondition = conditions.find((c) => c.type === "Ready");
-    const failedCondition = conditions.find((c) => c.type === "Failed" || (c.type === "Ready" && c.status === "False" && typeof c.reason === "string" && /failed/i.test(c.reason)));
-    const phase = (status.phase as string) ?? "";
-
-    if (readyCondition?.status === "True" || phase === "Ready") {
-      return mapSandboxPhase(cr);
-    }
-    if (failedCondition?.status === "True" || phase === "Failed") {
-      const mapped = mapSandboxPhase(cr);
+    const status = mapSandboxPhase(cr);
+    if (status.active > 0) return status;
+    if (status.phase === "Failed") {
       throw new Error(
-        `Sandbox ${namespace}/${name} failed: ${mapped.reason ?? (failedCondition?.reason as string) ?? "unknown reason"} — ${mapped.message ?? (failedCondition?.message as string) ?? ""}`,
+        `Sandbox ${namespace}/${name} failed: ${status.reason ?? "unknown reason"} — ${status.message ?? ""}`,
       );
     }
-    if (phase === "Terminating") {
+    if (status.reason === "Terminating") {
       // A Sandbox being torn down will never transition to Ready. Polling
       // until the deadline would burn the full timeoutMs (potentially
       // 30+ minutes) before throwing a generic timeout. Fail fast instead
@@ -306,11 +284,13 @@ export async function waitForSandboxReady(
  * "pod is up and Ready to exec into" — NOT "workload finished". The actual
  * command execution and its completion is handled by execInPod().
  */
-export const sandboxCrOrchestrator: SandboxOrchestrator = {
-  claim: createSandboxCr,
-  getStatus: getSandboxCrStatus,
-  findPod: findPodForSandbox,
-  streamLogs: streamSandboxLogs,
-  release: deleteSandboxCr,
-  waitForCompletion: waitForSandboxReady,
-};
+export function createSandboxCrOrchestrator(version: SandboxApiVersion): SandboxOrchestrator {
+  return {
+    claim: (clients, namespace, manifest) => createSandboxCr(clients, namespace, manifest, version),
+    getStatus: (clients, namespace, name) => getSandboxCrStatus(clients, namespace, name, version),
+    findPod: (clients, namespace, name) => findPodForSandbox(clients, namespace, name, version),
+    streamLogs: streamSandboxLogs,
+    release: (clients, namespace, name) => deleteSandboxCr(clients, namespace, name, version),
+    waitForCompletion: (clients, namespace, name, opts) => waitForSandboxReady(clients, namespace, name, opts, version),
+  };
+}
