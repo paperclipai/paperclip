@@ -309,10 +309,8 @@ describe("kubernetes onEnvironmentSyncIn (native single-exec transfer)", () => {
       await syncIn();
 
       expect(await fs.readFile(path.join(target, "references/a.md"), "utf-8")).toBe("x");
-      // tar applies the archived directory mode again.
       expect((await fs.stat(path.join(target, "references"))).mode & 0o777).toBe(0o555);
     } finally {
-      // Let afterEach remove the temp trees.
       await fs.chmod(path.join(src, "references"), 0o755);
       await fs.chmod(path.join(target, "references"), 0o755).catch(() => {});
     }

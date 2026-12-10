@@ -613,10 +613,6 @@ async function syncInDirectoryMapping(input: {
       `exec 9<"$_pc_real" || { echo "open failed" >&2; exit 46; };`,
       `_pc_fd_real=$(_pc_resolve /proc/self/fd/9) || { echo "ESCAPE" >&2; exit 42; };`,
       `case "$_pc_fd_real/" in "$_pc_root"/*) : ;; *) echo "ESCAPE" >&2; exit 42 ;; esac;`,
-      // GNU tar unlinks a file before it replaces it, and it gives each directory
-      // its archived mode. A read-only directory from an earlier sync would block
-      // the next one, so restore owner write first. Best effort: tar reports any
-      // directory that still blocks it. `find` does not follow symlinks.
       `find /proc/self/fd/9/ -type d ! -perm -200 -exec chmod u+w {} + || :;`,
       `head -c ${archiveBytes} | tar -xf - -C /proc/self/fd/9 || { echo "extract failed" >&2; exit 43; };`,
       `exec 9>&-;`,
