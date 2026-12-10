@@ -1,5 +1,5 @@
 import type { PrpEvent, PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
-import { antigravityModelRefusalMessage, readProviderFailure, type AntigravityAuthRoute, type ProviderFailure } from "@paperclipai/shared";
+import { antigravityModelRefusalMessage, providerRateLimitSnapshotFromNotice, readProviderFailure, type AntigravityAuthRoute, type ProviderFailure, type ProviderRateLimitSnapshot } from "@paperclipai/shared";
 
 /** The runner driver's provider code for a model Google refused for the connection. */
 const ANTIGRAVITY_MODEL_UNAVAILABLE_CODE = "antigravity_model_unavailable";
@@ -312,6 +312,34 @@ export function readNativeTurnFailureDiagnostic(value: unknown): NativeTurnFailu
 }
 
 const TRANSIENT_PROVIDER_REFUSALS: ReadonlySet<string> = new Set<ProviderFailure["category"]>(["overloaded", "rate_limit"]);
+const PROVIDER_LIMIT_FAILURE_CATEGORIES: ReadonlySet<string> = new Set(["rate_limit", "quota_exhausted"]);
+
+/**
+ * The reset the provider's own rate-limit report names for the exhausted
+ * account window, or null when the report carries none that is still ahead of
+ * its observation. Every exhausted or rejected window counts, so two used-up
+ * windows hold the retry until the later reset; a window with capacity does
+ * not. The report is account-scoped, so the value applies to the whole run.
+ */
+function providerRateLimitResetAt(snapshot: ProviderRateLimitSnapshot): number | null {
+  const observedAt = Date.parse(snapshot.observedAt);
+  const resets: number[] = [];
+  const push = (value: string | null) => {
+    const at = value ? Date.parse(value) : Number.NaN;
+    if (Number.isFinite(at) && at > observedAt) resets.push(at);
+  };
+  const reached = snapshot.limitReached;
+  if (reached) {
+    push(reached.resetsAt);
+    if (reached.resetsAt === null) {
+      push(snapshot.windows.find((window) => window.id === reached.windowId)?.resetsAt ?? null);
+    }
+  }
+  for (const window of snapshot.windows) {
+    if (window.status === "rejected" || (window.usedPercent ?? 0) >= 100) push(window.resetsAt);
+  }
+  return resets.length ? Math.max(...resets) : null;
+}
 
 /** An accepted done report outlives a later transient provider refusal in the same turn. */
 export function nativeAcceptedResultOutlivesProviderFailure(input: {
@@ -341,6 +369,14 @@ export function createNativeProviderFailureObservation(
   let overloadedTurnId: string | null = null;
   const failedTurns = new Map<string, NativeTurnFailureDiagnostic>();
   const providerFailures = new Map<string, ProviderFailure>();
+  /**
+   * Latest structured rate-limit reset per turn, plus the latest report that
+   * named no turn (the notice is account-scoped and may arrive between turns).
+   * A newer report replaces the slot even when it names no reset, so a cleared
+   * limit stops supplying stale evidence.
+   */
+  const rateLimitResets = new Map<string, { resetAt: number | null; observedAt: number }>();
+  let unboundRateLimitReset: { resetAt: number | null; observedAt: number } | null = null;
   /** A driver-classified, action-required model rejection; `forTerminal` classifies it, so it is not "unclassified". */
   const modelUnavailableTurn = (turnId: string) => {
     const failure = providerFailures.get(turnId);
@@ -356,6 +392,19 @@ export function createNativeProviderFailureObservation(
         // it takes the same bounded capacity retry as Codex's serverOverloaded.
         if (antigravity && failure?.category === "overloaded" && failure.retryability === "transient") {
           overloadedTurnId = event.turnId;
+        }
+      }
+      if (event.eventType === "provider.notice.recorded") {
+        const snapshot = providerRateLimitSnapshotFromNotice(event.eventType, record(event.payload));
+        const observedAt = snapshot ? Date.parse(snapshot.observedAt) : Number.NaN;
+        if (snapshot && Number.isFinite(observedAt)) {
+          const entry = { resetAt: providerRateLimitResetAt(snapshot), observedAt };
+          if (event.turnId) {
+            const prior = rateLimitResets.get(event.turnId);
+            if (!prior || observedAt >= prior.observedAt) rateLimitResets.set(event.turnId, entry);
+          } else if (!unboundRateLimitReset || observedAt >= unboundRateLimitReset.observedAt) {
+            unboundRateLimitReset = entry;
+          }
         }
       }
       if ((provider.kind !== "codex" && provider.kind !== "opencode") ||
@@ -403,7 +452,16 @@ export function createNativeProviderFailureObservation(
     },
     providerFailureForTerminal(turnId: string | null | undefined, terminal: PrpTerminalState) {
       if (!turnId || terminal.turnTerminalState !== "failed" || terminal.runTerminalState !== "failed") return null;
-      return providerFailures.get(turnId) ?? null;
+      const failure = providerFailures.get(turnId);
+      if (!failure) return null;
+      // A typed limit without its own retryAt takes the reset the same turn's
+      // structured rate-limit report named, rather than a timezone-free clock
+      // time later read as UTC. An explicit retryAt always wins.
+      if (failure.retryAt || !PROVIDER_LIMIT_FAILURE_CATEGORIES.has(failure.category)) return failure;
+      const bound = rateLimitResets.get(turnId);
+      const evidence = bound && unboundRateLimitReset && unboundRateLimitReset.observedAt > bound.observedAt
+        ? unboundRateLimitReset : bound ?? unboundRateLimitReset;
+      return evidence?.resetAt != null ? { ...failure, retryAt: new Date(evidence.resetAt).toISOString() } : failure;
     },
     forTerminal(turnId: string | null | undefined, terminal: PrpTerminalState) {
       if (!turnId || terminal.turnTerminalState !== "failed" || terminal.runTerminalState !== "failed") return null;

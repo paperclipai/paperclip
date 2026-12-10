@@ -39,6 +39,22 @@ async function observePersistedNativeTurnFailure(
       row.sourcePayloadSha256 !== nativeSha256(parsed.event)) return null;
   const observed = createNativeProviderFailureObservation(execution.provider);
   observed.observe(parsed.event);
+  // The same turn's structured rate-limit reports carry the reset a typed
+  // limit failure lacks; replay them so a recovered finalization reaches the
+  // same retryAt the live executor would have saved.
+  const notices = await db.select().from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    eq(heartbeatRunEvents.sourceInstanceId, run.runnerInstanceId), eq(heartbeatRunEvents.eventType, "provider.notice.recorded"),
+    sql`(${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${turnId} or ${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' is null)`,
+  )).orderBy(desc(heartbeatRunEvents.seq)).limit(20);
+  for (const notice of [...notices].reverse()) {
+    const noticeEvent = validatePrpEvent(record(notice.payload).prpEvent);
+    if (!noticeEvent.ok || noticeEvent.event.runId !== run.id || noticeEvent.event.normalizedSessionId !== run.nativeSessionId ||
+        noticeEvent.event.sourceKind !== "runner" || noticeEvent.event.sourceInstanceId !== run.runnerInstanceId ||
+        noticeEvent.event.sourceEventId !== notice.sourceEventId || noticeEvent.event.sourceSeq !== notice.sourceSeq ||
+        noticeEvent.event.eventType !== notice.eventType || notice.sourcePayloadSha256 !== nativeSha256(noticeEvent.event)) continue;
+    observed.observe(noticeEvent.event);
+  }
   return observed;
 }
 

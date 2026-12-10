@@ -358,6 +358,105 @@ describe("native provider failure observation", () => {
   );
 });
 
+describe("provider rate-limit reset evidence", () => {
+  const usageLimitFailure = {
+    schema: "paperclip.provider-failure.v1", provider: "codex", phase: "turn",
+    category: "rate_limit", message: "try again at 10:30 PM.", retryability: "transient",
+  } as const;
+  const failedTurn = { ...event, payload: { status: "failed", error: { providerFailure: usageLimitFailure } } };
+  const rateLimitSnapshot = (overrides: Record<string, unknown> = {}) => ({
+    schema: "paperclip.provider.rate_limits.v1",
+    provider: "openai",
+    windows: [
+      { id: "codex.primary", label: "5-hour window", shortLabel: "5h", windowMinutes: 300, usedPercent: 100, resetsAt: "2026-01-10T04:30:00.000Z", status: null },
+      { id: "codex.secondary", label: "Weekly", shortLabel: "7d", windowMinutes: 10080, usedPercent: 40, resetsAt: "2026-01-17T00:00:00.000Z", status: null },
+    ],
+    credits: null,
+    limitReached: { windowId: "codex.primary", reason: "rate_limit_reached", resetsAt: "2026-01-10T04:30:00.000Z" },
+    observedAt: "2026-01-10T03:00:00.000Z",
+    ...overrides,
+  });
+  const notice = (snapshot: Record<string, unknown>, turnId: string | null = "turn", sourceSeq = 2): PrpEvent => ({
+    ...event,
+    sourceEventId: `notice-${sourceSeq}`,
+    sourceSeq,
+    ...(turnId ? { turnId } : {}),
+    eventType: "provider.notice.recorded",
+    payload: {
+      schema: "paperclip.provider.notice.v1",
+      noticeId: `notice-${sourceSeq}`,
+      severity: "warning",
+      category: "provider.rate_limits",
+      scope: "account",
+      recoverable: true,
+      userActionable: false,
+      summary: "Codex rate limit reached",
+      details: [{ name: "rateLimits", value: JSON.stringify(snapshot) }],
+    },
+  });
+
+  it("fills a missing retryAt from the same turn's structured reset, not the clock text", () => {
+    const observed = observation();
+    observed.observe(notice(rateLimitSnapshot()));
+    observed.observe(failedTurn);
+    expect(observed.providerFailureForTerminal("turn", terminal)).toEqual({
+      ...usageLimitFailure, retryAt: "2026-01-10T04:30:00.000Z",
+    });
+  });
+
+  it("keeps an explicit retryAt and ignores other turns' and non-limit failures", () => {
+    const explicit = { ...usageLimitFailure, retryAt: "2026-01-10T05:00:00.000Z" };
+    const withExplicit = createNativeProviderFailureObservation({ kind: "codex" });
+    withExplicit.observe(notice(rateLimitSnapshot()));
+    withExplicit.observe({ ...failedTurn, payload: { status: "failed", error: { providerFailure: explicit } } });
+    expect(withExplicit.providerFailureForTerminal("turn", terminal)).toEqual(explicit);
+
+    const otherTurn = observation();
+    otherTurn.observe(notice(rateLimitSnapshot(), "other-turn"));
+    otherTurn.observe(failedTurn);
+    expect(otherTurn.providerFailureForTerminal("turn", terminal)).toEqual(usageLimitFailure);
+
+    const nonLimit = observation();
+    nonLimit.observe(notice(rateLimitSnapshot()));
+    nonLimit.observe({ ...failedTurn, payload: { status: "failed", error: { providerFailure: { ...usageLimitFailure, category: "authentication" } } } });
+    expect(nonLimit.providerFailureForTerminal("turn", terminal)).toMatchObject({ category: "authentication" });
+    expect(nonLimit.providerFailureForTerminal("turn", terminal)).not.toHaveProperty("retryAt");
+  });
+
+  it("uses an unbound account notice and the latest exhausted window's reset", () => {
+    const observed = observation();
+    observed.observe(notice(rateLimitSnapshot({
+      windows: [
+        { id: "codex.primary", label: "5-hour window", shortLabel: "5h", windowMinutes: 300, usedPercent: 100, resetsAt: "2026-01-10T04:30:00.000Z", status: null },
+        { id: "codex.secondary", label: "Weekly", shortLabel: "7d", windowMinutes: 10080, usedPercent: 100, resetsAt: "2026-01-12T00:00:00.000Z", status: null },
+      ],
+      limitReached: { windowId: "codex.secondary", reason: "rate_limit_reached", resetsAt: "2026-01-12T00:00:00.000Z" },
+    }), null));
+    observed.observe(failedTurn);
+    expect(observed.providerFailureForTerminal("turn", terminal)).toMatchObject({ retryAt: "2026-01-12T00:00:00.000Z" });
+  });
+
+  it("adds nothing when the report names no live reset or a newer report clears it", () => {
+    const noReset = observation();
+    noReset.observe(notice(rateLimitSnapshot({
+      windows: [{ id: "codex.primary", label: "5-hour window", shortLabel: "5h", windowMinutes: 300, usedPercent: 100, resetsAt: null, status: null }],
+      limitReached: { windowId: "codex.primary", reason: "rate_limit_reached", resetsAt: null },
+    })));
+    noReset.observe(failedTurn);
+    expect(noReset.providerFailureForTerminal("turn", terminal)).toEqual(usageLimitFailure);
+
+    const cleared = observation();
+    cleared.observe(notice(rateLimitSnapshot()));
+    cleared.observe(notice(rateLimitSnapshot({
+      windows: [{ id: "codex.primary", label: "5-hour window", shortLabel: "5h", windowMinutes: 300, usedPercent: 12, resetsAt: "2026-01-10T04:30:00.000Z", status: null }],
+      limitReached: null,
+      observedAt: "2026-01-10T03:30:00.000Z",
+    }), "turn", 3));
+    cleared.observe(failedTurn);
+    expect(cleared.providerFailureForTerminal("turn", terminal)).toEqual(usageLimitFailure);
+  });
+});
+
 describe("Google Antigravity provider failures", () => {
   const antigravity = (route?: "api_key" | "subscription", modelId = "gemini-4-neon-high") =>
     createNativeProviderFailureObservation({ kind: "acpx", agent: "antigravity", model: modelId }, route ? { antigravityRoute: route } : {});
