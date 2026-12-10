@@ -53,11 +53,11 @@ export async function completeOnboarding(page: Page, {
     `${baseUrl}/api/companies`,
   );
   const existingCompanyIds = new Set(companiesBefore.map((entry) => entry.id));
-  const selectedCompanyId = await page.evaluate(
+  const previousSelectedCompanyId = await page.evaluate(
     () => window.localStorage.getItem("paperclip.selectedCompanyId"),
   );
   const entryCompany = companiesBefore.find(
-    (entry) => entry.id === selectedCompanyId && entry.status !== "archived",
+    (entry) => entry.id === previousSelectedCompanyId && entry.status !== "archived",
   ) ?? companiesBefore.find((entry) => entry.status !== "archived");
   const existingCompanyRoute = entryCompany
     ? `/${entryCompany.issuePrefix}/companies`
