@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { aiProviderRoutingSchema, aiRoutingHarness, isAiRoutingCompatible, type AiProviderRouting } from "./ai-provider-routing.js";
+import { aiConnectionCatalogSlug, aiProviderRoutingSchema, aiRoutingHarness, isAiRoutingCompatible, type AiProviderRouting } from "./ai-provider-routing.js";
 
 /** Runtime authentication is a separate transport, never a tool or channel. */
 export const connectionPurposeTransportSchema = z.discriminatedUnion(
@@ -7,7 +7,7 @@ export const connectionPurposeTransportSchema = z.discriminatedUnion(
   [
     z.object({
       connectionPurpose: z.literal("tool"),
-      transport: z.enum(["mcp_remote", "rest_api", "local_stdio"]),
+      transport: z.enum(["mcp_remote", "rest_api", "local_stdio", "plugin"]),
     }),
     z.object({
       connectionPurpose: z.literal("channel"),
@@ -70,6 +70,35 @@ export type AiConnectionBinding = z.infer<typeof aiConnectionBindingSchema>;
 export const aiConnectionMetadataSchema = z.object({ ...requirement, routing: aiProviderRoutingSchema.optional() }).strict();
 export type AiConnectionMetadata = z.infer<typeof aiConnectionMetadataSchema>;
 
+/**
+ * Catalog source of a saved AI connection. It reads the AI metadata, not the
+ * application, so accounts saved under an earlier catalog entry still resolve.
+ */
+export function aiConnectionSourceSlug(
+  connection: { connectionPurpose?: string | null; config?: Record<string, unknown> | null } | null | undefined,
+): string | null {
+  if (connection?.connectionPurpose !== "ai") return null;
+  const metadata = aiConnectionMetadataSchema.safeParse(connection.config?.ai);
+  return metadata.success ? aiConnectionCatalogSlug(metadata.data.provider, metadata.data.routing) : null;
+}
+
+/** OpenCode provider -> environment variable keys (ordered by precedence). */
+export const OPENCODE_PROVIDER_CREDENTIAL_ENV_KEYS = {
+  openrouter: ["OPENROUTER_API_KEY"],
+  google: ["GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"],
+  anthropic: ["ANTHROPIC_API_KEY"],
+  openai: ["OPENAI_API_KEY"],
+  xai: ["XAI_API_KEY"],
+  groq: ["GROQ_API_KEY"],
+  opencode: ["OPENCODE_API_KEY"],
+} as const satisfies Readonly<Record<string, readonly string[]>>;
+
+export type OpenCodeCredentialProvider = keyof typeof OPENCODE_PROVIDER_CREDENTIAL_ENV_KEYS;
+
+export const OPENCODE_CREDENTIAL_ENV_KEYS: readonly string[] = Object.values(
+  OPENCODE_PROVIDER_CREDENTIAL_ENV_KEYS,
+).flat();
+
 /** Existing integrations only. This table describes compatibility, never routing. */
 export const AI_CONNECTION_CAPABILITIES: Record<
   AiProvider,
@@ -85,7 +114,7 @@ export const AI_CONNECTION_CAPABILITIES: Record<
     methods: { api_key: { adapters: ["copilot_runtime"], envKey: "COPILOT_GITHUB_TOKEN" } },
   },
   google: { name: "Google", methods: {
-    api_key: { adapters: ["gemini_local", "pi_local", "antigravity_runtime"], envKey: "GEMINI_API_KEY" },
+    api_key: { adapters: ["gemini_local", "pi_local", "opencode_local", "antigravity_runtime"], envKey: "GEMINI_API_KEY" },
     subscription: { adapters: ["antigravity_runtime"], envKey: "GEMINI_HOME" },
   } },
   anthropic: {
@@ -95,14 +124,14 @@ export const AI_CONNECTION_CAPABILITIES: Record<
         adapters: ["claude_local"],
         envKey: "CLAUDE_CODE_OAUTH_TOKEN",
       },
-      api_key: { adapters: ["claude_local", "pi_local"], envKey: "ANTHROPIC_API_KEY" },
+      api_key: { adapters: ["claude_local", "pi_local", "opencode_local"], envKey: "ANTHROPIC_API_KEY" },
     },
   },
   openai: {
     name: "OpenAI",
     methods: {
       subscription: { adapters: ["codex_local"], envKey: "CODEX_HOME" },
-      api_key: { adapters: ["codex_local", "pi_local"], envKey: "OPENAI_API_KEY" },
+      api_key: { adapters: ["codex_local", "pi_local", "opencode_local"], envKey: "OPENAI_API_KEY" },
     },
   },
   openrouter: {
@@ -115,7 +144,7 @@ export const AI_CONNECTION_CAPABILITIES: Record<
     name: "Grok",
     methods: {
       subscription: { adapters: ["grok_local"], envKey: "GROK_HOME" },
-      api_key: { adapters: ["grok_local"], envKey: "XAI_API_KEY" },
+      api_key: { adapters: ["grok_local", "opencode_local"], envKey: "XAI_API_KEY" },
     },
   },
 };
@@ -146,8 +175,8 @@ export function isAiConnectionCompatible(
     : requirement.method ? [methods[requirement.method]] : [];
   return (
     candidates.some((method) => method?.adapters.includes(adapterType)) &&
-    (requirement.provider !== "openrouter" ||
-      (typeof model === "string" && model.startsWith("openrouter/")))
+    ((adapterType !== "opencode_local" && requirement.provider !== "openrouter") ||
+      (typeof model === "string" && model.startsWith(`${requirement.provider}/`)))
   );
 }
 export type AiConnectionUnavailableReason =
@@ -186,9 +215,21 @@ export interface AiManagedConnectionSummary {
   ownerUserId?: string;
   ownerName?: string;
   isDefault: boolean;
+  canSetDefault?: boolean;
   status: "connected" | "needs_attention" | "expired" | "revoked";
   unavailableReason?: string;
   usageProbeSupported?: boolean;
+}
+/** Safe provider account details for one authorized saved credential. */
+export interface AiConnectionAccountIdentity {
+  connectionId: string;
+  grantId: string;
+  status: "available" | "unavailable" | "error";
+  checkedAt: string;
+  accountLabel: string | null;
+  organizationLabel: string | null;
+  errorCode?: "unsupported" | "connection_unavailable" | "authentication_required" | "permission_denied" | "rate_limited" | "provider_unavailable" | "invalid_response";
+  message?: string;
 }
 export interface AiConnectionList {
   currentUserId: string;
@@ -254,6 +295,19 @@ export const localAiConnectionSchema = aiConnectionLoginIntentSchema.extend({
   localSessionId: z.string().uuid().optional(),
 });
 export const localAiLoginStartSchema = aiConnectionLoginIntentSchema.extend({ restart: z.boolean().optional() });
+export const LOCAL_AI_LOGIN_CODE_MAX_LENGTH = 4096;
+const LOCAL_AI_LOGIN_CODE_DISALLOWED_CHAR = /[^\x21-\x7E]/;
+export const localAiLoginCodeSchema = z
+  .string()
+  .min(1, "A browser code or redirect URL is required.")
+  .max(LOCAL_AI_LOGIN_CODE_MAX_LENGTH, "The submitted sign-in input is too long.")
+  .regex(/^[\x21-\x7E]+$/u, "The submitted sign-in input has an invalid character.")
+  .refine((value) => !LOCAL_AI_LOGIN_CODE_DISALLOWED_CHAR.test(value), {
+    message: "The submitted sign-in input has an invalid character.",
+  });
+export const submitLocalAiLoginCodeSchema = z.object({
+  browserCode: localAiLoginCodeSchema,
+}).strict();
 export interface LocalAiLoginStatus {
   status: "ready" | "sign_in_required" | "expired";
   authorizationUrl?: string;
@@ -263,8 +317,6 @@ export interface LocalAiLoginStatus {
 }
 export interface LocalAiLoginAttempt {
   sessionId: string;
-  /** Grok still uses terminal sign-in until it has an in-app login runner. */
-  command?: string;
   expiresAt: string;
 }
 

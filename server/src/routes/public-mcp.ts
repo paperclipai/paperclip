@@ -1,3 +1,7 @@
+import {cloudEventAuthoritySchema} from "../services/public-mcp/cloud-event-authority.js";
+import { HttpError } from "../errors.js";
+import { verifyMcpDeviceMintContext } from "../services/public-mcp/device-mint-authority.js";
+import { mcpDiscoveryDocuments } from "../services/public-mcp/discovery.js";
 import express, { Router, type ErrorRequestHandler, type RequestHandler } from "express";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -6,9 +10,9 @@ import { z } from "zod";
 import { type PublicMcpEvents } from "../services/public-mcp/events.js";
 import type { PublicMcpToolExtension } from "../services/public-mcp/dot-runner.js";
 import { McpEventError } from "../services/public-mcp/event-webhooks.js";
-import { DOT_RUNNER_MCP_PATH, DOT_RUNNER_MCP_SCOPES, PUBLIC_MCP_SCOPES, mcpConsentSchema, mcpInvitation, mcpSetupUrl } from "@paperclipai/shared";
+import { DOT_RUNNER_MCP_PATH, DOT_RUNNER_MCP_SCOPES, mcpConsentSchema, mcpInvitation, mcpSetupUrl } from "@paperclipai/shared";
 import { renderMcpSetup, mcpSetupMarkdown } from "../services/public-mcp/setup.js";
-import { DEVICE_GRANT, McpOAuthError, type PublicMcpOAuth } from "../services/public-mcp/oauth.js";
+import { McpOAuthError, type PublicMcpOAuth } from "../services/public-mcp/oauth.js";
 import { McpApiError, McpCapabilityError, publicMcpCapabilities, type createPublicMcpExecutor } from "../services/public-mcp/capabilities.js";
 
 const oauthErrors: ErrorRequestHandler = (error, _req, res, next) => {
@@ -39,15 +43,11 @@ function authRateLimit(): RequestHandler {
 
 export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnType<typeof createPublicMcpExecutor>, events?: PublicMcpEvents, extension?: PublicMcpToolExtension) {
   const router = Router();
-  const { origin, resource } = oauth.config;
-  const endpoint = new URL(resource).pathname;
+  const endpoint = new URL(oauth.config.resource).pathname;
   const agentConnection = endpoint === DOT_RUNNER_MCP_PATH;
   const oauthPath = agentConnection ? endpoint + "/oauth" : "/mcp/oauth";
-  const issuer = agentConnection ? origin + oauthPath : origin;
-  const scopes = agentConnection ? DOT_RUNNER_MCP_SCOPES : PUBLIC_MCP_SCOPES;
   const metadataPath = "/.well-known/oauth-authorization-server" + (agentConnection ? oauthPath : "");
-  const prefix = origin + oauthPath;
-  const resourceMetadata = origin + "/.well-known/oauth-protected-resource" + endpoint;
+  const resourceMetadata = () => oauth.config.origin + "/.well-known/oauth-protected-resource" + endpoint;
   if (!agentConnection) router.get(["/mcp/setup", "/mcp/setup.md"], async (req, res) => {
     await oauth.assertEnabled();
     const company = z.uuid().optional().safeParse(req.query.company);
@@ -58,8 +58,8 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
     res.setHeader("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
     res.vary("Accept");
     if (req.path.endsWith(".md") || req.accepts(["html", "text/markdown"]) === "text/markdown") {
-      res.type("text/markdown").send(mcpSetupMarkdown(resource, company.data));
-    } else res.type("html").send(renderMcpSetup(resource, company.data));
+      res.type("text/markdown").send(mcpSetupMarkdown(oauth.config.resource, company.data));
+    } else res.type("html").send(renderMcpSetup(oauth.config.resource, company.data));
   });
   router.use([oauthPath, endpoint], (_req, res, next) => {
     res.setHeader("Cache-Control", "no-store");
@@ -70,23 +70,37 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
     await oauth.assertEnabled();
     next();
   });
-  router.get(agentConnection ? ["/.well-known/oauth-protected-resource" + endpoint] : ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource" + endpoint], (_req, res) => res.json({
-    resource, authorization_servers: [issuer], scopes_supported: agentConnection ? DOT_RUNNER_MCP_SCOPES : ["paperclip:read", "paperclip:write", "paperclip:configure"], bearer_methods_supported: ["header"],
-    resource_name: agentConnection ? "Paperclip agent" : "Paperclip",
-  }));
-  router.get(metadataPath, (_req, res) => res.json({
-    issuer, authorization_endpoint: (oauth.config.authorizationOrigin ?? origin) + oauthPath + "/authorize", token_endpoint: prefix + "/token",
-    registration_endpoint: prefix + "/register", revocation_endpoint: prefix + "/revoke",
-    response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token", DEVICE_GRANT],
-    device_authorization_endpoint: prefix + "/device_authorization",
-    token_endpoint_auth_methods_supported: ["none"], revocation_endpoint_auth_methods_supported: ["none"],
-    code_challenge_methods_supported: ["S256"], scopes_supported: scopes,
-    authorization_response_iss_parameter_supported: true,
-    client_id_metadata_document_supported: true,
-  }));
+  const discoveryProfile = agentConnection ? "dot-mcp" : "personal-mcp";
+  let cachedDiscovery: { key: string; entries: ReturnType<typeof mcpDiscoveryDocuments>; byPath: Map<string, Record<string, unknown>> } | null = null;
+  const loadDiscovery = () => {
+    const origin = oauth.config.origin;
+    const authorizationOrigin = oauth.config.authorizationOrigin ?? origin;
+    const key = `${origin}\0${authorizationOrigin}`;
+    if (cachedDiscovery?.key === key) return cachedDiscovery;
+    const entries = mcpDiscoveryDocuments({ origin, authorizationOrigin, profiles: [discoveryProfile] });
+    cachedDiscovery = { key, entries, byPath: new Map(entries.map((entry) => [entry.path, entry.document])) };
+    return cachedDiscovery;
+  };
+  for (const entry of loadDiscovery().entries) {
+    router.get(entry.path, (_req, res) => {
+      const document = loadDiscovery().byPath.get(entry.path);
+      if (!document) { res.status(404).end(); return; }
+      res.json(document);
+    });
+  }
   router.use(oauthPath, authRateLimit(), express.urlencoded({ extended: false, limit: "16kb" }));
   router.post(oauthPath + "/register", async (req, res) => res.status(201).json(await oauth.register(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown")));
-  router.post(oauthPath + "/device_authorization", async (req, res) => res.json(await oauth.deviceAuthorize(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown")));
+  router.post(oauthPath + "/device_authorization", async (req, res) => {
+    try {
+      const mint = verifyMcpDeviceMintContext(req, oauth.config.resource, req.body);
+      res.json(await oauth.deviceAuthorize(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown", mint));
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 401) {
+        throw new McpOAuthError("access_denied", "Cloud device authorization failed.", 401);
+      }
+      throw error;
+    }
+  });
   router.get(oauthPath + "/authorize", async (req, res) => res.redirect(303, await oauth.authorize(req.query, req.ip ?? req.socket.remoteAddress ?? "unknown")));
   router.post(oauthPath + "/token", async (req, res) => res.json(await oauth.token(req.body ?? {})));
   router.post(oauthPath + "/revoke", async (req, res) => {
@@ -94,12 +108,12 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
     await oauth.revokeToken(req.body.token, req.body.client_id); res.status(200).end();
   });
   router.all(endpoint, async (req, res) => {
-    if (req.headers.origin && req.headers.origin !== origin) { res.status(403).json({ error: "Invalid origin" }); return; }
+    if (req.headers.origin && req.headers.origin !== oauth.config.origin) { res.status(403).json({ error: "Invalid origin" }); return; }
     const token = /^Bearer (\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
     let principal;
     try { if (!token) throw new Error(); principal = await oauth.authenticate(token); }
     catch {
-      res.setHeader("WWW-Authenticate", `Bearer resource_metadata="${resourceMetadata}", scope="${agentConnection ? "paperclip:agent" : "paperclip:read paperclip:write paperclip:configure"}", error="invalid_token"`);
+      res.setHeader("WWW-Authenticate", `Bearer resource_metadata="${resourceMetadata()}", scope="${agentConnection ? DOT_RUNNER_MCP_SCOPES.join(" ") : "paperclip:read paperclip:write paperclip:configure"}", error="invalid_token"`);
       res.status(401).json({ error: "invalid_token" }); return;
     }
     if (req.method !== "POST") { res.setHeader("Allow", "POST"); res.status(405).end(); return; }
@@ -166,8 +180,9 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
           case "events/subscribe": {
             if (!events) { fail(-32601, "Events are unavailable."); return; }
             // The broker supplies its original access proof only for hosted subscriptions.
-            // It is validated against the fixed Cloud origin before being retained encrypted.
-            const authority = z.object({ token: z.string().max(24000), expiresAt: z.number() }).safeParse(meta["ai.paperclip/cloudAuthority"]);
+            // It is validated against the selected verified issuer before being retained encrypted.
+            const rawAuthority=meta["ai.paperclip/cloudAuthority"],authority = cloudEventAuthoritySchema.safeParse(rawAuthority);
+            if(rawAuthority!==undefined&&!authority.success)throw new McpEventError(-32602,"Invalid hosted subscription authority.");
             result = await events.subscribe(principal!, params, authority.success ? authority.data : undefined); break;
           }
           case "events/unsubscribe":
@@ -210,7 +225,12 @@ export function publicMcpManagementRoutes(oauth: PublicMcpOAuth, agentOAuth?: Pu
     next();
   };
   const sameOrigin: RequestHandler = (req, _res, next) => {
-    const origin = req.headers.origin ?? (req.headers.referer ? new URL(req.headers.referer).origin : "");
+    let origin = "";
+    if (typeof req.headers.origin === "string") {
+      origin = req.headers.origin;
+    } else if (typeof req.headers.referer === "string") {
+      try { origin = new URL(req.headers.referer).origin; } catch { origin = ""; }
+    }
     if (origin !== oauth.config.origin && origin !== oauth.config.authorizationOrigin) throw new McpOAuthError("access_denied", "Connection changes require the Paperclip browser origin.", 403);
     next();
   };

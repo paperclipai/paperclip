@@ -12,19 +12,24 @@ import { TASK_VIEW_GROUPS, taskView, type TaskViewKey } from "@/lib/task-views";
 import { cn } from "@/lib/utils";
 
 /**
- * The single control that replaced both the Inbox tab bar and the implicit
- * "all tasks" default on Tasks (PAP-670). One menu, grouped by scope, so the
+ * The single control for Inbox views and task status presets (PAP-670).
+ * One menu, grouped by scope, so the
  * nav does not have to grow a row every time a view is added.
  */
 export function TaskViewsMenu({
   value,
   onChange,
+  onPrefetchView,
   badgeCount,
+  coordinator = false,
 }: {
   value: TaskViewKey;
   onChange: (next: TaskViewKey) => void;
+  /** Optional intent handler to warm a view (such as Mine) before selection. */
+  onPrefetchView?: (next: TaskViewKey) => void;
   /** Unread count surfaced next to the My-work group, mirroring the nav badge. */
   badgeCount?: number;
+  coordinator?: boolean;
 }) {
   const active = taskView(value);
   return (
@@ -40,7 +45,7 @@ export function TaskViewsMenu({
           <ChevronDown aria-hidden="true" className="h-3.5 w-3.5 text-muted-foreground" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="w-(--sz-260px)">
+      <DropdownMenuContent collisionPadding={8} align="start" className="w-(--sz-260px)">
         {TASK_VIEW_GROUPS.map((group, groupIndex) => (
           <div key={group.label}>
             {groupIndex > 0 ? <DropdownMenuSeparator /> : null}
@@ -52,12 +57,14 @@ export function TaskViewsMenu({
                 </span>
               ) : null}
             </DropdownMenuLabel>
-            {group.views.map((view) => {
+            {group.views.filter(view => coordinator || !view.coordinatorOnly).map((view) => {
               const selected = view.key === value;
               return (
                 <DropdownMenuItem
                   key={view.key}
                   onSelect={() => onChange(view.key)}
+                  onMouseEnter={() => onPrefetchView?.(view.key)}
+                  onFocus={() => onPrefetchView?.(view.key)}
                   className="items-start gap-2"
                   aria-current={selected ? "true" : undefined}
                 >

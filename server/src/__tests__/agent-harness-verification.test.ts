@@ -14,6 +14,9 @@ describe("saved harness verification", () => {
     ["opencode_command_unresolvable", "harness_command_unavailable"],
     ["opencode_cwd_invalid", "harness_cwd_invalid"],
     ["opencode_hello_probe_timed_out", "harness_probe_timed_out"],
+    ["codex_hello_probe_timeout", "harness_probe_timed_out"],
+    ["opencode_hello_probe_timeout", "harness_probe_timed_out"],
+    ["opencode_hello_probe_timeout_extra", "harness_test_failed"],
     ["opencode_hello_probe_unexpected_output", "harness_probe_unexpected_output"],
     ["private provider error", "harness_test_failed"],
   ])("classifies %s without keeping provider output", (checkCode, code) => {
@@ -23,6 +26,11 @@ describe("saved harness verification", () => {
     } catch (error) {
       expect(error).toMatchObject({ code, message: "The harness test failed" });
     }
+  });
+  it("classifies a plugin Runner-task target without a managed AI connection before retryable checks", () => {
+    const refused = result("fail", ["ai_connection_required", "opencode_cwd_invalid"]);
+    refused.checks[1] = { ...refused.checks[1], level: "error", retryable: true };
+    expect(() => assertHarnessTestPassed(refused)).toThrow(expect.objectContaining({ code: "ai_connection_required" }));
   });
   it("preserves a retryable failed check before classifying configuration failures", () => {
     const temporary = result("fail", ["opencode_cwd_invalid", "opencode_command_unresolvable"]);
@@ -48,5 +56,36 @@ describe("saved harness verification", () => {
     ["pass", ["copilot_metadata_verified"]], ["warn", ["copilot_metadata_verified"]],
   ] as const)("accepts %s with %j", (status, codes) => {
     expect(() => assertHarnessTestPassed(result(status, [...codes]))).not.toThrow();
+  });
+
+  const cloudAccountResult = (modelListed = true): AdapterEnvironmentTestResult => ({
+    adapterType: "paperclip_runner", status: "warn", testedAt: new Date().toISOString(),
+    checks: [
+      { code: "cursor_cloud_account_ready", level: "info", message: "The bound key can read its catalog. No prompt was sent." },
+      { code: modelListed ? "cursor_cloud_model_listed" : "cursor_cloud_model_unlisted", level: modelListed ? "info" : "warn", message: "Exact model availability is decided by Cursor." },
+      { code: "cursor_cloud_model_identity_unverified", level: "warn", message: "Cursor does not acknowledge the effective model." },
+    ],
+  });
+
+  it.each([true, false])("admits an authenticated experimental Cloud account with model listed=%s", modelListed => {
+    expect(() => assertHarnessTestPassed(cloudAccountResult(modelListed))).not.toThrow();
+  });
+
+  it("keeps an unverified Cloud warning blocked without an informational account receipt", () => {
+    const unverified = cloudAccountResult();
+    unverified.checks[0].level = "warn";
+    expect(() => assertHarnessTestPassed(unverified)).toThrow("The harness test failed");
+  });
+
+  it("does not accept the Cloud receipt from an unrelated adapter", () => {
+    const unrelated = { ...cloudAccountResult(), adapterType: "test" };
+    expect(() => assertHarnessTestPassed(unrelated)).toThrow("The harness test failed");
+  });
+
+  it.each(["fail", "warn"] as const)("keeps a %s authentication failure blocked despite a Cloud account receipt", status => {
+    const failed = cloudAccountResult();
+    failed.status = status;
+    failed.checks.push({ code: ADAPTER_AUTH_MISSING_CHECK_CODE, level: "error", message: "Authentication required" });
+    expect(() => assertHarnessTestPassed(failed)).toThrow("The harness test failed");
   });
 });

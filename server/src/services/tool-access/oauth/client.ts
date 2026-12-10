@@ -2,6 +2,14 @@ import { HttpError, unprocessable } from "../../../errors.js";
 import { asRecord, originOf } from "./metadata.js";
 import { normalizeOAuthProviderError, oauthProviderErrorMessage } from "./provider-errors.js";
 import type { OAuthProviderEndpoints, OAuthTokenEndpointAuthMethod, OAuthTransport } from "./types.js";
+import { oauthApplicationType } from "./client-metadata.js";
+import { CLIENT_ASSERTION_TYPE } from "./client-credentials.js";
+import {
+  classifyOAuthProviderContentType,
+  classifyOAuthProviderResponseBody,
+  recordOAuthProviderFailure,
+} from "./provider-failure-diagnostics.js";
+import { markMcpHttpResponseFailure } from "../../mcp-connection-failure.js";
 
 const MAX_OAUTH_DCR_CLIENT_ID_LENGTH = 4_096;
 
@@ -19,12 +27,21 @@ function invalidOAuthDcrResponse(field: string, reason: string): HttpError {
   );
 }
 
+function parseOAuthDcrJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return {};
+  }
+}
+
 function parseOAuthDcrString(
   record: Record<string, unknown>,
   field: "client_id" | "client_secret",
   input: { required: boolean; maxLength: number },
 ): string | null {
   const value = record[field];
+  if (field === "client_secret" && !input.required && value === "") return null;
   if (value === undefined || value === null) {
     if (input.required) throw invalidOAuthDcrResponse(field, "missing");
     return null;
@@ -188,11 +205,10 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
       ],
       response_types: ["code"],
       token_endpoint_auth_method: tokenEndpointAuthMethod,
-      // RFC 7591: Paperclip's callback is a server-side HTTPS endpoint, so this
-      // is a `web` client, not a `native` one. Some authorization servers reject
-      // an https redirect URI when the default (`web`) is left implicit, and
-      // others apply native-client redirect rules without it.
-      application_type: "web",
+      // MCP requires an explicit `application_type`: `web` for Paperclip's
+      // server-side HTTPS callback, `native` for a local install's localhost
+      // callback, which OIDC servers refuse for web clients.
+      application_type: oauthApplicationType(input.redirectUri),
     };
     const response = await fetchRemoteHttpUrl(
       assertOAuthEndpointUrl("registration", input.endpoints.registrationUrl),
@@ -202,12 +218,11 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
         body: JSON.stringify(requestedMetadata),
       },
     );
-    const record = asRecord(
-      (await response.json().catch(() => ({}))) as unknown,
-    );
+    const responseText = await response.text().catch(() => "");
+    const record = asRecord(parseOAuthDcrJson(responseText));
     if (!response.ok) {
       const providerError = normalizeOAuthProviderError(record.error);
-      throw new HttpError(
+      const error = new HttpError(
         502,
         oauthProviderErrorMessage(
           providerError,
@@ -219,6 +234,14 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
           status: response.status,
         },
       );
+      recordOAuthProviderFailure(error, {
+        operation: "dynamic_client_registration",
+        httpStatus: response.status,
+        providerError,
+        responseBody: classifyOAuthProviderResponseBody(responseText),
+        responseContentType: classifyOAuthProviderContentType(response.headers.get("content-type")),
+      });
+      throw markMcpHttpResponseFailure(response, error);
     }
     const clientId = parseOAuthDcrString(record, "client_id", {
       required: true,
@@ -309,6 +332,12 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
     refreshToken?: string | null;
     /** RFC 8707 resource indicator: the MCP server this token is for. */
     resource?: string | null;
+    /**
+     * RFC 7523 signed client assertion (`private_key_jwt`). When present it is
+     * the only client authentication sent: the client is identified by the
+     * assertion's `sub`, so no client_id or secret goes in the request.
+     */
+    clientAssertion?: string | null;
   }) {
     const body = new URLSearchParams();
     if (input.grantType === "client_credentials") {
@@ -324,10 +353,14 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
       body.set("redirect_uri", input.redirectUri ?? "");
       body.set("code_verifier", input.codeVerifier ?? "");
     }
-    const tokenEndpointAuthMethod =
-      input.tokenEndpointAuthMethod ??
-      (input.clientSecret ? "client_secret_post" : "none");
-    if (tokenEndpointAuthMethod !== "client_secret_basic")
+    const tokenEndpointAuthMethod = input.clientAssertion
+      ? "private_key_jwt"
+      : input.tokenEndpointAuthMethod ??
+        (input.clientSecret ? "client_secret_post" : "none");
+    if (input.clientAssertion) {
+      body.set("client_assertion_type", CLIENT_ASSERTION_TYPE);
+      body.set("client_assertion", input.clientAssertion);
+    } else if (tokenEndpointAuthMethod !== "client_secret_basic")
       body.set("client_id", input.clientId);
     if (tokenEndpointAuthMethod === "client_secret_post") {
       if (!input.clientSecret) {
@@ -393,7 +426,7 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
       ) {
         throw new HttpError(
           422,
-          "OAuth authorization has expired. Reconnect this app to continue.",
+          "Access to this app ended. Reconnect to continue.",
           {
             code: "oauth_reauthorization_required",
             providerError,

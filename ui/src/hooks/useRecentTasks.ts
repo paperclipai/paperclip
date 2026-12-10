@@ -1,14 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Issue } from "@paperclipai/shared";
+import { ISSUE_SUMMARIES_MAX_IDS, type Issue, type IssueSummary } from "@paperclipai/shared";
+import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
+import { recentTasksApi } from "@/api/recentTasks";
 import { queryKeys } from "@/lib/queryKeys";
 import {
+  RECENT_TASKS_RESYNC_EVENT,
   RECENT_TASKS_UPDATED_EVENT,
+  applyServerRecentTasks,
+  beginRecentTasksFetch,
   getRecentTasksStorageKey,
+  importLegacyRecentTasks,
   mergeRecentTaskSnapshot,
-  migrateRecentTasks,
-  pruneRecentTasks,
   readRecentTasks,
   updateRecentTaskSnapshots,
   type RecentTaskEntry,
@@ -20,13 +24,24 @@ type RecentTasksUpdatedDetail = {
 };
 
 const RECENT_TASK_ORDER_DEBOUNCE_MS = 1_000;
+const NO_PINNED_TASK_IDS: readonly string[] = [];
+const NO_PINNED_TASKS: readonly IssueSummary[] = [];
+/** Summary chunks in flight at once for a history longer than one request. */
+export const RECENT_TASK_SUMMARY_CONCURRENCY = 3;
+
+/** Recents admits participation, tasks the viewer opened, and manual routine runs they started. */
+function recentEligibility(issue: IssueSummary) {
+  return issue.isRecentEligibleForMe ?? issue.isParticipantForMe;
+}
 
 export function useRecentTasks({
   companyId,
   userId,
+  pinnedTaskIds = NO_PINNED_TASK_IDS,
 }: {
   companyId: string | null | undefined;
   userId: string | null | undefined;
+  pinnedTaskIds?: readonly string[];
 }) {
   const storageKey = useMemo(
     () => companyId ? getRecentTasksStorageKey(companyId, userId) : null,
@@ -38,87 +53,137 @@ export function useRecentTasks({
     entries: storageKey && companyId ? readRecentTasks(storageKey, companyId) : [],
   }));
   // A scope change must not request the previous account's IDs for one render.
-  const entries = snapshot.storageKey === storageKey
+  const entries = useMemo(() => snapshot.storageKey === storageKey
     ? snapshot.entries
-    : storageKey && companyId ? readRecentTasks(storageKey, companyId) : [];
+    : storageKey && companyId ? readRecentTasks(storageKey, companyId) : [], [snapshot, storageKey, companyId]);
   const setEntries = (next: RecentTaskEntry[]) => setSnapshot({ storageKey, entries: next });
 
   useEffect(() => {
-    if (storageKey && companyId) migrateRecentTasks(storageKey, companyId);
     setEntries(storageKey && companyId ? readRecentTasks(storageKey, companyId) : []);
-  }, [companyId, storageKey]);
-
-  useEffect(() => {
     if (!storageKey || !companyId) return;
-
-    const sync = () => setEntries(readRecentTasks(storageKey, companyId));
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === storageKey) sync();
-    };
     const onRecentTasksUpdated = (event: Event) => {
       const detail = (event as CustomEvent<RecentTasksUpdatedDetail>).detail;
       if (detail?.storageKey === storageKey) setEntries(detail.entries);
     };
-
-    window.addEventListener("storage", onStorage);
     window.addEventListener(RECENT_TASKS_UPDATED_EVENT, onRecentTasksUpdated);
-    return () => {
-      window.removeEventListener("storage", onStorage);
-      window.removeEventListener(RECENT_TASKS_UPDATED_EVENT, onRecentTasksUpdated);
-    };
+    return () => window.removeEventListener(RECENT_TASKS_UPDATED_EVENT, onRecentTasksUpdated);
   }, [companyId, storageKey]);
 
-  const queryIds = useMemo(() => entries.map((entry) => entry.id).sort(), [entries]);
-  const membership = JSON.stringify(queryIds);
-  const scope = JSON.stringify([storageKey, queryIds]);
-  const summaryKey = queryKeys.issues.summaryBatch(companyId ?? "__none__", userId, queryIds);
-  // A cached omission predates IDs that the user has just added back. Only a
-  // response completed during this visit to the batch may remove those IDs.
-  const batchVisit = useMemo(() => ({
-    initialUpdateCount: queryClient.getQueryState(summaryKey)?.dataUpdateCount ?? 0,
-    // The serialized scope includes the account, company, and sorted ID set.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [queryClient, scope]);
-  const summaryQuery = useQuery({
-    queryKey: summaryKey,
-    queryFn: ({ signal }) => issuesApi.summaries(companyId!, queryIds, { signal }),
-    enabled: Boolean(companyId && queryIds.length),
-    retry: false,
+  // The server keeps the list, so every client shows the same Recents. Live
+  // `recent_tasks.*` activity for this person invalidates the query.
+  const listKey = queryKeys.recentTasks.list(companyId ?? "__none__", userId);
+  const listQuery = useQuery({
+    queryKey: listKey,
+    queryFn: async ({ signal }) => {
+      const fetchToken = beginRecentTasksFetch(getRecentTasksStorageKey(companyId!, userId));
+      // A browser that kept Recents locally imports them once.
+      const imported = await importLegacyRecentTasks(companyId!, userId);
+      const list = imported ?? await recentTasksApi.list(companyId!, { signal });
+      return { ...list, fetchToken };
+    },
+    enabled: Boolean(companyId),
     staleTime: 30_000,
   });
-  // Observe completion even when structural sharing preserves the data object.
-  // The successful-update counter itself is only available on the cache state.
-  const fetchingSummaries = summaryQuery.isFetching;
-  const updateCount = queryClient.getQueryState(summaryKey)?.dataUpdateCount ?? 0;
-  const summaries = summaryQuery.isSuccess ? summaryQuery.data : undefined;
-  const confirmed = new Map((summaries ?? []).filter((issue) => issue.companyId === companyId)
-    .map((issue) => [issue.id, issue]));
-  const refreshedEntries = entries.map((entry) => {
-    const issue = confirmed.get(entry.id);
-    return issue ? mergeRecentTaskSnapshot(entry, issue) : entry;
-  });
-  const processed = useRef<{ scope: string; revision: number } | null>(null);
-
+  const serverList = listQuery.data;
   useEffect(() => {
-    if (!storageKey || !companyId || !summaries) return;
-    if (processed.current?.scope === scope && processed.current.revision === updateCount) return;
-    processed.current = { scope, revision: updateCount };
-    const returnedIds = new Set(summaries.filter((issue) => issue.companyId === companyId).map((issue) => issue.id));
-    updateRecentTaskSnapshots(storageKey, companyId, summaries);
-    const omittedIds = new Set(queryIds.filter((id) => !returnedIds.has(id)));
-    if (omittedIds.size && updateCount <= batchVisit.initialUpdateCount) {
-      void summaryQuery.refetch({ cancelRefetch: false });
-      return;
+    if (!storageKey || !companyId) return;
+    const onResync = (event: Event) => {
+      if ((event as CustomEvent<{ storageKey: string }>).detail?.storageKey !== storageKey) return;
+      void queryClient.invalidateQueries({ queryKey: queryKeys.recentTasks.list(companyId, userId) });
+    };
+    window.addEventListener(RECENT_TASKS_RESYNC_EVENT, onResync);
+    return () => window.removeEventListener(RECENT_TASKS_RESYNC_EVENT, onResync);
+  }, [companyId, queryClient, storageKey, userId]);
+  useEffect(() => {
+    if (storageKey && companyId && serverList) {
+      applyServerRecentTasks(storageKey, companyId, serverList.entries, serverList.fetchToken);
     }
-    // Never prune IDs added after this particular batch was requested.
-    pruneRecentTasks(storageKey, companyId, omittedIds);
-    // A storage notification must not republish the same successful revision.
+  }, [companyId, serverList, storageKey]);
+
+  const recentIds = useMemo(() => entries.map((entry) => entry.id).sort(), [entries]);
+  const queryIds = useMemo(() => pinnedTaskIds.length ? [...new Set([...recentIds, ...pinnedTaskIds])].sort() : recentIds, [recentIds, pinnedTaskIds]);
+  const summaryKey = queryKeys.issues.summaryBatch(companyId ?? "__none__", userId, queryIds);
+  const summaryQuery = useQuery({
+    queryKey: summaryKey,
+    queryFn: async ({ signal }) => {
+      // One request covers a typical list. Longer lists fetch their chunks a
+      // few at a time rather than one after another or all at once.
+      const chunks: string[][] = [];
+      for (let offset = 0; offset < queryIds.length; offset += ISSUE_SUMMARIES_MAX_IDS) {
+        chunks.push(queryIds.slice(offset, offset + ISSUE_SUMMARIES_MAX_IDS));
+      }
+      const results: IssueSummary[][] = new Array(chunks.length);
+      let next = 0;
+      const worker = async () => {
+        while (next < chunks.length) {
+          const index = next++;
+          results[index] = await issuesApi.summaries(companyId!, chunks[index]!, { signal, navigation: true });
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(RECENT_TASK_SUMMARY_CONCURRENCY, chunks.length) }, worker));
+      return results.flat();
+    },
+    enabled: Boolean(companyId && queryIds.length),
+    staleTime: 30_000,
+    // Membership changes can keep already verified personal rows visible while
+    // the new candidates load. Never carry facts across account/company scopes.
+    placeholderData: (previous, previousQuery) => previousQuery?.queryKey[1] === companyId
+      && previousQuery?.queryKey[3] === (userId ?? "__local_board__") ? previous : undefined,
+  });
+  const summaries = summaryQuery.isSuccess ? summaryQuery.data : undefined;
+  const [lastConfirmed, setLastConfirmed] = useState<{
+    storageKey: string | null;
+    summaries: IssueSummary[];
+  } | null>(null);
+  useEffect(() => {
+    if (summaries && !summaryQuery.isPlaceholderData) setLastConfirmed({ storageKey, summaries });
+  }, [summaries, summaryQuery.isPlaceholderData, storageKey]);
+  // Placeholder data disappears when a new batch fails. Keep the last successful
+  // authenticated batch for this scope, without admitting any new candidates.
+  const confirmedRows = summaryQuery.data ?? (lastConfirmed?.storageKey === storageKey ? lastConfirmed.summaries : undefined);
+  const confirmed = useMemo(() => new Map((confirmedRows ?? []).filter((issue) => issue.companyId === companyId)
+    .map((issue) => [issue.id, issue])), [confirmedRows, companyId]);
+  const error = summaryQuery.error;
+  const denied = error instanceof ApiError && (error.status === 401 || error.status === 403);
+  const pinnedTasks = useMemo(() => denied || !pinnedTaskIds.length ? NO_PINNED_TASKS : pinnedTaskIds.flatMap((id) => {
+    const issue = confirmed.get(id);
+    return issue ? [issue] : [];
+  }), [confirmed, denied, pinnedTaskIds]);
+  // A stored entry is only a candidate. The navigation summary confirms it (participation, a read state from opening it, or a
+  // manual routine run the viewer started).
+  const refreshedEntries = useMemo(() => entries.flatMap((entry) => {
+    const issue = confirmed.get(entry.id);
+    if (!issue || recentEligibility(issue) !== true || issue.isArchivedForMe) return [];
+    return [{ ...mergeRecentTaskSnapshot(entry, issue), isUnreadForMe: issue.isUnreadForMe }];
+  }), [entries, confirmed]);
+  useEffect(() => {
+    if (!storageKey || !companyId || !summaries || summaryQuery.isPlaceholderData) return;
+    updateRecentTaskSnapshots(storageKey, companyId, summaries);
+  }, [companyId, summaries, summaryQuery.isPlaceholderData, storageKey]);
+
+  // New activity on a task that the loaded batch omits or calls ineligible
+  // (for example a task just opened or started again) asks for a fresh batch,
+  // because the cached answer predates that activity.
+  const lastActivity = useRef<{ storageKey: string | null; recordedAt: Map<string, number> }>({ storageKey, recordedAt: new Map() });
+  useEffect(() => {
+    const previous = lastActivity.current.storageKey === storageKey ? lastActivity.current.recordedAt : new Map<string, number>();
+    lastActivity.current = { storageKey, recordedAt: new Map(entries.map((entry) => [entry.id, entry.recordedAt])) };
+    if (previous.size === 0 || !summaries || summaryQuery.isPlaceholderData || summaryQuery.isFetching) return;
+    const loaded = new Map(summaries.map((issue) => [issue.id, issue]));
+    const needsFreshBatch = entries.some((entry) => {
+      const before = previous.get(entry.id);
+      if (before !== undefined && before >= entry.recordedAt) return false;
+      const issue = loaded.get(entry.id);
+      return !issue || recentEligibility(issue) !== true;
+    });
+    if (needsFreshBatch) void summaryQuery.refetch({ cancelRefetch: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [batchVisit, companyId, fetchingSummaries, scope, updateCount, summaries, storageKey]);
+  }, [entries, storageKey]);
 
   useEffect(() => {
     if (!storageKey || !companyId || !summaries) return;
-    const authorizedIds = new Set(summaries.filter((issue) => issue.companyId === companyId).map((issue) => issue.id));
+    const summaryById = new Map(summaries.filter((issue) => issue.companyId === companyId).map((issue) => [issue.id, issue]));
+    const authorizedIds = new Set([...summaryById.values()].filter(issue => recentEligibility(issue) === true).map(issue => issue.id));
     const mergeCached = (value: unknown) => {
       if (!value || typeof value !== "object") return;
       const issue = value as Issue;
@@ -127,7 +192,7 @@ export function useRecentTasks({
         || !issue.updatedAt || !Object.hasOwn(issue, "projectId")) return;
       // At equal task versions, the summary's independently computed readiness
       // is newer than an already-cached full detail response.
-      const summary = summaries.find((item) => item.id === issue.id);
+      const summary = summaryById.get(issue.id);
       if (!summary || new Date(issue.updatedAt).getTime() <= new Date(summary.updatedAt).getTime()) return;
       updateRecentTaskSnapshots(storageKey, companyId, [issue]);
     };
@@ -140,8 +205,9 @@ export function useRecentTasks({
     });
   }, [companyId, queryClient, summaries, storageKey]);
 
-  const [settledOrder, setSettledOrder] = useState(() => entries.map((entry) => entry.id));
-  const activityRevision = JSON.stringify(entries.map((entry) => [entry.id, entry.recordedAt]));
+  const [settledOrder, setSettledOrder] = useState(() => refreshedEntries.map((entry) => entry.id));
+  const membership = JSON.stringify(refreshedEntries.map((entry) => entry.id).sort());
+  const activityRevision = JSON.stringify(refreshedEntries.map((entry) => [entry.id, entry.recordedAt]));
   useEffect(() => {
     const latestOrder = (JSON.parse(activityRevision) as Array<[string, number]>).map(([id]) => id);
     // Additions and removals are immediate. Only activity-driven moves wait for quiet.
@@ -154,11 +220,15 @@ export function useRecentTasks({
     return () => window.clearTimeout(timeout);
   }, [activityRevision, membership, settledOrder, storageKey]);
 
-  const entryById = new Map(refreshedEntries.map((entry) => [entry.id, entry]));
-  const hasSameMembership = settledOrder.length === entries.length && settledOrder.every((id) => entryById.has(id));
+  const orderedEntries = useMemo(() => {
+    const entryById = new Map(refreshedEntries.map((entry) => [entry.id, entry]));
+    const hasSameMembership = settledOrder.length === refreshedEntries.length && settledOrder.every((id) => entryById.has(id));
+    return hasSameMembership ? settledOrder.map((id) => entryById.get(id)!) : refreshedEntries;
+  }, [refreshedEntries, settledOrder]);
 
   return {
-    entries: hasSameMembership ? settledOrder.map((id) => entryById.get(id)!) : refreshedEntries,
+    entries: orderedEntries,
+    pinnedTasks,
     storageKey,
   };
 }

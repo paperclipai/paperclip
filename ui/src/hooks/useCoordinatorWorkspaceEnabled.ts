@@ -1,56 +1,55 @@
 import { useContext } from "react";
-import { QueryClient, QueryClientContext, useMutation, useQuery } from "@tanstack/react-query";
-import { authApi } from "@/api/auth";
-import { healthApi } from "@/api/health";
+import { QueryClient, QueryClientContext } from "@tanstack/react-query";
+import type { BoardBootstrapSession, WorkspacePreference } from "@paperclipai/shared";
+import { useBootstrapQuery } from "@/api/bootstrap-query";
+import { useAccountBoundMutation } from "./useAccountBoundMutation";
+import { useResolvedViewerId } from "./useResolvedViewerId";
 import { workspacePreferencesApi } from "@/api/workspacePreferences";
 import { queryKeys } from "@/lib/queryKeys";
 
 let detachedClient: QueryClient | null = null;
 const getDetachedClient = () => detachedClient ??= new QueryClient();
 
-/** Per-person, initially-off presentation choice. The existing local-board
- * principal is used only when the server explicitly reports local_trusted. */
 export function useCoordinatorWorkspaceEnabled() {
   const contextClient = useContext(QueryClientContext);
   const client = contextClient ?? getDetachedClient();
-  const session = useQuery({
-    queryKey: queryKeys.auth.session,
-    queryFn: () => authApi.getSession(),
-    enabled: contextClient != null,
-  }, client);
-  const sessionUserId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
-  const health = useQuery({
-    queryKey: queryKeys.health,
-    queryFn: () => healthApi.get(),
-    enabled: contextClient != null && session.isSuccess && !sessionUserId,
-  }, client);
-  const userId = session.isSuccess
-    ? sessionUserId ?? (health.isSuccess && health.data.deploymentMode === "local_trusted" ? "local-board" : null)
-    : null;
-  const preference = useQuery({
+  const viewer = useResolvedViewerId({ client, enabled: contextClient != null });
+  const { userId } = viewer;
+  const sessionState = contextClient ? client.getQueryState<BoardBootstrapSession | null>(queryKeys.auth.session) : undefined;
+  const sessionBootstrap = sessionState?.status === "success" ? sessionState.data?.boardBootstrap : undefined;
+  const bootstrapPreference: WorkspacePreference | undefined =
+    userId &&
+    sessionBootstrap?.userId === userId &&
+    sessionBootstrap.workspacePreference?.userId === userId
+      ? sessionBootstrap.workspacePreference
+      : undefined;
+  const bootstrapUpdatedAt = sessionState?.dataUpdatedAt ?? 0;
+  const preference = useBootstrapQuery({
     queryKey: queryKeys.workspacePreferences.mine(userId),
     queryFn: () => workspacePreferencesApi.get(),
     enabled: contextClient != null && !!userId,
-  }, client);
-  const mutation = useMutation({
+  }, contextClient && sessionBootstrap && bootstrapPreference
+    ? { identity: sessionBootstrap, data: bootstrapPreference, updatedAt: bootstrapUpdatedAt }
+    : undefined, client);
+  const preferenceLoaded = preference.isSuccess || preference.isFetched;
+  const mutation = useAccountBoundMutation({
     mutationFn: async ({ companyId, enabled, owner }: { companyId: string; enabled: boolean; owner: string }) => {
       const result = await workspacePreferencesApi.update(companyId, { coordinatorWorkspaceEnabled: enabled });
       if (result.userId !== owner) throw new Error("Your account changed. Reload your workspace preference and try again.");
       return result;
     },
     onSuccess: (result) => {
-      // A pending response from a previous account may update only that
-      // account's cache. Never optimistically flip the active shell.
+      // Only a response in its original verified account may update the cache.
       client.setQueryData(queryKeys.workspacePreferences.mine(result.userId), result);
     },
   }, client);
-  const identityLoaded = session.isFetched && (!!sessionUserId || session.isError || health.isFetched);
+  const classicWorkspaceEnabled = !!userId && preference.isSuccess
+    && preference.data?.userId === userId && preference.data.coordinatorWorkspaceEnabled === false;
   return {
-    enabled: !!contextClient && !!userId && preference.isSuccess
-      && preference.data.userId === userId && preference.data.coordinatorWorkspaceEnabled === true,
-    loaded: !contextClient || (identityLoaded && (!userId || preference.isFetched)),
+    enabled: !!contextClient && !classicWorkspaceEnabled,
+    loaded: !contextClient || (viewer.loaded && (!userId || preferenceLoaded)),
     userId,
-    error: session.error ?? (!sessionUserId ? health.error : null) ?? preference.error
+    error: viewer.error ?? preference.error
       ?? (mutation.variables?.owner === userId ? mutation.error : null),
     isSaving: mutation.isPending && mutation.variables?.owner === userId,
     setEnabled: async (companyId: string, enabled: boolean) => {
@@ -59,8 +58,7 @@ export function useCoordinatorWorkspaceEnabled() {
     },
     retry: async () => {
       mutation.reset();
-      if (session.isError) return session.refetch();
-      if (!sessionUserId && health.isError) return health.refetch();
+      if (viewer.error) return viewer.retry();
       if (userId) return preference.refetch();
     },
   };
