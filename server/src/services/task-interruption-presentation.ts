@@ -17,6 +17,7 @@ import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
 import { describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
+import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
@@ -218,7 +219,7 @@ export function taskRetryWaitMessage(reason: string): string {
 }
 
 const UNIDENTIFIED_RUNNER_STOP_MESSAGE = "Paperclip can't confirm that the previous run stopped. The server restarted after it started the agent but before it recorded the agent's process. "
-  + "If no agent is still working on this task, a board operator can confirm that it stopped, and your Retry starts right away. Your message is saved.";
+  + "If no agent is still working on this task, a user can confirm that it stopped, and your Retry starts right away. Your message is saved.";
 
 function dependencyRetryWaitMessage(dependencies: RetryDependencies): string {
   if (dependencies.cancelled) return "Retry is waiting on a cancelled task this one depends on. Remove or replace that dependency to continue. Your Retry is saved.";
@@ -458,6 +459,22 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (run.status === "failed" && run.errorCode === ANTIGRAVITY_SWARM_UNAVAILABLE
       && providerFailure?.provider === "antigravity" && providerFailure.retryability === "requires_action")
     return { ...base, state: "failed", canRetry: false };
+  if (
+    run.status === "failed" &&
+    run.agentId === issue.assigneeAgentId &&
+    (run.errorCode === "missing_low_trust_boundary_scope" ||
+      (run.errorCode === "setup_failed" && run.error === MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL))
+  ) {
+    return {
+      ...base,
+      state: "failed",
+      canRetry: true,
+      retryWait: {
+        reason: "missing_low_trust_boundary_scope",
+        message: "This agent uses low-trust review without a project or task boundary. Set a boundary or switch it to Standard in agent settings, then retry.",
+      },
+    };
+  }
   return { ...base, state: "failed", canRetry: true, ...(projectAccess ? { projectAccess } : {}) };
 }
 

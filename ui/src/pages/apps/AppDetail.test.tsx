@@ -11,6 +11,7 @@ import { agentsApi } from "@/api/agents";
 import { accessApi } from "@/api/access";
 import { AppDetail } from "./AppDetail";
 import { AppNotConnected } from "./AppNotConnected";
+import { DangerZone } from "./app-detail/AdvancedPanel";
 
 vi.mock("@/lib/router", async () => {
   const actual = await vi.importActual<typeof import("react-router-dom")>("react-router-dom");
@@ -193,6 +194,7 @@ async function renderAppDetail(initialEntry: string) {
 function setupDefaultMocks(connection: ToolConnection, options: {
   catalogError?: Error;
   grants?: ConnectionGrantsResponse;
+  galleryApps?: ReturnType<typeof getConnectableAppDefinition>[];
 } = {}) {
   vi.spyOn(toolsApi, "getConnection").mockResolvedValue(connection);
   vi.spyOn(toolsApi, "listApplications").mockResolvedValue({
@@ -200,7 +202,7 @@ function setupDefaultMocks(connection: ToolConnection, options: {
   } as never);
   vi.spyOn(toolsApi, "getConnectionInstalls").mockResolvedValue({ connectionId: connection.id, installs: [] });
   vi.spyOn(toolsApi, "listGallery").mockResolvedValue({
-    apps: [],
+    apps: (options.galleryApps ?? []).filter(Boolean),
     capabilities: { canCreateOrganizationGrant: true, organizationGrantReason: null, canSetCompanyInstall: true, companyInstallReason: null },
     credentialSources: { vercelConnect: { available: false, enabled: false, authentication: null, manageUrl: "", reason: null } },
   } as never);
@@ -626,5 +628,144 @@ describe("AppDetail custom MCP draft setup and error recovery", () => {
     expect(el.textContent).toContain("Reconnect required");
     expect(el.textContent).not.toContain("Finish connecting SpreadJam");
     expect(el.textContent).toContain("Danger zone");
+  });
+
+  it("keeps saved Buffer mcp-oauth connections reconnectable while marking retired managed Buffer connections unsupported", async () => {
+    const bufferEntry = getConnectableAppDefinition("buffer");
+    expect(bufferEntry).toBeTruthy();
+
+    const savedLocalOAuth = makeCustomMcpConnection({
+      id: "conn-buffer-oauth",
+      name: "Buffer",
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      healthStatus: "failed",
+      healthMessage: "OAuth credentials have expired and need to be reconnected.",
+      config: {
+        sourceTemplateKey: "buffer",
+        connectionMethodKey: "mcp-oauth",
+        url: "https://mcp.buffer.com/mcp",
+      },
+      transportConfig: {
+        sourceTemplateKey: "buffer",
+        connectionMethodKey: "mcp-oauth",
+        url: "https://mcp.buffer.com/mcp",
+      },
+    });
+    setupDefaultMocks(savedLocalOAuth, { galleryApps: [bufferEntry] });
+
+    const oauthEl = await renderAppDetail(`/apps/${savedLocalOAuth.id}/permissions`);
+    expect(oauthEl.textContent).toContain("Reconnect required");
+    expect(oauthEl.textContent).not.toContain("Connection no longer supported");
+    const oauthCardReconnectButtons = Array.from(oauthEl.querySelectorAll("button")).filter((button) =>
+      /Reconnect/i.test(button.textContent ?? ""),
+    );
+    expect(oauthCardReconnectButtons.length).toBeGreaterThan(0);
+
+    await act(async () => {
+      root?.unmount();
+    });
+    container?.remove();
+    root = null;
+    container = null;
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <DangerZone
+          appName="Buffer"
+          connection={savedLocalOAuth}
+          galleryEntry={bufferEntry}
+          removing={false}
+          onRemove={() => undefined}
+          onReconnectIdentity={() => undefined}
+        />,
+      );
+    });
+    const dangerZoneButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Danger zone"),
+    );
+    expect(dangerZoneButton).toBeTruthy();
+    await act(async () => {
+      dangerZoneButton!.click();
+    });
+    const oauthSettingsReconnectButtons = Array.from(container.querySelectorAll("button")).filter((button) =>
+      /^Reconnect$/i.test((button.textContent ?? "").trim()),
+    );
+    expect(oauthSettingsReconnectButtons).toHaveLength(1);
+
+    await act(async () => {
+      root?.unmount();
+    });
+    container?.remove();
+    root = null;
+    container = null;
+    vi.clearAllMocks();
+
+    const savedManaged = makeCustomMcpConnection({
+      id: "conn-buffer-managed",
+      name: "Buffer",
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      healthStatus: "failed",
+      healthMessage: "OAuth credentials have expired and need to be reconnected.",
+      config: {
+        sourceTemplateKey: "buffer",
+        connectionMethodKey: "managed",
+        url: "https://mcp.buffer.com/mcp",
+      },
+      transportConfig: {
+        sourceTemplateKey: "buffer",
+        connectionMethodKey: "managed",
+        url: "https://mcp.buffer.com/mcp",
+      },
+    });
+    setupDefaultMocks(savedManaged, { galleryApps: [bufferEntry] });
+
+    const managedEl = await renderAppDetail(`/apps/${savedManaged.id}/permissions`);
+    expect(managedEl.textContent).toContain("Connection no longer supported");
+    const addSupportedLink = Array.from(managedEl.querySelectorAll("a")).find((link) =>
+      /Add supported connection/i.test(link.textContent ?? ""),
+    );
+    expect(addSupportedLink?.getAttribute("href")).toBe("/apps/connect?source=buffer");
+
+    await act(async () => {
+      root?.unmount();
+    });
+    managedEl.remove();
+    root = null;
+    container = null;
+
+    const managedDangerContainer = document.createElement("div");
+    document.body.appendChild(managedDangerContainer);
+    container = managedDangerContainer;
+    root = createRoot(managedDangerContainer);
+    await act(async () => {
+      root!.render(
+        <DangerZone
+          appName="Buffer"
+          connection={savedManaged}
+          galleryEntry={bufferEntry}
+          removing={false}
+          onRemove={() => undefined}
+          onReconnectIdentity={() => undefined}
+        />,
+      );
+    });
+    const managedDangerZoneButton = Array.from(managedDangerContainer.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Danger zone"),
+    );
+    expect(managedDangerZoneButton).toBeTruthy();
+    await act(async () => {
+      managedDangerZoneButton!.click();
+    });
+    const managedSettingsReconnectButtons = Array.from(managedDangerContainer.querySelectorAll("button")).filter((button) =>
+      /^Reconnect$/i.test((button.textContent ?? "").trim()),
+    );
+    expect(managedSettingsReconnectButtons).toHaveLength(0);
   });
 });

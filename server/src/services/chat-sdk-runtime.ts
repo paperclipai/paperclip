@@ -247,6 +247,12 @@ type ChatSdkAttachmentLocator =
       url: string;
     }
   | {
+      channel?: string;
+      fileId: string;
+      kind: "slack_forwarded_file";
+      teamId?: string;
+    }
+  | {
       connectorOrigin: string;
       kind: "teams_bot_url";
       url: string;
@@ -1587,6 +1593,23 @@ function createAttachmentRecoveryDescriptor(
   }
 
   if (provider === "slack") {
+    if (fetchMetadata.kind === "slack_forwarded_file") {
+      const fileId = boundedAttachmentText(fetchMetadata.fileId, 128);
+      if (!fileId || !/^[A-Za-z0-9]+$/.test(fileId)) return null;
+      const channel = boundedAttachmentText(fetchMetadata.channel, 128);
+      const teamId = boundedAttachmentText(fetchMetadata.teamId, 512);
+      return {
+        version: 1,
+        provider,
+        attachment: metadata,
+        locator: {
+          kind: "slack_forwarded_file",
+          fileId,
+          ...(channel && /^[A-Za-z0-9]+$/.test(channel) ? { channel } : {}),
+          ...(teamId ? { teamId } : {}),
+        },
+      };
+    }
     const url = sanitizedRecoveryUrl(fetchMetadata.url ?? attachment.url);
     if (!url) return null;
     const teamId = boundedAttachmentText(fetchMetadata.teamId, 512);
@@ -1694,6 +1717,21 @@ function validatedAttachmentRecoveryDescriptor(
     return locator && attachment
       ? { version: 1, provider, attachment, locator }
       : null;
+  }
+  if (provider === "slack" && kind === "slack_forwarded_file") {
+    return createAttachmentRecoveryDescriptor(provider, {
+      ...metadata,
+      fetchMetadata: {
+        kind: "slack_forwarded_file",
+        fileId: value.locator.fileId as string,
+        ...(typeof value.locator.channel === "string"
+          ? { channel: value.locator.channel }
+          : {}),
+        ...(typeof value.locator.teamId === "string"
+          ? { teamId: value.locator.teamId }
+          : {}),
+      },
+    });
   }
   if (provider === "slack" && kind === "slack_private_url") {
     return createAttachmentRecoveryDescriptor(provider, {
@@ -3088,6 +3126,21 @@ export class ChatSdkEndpointRuntime {
       return source
         ? rehydrateGitHubPublicAttachment(validated.locator, source)
         : null;
+    }
+    if (validated.locator.kind === "slack_forwarded_file") {
+      return {
+        ...validated.attachment,
+        fetchMetadata: {
+          kind: "slack_forwarded_file",
+          fileId: validated.locator.fileId,
+          ...(validated.locator.channel
+            ? { channel: validated.locator.channel }
+            : {}),
+          ...(validated.locator.teamId
+            ? { teamId: validated.locator.teamId }
+            : {}),
+        },
+      };
     }
     if (!this.adapter.rehydrateAttachment) return null;
     let fetchMetadata: Record<string, string>;

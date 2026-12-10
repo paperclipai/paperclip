@@ -1653,7 +1653,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 issueId: approval.linkedIssueId ?? null,
               },
             },
-            whyNow: "Approval is pending a board decision.",
+            whyNow: "Approval is pending a user decision.",
             decisionVerbs: decisionVerbs(
               { id: "approve", label: "Approve", description: "Approve the request." },
               { id: "reject", label: "Reject", description: "Reject the request." },
@@ -1768,7 +1768,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 bundleTitle: decision.bundleId ? bundleTitleMap.get(decision.bundleId) ?? null : null,
               },
             },
-            whyNow: "An agent decision is waiting for a board response.",
+            whyNow: "An agent decision is waiting for a user response.",
             decisionVerbs: decisionVerbs({ id: "decide", label: "Review", description: "Review and choose an option." }),
             inlineResolvable: true,
             entryRule: "decisions.status = 'open'",

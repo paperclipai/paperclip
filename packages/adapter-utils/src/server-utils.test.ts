@@ -87,6 +87,39 @@ it("keeps Claude draft defaults and explicit model selection", () => {
     .toMatchObject({ model: "claude-sonnet-5" });
 });
 
+it.each(["antigravity", "copilot", "cursor", "pi", "kimi"] as const)(
+  "does not stamp the Claude default onto %s ACPX drafts",
+  (acpxAgent) => {
+    const withoutModel = normalizePaperclipRunnerAdapterConfig("paperclip_runner", {
+      provider: "acpx",
+      acpxAgent,
+    });
+    expect(withoutModel).toMatchObject({ provider: "acpx", acpxAgent });
+    expect(withoutModel.model).toBeUndefined();
+
+    const blankModel = normalizePaperclipRunnerAdapterConfig("paperclip_runner", {
+      provider: "acpx",
+      acpxAgent,
+      model: "",
+    });
+    expect(blankModel.model).toBe("");
+
+    const explicit = normalizePaperclipRunnerAdapterConfig("paperclip_runner", {
+      provider: "acpx",
+      acpxAgent,
+      model: "explicit-provider-model",
+    });
+    expect(explicit.model).toBe("explicit-provider-model");
+  },
+);
+
+it("defaults Grok ACPX drafts to grok-4.7 without stamping the Claude default", () => {
+  expect(normalizePaperclipRunnerAdapterConfig("paperclip_runner", { provider: "acpx", acpxAgent: "grok" }))
+    .toMatchObject({ provider: "acpx", acpxAgent: "grok", model: "grok-4.7" });
+  expect(normalizePaperclipRunnerAdapterConfig("paperclip_runner", { provider: "acpx", acpxAgent: "grok", model: "grok-custom" }))
+    .toMatchObject({ provider: "acpx", acpxAgent: "grok", model: "grok-custom" });
+});
+
 it("reserves identity credentials even for mixed-case inherited or configured keys", () => {
   const keys = ["PAPERCLIP_AGENT_KEY_ID", "Paperclip_Agent_Public_Key", "paperclip_agent_private_key"];
   const inherited = Object.fromEntries(keys.map(key => [key, "host-override"]));
@@ -3450,7 +3483,7 @@ describe("WATCHDOG_DEFAULT_MANDATE", () => {
       "restore a live path inside the watched subtree",
     );
     expect(WATCHDOG_DEFAULT_MANDATE).toContain(
-      "Do not impersonate board-only approvals",
+      "Do not impersonate users granting approvals",
     );
     expect(WATCHDOG_DEFAULT_MANDATE).toContain(
       "bypass execution-policy stages that require a typed reviewer or approver.",
@@ -4511,5 +4544,29 @@ describe("wake continuation comment ownership", () => {
       executionContinuation: { ...continuation([]), objective },
     }, { suppressIssueDescription: true });
     expect(legacy).toContain(`"objective":"${objective}"`);
+  });
+
+  it("bounds a long fresh-session history to fit one runner turn and says how to read the rest", () => {
+    const messages = Array.from({ length: 140 }, (_, index) => message(`comment-${index}`, `Message ${index} ${"x".repeat(1_200)}`));
+    const completedActions = Array.from({ length: 160 }, (_, index) => ({
+      runId: "run-old", receiptId: `receipt-${index}`, operationId: "write_document",
+      result: { ok: true, data: { body: "y".repeat(2_000) } },
+    }));
+    const prompt = renderPaperclipWakePrompt({
+      reason: "issue_blockers_resolved",
+      issue: { id: "issue-1", identifier: "PAP-1", title: "Task", description: null },
+      comments: [],
+      commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 },
+      fallbackFetchNeeded: false,
+      executionContinuation: { ...continuation(messages), originCommentIds: ["comment-0"], completedActions },
+    }, { boundContinuationForRunnerTurn: true });
+    // The runner journals one turn command in about 510 KiB.
+    expect(Buffer.byteLength(prompt)).toBeLessThan(250_000);
+    expect(prompt).toContain("comment-0");
+    expect(prompt).toContain("comment-139");
+    expect(prompt).toContain("receipt-159");
+    expect(prompt).toContain("get_task_context with view=full");
+    expect(prompt).toContain("An omitted action or result is still completed: do not repeat it.");
+    expect(prompt).not.toContain("History is complete through the coverage cursor.");
   });
 });

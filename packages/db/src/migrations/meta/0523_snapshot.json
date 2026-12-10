@@ -1,5 +1,5 @@
 {
-  "id": "ca4a0611-0879-4eb8-9809-2780417e4af7",
+  "id": "3fc0e194-e922-4e60-9237-00dd227a2bc8",
   "prevId": "4acccdbd-723c-4fa8-ba1f-3fcf08ca70ff",
   "version": "7",
   "dialect": "postgresql",
@@ -38701,21 +38701,6 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
-        },
-        "heartbeat_runs_wakeup_request_id_idx": {
-          "name": "heartbeat_runs_wakeup_request_id_idx",
-          "columns": [
-            {
-              "expression": "wakeup_request_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
         }
       },
       "foreignKeys": {
@@ -72306,6 +72291,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "dot_device_cutover": {
+          "name": "dot_device_cutover",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
         },
         "device_cutover_stack_id": {
           "name": "device_cutover_stack_id",

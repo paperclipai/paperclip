@@ -21,14 +21,24 @@ function channelMethodEnabled(
   return settings?.enableChatConnectors === true;
 }
 
+/** Deployment-owned per-slug override for Cloud aggregator yielding. */
+export type NativeConnectorYieldOverride = "native" | "yield";
+
+export interface NativeConnectorYieldOptions {
+  /**
+   * Optional deployment-owned per-slug overrides (`"native"` keeps new setup on
+   * the native connector; `"yield"` lets customer-OAuth-only connectors yield to
+   * aggregators even when `app.preferNativeSetup` is true).
+   */
+  overrides?: Readonly<Record<string, NativeConnectorYieldOverride>> | null;
+}
+
 /**
  * True when every setup path of a native connector first needs the customer to
  * create an OAuth app with the provider (no dynamic registration and no enabled
- * chat setup). Catalog and agent discovery then offer equivalent MCP aggregator
- * sign-in for new setup. Callers keep the native connector for saved connections
- * and when no aggregator serves the app. A connector that declares a Paperclip
- * Cloud managed method is never flagged: whether its broker profile is live is a
- * runtime fact, and a failed or slow capability read must not change setup routes.
+ * chat setup). A connector that declares a Paperclip Cloud managed method is
+ * never flagged: whether its broker profile is live is a runtime fact, and a
+ * failed or slow capability read must not change setup routes.
  */
 export function nativeConnectorRequiresCustomerOAuthApp(
   app: AppDefinition | null | undefined,
@@ -42,4 +52,23 @@ export function nativeConnectorRequiresCustomerOAuthApp(
   return methods.length > 0 && methods.every((method) => method.purpose !== "channel"
     && connectionMethodAcceptsCustomerOAuthClient(method)
     && !connectionMethodSupportsAutomaticOAuth(method));
+}
+
+/**
+ * True when catalog and agent discovery should yield new setup of this native
+ * connector to MCP aggregators on Cloud. Respects deployment overrides first,
+ * then the connector's `preferNativeSetup` metadata, and otherwise yields when
+ * every setup path requires a customer-created OAuth app.
+ */
+export function nativeConnectorYieldsToAggregators(
+  app: AppDefinition | null | undefined,
+  settings: Partial<InstanceExperimentalSettings> | null | undefined,
+  options?: NativeConnectorYieldOptions | null,
+): boolean {
+  if (!app) return false;
+  const override = options?.overrides?.[app.slug];
+  if (override === "native") return false;
+  if (override === "yield") return nativeConnectorRequiresCustomerOAuthApp(app, settings);
+  if (app.preferNativeSetup) return false;
+  return nativeConnectorRequiresCustomerOAuthApp(app, settings);
 }
