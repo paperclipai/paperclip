@@ -45,6 +45,7 @@ export const PERMANENT_FAILURE_CODES = [
   "low_trust_isolation_unavailable", "low_trust_requires_isolated_workspace", "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
   ...TRUST_PRESET_DENY_REASONS,
+  "binding_not_allowed",
 ] as const;
 
 export const RESTART_CLASS_FAILURE_CODES = [
