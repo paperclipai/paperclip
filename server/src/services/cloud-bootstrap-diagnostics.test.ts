@@ -1,4 +1,7 @@
 import { EventEmitter } from "node:events";
+import { channel } from "node:diagnostics_channel";
+import { databaseQueryDiagnosticsActive, withDatabaseQueryScope } from "@paperclipai/db/query-diagnostics";
+import { withDatabaseOperation } from "@paperclipai/db/response-capture";
 import type { Response } from "express";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { logger } from "../middleware/logger.js";
@@ -134,5 +137,36 @@ describe("signed bootstrap diagnostics", () => {
     });
     expect(result).toBe(42);
     expect(res.eventNames()).toEqual([]);
+    expect(databaseQueryDiagnosticsActive()).toBe(false);
+  });
+
+  it("correlates same-pool worker queries with bootstrap and emits only allowed labels", async () => {
+    enable();
+    const records = capture();
+    const lifecycle = channel("paperclip.postgres.query.v1");
+    const pool = {};
+    function query() {
+      const query = { strings: ["select 'private-fixture-value'"], args: ["private-parameter"] };
+      lifecycle.publish({ query, state: "queued", pool });
+      lifecycle.publish({ query, state: "executing", pool });
+      lifecycle.publish({ query, state: "resolved" });
+    }
+    await withCloudBootstrapDiagnostics(response(), async () => {
+      activateCloudBootstrapDiagnostics();
+      await measureCloudBootstrapPhase("owner.company_insert", () => ({
+        then(resolve: (value: number) => unknown) { query(); return Promise.resolve(resolve(1)); },
+      } as PromiseLike<number>));
+      withDatabaseOperation("delivery.run-evidence-migration", query);
+      withDatabaseQueryScope({ operation: "private-worker-label" }, query);
+      finishCloudBootstrapDiagnostics("ready");
+    });
+    const database = records.find(record => record.event === "cloud.bootstrap.database.v1");
+    expect(database?.queries).toMatchObject([
+      { source: "bootstrap", phase: "owner.company_insert", statement: "select", pool: 1 },
+      { source: "background", worker: "delivery.run-evidence-migration", statement: "select", pool: 1 },
+      { source: "unattributed", statement: "select", pool: 1 },
+    ]);
+    expect(JSON.stringify(records)).not.toContain("private-");
+    expect(databaseQueryDiagnosticsActive()).toBe(false);
   });
 });

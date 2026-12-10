@@ -734,18 +734,18 @@ async function resolveCloudTenantActorOnce(
       }));
 
     await measureCloudBootstrapPhase("owner.company_setup", async () => {
-      await insertCloudTenantCompany(db, { companyId, companyName, now });
+      await measureCloudBootstrapPhase("owner.company_insert", () => insertCloudTenantCompany(db, { companyId, companyName, now }));
       if (paperclipCompanyName) {
-        await repairCloudTenantCompanyName(db, {
+        await measureCloudBootstrapPhase("owner.company_name_repair", () => repairCloudTenantCompanyName(db, {
           companyId,
           paperclipCompanyId,
           paperclipCompanyName,
           now,
-        });
+        }));
       }
       // Derive any legacy prefix from the repaired name, preserving the helper's
       // exact legacy-marker guards and the operator's own edits.
-      await repairCloudTenantCompanyProvisionDefaults(db, { companyId, stackId, now });
+      await measureCloudBootstrapPhase("owner.company_defaults_repair", () => repairCloudTenantCompanyProvisionDefaults(db, { companyId, stackId, now }));
     });
 
     effectiveMembership = await measureCloudBootstrapPhase("owner.membership_transaction", () => db.transaction(async tx => {
