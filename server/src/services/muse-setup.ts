@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { MUSE_ASSET_VERSION } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
+import { resolveLiveOrigin, type LiveOrigin } from "./live-origin.js";
 /** Published historical versions retain exact bytes; new installations use asset9. */
 export async function museReceiverAssets(assetVersion: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 = MUSE_ASSET_VERSION) {
   const prefix = `./scripts/v${assetVersion}/`;
@@ -15,13 +16,13 @@ export async function museReceiverAssets(assetVersion: 1 | 2 | 3 | 4 | 5 | 6 | 7
       "instructions.md": { sha256: createHash("sha256").update(instructions).digest("hex") },
     } } };
 }
-export function musePublicOrigin(value?:string) {
-  const origin=value??process.env.PAPERCLIP_PUBLIC_URL??process.env.PAPERCLIP_AUTH_PUBLIC_BASE_URL??process.env.PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL;
+export function musePublicOrigin(value?: LiveOrigin<string | undefined>) {
+  const origin=resolveLiveOrigin(value)??process.env.PAPERCLIP_PUBLIC_URL??process.env.PAPERCLIP_AUTH_PUBLIC_BASE_URL??process.env.PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL;
   try {const parsed=new URL(origin??"");if(parsed.protocol!=="https:"||parsed.username||parsed.password||parsed.pathname!=="/"||parsed.search||parsed.hash)throw new Error();return parsed.origin;}
   catch {throw unprocessable("Configure a stable public HTTPS Paperclip hostname before connecting Muse.");}
 }
 export interface MuseDelegationScope { companyId:string;companyName:string;agentId:string;agentName:string; }
-export async function buildMuseSetupInstruction(origin:string|undefined,ticket:string,bindingId:string,scope:MuseDelegationScope) {
+export async function buildMuseSetupInstruction(origin: LiveOrigin<string | undefined>,ticket:string,bindingId:string,scope:MuseDelegationScope) {
   const base=musePublicOrigin(origin),assets=await museReceiverAssets(),hostname=new URL(base).hostname;
   const provider="paperclip-muse-"+bindingId,oauth=base+"/api/muse/v1/oauth";
   const accessRequest={provider,api_hosts:[hostname],auth_scheme:"oauth2_code",authorization_url:oauth+"/authorize?pairing_ticket="+encodeURIComponent(ticket),issuer_domain:hostname,

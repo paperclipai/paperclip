@@ -474,6 +474,103 @@ describe("Paperclip Cloud connector", () => {
     else await expect(result).rejects.toMatchObject({ code: "CONNECTOR_BAD_RESPONSE" });
   });
 
+  it.each([
+    ["https://auth.buffer.com/auth?client_id=client&state=broker-state", true],
+    ["https://mcp.buffer.com/auth", false],
+    ["https://auth.buffer.com/other", false],
+  ])("validates Buffer's exact authorization endpoint %s", async (authorizationUrl, accepted) => {
+    const keys = config();
+    const connector = createPaperclipCloudConnector({
+      config: keys.config,
+      request: vi.fn(async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        const claims = JSON.parse(Buffer.from(body.request.split(".")[1], "base64url").toString("utf8"));
+        expect(claims).toMatchObject({
+          prv: "buffer",
+          prf: "buffer.mcp",
+          scp: ["account:read", "posts:read", "posts:write", "ideas:read", "ideas:write", "offline_access"],
+        });
+        return Response.json({
+          confirmationUrl: "https://my.example.test/connections/confirm?session=test",
+          authorizationUrl,
+          expiresAt: "2099-01-01T00:00:00Z",
+        });
+      }) as typeof fetch,
+    });
+    const result = connector.startAuthorization({
+      subject,
+      companyId,
+      profile: "buffer.mcp",
+      returnUri: "https://paperclip.example.test/api/tools/oauth/cloud-connector/callback",
+      returnState: "state",
+    });
+    if (accepted) await expect(result).resolves.toMatchObject({ authorizationUrl });
+    else await expect(result).rejects.toMatchObject({ code: "CONNECTOR_BAD_RESPONSE" });
+  });
+
+  it("keeps Buffer on API-key + local DCR by default and gates managed buffer.mcp methods behind advertised capabilities", () => {
+    const buffer = APP_DEFINITIONS.find((app) => app.slug === "buffer")!;
+    expect(buffer.methods.map((method) => method.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
+    const bufferWithManaged = {
+      ...buffer,
+      methods: [
+        {
+          key: "managed",
+          label: "Sign in with Buffer",
+          transport: "mcp_remote" as const,
+          auth: "oauth" as const,
+          ownershipModes: ["platform_shared" as const],
+          oauthStrategy: "paperclip_cloud_connector" as const,
+          connectorProfile: "buffer.mcp",
+          whenToUse: "Managed Buffer OAuth",
+          guidanceMd: "Managed Buffer sign-in.",
+          riskTier: "S4" as const,
+        },
+        ...buffer.methods,
+      ],
+    };
+    const advertised = appWithPaperclipCloudConnectorAvailability(bufferWithManaged, ["buffer.mcp"], true);
+    expect(advertised.methods.map((method) => method.key)).toEqual(["managed", "mcp-api-key", "mcp-oauth"]);
+    expect(advertised.ownershipAvailability?.platform_shared).toBe(true);
+    const unavailable = appWithPaperclipCloudConnectorAvailability(bufferWithManaged, [], true);
+    expect(unavailable.methods.map((method) => method.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
+    expect(unavailable.ownershipAvailability?.platform_shared).toBe(false);
+  });
+
+  it.each([
+    ["https://www.linkedin.com/oauth/v2/authorization?client_id=client&state=broker-state", true],
+    ["https://api.linkedin.com/oauth/v2/authorization", false],
+    ["https://www.linkedin.com/other", false],
+  ])("validates LinkedIn's exact v2 authorization endpoint %s", async (authorizationUrl, accepted) => {
+    const keys = config();
+    const connector = createPaperclipCloudConnector({
+      config: keys.config,
+      request: vi.fn(async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        const claims = JSON.parse(Buffer.from(body.request.split(".")[1], "base64url").toString("utf8"));
+        expect(claims).toMatchObject({
+          prv: "linkedin",
+          prf: "linkedin.share",
+          scp: ["openid", "profile", "email", "w_member_social"],
+        });
+        return Response.json({
+          confirmationUrl: "https://my.example.test/connections/confirm?session=test",
+          authorizationUrl,
+          expiresAt: "2099-01-01T00:00:00Z",
+        });
+      }) as typeof fetch,
+    });
+    const result = connector.startAuthorization({
+      subject,
+      companyId,
+      profile: "linkedin.share",
+      returnUri: "https://paperclip.example.test/api/tools/oauth/cloud-connector/callback",
+      returnState: "state",
+    });
+    if (accepted) await expect(result).resolves.toMatchObject({ authorizationUrl });
+    else await expect(result).rejects.toMatchObject({ code: "CONNECTOR_BAD_RESPONSE" });
+  });
+
   it("accepts the fixed Google authorization endpoint for Google profiles", async () => {
     const keys = config();
     const connector = createPaperclipCloudConnector({

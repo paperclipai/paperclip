@@ -14,7 +14,8 @@ ledger; the counts above are not restated. Later additions: [Neon](./NEON.md)
 (`mcp-oauth`, `mcp-api-key`; 2026-10-10), [Unikraft](./UNIKRAFT.md)
 (`api-token`; 2026-10-15), [Circleback](./CIRCLEBACK.md)
 (`mcp-oauth`; 2026-11-12), [AdKit](./ADKIT.md)
-(`mcp-oauth`; 2026-12-03).
+(`mcp-oauth`; 2026-12-03), [Buffer](./BUFFER.md)
+(`mcp-oauth`, `mcp-api-key`; 2026-12-08).
 
 ## Shared credential failure
 

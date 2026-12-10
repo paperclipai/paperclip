@@ -1,4 +1,10 @@
 export {
+  computerFileUploadContentEncodingSchema,
+  createComputerFileUploadSessionSchema,
+  type CreateComputerFileUploadSessionInput,
+} from "./computer-file-upload.js";
+
+export {
   connectionsSearchInputSchema,
   connectionRequestInputSchema,
   completeConnectionIntentSchema,
@@ -131,6 +137,12 @@ export {
   upsertSidebarOrderPreferenceSchema,
   type UpsertSidebarOrderPreference,
 } from "./sidebar-preferences.js";
+export {
+  importRecentTasksSchema,
+  recordRecentTaskSchema,
+  type ImportRecentTasks,
+  type RecordRecentTask,
+} from "./recent-tasks.js";
 export {
   resourceMembershipStateSchema,
   updateDocumentResourceMembershipSchema,
@@ -441,6 +453,7 @@ export {
   issueBlockedInboxSeveritySchema,
   issueBlockedInboxStateSchema,
   updateIssueSchema,
+  updateIssueRequestSchema,
   stalledReviewDecisionSchema,
   issueExecutionPolicySchema,
   requiredQualityReviewSchema,
@@ -712,6 +725,7 @@ export {
 
 export {
   ENV_VAR_NAME_RE,
+  secretRuntimeBindingPath,
   looksLikeCredentialToken,
   SECRET_SHAPED_ENV_NAME_ERROR,
   SECRET_SHAPED_ACCESS_ALIAS_ERROR,
@@ -957,6 +971,8 @@ export {
   mcpConnectionCredentialRefSchema,
   createToolApplicationSchema,
   connectToolAppSchema,
+  probeGenericMcpSchema,
+  type ProbeGenericMcp,
   GENERIC_MCP_AUTH_MODES,
   genericMcpAuthModeSchema,
   genericMcpOAuthClientSchema,

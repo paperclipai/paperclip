@@ -20,6 +20,7 @@ import { pipeline, Transform } from "node:stream";
 import type { IncomingHttpHeaders, OutgoingHttpHeaders } from "node:http";
 import { Router, type Request, type Response } from "express";
 import { isPublicIpAddress } from "../lib/ip-address.js";
+import { pipelineToResponse } from "../http/response-pipeline.js";
 import { logger } from "../middleware/logger.js";
 import type { CloudInstanceEnv } from "../services/cloud-instance.js";
 import {
@@ -262,21 +263,27 @@ export function posthogProxyRoutes(
       res.status(429).json({ error: "too_many_requests" });
       return;
     }
-    inFlight += 1;
-    if (client !== null) inFlightByClient.set(client, clientInFlight + 1);
-    res.once("close", () => {
-      inFlight -= 1;
-      if (client === null) return;
-      const remaining = (inFlightByClient.get(client) ?? 1) - 1;
-      if (remaining > 0) inFlightByClient.set(client, remaining);
-      else inFlightByClient.delete(client);
-    });
-
     const transport = target.protocol === "https:" ? https : http;
     const upstreamReq = transport.request(target, {
       method: req.method,
       headers: posthogForwardRequestHeaders(req.headers, posthogVisitorIp(req.ip, req.headers), target.host),
       timeout: UPSTREAM_TIMEOUT_MS,
+    });
+    const deadline = setTimeout(() => {
+      if (res.headersSent || upstreamReq.destroyed) res.destroy();
+      upstreamReq.destroy(new Error("posthog_proxy_deadline"));
+    }, limits.requestDeadlineMs);
+    inFlight += 1;
+    if (client !== null) inFlightByClient.set(client, clientInFlight + 1);
+    res.once("close", () => {
+      clearTimeout(deadline);
+      inFlight -= 1;
+      if (client !== null) {
+        const remaining = (inFlightByClient.get(client) ?? 1) - 1;
+        if (remaining > 0) inFlightByClient.set(client, remaining);
+        else inFlightByClient.delete(client);
+      }
+      if (!res.writableFinished) upstreamReq.destroy();
     });
 
     upstreamReq.on("response", (upstreamRes) => {
@@ -285,21 +292,13 @@ export function posthogProxyRoutes(
         if (value !== undefined && !DROPPED_RESPONSE_HEADERS.has(name)) headers[name] = value;
       }
       res.writeHead(upstreamRes.statusCode ?? 502, headers);
-      // pipeline() handles an error on either side (PostHog closing the
-      // connection mid-response, the browser going away) by destroying both
-      // streams, so no stream error goes unhandled.
-      pipeline(upstreamRes, res, (err) => {
-        if (err) logger.debug({ err, path: target.pathname }, "PostHog proxy response ended early");
+      void pipelineToResponse(upstreamRes, res).catch((err) => {
+        logger.debug({ err, path: target.pathname }, "PostHog proxy response ended early");
       });
     });
     upstreamReq.on("timeout", () => {
       upstreamReq.destroy(new Error("posthog_proxy_timeout"));
     });
-    const deadline = setTimeout(() => {
-      if (res.headersSent || upstreamReq.destroyed) res.destroy();
-      upstreamReq.destroy(new Error("posthog_proxy_deadline"));
-    }, limits.requestDeadlineMs);
-    res.once("close", () => clearTimeout(deadline));
     upstreamReq.on("error", (err) => {
       logger.debug({ err, path: target.pathname }, "PostHog proxy request failed");
       if (!res.headersSent && bodyTooLarge) {
@@ -309,10 +308,6 @@ export function posthogProxyRoutes(
       } else {
         res.destroy();
       }
-    });
-    // The browser went away: stop the upstream request too.
-    res.on("close", () => {
-      if (!res.writableFinished) upstreamReq.destroy();
     });
 
     // A body without (or with a false) Content-Length is counted as it

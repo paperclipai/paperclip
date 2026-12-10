@@ -5,7 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import type { CompanyUserProfile } from "../lib/company-members";
 import { cn } from "../lib/utils";
 
-function initialsForProfile(profile: string): string {
+export function initialsForProfile(profile: string): string {
   const parts = profile.trim().split(/[\s_-]+/).filter(Boolean);
   if (parts.length >= 2) {
     return `${parts[0]![0] ?? ""}${parts[parts.length - 1]![0] ?? ""}`.toUpperCase();

@@ -93,6 +93,7 @@ import {
   resolveNativeReconciliationStatus,
 } from "../services/native-runtime/native-finalization-reconciler.js";
 import * as activityLog from "../services/activity-log.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { dismissObsoleteNativePolicyReviews, registerObsoletePolicyReviewWork } from "../services/native-runtime/obsolete-policy-reviews.js";
 import { issueService } from "../services/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -890,7 +891,7 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
       ) {
         const experimentalAdapterConfig = {
           provider: "acpx",
-          acpxAgent: "grok",
+          acpxAgent: "codex",
           model: "anthropic/claude-sonnet-4-6",
         };
         const runtimeConfig = {
@@ -3414,26 +3415,35 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
     expect(wakes.filter((wake) => (wake.payload as Record<string, unknown> | null)?.issueId === seeded.issueId && wake.agentId === delegateAgentId)).toHaveLength(0);
   }, 30_000);
 
-  it("keeps accepting a human-owned task-wide blocker without reassigning the task", async () => {
+  it("accepts a human-owned task-wide blocker that cites a saved request without reassigning the task", async () => {
     const seeded = await seedFixture({ ...corpus.fixtures.find((fixture) => fixture.id === "real-task-wide-blocker")!, id: `human-blocker-owner-${randomUUID()}` });
     const [stored] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!));
     const result = stored!.resultJson.result as { completionClaim: Record<string, unknown> };
-    const named = {
+    const blocked = {
       ...result,
       reportedWorkDisposition: "blocked",
       completionClaim: { ...result.completionClaim, objectiveSatisfied: false,
         remainingWork: [{ description: "Review the release notes draft.", blocksCompletion: true }] },
       blocker: { reasonCode: "review_required", owner: { kind: "user", name: "Avery Example" }, unblockAction: "Review the release notes draft.", scope: "task_wide" },
     };
+    await expect(nativeCompletionFeedback(db, seeded.runId, { ...blocked, evidence: [] } as never)).rejects.toThrow("request_human_input");
+    const [request] = await db.insert(issueThreadInteractions).values({
+      companyId, issueId: seeded.issueId, sourceRunId: seeded.runId, createdByAgentId: agentId,
+      kind: "ask_user_questions", status: "pending", effectiveResolverPolicy: "human_only", continuationPolicy: "wake_assignee",
+      payload: { version: 1, questions: [{ id: "review", prompt: "Review the release notes draft.", selectionMode: "single", required: true,
+        options: [{ id: "approve", label: "Approve" }, { id: "revise", label: "Revise" }] }] },
+    }).returning();
+    const named = { ...blocked, evidence: [{ ref: `interaction:${request!.id}` }] };
     await db.update(nativeRunResults).set({ resultJson: { ...stored!.resultJson, result: named } })
       .where(eq(nativeRunResults.id, seeded.resultId!));
-    await expect(nativeCompletionFeedback(db, seeded.runId, named as never)).resolves.toContain("Blocker report accepted");
+    await expect(nativeCompletionFeedback(db, seeded.runId, named as never)).resolves.toContain(`Pending request: ${request!.id}`);
 
     await finalizeNativeRun({ db, runId: seeded.runId, workspaceFinalizeStatus: "succeeded" });
     const issue = (await issueService(db).getById(seeded.issueId))!;
-    expect(issue.status).toBe("blocked");
+    expect(issue.status).toBe("in_review");
     expect(issue.assigneeAgentId).toBe(agentId);
-    expect(issue.unblockDescriptor).toEqual(expect.objectContaining({ owner: "board" }));
+    expect(issue.assigneeUserId).toBeNull();
+    expect((await issueThreadInteractionService(db).getById(request!.id))!.status).toBe("pending");
     const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
     expect(wakes.filter((wake) => (wake.payload as Record<string, unknown> | null)?.issueId === seeded.issueId && wake.agentId === delegateAgentId)).toHaveLength(0);
   }, 30_000);
@@ -3711,7 +3721,7 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
     ]);
   });
 
-  it("keeps assessment lineage run-local while superseding an issue decision from another run", async () => {
+  it.each([false, true])("keeps assessment lineage run-local while superseding an issue decision from another run (chat=%s)", async isChat => {
     const fixture = corpus.fixtures.find((candidate) => candidate.mode === "native");
     if (!fixture) throw new Error("native corpus fixture missing");
     const seeded = await seedFixture(fixture);
@@ -3780,6 +3790,8 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
         status: "in_review",
         statusVersion: 1,
         lastStatusDecisionId: priorDecision!.id,
+        ...(isChat ? { conversationAgentId: agentId, assigneeAgentId: agentId, assigneeUserId: null,
+          conversationUserId: "viewer", conversationState: "active" } : {}),
       })
       .where(eq(issues.id, seeded.issueId));
 
@@ -3801,6 +3813,10 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
       inputDigest: `cross-run-reassessment:${reassessmentId}`,
       supersedesAssessmentId: seeded.assessmentId,
     });
+    const live = vi.fn();
+    const unsubscribe = subscribeCompanyLiveEvents(companyId, event => {
+      if (event.payload.action === "issue.status_decision_recorded" && event.payload.entityId === seeded.issueId) live(event.payload);
+    });
     const committed = await commitNativeStatusDecision({
       db,
       companyId,
@@ -3818,8 +3834,10 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
         unblockDescriptor: null,
         effects: [{ kind: "append_superseding_assessment" }],
       },
-    });
+    }).finally(unsubscribe);
 
+    expect(live).toHaveBeenCalledOnce();
+    expect(live.mock.calls[0]?.[0].chatTaskPanelsUnchanged === true).toBe(isChat);
     await expect(
       db
         .select({ supersedesDecisionId: statusDecisions.supersedesDecisionId })

@@ -33,6 +33,7 @@ import {
   harnessRuntimeInputExpiredOutcome,
   harnessRuntimeRequestOutcome,
   parseHarnessRuntimeRequestResolution,
+  withRecoveryCause,
   type HarnessDriver,
   type HarnessDriverConfigValidation,
   type HarnessDriverDescriptor,
@@ -443,7 +444,7 @@ export class CodexAcpxDriver implements HarnessDriver {
         throw error;
       }
     } catch (error) {
-      return { recovered: false, reason: safeMessage(error) };
+      return withRecoveryCause({ recovered: false, reason: safeMessage(error) }, error);
     }
   }
 

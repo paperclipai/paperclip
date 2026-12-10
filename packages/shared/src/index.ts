@@ -1,3 +1,16 @@
+export {
+  COMPUTER_FILE_UPLOAD_CONTENT_ENCODINGS,
+  DEFAULT_COMPUTER_FILE_UPLOAD_MAX_BYTES,
+  type ComputerFileUploadContentEncoding,
+  type ComputerFileUploadTarget,
+  type CreateComputerFileUploadSessionResponse,
+  type CommitComputerFileUploadResponse,
+} from "./types/computer-file-upload.js";
+export {
+  computerFileUploadContentEncodingSchema,
+  createComputerFileUploadSessionSchema,
+  type CreateComputerFileUploadSessionInput,
+} from "./validators/computer-file-upload.js";
 export type { InboxMineSnapshot, InboxSourceError } from "./types/inbox-mine.js";
 export { CASE_HANDOFF_STATES, handoffCaseSchema, agentCaseHandoffSchema, doneCaseHandoffSchema, caseWorkflowDocumentTextSchema, caseInitialDocumentSchema, caseInitialDocumentsSchema, type CaseInitialDocument, type CaseHandoffState, type CaseHandoffDestinationKind, type AgentCaseHandoffInput, type DoneCaseHandoffInput, type HandoffCaseInput, type HandoffCaseResult, type CaseHandoff, type CaseWorkflowTransition } from "./case-handoffs.js";
 export * from "./slack-app-manifest.js";
@@ -332,6 +345,7 @@ export {
   connectionMethodRequiresConfiguration,
   connectionMethodSupportsCatalogSetup,
   connectionMethodSupportsAutomaticOAuth,
+  connectionMethodUsesManagedConnector,
   credentialConfigPath,
   connectionCredentialConfigPath,
   getAppDefinitionForUrl,
@@ -339,6 +353,7 @@ export {
   getAvailableConnectionMethod,
   getAvailableConnectionMethods,
   getConnectableAppDefinition,
+  getManagedConnectorFallbackMethod,
   getRecommendedConnectionMethod,
   isConnectableAppSlug,
   isAppStoreVisibleSlug,
@@ -355,7 +370,13 @@ export {
   pluginAppSlug,
   reviewedToolRisk,
 } from "./plugin-apps.js";
-export { isConnectorFeatureEnabled, nativeConnectorRequiresCustomerOAuthApp } from "./connector-availability.js";
+export {
+  isConnectorFeatureEnabled,
+  nativeConnectorRequiresCustomerOAuthApp,
+  nativeConnectorYieldsToAggregators,
+  type NativeConnectorYieldOptions,
+  type NativeConnectorYieldOverride,
+} from "./connector-availability.js";
 export { getAppDefinitionForApplicationKey } from "./connector-identity.js";
 export {
   connectionSetupStateForApp,
@@ -369,6 +390,8 @@ export * from "./google-workspace-connectors.js";
 export * from "./google-sign-in-deployment.js";
 export * from "./github-connectors.js";
 export * from "./asana-connectors.js";
+export * from "./buffer-connectors.js";
+export * from "./linkedin-connectors.js";
 export {
   BLOCKED_MCP_PROVIDERS,
   SELF_SERVE_MCP_CANDIDATES,
@@ -1576,6 +1599,8 @@ export type {
   MachineSignInStatus,
   AwsConnectionSetup,
   MachineSignInSetupResult,
+  GenericMcpProbeAuthKind,
+  GenericMcpProbeResult,
   ToolAppMetadataPreflightAttempt,
   ToolAppMetadataPreflightResult,
   ToolOAuthClientRegistrationSource,
@@ -1908,6 +1933,17 @@ export {
   type UpsertSidebarOrderPreference,
 } from "./validators/sidebar-preferences.js";
 export {
+  importRecentTasksSchema,
+  recordRecentTaskSchema,
+  type ImportRecentTasks,
+  type RecordRecentTask,
+} from "./validators/recent-tasks.js";
+export {
+  RECENT_TASKS_MAX_ENTRIES,
+  type RecentTaskList,
+  type RecentTaskRecord,
+} from "./types/recent-tasks.js";
+export {
   resourceMembershipStateSchema,
   updateDocumentResourceMembershipSchema,
   updateResourceMembershipSchema,
@@ -2167,6 +2203,7 @@ export {
   issueBlockedInboxSeveritySchema,
   issueBlockedInboxStateSchema,
   updateIssueSchema,
+  updateIssueRequestSchema,
   stalledReviewDecisionSchema,
   issueExecutionPolicySchema,
   requiredQualityReviewSchema,
@@ -2380,6 +2417,7 @@ export {
   type AttentionClose,
   type AttentionTransfer,
   ENV_VAR_NAME_RE,
+  secretRuntimeBindingPath,
   looksLikeCredentialToken,
   SECRET_SHAPED_ENV_NAME_ERROR,
   SECRET_SHAPED_ACCESS_ALIAS_ERROR,
@@ -2468,6 +2506,8 @@ export {
   createToolTrustRuleFromActionRequestSchema,
   revokeToolTrustRuleSchema,
   connectToolAppSchema,
+  probeGenericMcpSchema,
+  type ProbeGenericMcp,
   GENERIC_MCP_AUTH_MODES,
   genericMcpAuthModeSchema,
   genericMcpOAuthClientSchema,
@@ -3105,7 +3145,17 @@ export { isAppAggregator, aggregatorManagementUrl, aggregatorAppsSyncSchema, agg
 
 export * from "./connection-instructions.js";
 export * from "./customer-success.js";
-export type { GitHubAppOwner, GitHubAppRegistrationInput, GitHubAppCloudState, GitHubAppWizardState } from "./types/github-app-setup.js";
+export {
+  safeGitHubAppInstallUrl,
+  safeGitHubAppUrl,
+  safeGitHubInstallationManagementUrl,
+  type GitHubAppOwner,
+  type GitHubAppRegistrationInput,
+  type GitHubAppCloudState,
+  type GitHubAppWizardState,
+  type GitHubVerificationCheck,
+  type GitHubVerificationCheckCode,
+} from "./types/github-app-setup.js";
 export * from "./decision-models.js";
 export { updatePrimaryAgentSchema, type UpdatePrimaryAgent, type PrimaryAgentPreference } from "./primary-agent.js";
 

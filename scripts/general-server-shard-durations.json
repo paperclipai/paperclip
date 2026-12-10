@@ -10,9 +10,9 @@
     }
   ],
   "coverage": {
-    "measured": 1693,
-    "withSetup": 1579,
-    "inventory": 1752
+    "measured": 1694,
+    "withSetup": 1580,
+    "inventory": 1753
   },
   "durations": {
     "server/scripts/build-config.test.mjs": 10828,
@@ -198,6 +198,7 @@
     "server/src/__tests__/chat-channels/github-review-workflow.integration.test.ts": 58821,
     "server/src/__tests__/chat-channels/github-setup-and-access.integration.test.ts": 20202,
     "server/src/__tests__/chat-channels/github-webhook-recovery.integration.test.ts": 20859,
+    "server/src/__tests__/chat-channels/slack-form-enrollment-wait.integration.test.ts": 12547,
     "server/src/__tests__/chat-channels/slack-ingress-and-threads.integration.test.ts": 9836,
     "server/src/__tests__/chat-channels/slack-interactions-and-files.integration.test.ts": 28768,
     "server/src/__tests__/chat-channels/slack-protocol.integration.test.ts": 8705,
