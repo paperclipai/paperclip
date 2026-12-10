@@ -75,7 +75,7 @@ rm -rf cli server/provider-assets server/dist/vendor/paperclip-runner/bin \
   packages/paperclip-runner/provider-assets packages/paperclip-runner/dist/bin \
   packages/paperclip-runner/runner/target docker/remote-runtimes
 node --input-type=module <<'JS'
-import { readdir, readFile, rm } from "node:fs/promises";
+import { readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const executables = new Set(["acpx", "claude", "claude-agent-acp", "codex", "codex-acp", "copilot", "gemini", "kimi", "opencode"]);
@@ -97,6 +97,12 @@ async function strip(directory, parent = "") {
     if (entry.isDirectory()) await strip(path, entry.name);
   }
 }
+// Workers run plain Node. Use the same compiled exports as the published
+// shared package instead of the TypeScript entry points used in development.
+const sharedManifestPath = "/app/packages/shared/package.json";
+const sharedManifest = JSON.parse(await readFile(sharedManifestPath, "utf8"));
+sharedManifest.exports = sharedManifest.publishConfig.exports;
+await writeFile(sharedManifestPath, JSON.stringify(sharedManifest, null, 2) + "\n");
 await strip("/app");
 JS
 SH
