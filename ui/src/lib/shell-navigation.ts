@@ -34,6 +34,7 @@ export function classifyShellRoute(
   const isAgentDetail = root === "agents"
     && Boolean(agentSegment)
     && agentSegment !== "new"
+    && agentSegment !== "groups"
     && !["all", "active", "paused", "error", "builtin"].includes(agentSegment ?? "");
   const isSkillsSurface = root === "skills";
 

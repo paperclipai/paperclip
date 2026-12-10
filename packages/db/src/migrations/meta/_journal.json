@@ -3655,6 +3655,13 @@
       "when": 1796920386804,
       "tag": "0523_dry_hellcat",
       "breakpoints": true
+    },
+    {
+      "idx": 524,
+      "version": "7",
+      "when": 1796924615911,
+      "tag": "0524_cooing_veda",
+      "breakpoints": true
     }
   ]
 }

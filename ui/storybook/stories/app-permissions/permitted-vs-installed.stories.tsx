@@ -19,6 +19,7 @@ import { AgentToolsTab } from "@/pages/AgentToolsTab";
 import { PermissionsPanel } from "@/pages/apps/app-detail/PermissionsPanel";
 import type { AccessDraft } from "@/pages/apps/app-detail/types";
 import { AccessStep } from "@/pages/apps/AppsConnect";
+import type { InstallChoice } from "@/features/connections/ConnectionSetupFlow";
 import type { InstallState } from "@/lib/tool-installs";
 
 const AGENT_IDS = ["a-sage", "a-atlas", "a-orion"];
@@ -301,7 +302,7 @@ function SeededAccessStep({
     return c;
   }, []);
   const [grantKind, setGrantKind] = useState(initialGrantKind);
-  const [choice, setChoice] = useState(initialChoice);
+  const [choice, setChoice] = useState<InstallChoice>(initialChoice);
   const [ids, setIds] = useState(initialAgentIds);
   return (
     <QueryClientProvider client={client}>

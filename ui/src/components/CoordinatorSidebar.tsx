@@ -53,6 +53,7 @@ const moreDestinations = [
   { label: "Routines", to: "/routines", icon: Repeat },
   { label: "Artifacts", to: "/artifacts", icon: Boxes },
   { label: "Agents", to: "/agents/all", icon: Network },
+  { label: "Agent groups", to: "/agents/groups", icon: Network },
   { label: "Skills", to: "/skills", icon: Boxes },
   { label: "Plugins", to: "/apps", icon: Unplug },
   { label: "Audit", to: "/activity", icon: History },

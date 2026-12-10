@@ -3,7 +3,7 @@ import { performance } from "node:perf_hooks";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, companies, createDb, toolApplications, toolCatalogEntries,
+  agentGroupConnectionAccess, agents, companies, createDb, toolApplications, toolCatalogEntries,
   toolConnections, toolConnectionInstalls, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles,
 } from "@paperclipai/db";
 import { toolAccessService } from "../services/tool-access.js";
@@ -370,4 +370,27 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await decideFor(staleAppTool!)).toMatchObject({ allowed: true });
   });
 
+  it("keeps the install and binding that an agent group gave when a save leaves the agent out", async () => {
+    const f = await fixture();
+    const [owner, groupAgent] = f.roster;
+    await f.save([owner.id]);
+    await f.service.putConnectionInstalls(f.connection.id, { installs: [owner, groupAgent].map(agent => ({ targetType: "agent" as const, targetId: agent.id })) });
+    const [groupInstall] = await db.select().from(toolConnectionInstalls).where(and(
+      eq(toolConnectionInstalls.connectionId, f.connection.id), eq(toolConnectionInstalls.targetId, groupAgent.id)));
+    await db.insert(agentGroupConnectionAccess).values({ companyId: f.company.id, connectionId: f.connection.id, agentId: groupAgent.id, installId: groupInstall.id });
+
+    await f.save([owner.id]);
+    await f.save([owner.id, groupAgent.id]);
+    const [groupBinding] = await db.select().from(toolProfileBindings).where(eq(toolProfileBindings.targetId, groupAgent.id));
+    expect(groupBinding.metadata).toMatchObject({ source: "tool_connection_install" });
+    await f.save([owner.id]);
+
+    const installs = await db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, f.connection.id));
+    expect(installs.map(install => install.targetId).sort()).toEqual([owner.id, groupAgent.id].sort());
+    const decision = await toolAccessPolicyService(db).decide({
+      companyId: f.company.id, actor: { actorType: "agent", actorId: groupAgent.id, agentId: groupAgent.id },
+      request: { connectionId: f.connection.id, catalogEntryId: f.catalog[0].id, toolName: f.catalog[0].toolName, arguments: {} },
+    });
+    expect(decision).toMatchObject({ allowed: true });
+  });
 });

@@ -7,7 +7,7 @@ import { composioAppSetupSchema, composioAppsRefreshSchema, composioAppsSyncSche
 import { aggregatorAppsSyncSchema, aggregatorAppsRefreshSchema, arcadeDiscoverySetupSchema } from "@paperclipai/shared/aggregator-apps";
 import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
-import { agents, companies, connectionGrants, issues, issueThreadInteractions, toolConnectionInstalls, toolMcpAppViews } from "@paperclipai/db";
+import { agentGroupConnectionAccess, agents, companies, connectionGrants, issues, issueThreadInteractions, toolConnectionInstalls, toolMcpAppViews } from "@paperclipai/db";
 import { and, eq, or } from "drizzle-orm";
 import {
   APP_STORE_DEFINITIONS,
@@ -69,7 +69,7 @@ import {
 import { filterConnectionManagementRows, filterConnectionManagementPolicies, connectionManagementGuard, requiredConnectionUserAction, connectionRequestActor, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
 import { assertAgentConnectionInstallAccess, connectionManagementService } from "../services/connection-management.js";
 import { validate } from "../middleware/validate.js";
-import { getActorInfo, assertBoard, assertBoardOrAgent, assertCompanyAccess, assertInstanceAdmin, getAccessibleResource, hasCompanyAccess } from "./authz.js";
+import { getActorInfo, assertBoard, assertBoardOrAgent, assertCompanyAccess, assertInstanceAdmin, getAccessibleResource, hasCompanyAccess, isBoardCompanyAdmin } from "./authz.js";
 import { badRequest, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { accessService, logActivity, toolAccessPolicyService, toolAccessService, vercelConnectIntegrationStatus } from "../services/index.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
@@ -115,6 +115,8 @@ import type { heartbeatService } from "../services/heartbeat.js";
 
 const COMPANY_INSTALL_DENIAL_REASON =
   "Only someone who can configure this connection can choose this.";
+const AGENT_PICKER_DENIAL_REASON =
+  "Only a company owner or admin can choose specific agents or all agents. Assign this connection to an agent group instead.";
 const ORGANIZATION_GRANT_DENIAL_REASON =
   "Only a company owner, administrator, or connection manager can share this credential with the organization.";
 type Heartbeat = ReturnType<typeof heartbeatService>;
@@ -759,6 +761,37 @@ function connectorEnrollmentPrincipal(req: Request): string {
       connectionRequestUserId(req)!,
       "tools:manage_connections",
     ));
+  }
+
+  function assertCanChooseAgents(req: Request, companyId: string) {
+    if (req.actor.type !== "board" || isBoardCompanyAdmin(req, companyId)) return;
+    throw forbidden(AGENT_PICKER_DENIAL_REASON);
+  }
+
+  async function assertFinishKeepsAgentReach(
+    req: Request,
+    connection: { id: string; companyId: string; connectionPurpose: string },
+    input: { access: "all_agents" | { agentIds: string[] }; preserveExistingAccess?: boolean },
+  ) {
+    if (connection.connectionPurpose !== "tool") return;
+    if (req.actor.type !== "board" || isBoardCompanyAdmin(req, connection.companyId)) return;
+    const installs = await db
+      .select({ id: toolConnectionInstalls.id, targetType: toolConnectionInstalls.targetType, targetId: toolConnectionInstalls.targetId })
+      .from(toolConnectionInstalls)
+      .where(and(eq(toolConnectionInstalls.companyId, connection.companyId), eq(toolConnectionInstalls.connectionId, connection.id)));
+    const groupInstalls = await db
+      .select({ installId: agentGroupConnectionAccess.installId })
+      .from(agentGroupConnectionAccess)
+      .where(and(eq(agentGroupConnectionAccess.companyId, connection.companyId), eq(agentGroupConnectionAccess.connectionId, connection.id)));
+    const groupInstallIds = new Set(groupInstalls.flatMap((row) => row.installId ? [row.installId] : []));
+    const targetKey = (target: { targetType: string; targetId: string }) => `${target.targetType}:${target.targetId}`;
+    const requestedKeys = new Set(input.access === "all_agents"
+      ? [targetKey({ targetType: "company", targetId: connection.companyId })]
+      : input.access.agentIds.map((agentId) => targetKey({ targetType: "agent", targetId: agentId })));
+    const installedKeys = new Set(installs.map(targetKey));
+    const addsReach = [...requestedKeys].some((key) => !installedKeys.has(key));
+    const removesReach = !input.preserveExistingAccess && installs.some((install) => !groupInstallIds.has(install.id) && !requestedKeys.has(targetKey(install)));
+    if (addsReach || removesReach) assertCanChooseAgents(req, connection.companyId);
   }
 
   async function describeConnectionCreateCapabilities(
@@ -1854,6 +1887,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const companyId = req.params.companyId as string;
     const existing = await svc.getConnection(req.params.connectionId as string, companyId);
     await assertToolConnectionConfigureAccess(req, existing);
+    await assertFinishKeepsAgentReach(req, existing, req.body);
     const result = await svc.finishGalleryAppConnection(companyId, existing.id, req.body, connectionRequestActor(req));
     await logActivity(db, {
       companyId,
@@ -2343,6 +2377,9 @@ function connectorEnrollmentPrincipal(req: Request): string {
         ...requestedInstalls.filter((install) => !existingKeys.has(`${install.targetType}:${install.targetId}`)),
         ...existingInstalls.filter((install) => !requestedKeys.has(`${install.targetType}:${install.targetId}`)),
       ];
+      if (changedInstalls.length > 0 && connection.connectionPurpose === "tool") {
+        assertCanChooseAgents(req, connection.companyId);
+      }
       if (changedInstalls.some((install) => install.targetType === "company")) {
         await assertToolConnectionConfigureAccess(req, connection);
       }

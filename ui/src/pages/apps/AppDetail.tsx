@@ -64,6 +64,8 @@ import { ConnectionProvenanceChip } from "./ConnectionProvenanceChip";
 import { IdentitiesSection } from "./app-detail/IdentitiesSection";
 import { PermissionsPanel } from "./app-detail/PermissionsPanel";
 import { AgentConnectionAccess } from "./app-detail/AgentConnectionAccess";
+import { AgentGroupsSection } from "./app-detail/AgentGroupsSection";
+import { useCompanyAdminAccess } from "../agent-groups/agent-group-identity";
 import { ConnectedAggregatorApps } from "./app-detail/ConnectedAggregatorApps";
 import { isAppAggregator } from "@paperclipai/shared/aggregator-apps";
 import { useConnectionPermissionSave } from "./app-detail/useConnectionPermissionSave";
@@ -172,6 +174,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const { pushToast } = useToast();
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
+  const companyAdminAccess = useCompanyAdminAccess(selectedCompanyId);
 
   const activeTab: AppTabKey | null = isAppTabKey(tab) ? tab : null;
   const needsCatalog = activeTab === "review" || activeTab === "permissions";
@@ -1199,6 +1202,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                 actions={actionsContent}
                 connectionId={connectionId}
                 capabilities={grantsQuery.data?.capabilities}
+                canChooseAgents={connection.connectionPurpose !== "tool" || companyAdminAccess.isAdmin}
                 appName={appName}
                 agents={agents}
                 access={access}
@@ -1234,6 +1238,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                   queryClient.invalidateQueries({ queryKey: queryKeys.tools.testAgentAccessesForConnection(connectionId) });
                 }}
               />
+              {connection.connectionPurpose === "tool" && <AgentGroupsSection connection={connection} canConfigureConnection={grantsQuery.data?.capabilities.canConfigure === true} />}
               {managesRemoteMcpAccess && isRemoteMcpConnectorId(connection.config?.sourceTemplateKey) && <RemoteMcpManagement
                 providerName={baseAppName} canReconnect={canReconnect} canDisconnect={grantsQuery.data?.capabilities.canConfigure === true}
                 busy={disconnectRemote.isPending}

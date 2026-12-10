@@ -196,6 +196,8 @@ A dedicated account signs in one agent. The person who connected the account, a 
 
 Connection setup and permissions display: “This agent uses this GitHub account for everyone's work, instead of the person giving instructions.” The permissions page lists each agent that uses the account. A person who can share it sees “Share this account with other agents”.
 
+An [agent group](agent-groups.md) applies these rules to a set of agents. Assigning a connection with a dedicated account to a group adds the group's agents to the account's share list. Assigning a personal connection makes it available to the group's agents, who then use the account of the person who gives the instructions. Groups write the same share and install records as the permissions page, so identity selection does not change.
+
 The GitHub permissions page shows repositories across all connected accounts in one scrollable list. It has no account filter or repository search. Repository icons, private-repository indicators, refresh, and GitHub configuration links remain available. The “Add More Repos on GitHub” button opens GitHub’s app installation and repository-access setup.
 
 Multiple eligible connections for the same GitHub account are treated as one

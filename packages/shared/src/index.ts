@@ -1391,6 +1391,9 @@ export type {
   IssueTreePreviewTotals,
   IssueTreePreviewWarning,
   Goal,
+  AgentGroup,
+  AgentGroupConnection,
+  AgentGroupConnectionIdentity,
   Responsibility,
   ResponsibilityLink,
   ResponsibilityOverdueProject,
@@ -2366,6 +2369,15 @@ export {
   updateGoalSchema,
   type CreateGoal,
   type UpdateGoal,
+  AGENT_GROUP_DESCRIPTION_MAX_LENGTH,
+  AGENT_GROUP_MEMBER_LIMIT,
+  AGENT_GROUP_NAME_MAX_LENGTH,
+  createAgentGroupSchema,
+  replaceAgentGroupMembersSchema,
+  updateAgentGroupSchema,
+  type CreateAgentGroup,
+  type ReplaceAgentGroupMembers,
+  type UpdateAgentGroup,
   createResponsibilitySchema,
   proposeResponsibilitySchema,
   updateResponsibilitySchema,
@@ -3249,3 +3261,5 @@ export * from "./cloud-inference.js";
 export * from "./onboarding-telemetry.js";
 export * from "./upstream-failure-codes.js";
 export * from "./headless/index.js";
+
+export { AGENT_GROUP_CONNECTION_IDENTITIES } from "./types/agent-group.js";
