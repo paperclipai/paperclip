@@ -3,7 +3,8 @@
 //
 //   pnpm --filter @paperclipai/server exec tsx ../scripts/benchmark-participant-agent-issues.ts \
 //     --baseline-ref=<pre-fix commit> [--issues=30000] [--comments-per-issue=6] \
-//     [--activity-per-issue=12] [--samples=7] [--mode=both|query-only|with-indexes] \
+//     [--activity-per-issue=12] [--comment-pad-bytes=512] [--samples=7] \
+//     [--mode=compare|baseline-only] [--with-candidate-indexes] \
 //     [--evidence-dir=<dir>]
 //
 // Seeds a disposable embedded-PostgreSQL company with representative issues,
@@ -42,7 +43,13 @@ const commentsPerIssue = Number(arg("comments-per-issue") ?? 6);
 const activityPerIssue = Number(arg("activity-per-issue") ?? 12);
 const samples = Number(arg("samples") ?? 5);
 const evidenceDir = arg("evidence-dir");
-const mode = (arg("mode") ?? "compare") as "compare" | "baseline-only";
+const rawMode = arg("mode") ?? "compare";
+if (rawMode !== "compare" && rawMode !== "baseline-only") {
+  throw new Error(
+    `Unsupported --mode=${rawMode}. Expected "compare" or "baseline-only" (add --with-candidate-indexes to run the indexed Phase 2 arm).`,
+  );
+}
+const mode: "compare" | "baseline-only" = rawMode;
 const withCandidateIndexes = process.argv.includes("--with-candidate-indexes");
 const commentPadBytes = Number(arg("comment-pad-bytes") ?? 0);
 

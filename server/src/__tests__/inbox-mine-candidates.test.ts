@@ -1361,7 +1361,6 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       return row!.id;
     };
 
-    // Included via all 4 agent participation channels:
     const assignedId = await add("assigned to agent", { assigneeAgentId: targetAgent!.id, priority: "high" }, 10);
     const createdId = await add("created by agent", { createdByAgentId: targetAgent!.id, priority: "critical" }, 12);
     const commentedId = await add("commented by agent", { priority: "low" }, 5);
@@ -1373,7 +1372,6 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     const archivedReactivatedId = await add("archived then reactivated", { assigneeAgentId: targetAgent!.id }, 21);
     const searchHitId = await add("Invoice reconciliation agent task", { createdByAgentId: targetAgent!.id }, 22);
 
-    // Excluded decoys:
     const unrelatedId = await add("unrelated issue", {}, 50);
     const uppercaseEntityId = await add("uppercase activity entity", {}, 51);
     const paddedEntityId = await add("padded unhyphenated activity entity", {}, 52);
@@ -1405,9 +1403,7 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     await ctx.db.insert(activityLog).values([
       { companyId, entityType: "issue", entityId: activityId, actorType: "agent", actorId: targetAgent!.id, agentId: targetAgent!.id, action: "issue.updated", createdAt: at(110) },
       { companyId, entityType: "issue", entityId: boostedByLogId, actorType: "agent", actorId: otherAgent!.id, agentId: otherAgent!.id, action: "issue.updated", createdAt: at(410) },
-      // Local inbox audit must NOT boost canonical activity:
       { companyId, entityType: "issue", entityId: commentedId, actorType: "user", actorId: userId, action: "issue.read_marked", createdAt: at(999) },
-      // Non-issue entity and malformed / non-canonical UUIDs must neither match nor throw:
       { companyId, entityType: "heartbeat_run", entityId: unrelatedId, actorType: "agent", actorId: targetAgent!.id, agentId: targetAgent!.id, action: "heartbeat.run.created", createdAt: at(200) },
       { companyId, entityType: "issue", entityId: "not-a-uuid", actorType: "agent", actorId: targetAgent!.id, agentId: targetAgent!.id, action: "issue.updated", createdAt: at(201) },
       { companyId, entityType: "issue", entityId: "", actorType: "agent", actorId: targetAgent!.id, agentId: targetAgent!.id, action: "issue.updated", createdAt: at(202) },
@@ -1456,20 +1452,17 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     for (const excluded of [unrelatedId, uppercaseEntityId, paddedEntityId, hiddenId, pluginOpId, privateId]) {
       expect(allUpdated.map((r) => r.id)).not.toContain(excluded);
     }
-    // Cutoff promotion and archive attribution parity:
     expect(allUpdated[0]!.id).toBe(archivedReactivatedId);
     expect(allUpdated[1]!.id).toBe(boostedByLogId);
     expect(allUpdated[2]!.id).toBe(boostedByCommentId);
-    expect(allUpdated.find((r) => r.id === archivedActiveId)?.isArchivedForMe).toBe(true);
-    expect(allUpdated.find((r) => r.id === archivedReactivatedId)?.isArchivedForMe).toBe(false);
+    expect(allUpdated.find((r) => r.id === archivedActiveId)).toMatchObject({ isArchivedForMe: true });
+    expect(allUpdated.find((r) => r.id === archivedReactivatedId)).toMatchObject({ isArchivedForMe: false });
 
-    // Bounded cutoff page (`limit: 3`) promotes `boostedByCommentId` & `boostedByLogId` despite old `updatedAt`:
     const top3 = await svc.list(companyId, { ...viewAllFilters, limit: 3 });
     expect(top3.map((r) => r.id)).toEqual([archivedReactivatedId, boostedByLogId, boostedByCommentId]);
     const page2 = await svc.list(companyId, { ...viewAllFilters, limit: 3, offset: 3 });
     expect(page2.map((r) => r.id)).toEqual(allUpdated.slice(3, 6).map((r) => r.id));
 
-    // Compare against ground-truth full company list filtered to `expectedIds` across every sort order:
     for (const variant of [
       { sortField: "updated" as const, sortDir: "asc" as const, limit: 5, offset: 2 },
       { sortField: "created" as const, sortDir: "desc" as const, limit: 5, offset: 1 },
@@ -1500,7 +1493,6 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(JSON.parse(JSON.stringify(actual))).toEqual(JSON.parse(JSON.stringify(expectedSlice)));
     }
 
-    // Search + participantAgentId and archived-only view:
     const searched = await svc.list(companyId, { ...viewAllFilters, q: "reconciliation" });
     expect(searched.map((r) => r.id)).toEqual([searchHitId]);
     const archivedOnly = await svc.list(companyId, {
@@ -1524,7 +1516,6 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       { companyId, name: "Noise Plan Agent", adapterType: "process", status: "active" },
     ]).returning();
 
-    // Seed enough unrelated rows so the planner prefers index scans over seq scans.
     await ctx.db.$client.unsafe(
       `insert into issues(id, company_id, title, status, created_by_agent_id, assignee_agent_id, created_at, updated_at)
        select gen_random_uuid(), $1::uuid, 'Noise ' || n, 'done',
@@ -1582,7 +1573,7 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
         }),
       );
 
-      const candidateQuery = queries.find((q) => q.query.includes("direct_agent_issues AS MATERIALIZED"));
+      const candidateQuery = queries.find((q) => q.query.includes("agent_participant_ids AS MATERIALIZED"));
       expect(candidateQuery).toBeDefined();
       const candidatePlan = await explainGenericPlan(planDb, candidateQuery!);
       const usedIndexes = new Set(candidatePlan.map((node) => node.index).filter(Boolean));
@@ -1597,5 +1588,427 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }
+  });
+
+  it("paginates large agent participation (>3,000 remaining, mid-size cutoff, and priority boundary) with nonzero offset and tied activity times", async () => {
+    const companyId = randomUUID();
+    const userId = `mega-agent-user-${randomUUID()}`;
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "Mega Agent Page Co",
+      issuePrefix: `M${companyId.slice(0, 6).toUpperCase()}`,
+    });
+    const [megaAgent, otherAgent] = await ctx.db
+      .insert(agents)
+      .values([
+        { companyId, name: "Mega Agent", adapterType: "process", status: "active" },
+        { companyId, name: "Other Agent", adapterType: "process", status: "active" },
+      ])
+      .returning();
+
+    await ctx.db.$client.unsafe(
+      `insert into issues(id, company_id, title, status, priority, assignee_agent_id, created_by_agent_id, created_at, updated_at)
+       select gen_random_uuid(), $1::uuid, 'Mega bulk ' || n,
+              case when n <= 1250 then 'in_progress' else 'todo' end,
+              case when n <= 12 then 'high' when n <= 1600 then 'medium' else 'low' end,
+              case when n <= 1500 then $2::uuid else $3::uuid end,
+              case when n between 1501 and 2500 then $2::uuid else $3::uuid end,
+              '2026-01-01T00:00:00Z'::timestamptz + n * interval '1 second',
+              '2026-01-01T00:00:00Z'::timestamptz + n * interval '1 second'
+       from generate_series(1, 3120) n`,
+      [companyId, megaAgent!.id, otherAgent!.id],
+    );
+    await ctx.db.$client.unsafe(
+      `insert into issue_comments(company_id, issue_id, author_agent_id, body, created_at)
+       select $1::uuid, i.id, $2::uuid, 'Mega comment ' || i.title,
+              '2026-01-01T00:00:00Z'::timestamptz
+       from issues i
+       where i.company_id = $1::uuid
+         and i.title in (select 'Mega bulk ' || n from generate_series(2501, 2810) n)`,
+      [companyId, megaAgent!.id],
+    );
+    await ctx.db.$client.unsafe(
+      `insert into activity_log(company_id, entity_type, entity_id, actor_type, actor_id, agent_id, action, details, created_at)
+       select $1::uuid, 'issue', i.id::text, 'agent', $2::text, $2::uuid, 'issue.updated', '{}'::jsonb,
+              '2026-01-01T00:00:00Z'::timestamptz
+       from issues i
+       where i.company_id = $1::uuid
+         and i.title in (select 'Mega bulk ' || n from generate_series(2811, 3120) n)`,
+      [companyId, megaAgent!.id],
+    );
+    await ctx.db.$client.unsafe(
+      `insert into issues(id, company_id, title, status, priority, assignee_agent_id, created_by_agent_id, created_at, updated_at)
+       select gen_random_uuid(), $1::uuid, 'Noise ' || n, 'in_progress', 'high', $2::uuid, $2::uuid,
+              '2026-04-02T00:00:00Z'::timestamptz + n * interval '1 second',
+              '2026-04-02T00:00:00Z'::timestamptz + n * interval '1 second'
+       from generate_series(1, 40) n`,
+      [companyId, otherAgent!.id],
+    );
+
+    const seedTieA = randomUUID();
+    const seedTieB = randomUUID();
+    const seedBoundaryA = randomUUID();
+    const seedBoundaryB = randomUUID();
+    const seedTopNewest = randomUUID();
+    const seedTopMid = randomUUID();
+
+    const extraPromotedTopComment = randomUUID();
+    const extraPromotedTieWithSeedComment = randomUUID();
+    const extraPromotedTieWithSeedLog = randomUUID();
+    const extraSameUpdatedTieA = randomUUID();
+    const extraSameUpdatedTieB = randomUUID();
+    const extraBoundaryTie1 = randomUUID();
+    const extraBoundaryTie2 = randomUUID();
+    const extraBoundaryTie3 = randomUUID();
+    const extraBoundaryTie4 = randomUUID();
+
+    await ctx.db.insert(issues).values([
+      {
+        id: seedTopNewest,
+        companyId,
+        title: "Seed top newest",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: megaAgent!.id,
+        createdAt: new Date("2026-04-01T12:00:05Z"),
+        updatedAt: new Date("2026-04-01T12:00:05Z"),
+      },
+      {
+        id: seedTopMid,
+        companyId,
+        title: "Seed top mid",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: megaAgent!.id,
+        createdAt: new Date("2026-04-01T12:00:03Z"),
+        updatedAt: new Date("2026-04-01T12:00:03Z"),
+      },
+      {
+        id: seedTieA,
+        companyId,
+        title: "Seed tie A",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: megaAgent!.id,
+        createdAt: new Date("2026-04-01T12:00:02Z"),
+        updatedAt: new Date("2026-04-01T12:00:02Z"),
+      },
+      {
+        id: seedTieB,
+        companyId,
+        title: "Seed tie B",
+        status: "in_progress",
+        priority: "medium",
+        createdAt: new Date("2026-04-01T12:00:02Z"),
+        updatedAt: new Date("2026-04-01T12:00:02Z"),
+        createdByAgentId: megaAgent!.id,
+      },
+      {
+        id: seedBoundaryA,
+        companyId,
+        title: "Seed boundary A",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: megaAgent!.id,
+        createdAt: new Date("2026-04-01T11:59:58Z"),
+        updatedAt: new Date("2026-04-01T11:59:58Z"),
+      },
+      {
+        id: seedBoundaryB,
+        companyId,
+        title: "Seed boundary B",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: megaAgent!.id,
+        createdAt: new Date("2026-04-01T11:59:58Z"),
+        updatedAt: new Date("2026-04-01T11:59:58Z"),
+      },
+      {
+        id: extraPromotedTopComment,
+        companyId,
+        title: "Extra promoted top comment",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: megaAgent!.id,
+        createdAt: new Date("2025-12-01T00:00:01Z"),
+        updatedAt: new Date("2025-12-01T00:00:01Z"),
+      },
+      {
+        id: extraPromotedTieWithSeedComment,
+        companyId,
+        title: "Extra promoted tie with seed via comment",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: otherAgent!.id,
+        createdAt: new Date("2025-12-01T00:00:02Z"),
+        updatedAt: new Date("2025-12-01T00:00:02Z"),
+      },
+      {
+        id: extraPromotedTieWithSeedLog,
+        companyId,
+        title: "Extra promoted tie with seed via log",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: otherAgent!.id,
+        createdAt: new Date("2025-12-01T00:00:03Z"),
+        updatedAt: new Date("2025-12-01T00:00:03Z"),
+      },
+      {
+        id: extraSameUpdatedTieA,
+        companyId,
+        title: "Extra identical updated+canonical tie A",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: megaAgent!.id,
+        createdAt: new Date("2025-12-01T00:00:04Z"),
+        updatedAt: new Date("2025-12-01T00:00:04Z"),
+      },
+      {
+        id: extraSameUpdatedTieB,
+        companyId,
+        title: "Extra identical updated+canonical tie B",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: megaAgent!.id,
+        createdAt: new Date("2025-12-01T00:00:04Z"),
+        updatedAt: new Date("2025-12-01T00:00:04Z"),
+      },
+      {
+        id: extraBoundaryTie1,
+        companyId,
+        title: "Extra boundary tie 1",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: megaAgent!.id,
+        createdAt: new Date("2025-12-01T00:00:05Z"),
+        updatedAt: new Date("2025-12-01T00:00:05Z"),
+      },
+      {
+        id: extraBoundaryTie2,
+        companyId,
+        title: "Extra boundary tie 2",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: megaAgent!.id,
+        createdAt: new Date("2025-12-01T00:00:05Z"),
+        updatedAt: new Date("2025-12-01T00:00:05Z"),
+      },
+      {
+        id: extraBoundaryTie3,
+        companyId,
+        title: "Extra boundary tie 3",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: megaAgent!.id,
+        createdAt: new Date("2025-12-01T00:00:06Z"),
+        updatedAt: new Date("2025-12-01T00:00:06Z"),
+      },
+      {
+        id: extraBoundaryTie4,
+        companyId,
+        title: "Extra boundary tie 4",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: megaAgent!.id,
+        createdAt: new Date("2025-12-01T00:00:06Z"),
+        updatedAt: new Date("2025-12-01T00:00:06Z"),
+      },
+    ]);
+
+    await ctx.db.insert(issueComments).values([
+      {
+        companyId,
+        issueId: extraPromotedTopComment,
+        authorAgentId: otherAgent!.id,
+        body: "Promotes to rank 0",
+        createdAt: new Date("2026-04-01T12:00:06Z"),
+      },
+      {
+        companyId,
+        issueId: extraPromotedTieWithSeedComment,
+        authorAgentId: megaAgent!.id,
+        body: "Participates and ties seed rows at 12:00:02Z",
+        createdAt: new Date("2026-04-01T12:00:02Z"),
+      },
+      {
+        companyId,
+        issueId: extraSameUpdatedTieA,
+        authorAgentId: otherAgent!.id,
+        body: "Identical canonical_at + updated_at tie A",
+        createdAt: new Date("2026-04-01T12:00:01Z"),
+      },
+      {
+        companyId,
+        issueId: extraBoundaryTie1,
+        authorAgentId: otherAgent!.id,
+        body: "Boundary tie 1",
+        createdAt: new Date("2026-04-01T11:59:58Z"),
+      },
+      {
+        companyId,
+        issueId: extraBoundaryTie2,
+        authorAgentId: otherAgent!.id,
+        body: "Boundary tie 2",
+        createdAt: new Date("2026-04-01T11:59:58Z"),
+      },
+    ]);
+
+    await ctx.db.insert(activityLog).values([
+      {
+        companyId,
+        entityType: "issue",
+        entityId: extraPromotedTopComment,
+        actorType: "agent",
+        actorId: otherAgent!.id,
+        agentId: otherAgent!.id,
+        action: "issue.updated",
+        details: {},
+        createdAt: new Date("2025-12-15T00:00:00Z"),
+      },
+      {
+        companyId,
+        entityType: "issue",
+        entityId: extraPromotedTieWithSeedLog,
+        actorType: "agent",
+        actorId: megaAgent!.id,
+        agentId: megaAgent!.id,
+        action: "issue.updated",
+        details: {},
+        createdAt: new Date("2026-04-01T12:00:02Z"),
+      },
+      {
+        companyId,
+        entityType: "issue",
+        entityId: extraSameUpdatedTieB,
+        actorType: "agent",
+        actorId: otherAgent!.id,
+        agentId: otherAgent!.id,
+        action: "issue.updated",
+        details: {},
+        createdAt: new Date("2026-04-01T12:00:01Z"),
+      },
+      {
+        companyId,
+        entityType: "issue",
+        entityId: extraBoundaryTie3,
+        actorType: "agent",
+        actorId: otherAgent!.id,
+        agentId: otherAgent!.id,
+        action: "issue.updated",
+        details: {},
+        createdAt: new Date("2026-04-01T11:59:58Z"),
+      },
+      {
+        companyId,
+        entityType: "issue",
+        entityId: extraBoundaryTie4,
+        actorType: "agent",
+        actorId: otherAgent!.id,
+        agentId: otherAgent!.id,
+        action: "issue.updated",
+        details: {},
+        createdAt: new Date("2026-04-01T11:59:58Z"),
+      },
+    ]);
+
+    const svc = issueService(ctx.db);
+    const readCondition = await issueReadSqlCondition(ctx.db, {
+      type: "board",
+      source: "session",
+      userId,
+      authorizingUserId: userId,
+    } as never);
+    const baseFilters: IssueFilters = {
+      readCondition,
+      participantAgentId: megaAgent!.id,
+      listProjection: "index",
+      inboxArchive: { mode: "include", userId },
+      includeRoutineExecutions: true,
+      includeAgentCreatedTasks: true,
+      sortField: "updated",
+      sortDir: "desc",
+    };
+
+    const fullCompanyUpdated = await svc.list(companyId, {
+      ...baseFilters,
+      participantAgentId: undefined,
+      limit: undefined,
+      offset: 0,
+    });
+    const megaUpdatedReference = fullCompanyUpdated.filter((row) => !row.title.startsWith("Noise "));
+    expect(megaUpdatedReference).toHaveLength(3135);
+    expect(megaUpdatedReference[0]!.id).toBe(extraPromotedTopComment);
+
+    const { result: pageZero, queries: pageZeroQueries } = await captureClientQueries(ctx.db, () =>
+      svc.list(companyId, {
+        ...baseFilters,
+        limit: 10,
+        offset: 0,
+      }),
+    );
+    expect(pageZeroQueries.some((q) => q.query.includes("matched_recent AS MATERIALIZED"))).toBe(true);
+    expect(pageZeroQueries.some((q) => q.query.includes("seed_top AS ("))).toBe(false);
+    expect(JSON.parse(JSON.stringify(pageZero))).toEqual(
+      JSON.parse(JSON.stringify(megaUpdatedReference.slice(0, 10))),
+    );
+
+    const { result: pageTwo, queries: pageTwoQueries } = await captureClientQueries(ctx.db, () =>
+      svc.list(companyId, {
+        ...baseFilters,
+        limit: 12,
+        offset: 10,
+      }),
+    );
+    expect(pageTwoQueries.some((q) => q.query.includes("matched_recent AS MATERIALIZED"))).toBe(true);
+    expect(pageTwoQueries.some((q) => q.query.includes("seed_top AS MATERIALIZED ("))).toBe(true);
+    expect(pageTwoQueries.some((q) => q.query.includes("seed_top AS ("))).toBe(true);
+    expect(JSON.parse(JSON.stringify(pageTwo))).toEqual(
+      JSON.parse(JSON.stringify(megaUpdatedReference.slice(10, 22))),
+    );
+
+    const pageThree = await svc.list(companyId, {
+      ...baseFilters,
+      limit: 15,
+      offset: 18,
+    });
+    expect(JSON.parse(JSON.stringify(pageThree))).toEqual(
+      JSON.parse(JSON.stringify(megaUpdatedReference.slice(18, 33))),
+    );
+
+    const midStatusReference = megaUpdatedReference.filter((row) => row.status === "in_progress");
+    expect(midStatusReference).toHaveLength(1265);
+    const { result: midStatusPage, queries: midStatusQueries } = await captureClientQueries(ctx.db, () =>
+      svc.list(companyId, {
+        ...baseFilters,
+        status: "in_progress",
+        limit: 12,
+        offset: 8,
+      }),
+    );
+    expect(midStatusQueries.some((q) => q.query.includes("recent_company_comments AS MATERIALIZED"))).toBe(true);
+    expect(midStatusQueries.some((q) => q.query.includes("matched_recent AS MATERIALIZED"))).toBe(false);
+    expect(JSON.parse(JSON.stringify(midStatusPage))).toEqual(
+      JSON.parse(JSON.stringify(midStatusReference.slice(8, 20))),
+    );
+
+    const fullCompanyPriority = await svc.list(companyId, {
+      ...baseFilters,
+      participantAgentId: undefined,
+      sortField: undefined,
+      sortDir: undefined,
+      limit: undefined,
+      offset: 0,
+    });
+    const megaPriorityReference = fullCompanyPriority.filter((row) => !row.title.startsWith("Noise "));
+    const priorityBoundaryPage = await svc.list(companyId, {
+      ...baseFilters,
+      sortField: undefined,
+      sortDir: undefined,
+      limit: 20,
+      offset: 10,
+    });
+    expect(JSON.parse(JSON.stringify(priorityBoundaryPage))).toEqual(
+      JSON.parse(JSON.stringify(megaPriorityReference.slice(10, 30))),
+    );
   });
 });

@@ -38,7 +38,6 @@ import { assertNoCaseHandoffMutation, cancelCaseHandoffsForIssue, completeTermin
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition } from "./issue-participation-candidates.js";
-import { agentParticipationIssueIdsSubquery } from "./issue-agent-participation-candidates.js";
 import { selectIssueListCandidatePage } from "./issue-list-candidates.js";
 import {
   ISSUE_BATCH_CHUNK_CONCURRENCY,
@@ -3009,7 +3008,27 @@ async function getWorkspaceInheritanceIssue(
 }
 
 function participatedByAgentCondition(companyId: string, agentId: string) {
-  return sql<boolean>`${issues.id} = ANY(ARRAY(${agentParticipationIssueIdsSubquery(companyId, agentId)}))`;
+  return sql<boolean>`(
+    ${issues.assigneeAgentId} = ${agentId}
+    OR (${issues.createdByAgentId} = ${agentId} AND ${issues.createdByAgentId} IS NOT NULL)
+    OR EXISTS (
+      SELECT 1
+      FROM ${issueComments}
+      WHERE ${issueComments.companyId} = ${companyId}
+        AND ${issueComments.authorAgentId} = ${agentId}
+        AND ${issueComments.authorAgentId} IS NOT NULL
+        AND ${issueComments.issueId} = ${issues.id}
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM ${activityLog}
+      WHERE ${activityLog.companyId} = ${companyId}
+        AND ${activityLog.entityType} = 'issue'
+        AND ${activityLog.agentId} = ${agentId}
+        AND ${activityLog.agentId} IS NOT NULL
+        AND ${activityLog.entityId} = ${issues.id}::text
+    )
+  )`;
 }
 
 function myLastCommentAtExpr(companyId: string, userId: string) {
