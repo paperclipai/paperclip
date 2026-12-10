@@ -124,6 +124,7 @@ export const DELIVERY_QUEUES = {
   chatCommandRegistration: "chat-command-registration",
   chatTelegramSubscriptions: "chat-telegram-subscriptions",
   chatSessionSyncs: "chat-session-syncs",
+  chatSlackProgressCleanups: "chat-slack-progress-cleanups",
   chatVerification: "chat-verification",
   chatInbound: "chat-inbound",
   chatPublications: "chat-publications",

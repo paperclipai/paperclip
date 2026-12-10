@@ -534,8 +534,10 @@ Reasoning, unknown assistant channels, raw tool output, and provider diagnostics
 cannot supply progress prose. Providers without a public channel retain factual
 lifecycle fallbacks. Questions, approvals, and final answers bypass the progress
 cooldown. Slack final answers use a fresh reply, so users can see completion
-without watching message edits. After the answer is sent, a generic working
-message changes to “Response sent.” A useful public note stays in place.
+without watching message edits. After confirmed answer delivery, Paperclip deletes
+the run's generic working message. Useful public notes and progress messages that
+anchor replies stay in place. Cleanup is bounded best effort: an unreadable thread
+or an unconfirmed delete can leave a placeholder, but never causes an answer replay.
 Registered run secrets are redacted before progress text is saved or sent.
 Other connectors retain their delivery policy.
 
