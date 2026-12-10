@@ -60,7 +60,7 @@ describe("plugin pinned http", () => {
   });
 
   it("moves to the next resolved address when one cannot be connected", async () => {
-    const attempt = vi.fn(async (_target: ValidatedFetchTarget, address: string) => {
+    const attempt = vi.fn<typeof executePinnedHttpRequest>(async (_target, address) => {
       if (address === "203.0.113.1") throw new PinnedConnectError(address, new Error("connect timed out"));
       return { status: 200, statusText: "OK", headers: {}, body: address };
     });
