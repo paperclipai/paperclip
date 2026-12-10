@@ -320,10 +320,12 @@ describe("NewAgentSetup Google Antigravity API key flow", () => {
 });
 
 describe("NewAgentSetup on a plain HTTP origin", () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.mocked(agentsApi.create).mockReset();
+  });
 
   it("opens and creates its setup identity without crypto.randomUUID", async () => {
-    // Browsers expose crypto.randomUUID only in a secure context (HTTPS or localhost).
     const getRandomValues = vi.fn(crypto.getRandomValues.bind(crypto));
     vi.stubGlobal("crypto", { getRandomValues });
     vi.mocked(agentsApi.create).mockImplementation(async (companyId, input) =>

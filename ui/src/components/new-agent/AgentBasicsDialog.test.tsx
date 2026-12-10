@@ -41,7 +41,6 @@ afterEach(async () => {
 });
 
 it("creates the setup identity on a plain HTTP origin, where crypto.randomUUID is missing", async () => {
-  // Browsers expose crypto.randomUUID only in a secure context (HTTPS or localhost).
   const getRandomValues = vi.fn(crypto.getRandomValues.bind(crypto));
   vi.stubGlobal("crypto", { getRandomValues });
 
