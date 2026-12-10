@@ -101,7 +101,7 @@ export function slackOrphanFollowUp(threadId: string, messageId: string): boolea
 }
 
 export function stripSlackTitleMentions(text: string): string {
-  return text.replace(/<@[A-Z0-9]+>/gi, "");
+  return text.replace(/<@[!&]?[A-Z0-9]+>/gi, "").trim();
 }
 
 export function slackMessageMeetsMentionRequirement(
