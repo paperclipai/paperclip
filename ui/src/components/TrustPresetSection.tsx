@@ -132,6 +132,15 @@ export function TrustPresetSection({
 
   const targetCandidates = targetType === "project" ? projectCandidates : issueCandidates;
   const boundaryValue = boundaryTarget?.type === targetType ? boundaryTarget.id : "";
+  // Searching swaps the candidate page; the saved boundary can fall outside
+  // it. Keep it in the options so the select never hides what will be saved.
+  const selectCandidates =
+    boundaryValue && !targetCandidates.some((candidate) => candidate.id === boundaryValue)
+      ? [
+          ...targetCandidates,
+          { id: boundaryValue, label: `Currently selected (${boundaryValue.slice(0, 8)})` },
+        ]
+      : targetCandidates;
 
   const containment = lowTrust ? (
           <div
@@ -180,16 +189,16 @@ export function TrustPresetSection({
                         className={inputClass}
                         value={boundaryValue}
                         onChange={(event) => handleBoundaryTargetChange(event.target.value)}
-                        disabled={disabled || !companyId || candidatesLoading || targetCandidates.length === 0}
+                        disabled={disabled || !companyId || candidatesLoading || selectCandidates.length === 0}
                       >
                         <option value="">
                           {candidatesLoading
                             ? "Loading…"
-                            : targetCandidates.length === 0
+                            : selectCandidates.length === 0
                               ? `No ${targetType === "project" ? "projects" : "issues"} available`
                               : "Select boundary"}
                         </option>
-                        {targetCandidates.map((candidate) => (
+                        {selectCandidates.map((candidate) => (
                           <option key={candidate.id} value={candidate.id}>
                             {candidate.label}
                           </option>

@@ -524,7 +524,7 @@ export function IssueProperties({
   // Its own query key — never `listByDescendantRoot`, which also holds the
   // complete subtree IssueDetail's Tasks panel renders; this picker's
   // compact, capped page must not be able to overwrite that (RAM-3348).
-  const { data: descendantIssues } = useQuery({
+  const { data: descendantIssues, isLoading: isDescendantIssuesLoading, isError: descendantIssuesError, refetch: refetchDescendantIssues } = useQuery({
     queryKey: issue.id
       ? queryKeys.issues.relationPickerDescendants(companyId ?? "pending", issue.id)
       : ["issues", "relation-picker-descendants", "pending"],
@@ -2212,14 +2212,19 @@ export function IssueProperties({
   // Typing searches the server, so a task outside the recent picker pool is
   // still reachable by identifier or title.
   const parentSourceIssues = parentSearchActive ? searchedParentIssues : pickerIssues;
-  const parentOptions = (parentSourceIssues ?? [])
-    .filter((candidate) => candidate.id !== issue.id)
-    .filter((candidate) => !descendantIssueIds.has(candidate.id))
-    .sort((a, b) => {
-      const aLabel = `${a.identifier ?? ""} ${a.title}`.trim();
-      const bLabel = `${b.identifier ?? ""} ${b.title}`.trim();
-      return aLabel.localeCompare(bLabel);
-    });
+  // The cycle guard needs the full descendant set; an empty set from a
+  // still-loading query would let a child be picked as its own parent.
+  const descendantsLoaded = !parentOpen || (!isDescendantIssuesLoading && !descendantIssuesError);
+  const parentOptions = descendantsLoaded
+    ? (parentSourceIssues ?? [])
+      .filter((candidate) => candidate.id !== issue.id)
+      .filter((candidate) => !descendantIssueIds.has(candidate.id))
+      .sort((a, b) => {
+        const aLabel = `${a.identifier ?? ""} ${a.title}`.trim();
+        const bLabel = `${b.identifier ?? ""} ${b.title}`.trim();
+        return aLabel.localeCompare(bLabel);
+      })
+    : [];
   const parentOptionsLoading = parentOpen && (
     parentSearchActive ? isFetchingSearchedParentIssues : isFetchingIssuePickerIssues
   );
@@ -2264,7 +2269,12 @@ export function IssueProperties({
             </span>
           </button>
         ))}
-        {parentOptionsLoading ? (
+        {descendantIssuesError && parentOpen ? (
+          <div className="px-2 py-2 text-xs text-muted-foreground">
+            Couldn’t load the task’s subtree.{" "}
+            <button type="button" className="text-primary hover:underline" onClick={() => void refetchDescendantIssues()}>Retry</button>
+          </div>
+        ) : parentOptionsLoading || (parentOpen && !descendantsLoaded) ? (
           <div className="px-2 py-2 text-xs text-muted-foreground">Searching tasks...</div>
         ) : parentOptions.length === 0 ? (
           <div className="px-2 py-2 text-xs text-muted-foreground">No matching tasks.</div>

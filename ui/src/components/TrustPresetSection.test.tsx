@@ -167,4 +167,35 @@ describe("TrustPresetSection", () => {
 
     expect(onIssueSearchChange).toHaveBeenCalledWith("older task");
   });
+
+  // Greptile, rebased-head review: searching swaps the candidate page, which
+  // can leave the saved boundary outside the options. The select must keep
+  // showing what will be saved instead of silently holding the hidden id.
+  it("keeps the selected boundary visible when search removes it from the candidates", () => {
+    const el = renderSection({
+      layout: "cards",
+      companyId: "company-1",
+      permissions: {
+        trustPreset: "low_trust_review",
+        authorizationPolicy: {
+          trustPreset: "low_trust_review",
+          trustBoundary: {
+            mode: "low_trust_review",
+            companyId: "company-1",
+            rootIssueId: "issue-outside-page-1234",
+          },
+        },
+      },
+      projectCandidates: [],
+      issueCandidates: [{ id: "issue-1", label: "SOC-1 · First task" }],
+      onChange: vi.fn(),
+      issueSearch: "older task",
+      onIssueSearchChange: vi.fn(),
+    });
+
+    const boundarySelect = el.querySelectorAll<HTMLSelectElement>("select")[1]!;
+    const options = Array.from(boundarySelect.options);
+    expect(options.some((option) => option.value === "issue-outside-page-1234")).toBe(true);
+    expect(boundarySelect.value).toBe("issue-outside-page-1234");
+  });
 });
