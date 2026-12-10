@@ -36,7 +36,7 @@ Use `/<company-prefix>/onboarding` to resume an existing company's agent setup;
 the unprefixed route starts at organization naming on self-hosted instances.
 Cloud-managed instances reuse their existing company for agent setup.
 
-First-agent onboarding offers Claude and Codex on the **Recommended** tab. The **Advanced** tab offers Gemini, Grok, OpenCode and Cursor, each connected with its own provider API key. Qualified instances also retain the Antigravity option. Other providers remain available through Add agent after onboarding.
+First-agent onboarding offers Claude, Codex and Grok on the **Recommended** tab, with subscription sign-in or API keys. The **Advanced** tab offers Gemini, OpenCode and Cursor, each connected with its own provider API key. Qualified instances also retain the Antigravity option. Other providers remain available through Add agent after onboarding.
 
 ### `cli-setup`
 
