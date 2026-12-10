@@ -32,34 +32,21 @@ Paperclip connects to Buffer's hosted MCP server at `https://mcp.buffer.com/mcp`
   Matches Buffer's official guidance for non-listed AI tools
   (`other-ai-tools.html`).
 
-Historical OAuth findings:
-- Buffer's dynamic client registration (`https://auth.buffer.com/reg`) accepts
-  loopback (`http://localhost:...`) and Buffer-allowlisted partner web origins
-  (e.g., `https://claude.ai/api/mcp/auth_callback`), but rejects non-allowlisted
-  HTTPS callback origins with HTTP `400` `invalid_client_metadata`.
-- Buffer App Client OAuth tokens (`buffer.mcp`) are rejected by
-  `https://mcp.buffer.com/mcp` with HTTP `401` (they only work against Buffer's
-  GraphQL API).
-- Previously persisted `managed` or `mcp-oauth` rows are retained in
-  `RETIRED_PERSISTED_CONNECTION_METHODS` on the server so existing connections
-  continue to resolve cleanly without offering OAuth on new setup.
-
 This curated connection is the preferred route for Buffer. Composio requires a
 custom Buffer OAuth app and cannot issue a hosted sign-in link; connection
 search and Browse prefer this built-in Buffer connector over Composio.
 
 ## Service involvement
 
-Buffer hosts the MCP resource (`https://mcp.buffer.com/mcp`) and the
-authorization server (`https://auth.buffer.com`). Paperclip stores OAuth tokens
-or API keys as secret references in the instance vault, discovers tools with
+Buffer hosts the MCP resource at `https://mcp.buffer.com/mcp`. Paperclip stores
+the personal Buffer API key as a secret reference in the instance vault, sends
+it in the `Authorization: Bearer <key>` header to discover tools with
 `tools/list`, and sends credentials only through the governed gateway.
 
 Neither Paperclip ID nor Paperclip Cloud's OAuth broker participates for
-`mcp-api-key` or `mcp-oauth` (DCR); credentials and DCR state stay
-instance-local. (The dormant `buffer.mcp` broker profile remains off in
-Paperclip Cloud because `https://mcp.buffer.com/mcp` rejects Buffer App Client
-OAuth tokens with HTTP `401`.)
+`mcp-api-key`; credentials stay instance-local. (The dormant `buffer.mcp` broker
+profile remains off in Paperclip Cloud because `https://mcp.buffer.com/mcp`
+rejects Buffer App Client OAuth tokens with HTTP `401`.)
 
 ## Connection flow
 
@@ -68,21 +55,10 @@ sequenceDiagram
   participant Op as Operator browser
   participant PC as Paperclip instance
   participant BM as mcp.buffer.com
-  participant BA as auth.buffer.com
-  Op->>PC: Apps, Buffer, Sign in with Buffer
-  PC->>BM: GET /.well-known/oauth-protected-resource/mcp
-  BM-->>PC: resource and authorization_servers
-  PC->>BA: GET /.well-known/oauth-authorization-server
-  BA-->>PC: authorize, token, registration endpoints
-  PC->>BA: POST /reg (public client, Paperclip callback)
-  BA-->>PC: client_id
-  PC-->>Op: Redirect to /auth (PKCE S256, prompt consent, reviewed scopes)
-  Op->>BA: Sign in and approve access
-  BA-->>Op: Redirect to /api/tools/oauth/callback with code
-  Op->>PC: Callback
-  PC->>BA: POST /token (code, verifier, resource)
-  BA-->>PC: Access token and rotating refresh token
-  PC->>BM: POST /mcp initialize and tools/list
+  Op->>PC: Apps, Buffer, paste personal Buffer API key
+  PC->>PC: Store API key as encrypted secret reference in vault
+  PC->>BM: POST /mcp initialize and tools/list (Authorization: Bearer <key>)
+  BM-->>PC: 24 Buffer MCP tools (including post analytics)
   PC-->>Op: Permissions screen (discovered actions start Allowed; operator can set Ask first or Off)
 ```
 
@@ -90,49 +66,73 @@ sequenceDiagram
 
 | Purpose | URL |
 | --- | --- |
-| MCP resource | `https://mcp.buffer.com/mcp` |
-| Protected-resource metadata | `https://mcp.buffer.com/.well-known/oauth-protected-resource/mcp` |
-| Authorization-server metadata | `https://auth.buffer.com/.well-known/oauth-authorization-server` |
-| Authorize | `https://auth.buffer.com/auth` |
-| Token | `https://auth.buffer.com/token` |
-| Dynamic client registration | `https://auth.buffer.com/reg` |
-| Paperclip callback | `/api/tools/oauth/callback` |
+| MCP resource (Streamable HTTP, POST-only) | `https://mcp.buffer.com/mcp` |
+| Personal API key management | `https://publish.buffer.com/settings/api` |
+| Official MCP integration docs | `https://developers.buffer.com/guides/integrations/mcp.html` |
+| Official API-key setup docs | `https://developers.buffer.com/guides/integrations/other-ai-tools.html` |
 
-Notes on Buffer's protocol behavior (verified 2026-12-08):
+Notes on Buffer's MCP endpoint (verified 2026-12-08 and 2026-12-10):
 
 - `GET https://mcp.buffer.com/mcp` returns HTTP `405` (POST-only Streamable
   HTTP); unauthenticated `POST initialize` returns HTTP `401` with
   `WWW-Authenticate: Bearer realm="buffer-mcp", resource_metadata="https://mcp.buffer.com/.well-known/oauth-protected-resource/mcp"`.
-- `auth.buffer.com` advertises `authorization_code` and `refresh_token`, PKCE
-  `S256`, public clients (`token_endpoint_auth_method: "none"`), and
-  `resource_parameter_supported: true`. CIMD is not advertised.
-- **Single-use rotating refresh tokens:** Access tokens live ~1 hour. With
-  `offline_access`, every refresh returns a new refresh token and invalidates
-  the prior one; reusing an old refresh token revokes the entire grant.
-  Paperclip serializes refreshes via `singleFlight` + database refresh leases
-  and rotates the stored refresh secret on each refresh.
-- **Redirect URIs & DCR allowlist:** Live probing on 2026-12-09 confirmed that
-  `POST https://auth.buffer.com/reg` enforces a redirect-URI allowlist for
-  public MCP clients (`custom:client_category: "mcp"`): loopback HTTP callbacks
-  (e.g., `http://localhost:3101/api/tools/oauth/callback`) and Buffer-allowlisted
-  partner web origins (e.g., `https://claude.ai/api/mcp/auth_callback`) return
-  HTTP `201`, whereas non-allowlisted HTTPS origins (such as
-  `https://paperclip.app/api/tools/oauth/callback` and
-  `https://example.com/api/tools/oauth/callback`) return HTTP `400`
-  `{"error":"invalid_client_metadata","error_description":"Invalid public MCP client registration request"}`.
-  Because hosted Paperclip deployments are not on Buffer's DCR allowlist,
-  `mcp-api-key` is the default method.
+- Authenticated `POST https://mcp.buffer.com/mcp` with
+  `Authorization: Bearer <personal API key>` succeeds for `initialize`,
+  `tools/list` (24 tools), and live tool calls including post analytics
+  (`get_aggregated_post_metrics`).
 
-## Scopes
+## Scopes and permissions
 
-- **`mcp-oauth` (local DCR):**
-  `account:read posts:read posts:write ideas:read ideas:write insights:read offline_access`
+- **`mcp-api-key` (sole active method):** Personal Buffer API keys do not use
+  OAuth scope strings; a personal key carries the account's full Buffer MCP
+  surface across all organizations and channels, including post metrics
+  (`get_aggregated_post_metrics`). Paperclip enforces per-tool access control
+  (Allowed / Ask first / Off) and new-tool quarantine (`quarantineNewEntries:
+  true`) in the gateway.
 
-Unrelated scopes advertised by `auth.buffer.com` (`account:write`,
-`channels:write`, `engagements:read`, `engagements:write`, `snippets:read`,
-`snippets:write`, `notes:read`, `notes:write`, `assets:read`, `assets:write`)
-are intentionally omitted. `prompt=consent` is passed alongside
-`offline_access` matching Buffer's OAuth documentation.
+## Historical OAuth findings
+
+Buffer's two retired OAuth paths are preserved here for audit provenance and
+backward compatibility with previously persisted rows:
+
+- **Local DCR OAuth (`mcp-oauth`, retired from new setup):**
+  - Endpoints: protected-resource metadata
+    `https://mcp.buffer.com/.well-known/oauth-protected-resource/mcp`,
+    authorization-server metadata
+    `https://auth.buffer.com/.well-known/oauth-authorization-server`,
+    authorize `https://auth.buffer.com/auth`, token
+    `https://auth.buffer.com/token`, DCR `https://auth.buffer.com/reg`,
+    Paperclip callback `/api/tools/oauth/callback`.
+  - Protocol behavior: `auth.buffer.com` advertises `authorization_code`,
+    `refresh_token` (single-use rotating refresh tokens with ~1 hour access
+    tokens), PKCE `S256`, public clients (`token_endpoint_auth_method: "none"`),
+    and `resource_parameter_supported: true`.
+  - Reviewed scopes: `account:read posts:read posts:write ideas:read
+    ideas:write insights:read offline_access` with `prompt=consent` (unrelated
+    scopes such as `account:write`, `channels:write`, `engagements:*`,
+    `snippets:*`, `notes:*`, `assets:*` were omitted).
+  - Why retired: live probing on 2026-12-09 confirmed `POST
+    https://auth.buffer.com/reg` enforces a redirect-URI allowlist for public
+    MCP clients (`custom:client_category: "mcp"`): loopback HTTP callbacks
+    (`http://localhost:...`) and allowlisted partner web origins return HTTP
+    `201`, whereas non-allowlisted HTTPS origins (such as
+    `https://paperclip.staging.paperclip.app/api/tools/oauth/callback` and
+    `https://paperclip.app/api/tools/oauth/callback`) return HTTP `400`
+    `{"error":"invalid_client_metadata","error_description":"Invalid public MCP client registration request"}`.
+  - Compatibility: previously saved `mcp-oauth` rows still resolve via
+    `RETIRED_PERSISTED_CONNECTION_METHODS` on the server (with
+    `redirectConstraints: "https-or-loopback-http"` preserved) and stay
+    reconnectable in the UI for existing local connections while remaining
+    hidden from new setup.
+- **Paperclip Cloud managed OAuth (`managed` / `buffer.mcp`, retired):**
+  - Live staging verification on 2026-12-10 proved Buffer's registered App
+    Client signs users in when RFC 8707 `resource` is omitted, but
+    `https://mcp.buffer.com/mcp` rejects Buffer App Client tokens with HTTP
+    `401` (App Client tokens only work against Buffer's GraphQL API).
+  - Compatibility: `buffer.mcp` stays off in Paperclip Cloud; previously saved
+    `managed` rows remain readable/removable on the server and show "Connection
+    no longer supported" with a link to add a supported API-key connection in
+    the UI.
 
 ## Administrator setup
 

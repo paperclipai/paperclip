@@ -19,6 +19,7 @@
     "https://buffer.com/*"
   ],
   "docsUrl": "https://developers.buffer.com/guides/integrations/mcp.html",
+  "redirectConstraints": "https-or-loopback-http",
   "reviewedTools": {
     "reviewedAt": "2026-12-08",
     "sourceUrl": "https://developers.buffer.com/guides/integrations/mcp.html",

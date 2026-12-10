@@ -18,6 +18,7 @@ import {
   getAppStoreDefinition,
   getManagedConnectorFallbackMethod,
   getRecommendedConnectionMethod,
+  isRetiredReconnectableConnectionMethod,
   recommendedDefaultsForApp,
   resolveConnectionMethodServerUrl,
 } from "./app-definitions.js";
@@ -1873,6 +1874,7 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       darkLogoUrl: "/brands/apps/buffer-dark.svg",
     });
     expect(buffer!.docsUrl).toBe("https://developers.buffer.com/guides/integrations/mcp.html");
+    expect(buffer!.redirectConstraints).toBe("https-or-loopback-http");
     expect(APP_STORE_DEFINITIONS.some((app) => app.slug === "buffer")).toBe(true);
     expect(buffer!.agentInstructions).toMatchObject({
       id: "buffer-default-v1",
@@ -1948,6 +1950,9 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       access: "all_agents",
       askFirstRiskLevels: [],
     });
+    expect(isRetiredReconnectableConnectionMethod("buffer", "mcp-oauth")).toBe(true);
+    expect(isRetiredReconnectableConnectionMethod("buffer", "managed")).toBe(false);
+    expect(isRetiredReconnectableConnectionMethod("buffer", "mcp-api-key")).toBe(false);
   });
 
   it("classifies managed connector methods and resolves availability-filtered fallbacks", () => {

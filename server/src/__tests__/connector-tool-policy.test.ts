@@ -205,9 +205,6 @@ const support = await getEmbeddedPostgresTestSupport();
     readTool,
     writeTool,
     destructiveTool,
-    expectedScope,
-    expectedPrompt,
-    expectedInstructionsTemplateId,
     expectedAskFirstWrites,
   }) => {
     const [company] = await db.insert(companies).values({
@@ -291,8 +288,6 @@ const support = await getEmbeddedPostgresTestSupport();
     );
     const start = await service.startOAuth(company!.id, connected.connectionId, { redirectUri, actor });
     const startUrl = new URL(start.authorizationUrl);
-    if (expectedScope) expect(startUrl.searchParams.get("scope")).toBe(expectedScope);
-    if (expectedPrompt) expect(startUrl.searchParams.get("prompt")).toBe(expectedPrompt);
     const state = startUrl.searchParams.get("state")!;
     const completed = await service.completeOAuthCallback({
       state,
@@ -306,12 +301,6 @@ const support = await getEmbeddedPostgresTestSupport();
       sourceTemplateKey: galleryKey,
       quarantineNewEntries: true,
     });
-    if (expectedInstructionsTemplateId) {
-      expect(completed.connection.agentInstructions).toMatchObject({
-        enabled: true,
-        template: { id: expectedInstructionsTemplateId, version: 1 },
-      });
-    }
     const byName = new Map(completed.catalog.map((entry) => [entry.toolName, entry]));
     expect(byName.get(readTool.name)).toMatchObject({ riskLevel: "read", status: "active" });
     expect(byName.get(writeTool.name)).toMatchObject({ riskLevel: "write", status: "active" });
