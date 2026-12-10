@@ -950,6 +950,7 @@ describe("AppDefinition catalog", () => {
       "monday",
       "oreilly",
       "planetscale",
+      "postsyncer",
       "razorpay",
       "sanity",
       "similarweb",
@@ -2035,5 +2036,35 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
         },
       }),
     ).toBeNull();
+  });
+});
+
+describe("PostSyncer curated remote MCP connector", () => {
+  it("registers PostSyncer as connectable but hidden from the store, with DCR OAuth on the mcp:use scope and URL matching", () => {
+    const postsyncer = getConnectableAppDefinition("postsyncer");
+    expect(postsyncer).not.toBeNull();
+    expect(postsyncer!.name).toBe("PostSyncer");
+    expect(postsyncer!.branding).toEqual({ logoUrl: "/brands/apps/postsyncer.svg" });
+    expect(postsyncer!.redirectConstraints).toBe("https-or-loopback-http");
+    expect(postsyncer!.docsUrl).toBe("https://postsyncer.com/docs/mcp/overview");
+    expect(APP_STORE_HIDDEN_SLUGS.has("postsyncer")).toBe(true);
+    expect(getAppStoreDefinition("postsyncer")).toBeNull();
+    expect(getAppDefinitionForUrl("https://postsyncer.com/mcp")?.slug).toBe("postsyncer");
+
+    expect(postsyncer!.methods.map((method) => method.key)).toEqual(["mcp-oauth"]);
+    const oauth = postsyncer!.methods.find((method) => method.key === "mcp-oauth");
+    expect(oauth).toMatchObject({
+      label: "Sign in with PostSyncer",
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr"],
+      defaults: { serverUrl: "https://postsyncer.com/mcp", scopesHint: ["mcp:use"] },
+      riskTier: "S4",
+    });
+    expect(getRecommendedConnectionMethod(postsyncer!.methods)?.key).toBe("mcp-oauth");
+    expect(recommendedDefaultsForApp(postsyncer!, "mcp-oauth")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: [],
+    });
   });
 });
