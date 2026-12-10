@@ -9,11 +9,14 @@ import {
   projectedConnectionToolArguments,
 } from "./connection-methods.js";
 
-describe("connection-methods retired persisted Buffer managed compatibility", () => {
-  it("still rejects starting new Buffer setup with the retired managed method key", () => {
+describe("connection-methods retired persisted Buffer OAuth compatibility", () => {
+  it("still rejects starting new Buffer setup with retired managed or mcp-oauth method keys", () => {
     const buffer = getConnectableAppDefinition("buffer");
     expect(buffer).toBeTruthy();
     expect(() => connectionMethodFor(buffer!, "managed")).toThrow(
+      "This app does not have an available connection method",
+    );
+    expect(() => connectionMethodFor(buffer!, "mcp-oauth")).toThrow(
       "This app does not have an available connection method",
     );
   });
@@ -64,6 +67,46 @@ describe("connection-methods retired persisted Buffer managed compatibility", ()
     expect(
       projectedConnectionToolArguments(persistedManagedConnection, { channelId: "ch_1" }, "list_posts"),
     ).toEqual({ channelId: "ch_1" });
+  });
+
+  it("resolves an already-persisted Buffer mcp-oauth connection without throwing", () => {
+    const buffer = getConnectableAppDefinition("buffer");
+    expect(buffer).toBeTruthy();
+
+    const persistedDcrConnection = {
+      transport: "mcp_remote" as const,
+      config: {
+        sourceTemplateKey: "buffer",
+        connectionMethodKey: "mcp-oauth",
+        url: "https://mcp.buffer.com/mcp",
+      },
+      transportConfig: {
+        sourceTemplateKey: "buffer",
+        connectionMethodKey: "mcp-oauth",
+        url: "https://mcp.buffer.com/mcp",
+      },
+    };
+
+    const resolved = connectionMethodForConnection(buffer!, persistedDcrConnection);
+    expect(resolved).toMatchObject({
+      key: "mcp-oauth",
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr"],
+      defaults: {
+        serverUrl: "https://mcp.buffer.com/mcp",
+        oauthAuthorizationParams: { prompt: "consent" },
+      },
+      capabilityProfile: {
+        key: "write",
+      },
+    });
+    expect(credentialFieldsForMethod(resolved)).toEqual([]);
+    expect(normalizeConnectionMethodConfig(resolved, {})).toEqual({
+      values: {},
+      url: "https://mcp.buffer.com/mcp",
+    });
+    expect(projectedConnectionHeaders(persistedDcrConnection)).toEqual({});
   });
 
   it("still throws for unknown persisted connection method keys", () => {

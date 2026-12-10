@@ -1,19 +1,18 @@
 # Buffer
 
 Updated: 2026-12-10. Status: `mcp-api-key` (personal Buffer API key sent as a
-Bearer token to `https://mcp.buffer.com/mcp`) is the default connection method
-for hosted and self-hosted Paperclip deployments (all 24 tools, including post
-analytics `get_aggregated_post_metrics`). `mcp-oauth` (DCR + PKCE `S256`) is
-live-qualified for loopback (`localhost`) callbacks against
-`https://mcp.buffer.com/mcp` and remains available as an alternate method for
-local installs because Buffer's DCR endpoint enforces a redirect-URI allowlist
-on non-loopback HTTPS origins. Live staging verification on 2026-12-10 proved
-that while Paperclip Cloud's Buffer App Client OAuth broker (`buffer.mcp`)
-completes sign-in and seals tokens, `https://mcp.buffer.com/mcp` rejects Buffer
-App Client tokens with HTTP `401` (Buffer App Client tokens only work with
-Buffer's GraphQL API, while `mcp.buffer.com` requires personal API keys or
-Buffer-allowlisted MCP clients). `buffer.mcp` is therefore disabled in Paperclip
-Cloud and omitted from `buffer.json`.
+Bearer token to `https://mcp.buffer.com/mcp`) is the sole active connection
+method for hosted and self-hosted Paperclip deployments (all 24 tools,
+including post analytics `get_aggregated_post_metrics`, live-verified on
+staging on 2026-12-10). Both OAuth paths (`managed` via Paperclip Cloud's
+`buffer.mcp` broker and `mcp-oauth` via local DCR) are omitted from
+`buffer.json` so **Apps → Buffer** goes straight to the Buffer API key screen
+with no OAuth or "sign-in is unavailable" step: Buffer's DCR endpoint enforces
+a redirect-URI allowlist on non-loopback HTTPS origins, and live staging
+verification on 2026-12-10 proved `https://mcp.buffer.com/mcp` rejects Buffer
+App Client OAuth tokens with HTTP `401` (Buffer App Client tokens only work
+with Buffer's GraphQL API). Previously persisted `managed` and `mcp-oauth`
+connection rows remain backward-compatible on the server.
 
 Buffer (`buffer.com`) manages social media channels, post drafts, queues,
 schedules, content ideas, reusable post templates, and post analytics. It
@@ -23,23 +22,27 @@ a resource connection, not Paperclip sign-in. No plugin, database migration, or
 provider-specific server adapter is required.
 
 Paperclip connects to Buffer's hosted MCP server at `https://mcp.buffer.com/mcp`
-(Streamable HTTP) with two methods:
+(Streamable HTTP) with a single method:
 
-- `mcp-api-key` (default): a personal Buffer API key created in
-  **Settings → API** (`https://publish.buffer.com/settings/api`), sent in the
+- `mcp-api-key`: a personal Buffer API key created in **Settings → API**
+  (`https://publish.buffer.com/settings/api`), sent in the
   `Authorization: Bearer <key>` header. Works on hosted Paperclip deployments
   and local installs without Cloud enrollment or OAuth allowlisting, and
   includes all 24 tools including post metrics (`get_aggregated_post_metrics`).
   Matches Buffer's official guidance for non-listed AI tools
   (`other-ai-tools.html`).
-- `mcp-oauth` (alternate / local installs): browser sign-in through Buffer's
-  dynamic client registration (`https://auth.buffer.com/reg`) with PKCE `S256`.
-  Live probing on 2026-12-09 proved that `https://auth.buffer.com/reg` accepts
+
+Historical OAuth findings:
+- Buffer's dynamic client registration (`https://auth.buffer.com/reg`) accepts
   loopback (`http://localhost:...`) and Buffer-allowlisted partner web origins
   (e.g., `https://claude.ai/api/mcp/auth_callback`), but rejects non-allowlisted
-  HTTPS callback origins (such as `https://paperclip.app/api/tools/oauth/callback`
-  and `https://example.com/api/tools/oauth/callback`) with HTTP `400`
-  `{"error":"invalid_client_metadata","error_description":"Invalid public MCP client registration request"}`.
+  HTTPS callback origins with HTTP `400` `invalid_client_metadata`.
+- Buffer App Client OAuth tokens (`buffer.mcp`) are rejected by
+  `https://mcp.buffer.com/mcp` with HTTP `401` (they only work against Buffer's
+  GraphQL API).
+- Previously persisted `managed` or `mcp-oauth` rows are retained in
+  `RETIRED_PERSISTED_CONNECTION_METHODS` on the server so existing connections
+  continue to resolve cleanly without offering OAuth on new setup.
 
 This curated connection is the preferred route for Buffer. Composio requires a
 custom Buffer OAuth app and cannot issue a hosted sign-in link; connection
@@ -133,8 +136,6 @@ are intentionally omitted. `prompt=consent` is passed alongside
 
 ## Administrator setup
 
-### Option 1: Use a Buffer API key (default — works on hosted and local Paperclip)
-
 1. In Buffer, open **Settings → API** (`https://publish.buffer.com/settings/api`)
    and create a personal API key.
 2. In Paperclip, open **Apps → Browse → Buffer**, paste the key, and connect.
@@ -147,17 +148,8 @@ are intentionally omitted. `prompt=consent` is passed alongside
    when you connect; the editor is kept on the settings page rather than the
    initial connect screen).
 
-### Option 2: Sign in with Buffer (local OAuth DCR — `localhost` installs or allowlisted domains only)
-
-1. In Paperclip, open **Apps → Browse → Buffer**, expand **Advanced** /
-   **Change**, and select **Sign in with Buffer (local OAuth)**.
-2. Sign in to Buffer and approve the requested scopes.
-3. On hosted Paperclip deployments that are not on Buffer's DCR allowlist,
-   Buffer's `/reg` endpoint returns `invalid_client_metadata`; use Option 1
-   (**Use a Buffer API key**) instead.
-
 To disconnect, remove the connection in Paperclip (and optionally revoke the
-app or key in Buffer **Settings → API**).
+key in Buffer **Settings → API**).
 
 ## Provider consent, rate-limit, and safety notes
 
@@ -263,16 +255,15 @@ were split into separate light and dark SVG assets:
     MCP clients). `buffer.mcp` was turned off on staging and kept off in
     production, and `managed` was removed from `buffer.json` so hosted
     deployments go straight to `mcp-api-key`.
-- **`mcp-api-key` (remaining risk, verification, and rollback):** Verified against
-  Buffer's official `other-ai-tools.md` documentation (`Authorization: Bearer
-  <key>` to `https://mcp.buffer.com/mcp`) and deterministic
-  `connector-tool-policy.test.ts` gateway coverage only; account-bound live
-  API-key proof (`liveProof: "not-run"`) has not yet been run.
-  - **First-use verification:** On first connect with a Buffer personal API key,
-    run `get_account` and `list_channels` from the connection's **Permissions →
-    Test** button and record the live proof in
-    `doc/connections/tool-method-permission-reviews.json`.
-  - **Fallback / rollback:** If Buffer rejects personal API keys as Bearer
-    tokens on `https://mcp.buffer.com/mcp`, local (`localhost`) or
-    Buffer-allowlisted deployments can expand **Advanced → Change** and use
-    **Sign in with Buffer (local OAuth)** (`mcp-oauth`).
+- **2026-12-10 live staging API-key proof (`mcp-api-key`):**
+  - Connected a newly created personal Buffer API key live on
+    `paperclip.staging.paperclip.app` against `https://mcp.buffer.com/mcp`,
+    creating an organization-scoped connection available to **Any agent** with
+    all 24 actions discovered and defaulted to **Allowed** (and `Agent
+    instructions` shown only on the Permissions/settings page).
+  - Verified 3 live agent tool executions (`get_account`, `list_channels`, and
+    `get_aggregated_post_metrics`), confirming both core reads and
+    `insights:read` post analytics work over personal Buffer API keys.
+  - Also verified deterministically in `connector-tool-policy.test.ts`
+    (vaulted Bearer header, zero secret leakage, Allowed defaults, standing
+    `buffer-default-v1` instructions, and `quarantineNewEntries` drift policy).

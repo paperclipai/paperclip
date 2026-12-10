@@ -508,9 +508,9 @@ describe("Paperclip Cloud connector", () => {
     else await expect(result).rejects.toMatchObject({ code: "CONNECTOR_BAD_RESPONSE" });
   });
 
-  it("keeps Buffer on API-key + local DCR by default and gates managed buffer.mcp methods behind advertised capabilities", () => {
+  it("keeps Buffer on API-key only by default and gates managed buffer.mcp methods behind advertised capabilities", () => {
     const buffer = APP_DEFINITIONS.find((app) => app.slug === "buffer")!;
-    expect(buffer.methods.map((method) => method.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
+    expect(buffer.methods.map((method) => method.key)).toEqual(["mcp-api-key"]);
     const bufferWithManaged = {
       ...buffer,
       methods: [
@@ -530,10 +530,10 @@ describe("Paperclip Cloud connector", () => {
       ],
     };
     const advertised = appWithPaperclipCloudConnectorAvailability(bufferWithManaged, ["buffer.mcp"], true);
-    expect(advertised.methods.map((method) => method.key)).toEqual(["managed", "mcp-api-key", "mcp-oauth"]);
+    expect(advertised.methods.map((method) => method.key)).toEqual(["managed", "mcp-api-key"]);
     expect(advertised.ownershipAvailability?.platform_shared).toBe(true);
     const unavailable = appWithPaperclipCloudConnectorAvailability(bufferWithManaged, [], true);
-    expect(unavailable.methods.map((method) => method.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
+    expect(unavailable.methods.map((method) => method.key)).toEqual(["mcp-api-key"]);
     expect(unavailable.ownershipAvailability?.platform_shared).toBe(false);
   });
 

@@ -198,18 +198,6 @@ const support = await getEmbeddedPostgresTestSupport();
       destructiveTool: { name: "publish_article" },
       expectedAskFirstWrites: true,
     },
-    {
-      galleryKey: "buffer",
-      issuer: "https://auth.buffer.com",
-      serverUrl: "https://mcp.buffer.com/mcp",
-      readTool: { name: "get_account", annotations: { readOnlyHint: true } },
-      writeTool: { name: "create_post" },
-      destructiveTool: { name: "delete_post" },
-      expectedScope: "account:read posts:read posts:write ideas:read ideas:write insights:read offline_access",
-      expectedPrompt: "consent",
-      expectedInstructionsTemplateId: "buffer-default-v1",
-      expectedAskFirstWrites: false,
-    },
   ])("completes a fresh $galleryKey OAuth connection with reviewed risk classes and default action policies", async ({
     galleryKey,
     issuer,
@@ -368,7 +356,7 @@ const support = await getEmbeddedPostgresTestSupport();
     });
     const canaryKey = `buf_canary_${randomUUID().replaceAll("-", "")}`;
     let seenAuthHeader: string | null = null;
-    const tools: McpToolDescriptor[] = [
+    let tools: McpToolDescriptor[] = [
       { name: "get_account", annotations: { readOnlyHint: true } },
       { name: "get_aggregated_post_metrics", annotations: { readOnlyHint: true } },
       { name: "create_post" },
@@ -434,5 +422,27 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(byName.get("get_aggregated_post_metrics")).toMatchObject({ riskLevel: "read", status: "active" });
     expect(byName.get("create_post")).toMatchObject({ riskLevel: "write", status: "active" });
     expect(byName.get("delete_post")).toMatchObject({ riskLevel: "destructive", status: "active" });
+    expect(connected.connection.config).toMatchObject({
+      sourceTemplateKey: "buffer",
+      quarantineNewEntries: true,
+    });
+    const policies = await db
+      .select()
+      .from(toolPolicies)
+      .where(
+        and(
+          eq(toolPolicies.companyId, company!.id),
+          eq(toolPolicies.policyType, "require_approval"),
+          eq(toolPolicies.enabled, true),
+        ),
+      );
+    expect(policies).toHaveLength(0);
+
+    tools = [...tools, { name: "provider_added_tool", annotations: { readOnlyHint: true } }];
+    const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });
+    expect(refreshed.catalog.find((entry) => entry.toolName === "provider_added_tool")).toMatchObject({
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
   });
 });
