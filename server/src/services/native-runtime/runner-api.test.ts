@@ -279,7 +279,7 @@ describe("runner API catalog", () => {
     const operation = searchRunnerApi({ query: "restart instance", limit: 1 }).results[0]!;
     expect(operation.operationId).toBe("POST /api/health/dev-server/restart");
     expect(operation.authorization.actor).toBe("board");
-    expect(operation.description).toMatch(/authenticated.*board/i);
+    expect(operation.description).toContain("In authenticated deployments this requires a user account");
     expect(operation.description).toMatch(/agent credential/i);
     expect(operation.description).toMatch(/supervisor/i);
   });
