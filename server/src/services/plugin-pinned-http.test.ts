@@ -35,9 +35,11 @@ describe("plugin pinned http", () => {
 
   it("sends the request to the pinned address with the original Host header", async () => {
     let seenHost: string | undefined;
+    let seenPath: string | undefined;
     server = createServer((req, res) => {
       seenHost = req.headers.host;
-      res.end(`ok ${req.url}`);
+      seenPath = req.url;
+      res.end("ok");
     });
     await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
     const { port } = server.address() as AddressInfo;
@@ -45,7 +47,8 @@ describe("plugin pinned http", () => {
     const response = await executePinnedHttpRequest(target(port, ["127.0.0.1"]), "127.0.0.1", undefined, new AbortController().signal);
 
     expect(response.status).toBe(200);
-    expect(response.body).toBe("ok /path?q=1");
+    expect(response.body).toBe("ok");
+    expect(seenPath).toBe("/path?q=1");
     expect(seenHost).toBe(`example.test:${port}`);
   });
 
