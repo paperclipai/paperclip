@@ -26,7 +26,9 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
       if (development) return development;
     }
     // Open-source instances never contact a hosted service to discover this path.
-    if (!isCloud || process.env.PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED !== "true") return null;
+    // Cloud stacks default to managed setup when broker config is present;
+    // PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED=false acts as an explicit kill switch.
+    if (!isCloud || process.env.PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED === "false") return null;
     const config = paperclipCloudConnectorConfigFromEnv();
     return config ? createPaperclipCloudConnector({ config }) : null;
   }

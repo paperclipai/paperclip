@@ -55,10 +55,10 @@ afterEach(() => {
 });
 
 describe("createSlackManagerGrants defaultMethod on Cloud vs self-hosted", () => {
-  it("selects managed setup on pre-pool Cloud stacks where isCloudManagedInstance is true without runtime identity", () => {
+  it("selects managed setup by default on Cloud stacks when PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED is unset", () => {
     setEnv({
       PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-fixture",
-      PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: "true",
+      PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: undefined,
       PAPERCLIP_CLOUD_CONNECTOR_BASE_URL: "https://my.paperclip.app",
       PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT: "production",
       PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID: "stack-paperclip",
@@ -84,7 +84,7 @@ describe("createSlackManagerGrants defaultMethod on Cloud vs self-hosted", () =>
     expect(grants.defaultMethod()).toBe("automatic");
   });
 
-  it("stays automatic on Cloud stacks when PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED is not true", () => {
+  it("stays automatic on Cloud stacks when PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED is explicitly false", () => {
     setEnv({
       PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-fixture",
       PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: "false",
@@ -93,6 +93,20 @@ describe("createSlackManagerGrants defaultMethod on Cloud vs self-hosted", () =>
       PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID: "stack-paperclip",
       PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: rawPrivateKey("ed25519"),
       PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY: rawPrivateKey("x25519"),
+    });
+    const grants = createSlackManagerGrants(minimalStore());
+    expect(grants.defaultMethod()).toBe("automatic");
+  });
+
+  it("stays automatic on Cloud stacks when Cloud connector env config is absent", () => {
+    setEnv({
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-fixture",
+      PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_BASE_URL: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY: undefined,
     });
     const grants = createSlackManagerGrants(minimalStore());
     expect(grants.defaultMethod()).toBe("automatic");
