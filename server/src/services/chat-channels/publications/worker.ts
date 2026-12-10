@@ -57,6 +57,7 @@ import {
   chatMessageLinks,
   chatPublications,
   chatTeamsFileTransfers,
+  issueComments,
   issueThreadInteractions,
 } from "@paperclipai/db";
 import type {
@@ -1030,6 +1031,36 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                       ),
                     );
                 }
+                const isControlPublication =
+                  publication.idempotencyKey.startsWith("control:");
+                const authoredComment =
+                  !isControlPublication && publication.commentId
+                    ? await tx
+                        .select({
+                          authorType: issueComments.authorType,
+                          authorUserId: issueComments.authorUserId,
+                        })
+                        .from(issueComments)
+                        .where(
+                          and(
+                            eq(issueComments.companyId, publication.companyId),
+                            eq(issueComments.id, publication.commentId),
+                          ),
+                        )
+                        .limit(1)
+                        .then((rows) => rows[0] ?? null)
+                    : null;
+                const outboundActorKind = isControlPublication
+                  ? "system"
+                  : authoredComment?.authorType === "user"
+                    ? "linked_user"
+                    : authoredComment?.authorType === "system"
+                      ? "system"
+                      : "agent";
+                const outboundActorUserId =
+                  authoredComment?.authorType === "user"
+                    ? authoredComment.authorUserId
+                    : authorizationClaim.endpoint.sponsorUserId;
                 emitChatChannelMessageAfterCommit({
                   endpoint: authorizationClaim.endpoint,
                   direction: "outbound",
@@ -1040,8 +1071,8 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                   }),
                   conversationId: publication.conversationId,
                   issueId: publication.issueId,
-                  actorKind: publication.idempotencyKey.startsWith("control:") ? "system" : "agent",
-                  actorUserId: authorizationClaim.endpoint.sponsorUserId,
+                  actorKind: outboundActorKind,
+                  actorUserId: outboundActorUserId,
                   hasAttachments: Boolean(payload.attachmentIds && payload.attachmentIds.length > 0),
                   isTest: authorizationClaim.endpoint.status === "verifying",
                   isEdit: Boolean(replaceProviderMessageId),

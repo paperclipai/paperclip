@@ -1120,7 +1120,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
           eq(chatConversations.endpointId, endpoint.id),
         ),
       );
-    await tx
+    const [newlyPublished] = await tx
       .update(chatPublications)
       .set({
         providerMessageId: message.message_id,
@@ -1128,7 +1128,26 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         publishedAt: new Date(),
         redactedError: null,
       })
-      .where(eq(chatPublications.id, publicationId));
+      .where(
+        and(
+          eq(chatPublications.id, publicationId),
+          ne(chatPublications.state, "published"),
+        ),
+      )
+      .returning({ id: chatPublications.id });
+    if (newlyPublished) {
+      emitChatChannelMessageAfterCommit({
+        endpoint,
+        direction: "outbound",
+        messageKind: "email",
+        conversationId: send.publication.conversationId,
+        issueId: send.publication.issueId,
+        actorKind: "agent",
+        actorUserId: endpoint.sponsorUserId,
+        hasAttachments: (message.attachments?.length ?? 0) > 0,
+        isDm: true,
+      });
+    }
     if (send.send.outcome !== "delivered")
       await tx
         .update(emailSends)
@@ -1885,7 +1904,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
             lastActivityAt: new Date(),
           })
           .where(eq(chatConversations.id, pub.conversationId));
-        await tx
+        const [newlyPublished] = await tx
           .update(chatPublications)
           .set({
             state: "published",
@@ -1894,7 +1913,13 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
             redactedError: null,
             nextAttemptAt: null,
           })
-          .where(eq(chatPublications.id, pub.id));
+          .where(
+            and(
+              eq(chatPublications.id, pub.id),
+              ne(chatPublications.state, "published"),
+            ),
+          )
+          .returning({ id: chatPublications.id });
         await tx
           .update(emailSends)
           .set({ outcome: "sent" })
@@ -1904,21 +1929,23 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
               inArray(emailSends.outcome, ["queued", "uncertain"]),
             ),
           );
-        emitChatChannelMessageAfterCommit({
-          endpoint,
-          direction: "outbound",
-          messageKind: "email",
-          conversationId: pub.conversationId,
-          issueId: pub.issueId,
-          actorKind: send.actor?.agentId
-            ? "agent"
-            : send.actor?.userId
-              ? "linked_user"
-              : "system",
-          actorUserId: send.actor?.userId ?? endpoint.sponsorUserId,
-          hasAttachments: attachments.length > 0,
-          isDm: true,
-        });
+        if (newlyPublished) {
+          emitChatChannelMessageAfterCommit({
+            endpoint,
+            direction: "outbound",
+            messageKind: "email",
+            conversationId: pub.conversationId,
+            issueId: pub.issueId,
+            actorKind: send.actor?.agentId
+              ? "agent"
+              : send.actor?.userId
+                ? "linked_user"
+                : "system",
+            actorUserId: send.actor?.userId ?? endpoint.sponsorUserId,
+            hasAttachments: attachments.length > 0,
+            isDm: true,
+          });
+        }
       });
       await admit(endpoint, {
         event_type: "message.sent",
@@ -2433,8 +2460,10 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     await actor.managementContext?.reauthorize();
     const endpoint = await getEndpoint(id);
     const result = await withLease(endpoint, async () => {
+      const latestEndpoint = await getEndpoint(id);
+      const previousStatus = latestEndpoint.status;
       const config = await getConfig(id);
-      if (endpoint.status === "archived")
+      if (previousStatus === "archived")
         throw conflict("This inbox is disconnected");
       if (action === "resume") {
         if (!config.activationAt)
@@ -2498,15 +2527,16 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       }
       await db.transaction(async (tx) => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.email);
+        const nextStatus =
+          action === "resume"
+            ? "active"
+            : action === "pause"
+              ? "paused"
+              : "archived";
         await tx
           .update(chatEndpoints)
           .set({
-            status:
-              action === "resume"
-                ? "active"
-                : action === "pause"
-                  ? "paused"
-                  : "archived",
+            status: nextStatus,
             lastError: cleanupError,
             archivedAt: action === "remove" ? new Date() : null,
             updatedAt: new Date(),
@@ -2520,20 +2550,22 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
             status: action === "resume" ? "active" : "disabled",
           })
           .where(eq(toolConnections.id, endpoint.connectionId));
-        if (action === "resume") {
-          emitChatChannelConnectedAfterCommit({
-            endpoint,
-            transition: "resumed",
-            setupMethod: config.receiveMode,
-            actorUserId: actor.userId,
-          });
-        } else {
-          emitChatChannelDisconnectedAfterCommit({
-            endpoint,
-            reason: action === "pause" ? "paused" : "removed",
-            previousStatus: endpoint.status,
-            actorUserId: actor.userId,
-          });
+        if (previousStatus !== nextStatus) {
+          if (action === "resume") {
+            emitChatChannelConnectedAfterCommit({
+              endpoint: latestEndpoint,
+              transition: "resumed",
+              setupMethod: config.receiveMode,
+              actorUserId: actor.userId,
+            });
+          } else {
+            emitChatChannelDisconnectedAfterCommit({
+              endpoint: latestEndpoint,
+              reason: action === "pause" ? "paused" : "removed",
+              previousStatus,
+              actorUserId: actor.userId,
+            });
+          }
         }
       });
       sockets.get(id)?.socket.close();

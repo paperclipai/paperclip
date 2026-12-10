@@ -12,6 +12,7 @@ import {
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import { projectSafeChatPublicationText } from "./chat-publication-projection.js";
 import { githubReviewCheckService } from "./chat-github-checks.js";
+import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
 import { githubReviewSummary } from "./chat-channels/github/review-heading.js";
 import { githubPublicationRetry, GITHUB_INLINE_RETRY_WINDOW_MS, GITHUB_INLINE_MAX_ATTEMPTS } from "./chat-channels/github/retry.js";
 import { createHash } from "node:crypto";
@@ -1480,6 +1481,18 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
                 updatedAt: new Date(),
               })
               .where(eq(chatActions.id, action.id));
+            emitChatChannelMessageAfterCommit({
+              endpoint: source.endpoint,
+              direction: "outbound",
+              messageKind: operation === "update_comment" ? "progress" : "reply",
+              conversationId: source.conversation.id,
+              issueId: source.issue.id,
+              actorKind: "agent",
+              actorUserId: source.endpoint.sponsorUserId,
+              isDm: false,
+              isTest: source.endpoint.status === "verifying",
+              isEdit: operation === "update_comment",
+            });
             // A confirmed tool reply completes the acknowledgement even while
             // the model continues its turn. Commit cleanup in the same outbox
             // transaction; a restart or failed removal is retried independently.

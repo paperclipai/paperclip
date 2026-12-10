@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { afterTransactionCommit } from "@paperclipai/db";
 import type {
   ChatDeploymentMode,
@@ -8,7 +7,7 @@ import type {
   SafeChatPublicationPayload,
 } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
-import { trackCloudPostHogEvent } from "../../telemetry.js";
+import { getTelemetryClient, trackCloudPostHogEvent } from "../../telemetry.js";
 import { resolveTelemetryPerson } from "../../telemetry-company-scope.js";
 import { chatConnectionTransport } from "./provider-catalog.js";
 
@@ -23,8 +22,9 @@ import { chatConnectionTransport } from "./provider-catalog.js";
  *
  * Privacy contract: NEVER emit message bodies, subjects, channel/thread names,
  * email addresses, handles, tokens, or raw external user IDs. Only internal
- * IDs, provider/transport enums, counts/booleans, and salted SHA-256 hashes of
- * external sender IDs leave the process.
+ * IDs, provider/transport enums, counts/booleans, and per-install secret-salted
+ * digests of external sender IDs (via `TelemetryClient.hashPrivateRef`) leave
+ * the process.
  */
 export const CHAT_CHANNEL_CONNECTED_EVENT = "chat_channel.connected";
 export const CHAT_CHANNEL_DISCONNECTED_EVENT = "chat_channel.disconnected";
@@ -92,8 +92,11 @@ export function resolveChatChannelSetupMethod(
 
 /**
  * Produces a stable, non-reversible 16-hex-char pseudonym for an external chat
- * sender scoped to `(companyId, provider)` so dashboards can count distinct
- * external chat users without logging raw external IDs, handles, or emails.
+ * sender scoped to `(companyId, provider)` and keyed with the per-install
+ * secret telemetry salt (`TelemetryClient.hashPrivateRef`). Returns `undefined`
+ * when no telemetry client/salt is initialized so an unkeyed, dictionary-
+ * reversible hash of guessable identities (such as email addresses) never
+ * leaves the process.
  */
 export function hashExternalChatUserId(input: {
   companyId: string;
@@ -102,14 +105,11 @@ export function hashExternalChatUserId(input: {
 }): string | undefined {
   const normalized = input.externalId?.trim();
   if (!normalized) return undefined;
-  return createHash("sha256")
-    .update(input.companyId)
-    .update("\0")
-    .update(input.provider)
-    .update("\0")
-    .update(normalized)
-    .digest("hex")
-    .slice(0, 16);
+  const client = getTelemetryClient();
+  if (!client) return undefined;
+  return client.hashPrivateRef(
+    `${input.companyId}\0${input.provider}\0${normalized}`,
+  );
 }
 
 /**

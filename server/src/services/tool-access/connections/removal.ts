@@ -205,14 +205,19 @@ async function removeConnection(
     return chatCredentialMutationLease(db)(endpoint, async lease => {
       await db.transaction(async tx => {
         await lease.assertOwned(tx);
+        const [currentEndpoint] = await tx
+          .select({ status: chatEndpoints.status })
+          .from(chatEndpoints)
+          .where(eq(chatEndpoints.id, endpoint.id))
+          .for("update");
         await tx.update(chatEndpoints).set({ status: "archived", updatedAt: new Date() }).where(eq(chatEndpoints.id, endpoint.id));
         await tx.update(toolConnections).set({ status: "archived", enabled: false, updatedAt: new Date() }).where(eq(toolConnections.id, connection.id));
         await stageSlackCloudEnrollmentIntent(tx as unknown as Db, endpoint.id, connectionActorUserId(actor));
-        if (endpoint.status !== "archived") {
+        if (currentEndpoint && currentEndpoint.status !== "archived") {
           emitChatChannelDisconnectedAfterCommit({
             endpoint,
             reason: "removed",
-            previousStatus: endpoint.status,
+            previousStatus: currentEndpoint.status,
             actorUserId: connectionActorUserId(actor),
           });
         }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatProvider } from "@paperclipai/shared";
 
@@ -11,9 +12,19 @@ const cloudEvents = vi.hoisted(
 );
 
 const shouldThrow = vi.hoisted(() => ({ value: false }));
+const telemetryClientSalt = vi.hoisted(() => ({ value: "test-install-secret-salt" as string | null }));
 
 vi.mock("../telemetry.js", () => ({
-  getTelemetryClient: () => null,
+  getTelemetryClient: () =>
+    telemetryClientSalt.value
+      ? {
+          hashPrivateRef: (value: string) =>
+            createHash("sha256")
+              .update(telemetryClientSalt.value! + value)
+              .digest("hex")
+              .slice(0, 16),
+        }
+      : null,
   trackCloudPostHogEvent: (
     event: string,
     properties?: Record<string, unknown>,
@@ -60,6 +71,7 @@ describe("chat channel PostHog telemetry", () => {
   beforeEach(() => {
     cloudEvents.length = 0;
     shouldThrow.value = false;
+    telemetryClientSalt.value = "test-install-secret-salt";
   });
 
   describe("chat_channel.connected", () => {
@@ -83,7 +95,7 @@ describe("chat channel PostHog telemetry", () => {
             provider: "github",
             setup: {
               step: "complete",
-              github: { cloudRegistrationId: "reg-1" },
+              github: { stage: "test", cloudRegistrationId: "reg-1" },
             },
           }),
           expectedTransport: "chat_sdk",
@@ -318,7 +330,8 @@ describe("chat channel PostHog telemetry", () => {
     });
 
     it("emits outbound messages for GitHub and generic future providers", () => {
-      for (const provider of ["github", "whatsapp" as ChatProvider]) {
+      const providers: ChatProvider[] = ["github", "whatsapp" as ChatProvider];
+      for (const provider of providers) {
         cloudEvents.length = 0;
         emitChatChannelMessageAfterCommit({
           endpoint: makeEndpoint({ provider }),
@@ -384,6 +397,23 @@ describe("chat channel PostHog telemetry", () => {
           companyId: "company-1",
           provider: "slack",
           externalId: "   ",
+        }),
+      ).toBeUndefined();
+
+      // Must NOT match an unkeyed SHA-256 over public event fields
+      const unkeyed = createHash("sha256")
+        .update("company-1\0slack\0U123")
+        .digest("hex")
+        .slice(0, 16);
+      expect(h1).not.toBe(unkeyed);
+
+      // Must omit hash entirely when no telemetry client / install salt is available
+      telemetryClientSalt.value = null;
+      expect(
+        hashExternalChatUserId({
+          companyId: "company-1",
+          provider: "agentmail",
+          externalId: "alice@example.com",
         }),
       ).toBeUndefined();
     });
