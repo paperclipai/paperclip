@@ -90,22 +90,26 @@ describe("dashboard recent tasks from the task index", () => {
   const row = (id: string, updatedAt: string): CompactIssue =>
     ({ id, identifier: id.toUpperCase(), title: id, status: "blocked", updatedAt, assigneeAgentId: "agent-1" }) as unknown as CompactIssue;
 
-  it("keeps the ten most recently updated tasks, newest first", () => {
+  // RAM-3348: the server's `sortField: "updated"` page is already ordered by
+  // canonical last activity (not the raw `updatedAt` column — see
+  // `issue-updated-candidates.ts`), so this must trust that order instead of
+  // re-deriving a different one from `updatedAt`. Re-deriving caused a task
+  // the server's bounded page had already excluded to never resurface, even
+  // though by raw `updatedAt` it looked "recent" — see the contract test
+  // guarding this call site in `task-list-bounds.contract.test.ts`.
+  it("takes the first ten rows of the server's already-ordered page, unchanged", () => {
     const rows = Array.from({ length: 14 }, (_, index) => row(`t${index}`, new Date(Date.UTC(2026, 10, 1 + index)).toISOString()));
-    expect(recentTaskIndexRows(rows.reverse()).map(issue => issue.id)).toEqual(
-      ["t13", "t12", "t11", "t10", "t9", "t8", "t7", "t6", "t5", "t4"]);
+    // Deliberately NOT sorted by updatedAt: row order here stands in for the
+    // server's canonical-activity order, which does not always agree with it.
+    const serverOrder = [rows[5]!, rows[0]!, rows[9]!, ...rows.slice(10), ...rows.slice(1, 5), ...rows.slice(6, 9)];
+    expect(recentTaskIndexRows(serverOrder).map(issue => issue.id)).toEqual(
+      serverOrder.slice(0, 10).map(issue => issue.id));
   });
 
-  it("reads each task's update time once, in one pass over a large company", () => {
-    let reads = 0;
-    const rows = Array.from({ length: 5_000 }, (_, index) => {
-      const at = new Date(Date.UTC(2026, 0, 1) + ((index * 7919) % 5_000) * 60_000).toISOString();
-      return Object.defineProperty({ id: `t${index}` }, "updatedAt", { get: () => { reads += 1; return at; } }) as unknown as CompactIssue;
-    });
-    const recent = recentTaskIndexRows(rows);
-    expect(reads).toBe(5_000);
-    const sorted = [...rows].sort((a, b) => Date.parse(String(b.updatedAt)) - Date.parse(String(a.updatedAt))).slice(0, 10);
-    expect(recent.map(issue => issue.id)).toEqual(sorted.map(issue => issue.id));
+  it("never returns more than the display limit even when the fetched page is larger", () => {
+    const rows = Array.from({ length: 20 }, (_, index) => row(`t${index}`, new Date(Date.UTC(2026, 10, 1 + index)).toISOString()));
+    expect(recentTaskIndexRows(rows)).toHaveLength(10);
+    expect(recentTaskIndexRows(rows).map(issue => issue.id)).toEqual(rows.slice(0, 10).map(issue => issue.id));
   });
 
   it("takes the status glyph fields from the task summary and the rest from the index row", () => {

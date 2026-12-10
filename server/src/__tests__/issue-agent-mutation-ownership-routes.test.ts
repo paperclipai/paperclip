@@ -887,6 +887,42 @@ describe("agent issue mutation checkout ownership", () => {
     expect(mockIssueService.list).not.toHaveBeenCalled();
   });
 
+  // RAM-3348 Greptile finding 2: these two routes return company-wide issue
+  // counts/activity, so a task-scoped key must be rejected the same way the
+  // company-wide list and count routes already are — otherwise it could
+  // read outside its own task's scope.
+  it("denies the issue activity route for task bridge keys", async () => {
+    const app = await createApp(peerActor({
+      keyId: "99999999-9999-4999-8999-999999999999",
+      keyScope: {
+        kind: "task_bridge",
+        parentIssueId: issueId,
+      },
+    }));
+
+    const res = await request(app).get(`/api/companies/${companyId}/issues/activity`);
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("Task bridge keys cannot use company-wide issue activity APIs");
+  });
+
+  it("denies the assigned-open-count route for task bridge keys", async () => {
+    const app = await createApp(peerActor({
+      keyId: "99999999-9999-4999-8999-999999999999",
+      keyScope: {
+        kind: "task_bridge",
+        parentIssueId: issueId,
+      },
+    }));
+
+    const res = await request(app)
+      .get(`/api/companies/${companyId}/issues/assigned-open-count`)
+      .query({ assigneeUserId: "user-1" });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("Task bridge keys cannot use company-wide issue count APIs");
+  });
+
   it("uses the company-scope fast path on the issue list route", async () => {
     mockAccessService.decide.mockImplementation(async (input: { action: string }) => {
       if (input.action === "company_scope:read") {

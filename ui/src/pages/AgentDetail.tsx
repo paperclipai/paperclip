@@ -551,10 +551,12 @@ export function AgentDetail() {
     enabled: Boolean(resolvedCompanyId && needsOverviewData),
   });
 
-  const assignedIssues = useMemo(
-    () => [...(allIssues ?? [])].sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()),
-    [allIssues],
-  );
+  // RAM-3348: `allIssues` is already fetched with `sortField: "updated"`,
+  // which the server orders by canonical last activity, not the raw
+  // `updatedAt` column. Re-sorting by `updatedAt` here could reorder entries
+  // the server's bounded page already chose by a different criterion, and
+  // can never recover one the page excluded — trust the server's order.
+  const assignedIssues = allIssues ?? [];
   const reportsToAgent = (allAgents ?? []).find((a) => a.id === agent?.reportsTo);
   const [historyOpen, setHistoryOpen] = useState(false);
   const headerUpdate = useMutation({

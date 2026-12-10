@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, issues } from "@paperclipai/db";
 import {
@@ -6,6 +7,9 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { issueActivityService } from "../services/issue-activity.js";
+
+/** Stands in for `issueReadSqlCondition(db, actor)` in tests below. */
+const READ_ALL = sql<boolean>`true`;
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -69,7 +73,7 @@ describeEmbeddedPostgres("issue activity service", () => {
       })),
     );
 
-    const activity = await issueActivityService(db).last14Days(companyId);
+    const activity = await issueActivityService(db).last14Days(companyId, { readCondition: READ_ALL });
     const bucket = activity.find((row) => row.date === utcDateKey(today) && row.status === "todo" && row.priority === "high");
     expect(bucket?.count).toBe(150);
   });
@@ -85,7 +89,7 @@ describeEmbeddedPostgres("issue activity service", () => {
       { id: randomUUID(), companyId, title: "C", status: "done", priority: "low", createdAt: today },
     ]);
 
-    const activity = await issueActivityService(db).last14Days(companyId);
+    const activity = await issueActivityService(db).last14Days(companyId, { readCondition: READ_ALL });
     const dateKey = utcDateKey(today);
     expect(activity.find((r) => r.date === dateKey && r.status === "todo" && r.priority === "high")?.count).toBe(2);
     expect(activity.find((r) => r.date === dateKey && r.status === "done" && r.priority === "low")?.count).toBe(1);
@@ -100,8 +104,29 @@ describeEmbeddedPostgres("issue activity service", () => {
       id: randomUUID(), companyId, title: "Old", status: "todo", priority: "high", createdAt: outsideWindow,
     });
 
-    const activity = await issueActivityService(db).last14Days(companyId);
+    const activity = await issueActivityService(db).last14Days(companyId, { readCondition: READ_ALL });
     expect(activity.find((r) => r.date === utcDateKey(outsideWindow))).toBeUndefined();
+  });
+
+  // RAM-3348 Greptile finding 1: without a read condition, this aggregate
+  // leaked the creation dates, statuses, priorities, and counts of private
+  // tasks the caller cannot open. `readCondition` is required precisely so
+  // that can't regress — this proves a restrictive condition actually
+  // excludes the issues it's meant to.
+  it("excludes issues the caller's read condition does not permit", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Private Co", issuePrefix: "PRV" });
+    const today = utcDay(0);
+
+    await db.insert(issues).values([
+      { id: randomUUID(), companyId, title: "Readable", status: "todo", priority: "high", createdAt: today },
+      { id: randomUUID(), companyId, title: "Private", status: "todo", priority: "high", createdAt: today },
+    ]);
+
+    const restrictedToReadable = sql<boolean>`${issues.title} = 'Readable'`;
+    const activity = await issueActivityService(db).last14Days(companyId, { readCondition: restrictedToReadable });
+    const dateKey = utcDateKey(today);
+    expect(activity.find((r) => r.date === dateKey && r.status === "todo" && r.priority === "high")?.count).toBe(1);
   });
 
   it("scopes to one participant agent without undercounting the other agent's issues", async () => {
@@ -121,11 +146,11 @@ describeEmbeddedPostgres("issue activity service", () => {
       { id: randomUUID(), companyId, title: "B's task", status: "todo", priority: "medium", createdAt: today, assigneeAgentId: agentB },
     ]);
 
-    const scopedToA = await issueActivityService(db).last14Days(companyId, { participantAgentId: agentA });
+    const scopedToA = await issueActivityService(db).last14Days(companyId, { participantAgentId: agentA, readCondition: READ_ALL });
     const dateKey = utcDateKey(today);
     expect(scopedToA.find((r) => r.date === dateKey && r.status === "todo" && r.priority === "medium")?.count).toBe(2);
 
-    const scopedToB = await issueActivityService(db).last14Days(companyId, { participantAgentId: agentB });
+    const scopedToB = await issueActivityService(db).last14Days(companyId, { participantAgentId: agentB, readCondition: READ_ALL });
     expect(scopedToB.find((r) => r.date === dateKey && r.status === "todo" && r.priority === "medium")?.count).toBe(1);
   });
 
@@ -142,7 +167,7 @@ describeEmbeddedPostgres("issue activity service", () => {
       { id: randomUUID(), companyId: otherCompanyId, title: "Theirs", status: "todo", priority: "medium", createdAt: today },
     ]);
 
-    const activity = await issueActivityService(db).last14Days(companyId);
+    const activity = await issueActivityService(db).last14Days(companyId, { readCondition: READ_ALL });
     const dateKey = utcDateKey(today);
     expect(activity.find((r) => r.date === dateKey && r.status === "todo" && r.priority === "medium")?.count).toBe(1);
   });

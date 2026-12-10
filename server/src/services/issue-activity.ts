@@ -1,4 +1,4 @@
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { issues } from "@paperclipai/db";
 import type { IssueActivityDay } from "@paperclipai/shared";
@@ -19,7 +19,13 @@ export function issueActivityService(db: Db) {
   return {
     last14Days: async (
       companyId: string,
-      filters: { participantAgentId?: string } = {},
+      /**
+       * `readCondition` is required, not optional: without it this aggregate
+       * leaks the creation dates, statuses, priorities, and counts of
+       * private tasks the caller cannot open (RAM-3348). Callers must pass
+       * `issueReadSqlCondition(db, actor)`.
+       */
+      filters: { participantAgentId?: string; readCondition: SQL<boolean> },
     ): Promise<IssueActivityDay[]> => {
       const windowStart = new Date();
       windowStart.setUTCDate(windowStart.getUTCDate() - (ISSUE_ACTIVITY_WINDOW_DAYS - 1));
@@ -38,6 +44,7 @@ export function issueActivityService(db: Db) {
         FROM ${issues}
         WHERE ${issues.companyId} = ${companyId}
           AND ${executionIssueCondition()}
+          AND ${filters.readCondition}
           AND ${issues.createdAt} >= ${windowStart.toISOString()}::timestamptz
           ${participantCondition}
         GROUP BY date, status, priority

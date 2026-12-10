@@ -11654,9 +11654,9 @@ registerCurrentRoute({
   method: "get",
   path: "/api/companies/{companyId}/issues/assigned-open-count",
   tags: ["companies"],
-  summary: "Count a user's open assigned tasks by status",
-  description: "The true total, not capped by a list page size — for dialogs (e.g. member removal) that must not understate how many tasks an action affects.",
-  query: z.object({ assigneeUserId: z.string().uuid(), status: z.string() }),
+  summary: "Count a user's open (non-done, non-cancelled) assigned tasks",
+  description: "The true total, not capped by a list page size — matches archiveMember's own reassignment condition exactly, for dialogs (e.g. member removal) that must not understate how many tasks an action affects.",
+  query: z.object({ assigneeUserId: z.string().uuid() }),
 });
 
 registerCurrentRoute({

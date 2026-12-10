@@ -46,17 +46,17 @@ const DASHBOARD_RECENT_TASK_LIMIT = 10;
 // bounded page ordered by the server replaces the unbounded company list.
 const DASHBOARD_RECENT_INDEX_LIMIT = 20;
 
+// RAM-3348: this used to re-sort the fetched page by `updatedAt`, but the
+// server's `sortField: "updated"` orders by canonical last activity (the
+// latest of updatedAt, a comment, or an activity-log entry), not the raw
+// `updatedAt` column — see `issue-updated-candidates.ts`. Re-deriving a
+// different order from a field the page wasn't fetched by can't recover a
+// task the server's page already excluded, and `CompactIssue` doesn't carry
+// the canonical timestamp needed to reproduce the server's exact order.
+// Preserving the server's order (and simply taking the first page) is the
+// only way the fetched page and the displayed list agree.
 export function recentTaskIndexRows(issues: readonly CompactIssue[]): CompactIssue[] {
-  const recent: Array<{ issue: CompactIssue; at: number }> = [];
-  for (const issue of issues) {
-    const at = new Date(issue.updatedAt).getTime();
-    if (recent.length === DASHBOARD_RECENT_TASK_LIMIT && at <= recent[recent.length - 1]!.at) continue;
-    let index = recent.length;
-    while (index > 0 && recent[index - 1]!.at < at) index -= 1;
-    recent.splice(index, 0, { issue, at });
-    if (recent.length > DASHBOARD_RECENT_TASK_LIMIT) recent.pop();
-  }
-  return recent.map(entry => entry.issue);
+  return issues.slice(0, DASHBOARD_RECENT_TASK_LIMIT);
 }
 
 export function withTaskSummaries(rows: readonly CompactIssue[], summaries: readonly IssueSummary[] | undefined): Issue[] {

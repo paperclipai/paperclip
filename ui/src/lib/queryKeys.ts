@@ -416,8 +416,8 @@ export const queryKeys = {
     /** 14-day issue-creation activity for the dashboard/agent charts (RAM-3348). */
     creationActivity: (companyId: string, participantAgentId?: string) =>
       ["issues", companyId, "creation-activity", participantAgentId ?? "__company__"] as const,
-    assignedOpenCount: (companyId: string, assigneeUserId: string, status: string) =>
-      ["issues", companyId, "assigned-open-count", assigneeUserId, status] as const,
+    assignedOpenCount: (companyId: string, assigneeUserId: string) =>
+      ["issues", companyId, "assigned-open-count", assigneeUserId] as const,
     listByExecutionWorkspace: (
       companyId: string,
       executionWorkspaceId: string,

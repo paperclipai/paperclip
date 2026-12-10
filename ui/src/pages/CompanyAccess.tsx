@@ -207,11 +207,10 @@ export function CompanyAccess() {
   // and `archiveMember` reassigns every open assigned task, not just the
   // preview page — the dialog must show the true total, not the page size.
   const assignedIssuesCountQuery = useQuery({
-    queryKey: queryKeys.issues.assignedOpenCount(selectedCompanyId ?? "", removingMember?.principalId ?? "", reassignmentIssueStatuses),
+    queryKey: queryKeys.issues.assignedOpenCount(selectedCompanyId ?? "", removingMember?.principalId ?? ""),
     queryFn: () =>
       issuesApi.assignedOpenCount(selectedCompanyId!, {
         assigneeUserId: removingMember!.principalId,
-        status: reassignmentIssueStatuses,
       }),
     enabled: !!selectedCompanyId && !!removingMember,
   });

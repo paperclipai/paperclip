@@ -463,8 +463,13 @@ export function AgentDetail() {
     staleTime: 5_000,
   });
 
-  const assignedIssues = (allIssues ?? [])
-    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+  // RAM-3348: `allIssues` is already fetched with `sortField: "updated"`,
+  // which the server orders by canonical last activity, not the raw
+  // `updatedAt` column (see `issue-updated-candidates.ts`). Re-sorting here
+  // by `updatedAt` could reorder entries the server's bounded page already
+  // chose by a different criterion, and can never recover one the page
+  // excluded — trust the server's order instead of re-deriving a different one.
+  const assignedIssues = allIssues ?? [];
   const reportsToAgent = (allAgents ?? []).find((a) => a.id === agent?.reportsTo);
   const directReports = (allAgents ?? []).filter((a) => a.reportsTo === agent?.id && a.status !== "terminated");
   const agentBudgetSummary = useMemo(() => {

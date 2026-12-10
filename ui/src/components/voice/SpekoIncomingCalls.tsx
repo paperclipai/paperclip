@@ -31,6 +31,13 @@ export function SpekoIncomingCallCard({call, tasks = [], busy, error, taskSearch
   const heading = useRef<HTMLHeadingElement>(null);
   const pending = ["guest_intake", "awaiting_approval", "approving"].includes(call.state);
   useEffect(() => { if (!pending) heading.current?.focus(); }, [pending]);
+  // RAM-3348: `tasks` can shrink (a search result page no longer containing
+  // the selected task) without the select firing onChange. Without this, the
+  // dropdown visibly falls back to the default option while `issueId` still
+  // holds the stale, now-invisible selection, and approval would submit it.
+  useEffect(() => {
+    if (issueId && !tasks.some(task => task.id === issueId)) setIssueId("");
+  }, [issueId, tasks]);
   if (call.state === "guest_intake") return <section className="max-w-xl space-y-3 rounded-md border border-border p-3" aria-label="Incoming conversation">
     <h3 className="text-sm font-semibold">Incoming conversation</h3>
     {call.intakeIssueId && <Link className="text-sm text-primary underline" to={`/issues/${call.intakeIssueId}`}>Open conversation task</Link>}
