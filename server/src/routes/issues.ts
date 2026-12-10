@@ -3845,7 +3845,10 @@ export function issueRoutes(
   const executionWorkspacesSvc = executionWorkspaceServiceDirect(db, { pluginWorkerManager: opts.pluginWorkerManager });
   const workProductsSvc = workProductService(db);
   const activitySvc = activityService(db);
-  const issueRunPresence = issueRunPresenceService(db, { heartbeat, getAgentById: (id) => agentsSvc.getById(id) });
+  const issueRunPresence = issueRunPresenceService(db, {
+    heartbeat,
+    getAgentIdentityById: (id) => agentsSvc.getIdentityById(id),
+  });
   const documentsSvc = documentService(db);
   const artifactReviewDocumentsSvc = artifactReviewDocumentService(db, storage);
   const companySkillsSvc = companySkillService(db);

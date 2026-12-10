@@ -6902,6 +6902,21 @@ export function issueService(db: Db) {
     return enriched;
   }
 
+  async function enrichIssueComments(rows: Array<typeof issueComments.$inferSelect>) {
+    if (rows.length === 0) return [];
+    const [{ censorUsernameInLogs }, projectedComments] = await Promise.all([
+      instanceSettings.getGeneral(),
+      projectHistoricalRunComments(rows),
+    ]);
+    const attributedComments =
+      await enrichCommentsWithDerivedAgentAttribution(projectedComments);
+    const enrichedComments =
+      await enrichCommentsWithFastResponseSource(attributedComments);
+    return enrichedComments.map((comment) =>
+      redactIssueComment(comment, censorUsernameInLogs),
+    );
+  }
+
   async function projectHistoricalRunComments<
     T extends { body: string; createdByRunId: string | null },
   >(comments: T[]): Promise<T[]> {
@@ -13588,17 +13603,7 @@ export function issueService(db: Db) {
         );
 
       const comments = limit ? await query.limit(limit) : await query;
-      const [{ censorUsernameInLogs }, projectedComments] = await Promise.all([
-        instanceSettings.getGeneral(),
-        projectHistoricalRunComments(comments),
-      ]);
-      const attributedComments =
-        await enrichCommentsWithDerivedAgentAttribution(projectedComments);
-      const enrichedComments =
-        await enrichCommentsWithFastResponseSource(attributedComments);
-      return enrichedComments.map((comment) =>
-        redactIssueComment(comment, censorUsernameInLogs),
-      );
+      return enrichIssueComments(comments);
     },
 
     /**
@@ -13612,21 +13617,6 @@ export function issueService(db: Db) {
       description?: string | null;
       conversationAgentId?: string | null;
     }) => {
-      const enrichOnce = async (rows: Array<typeof issueComments.$inferSelect>) => {
-        if (rows.length === 0) return [];
-        const [{ censorUsernameInLogs }, projectedComments] = await Promise.all([
-          instanceSettings.getGeneral(),
-          projectHistoricalRunComments(rows),
-        ]);
-        const attributedComments =
-          await enrichCommentsWithDerivedAgentAttribution(projectedComments);
-        const enrichedComments =
-          await enrichCommentsWithFastResponseSource(attributedComments);
-        return enrichedComments.map((comment) =>
-          redactIssueComment(comment, censorUsernameInLogs),
-        );
-      };
-
       const baseCondition = and(
         eq(issueComments.issueId, issue.id),
         eq(issueComments.companyId, issue.companyId),
@@ -13638,7 +13628,7 @@ export function issueService(db: Db) {
           .where(baseCondition)
           .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
           .limit(21);
-        const comments = await enrichOnce(recent.slice(0, 20));
+        const comments = await enrichIssueComments(recent.slice(0, 20));
         return {
           conversation: true as const,
           comments,
@@ -13682,7 +13672,7 @@ export function issueService(db: Db) {
           [...firstInstruction, ...human, ...recent.slice(0, 4)].map((comment) => [comment.id, comment]),
         ).values(),
       ];
-      const comments = await enrichOnce(dedupedRaw);
+      const comments = await enrichIssueComments(dedupedRaw);
       const included = new Set(comments.map((comment) => comment.id));
       return {
         conversation: false as const,

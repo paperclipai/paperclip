@@ -11,12 +11,22 @@ import {
 } from "./live-run-projection-columns.js";
 import type { IssueLiveRunsReadTiming } from "./live-runs-timing.js";
 import type { heartbeatService } from "./heartbeat.js";
-import type { agentService } from "./agents.js";
 
 type HeartbeatReads = Pick<
   ReturnType<typeof heartbeatService>,
   "decorateActiveRunStatus" | "buildRunOutputSilence" | "getRunIssueSummary" | "getActiveRunIssueSummaryForAgent"
 > & Partial<Pick<ReturnType<typeof heartbeatService>, "buildRunOutputSilences">>;
+
+type ExecutionProjection =
+  Awaited<ReturnType<typeof executionProjectionsForRuns>> extends Map<string, infer V> ? V : never;
+
+export interface IssueRunPresenceAgentIdentity {
+  id: string;
+  name: string;
+  appearance: ReturnType<typeof resolveAgentAppearance>;
+  avatarUrl: string;
+  adapterType: string;
+}
 
 export interface IssueRunPresenceIssue {
   id: string;
@@ -32,6 +42,14 @@ function asNonEmptyString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function isActiveRunStatus(status: string): boolean {
+  return status === "queued" || status === "running";
+}
+
+function shouldFallbackToAssigneeActiveRun(issue: IssueRunPresenceIssue): boolean {
+  return Boolean(issue.assigneeAgentId && issue.status === "in_progress");
+}
+
 /**
  * The run presence a task shows in its chat: queued/running runs and the active
  * run. Callers own resolving the task and authorizing the read; these builders
@@ -42,10 +60,10 @@ export function issueRunPresenceService(
   db: Db,
   deps: {
     heartbeat: HeartbeatReads;
-    getAgentById: ReturnType<typeof agentService>["getById"];
+    getAgentIdentityById: (id: string) => Promise<IssueRunPresenceAgentIdentity | null>;
   },
 ) {
-  const { heartbeat } = deps;
+  const { heartbeat, getAgentIdentityById } = deps;
 
   async function liveRunsWithProjections(issue: IssueRunPresenceIssue, timing?: IssueLiveRunsReadTiming) {
     const time = <T>(phase: Parameters<IssueLiveRunsReadTiming["time"]>[0], work: () => Promise<T>) =>
@@ -97,10 +115,10 @@ export function issueRunPresenceService(
         runs: [] as Array<ReturnType<typeof heartbeat.decorateActiveRunStatus> & {
           agentAppearance: ReturnType<typeof resolveAgentAppearance>;
           avatarUrl: string;
-          execution: Awaited<ReturnType<typeof executionProjectionsForRuns>> extends Map<string, infer V> ? V | null : never;
+          execution: ExecutionProjection | null;
           outputSilence: Awaited<ReturnType<typeof heartbeat.buildRunOutputSilence>>;
         }>,
-        projections: new Map<string, Awaited<ReturnType<typeof executionProjectionsForRuns>> extends Map<string, infer V> ? V : never>(),
+        projections: new Map<string, ExecutionProjection>(),
       };
     }
 
@@ -149,17 +167,11 @@ export function issueRunPresenceService(
 
   async function activeRun(issue: IssueRunPresenceIssue) {
     let run = issue.executionRunId ? await heartbeat.getRunIssueSummary(issue.executionRunId) : null;
-    if (
-      run &&
-      (
-        (run.status !== "queued" && run.status !== "running") ||
-        run.issueId !== issue.id
-      )
-    ) {
+    if (run && (!isActiveRunStatus(run.status) || run.issueId !== issue.id)) {
       run = null;
     }
 
-    if (!run && issue.assigneeAgentId && issue.status === "in_progress") {
+    if (!run && shouldFallbackToAssigneeActiveRun(issue) && issue.assigneeAgentId) {
       const candidateRun = await heartbeat.getActiveRunIssueSummaryForAgent(issue.assigneeAgentId);
       const candidateIssueId = asNonEmptyString(candidateRun?.issueId);
       if (candidateRun && candidateIssueId === issue.id) {
@@ -168,46 +180,8 @@ export function issueRunPresenceService(
     }
     if (!run) return null;
 
-    // Fetch only the agent identity fields needed for the active-run badge,
-    // avoiding `agentsSvc.getById`'s monthly `cost_events` spend aggregation
-    // when a real Drizzle DB is available. Fall back to `deps.getAgentById`
-    // in unit tests that pass a minimal stub DB.
-    const loadAgent = async (agentId: string) => {
-      if (typeof (db as { select?: unknown })?.select === "function") {
-        const rows = await db
-          .select({
-            id: agentsTable.id,
-            name: agentsTable.name,
-            appearance: agentsTable.appearance,
-            adapterType: agentsTable.adapterType,
-          })
-          .from(agentsTable)
-          .where(eq(agentsTable.id, agentId))
-          .limit(1);
-        const row = rows[0] ?? null;
-        if (!row) return null;
-        const appearance = resolveAgentAppearance(row.appearance, row.id);
-        return {
-          id: row.id,
-          name: row.name,
-          appearance,
-          avatarUrl: agentAvatarUrl(appearance, 512),
-          adapterType: row.adapterType,
-        };
-      }
-      const fallback = await deps.getAgentById(agentId);
-      if (!fallback) return null;
-      return {
-        id: fallback.id,
-        name: fallback.name,
-        appearance: fallback.appearance,
-        avatarUrl: fallback.avatarUrl,
-        adapterType: fallback.adapterType,
-      };
-    };
-
     const [agent, execution, outputSilence] = await Promise.all([
-      loadAgent(run.agentId),
+      getAgentIdentityById(run.agentId),
       executionProjectionForRun(db, issue.companyId, run.id),
       heartbeat.buildRunOutputSilence({ ...run, companyId: issue.companyId }),
     ]);
@@ -243,7 +217,7 @@ export function issueRunPresenceService(
         return { liveRuns: runs, activeRun: fromLive(matched), executionProjections: projections };
       }
     }
-    if (!issue.executionRunId && issue.assigneeAgentId && issue.status === "in_progress") {
+    if (!issue.executionRunId && shouldFallbackToAssigneeActiveRun(issue)) {
       const runningForAssignee = runs.find(
         (run) => run.agentId === issue.assigneeAgentId && run.status === "running",
       );
@@ -255,7 +229,7 @@ export function issueRunPresenceService(
     // `heartbeat_runs.issue_id = issue.id`. Only fall back when the issue has
     // an executionRunId or is in_progress with an assignee (legacy runs where
     // `issue_id` may differ or be unset).
-    if (!issue.executionRunId && !(issue.assigneeAgentId && issue.status === "in_progress")) {
+    if (!issue.executionRunId && !shouldFallbackToAssigneeActiveRun(issue)) {
       return { liveRuns: runs, activeRun: null, executionProjections: projections };
     }
     return {

@@ -310,25 +310,6 @@ import {
 } from "../context/FileViewerContext";
 import { FileViewerSheet } from "../components/FileViewerSheet";
 import { ArtifactFileChip } from "../components/ArtifactFileChip";
-
-const LazyIssuesList = lazy(() =>
-  import("../components/IssuesList").then((m) => ({ default: m.IssuesList })),
-);
-const LazyIssueOutputSection = lazy(() =>
-  import("../components/issue-output/IssueOutputSection").then((m) => ({
-    default: m.IssueOutputSection,
-  })),
-);
-const LazyIssueAttachmentsSection = lazy(() =>
-  import("../components/IssueAttachmentsSection").then((m) => ({
-    default: m.IssueAttachmentsSection,
-  })),
-);
-const LazyIssueWorkspaceCard = lazy(() =>
-  import("../components/IssueWorkspaceCard").then((m) => ({
-    default: m.IssueWorkspaceCard,
-  })),
-);
 import { ScrollToBottom } from "../components/ScrollToBottom";
 import { StatusIcon } from "../components/StatusIcon";
 import { PriorityIcon } from "../components/PriorityIcon";
@@ -462,6 +443,25 @@ import { AgentQueueWaitChip } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf, isWaitingToStart } from "@/lib/agent-queue-wait";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { openSafeUrl } from "@/lib/safe-url";
+
+const LazyIssuesList = lazy(() =>
+  import("../components/IssuesList").then((m) => ({ default: m.IssuesList })),
+);
+const LazyIssueOutputSection = lazy(() =>
+  import("../components/issue-output/IssueOutputSection").then((m) => ({
+    default: m.IssueOutputSection,
+  })),
+);
+const LazyIssueAttachmentsSection = lazy(() =>
+  import("../components/IssueAttachmentsSection").then((m) => ({
+    default: m.IssueAttachmentsSection,
+  })),
+);
+const LazyIssueWorkspaceCard = lazy(() =>
+  import("../components/IssueWorkspaceCard").then((m) => ({
+    default: m.IssueWorkspaceCard,
+  })),
+);
 
 // Stable empty array for React Query `data` defaults. A literal `= []` default
 // creates a new array reference on every render while `data` is undefined

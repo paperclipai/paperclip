@@ -352,4 +352,218 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     expect(primaryIssueLookups).toHaveLength(1);
     expect(primaryIssueLookups[0]).toMatch(/"issues"\."identifier"\s*=/i);
   });
+
+  it("returns exact bounded recent-comment slices for ordinary and conversation tasks", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "RecentWindowOracle");
+    const server = app(f.actor);
+    const [agent] = await ctx.db
+      .insert(agents)
+      .values({ companyId: f.companyId, name: "Oracle Agent", role: "engineer", adapterType: "process" })
+      .returning();
+
+    // Ordinary task with empty description: should return first human instruction,
+    // latest human comment, and 4 newest comments deduplicated, with hasMore = true.
+    const ordinaryId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: ordinaryId,
+      companyId: f.companyId,
+      issueNumber: 901,
+      identifier: "ORA-901",
+      title: "Ordinary oracle",
+      description: null,
+      status: "in_progress",
+      assigneeAgentId: agent!.id,
+      responsibleUserId: f.userId,
+      createdByUserId: f.userId,
+    });
+    const ordinarySpec = [
+      { body: "first-user", user: true },
+      { body: "old-agent-1", user: false },
+      { body: "latest-user", user: true },
+      { body: "old-agent-2", user: false },
+      { body: "recent-4", user: false },
+      { body: "recent-3", user: false },
+      { body: "recent-2", user: false },
+      { body: "recent-1", user: false },
+    ];
+    const ordinaryCommentIds: string[] = [];
+    for (let i = 0; i < ordinarySpec.length; i++) {
+      const id = randomUUID();
+      ordinaryCommentIds.push(id);
+      await ctx.db.insert(issueComments).values({
+        id,
+        companyId: f.companyId,
+        issueId: ordinaryId,
+        authorType: ordinarySpec[i]!.user ? "user" : "agent",
+        authorUserId: ordinarySpec[i]!.user ? f.userId : null,
+        authorAgentId: ordinarySpec[i]!.user ? null : agent!.id,
+        body: ordinarySpec[i]!.body,
+        createdAt: new Date(Date.parse("2026-11-09T10:00:00.000Z") + i * 60_000),
+      });
+    }
+
+    const ordinaryRes = await request(server).get(`/api/issues/${ordinaryId}/recent-comments`).expect(200);
+    expect(ordinaryRes.body.hasMore).toBe(true);
+    expect(ordinaryRes.body.latestCommentId).toBe(ordinaryCommentIds[7]);
+    expect(ordinaryRes.body.comments.map((c: { body: string }) => c.body)).toEqual([
+      "first-user",
+      "latest-user",
+      "recent-1",
+      "recent-2",
+      "recent-3",
+      "recent-4",
+    ]);
+
+    // Conversation task with 22 comments: should return the 20 newest in desc order with hasMore = true.
+    const conversationId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: conversationId,
+      companyId: f.companyId,
+      issueNumber: 902,
+      identifier: "ORA-902",
+      title: "Conversation oracle",
+      description: "Chat",
+      status: "in_progress",
+      assigneeAgentId: agent!.id,
+      conversationAgentId: agent!.id,
+      conversationUserId: f.userId,
+      conversationState: "waiting",
+      responsibleUserId: f.userId,
+      createdByUserId: f.userId,
+    });
+    const convCommentIds: string[] = [];
+    for (let i = 0; i < 22; i++) {
+      const id = randomUUID();
+      convCommentIds.push(id);
+      await ctx.db.insert(issueComments).values({
+        id,
+        companyId: f.companyId,
+        issueId: conversationId,
+        authorType: i % 2 === 0 ? "user" : "agent",
+        authorUserId: i % 2 === 0 ? f.userId : null,
+        authorAgentId: i % 2 === 0 ? null : agent!.id,
+        body: `conv-${i}`,
+        createdAt: new Date(Date.parse("2026-11-09T10:00:00.000Z") + i * 60_000),
+      });
+    }
+
+    const convRes = await request(server).get(`/api/issues/${conversationId}/recent-comments`).expect(200);
+    expect(convRes.body.hasMore).toBe(true);
+    expect(convRes.body.comments).toHaveLength(20);
+    expect(convRes.body.latestCommentId).toBe(convCommentIds[21]);
+    expect(convRes.body.oldestCommentId).toBe(convCommentIds[2]);
+    expect(convRes.body.comments[0].body).toBe("conv-21");
+    expect(convRes.body.comments[19].body).toBe("conv-2");
+  });
+
+  it("includes project.created and company.skill_created sourceIssueId rows in bounded activity UNION ALL", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "ActivityUnion");
+    const task = await seedTask(f.companyId, { userId: f.userId });
+    const projectActivityId = randomUUID();
+    const skillActivityId = randomUUID();
+    await ctx.db.insert(activityLog).values([
+      {
+        id: projectActivityId,
+        companyId: f.companyId,
+        actorType: "user",
+        actorId: f.userId,
+        action: "project.created",
+        entityType: "project",
+        entityId: randomUUID(),
+        details: { sourceIssueId: task.issueId },
+        createdAt: new Date("2099-01-01T00:01:00.000Z"),
+      },
+      {
+        id: skillActivityId,
+        companyId: f.companyId,
+        actorType: "user",
+        actorId: f.userId,
+        action: "company.skill_created",
+        entityType: "company_skill",
+        entityId: randomUUID(),
+        details: { sourceIssueId: task.issueId },
+        createdAt: new Date("2099-01-01T00:02:00.000Z"),
+      },
+    ]);
+
+    const server = app(f.actor);
+    const bounded = await request(server).get(`/api/issues/${task.issueId}/activity`).query({ limit: 10 }).expect(200);
+    const bootstrap = await request(server).get(`/api/issues/${task.issueId}/chat-bootstrap`).expect(200);
+    const boundedIds = bounded.body.map((row: { id: string }) => row.id);
+    expect(boundedIds.slice(0, 2)).toEqual([skillActivityId, projectActivityId]);
+    expect(bootstrap.body.recentActivity.map((row: { id: string }) => row.id)).toEqual(boundedIds);
+  });
+
+  it("matches /active-run on presenceForIssue fallback branches (queued without executionRunId and legacy null issueId)", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "PresenceFallback");
+    const server = app(f.actor);
+
+    // Case A: in_progress issue with executionRunId = null and a queued run for assignee.
+    const [agentA] = await ctx.db
+      .insert(agents)
+      .values({ companyId: f.companyId, name: "Fallback Agent A", role: "engineer", adapterType: "process" })
+      .returning();
+    const issueA = randomUUID();
+    const queuedRunId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: issueA,
+      companyId: f.companyId,
+      issueNumber: 910,
+      identifier: "FBK-910",
+      title: "Queued without executionRunId",
+      description: "Test",
+      status: "in_progress",
+      assigneeAgentId: agentA!.id,
+      executionRunId: null,
+      responsibleUserId: f.userId,
+      createdByUserId: f.userId,
+    });
+    await ctx.db.insert(heartbeatRuns).values({
+      id: queuedRunId,
+      companyId: f.companyId,
+      agentId: agentA!.id,
+      issueId: issueA,
+      status: "queued",
+      runtimeMode: "native",
+      contextSnapshot: { issueId: issueA },
+      createdAt: new Date("2026-11-09T11:55:00.000Z"),
+    });
+    const activeA = await request(server).get(`/api/issues/${issueA}/active-run`).expect(200);
+    const bootstrapA = await request(server).get(`/api/issues/${issueA}/chat-bootstrap`).expect(200);
+    expect(bootstrapA.body.activeRun).toEqual(activeA.body);
+
+    // Case B: in_progress issue with executionRunId pointing to a legacy running run whose issue_id is null.
+    const [agentB] = await ctx.db
+      .insert(agents)
+      .values({ companyId: f.companyId, name: "Fallback Agent B", role: "engineer", adapterType: "process" })
+      .returning();
+    const issueB = randomUUID();
+    const legacyRunId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({
+      id: legacyRunId,
+      companyId: f.companyId,
+      agentId: agentB!.id,
+      issueId: null,
+      status: "running",
+      runtimeMode: "native",
+      contextSnapshot: { issueId: issueB },
+      startedAt: new Date("2026-11-09T11:56:00.000Z"),
+    });
+    await ctx.db.insert(issues).values({
+      id: issueB,
+      companyId: f.companyId,
+      issueNumber: 911,
+      identifier: "FBK-911",
+      title: "Legacy run without issue_id column",
+      description: "Test",
+      status: "in_progress",
+      assigneeAgentId: agentB!.id,
+      executionRunId: legacyRunId,
+      responsibleUserId: f.userId,
+      createdByUserId: f.userId,
+    });
+    const activeB = await request(server).get(`/api/issues/${issueB}/active-run`).expect(200);
+    const bootstrapB = await request(server).get(`/api/issues/${issueB}/chat-bootstrap`).expect(200);
+    expect(bootstrapB.body.activeRun).toEqual(activeB.body);
+  });
 });
