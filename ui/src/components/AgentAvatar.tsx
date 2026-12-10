@@ -5,6 +5,8 @@ import { cn } from "@/lib/utils";
 import { deriveInitials } from "./Identity";
 import { useAvatarInitials } from "./ui/avatar-initials";
 
+const loadedPresetUrls = new Set<string>();
+
 export type AvatarAgent = { id?: string; name?: string; appearance?: AgentAppearance | null; avatarUrl?: string | null };
 export const avatarSizeClasses: Record<AgentAvatarSize, string> = {
   16: "size-4", 20: "size-5", 24: "size-6", 32: "size-8", 40: "size-10", 48: "size-12",
@@ -24,14 +26,17 @@ export interface AgentAvatarProps {
 export function AgentAvatar({ agent, appearance, size = 24, name, label, pose = "rest", view = "front", muted = false, className }: AgentAvatarProps) {
   const identity = resolveAgentAppearance(appearance ?? agent?.appearance, agent?.id);
   const src = agentAvatarUrl(identity, size, 1, pose, muted, "transparent", view);
+  const srcSet = identity.customAvatarAssetId ? undefined : `${src} 1x, ${agentAvatarUrl(identity, size, 2, pose, muted, "transparent", view)} 2x`;
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const initials = useAvatarInitials(deriveInitials(name ?? agent?.name ?? "Agent"));
   return (
     <span data-slot="agent-avatar" className={cn("relative inline-flex shrink-0 items-center justify-center align-middle", avatarSizeClasses[size], className)}
       role={label ? "img" : undefined} aria-label={label} aria-hidden={label ? undefined : true}>
       {failedUrl === src ? <span className="text-xs text-muted-foreground">{initials}</span> :
-        <img src={src} srcSet={identity.customAvatarAssetId ? undefined : `${agentAvatarUrl(identity, size, 2, pose, muted, "transparent", view)} 2x`} alt="" width={size} height={size}
-          decoding="async" loading="lazy" className="size-full object-contain" onError={() => setFailedUrl(src)} />}
+        <img src={src} srcSet={srcSet} alt="" width={size} height={size}
+          decoding={identity.customAvatarAssetId ? "async" : "sync"} loading={loadedPresetUrls.has(src) ? "eager" : "lazy"}
+          onLoad={identity.customAvatarAssetId ? undefined : () => { loadedPresetUrls.add(src); }}
+          className="size-full object-contain" onError={() => setFailedUrl(src)} />}
     </span>
   );
 }
