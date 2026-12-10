@@ -805,7 +805,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ? CHAT_CONTROL_RECOVERY_STOP_CODE
           : CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE;
         const error = stopped
-          ? "Automatic continuation stopped by the committed chat conversation close. Send a new request in chat or on the Board to start fresh work."
+          ? "Automatic continuation stopped by the committed chat conversation close. Send a new request in chat or on the task to start fresh work."
           : "Automatic continuation source could not be verified before provider admission. Review the task and send a fresh request; this attempt will not automatically retry.";
         await notifyChatRunMilestones(tx, { companyId: current.companyId, issueId });
         await notifyInstructionCollection(tx, { companyId: current.companyId, runId: current.id });
@@ -1595,7 +1595,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   return { kind: "stale" as const, run: null };
                 if (proof.kind === "stopped") {
                   const error =
-                    "Automatic continuation stopped by the committed chat conversation close. Send a fresh request in chat or on the Board.";
+                    "Automatic continuation stopped by the committed chat conversation close. Send a fresh request in chat or on the task.";
                   await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
                   await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
                   await notifyExternalAgentSettlement(tx, { companyId: run.companyId, runId: run.id });

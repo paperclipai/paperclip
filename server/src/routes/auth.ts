@@ -1,3 +1,4 @@
+import { userDisplayName } from "../services/user-display-name.js";
 import { Router } from "express";
 import { eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -39,7 +40,7 @@ async function loadCurrentUserProfile(db: Db, userId: string) {
   return currentUserProfileSchema.parse({
     id: user.id,
     email: user.email ?? null,
-    name: user.name ?? null,
+    name: userDisplayName(user.id, user.name ?? null),
     image: user.image ?? null,
   });
 }
@@ -51,7 +52,7 @@ export function authRoutes(db: Db) {
 
   router.get("/get-session", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
 
     const bootstrap = (req.actor.source === "session" || req.actor.source === "cloud_tenant")
@@ -107,7 +108,7 @@ export function authRoutes(db: Db) {
 
   router.get("/profile", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
 
     res.json(await loadCurrentUserProfile(db, req.actor.userId));
@@ -115,7 +116,7 @@ export function authRoutes(db: Db) {
 
   router.patch("/profile", validate(updateCurrentUserProfileSchema), async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
 
     const patch = updateCurrentUserProfileSchema.parse(req.body);

@@ -7,6 +7,7 @@ import { connectionIntentPayloadSchema } from "@paperclipai/shared";
 import { badRequest, forbidden } from "../../../errors.js";
 
 import { actorBinding } from "../actor.js";
+
 function oauthActorType(value: string | null): ActorInfo["actorType"] | null {
   return value === "agent" ||
     value === "user" ||
@@ -28,7 +29,7 @@ function assertSameOAuthActor(
   const actual = actorBinding(actor);
   if (!expected.actorType || !expected.actorId) {
     throw forbidden(
-      "OAuth sign-in state is not bound to an authenticated board session",
+      "OAuth sign-in state is not bound to an authenticated user session",
       { code: "oauth_session_mismatch" },
     );
   }

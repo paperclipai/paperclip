@@ -648,7 +648,7 @@ describe("IssueThreadInteractionCard", () => {
     });
 
     expect(host.textContent).toContain("Questions expired by comment");
-    expect(host.textContent).toContain("A later board/user comment superseded this question request.");
+    expect(host.textContent).toContain("A later user comment superseded this question request.");
     expect(host.textContent).not.toContain("Send answers");
     expect(host.textContent).not.toContain("Cancel question");
 
@@ -938,7 +938,7 @@ describe("IssueThreadInteractionCard", () => {
     const error = host.querySelector('[data-testid="interaction-action-error"]');
     expect(error?.getAttribute("aria-live")).toBe("assertive");
     expect(error?.textContent).toContain("This issue-thread interaction is human-only.");
-    expect(error?.textContent).toContain("Only the board can respond.");
+    expect(error?.textContent).toContain("Only users can respond.");
     expect(error?.textContent).not.toMatch(/try again/i);
     // PAP-17289: one live region, not two. `role="alert"` is itself an
     // assertive live region, so nesting it inside this wrapper can announce the
@@ -1993,7 +1993,7 @@ describe("IssueThreadInteractionCard resolver audience", () => {
     expect(audience?.getAttribute("data-audience-policy")).toBe("anyone");
     expect(audience?.getAttribute("data-audience-open")).toBe("true");
     expect(audience?.textContent).toContain("Anyone");
-    expect(audience?.textContent).toContain("the board or any agent, including the one that asked");
+    expect(audience?.textContent).toContain("Any user or agent in the organization can respond");
     // An open card must never read as board-required.
     expect(audience?.textContent).not.toMatch(/only a person on the board/i);
     expect(host.querySelector('[data-testid="interaction-audience-note"]')).toBeNull();
@@ -2018,7 +2018,7 @@ describe("IssueThreadInteractionCard resolver audience", () => {
     const audience = host.querySelector('[data-testid="interaction-audience"]');
     expect(audience?.getAttribute("data-audience-policy")).toBe("human_only");
     expect(audience?.textContent).toContain("Human only");
-    expect(audience?.textContent).toContain("Only a person on the board can respond");
+    expect(audience?.textContent).toContain("Only users in the organization can respond");
   });
 
   it("keeps addressee ownership copy on an agent-addressed card", () => {
@@ -2030,7 +2030,7 @@ describe("IssueThreadInteractionCard resolver audience", () => {
     const audience = host.querySelector('[data-testid="interaction-audience"]');
     expect(audience?.getAttribute("data-audience-open")).toBe("false");
     expect(audience?.textContent).toContain("Addressed");
-    expect(audience?.textContent).toContain("Only CodexCoder or a person on the board can respond");
+    expect(audience?.textContent).toContain("Only CodexCoder or a user in the organization can respond");
     expect(audience?.textContent).not.toContain("Anyone");
   });
 
