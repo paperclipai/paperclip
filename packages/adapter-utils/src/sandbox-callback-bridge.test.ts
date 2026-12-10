@@ -1730,7 +1730,6 @@ describe("sandbox callback bridge", () => {
       // grows new actions later.
       { method: "POST", path: "/api/execution-workspaces/ws-1/runtime-services/delete" },
       { method: "POST", path: "/api/companies/co-1/agents" },
-      // Skill create is allowed; agent edits and skill sub-resources are not.
       { method: "PATCH", path: "/api/agents/agent-1" },
       { method: "POST", path: "/api/companies/co-1/skills/skill-1" },
       { method: "PATCH", path: "/api/companies/co-1/skills/skill-1" },
