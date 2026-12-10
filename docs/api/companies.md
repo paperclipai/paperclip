@@ -101,6 +101,24 @@ Returns whether agent trace export is set up for the company. Every member of th
 | `updatedAt` | string \| null | When the settings last changed |
 | `lastTest` | object \| null | Latest connection test: `status` and `finishedAt` |
 
+## Member Open Assigned-Task Count
+
+```
+GET /api/companies/{companyId}/members/{memberId}/assigned-open-count
+```
+
+Previews a member removal. Returns `{ "count": n }`, the number of the member's
+tasks whose status is neither `done` nor `cancelled` — the exact set
+`POST /api/companies/{companyId}/members/{memberId}/archive` reassigns. The
+removal dialog uses it so its confirmation cannot understate how many tasks the
+action affects; unlike the bounded task list, it is not capped by a page size.
+
+Access is the same as archiving that member: the caller needs
+`users:manage_permissions` in the company and must pass the same per-member
+archive check. A caller who could not remove the member gets `403`, so one
+person's open-task total is not readable by others. Unknown members return
+`404`.
+
 ## Company Fields
 
 | Field | Type | Description |

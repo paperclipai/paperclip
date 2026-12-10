@@ -104,6 +104,32 @@ inbox. A parent read receipt does not mark children read. Child rows can be load
 with `view=rows`, `parentId`, `limit=10`, `sortField=id`, `sortDir=asc`, and the
 last returned ID as `afterId` for the next page.
 
+## Issue Creation Activity
+
+```
+GET /api/companies/{companyId}/issues/activity
+```
+
+Returns issue-creation totals for the last 14 days (UTC), grouped by day,
+workflow status, and priority. Unlike the paged task list, this is bounded by
+`createdAt` rather than by row count, so it is complete for the window however
+many issues it holds. The dashboard and agent-detail charts use it.
+
+Query parameters:
+
+| Param | Description |
+|-------|-------------|
+| `participantAgentId` | Optional agent UUID; restrict the totals to issues that agent created, is assigned, or participated in |
+
+Each row in the response array has `date` (`YYYY-MM-DD`), `status`, `priority`,
+and `count`.
+
+Access: requires company access. Results are additionally filtered by the
+caller's task-read condition, so private tasks a caller cannot open do not
+appear in the totals. Task-bridge keys are rejected with `403`. A caller
+without `company_scope:read` gets the aggregate confined to its low-trust
+containment boundary when it is a low-trust agent, and `403` otherwise.
+
 ## Get Issue
 
 ```
