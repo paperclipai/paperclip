@@ -6,6 +6,7 @@ import {
   describeConfiguredDevMode,
   formatIgnoredDeploymentEnvWarning,
   ignoredDeploymentEnvKeys,
+  pickDeploymentEnv,
   readConfiguredDevDeployment,
   resolveDevRunnerConfigPath,
 } from "../../../scripts/dev-runner-deployment.ts";
@@ -128,6 +129,15 @@ describe("describeConfiguredDevMode", () => {
     );
   });
 
+  it("parses the config's .env file the way the server does", () => {
+    const configPath = path.join(makeTempDir(), "config.json");
+    writeConfig(configPath, { deploymentMode: "authenticated", exposure: "private" });
+    const envPath = writeEnvFile(configPath, "PAPERCLIP_DEPLOYMENT_EXPOSURE=public#comment\n");
+    expect(describeConfiguredDevMode(readConfiguredDevDeployment(configPath))).toBe(
+      `authenticated/public (from ${configPath} and ${envPath})`,
+    );
+  });
+
   it("ignores invalid values in the config's .env file", () => {
     const configPath = path.join(makeTempDir(), "config.json");
     writeConfig(configPath, { deploymentMode: "authenticated" });
@@ -185,6 +195,17 @@ describe("ignoredDeploymentEnvKeys", () => {
   it("ignores unset and empty variables", () => {
     expect(ignoredDeploymentEnvKeys({ PAPERCLIP_DEPLOYMENT_MODE: " " }, {})).toEqual([]);
     expect(ignoredDeploymentEnvKeys({}, { PAPERCLIP_DEPLOYMENT_MODE: "authenticated" })).toEqual([]);
+  });
+});
+
+describe("pickDeploymentEnv", () => {
+  it("copies only the deployment variables", () => {
+    expect(
+      pickDeploymentEnv({
+        PAPERCLIP_DEPLOYMENT_MODE: "authenticated",
+        PAPERCLIP_HOME: "/tmp/home",
+      }),
+    ).toEqual({ PAPERCLIP_DEPLOYMENT_MODE: "authenticated" });
   });
 });
 

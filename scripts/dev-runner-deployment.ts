@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import {
   resolvePaperclipConfigPathForInstance,
@@ -51,20 +52,22 @@ function readConfigServer(configPath: string): Record<string, unknown> {
   }
 }
 
+const parseDotenv = (
+  createRequire(path.resolve(import.meta.dirname, "../server/package.json"))("dotenv") as {
+    parse: (src: string) => Record<string, string>;
+  }
+).parse;
+
 function readDeploymentEnvFile(envPath: string): Partial<Record<DeploymentEnvKey, string>> {
-  let contents: string;
+  let parsed: Record<string, string>;
   try {
-    contents = readFileSync(envPath, "utf8");
+    parsed = parseDotenv(readFileSync(envPath, "utf8"));
   } catch {
     return {};
   }
   const values: Partial<Record<DeploymentEnvKey, string>> = {};
-  for (const line of contents.split(/\r?\n/)) {
-    const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
-    if (!match || !(DEPLOYMENT_ENV_KEYS as readonly string[]).includes(match[1]!)) continue;
-    const raw = match[2]!.trim();
-    const quoted = /^(['"`])(.*?)\1/.exec(raw);
-    values[match[1] as DeploymentEnvKey] = quoted ? quoted[2]! : raw.replace(/\s+#.*$/, "").trim();
+  for (const key of DEPLOYMENT_ENV_KEYS) {
+    if (parsed[key] !== undefined) values[key] = parsed[key];
   }
   return values;
 }
@@ -101,6 +104,14 @@ export function describeConfiguredDevMode(
     (source, index, all): source is string => Boolean(source) && all.indexOf(source) === index,
   );
   return `authenticated/${deployment.exposure ?? "private"} (from ${sources.join(" and ")})`;
+}
+
+export function pickDeploymentEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const picked: NodeJS.ProcessEnv = {};
+  for (const key of DEPLOYMENT_ENV_KEYS) {
+    if (env[key] !== undefined) picked[key] = env[key];
+  }
+  return picked;
 }
 
 export function ignoredDeploymentEnvKeys(

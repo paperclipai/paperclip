@@ -15,6 +15,7 @@ import {
   describeConfiguredDevMode,
   formatIgnoredDeploymentEnvWarning,
   ignoredDeploymentEnvKeys,
+  pickDeploymentEnv,
   readConfiguredDevDeployment,
   resolveDevRunnerConfigPath,
 } from "./dev-runner-deployment.ts";
@@ -50,6 +51,7 @@ try {
   process.exit(1);
 }
 
+const shellDeploymentEnv = pickDeploymentEnv(process.env);
 const worktreeEnvBootstrap = bootstrapDevRunnerWorktreeEnv(repoRoot, process.env);
 if (worktreeEnvBootstrap.missingEnv) {
   console.error(
@@ -232,7 +234,7 @@ if (tailscaleAuth || bindMode) {
 }
 
 const ignoredDeploymentEnvWarning = formatIgnoredDeploymentEnvWarning(
-  ignoredDeploymentEnvKeys(process.env, env, configuredDevDeployment),
+  ignoredDeploymentEnvKeys(shellDeploymentEnv, env, configuredDevDeployment),
   devRunnerConfigPath,
 );
 if (ignoredDeploymentEnvWarning) console.warn(ignoredDeploymentEnvWarning);
