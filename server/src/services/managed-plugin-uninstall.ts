@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, environments, instanceSettings, plugins } from "@paperclipai/db";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
@@ -29,13 +29,18 @@ export async function uninstallManagedPlugins(
   deps: {
     registry: { getByKey(pluginKey: string): Promise<{ id: string; status: string } | null | undefined> };
     lifecycle: { unload(pluginId: string, removeData?: boolean): Promise<unknown> };
+    retireConnections(pluginKey: string): Promise<unknown>;
     logger: Logger;
   },
 ): Promise<void> {
   for (const pluginKey of pluginKeys) {
     try {
       const existing = await deps.registry.getByKey(pluginKey);
-      if (!existing || existing.status === "uninstalled") continue;
+      if (!existing) continue;
+      if (existing.status === "uninstalled") {
+        await deps.retireConnections(pluginKey);
+        continue;
+      }
       await deps.lifecycle.unload(existing.id, false);
       deps.logger.warn({ pluginKey, previousStatus: existing.status }, "managed plugin uninstalled");
     } catch (err) {
@@ -120,10 +125,16 @@ export async function moveAgentsOffRetiredEnvironments(
   retired: readonly string[],
   managedConfig: ManagedInstanceConfig,
   deps: {
-    lifecycle: { updateConfiguration(id: string, data: { defaultEnvironmentId: string | null }): Promise<unknown> };
+    lifecycle: {
+      updateConfiguration(id: string, data: { defaultEnvironmentId: string | null }, options: { allowPendingApprovalConfigUpdate: boolean }): Promise<unknown>;
+    };
     logger: Logger;
   },
 ): Promise<void> {
+  if (retired.length === 0) return;
+  const stillActive = new Set((await db.select({ id: environments.id }).from(environments)
+    .where(and(inArray(environments.id, [...retired]), eq(environments.status, "active")))).map((row) => row.id));
+  retired = retired.filter((id) => !stillActive.has(id));
   if (retired.length === 0) return;
   const { current, target } = await managedDefaultTarget(db, managedConfig, retired);
   const defaultRetired = current !== null && retired.includes(current);
@@ -133,7 +144,7 @@ export async function moveAgentsOffRetiredEnvironments(
   }
   const move = async (agent: { id: string; companyId: string; defaultEnvironmentId: string | null }, to: string | null) => {
     try {
-      await deps.lifecycle.updateConfiguration(agent.id, { defaultEnvironmentId: to });
+      await deps.lifecycle.updateConfiguration(agent.id, { defaultEnvironmentId: to }, { allowPendingApprovalConfigUpdate: true });
       await logActivity(db, {
         companyId: agent.companyId, actorType: "system", actorId: "managed_plugin_uninstall",
         action: "agent.environment_moved", entityType: "agent", entityId: agent.id, agentId: agent.id,
@@ -148,7 +159,7 @@ export async function moveAgentsOffRetiredEnvironments(
   const agentRow = { id: agents.id, companyId: agents.companyId, defaultEnvironmentId: agents.defaultEnvironmentId };
   if (defaultRetired && target) {
     const followers = await db.select(agentRow).from(agents)
-      .where(and(isNull(agents.defaultEnvironmentId), ne(agents.status, "terminated")));
+      .where(and(isNull(agents.defaultEnvironmentId), notInArray(agents.status, ["terminated", "pending_approval"])));
     let followersMoved = true;
     for (const agent of followers) followersMoved = await move(agent, target) && followersMoved;
     if (!followersMoved) {

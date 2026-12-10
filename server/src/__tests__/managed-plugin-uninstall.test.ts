@@ -24,7 +24,7 @@ describe("resolveManagedPluginUninstallKeys", () => {
 });
 
 describe("uninstallManagedPlugins", () => {
-  it("soft-uninstalls registered plugins and skips absent or uninstalled ones", async () => {
+  it("soft-uninstalls registered plugins, finishes connector cleanup for uninstalled ones, and skips absent ones", async () => {
     const records: Record<string, { id: string; status: string }> = {
       "a.ready": { id: "1", status: "ready" },
       "a.error": { id: "2", status: "error" },
@@ -33,12 +33,15 @@ describe("uninstallManagedPlugins", () => {
     const unload = vi.fn(async (id: string) => {
       if (id === "2") throw new Error("boom");
     });
+    const retireConnections = vi.fn(async () => 0);
     await uninstallManagedPlugins(["a.ready", "a.error", "a.gone", "a.absent"], {
       registry: { getByKey: async (key) => records[key] ?? null },
       lifecycle: { unload },
+      retireConnections,
       logger,
     });
     expect(unload.mock.calls).toEqual([["1", false], ["2", false]]);
+    expect(retireConnections.mock.calls).toEqual([["a.gone"]]);
     expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({ pluginKey: "a.error" }), "managed plugin uninstall failed");
   });
 });
@@ -71,6 +74,11 @@ const support = await getEmbeddedPostgresTestSupport();
     db.insert(plugins).values({ pluginKey, packageName: pluginKey, version: "1.0.0", manifestJson: manifest(pluginKey, drivers), status: status as never });
   const environment = async (name: string, driver: string, config: Record<string, unknown>, metadata: Record<string, unknown> = {}) =>
     (await db.insert(environments).values({ name, driver, status: "active", config, metadata }).returning())[0]!.id;
+  const retiredEnvironment = async (name: string, driver: string, config: Record<string, unknown>) => {
+    const id = await environment(name, driver, config);
+    await db.update(environments).set({ status: "archived" }).where(eq(environments.id, id));
+    return id;
+  };
   const statusOf = async (id: string) => (await db.select().from(environments).where(eq(environments.id, id)))[0]!.status;
   const setDefault = (environmentId: string) => db.insert(instanceSettings).values({ singletonKey: "default", defaultEnvironmentId: environmentId });
   const instanceDefault = async () =>
@@ -79,7 +87,7 @@ const support = await getEmbeddedPostgresTestSupport();
     (await db.insert(agents).values({ companyId, name, adapterType: "process", defaultEnvironmentId, status }).returning())[0]!.id;
   const agentEnvironment = async (id: string) => (await db.select().from(agents).where(eq(agents.id, id)))[0]!.defaultEnvironmentId;
   const lifecycle = () => ({
-    updateConfiguration: vi.fn(async (id: string, data: { defaultEnvironmentId: string | null }) =>
+    updateConfiguration: vi.fn(async (id: string, data: { defaultEnvironmentId: string | null }, _options: unknown) =>
       db.update(agents).set(data).where(eq(agents.id, id))),
   });
   const computerConfig = {
@@ -124,32 +132,38 @@ const support = await getEmbeddedPostgresTestSupport();
   });
 
   it("moves agents following a retired default, then the default, then agents pinned to retired environments", async () => {
-    const legacy = await environment("Legacy", "sandbox", { provider: "legacy" });
+    const legacy = await retiredEnvironment("Legacy", "sandbox", { provider: "legacy" });
     const computer = await computerEnvironment();
     await setDefault(legacy);
     const follower = await agent("Follower", null);
     const pinned = await agent("Pinned", legacy);
     const elsewhere = await agent("Elsewhere", computer);
     const terminated = await agent("Terminated", null, "terminated");
+    const pendingFollower = await agent("Pending follower", null, "pending_approval");
+    const pendingPinned = await agent("Pending pinned", legacy, "pending_approval");
     const moves = lifecycle();
 
     await moveAgentsOffRetiredEnvironments(db, [legacy], computerConfig, { lifecycle: moves, logger });
 
+    const allow = { allowPendingApprovalConfigUpdate: true };
     expect(moves.updateConfiguration.mock.calls).toEqual([
-      [follower, { defaultEnvironmentId: computer }],
-      [pinned, { defaultEnvironmentId: null }],
+      [follower, { defaultEnvironmentId: computer }, allow],
+      [pinned, { defaultEnvironmentId: null }, allow],
+      [pendingPinned, { defaultEnvironmentId: null }, allow],
     ]);
     expect(await instanceDefault()).toBe(computer);
     expect(await agentEnvironment(follower)).toBe(computer);
     expect(await agentEnvironment(pinned)).toBeNull();
     expect(await agentEnvironment(elsewhere)).toBe(computer);
     expect(await agentEnvironment(terminated)).toBeNull();
+    expect(await agentEnvironment(pendingFollower)).toBeNull();
+    expect(await agentEnvironment(pendingPinned)).toBeNull();
     const activity = await db.select().from(activityLog).where(eq(activityLog.action, "agent.environment_moved"));
-    expect(activity.map((row) => row.entityId).sort()).toEqual([follower, pinned].sort());
+    expect(activity.map((row) => row.entityId).sort()).toEqual([follower, pinned, pendingPinned].sort());
   });
 
   it("only moves pinned agents when the default is still usable", async () => {
-    const legacy = await environment("Legacy", "sandbox", { provider: "legacy" });
+    const legacy = await retiredEnvironment("Legacy", "sandbox", { provider: "legacy" });
     const computer = await computerEnvironment();
     await setDefault(computer);
     const follower = await agent("Follower", null);
@@ -158,13 +172,13 @@ const support = await getEmbeddedPostgresTestSupport();
 
     await moveAgentsOffRetiredEnvironments(db, [legacy], computerConfig, { lifecycle: moves, logger });
 
-    expect(moves.updateConfiguration.mock.calls).toEqual([[pinned, { defaultEnvironmentId: null }]]);
+    expect(moves.updateConfiguration.mock.calls).toEqual([[pinned, { defaultEnvironmentId: null }, { allowPendingApprovalConfigUpdate: true }]]);
     expect(await agentEnvironment(follower)).toBeNull();
     expect(await instanceDefault()).toBe(computer);
   });
 
   it("leaves agents and the default alone when the default is retired and no managed default exists", async () => {
-    const legacy = await environment("Legacy", "sandbox", { provider: "legacy" });
+    const legacy = await retiredEnvironment("Legacy", "sandbox", { provider: "legacy" });
     await setDefault(legacy);
     const pinned = await agent("Pinned", legacy);
     const moves = lifecycle();
@@ -177,13 +191,13 @@ const support = await getEmbeddedPostgresTestSupport();
   });
 
   it("keeps a retired default until every agent following it has moved", async () => {
-    const legacy = await environment("Legacy", "sandbox", { provider: "legacy" });
+    const legacy = await retiredEnvironment("Legacy", "sandbox", { provider: "legacy" });
     const computer = await computerEnvironment();
     await setDefault(legacy);
     const stuck = await agent("Stuck", null);
     const moved = await agent("Moved", null);
     const moves = {
-      updateConfiguration: vi.fn(async (id: string, data: { defaultEnvironmentId: string | null }) => {
+      updateConfiguration: vi.fn(async (id: string, data: { defaultEnvironmentId: string | null }, _options: unknown) => {
         if (id === stuck) throw new Error("conflict");
         await db.update(agents).set(data).where(eq(agents.id, id));
       }),
@@ -196,12 +210,28 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await instanceDefault()).toBe(legacy);
   });
 
+  it("leaves agents on a retired environment that is active again", async () => {
+    const reused = await environment("Sandbox", "sandbox", { provider: "other" });
+    await computerEnvironment();
+    await setDefault(reused);
+    const follower = await agent("Follower", null);
+    const pinned = await agent("Pinned", reused);
+    const moves = lifecycle();
+
+    await moveAgentsOffRetiredEnvironments(db, [reused], computerConfig, { lifecycle: moves, logger });
+
+    expect(moves.updateConfiguration).not.toHaveBeenCalled();
+    expect(await instanceDefault()).toBe(reused);
+    expect(await agentEnvironment(follower)).toBeNull();
+    expect(await agentEnvironment(pinned)).toBe(reused);
+  });
+
   it("keeps moving other agents when one move fails", async () => {
-    const legacy = await environment("Legacy", "sandbox", { provider: "legacy" });
+    const legacy = await retiredEnvironment("Legacy", "sandbox", { provider: "legacy" });
     const first = await agent("First", legacy);
     const second = await agent("Second", legacy);
     const moves = {
-      updateConfiguration: vi.fn(async (id: string, data: { defaultEnvironmentId: string | null }) => {
+      updateConfiguration: vi.fn(async (id: string, data: { defaultEnvironmentId: string | null }, _options: unknown) => {
         if (id === first) throw new Error("conflict");
         await db.update(agents).set(data).where(eq(agents.id, id));
       }),

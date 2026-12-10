@@ -270,7 +270,7 @@ import { chatRunMilestoneWork } from "./services/chat-run-milestone-work.js";
 import { heartbeatService } from "./services/heartbeat.js";
 import { registerInterruptedTurnChatRetry } from "./services/heartbeat/restart-interrupted-turn.js";
 import { pluginLifecycleManager } from "./services/plugin-lifecycle.js";
-import { loadPluginAppCatalog } from "./services/plugin-app-catalog.js";
+import { loadPluginAppCatalog, retirePluginAppConnections } from "./services/plugin-app-catalog.js";
 import { setPluginConnectorWorkers } from "./services/plugin-connector-runtime.js";
 import { completeLegacyPluginToolAccess } from "./services/plugin-connector-legacy-access.js";
 import { registerPluginLifecycleDelivery } from "./services/plugin-lifecycle-delivery.js";
@@ -1554,7 +1554,9 @@ export async function createApp(
   // runs — can sequence on it. It never rejects.
   const managedUninstall = resolveManagedPluginUninstallKeys(managedAutoInstallKeys === null ? [] : opts.managedPluginUninstall ?? [], distributionPlugins);
   if (managedUninstall.unknownKeys.length > 0) logger.warn({ keys: managedUninstall.unknownKeys }, "managed plugin uninstall keys are not in the bundled catalog");
-  const bundledPluginManifestsReady = uninstallManagedPlugins(managedUninstall.pluginKeys, { registry: pluginRegistry, lifecycle, logger }).then(() => ensureBundledPlugins(
+  const bundledPluginManifestsReady = uninstallManagedPlugins(managedUninstall.pluginKeys, {
+    registry: pluginRegistry, lifecycle, logger, retireConnections: (pluginKey) => retirePluginAppConnections(db, pluginKey),
+  }).then(() => ensureBundledPlugins(
     bundledPluginInstalls,
     { registry: pluginRegistry, loader, lifecycle, logger },
     // Managed mode reinstalls soft-uninstalled bundles (the control plane
