@@ -2876,6 +2876,7 @@ export type AdapterLoginPanelProps = AdapterLoginDescriptor & {
   // timeout), excluding user cancellations and in-flight retries.
   onLoginFailed?: () => void;
   onOpenAuthorization?: () => void;
+  onReopenAuthorization?: () => void;
   onSubmitReady?: (submit: (() => void) | null) => void;
   onRetryReady?: (retry: (() => void) | null) => void;
   chrome?: AdapterLoginChrome;
@@ -2960,6 +2961,7 @@ function DisplayedCodeLoginPanel({
   aiConnection,
   onPromptReady,
   onOpenAuthorization,
+  onReopenAuthorization,
   onRetryReady,
   onLoginFailed,
 }: AdapterLoginPanelProps) {
@@ -3335,6 +3337,7 @@ function DisplayedCodeLoginPanel({
         providerName={connectSourceName(adapterType)}
         authorizationUrl={prompt?.url}
         onOpenAuthorization={onOpenAuthorization}
+        onReopenAuthorization={onReopenAuthorization}
         mode="displayed_code"
       >
         {failure ? (
@@ -3552,6 +3555,7 @@ function SubmittedBrowserCodeLoginPanel({
   aiConnection,
   onPromptReady,
   onOpenAuthorization,
+  onReopenAuthorization,
   onSubmitReady,
   onRetryReady,
 }: AdapterLoginPanelProps) {
@@ -4186,6 +4190,7 @@ function SubmittedBrowserCodeLoginPanel({
         providerName={connectSourceName(adapterType)}
         authorizationUrl={authorizationUrl ?? undefined}
         onOpenAuthorization={onOpenAuthorization}
+        onReopenAuthorization={onReopenAuthorization}
         mode="submitted_code"
       >
         {/* The plain-HTTP advisory survives the redesign. It is the one thing on
