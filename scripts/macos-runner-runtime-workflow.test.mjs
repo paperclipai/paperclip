@@ -12,7 +12,7 @@ test("the macOS producer builds the pinned executable on its native target and t
   assert.deepEqual(workflow.permissions, { contents: "read", actions: "read" });
   const steps = workflow.jobs.build.steps;
   assert.equal(steps.find(step => step.uses?.startsWith("actions/setup-node@")).with["node-version"], "24.21.0");
-  assert.equal(workflow.jobs.verify_linux_controller.steps.find(step => step.uses?.startsWith("actions/setup-node@")).with["node-version"], 24);
+  assert.equal(workflow.jobs.verify_linux_controller.steps.find(step => step.uses?.startsWith("actions/setup-node@")).with["node-version-file"], ".nvmrc");
   assert.ok(steps.some(step => step.run?.includes("build:binary")));
   assert.ok(steps.some(step => step.run?.includes("qualify-opencode-runtime.test.mjs") && step.env?.PAPERCLIP_OPENCODE_QUALIFY === "1"));
   assert.ok(steps.some(step => step.run?.includes("macos-runner-runtime.mjs package") && step.run.includes('"$GITHUB_SHA"')));

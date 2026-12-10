@@ -149,3 +149,11 @@ test("every corrective example is registered and passes its tool's advertised sc
   }
   expect(shown).toBeGreaterThan(0);
 });
+
+
+test("a project authorization request names a real project without supplying consent", () => {
+  const input = { ...ask, interactionKind: "project_git_authorization", payload: { projectId: A } };
+  expect(ajv.compile(current("request_human_input") as Record<string, unknown>)(input)).toBe(true);
+  expect(toolInputVariantError("request_human_input", input)).toBeNull();
+  expect(toolInputVariantError("request_human_input", { ...input, payload: {} })).toContain("payload.projectId");
+});

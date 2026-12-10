@@ -233,6 +233,31 @@ describe("captureRunFailure", () => {
     expect(JSON.stringify(fingerprints)).not.toMatch(/workspace|timed out|plain failure/i);
   });
 
+  it("separates coded setup conflicts from each other and from uncoded ones", async () => {
+    const { sentryModule, captureException } = await importFreshSentryWithGateOpen();
+    const { conflict } = await import("../errors.js");
+    const { collectRunFailureDiagnostics } = await import("../services/run-failure-diagnostics.js");
+    const setupFailure = (error: Error) => baseEvent({
+      errorCode: "setup_failed", agentAdapter: "paperclip_runner", errorMessage: error.message,
+      diagnostics: collectRunFailureDiagnostics({ resultJson: null } as Parameters<typeof collectRunFailureDiagnostics>[0],
+        { error, phase: "setup" }),
+    });
+
+    sentryModule.captureRunFailure(setupFailure(conflict("The workspace still has an unfinished writer or save operation.",
+      { code: "remote_workspace_writer_pending" })));
+    sentryModule.captureRunFailure(setupFailure(conflict("This workspace requires a supported remote execution environment.",
+      { code: "remote_workspace_execution_required" })));
+    sentryModule.captureRunFailure(setupFailure(conflict("The task workspace selection changed.")));
+
+    const prefix = ["setup_failed", "paperclip_runner", "setup"];
+    expect(captureException.mock.calls.map(([, context]) => context?.fingerprint)).toEqual([
+      [...prefix, "remote_workspace_writer_pending"],
+      [...prefix, "remote_workspace_execution_required"],
+      [...prefix, "exception:Error", "status:409"],
+    ]);
+    expect(captureException.mock.calls[0]![1]?.tags).toMatchObject({ root_error_code: "remote_workspace_writer_pending" });
+  });
+
   it("separates native turn failures by their runner failure code", async () => {
     const { sentryModule, captureException } = await importFreshSentryWithGateOpen();
     const turnFailure = (provider: NonNullable<RunFailureEvent["diagnostics"]>["provider"]) => baseEvent({

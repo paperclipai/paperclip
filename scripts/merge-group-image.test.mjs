@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  archiveImageDigest, assertPipelineUnchanged, changedSince, createRecord, repositoryId, selectArtifact, selectVerifiedRun, verifyRecord, workflowPath,
+  archiveImageDigest, assertPipelineUnchanged, changedSince, createRecord, repositoryId, resolveFindWaitMs, selectArtifact, selectVerifiedRun, verifyRecord, workflowPath,
 } from "./merge-group-image.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -195,6 +195,10 @@ test("the merge-queue build has no publishing credentials or AWS release fleet a
   assert.match(workflow, /github\.event\.merge_group\.base_ref == 'refs\/heads\/master'/);
   assert.match(workflow, /github\.repository_id == '1170821064'/);
   assert.match(workflow, /push: false/);
+  const buildJob = workflow.split("\n  build:\n")[1];
+  assert.ok(buildJob, "merge-group workflow must define a build job");
+  assert.match(buildJob, /containerd-snapshotter/);
+  assert.ok(buildJob.indexOf("containerd-snapshotter") < buildJob.indexOf("Set up Docker Buildx"));
   assert.match(workflow, /scripts\/assert-orphan-reaping\.sh/);
   assert.ok(workflow.indexOf("assert-orphan-reaping.sh") < workflow.indexOf("merge-group-image.mjs record"),
     "the record is written only after the probe passes");
@@ -208,6 +212,14 @@ test("master promotes only after proof and otherwise builds exactly as before", 
   const order = name => steps.indexOf(step(name));
   assert.match(step("Find the merge-queue build of this commit"),
     /if: github.repository == 'paperclipai\/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs\/heads\/master'/);
+  assert.match(step("Find the merge-queue build of this commit"),
+    /MERGE_GROUP_FIND_WAIT_MS: \$\{\{ vars\.CORE_RELEASE_AWS_ENABLED == 'true' && '0' \|\| '180000' \}\}/);
+  assert.equal(resolveFindWaitMs({}), 180_000);
+  assert.equal(resolveFindWaitMs({ MERGE_GROUP_FIND_WAIT_MS: "0" }), 0);
+  assert.equal(resolveFindWaitMs({ MERGE_GROUP_FIND_WAIT_MS: "45000" }), 45_000);
+  assert.equal(resolveFindWaitMs({ MERGE_GROUP_FIND_WAIT_MS: "999999" }), 180_000);
+  assert.equal(resolveFindWaitMs({ MERGE_GROUP_FIND_WAIT_MS: "-1" }), 180_000);
+  assert.equal(resolveFindWaitMs({ MERGE_GROUP_FIND_WAIT_MS: "invalid" }), 180_000);
   for (const name of ["Find the merge-queue build of this commit", "Download the merge-queue image", "Promote the merge-queue image"]) {
     assert.match(step(name), /continue-on-error: true/, `${name} must fall back to the build`);
   }
