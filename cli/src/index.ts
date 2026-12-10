@@ -1,9 +1,11 @@
+import { registerRuntimeCommands } from "./commands/runtime.js";
+import { registerEmailCommands } from "./commands/client/email.js";
+import { registerMcpCommands } from "./commands/mcp.js";
 import { Command } from "commander";
 import { warnIfUnsupportedNodeVersion } from "@paperclipai/shared/node-version";
 import { onboard } from "./commands/onboard.js";
 import { doctor } from "./commands/doctor.js";
 import { envCommand } from "./commands/env.js";
-import { channelsCommand } from "./commands/channels.js";
 import { configure } from "./commands/configure.js";
 import { addAllowedHostname } from "./commands/allowed-hostname.js";
 import { heartbeatRun } from "./commands/heartbeat-run.js";
@@ -21,7 +23,6 @@ import { registerApprovalCommands } from "./commands/client/approval.js";
 import { registerActivityCommands } from "./commands/client/activity.js";
 import { registerDashboardCommands } from "./commands/client/dashboard.js";
 import { registerRoutineCommands } from "./commands/routines.js";
-import { registerPipelineCommands } from "./commands/pipelines.js";
 import { registerFeedbackCommands } from "./commands/client/feedback.js";
 import { registerSecretCommands } from "./commands/client/secrets.js";
 import { registerSkillsCommands } from "./commands/client/skills.js";
@@ -41,13 +42,30 @@ import { registerWorkspaceCommands } from "./commands/client/workspace.js";
 import { registerAccessCommands } from "./commands/client/access.js";
 import { registerRoutineApiCommands } from "./commands/client/routine-api.js";
 import { registerAdapterCommands } from "./commands/client/adapter.js";
+import { registerManagedAgentCommands } from "./commands/managed-agent.js";
 import { registerAssetCommands } from "./commands/client/asset.js";
+import { registerComputerCommands } from "./commands/client/computer.js";
 import { registerSkillCommands } from "./commands/client/skill.js";
 import { cliVersion } from "./version.js";
 import { installCommand } from "./commands/install.js";
 import { uninstallCommand } from "./commands/uninstall.js";
 import { updateCommand } from "./commands/update.js";
 import { registerServiceCommands } from "./commands/service.js";
+import { registerConnectionIntentCommands } from "./commands/client/connections.js";
+import {
+  assertTestDriveDatabaseIsolation,
+  prepareTestDriveEnvironment,
+  redactTestDriveArgv,
+  registerTestDriveCommand,
+  type TestDriveOptions,
+} from "./commands/test-drive.js";
+import {
+  prepareUpEnvironment,
+  registerUpCommand,
+  type UpOptions,
+} from "./commands/up.js";
+import { registerBoardCommands } from "./commands/board/index.js";
+import { isPcBinary } from "./commands/board/client.js";
 
 const program = new Command();
 const DATA_DIR_OPTION_HELP =
@@ -56,7 +74,7 @@ const DATA_DIR_OPTION_HELP =
 program.enablePositionalOptions();
 
 program
-  .name("paperclipai")
+  .name(isPcBinary() ? "pc" : "paperclipai")
   .description("Paperclip CLI — setup, diagnose, and configure your instance")
   .version(cliVersion);
 
@@ -80,6 +98,8 @@ program
   .alias("upgrade")
   .description("Check, update, or roll back the Paperclip CLI")
   .option("--latest", "Switch to the latest stable channel")
+  .option("--beta", "Switch to the beta channel")
+  .option("--nightly", "Switch to the nightly channel")
   .option("--canary", "Switch to the canary channel")
   .option("--version <version>", "Install an exact published version")
   .option("--rollback", "Flip back to the retained previous managed payload")
@@ -90,16 +110,41 @@ program
   .option("--no-backup", "Skip the pre-update database backup")
   .action(updateCommand);
 
-program.hook("preAction", (_thisCommand, actionCommand) => {
-  const options = actionCommand.optsWithGlobals() as DataDirOptionLike;
+program.hook("preAction", async (_thisCommand, actionCommand) => {
+  if (actionCommand.parent?.name() === "runtime") return; // Public runtime setup never reads instance config or credentials.
+  const options = actionCommand.optsWithGlobals() as DataDirOptionLike & TestDriveOptions;
+  let dataDirOptions: DataDirOptionLike = options;
+  if (actionCommand.name() === "test-drive") {
+    redactTestDriveArgv(options.apiKey);
+    const prepared = await prepareTestDriveEnvironment({
+      dataDir: options.dataDir,
+      apiKeyEnv: options.apiKeyEnv,
+    });
+    dataDirOptions = { ...options, dataDir: prepared.dataDir };
+  }
+  if (actionCommand.name() === "up") {
+    const prepared = await prepareUpEnvironment(options as UpOptions);
+    dataDirOptions = {
+      ...options,
+      dataDir: prepared.dataDir,
+      context: typeof options.context === "string" ? options.context : undefined,
+    };
+  }
   const optionNames = new Set(actionCommand.options.map((option) => option.attributeName()));
-  applyDataDirOverride(options, {
+  applyDataDirOverride(dataDirOptions, {
     hasConfigOption: optionNames.has("config"),
     hasContextOption: optionNames.has("context"),
   });
   loadPaperclipEnvFile(options.config);
+  if (actionCommand.name() === "test-drive") {
+    assertTestDriveDatabaseIsolation(options.config);
+  }
   initTelemetryFromConfigFile(options.config);
 });
+
+registerUpCommand(program);
+registerTestDriveCommand(program);
+registerRuntimeCommands(program);
 
 program
   .command("onboard")
@@ -131,14 +176,6 @@ program
   .option("-c, --config <path>", "Path to config file")
   .option("-d, --data-dir <path>", DATA_DIR_OPTION_HELP)
   .action(envCommand);
-
-program
-  .command("channels")
-  .description("Show the release channels and which one this install follows")
-  .option("--json", "Machine-readable output")
-  .action(async (opts) => {
-    await channelsCommand(opts);
-  });
 
 program
   .command("configure")
@@ -209,6 +246,8 @@ heartbeat
 
 registerContextCommands(program);
 registerConnectCommand(program);
+registerConnectionIntentCommands(program);
+registerEmailCommands(program);
 registerCompanyCommands(program);
 registerIssueCommands(program);
 registerAgentCommands(program);
@@ -224,10 +263,11 @@ registerWorkspaceCommands(program);
 registerAccessCommands(program);
 registerRoutineApiCommands(program);
 registerAdapterCommands(program);
+registerManagedAgentCommands(program);
 registerAssetCommands(program);
+registerComputerCommands(program);
 registerSkillCommands(program);
 registerRoutineCommands(program);
-registerPipelineCommands(program);
 registerFeedbackCommands(program);
 registerSecretCommands(program);
 registerSkillsCommands(program);
@@ -235,6 +275,7 @@ registerTeamCommands(program);
 registerWorktreeCommands(program);
 registerEnvLabCommands(program);
 registerPluginCommands(program);
+registerBoardCommands(program);
 
 const auth = program.command("auth").description("Authentication and bootstrap utilities");
 
@@ -249,6 +290,7 @@ auth
   .action(bootstrapCeoInvite);
 
 registerClientAuthCommands(auth);
+registerMcpCommands(program);
 
 async function main(): Promise<void> {
   warnIfUnsupportedNodeVersion(process.versions.node, (message) => console.warn(message));

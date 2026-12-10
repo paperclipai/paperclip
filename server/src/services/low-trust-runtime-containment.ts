@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { issues } from "@paperclipai/db";
+import { adapterSupportsRemoteManagedEnvironments } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import type { TrustPresetResolution } from "./trust-preset-resolver.js";
 import {
@@ -41,12 +42,45 @@ async function workspaceIssueWithinLowTrustBoundary(input: {
   return issueIdIsDescendantOf(input.db, input.issue.id, input.boundary.rootIssueId, input.boundary.companyId);
 }
 
+export function isLowTrustIsolatedEnvironmentDriver(
+  driver: string | null | undefined,
+  adapterType?: string | null,
+): boolean {
+  if (driver === "sandbox") {
+    return adapterType ? adapterSupportsRemoteManagedEnvironments(adapterType) : true;
+  }
+  if (driver === "plugin") {
+    return adapterType === "paperclip_runner";
+  }
+  return false;
+}
+
+export function assertLowTrustExecutionTarget(input: {
+  resolution: TrustPresetResolution;
+  executionTarget: { kind: string; transport?: string } | null | undefined;
+}) {
+  if (input.resolution.kind === "denied") {
+    throw unprocessable(input.resolution.detail, {
+      code: input.resolution.reason,
+      source: input.resolution.source,
+    });
+  }
+  if (input.resolution.kind !== "low_trust_review") return;
+  if (input.executionTarget?.kind === "remote" && input.executionTarget.transport === "sandbox") {
+    return;
+  }
+  throw unprocessable("Low-trust execution requires an isolated remote sandbox execution target.", {
+    code: "low_trust_requires_sandbox_environment",
+  });
+}
+
 export async function assertLowTrustWorkspaceIsolation(input: {
   db?: Db;
   resolution: TrustPresetResolution;
   isolatedWorkspacesEnabled: boolean;
   effectiveExecutionWorkspaceMode: string | null | undefined;
   selectedEnvironmentDriver: string | null | undefined;
+  adapterType?: string | null;
   issue: { companyId: string; id?: string | null; projectId?: string | null } | null;
 }) {
   if (input.resolution.kind === "denied") {
@@ -69,6 +103,8 @@ export async function assertLowTrustWorkspaceIsolation(input: {
   }
   if (
     !input.issue ||
+    !(input.resolution.humanDirectedIssueId && input.issue.companyId === input.resolution.boundary.companyId &&
+      input.issue.id === input.resolution.humanDirectedIssueId) &&
     !(await workspaceIssueWithinLowTrustBoundary({
       db: input.db,
       boundary: input.resolution.boundary,
@@ -79,8 +115,8 @@ export async function assertLowTrustWorkspaceIsolation(input: {
       code: "low_trust_boundary_mismatch",
     });
   }
-  if (input.selectedEnvironmentDriver !== "sandbox") {
-    throw unprocessable("Low-trust execution requires a sandbox environment driver.", {
+  if (!isLowTrustIsolatedEnvironmentDriver(input.selectedEnvironmentDriver, input.adapterType)) {
+    throw unprocessable("Low-trust execution requires a sandbox environment or Paperclip Runner plugin environment driver.", {
       code: "low_trust_requires_sandbox_environment",
     });
   }

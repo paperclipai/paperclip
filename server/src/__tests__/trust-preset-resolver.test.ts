@@ -6,6 +6,8 @@ import {
   LOW_TRUST_REVIEW_PRESET,
 } from "@paperclipai/shared";
 import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
+import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../services/heartbeat/run-lifecycle.js";
+import { PERMANENT_FAILURE_CODES } from "../services/continuation-cause.js";
 import {
   isIssueWithinLowTrustBoundary,
   resolveCoreTrustPreset,
@@ -51,6 +53,19 @@ describe("resolveCoreTrustPreset", () => {
       preset: "standard",
       boundary: null,
     });
+  });
+
+  it("intersects organizational and workspace-source project restrictions", () => {
+    const organization = { companyId, executionWorkspacePolicy: boundaryPolicy(lowTrustBoundary({ projectIds: [projectA, projectB], allowedToolClasses: ["git.read", "tests.local"] })) };
+    const source = { companyId, executionWorkspacePolicy: boundaryPolicy(lowTrustBoundary({ projectIds: [projectB, projectC], allowedToolClasses: ["git.read"] })) };
+    expect(resolveCoreTrustPreset({ companyId, project: organization })).toMatchObject({ kind: "low_trust_review" });
+    expect(resolveCoreTrustPreset({ companyId, workspaceSourceProject: source })).toMatchObject({ kind: "low_trust_review" });
+    expect(resolveCoreTrustPreset({ companyId, project: organization, workspaceSourceProject: source })).toMatchObject({
+      kind: "low_trust_review", boundary: { projectIds: [projectB], allowedToolClasses: ["git.read"] },
+    });
+    expect(resolveCoreTrustPreset({ companyId, project: organization,
+      workspaceSourceProject: { companyId, executionWorkspacePolicy: boundaryPolicy(lowTrustBoundary({ projectIds: [projectC] })) },
+    })).toMatchObject({ kind: "denied", reason: "missing_low_trust_boundary_scope" });
   });
 
   it("intersects low-trust agent, project, and issue policy boundaries", () => {
@@ -218,5 +233,10 @@ describe("resolveCoreTrustPreset", () => {
         trustBoundary: { rootIssueId },
       },
     });
+  });
+
+  it("classifies missing_low_trust_boundary_scope as a non-retryable preflight and permanent failure", () => {
+    expect(NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has("missing_low_trust_boundary_scope")).toBe(true);
+    expect((PERMANENT_FAILURE_CODES as readonly string[]).includes("missing_low_trust_boundary_scope")).toBe(true);
   });
 });

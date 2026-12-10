@@ -1,6 +1,6 @@
 export {};
 
-import type { AgentApiKeyScope } from "@paperclipai/shared";
+import type { AgentApiKeyScope, ClientScopes } from "@paperclipai/shared";
 
 declare global {
   namespace Express {
@@ -25,11 +25,18 @@ declare global {
           status?: string;
         }>;
         isInstanceAdmin?: boolean;
+        ignoreInstanceAdmin?: boolean;
+        canManageExperimentalSettings?: boolean;
         keyId?: string;
         keyScope?: AgentApiKeyScope;
+        keyCompanyId?: string | null;
+        keyLockedProfile?: string | null;
+        keyScopes?: ClientScopes | null;
         runId?: string;
         onBehalfOfUserId?: string | null;
-        source?: "local_implicit" | "session" | "board_key" | "agent_key" | "agent_jwt" | "cloud_tenant" | "none";
+        authorizingUserId?: string;
+        identityContextId?: string | null;
+        source?: "local_implicit" | "session" | "board_key" | "agent_key" | "agent_jwt" | "mcp_oauth" | "cloud_tenant" | "cloud_control" | "none";
       };
     }
   }

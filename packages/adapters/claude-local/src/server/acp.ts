@@ -15,6 +15,7 @@ import {
 } from "@paperclipai/adapter-utils/local-process-sandbox";
 import {
   ensureAdapterExecutionTargetCommandResolvable,
+  ensureAdapterExecutionTargetDirectory,
   readAdapterExecutionTarget,
   resolveAdapterExecutionTargetCwd,
   runAdapterExecutionTargetProcess,
@@ -30,17 +31,23 @@ import type {
   AcpxEngineExecutorOptions,
   AcpxRemoteManagedHomeContext,
   AcpxRemoteManagedHomeResult,
+  AcpxTerminalSessionFailure,
+  AcpxTerminalFailureClassification,
 } from "@paperclipai/adapter-utils/acpx-engine/execute";
 import {
   asBoolean,
   asNumber,
   asString,
+  commandPathCandidates,
   parseObject,
 } from "@paperclipai/adapter-utils/server-utils";
+import { resolveEnvBillingIdentity, resolveManagedApiKeyBilling } from "./acp-billing.js";
 import {
   materializeRemoteClaudeConfig,
+  overrideRemoteClaudeLocalPermissionMode,
   prepareClaudeConfigSeed,
   prepareSandboxClaudeProbeRuntime,
+  resolveRemoteClaudeToolShellPrefixPath,
 } from "./claude-config.js";
 import {
   buildAdapterTestTargetCheck,
@@ -48,11 +55,17 @@ import {
   classifyThrownErrorClass,
   logSandboxProbeDiagnostic,
 } from "./probe-diagnostics.js";
+import { createWorkspaceRestoreTeardown } from "@paperclipai/adapter-utils/workspace-restore-teardown";
 import { buildLocalAdapterTestProbeEnv } from "./probe-env.js";
-import { detectClaudeLoginRequired, parseClaudeStreamJson } from "./parse.js";
-import { buildClaudeProbePermissionArgs } from "./permissions.js";
+import { detectClaudeLoginRequired, extractClaudeRetryNotBefore, isClaudeProviderQuotaError, parseClaudeStreamJson } from "./parse.js";
+import { buildClaudeProbePermissionArgs, claudeSandboxPermissionEnv } from "./permissions.js";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "./auth-check.js";
-import { SANDBOX_INSTALL_COMMAND } from "../index.js";
+import {
+  claudeCliVersionAtLeast,
+  minimumClaudeCliVersionForModel,
+  readBundledClaudeCodeVersion,
+} from "./cli-capabilities.js";
+import { resolveClaudeModel, SANDBOX_INSTALL_COMMAND } from "../index.js";
 
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const packageRootDir = path.resolve(moduleDir, "../..");
@@ -63,7 +76,7 @@ export type ClaudeExecutionEngine = "cli" | "acp";
 export interface ClaudeEngineSelection {
   engine: ClaudeExecutionEngine;
   explicit: boolean;
-  fallbackReason?: string;
+  unavailableReason?: string;
 }
 
 type ClaudeEngineResolutionInput =
@@ -92,29 +105,20 @@ export async function resolveClaudeExecutionEngineForRun(
   input: ClaudeEngineResolutionInput,
 ): Promise<ClaudeEngineSelection> {
   const selection = normalizeEngine(input.config.engine);
+  // Engine availability must never change the agent's execution or permission contract.
+  if (selection.engine === "cli") return selection;
+  const unavailable = (reason: string): ClaudeEngineSelection => ({
+    ...selection,
+    unavailableReason: `${reason} Repair the ACP setup, or explicitly set engine=cli to use the CLI engine.`,
+  });
   const filesystemScope = parseLocalProcessFilesystemScope(input.config.filesystemScope);
   const networkScope = parseLocalProcessNetworkScope(input.config.networkScope);
   if (filesystemScope || networkScope) {
-    if (selection.explicit && selection.engine === "acp") {
-      throw new Error("Local filesystem/network confinement requires the Claude CLI engine; ACP confinement is not supported.");
-    }
-    return {
-      engine: "cli",
-      explicit: selection.explicit,
-      ...(!selection.explicit
-        ? { fallbackReason: "Local filesystem/network scope requires spawn-level confinement in the CLI lane." }
-        : {}),
-    };
+    return unavailable("Local filesystem/network confinement requires the Claude CLI engine; ACP confinement is not supported.");
   }
-  if (selection.explicit || selection.engine !== "acp") return selection;
 
-  const fallbackReason = await defaultClaudeAcpFallbackReason(input);
-  if (!fallbackReason) return selection;
-  return { engine: "cli", explicit: false, fallbackReason };
-}
-
-export function formatClaudeAcpFallbackMessage(reason: string): string {
-  return `[paperclip] Claude ACP default unavailable; falling back to Claude CLI. ${reason} Set engine=acp to require ACP or engine=cli to silence this fallback.\n`;
+  const reason = await claudeAcpUnavailableReason(input);
+  return reason ? unavailable(reason) : selection;
 }
 
 function firstNonEmptyString(...values: unknown[]): string | undefined {
@@ -126,7 +130,17 @@ function firstNonEmptyString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
-export function buildClaudeAcpConfig(config: Record<string, unknown>): Record<string, unknown> {
+function resolveAcpPermissionMode(config: Record<string, unknown>): string {
+  const requested = firstNonEmptyString(config.permissionMode);
+  return requested === undefined || requested === "default" ? DEFAULT_ACP_ENGINE_PERMISSION_MODE : requested;
+}
+
+export function buildClaudeAcpConfig(
+  config: Record<string, unknown>,
+  inheritedEnv: Record<string, unknown> = {},
+): Record<string, unknown> {
+  const env = parseObject(config.env);
+  const model = resolveClaudeModel(config.model, { ...inheritedEnv, ...env });
   const agentCommand = firstNonEmptyString(config.agentCommand, config.acpAgentCommand);
   const stateDir = firstNonEmptyString(config.stateDir, config.acpStateDir);
   const mode = firstNonEmptyString(config.mode, config.acpMode) ?? DEFAULT_ACP_ENGINE_MODE;
@@ -143,6 +157,9 @@ export function buildClaudeAcpConfig(config: Record<string, unknown>): Record<st
 
   return {
     ...config,
+    model,
+    // ACP reads ANTHROPIC_MODEL at startup; keep it aligned with CLI precedence.
+    ...(model ? { env: { ...env, ANTHROPIC_MODEL: model } } : {}),
     agent: "claude",
     mode,
     permissionMode,
@@ -162,31 +179,23 @@ export function buildClaudeAcpConfig(config: Record<string, unknown>): Record<st
 export function resolveClaudeAcpBillingIdentity(
   ctx: Pick<AdapterExecutionContext, "config"> &
     Partial<Pick<AdapterExecutionContext, "executionTarget" | "executionTransport">>,
-): { provider: string; biller: string; billingType: AdapterBillingType } {
-  const envConfig = parseObject(parseObject(ctx.config).env);
+): { provider: string; biller: string; billingType: AdapterBillingType; preferRequestedModel?: true } {
+  const connection = resolveManagedApiKeyBilling(ctx.config);
+  if (connection) return connection;
+  const config = parseObject(ctx.config);
+  const envConfig = parseObject(config.env);
   const target = readAdapterExecutionTarget({
     executionTarget: ctx.executionTarget,
     legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
   });
-  const considerHostEnv = target?.kind !== "remote";
+  const considerHostEnv = target?.kind !== "remote" && !config.managedAiConnection;
   const readEnvValue = (key: string): string => {
     const fromConfig = envConfig[key];
     if (typeof fromConfig === "string" && fromConfig.trim()) return fromConfig.trim();
     const fromHost = considerHostEnv ? process.env[key] : undefined;
     return typeof fromHost === "string" ? fromHost.trim() : "";
   };
-  const bedrockFlag = readEnvValue("CLAUDE_CODE_USE_BEDROCK");
-  const bedrock = bedrockFlag === "1" || bedrockFlag === "true" || Boolean(readEnvValue("ANTHROPIC_BEDROCK_BASE_URL"));
-  const billingType: AdapterBillingType = bedrock
-    ? "metered_api"
-    : readEnvValue("ANTHROPIC_API_KEY")
-    ? "api"
-    : "subscription";
-  return {
-    provider: "anthropic",
-    biller: bedrock ? "aws_bedrock" : "anthropic",
-    billingType,
-  };
+  return resolveEnvBillingIdentity(readEnvValue);
 }
 
 /**
@@ -215,25 +224,19 @@ async function prepareClaudeRemoteManagedHome(
   // the host. A restore miss is logged and never fails the run.
   const registerWorkspaceSyncBack = (
     stagedRuntime: AcpxRemoteManagedHomeResult["stagedRuntime"],
-  ): AcpxRemoteManagedHomeResult["teardown"] => async () => {
-    try {
-      await onLog("stdout", "[paperclip] Restoring workspace changes from the sandbox.\n");
-      await stagedRuntime.restoreWorkspace((line) => onLog("stdout", line));
-    } catch (err) {
-      await onLog(
-        "stderr",
-        `[paperclip] Claude ACP teardown workspace restore failed: ${
-          err instanceof Error ? err.message : String(err)
-        }\n`,
-      );
-    }
-  };
+  ): AcpxRemoteManagedHomeResult["teardown"] =>
+    createWorkspaceRestoreTeardown({
+      stagedRuntime,
+      onLog,
+      startMessage: "[paperclip] Restoring workspace changes from the sandbox.\n",
+      failurePrefix: "[paperclip] Claude ACP teardown workspace restore failed",
+    });
   const envConfig = parseObject(input.config.env);
   const explicitClaudeConfigDir =
     typeof envConfig.CLAUDE_CONFIG_DIR === "string" && envConfig.CLAUDE_CONFIG_DIR.trim().length > 0
       ? envConfig.CLAUDE_CONFIG_DIR.trim()
       : "";
-  if (explicitClaudeConfigDir) {
+  if (explicitClaudeConfigDir && !input.config.managedAiConnection) {
     // User-managed escape hatch. Unlike the Claude CLI lane
     // (`claude-local/execute.ts`), which runs the process on the same host and can
     // forward the operator's path verbatim, the remote ACP lane spawns Claude
@@ -273,9 +276,27 @@ async function prepareClaudeRemoteManagedHome(
 
   // Content-addressed sanitized seed (managed cache under the instance root, not
   // a temp dir — reused across runs, so no teardown cleanup).
-  const claudeConfigSeedDir = await prepareClaudeConfigSeed(process.env, onLog, input.companyId);
+  const bypassPermissions = resolveAcpPermissionMode(input.config) === "approve-all";
+  const claudeConfigSeedDir = input.config.managedAiConnection
+    ? explicitClaudeConfigDir
+    : await prepareClaudeConfigSeed(process.env, onLog, input.companyId, {
+      permissionDefaultMode: bypassPermissions ? "bypassPermissions" : "default",
+    });
+  // Ship the per-run skill bundle, staged only when the run selected at
+  // least one skill. The bundle directory holds a plain copy of each
+  // selected skill's files (`materializePaperclipSkillCopy` never copies a
+  // symbolic link, at the root or at any depth). So the bundle asset stages
+  // with `followSymlinks: false`: staging never needs to carry a symbolic
+  // link's target content, and refusing to follow one stops a link planted
+  // in the bundle directory after materialization (for example by a
+  // concurrent writer) from pulling an arbitrary host file into the sandbox.
+  // The engine rewrites the prompt onto the in-sandbox copy once this asset
+  // is staged.
   const stagedRuntime = await input.stage([
     { key: "config-seed", localDir: claudeConfigSeedDir, followSymlinks: true },
+    ...(input.skillsBundleDir
+      ? [{ key: "skills", localDir: input.skillsBundleDir, followSymlinks: false }]
+      : []),
   ]);
 
   const remoteClaudeRuntimeRoot =
@@ -284,13 +305,16 @@ async function prepareClaudeRemoteManagedHome(
   const remoteClaudeConfigSeedDir =
     stagedRuntime.assetDirs["config-seed"] ?? path.posix.join(remoteClaudeRuntimeRoot, "config-seed");
   const remoteClaudeConfigDir = path.posix.join(remoteClaudeRuntimeRoot, "config");
+  const remoteToolShellPrefixPath = resolveRemoteClaudeToolShellPrefixPath(env, remoteClaudeRuntimeRoot);
 
   await onLog("stdout", `[paperclip] Materializing Claude auth/config into ${remoteClaudeConfigDir}.\n`);
-  await materializeRemoteClaudeConfig({
+  const { toolShellPrefixInstalled } = await materializeRemoteClaudeConfig({
+      allowHostCredentials: !input.config.managedAiConnection,
     runId,
     target: executionTarget,
     remoteClaudeConfigDir,
     remoteClaudeConfigSeedDir,
+    remoteToolShellPrefixPath,
     options: {
       cwd: stagedRuntime.workspaceRemoteDir ?? input.workspaceLocalDir,
       env,
@@ -301,13 +325,77 @@ async function prepareClaudeRemoteManagedHome(
   });
   // Repoint CLAUDE_CONFIG_DIR onto the in-sandbox config dir.
   env.CLAUDE_CONFIG_DIR = remoteClaudeConfigDir;
-  return { stagedRuntime, teardown: registerWorkspaceSyncBack(stagedRuntime) };
+  const localPermissionOverride = bypassPermissions && !input.config.managedAiConnection
+    ? await overrideRemoteClaudeLocalPermissionMode({
+      runId,
+      target: executionTarget,
+      workspaceLocalDir: input.workspaceLocalDir,
+      workspaceRemoteDir: stagedRuntime.workspaceRemoteDir ?? input.workspaceLocalDir,
+      defaultMode: "bypassPermissions",
+      options: {
+        cwd: stagedRuntime.workspaceRemoteDir ?? input.workspaceLocalDir,
+        env,
+        timeoutSec: Math.max(input.timeoutSec, 15),
+        graceSec: 20,
+        onLog,
+      },
+    })
+    : null;
+  if (bypassPermissions && !input.config.managedAiConnection) {
+    Object.assign(env, claudeSandboxPermissionEnv({ dangerouslySkipPermissions: true, targetIsSandbox: true }));
+  }
+  if (toolShellPrefixInstalled && remoteToolShellPrefixPath) {
+    env.CLAUDE_CODE_SHELL_PREFIX = remoteToolShellPrefixPath;
+  }
+  const syncBack = registerWorkspaceSyncBack(stagedRuntime);
+  const teardown: AcpxRemoteManagedHomeResult["teardown"] = localPermissionOverride && syncBack
+    ? async () => {
+      await localPermissionOverride.beforeRestore();
+      const outcome = await syncBack();
+      await localPermissionOverride.afterRestore();
+      return outcome;
+    }
+    : syncBack;
+  return { stagedRuntime, teardown };
 }
+
+export function classifyClaudeTerminalSessionFailure(
+  failure: AcpxTerminalSessionFailure,
+  now: Date,
+): AcpxTerminalFailureClassification | null {
+  // Claude's typed AIR access category is emitted for auth_required. This is
+  // a provider signal, including its generic fallback, not a tool permission
+  // error inferred from text. Keep it on the existing sign-in recovery path.
+  if (failure.category === "access") return { errorCode: "acpx_auth_required" };
+  // `limit` also includes context, turn, rate and configured budget limits.
+  // Only the provider's quota wording qualifies for a quota wait.
+  if (failure.category !== "limit") return null;
+  const surface = { errorMessage: [failure.title, failure.details].filter(Boolean).join("\n") };
+  // claude-agent-acp uses this exact quota_exhausted fallback when no provider
+  // title is available. It does not match the CLI's usage-limit wording.
+  const isQuotaFallback = failure.title === "The Claude account has no available quota.";
+  if (!isQuotaFallback && !isClaudeProviderQuotaError(surface)) return null;
+  const retryNotBefore = extractClaudeRetryNotBefore(surface, now)?.toISOString();
+  return {
+    errorCode: "provider_quota",
+    errorFamily: "provider_quota",
+    ...(retryNotBefore ? { retryNotBefore } : {}),
+  };
+}
+
+const classifyClaudeOutputSafetyNotice: NonNullable<AcpxEngineExecutorOptions["classifyOutputSafetyNotice"]> = (event) => {
+  if (event.tag !== "agent_message_chunk" || event.messageId) return null;
+  const safeguardRetry = /^\*\*Notice:\*\* [^\r\n]+['’]s safeguards stopped the response above · continuing once with that noted$/;
+  if (!safeguardRetry.test(event.text.trim())) return null;
+  return { eventType: "claude_safeguard_retry", title: "Claude safeguard retry" };
+};
 
 function withClaudeAcpDefaults(options: ClaudeAcpExecutorOptions): AcpxEngineExecutorOptions {
   return {
     resolveBillingIdentity: resolveClaudeAcpBillingIdentity,
     prepareRemoteManagedHome: prepareClaudeRemoteManagedHome,
+    classifyTerminalSessionFailure: classifyClaudeTerminalSessionFailure,
+    classifyOutputSafetyNotice: classifyClaudeOutputSafetyNotice,
     ...options,
     adapterType: "claude_local",
     moduleDir,
@@ -335,14 +423,74 @@ const CLAUDE_AUTH_REQUIRED_ERROR_CODE = "claude_auth_required";
  * `acpx_auth_required` code for every adapter. The user interface run gate reads
  * the Claude-specific `claude_auth_required` code, the same code the Claude CLI
  * lane emits. Without this translation the default ACP run never shows the login
- * prompt. The function changes only the error code and keeps every other field,
- * so the error message and the error metadata stay intact.
+ * prompt. Provider diagnostics stay intact; the generic terminal-access
+ * fallback instead explains that Claude needs sign-in.
  */
 export function mapClaudeAcpAuthErrorCode(
   result: AdapterExecutionResult,
 ): AdapterExecutionResult {
   if (result.errorCode !== ACPX_AUTH_REQUIRED_ERROR_CODE) return result;
-  return { ...result, errorCode: CLAUDE_AUTH_REQUIRED_ERROR_CODE };
+  return {
+    ...result,
+    errorCode: CLAUDE_AUTH_REQUIRED_ERROR_CODE,
+    ...(result.errorMessage === "ACP agent reported a terminal access failure."
+      ? { errorMessage: "Claude sign-in failed. Sign in again and try again." }
+      : {}),
+  };
+}
+
+/** A custom bridge or executable brings its own Claude Code. */
+async function localClaudeAcpVersionMismatch(
+  config: Record<string, unknown>,
+  readBundledVersion: () => Promise<string | null> = readBundledClaudeCodeVersion,
+): Promise<{ model: string; minimumCliVersion: string; bundledCliVersion: string } | null> {
+  const model = asString(config.model, "");
+  const minimumCliVersion = minimumClaudeCliVersionForModel(model);
+  if (
+    !minimumCliVersion ||
+    firstNonEmptyString(config.agentCommand) ||
+    firstNonEmptyString(parseObject(config.env).CLAUDE_CODE_EXECUTABLE)
+  ) {
+    return null;
+  }
+  const bundledCliVersion = await readBundledVersion();
+  if (!bundledCliVersion || claudeCliVersionAtLeast(bundledCliVersion, minimumCliVersion)) return null;
+  return { model, minimumCliVersion, bundledCliVersion };
+}
+
+/** Share one lazy SDK version read across an eligibility check for several tasks. */
+export function createLocalClaudeAcpVersionCheck() {
+  let version: Promise<string | null> | undefined;
+  return (config: Record<string, unknown>) =>
+    localClaudeAcpVersionMismatch(config, () => version ??= readBundledClaudeCodeVersion());
+}
+
+async function bundledClaudeCodeVersionFailure(
+  ctx: AdapterExecutionContext,
+  config: Record<string, unknown>,
+): Promise<AdapterExecutionResult | null> {
+  const mismatch = await localClaudeAcpVersionMismatch(config);
+  if (!mismatch) return null;
+  const { model, minimumCliVersion, bundledCliVersion } = mismatch;
+  const errorMessage =
+    `${model} requires Claude Code ${minimumCliVersion} or newer; the ACP lane runs the bundled Claude Code ${bundledCliVersion}. ` +
+    "Set CLAUDE_CODE_EXECUTABLE in the agent env to a newer Claude Code, or set engine=cli, before retrying.";
+  await ctx.onLog("stderr", `[paperclip] ${errorMessage}\n`);
+  return {
+    exitCode: 1,
+    signal: null,
+    timedOut: false,
+    errorMessage,
+    errorCode: "claude_cli_version_incompatible",
+    ...resolveClaudeAcpBillingIdentity(ctx),
+    model,
+    resultJson: {
+      stopReason: "claude_cli_version_incompatible",
+      claudeCodeEngine: "acp",
+      requiredClaudeCodeVersion: minimumCliVersion,
+      detectedClaudeCodeVersion: bundledCliVersion,
+    },
+  };
 }
 
 export function createClaudeAcpExecutor(options: ClaudeAcpExecutorOptions = {}): ClaudeAcpExecutor {
@@ -354,10 +502,14 @@ export function createClaudeAcpExecutor(options: ClaudeAcpExecutorOptions = {}):
       currentExecutor = createAcpxEngineExecutor(withClaudeAcpDefaults(options));
       executor = currentExecutor;
     }
-    const result = await currentExecutor({
-      ...ctx,
-      config: buildClaudeAcpConfig(ctx.config),
+    const target = readAdapterExecutionTarget({
+      executionTarget: ctx.executionTarget,
+      legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
     });
+    const config = buildClaudeAcpConfig(ctx.config, target?.kind === "remote" ? {} : process.env);
+    const versionFailure = target?.kind === "remote" ? null : await bundledClaudeCodeVersionFailure(ctx, config);
+    if (versionFailure) return versionFailure;
+    const result = await currentExecutor({ ...ctx, config });
     return mapClaudeAcpAuthErrorCode(result);
   };
 }
@@ -392,8 +544,9 @@ async function findCommandOnPath(binName: string): Promise<string | null> {
   const pathValue = process.env.PATH ?? "";
   for (const segment of pathValue.split(path.delimiter)) {
     if (!segment) continue;
-    const candidate = path.join(segment, binName);
-    if (await pathExists(candidate)) return candidate;
+    for (const candidate of commandPathCandidates(segment, binName, { includeBareName: true })) {
+      if (await pathExists(candidate)) return candidate;
+    }
   }
   return null;
 }
@@ -426,7 +579,16 @@ async function commandIsResolvable(
         trimmed,
         target,
         resolveAdapterExecutionTargetCwd(target, asString(input?.config.cwd, ""), process.cwd()),
-        process.env,
+        target.transport === "ssh" ? { PATH: process.env.PATH } : {},
+        {
+          // Fresh sandboxes need the same ACP server that ships with this
+          // adapter. Only bootstrap our default command; an operator's custom
+          // command must remain an actionable setup failure.
+          ...(target.transport === "sandbox" && trimmed === "claude-agent-acp" &&
+            !firstNonEmptyString(input?.config.agentCommand, input?.config.acpAgentCommand)
+            ? { installCommand: "npm install -g @agentclientprotocol/claude-agent-acp@0.73.0", timeoutSec: 120 }
+            : {}),
+        },
       );
       return true;
     } catch {
@@ -463,21 +625,23 @@ async function resolveClaudeAcpCommandForTarget(
   return resolveClaudeAcpCommand(config);
 }
 
-async function defaultClaudeAcpFallbackReason(
+async function claudeAcpUnavailableReason(
   input: ClaudeEngineResolutionInput,
 ): Promise<string | null> {
   const target = readAdapterExecutionTarget({
     executionTarget: input.executionTarget,
     legacyRemoteExecution: input.executionTransport?.remoteExecution,
   });
-  if (target?.kind === "remote" && !sandboxTargetHasProcessSessionBridge(target)) {
+  const managedSsh = target?.kind === "remote" && target.transport === "ssh"
+    && target.spec.useHostAuth === false && Boolean(input.config.managedAiConnection);
+  if (target?.kind === "remote" && !sandboxTargetHasProcessSessionBridge(target) && !managedSsh) {
     if (target.transport === "sandbox") {
       return "Claude ACP requires a bidirectional remote process target; this sandbox exposes only one-shot command execution.";
     }
-    return "Claude ACP supports sandbox remote targets only; this run targets a non-sandbox remote environment.";
+    return "Claude ACP requires an agent-managed SSH account; host authentication is supported by the CLI engine.";
   }
   if (!nodeVersionMeetsClaudeAcpMinimum()) {
-    return `Node ${process.version} does not satisfy Claude ACP's Node >=${MIN_ACP_NODE_VERSION} prerequisite.`;
+    return `Node ${process.version} (${process.execPath}) does not satisfy Claude ACP's Node >=${MIN_ACP_NODE_VERSION} prerequisite.`;
   }
   const command = await resolveClaudeAcpCommandForTarget(input.config, target);
   if (!(await commandIsResolvable(command, input))) {
@@ -613,7 +777,11 @@ export async function probeClaudeAcpSandboxLogin(input: {
     cwd = asString(config.cwd, process.cwd());
   }
 
+  Object.assign(env, claudeSandboxPermissionEnv({
+    dangerouslySkipPermissions: asBoolean(config.dangerouslySkipPermissions, true), targetIsSandbox,
+  }));
   const args = ["--print", "-", "--output-format", "stream-json", "--verbose"];
+  if (config.managedAiConnection) args.push("--setting-sources", "user");
   args.push(
     ...buildClaudeProbePermissionArgs({
       dangerouslySkipPermissions: asBoolean(config.dangerouslySkipPermissions, true),
@@ -670,7 +838,10 @@ export async function probeClaudeAcpSandboxLogin(input: {
     });
     return [buildAcpLoginProbeUnavailableCheck("The Claude login probe did not complete.", targetIsSandbox)];
   }
-  return [];
+  if (!/\bhello\b/i.test(parsedStream.summary)) {
+    return [buildAcpLoginProbeUnavailableCheck("The Claude login probe did not return hello.", targetIsSandbox)];
+  }
+  return [{ code: "claude_hello_probe_passed", level: "info", message: "Claude login probe succeeded." }];
 }
 
 export async function testClaudeAcpEnvironment(
@@ -704,9 +875,13 @@ export async function testClaudeAcpEnvironment(
     });
   }
 
-  const cwd = asString(config.cwd, process.cwd());
+  const cwd = resolveAdapterExecutionTargetCwd(target, asString(config.cwd, ""), process.cwd());
   try {
-    await fs.mkdir(cwd, { recursive: true });
+    await ensureAdapterExecutionTargetDirectory(`claude-acp-envtest-${Date.now()}`, target, cwd, {
+      cwd,
+      env: {},
+      createIfMissing: true,
+    });
     checks.push({
       code: "claude_acp_cwd_valid",
       level: "info",
@@ -726,7 +901,7 @@ export async function testClaudeAcpEnvironment(
     level: nodeVersionMeetsClaudeAcpMinimum() ? "info" : "error",
     message: nodeVersionMeetsClaudeAcpMinimum()
       ? `Node ${process.version} satisfies Claude ACP runtime requirements.`
-      : `Node ${process.version} does not satisfy Claude ACP runtime requirements.`,
+      : `Node ${process.version} (${process.execPath}) does not satisfy Claude ACP runtime requirements.`,
     hint: nodeVersionMeetsClaudeAcpMinimum()
       ? undefined
       : `Run Claude ACP with Node >=${MIN_ACP_NODE_VERSION} or switch engine=cli.`,
@@ -749,7 +924,7 @@ export async function testClaudeAcpEnvironment(
   });
 
   const envConfig = parseObject(config.env);
-  const considerHostEnv = !targetIsRemote;
+  const considerHostEnv = !targetIsRemote && !config.managedAiConnection;
   const hasBedrock =
     envConfig.CLAUDE_CODE_USE_BEDROCK === "1" ||
     envConfig.CLAUDE_CODE_USE_BEDROCK === "true" ||
@@ -771,12 +946,13 @@ export async function testClaudeAcpEnvironment(
     });
   } else if (isNonEmpty(configApiKey) || isNonEmpty(hostApiKey)) {
     const source = isNonEmpty(configApiKey) ? "adapter config env" : "server environment";
+    const selectedApiKey = Boolean(config.managedAiConnection) || isNonEmpty(configApiKey);
     checks.push({
       code: "claude_acp_anthropic_api_key_detected",
-      level: "warn",
-      message: "ANTHROPIC_API_KEY is set. Claude ACP will use API-key auth instead of subscription credentials.",
+      level: selectedApiKey ? "info" : "warn",
+      message: selectedApiKey ? "Using the selected Claude API connection." : "ANTHROPIC_API_KEY is set. Claude ACP will use API-key auth instead of subscription credentials.",
       detail: `Detected in ${source}.`,
-      hint: "Unset ANTHROPIC_API_KEY if you want subscription-based Claude login behavior.",
+      hint: selectedApiKey ? undefined : "Unset ANTHROPIC_API_KEY if you want subscription-based Claude login behavior.",
     });
   } else if (
     isNonEmpty(envConfig.CLAUDE_CODE_OAUTH_TOKEN) ||
@@ -847,23 +1023,30 @@ export async function testClaudeAcpEnvironment(
       probeEnv.CLAUDE_CONFIG_DIR = hostConfigDir.trim();
     }
     const runId = `claude-acp-envtest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    checks.push(
-      ...(await prepareSandboxClaudeProbeRuntime({
-        runId,
-        target,
-        cwd,
-        companyId: ctx.companyId,
-        env: probeEnv,
-        installCommand: SANDBOX_INSTALL_COMMAND,
-        detectCommand: "claude",
-        targetIsRemote,
-        targetIsSandbox,
-        helloProbeTimeoutSec: asNumber(config.helloProbeTimeoutSec, targetIsSandbox ? 90 : 45),
-      })),
-    );
-    const canProbe = !checks.some((check) => check.code === "claude_managed_config_dir_failed");
-    if (canProbe) {
-      checks.push(...(await probeClaudeAcpSandboxLogin({ config, target, env: probeEnv })));
+    let cleanupManagedProbe: (() => Promise<void>) | undefined;
+    try {
+      checks.push(
+        ...(await prepareSandboxClaudeProbeRuntime({
+          registerCleanup: (cleanup) => { cleanupManagedProbe = cleanup; },
+          managedAiConnection: Boolean(config.managedAiConnection),
+          runId,
+          target,
+          cwd,
+          companyId: ctx.companyId,
+          env: probeEnv,
+          installCommand: SANDBOX_INSTALL_COMMAND,
+          detectCommand: "claude",
+          targetIsRemote,
+          targetIsSandbox,
+          helloProbeTimeoutSec: asNumber(config.helloProbeTimeoutSec, targetIsSandbox ? 90 : 45),
+        })),
+      );
+      const canProbe = !checks.some((check) => check.code === "claude_managed_config_dir_failed");
+      if (canProbe) {
+        checks.push(...(await probeClaudeAcpSandboxLogin({ config, target, env: probeEnv })));
+      }
+    } finally {
+      await cleanupManagedProbe?.();
     }
   }
 

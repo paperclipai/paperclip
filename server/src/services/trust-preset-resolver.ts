@@ -13,7 +13,7 @@ type JsonRecord = Record<string, unknown>;
 
 export const LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH = 12;
 
-export type TrustPresetPolicySource = "agent" | "project" | "issue" | "run";
+export type TrustPresetPolicySource = "agent" | "project" | "workspace_source_project" | "issue" | "run";
 
 export type ResolveCoreTrustPresetInput = {
   companyId: string;
@@ -22,6 +22,10 @@ export type ResolveCoreTrustPresetInput = {
     permissions?: unknown;
   } | null;
   project?: {
+    companyId?: string | null;
+    executionWorkspacePolicy?: unknown;
+  } | null;
+  workspaceSourceProject?: {
     companyId?: string | null;
     executionWorkspacePolicy?: unknown;
   } | null;
@@ -35,13 +39,19 @@ export type ResolveCoreTrustPresetInput = {
   } | null;
 };
 
-export type TrustPresetDenyReason =
-  | "unsupported_trust_preset"
-  | "invalid_authorization_policy"
-  | "invalid_low_trust_boundary"
-  | "cross_company_boundary"
-  | "conflicting_low_trust_boundary"
-  | "missing_low_trust_boundary_scope";
+export const TRUST_PRESET_DENY_REASONS = [
+  "unsupported_trust_preset",
+  "invalid_authorization_policy",
+  "invalid_low_trust_boundary",
+  "cross_company_boundary",
+  "conflicting_low_trust_boundary",
+  "missing_low_trust_boundary_scope",
+] as const;
+
+export type TrustPresetDenyReason = (typeof TRUST_PRESET_DENY_REASONS)[number];
+
+export const MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL =
+  "Low-trust review requires a concrete project, root issue, or issue-id boundary.";
 
 export type TrustPresetResolution =
   | {
@@ -53,6 +63,8 @@ export type TrustPresetResolution =
   | {
     kind: "low_trust_review";
     preset: typeof LOW_TRUST_REVIEW_PRESET;
+    /** Server-derived authority for this run's exact task; never a policy input. */
+    humanDirectedIssueId?: string;
     boundary: LowTrustBoundary & { companyId: string };
     sourcePresets: Partial<Record<TrustPresetPolicySource, TrustPreset>>;
   }
@@ -278,6 +290,12 @@ export function resolveCoreTrustPreset(input: ResolveCoreTrustPresetInput): Trus
   if ("kind" in project) return project;
   sources.push(project);
 
+  const workspaceSourcePolicy = asRecord(input.workspaceSourceProject?.executionWorkspacePolicy);
+  const workspaceSource = parseSource("workspace_source_project", input.workspaceSourceProject?.companyId,
+    workspaceSourcePolicy, workspaceSourcePolicy?.authorizationPolicy, sourcePresets);
+  if ("kind" in workspaceSource) return workspaceSource;
+  sources.push(workspaceSource);
+
   const issuePolicy = asRecord(input.issue?.executionPolicy);
   const issue = parseSource("issue", input.issue?.companyId, issuePolicy, issuePolicy?.authorizationPolicy, sourcePresets);
   if ("kind" in issue) return issue;
@@ -324,7 +342,7 @@ export function resolveCoreTrustPreset(input: ResolveCoreTrustPresetInput): Trus
     return deny(
       "missing_low_trust_boundary_scope",
       null,
-      "Low-trust review requires a concrete project, root issue, or issue-id boundary.",
+      MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL,
       sourcePresets,
     );
   }
