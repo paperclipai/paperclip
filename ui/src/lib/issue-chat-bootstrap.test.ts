@@ -16,6 +16,7 @@ import {
 } from "./issue-chat-bootstrap";
 import { queryKeys } from "./queryKeys";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "./issueChatBootstrapCache";
+import { recentIssueActivityQueryKey } from "./issue-chat-history-queries";
 
 const chatBootstrap = vi.hoisted(() => vi.fn());
 vi.mock("@/api/issues", () => ({ issuesApi: { chatBootstrap } }));
@@ -207,6 +208,39 @@ describe("startIssueChatBootstrap", () => {
     expect(read).toHaveBeenCalledOnce();
   });
 
+  it("opens a task on its own request instead of waiting for a slow preload of ten tasks", async () => {
+    // Recents' preload of ten tasks is still loading (each task costs the server time).
+    let answerBatch!: (value: unknown) => void;
+    chatBootstrap.mockImplementationOnce(() => new Promise((resolve) => { answerBatch = resolve; }));
+    const batchRefs = Array.from({ length: 10 }, (_, index) => ({ id: idFor(index + 1), identifier: `ABC-${index + 1}` }));
+    void loadIssueChatBootstraps(client, "company-1", batchRefs);
+    await Promise.resolve();
+    // The person opens one of them: the page reads by identifier, a later read by id.
+    startIssueChatBootstrap(client, "company-1", "ABC-4");
+    const ownRead = vi.fn();
+    const byIdentifier = readFromIssueChatBootstrap(client, ["unread", "ABC-4"], "ABC-4", (bootstrap) => bootstrap.recentActivity, ownRead);
+    const byId = readFromIssueChatBootstrap(client, ["unread", idFor(4)], idFor(4), (bootstrap) => bootstrap.issue.identifier, ownRead);
+    await expect(byIdentifier).resolves.toEqual([{ id: "event-4" }]);
+    await expect(byId).resolves.toBe("ABC-4");
+    expect(ownRead).not.toHaveBeenCalled();
+    expect(requestedRefs()).toEqual([batchRefs.map((task) => task.id).join(","), "ABC-4"]);
+    // The preload's later answer seeds the other tasks and does not replace the newer read.
+    answerBatch({ items: batchRefs.map((task) => item(task.id, { recentActivity: [{ id: "stale" }] as never })) });
+    await vi.waitFor(() => expect(client.getQueryData([...queryKeys.issues.detail("ABC-5"), "core"])).toMatchObject({ identifier: "ABC-5" }));
+    expect(client.getQueryData(recentIssueActivityQueryKey("ABC-4"))).toEqual([{ id: "event-4" }]);
+  });
+
+  it("still shares a loading request that was made for this task alone", async () => {
+    let answer!: (value: unknown) => void;
+    chatBootstrap.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    startIssueChatBootstrap(client, "company-1", "ABC-7");
+    await Promise.resolve();
+    startIssueChatBootstrap(client, "company-1", "ABC-7");
+    answer(respondWith(["ABC-7"]));
+    await expect(readFromIssueChatBootstrap(client, ["unread", "ABC-7"], "ABC-7", (bootstrap) => bootstrap.issue.identifier, vi.fn())).resolves.toBe("ABC-7");
+    expect(requestedRefs()).toEqual(["ABC-7"]);
+  });
+
   it("ignores an early fetch for another task and loads this one through the company endpoint", async () => {
     (window as unknown as Record<string, unknown>)[EARLY_CHAT_BOOTSTRAP_GLOBAL] = { ref: "ABC-1", promise: Promise.resolve(item("ABC-1")) };
     startIssueChatBootstrap(client, "company-1", "ABC-2");
@@ -241,6 +275,64 @@ describe("background preloads", () => {
     const read = vi.fn().mockResolvedValue([{ id: "new" }]);
     await expect(readFromIssueChatBootstrap(client, key, "ABC-4", (bootstrap) => bootstrap.interactions, read)).resolves.toEqual([{ id: "new" }]);
     expect(read).toHaveBeenCalledOnce();
+  });
+
+  it("serializes concurrent background warmups and skips tasks warmed under another alias", async () => {
+    let concurrent = 0;
+    let maxConcurrent = 0;
+    let releaseFirst!: () => void;
+    chatBootstrap.mockImplementationOnce(async (_companyId: string, refs: string[]) => {
+      maxConcurrent = Math.max(maxConcurrent, ++concurrent);
+      await new Promise<void>((resolve) => { releaseFirst = resolve; });
+      concurrent--;
+      return respondWith(refs);
+    }).mockImplementation(async (_companyId: string, refs: string[]) => {
+      maxConcurrent = Math.max(maxConcurrent, ++concurrent);
+      await Promise.resolve();
+      concurrent--;
+      return respondWith(refs);
+    });
+
+    const first = loadIssueChatBootstraps(client, "company-1", ["ABC-1", "ABC-2"], { background: true });
+    await Promise.resolve();
+    // Second caller asks by UUID only for ABC-1 plus a cold task ABC-3 while the first is in flight.
+    const second = loadIssueChatBootstraps(client, "company-1", [
+      { id: idFor(1), identifier: null },
+      { id: idFor(3), identifier: "ABC-3" },
+    ], { background: true });
+    await Promise.resolve();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    releaseFirst();
+    await Promise.all([first, second]);
+    expect(maxConcurrent).toBe(1);
+    expect(requestedRefs()).toEqual(["ABC-1,ABC-2", idFor(3)]);
+  });
+
+  it("lets a foreground open bypass an in-flight background warmup immediately", async () => {
+    let releaseBackground!: () => void;
+    chatBootstrap.mockImplementationOnce(async (_companyId: string, refs: string[]) => {
+      await new Promise<void>((resolve) => { releaseBackground = resolve; });
+      return respondWith(refs);
+    });
+
+    const bg = loadIssueChatBootstraps(client, "company-1", ["ABC-1", "ABC-2"], { background: true });
+    await Promise.resolve();
+    const fg = startIssueChatBootstrap(client, "company-1", "ABC-9");
+    await fg;
+    expect(requestedRefs()).toEqual(["ABC-1,ABC-2", "ABC-9"]);
+    releaseBackground();
+    await bg;
+  });
+
+  it("deduplicates mixed identifier and id+identifier aliases within one call", async () => {
+    await loadIssueChatBootstraps(client, "company-1", [
+      "ABC-4",
+      { id: idFor(4), identifier: "ABC-4" },
+      { id: idFor(5), identifier: "ABC-5" },
+      "ABC-5",
+    ], { background: true });
+    expect(requestedRefs()).toEqual([`ABC-4,${idFor(5)}`]);
   });
 });
 

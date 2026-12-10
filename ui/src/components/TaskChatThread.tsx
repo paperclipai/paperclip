@@ -1,4 +1,13 @@
-import { imagePreparationReceiptIds } from "./task-chat/image-resources";
+import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
+import {
+  hasIndexedVisibleRunAnswer,
+  indexVisibleAgentCommentIdsByRun,
+  LEGACY_WITHHELD_RUN_COMMENT,
+  presentationDecisionCommentId,
+  semanticProgressCommentIds,
+} from "@/lib/run-answer-visibility";
+import { preparationReceiptIds, runFileCardAttachments } from "./task-chat/image-resources";
+import { RunFileCardsContext } from "./task-chat/RunFileCardsContext";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
 import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
@@ -44,6 +53,10 @@ import {
 } from "@/components/transcript/useLiveRunTranscripts";
 import { useNativeRunTranscripts } from "@/components/transcript/useNativeRunTranscripts";
 import { TaskChatLiveTail } from "@/components/task-chat/TaskChatLiveTail";
+import { McpAppIssueProvider } from "@/components/mcp-app/McpAppIssueContext";
+import { ProviderToolIconsProvider } from "@/components/ProviderToolIcon";
+import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
+import { ToolCallProgressProvider } from "@/components/task-chat/tool-call-progress";
 import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "@/components/task-chat/TaskChatRunnerTurn";
 import { partitionRunHealthItems } from "@/components/task-chat/TaskChatRunHealthBanner";
 import {
@@ -107,6 +120,7 @@ import {
   interactionReplacesComposerSkip,
   shouldHideInteractionCard,
 } from "@/lib/issue-thread-interactions";
+import { isOnboardingWelcomeChoice, isOverviewVerificationPlaceholder } from "@/lib/onboarding-chat";
 import { TaskChatBubbleActions } from "@/components/task-chat/TaskChatBubbleActions";
 import type {
   FeedbackVoteValue,
@@ -129,6 +143,7 @@ import { useSidebar } from "@/context/SidebarContext";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
 import { useDismissedTaskQuestions } from "@/hooks/useDismissedTaskQuestions";
 import { cn } from "@/lib/utils";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { Button } from "@/components/ui/button";
 import { useIssuePlanDocument } from "@/hooks/useIssuePlanDocument";
 import { isRedundantAiRecoveryNotice, latestSameRunHandoffTimestamp } from "@/lib/issue-chat-messages";
@@ -151,9 +166,22 @@ import { queryKeys } from "@/lib/queryKeys";
 import { useQueryClient } from "@tanstack/react-query";
 import { TaskChatPresentationProvider } from "@/components/task-chat/presentation-mode";
 import { isRunStopConfirmed } from "@/lib/wait-for-stopped-runs";
+import { safeNavigableUrl } from "@/lib/safe-url";
 
 const EMPTY_BROWSERS: TaskBrowser[] = [];
+const EMPTY_DOCUMENTS: NonNullable<TaskChatThreadProps["documents"]> = [];
+const EMPTY_WORK_PRODUCTS: NonNullable<TaskChatThreadProps["workProducts"]> = [];
+const EMPTY_ATTACHMENTS: NonNullable<TaskChatThreadProps["attachments"]> = [];
+const EMPTY_BLOCKED_BY: NonNullable<TaskChatThreadProps["blockedBy"]> = [];
 const COMPACT_RUN_LOG_READ_LIMIT_BYTES = 32_000;
+
+/** Mirrors task-interruption-presentation.ts: a swarm-route failure needs the person when Antigravity says so. */
+function swarmFailureNeedsAction(resultJson: Record<string, unknown> | null | undefined): boolean {
+  const failure = resultJson?.providerFailure;
+  if (!failure || typeof failure !== "object" || Array.isArray(failure)) return false;
+  const { provider, retryability } = failure as Record<string, unknown>;
+  return provider === "antigravity" && retryability === "requires_action";
+}
 
 function toMs(value: Date | string | null | undefined): number {
   if (!value) return 0;
@@ -163,17 +191,6 @@ function toMs(value: Date | string | null | undefined): number {
 
 function normalizedMessageText(value: string | null | undefined): string {
   return (value ?? "").trim().replace(/\s+/g, " ");
-}
-
-function safeResourceHref(value: string | null | undefined): string | null {
-  if (!value) return null;
-  if (value.startsWith("/") || value.startsWith("#")) return value;
-  try {
-    const url = new URL(value);
-    return url.protocol === "http:" || url.protocol === "https:" ? value : null;
-  } catch {
-    return null;
-  }
 }
 
 function formatResourceBytes(value: number): string {
@@ -301,8 +318,6 @@ function isNativePaperclipRunnerRun(
     run?.runtimeMode === "native" && run.adapterType === "paperclip_runner"
   );
 }
-const LEGACY_WITHHELD_RUN_COMMENT =
-  "Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).";
 
 function acceptedSemanticResult(
   value: unknown,
@@ -343,42 +358,6 @@ function acceptedSemanticResultDisposition(value: unknown): string | null {
     : null;
 }
 
-function presentationDecisionCommentId(
-  value: unknown,
-): string | null | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    return undefined;
-  const decision = (value as Record<string, unknown>).presentationDecision;
-  if (!decision || typeof decision !== "object" || Array.isArray(decision))
-    return undefined;
-  const record = decision as Record<string, unknown>;
-  if (record.schema !== "paperclip.run_presentation_decision.v1")
-    return undefined;
-  return typeof record.commentId === "string" && record.commentId.trim()
-    ? record.commentId
-    : null;
-}
-
-function semanticProgressCommentIds(value: unknown): Set<string> {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    return new Set();
-  const receipts = (value as Record<string, unknown>).semanticToolReceipts;
-  if (!receipts || typeof receipts !== "object" || Array.isArray(receipts))
-    return new Set();
-  const ids = new Set<string>();
-  for (const receipt of Object.values(receipts)) {
-    if (!receipt || typeof receipt !== "object" || Array.isArray(receipt))
-      continue;
-    const record = receipt as Record<string, unknown>;
-    if (record.operationId !== "report_progress") continue;
-    const result = record.result;
-    if (!result || typeof result !== "object" || Array.isArray(result))
-      continue;
-    const commentId = (result as Record<string, unknown>).commentId;
-    if (typeof commentId === "string" && commentId) ids.add(commentId);
-  }
-  return ids;
-}
 
 function acceptedSemanticResultVerificationCaveats(value: unknown) {
   const runResult =
@@ -484,6 +463,14 @@ function durableInputLabel(
     return interaction.title ?? "Review items";
   if (interaction.kind === "connection_intent")
     return interaction.title ?? "Connect service";
+  if (interaction.kind === "suggest_routine")
+    return interaction.title ?? "Routine offer";
+  if (interaction.kind === "propose_responsibility_bar")
+    return interaction.title ?? "Proposed bar";
+  if (interaction.kind === "propose_automation")
+    return interaction.title ?? "Proposed automation";
+  if (interaction.kind === "propose_dashboard_changes")
+    return interaction.title ?? "Proposed dashboard changes";
   if (
     interaction.payload.target?.type === "issue_document" &&
     interaction.payload.target.key === "plan"
@@ -530,9 +517,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onRetryInitialHistory,
     comments,
     interactions: storedInteractions,
-    documents = [],
-    workProducts = [],
-    attachments = [],
+    documents = EMPTY_DOCUMENTS,
+    workProducts = EMPTY_WORK_PRODUCTS,
+    attachments = EMPTY_ATTACHMENTS,
     timelineEvents,
     issueId = null,
     agentMap,
@@ -596,7 +583,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onSteerQueuedComment,
     queuedMessageAutoSteerDelayMs = QUEUED_MESSAGE_AUTO_STEER_DELAY_MS,
     onDiscardQueuedComment,
-    blockedBy = [],
+    blockedBy = EMPTY_BLOCKED_BY,
     blockerAttention,
     liveIssueIds,
     onResumeAssignee,
@@ -904,6 +891,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     [issueStatus, linkedRuns, liveRuns, activeRun, props.recoveryAction],
   );
 
+  const overviewRunId = useMemo(() => {
+    const card = interactions?.find(interaction =>
+      isOnboardingWelcomeChoice(interaction) && interaction.status === "answered"
+      && interaction.kind === "ask_user_questions" && interaction.result?.answers.some(answer =>
+        answer.questionId === "what_next" && answer.optionIds.includes("show_capabilities")));
+    return card ? comments.find(comment => comment.id === `interaction-response:${card.id}`)?.consumedByRunId : null;
+  }, [comments, interactions]);
+
   const verificationCaveatsByRunId = useMemo(() => {
     const map = new Map<
       string,
@@ -911,18 +906,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     >();
     for (const run of linkedRuns ?? []) {
       const caveats = acceptedSemanticResultVerificationCaveats(run.resultJson);
-      if (caveats.length > 0) map.set(run.runId, caveats);
+      const visible = run.runId === overviewRunId ? caveats.filter(check => !isOverviewVerificationPlaceholder(check)) : caveats;
+      if (visible.length > 0) map.set(run.runId, visible);
     }
     return map;
-  }, [linkedRuns]);
+  }, [linkedRuns, overviewRunId]);
 
   // Historical placeholder comments remain untouched in storage. Projection
   // prefers the accepted semantic result so runs such as DOT-20 recover their
   // real upstream response without a data migration.
   const imageReceipts = useMemo(
-    () => imagePreparationReceiptIds(comments, attachments, workProducts),
+    () => preparationReceiptIds(comments, attachments, workProducts),
     [comments, attachments, workProducts],
   );
+  const runFileCards = useMemo(() => runFileCardAttachments(workProducts), [workProducts]);
   const projectedComments = useMemo(
     () =>
       comments.flatMap((comment) => {
@@ -1006,6 +1003,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return [...map.values()];
   }, [linkedRuns, liveRuns, activeRun]);
 
+  const liveSeenRef = useRef<Set<string>>(new Set());
   const openedAt = useMemo(() => Date.now(), [issueId]);
   const scrollNavigation = useTaskChatScrollNavigation();
   const requestedTranscripts = useRef({ issueId, ids: new Set<string>() });
@@ -1022,42 +1020,63 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const slowTranscriptsForIssue = slowTranscripts && slowTranscripts.issueId === issueId ? slowTranscripts : null;
   const slowTranscriptRunIds = slowTranscriptsForIssue?.ids ?? EMPTY_RUN_IDS;
   const slowSettledTranscriptRunIds = slowTranscriptsForIssue?.deferred ?? EMPTY_RUN_IDS;
+  const [inspectedHistory, setInspectedHistory] = useState({ issueId, ids: new Set<string>() });
+  const inspectedRunIds = inspectedHistory.issueId === issueId ? inspectedHistory.ids : EMPTY_RUN_IDS;
+  const inspectRun = useCallback((id: string) => {
+    setInspectedHistory(previous => previous.issueId === issueId && previous.ids.has(id) ? previous : {
+      issueId, ids: new Set(previous.issueId === issueId ? previous.ids : []).add(id),
+    });
+  }, [issueId]);
   const compactTranscriptDeferral = Boolean(props.compactHistory && !conversationMode && props.onExpandHistory && !scrollNavigation.hash);
+  // Persistent agent chats also open with a bounded comment window whose older
+  // completed turns already have saved replies; skip fetching their historical
+  // run transcripts on open just like compact task opens do.
+  const deferSavedCompletedTranscripts = Boolean(
+    props.compactHistory && (conversationMode || props.onExpandHistory) && !scrollNavigation.hash,
+  );
+  const visibleAgentCommentIdsByRun = useMemo(() => indexVisibleAgentCommentIdsByRun(projectedComments), [projectedComments]);
   const deferredTranscriptRunIds = useMemo(() => {
     const deferred = new Set<string>();
-    if (!compactTranscriptDeferral) return deferred;
-    for (const run of runs) if (slowSettledTranscriptRunIds.has(run.id)) deferred.add(run.id);
+    if (!deferSavedCompletedTranscripts) return deferred;
+    if (compactTranscriptDeferral) {
+      for (const run of runs) if (slowSettledTranscriptRunIds.has(run.id)) deferred.add(run.id);
+    }
+    const pendingInteractionRunIds = new Set<string>();
+    if (interactions) {
+      for (const interaction of interactions) {
+        if (interaction.status === "pending" && interaction.sourceRunId) {
+          pendingInteractionRunIds.add(interaction.sourceRunId);
+        }
+      }
+    }
     for (const run of runs) {
       if (requestedTranscripts.current.ids.has(run.id) || run.status !== "succeeded" ||
         !run.createdAt || toMs(run.createdAt) > openedAt) continue;
       const meta = linkedRunMetaById.get(run.id);
       if (acceptedSemanticResultDisposition(meta?.resultJson) === "yielded" ||
-        interactions?.some(interaction => interaction.sourceRunId === run.id && interaction.status === "pending")) continue;
-      const presentationCommentId = presentationDecisionCommentId(meta?.resultJson);
-      const progressCommentIds = semanticProgressCommentIds(meta?.resultJson);
-      if (projectedComments.some(comment =>
-        comment.authorType === "agent" && !comment.deletedAt && comment.body.trim() &&
-        comment.body !== LEGACY_WITHHELD_RUN_COMMENT && !progressCommentIds.has(comment.id) &&
-        (comment.runId ?? comment.createdByRunId ?? comment.derivedCreatedByRunId) === run.id &&
-        (presentationCommentId === undefined || presentationCommentId === comment.id),
-      )) deferred.add(run.id);
+        pendingInteractionRunIds.has(run.id)) continue;
+      if (hasIndexedVisibleRunAnswer(visibleAgentCommentIdsByRun, run.id, meta?.resultJson)) deferred.add(run.id);
     }
+    for (const id of inspectedRunIds) deferred.delete(id);
     return deferred;
-  }, [issueId, runs, projectedComments, linkedRunMetaById, interactions, compactTranscriptDeferral, slowSettledTranscriptRunIds, openedAt]);
+  }, [inspectedRunIds, issueId, runs, visibleAgentCommentIdsByRun, linkedRunMetaById, interactions, compactTranscriptDeferral, deferSavedCompletedTranscripts, slowSettledTranscriptRunIds, openedAt]);
   const transcriptRuns = useMemo(() => runs.filter(run =>
     !deferredTranscriptRunIds.has(run.id) &&
-    !(props.compactHistory && !conversationMode && props.onExpandHistory && !scrollNavigation.hash &&
+    !(deferSavedCompletedTranscripts &&
       initialHistoryPending && isTerminalRunStatus(run.status) && !requestedTranscripts.current.ids.has(run.id)),
-  ), [issueId, runs, deferredTranscriptRunIds, props.compactHistory, conversationMode, props.onExpandHistory, scrollNavigation.hash, initialHistoryPending]);
+  ), [issueId, runs, deferredTranscriptRunIds, deferSavedCompletedTranscripts, initialHistoryPending]);
   useLayoutEffect(() => {
     for (const run of transcriptRuns) requestedTranscripts.current.ids.add(run.id);
   }, [transcriptRuns]);
+  const compactNativeRunIds = useMemo(() => new Set(runs.filter(run =>
+    props.compactHistory && run.runtimeMode === "native" && !inspectedRunIds.has(run.id) &&
+    (!run.createdAt || toMs(run.createdAt) <= openedAt),
+  ).map(run => run.id)), [runs, props.compactHistory, inspectedRunIds, openedAt]);
   const nativeRuns = useMemo(
-    () => transcriptRuns.filter((run) => run.runtimeMode === "native").map((run) => ({
-      ...run,
-      conversationOnly: Boolean(props.compactHistory && (!run.createdAt || new Date(run.createdAt).getTime() <= openedAt)),
+    () => transcriptRuns.filter(run => run.runtimeMode === "native").map(run => ({
+      ...run, conversationOnly: compactNativeRunIds.has(run.id),
     })),
-    [transcriptRuns, props.compactHistory, openedAt],
+    [transcriptRuns, compactNativeRunIds],
   );
   const {
     transcriptByRun: nativeTranscriptByRun,
@@ -1118,8 +1137,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (!nativeRuns.some((run) => run.id === id))
         fallbackByRunRef.current.delete(id);
     }
+    const overview = overviewRunId ? next.get(overviewRunId) : undefined;
+    if (overviewRunId && overview) {
+      next.set(overviewRunId, overview.filter(entry => !(entry.kind === "provider_activity"
+        && entry.family === "verification" && entry.payload.status === "not_run"
+        && isOverviewVerificationPlaceholder(entry.payload))));
+    }
     return next;
   }, [
+    overviewRunId,
     logTranscriptByRun,
     nativeRuns,
     nativeTranscriptByRun,
@@ -1192,7 +1218,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
 
   // Runs observed non-terminal while mounted: their turns ANIMATE the fold when
   // they settle. Runs already terminal at mount collapse instantly.
-  const liveSeenRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (liveRun) liveSeenRef.current.add(liveRun.id);
   }, [liveRun]);
@@ -1333,11 +1358,41 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }[] = [];
     // commentsToTaskChatItems skips deleted comments — mirror its filter so the
     // two lists stay index-aligned.
+    const FAST_RESPONSE_ORDER_OFFSET = 0.0005;
+    const commentOrderKey = (sequence?: number) =>
+      1 + Math.min(sequence ?? 0, 999) / 1000;
+    const deletedCommentIds = new Set(
+      projectedComments
+        .filter((comment) => Boolean(comment.deletedAt))
+        .map((comment) => comment.id),
+    );
     const visibleComments = projectedComments.filter(
       (comment) => !comment.deletedAt,
     );
+    const sourceAnchorByCommentId = new Map<
+      string,
+      { ms: number; order: number }
+    >();
+    for (const comment of visibleComments) {
+      if (comment.origin === "fast_response" || queuedCommentIds.has(comment.id))
+        continue;
+      sourceAnchorByCommentId.set(comment.id, {
+        ms: comment.conversationAnchorAt
+          ? toMs(comment.conversationAnchorAt)
+          : toMs(comment.createdAt),
+        order: commentOrderKey(comment.conversationAnchorSequence),
+      });
+    }
     visibleComments.forEach((comment, index) => {
       if (queuedCommentIds.has(comment.id)) return;
+      if (
+        comment.origin === "fast_response" &&
+        comment.fastResponseSourceCommentId &&
+        (queuedCommentIds.has(comment.fastResponseSourceCommentId) ||
+          deletedCommentIds.has(comment.fastResponseSourceCommentId))
+      ) {
+        return;
+      }
       // The live/settling runner lane already renders this run's final answer.
       // Keep a just-persisted duplicate out of the backbone until the complete
       // canonical bubble + Worked header can replace that lane atomically.
@@ -1353,14 +1408,22 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         return;
       const item = commentItems[index];
       if (!item) return;
+      const sourceAnchor =
+        comment.origin === "fast_response" && comment.fastResponseSourceCommentId
+          ? sourceAnchorByCommentId.get(comment.fastResponseSourceCommentId)
+          : undefined;
       entries.push({
-        // A held/queued input belongs where the runner actually consumes it,
-        // not where the user first submitted it while another turn was live.
-        ms: comment.conversationAnchorAt
-          ? toMs(comment.conversationAnchorAt)
-          : toMs(comment.createdAt),
-        order:
-          1 + Math.min(comment.conversationAnchorSequence ?? 0, 999) / 1000,
+        // A fast-response receipt always renders immediately after its source
+        // comment, even when the source comment's causal anchor moved to
+        // run.startedAt after the receipt landed.
+        ms: sourceAnchor
+          ? sourceAnchor.ms
+          : comment.conversationAnchorAt
+            ? toMs(comment.conversationAnchorAt)
+            : toMs(comment.createdAt),
+        order: sourceAnchor
+          ? sourceAnchor.order + FAST_RESPONSE_ORDER_OFFSET
+          : commentOrderKey(comment.conversationAnchorSequence),
         id: item.id,
         item,
       });
@@ -1395,9 +1458,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ) {
         continue;
       }
-      const createdAtMs = toMs(interaction.createdAt);
+      const welcome = isOnboardingWelcomeChoice(interaction)
+        ? visibleComments.find(comment => comment.id === interaction.sourceCommentId)
+        : undefined;
+      const createdAtMs = welcome
+        ? Math.max(toMs(interaction.createdAt), toMs(welcome.conversationAnchorAt ?? welcome.createdAt))
+        : toMs(interaction.createdAt);
+      // A routine offer follows the same run's completion message even when
+      // the agent made it before that message was saved.
       const handoffAtMs =
-        interaction.kind === "request_confirmation" && interaction.sourceRunId
+        (interaction.kind === "request_confirmation" || interaction.kind === "suggest_routine"
+          || interaction.kind === "propose_responsibility_bar" || interaction.kind === "propose_automation"
+          || interaction.kind === "propose_dashboard_changes") && interaction.sourceRunId
           ? latestSameRunHandoffTimestamp({
               interactionCreatedAtMs: createdAtMs,
               sourceRunId: interaction.sourceRunId,
@@ -1463,7 +1535,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           ]
             .filter(Boolean)
             .join(" · "),
-          href: safeResourceHref(href),
+          href: safeNavigableUrl(href),
           timestamp: new Date(workProduct.createdAt).toISOString(),
           workProduct,
         },
@@ -1485,7 +1557,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           resourceKind: "attachment",
           title: attachment.originalFilename ?? "Agent attachment",
           subtitle: `${attachment.contentType} · ${formatResourceBytes(attachment.byteSize)}`,
-          href: safeResourceHref(attachment.openPath ?? attachment.contentPath),
+          href: safeNavigableUrl(attachment.openPath ?? attachment.contentPath),
           timestamp: new Date(attachment.createdAt).toISOString(),
           attachment,
         },
@@ -1689,7 +1761,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const historical = statusRelevance.isHistoricalRun(source.id);
       // A workspace admission attempt never started provider work. Its live
       // successor owns the waiting indicator; retain this attempt in the run log.
-      if (source.status === "cancelled" && meta?.errorCode === "workspace_busy") {
+      if (source.status === "cancelled" && (meta?.errorCode === "workspace_busy" || meta?.errorCode === "agent_directory_busy")) {
         settledRunIds.add(source.id);
         continue;
       }
@@ -1703,6 +1775,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         source.status === "cancelled" &&
         entries.length === 0 &&
         (meta?.errorCode === "issue_not_in_progress" ||
+          meta?.errorCode === "chat_completion_superseded" ||
           (meta?.errorCode === "issue_terminal_status" && !meta.startedAt))
       ) {
         settledRunIds.add(source.id);
@@ -1776,31 +1849,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         entries.some((entry) => entry.kind === "run_terminal");
       const decidedCommentId = presentationDecisionCommentId(meta?.resultJson);
       const progressCommentIds = semanticProgressCommentIds(meta?.resultJson);
-      const sourcePresentationCommentId =
-        decidedCommentId === undefined
-          ? ([...projectedComments]
-              .reverse()
-              .find(
-                (comment) =>
-                  !comment.deletedAt &&
-                  comment.runId === source.id &&
-                  !progressCommentIds.has(comment.id),
-              )?.id ?? null)
-          : decidedCommentId !== null &&
-              projectedComments.some(
-                (comment) =>
-                  !comment.deletedAt &&
-                  comment.runId === source.id &&
-                  comment.id === decidedCommentId,
-              )
-            ? decidedCommentId
-            : null;
+      const answerIds = visibleAgentCommentIdsByRun.get(source.id);
+      const sourcePresentationCommentId = decidedCommentId === undefined
+        ? answerIds?.findLast(id => !progressCommentIds.has(id)) ?? null
+        : decidedCommentId && answerIds?.includes(decidedCommentId) ? decidedCommentId : null;
       const sourceHasPresentationComment = sourcePresentationCommentId !== null;
-      const sourcePresentationText = sourcePresentationCommentId
-        ? (projectedComments.find(
-            (comment) => comment.id === sourcePresentationCommentId,
-          )?.body ?? null)
-        : null;
+      const sourcePresentationText = sourcePresentationCommentId ? commentsById.get(sourcePresentationCommentId)?.body : null;
       // A yielded wait is not an answer, but prose the agent wrote before it
       // yielded (explaining the question card it posted, say) is. It streamed
       // into view live, so the settled turn keeps it in place.
@@ -1844,10 +1898,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             ? "Runtime missing"
             : code === "native_provider_model_rejected" && source.status === "failed"
             ? "Model unavailable"
+            : code === "antigravity_swarm_unavailable" && source.status === "failed"
+            ? swarmFailureNeedsAction(meta?.resultJson) ? "Swarm did not start" : "Swarm did not finish"
             : code === "native_provider_approval_required" && source.status === "failed"
             ? "Approval required"
             : code === "native_provider_usage_limit" && source.status === "failed"
             ? "Usage limit reached"
+            : code === "sandbox_disk_full" && source.status === "failed"
+            ? "Disk full"
             : source.status === "cancelled"
               ? "Run cancelled"
               : source.status === "interrupted"
@@ -1871,9 +1929,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 ? `${props.interruption?.observedRunId === source.id && props.interruption.rejectedModel
                     ? `The provider rejected the model "${props.interruption.rejectedModel}".`
                     : meta?.error || "The provider rejected the selected model."} Choose a supported model or clear the task's model override, then retry.`
+                : code === "antigravity_swarm_unavailable" && source.status === "failed"
+                  // The swarm route's own plain sentence; never the code.
+                  ? meta?.error?.trim() || "Swarm did not start, and nothing was changed. Send /swarm again to try once more."
                 : code === "native_provider_usage_limit" &&
                     source.status === "failed"
                   ? "The model provider has reached its current usage limit. Try again after the limit resets."
+                  : code === "sandbox_disk_full" && source.status === "failed"
+                  ? "The agent filled the disk of its computer, so the run stopped. Ask the agent to use less disk space, then retry."
                   : code === "provider_frame_too_large"
                     ? "Provider output exceeded the safe limit."
                     : source.status === "timed_out"
@@ -1885,7 +1948,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           : undefined;
         const finishedAt =
           meta?.finishedAt ?? meta?.startedAt ?? meta?.createdAt;
-        if (!historical && (!props.interruption || credentialAccess ||
+        const diskFullBesideInterruption = Boolean(props.interruption) && code === "sandbox_disk_full" && source.status === "failed";
+        if (!historical && (!props.interruption || credentialAccess || diskFullBesideInterruption ||
             (props.interruption.responsibility === "user" &&
               ["native_provider_model_rejected", "native_provider_approval_required"].includes(code)))) entriesWithFailures.push({
           ms: toMs(finishedAt),
@@ -1898,7 +1962,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             tone: source.status === "cancelled" ? "neutral" : "error",
             label,
             detail,
-            retryable: code !== "native_session_cleanup_quarantined",
+            // A /swarm the route refused for something the person must change (another model,
+            // a planning run) has no Retry; one that ran and failed (no result, helpers timed
+            // out) keeps it. The same rule as the server's task interruption state.
+            retryable: code !== "native_session_cleanup_quarantined" && !diskFullBesideInterruption &&
+              !(code === "antigravity_swarm_unavailable" && swarmFailureNeedsAction(meta?.resultJson)),
             ...(credentialAccess ? { credentialAccess, retryable: false } : {}),
             collapsible: true,
             runId: source.id,
@@ -1979,7 +2047,24 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           },
         });
       }
-      if (entries.length === 0) {
+      // A compact open can show the saved answer before it reads this run's activity.
+      const inspectableHistory = sourceIsPaperclipRunner && source.status === "succeeded" &&
+        !sourceYielded && (compactNativeRunIds.has(source.id) || inspectedRunIds.has(source.id));
+      const historyReadFailed = !entries.length && nativeTranscriptErrorsByRun.has(source.id) &&
+        (logErrorsByRun?.has(source.id) || hydratedLogRunIds?.has(source.id));
+      const historyLoaded = inspectedRunIds.has(source.id) && (
+        (terminalHydratedRunIds.has(source.id) && entries.length > 0) || hydratedLogRunIds?.has(source.id)
+      );
+      const workHistory = inspectableHistory ? {
+        inspect: () => {
+          inspectRun(source.id);
+          if (nativeTranscriptErrorsByRun.has(source.id)) retryNativeEvents();
+          if (logErrorsByRun?.has(source.id)) retryLogs();
+        },
+        message: historyReadFailed ? "Couldn’t load activity." : historyLoaded ? undefined : "Loading activity…",
+      } : undefined;
+      const deferredAnswer = sourceHasPresentationComment && Boolean(workHistory) && entries.length === 0;
+      if (entries.length === 0 && !deferredAnswer) {
         if (sourceIsPaperclipRunner && sourceYielded) {
           settledRunIds.add(source.id);
           continue;
@@ -2002,6 +2087,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           turnMergeMetaById.set(turnId, {
             agentKey: meta?.agentId ?? "",
             agentName: meta?.agentName,
+            anchorCommentId: null,
             parts: [{ entries, durationMs, failed }],
           });
           settledTurns.push({
@@ -2190,7 +2276,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       };
       for (const [segmentIndex, projected] of projectedSegments.entries()) {
         const { segment, parsed } = projected;
-        if (segment.entries.length === 0) continue;
+        if (segment.entries.length === 0 && !(deferredAnswer && segmentIndex === projectedSegments.length - 1)) continue;
         const finalResponse = settledSegmentFinalResponse(segmentIndex, parsed);
         const runHealth = {
           failures: projectedSegments[segmentIndex]?.mcpStartupFailures ?? [],
@@ -2215,9 +2301,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           Number.isFinite(segment.startMs) && Number.isFinite(segmentFinishedMs)
             ? Math.max(0, segmentFinishedMs - segment.startMs)
             : durationMs;
+        const replySegmentIndex = deferredAnswer ? projectedSegments.length - 1 : lastPopulatedSegmentIndex;
+        const savedReplySegment = sourceIsPaperclipRunner && sourceHasPresentationComment && segmentIndex === replySegmentIndex;
+        const anchorCommentId = segmented
+          ? null
+          : sourceIsPaperclipRunner
+            ? sourceHasPresentationComment
+              ? sourcePresentationCommentId
+              : null
+            : (lastCommentIdByRun.get(source.id) ?? null);
         turnMergeMetaById.set(turnId, {
           agentKey: meta?.agentId ?? "",
           agentName: meta?.agentName,
+          anchorCommentId,
           parts: [
             { entries: segment.entries, durationMs: segmentDurationMs, failed },
           ],
@@ -2237,6 +2333,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               ? agentMap?.get(meta.agentId)?.icon
               : undefined,
             standaloneHeader: sourceIsPaperclipRunner,
+            hasSavedReply: savedReplySegment,
+            workHistory: (savedReplySegment || finalResponse) && workHistory ? {
+              ...workHistory,
+              label: historyLoaded ? undefined : compactWorkLabel(meta?.workPreview,
+                segmentIndex === 0 ? -Infinity : segment.startMs, projectedSegments[segmentIndex + 1]?.segment.startMs),
+            } : undefined,
             continuedAfterSteering: sourceIsPaperclipRunner && segmentIndex > 0,
             animateFold: liveSeenRef.current.has(source.id),
             items: children,
@@ -2247,13 +2349,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               failed,
             }),
           },
-          anchorCommentId: segmented
-            ? null
-            : sourceIsPaperclipRunner
-              ? sourceHasPresentationComment
-                ? sourcePresentationCommentId
-                : null
-              : (lastCommentIdByRun.get(source.id) ?? null),
+          anchorCommentId,
           // A post-steering segment ties the acknowledgement-backed human
           // bubble and is therefore inserted immediately after it. The first
           // segment retains the normal run-start slot.
@@ -2310,6 +2406,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           turnMergeMetaById.set(turnId, {
             agentKey: liveRun.agentId ?? "",
             agentName: liveRun.agentName,
+            anchorCommentId: null,
             parts: [
               {
                 entries: segment.entries,
@@ -2402,6 +2499,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     };
   }, [
     orderedEntries,
+    compactNativeRunIds,
+    visibleAgentCommentIdsByRun,
+    inspectedRunIds,
+    inspectRun,
+    nativeTranscriptErrorsByRun,
+    retryNativeEvents,
+    retryLogs,
+    logErrorsByRun,
+    hydratedLogRunIds,
     coordinatorEnabled,
     conversationWindowStart,
     decisionReceipts.receipts,
@@ -2631,11 +2737,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // tailStreaming: true while live, false through the settle gap — so the tail
   // renders identically either side of the run finishing.
   const {
-    pending: runnerSubmissionPending,
+    preparing: runnerPreparing,
+    attemptId: submissionAttemptId,
     agentId: submissionAgentId,
     takingLonger: submissionTakingLonger,
     begin: beginSubmission,
     reject: rejectSubmission,
+    cancel: cancelSubmission,
     blocked: startupBlocked,
   } = useRunnerSubmission({
     issueId: issueId ?? null,
@@ -2782,6 +2890,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         (interaction) =>
           interaction.status === "pending" &&
           interaction.kind !== "connection_intent" &&
+          interaction.kind !== "suggest_routine" &&
+          // A proposed bar stays in the conversation; the agent does not wait on it.
+          interaction.kind !== "propose_responsibility_bar" &&
+          // Nor does a proposed automation.
+          interaction.kind !== "propose_automation" &&
+          // Nor do proposed dashboard changes.
+          interaction.kind !== "propose_dashboard_changes" &&
           !(coordinatorEnabled && interaction.kind === "suggest_tasks") &&
           !shouldHideInteractionCard(interaction),
       )
@@ -2928,17 +3043,31 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     },
     [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode],
   );
+  // A message an MCP Apps view proposed, sent only after the viewer clicked
+  // Send, through the same path as a typed message.
+  const sendMcpAppMessage = useCallback(
+    (body: string, clientRequestId: string) => handleThreadAdd(body, undefined, undefined, undefined, clientRequestId),
+    [handleThreadAdd],
+  );
   const optimisticRunnerStartup =
     hasAgentAssignee &&
     !startupBlocked &&
     !tailRunId &&
-    (props.retryPreparing || props.interruption?.state === "working" || runnerSubmissionPending ||
+    (props.retryPreparing || runnerPreparing ||
       commentItems.some(
         (item) =>
           item.kind === "message" &&
           item.author === "human" &&
           item.optimistic === "pending",
       ));
+  const handleCancelRun = useMemo(() => {
+    if (!onCancelRun || (!liveRun && !optimisticRunnerStartup)) return undefined;
+    return async () => {
+      const targetedAttemptId = submissionAttemptId;
+      await onCancelRun();
+      cancelSubmission(targetedAttemptId);
+    };
+  }, [cancelSubmission, liveRun, onCancelRun, optimisticRunnerStartup, submissionAttemptId]);
 
   // Feedback votes keyed by the comment they target (targetType
   // "issue_comment"), mirroring IssueChatThread — the redesign attaches the
@@ -3080,9 +3209,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return agentMap?.get(assigneeAgentId) ?? null;
   }, [agentMap, currentAssigneeValue]);
 
+  // Keyed per pending input: the cards keep their selection, reason and page
+  // in local state, which must not carry over to the next pending card.
   const takeoverContent = selectedPendingInput ? (
     selectedPendingInput.kind === "runtime" ? (
       <TaskChatProtocolCard
+        key={selectedPendingInput.key}
         item={selectedPendingInput.item}
         presentation="takeover"
         draftKey={interactionDraftKey}
@@ -3092,6 +3224,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       />
     ) : (
       <TaskChatInteractionCard
+        key={selectedPendingInput.key}
         item={{
           id: `interaction:${selectedPendingInput.interaction.id}`,
           kind: "interaction",
@@ -3361,6 +3494,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
 
   return (
     <TaskChatRequestHistoryContext.Provider value={issueId ?? "unknown"}>
+    <McpAppIssueProvider issueId={issueId} sendMessage={composerDisabledReason ? null : sendMcpAppMessage}>
+    <ProviderToolIconsProvider companyId={companyId}>
+    <ToolCallProgressProvider issueId={issueId}>
     <TaskChatExpansionState.Provider value={expansionState.current}>
       <TaskChatScrollReady.Provider value={(historyRevealed || !historyPending || historyWaitExpired) && !scrollTargetPending}>
         <TaskChatPresentationProvider
@@ -3369,13 +3505,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           <div
             className={cn(
               "relative flex min-h-0 flex-1 flex-col",
+              // No replay mask here: every child below carries its own, so the
+              // task description (work content) can show when allowed.
               isMobile && !historyRevealed && "task-chat-history-pending",
             )}
             data-testid="task-chat-thread"
             ref={historyShellRef}
           >
             {!historyRevealed ? (
-              <div className="absolute inset-0 z-10 overflow-hidden bg-background" data-testid="task-chat-history-loading">
+              <div className={cn("absolute inset-0 z-10 overflow-hidden bg-background", ANALYTICS_MASK_CLASS)} data-testid="task-chat-history-loading">
                 <TaskChatLoadingShell mobile={isMobile} streamlined={streamlinedUiEnabled} coordinator={coordinatorEnabled} />
               </div>
             ) : null}
@@ -3388,7 +3526,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               {historyError || (historyPending && historyWaitExpired) ? (
                 <div
                   role="status"
-                  className="absolute inset-x-0 top-0 z-20 mx-auto flex w-full max-w-(--tc-shell-max-w) items-center gap-2 border border-border bg-background px-4 py-2 text-sm text-muted-foreground"
+                  className={cn("absolute inset-x-0 top-0 z-20 mx-auto flex w-full max-w-(--tc-shell-max-w) items-center gap-2 border border-border bg-background px-4 py-2 text-sm text-muted-foreground", ANALYTICS_MASK_CLASS)}
                 >
                   {historyError ? "Some task history could not be loaded." : "Some task history is still loading."}
                   {historyError ? (
@@ -3410,7 +3548,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                   <>
                     {items.length === 0 && !tailRunId && !optimisticRunnerStartup && !scrollingHistory?.hasMore ? (
                       <div
-                        className="min-h-0 flex-1 overflow-y-auto"
+                        className={cn("min-h-0 flex-1 overflow-y-auto", ANALYTICS_MASK_CLASS)}
                       >
                         {threadHeaderWithBlockers || pendingQuestions.isError || decisionReceipts.isError || decisionReceipts.hasNextPage || taskHandoffs.isError || taskHandoffs.hasNextPage ? (
                           <div
@@ -3441,13 +3579,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         ) : null}
                       </div>
                     ) : (
+                      <RunFileCardsContext.Provider value={runFileCards}>
                       <TaskChatThreadView
                         items={threadItems}
+                        historyVisible={historyRevealed}
+                        onboardingWelcomeAnimation={props.onboardingWelcomeAnimation}
                         scrollingHistory={scrollingHistory}
                         attachments={attachments}
                         header={<>{threadHeaderWithBlockers}{!issueBrief ? historyControl : null}<CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} /><CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} /></>}
                         renderInteraction={renderInteraction}
                         renderBrief={renderBrief}
+                        replayMask
                         renderMessageActions={renderMessageActions}
                         renderQueuedAction={renderQueuedAction}
                         onTryAgainNoLiveExecutionPath={
@@ -3474,7 +3616,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           bottomBlockerLinks ? (
                             <>
                               {tailRunId || optimisticRunnerStartup ? (
-                                <div data-testid="task-chat-live-transcript">
+                                <div className="group/runner" data-testid="task-chat-live-transcript">
                                   <TaskChatShimmerScope items={tailItems}>
                                   <TaskChatRunnerHeader
                                     runId={tailRunId}
@@ -3496,6 +3638,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                   optimisticRunnerStartup ? (
                                     <TaskChatRunnerTurn
                                       showHeader={false}
+                                      turnId={tailTimelineAnchors.length ? `${tailRunId}:turn:${tailTimelineAnchors.length}` : undefined}
                                       runId={tailRunId}
                                       execution={
                                         liveRun?.id === tailRunId
@@ -3505,8 +3648,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       agentName={visibleTailAgentName}
                                       agentIcon={visibleTailAgentIcon}
                                       agent={tailAgent ?? (tailAgentId ? { id: tailAgentId } : undefined)}
+                                      workHistory={tailRunId && compactNativeRunIds.has(tailRunId) ? {
+                                        label: compactWorkLabel(linkedRunMetaById.get(tailRunId)?.workPreview, tailTimelineAnchors.at(-1)),
+                                        inspect: () => inspectRun(tailRunId),
+                                      } : undefined}
                                       items={tailItems}
                                       preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
+                                      startupStage={liveRun?.id === tailRunId ? liveRun.startupStage : null}
+                                      startupSessionResumed={liveRun?.id === tailRunId && liveRun.startupSessionResumed === true}
                                       allowSummaryFallback={!paperclipRunnerTail ||
                                         terminalHydratedRunIds.has(tailRunId ?? "") ||
                                         tailEntries.some((entry) => entry.kind === "run_terminal")}
@@ -3534,11 +3683,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                     />
                                   ) : (
                                     <TaskChatShimmerScope items={tailItems}>
+                                      <McpAppTurnViews runId={tailRunId} refreshKey={mcpAppRunRefreshKey(tailItems, tailStatus)} />
                                       <TaskChatLiveTail
                                         items={tailItems}
                                         emptyMessage={
                                           tailStatus === "queued"
-                                            ? "Waiting to start..."
+                                            ? undefined
                                             : (liveRun && liveRun.id === tailRunId
                                                 ? liveRun.currentStatusMessage
                                                 : null) ||
@@ -3568,13 +3718,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         contentKey={`${autoFollowContentKey}:${historyRevealed}`}
                         className={isMobile ? undefined : "pt-3"}
                       />
+                      </RunFileCardsContext.Provider>
                     )}
                   </>
                 ) : null}
               </div>
             </div>
             {assignedAgentForNotice?.status === "paused" && !isTerminalIssueStatus(issueStatus) ? (
-              <div className="mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2">
+              <div className={cn("mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2", ANALYTICS_MASK_CLASS)}>
                 <IssueAssigneePausedNotice
                   agent={assignedAgentForNotice}
                   issueStatus={issueStatus}
@@ -3606,6 +3757,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         <TaskChatQueuedMessages
                           key={issueId}
                           queue={queuedMessageQueue ?? emptyQueuedCommentQueue}
+                          currentUserId={currentUserId}
+                          agentMap={agentMap}
+                          userLabelMap={userLabelMap}
+                          userProfileMap={userProfileMap}
                           onEdit={beginQueuedEdit}
                           editingCommentId={queuedEdit?.commentId ?? null}
                           autoSteerDelayMs={queuedMessageAutoSteerDelayMs}
@@ -3653,7 +3808,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             comment.authorUserId === currentUserId && comment.clientRequestId &&
                             !("clientStatus" in comment && comment.clientStatus)
                           ).map((comment) => comment.clientRequestId!))}
-                          onStop={liveRun ? onCancelRun : undefined}
+                          onStop={handleCancelRun}
                           confirmedStoppedRunIds={confirmedStoppedRunIds}
                           stopPending={stopPending}
                           stopScope={stopScope}
@@ -3683,6 +3838,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onCancelQueuedEdit={() => setQueuedEdit(null)}
                           pause={composerPause}
                           takeover={composerTakeover}
+                          onWelcomeChoicesRevealed={historyRevealed && selectedPendingInput?.kind === "durable"
+                            && isOnboardingWelcomeChoice(selectedPendingInput.interaction)
+                            && props.onboardingWelcomeAnimation?.phase === "choices"
+                            ? props.onboardingWelcomeAnimation.onComplete : undefined}
                           runnerGoalCapability={runnerGoal.data?.capability ?? null}
                           onRunnerGoalCommand={runnerGoal.executeComposerCommand}
                           onRunnerGoalReassign={reassignForRunnerGoal}
@@ -3707,6 +3866,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         </TaskChatPresentationProvider>
       </TaskChatScrollReady.Provider>
     </TaskChatExpansionState.Provider>
+    </ToolCallProgressProvider>
+    </ProviderToolIconsProvider>
+    </McpAppIssueProvider>
     </TaskChatRequestHistoryContext.Provider>
   );
 }

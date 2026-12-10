@@ -394,6 +394,124 @@ fn ordinary_recovery_restores_a_completed_idle_session() {
 }
 
 #[test]
+fn a_fresh_runner_waits_for_run_attach_before_restoring_a_saved_session() {
+    let directory = temporary_directory("fresh-runner-attach");
+    let (config, _) = dormant_source_fixture(&directory);
+    let mut executor = NativeProviderCommandExecutor::with_runner_config(&directory, &config);
+    executor.observe_fresh_durable_state().unwrap();
+    assert_waits_for_run_attach(&mut executor, &directory);
+
+    let attached = executor
+        .execute(&command(
+            "attach",
+            2,
+            "run.attach",
+            json!({"authorizedTools": task_context_tool_set()}),
+        ))
+        .expect("attach the new run to the saved session");
+    assert!(attached
+        .events
+        .iter()
+        .any(|(event_type, _, _)| event_type == "run.attached"));
+    assert_eq!(call_count(&directory, "process-start"), 2);
+
+    executor
+        .execute(&command(
+            "turn",
+            3,
+            "turn.start",
+            json!({"text": "Continue the saved conversation."}),
+        ))
+        .expect("start the new run's turn");
+    wait_for_executor_event(&mut executor, "turn.completed");
+    assert_eq!(call_count(&directory, "process-start"), 2);
+    assert_eq!(call_count(&directory, "turn/start"), 2);
+    executor.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+fn assert_waits_for_run_attach(executor: &mut NativeProviderCommandExecutor, directory: &Path) {
+    assert!(poll_and_ack(executor).unwrap().is_empty());
+    executor
+        .execute(&command("snapshot", 1, "session.snapshot", json!({})))
+        .expect("a snapshot reads the saved session without restoring it");
+    let refused = executor
+        .execute(&command(
+            "early-turn",
+            1,
+            "turn.start",
+            json!({"text": "Start before attachment."}),
+        ))
+        .expect_err("a fresh runner must not start work before run.attach");
+    assert!(
+        refused
+            .to_string()
+            .contains("requires run.attach before commands from a new run"),
+        "unexpected refusal: {refused}"
+    );
+    assert_eq!(call_count(directory, "process-start"), 1);
+}
+
+#[test]
+fn a_fresh_runner_restarted_before_run_attach_still_waits_for_it() {
+    let directory = temporary_directory("fresh-runner-restart");
+    let (config, _) = dormant_source_fixture(&directory);
+    let mut first = NativeProviderCommandExecutor::with_runner_config(&directory, &config);
+    first.observe_fresh_durable_state().unwrap();
+    assert_waits_for_run_attach(&mut first, &directory);
+    drop(first);
+
+    let mut restarted = NativeProviderCommandExecutor::with_runner_config(&directory, &config);
+    assert_waits_for_run_attach(&mut restarted, &directory);
+    let attached = restarted
+        .execute(&command(
+            "attach",
+            2,
+            "run.attach",
+            json!({"authorizedTools": task_context_tool_set()}),
+        ))
+        .expect("attach the new run after the restart");
+    assert!(attached
+        .events
+        .iter()
+        .any(|(event_type, _, _)| event_type == "run.attached"));
+    assert_eq!(call_count(&directory, "process-start"), 2);
+    restarted.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_runner_lost_right_after_a_fresh_start_keeps_the_attach_wait() {
+    let directory = temporary_directory("fresh-runner-lost");
+    let (config, _) = dormant_source_fixture(&directory);
+    NativeProviderCommandExecutor::with_runner_config(&directory, &config)
+        .observe_fresh_durable_state()
+        .unwrap();
+    let mut restarted = NativeProviderCommandExecutor::with_runner_config(&directory, &config);
+    assert_waits_for_run_attach(&mut restarted, &directory);
+    restarted.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_recovered_runner_restores_a_saved_session_before_run_attach() {
+    let directory = temporary_directory("recovered-runner-attach");
+    let (config, _) = dormant_source_fixture(&directory);
+    let mut executor = NativeProviderCommandExecutor::with_runner_config(&directory, &config);
+    let snapshot = executor
+        .execute(&command("snapshot", 1, "session.snapshot", json!({})))
+        .expect("a recovered runner serves its own saved session");
+    assert_eq!(
+        snapshot.result["status"], "session_open",
+        "{}",
+        snapshot.result
+    );
+    assert_eq!(call_count(&directory, "process-start"), 2);
+    executor.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn ordinary_recovery_checks_saved_dormant_state_against_live_work() {
     for fault in ["active", "goal"] {
         let directory = temporary_directory("dormant-live-recovery");
@@ -632,8 +750,12 @@ fn ordinary_recovery_preserves_command_replay_and_collision_checks() {
 #[test]
 fn delegates_command_isolation_to_an_explicit_external_sandbox() {
     let directory = temporary_directory("external-sandbox");
-    let mut config = provider_config(&directory, &["--require-external-sandbox"]);
+    let mut config = provider_config(
+        &directory,
+        &["--require-external-sandbox", "--forbid-plan-collaboration"],
+    );
     config.externally_sandboxed = true;
+    config.read_only = false;
 
     let mut provider = CodexProvider::start(&config, None)
         .expect("start Codex with an externally owned sandbox boundary");
@@ -642,6 +764,44 @@ fn delegates_command_isolation_to_an_explicit_external_sandbox() {
         .expect("start the turn with the external sandbox policy");
     provider.shutdown().expect("stop fake Codex provider");
     fs::remove_dir_all(directory).expect("remove external sandbox test directory");
+}
+
+#[test]
+fn planning_in_an_external_sandbox_keeps_the_read_only_profile_on_thread_and_turn() {
+    let directory = temporary_directory("external-sandbox-planning");
+    let log = directory.join("requests.ndjson");
+    let mut config = provider_config(&directory, &["--request-log", log.to_str().unwrap()]);
+    config.externally_sandboxed = true;
+    config.read_only = true;
+
+    let mut provider = CodexProvider::start(&config, None)
+        .expect("start a read-only Codex thread inside an external sandbox");
+    provider
+        .start_turn("Plan the change without editing files.", &config.cwd)
+        .expect("start the planning turn");
+    provider.shutdown().expect("stop fake Codex provider");
+
+    let frames = skill_wire_requests(&directory);
+    let thread = frames
+        .iter()
+        .find(|frame| frame["method"] == "thread/start")
+        .expect("thread/start request");
+    assert_eq!(
+        thread["params"]["permissions"],
+        "paperclip-runner-workspace-read-only"
+    );
+    assert!(thread["params"].get("sandbox").is_none());
+    let turn = frames
+        .iter()
+        .find(|frame| frame["method"] == "turn/start")
+        .expect("turn/start request");
+    assert_eq!(
+        turn["params"]["permissions"],
+        "paperclip-runner-workspace-read-only"
+    );
+    assert!(turn["params"].get("sandboxPolicy").is_none());
+    assert_eq!(turn["params"]["collaborationMode"]["mode"], "plan");
+    fs::remove_dir_all(directory).expect("remove external sandbox planning test directory");
 }
 
 #[test]
@@ -739,6 +899,7 @@ fn durable_config(directory: &Path) -> DurableRunnerConfig {
         reconnect_grace: None,
         max_runtime: std::time::Duration::from_secs(5),
         turn_scoped: false,
+        controller_silence: paperclip_runner_core::durable::DEFAULT_CONTROLLER_SILENCE,
     }
 }
 
@@ -4297,6 +4458,185 @@ fn interrupted_tool_accepts_one_authoritative_result_across_restart_and_lost_ack
 }
 
 #[test]
+fn codex_tool_burst_admits_waiting_calls_as_results_settle() {
+    let directory = temporary_directory("codex-tool-burst");
+    let finish_input = directory.join("finish-input.json");
+    fs::write(
+        &finish_input,
+        br#"{"reportedWorkDisposition":"done","summary":"Work completed."}"#,
+    )
+    .unwrap();
+    let config = provider_config(
+        &directory,
+        &[
+            "--tool-burst-count",
+            "18",
+            "--terminal-result-file",
+            finish_input.to_str().unwrap(),
+        ],
+    );
+    let mut authorized = task_context_tool_set();
+    authorized.operations.push(AuthorizedTool {
+        operation_id: "paperclip_finish".to_owned(),
+        version: 1,
+        description: "Report completed work.".to_owned(),
+        input_schema: json!({"type": "object"}),
+        response_schema: json!({"type": "object"}),
+    });
+    authorized.catalog_digest = authorized_tool_catalog_digest(&authorized.operations).unwrap();
+    let mut executor =
+        CodexCommandExecutor::with_runner_config(&directory, &durable_config(&directory));
+    executor
+        .execute(&command(
+            "prepare",
+            1,
+            "run.prepare",
+            json!({"provider": config, "authorizedTools": authorized}),
+        ))
+        .unwrap();
+    executor
+        .execute(&command("open", 2, "session.open", json!({})))
+        .unwrap();
+    executor
+        .execute(&command(
+            "turn",
+            3,
+            "turn.start",
+            json!({"text":"Read task context."}),
+        ))
+        .unwrap();
+
+    // Ten worst-case results fit in the reserve. Do not settle any call
+    // until the last request has crossed the app-server boundary.
+    let mut inputs = Vec::new();
+    let mut rejected = Vec::new();
+    let deadline = event_deadline();
+    while std::time::Instant::now() < deadline {
+        for event in poll_and_ack(&mut executor).unwrap() {
+            if event.event_type == "semantic_tool.input" {
+                inputs.push(event.payload["semantic_tool"]["callId"].clone());
+            } else if event.payload["code"] == "semantic_tool_denied" {
+                rejected.push((
+                    event.payload["callId"].clone(),
+                    event.payload["operationId"].clone(),
+                ));
+            }
+        }
+        if rejected
+            .iter()
+            .any(|(call_id, _)| call_id == "tool-burst-18")
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(
+        inputs,
+        (0..10)
+            .map(|i| json!(format!("tool-burst-{i}")))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        rejected,
+        vec![(json!("tool-burst-18"), json!("paperclip_finish"))]
+    );
+    let saved: Value =
+        serde_json::from_slice(&fs::read(directory.join("codex-provider-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        saved["activeTerminalToolRejected"], true,
+        "an explicit finish rejection must still prevent a success fallback"
+    );
+    assert_eq!(
+        saved["activeTerminalToolRejectionRetryable"], true,
+        "a retryable reservation rejection must not suppress turn recovery"
+    );
+
+    let result_command = |sequence, settled| {
+        command(
+            &format!("result-{settled}"),
+            sequence,
+            "semantic_tool.result",
+            json!({
+                "callId": format!("tool-burst-{settled}"),
+                "operationId": "get_task_context",
+                "result": {"ok": true, "task": {"id": "task-1"}},
+                "isError": false,
+            }),
+        )
+    };
+    for (sequence, settled, waiting) in [(4, 0, 10), (5, 1, 11), (6, 10, 12)] {
+        let result = executor
+            .execute(&result_command(sequence, settled))
+            .unwrap();
+        assert_eq!(result.result["status"], "delivered");
+        let next = wait_for_executor_event(&mut executor, "semantic_tool.input");
+        assert_eq!(
+            next.payload["semantic_tool"]["callId"],
+            format!("tool-burst-{waiting}")
+        );
+    }
+    // Interrupt with a wake armed but before it can dispatch another request.
+    executor.execute(&result_command(7, 2)).unwrap();
+    let stopped = executor
+        .execute(&command("interrupt", 8, "turn.interrupt", json!({})))
+        .unwrap();
+    assert_eq!(stopped.result["status"], "interrupt_requested");
+
+    let delivered = "tool-burst-10:success=true:retryable=false";
+    let overflow = "tool-burst-18:success=false:retryable=true";
+    let cancelled = "tool-burst-13:success=false:retryable=false";
+    let deadline = event_deadline();
+    while std::time::Instant::now() < deadline
+        && [delivered, overflow, cancelled]
+            .iter()
+            .any(|receipt| call_count(&directory, receipt) == 0)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    for receipt in [delivered, overflow, cancelled] {
+        assert_eq!(call_count(&directory, receipt), 1, "{receipt}");
+    }
+    wait_for_executor_event(&mut executor, "turn.interrupted");
+    // The admitted calls still require their authoritative receipts. The
+    // deferred calls were never admitted and have nothing to settle.
+    for (sequence, settled) in (9..18).zip((3..10).chain([11, 12])) {
+        let result = executor
+            .execute(&result_command(sequence, settled))
+            .unwrap();
+        assert_eq!(result.result["status"], "settled_after_turn");
+    }
+    executor
+        .execute(&command(
+            "next-turn",
+            18,
+            "turn.start",
+            json!({"text": "Start a new turn."}),
+        ))
+        .unwrap();
+    let deadline = event_deadline();
+    loop {
+        let events = poll_and_ack(&mut executor).unwrap();
+        assert!(events
+            .iter()
+            .all(|event| event.event_type != "semantic_tool.input"));
+        if events
+            .iter()
+            .any(|event| event.event_type == "turn.completed")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "next turn did not complete"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    executor.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn durable_backend_routes_a_semantic_tool_result_back_to_codex() {
     let directory = temporary_directory("durable-dynamic-tool");
     let config = provider_config(&directory, &["--require-dynamic-tool", "--emit-tool-call"]);
@@ -4623,7 +4963,7 @@ fn durable_backend_replays_pending_tool_calls_without_mutating_the_event_queue()
 
 #[test]
 fn restart_lost_turn_preserves_rejected_completion_without_changing_ordinary_recovery() {
-    for rejected in [false, true] {
+    for (rejected, retryable) in [(false, false), (true, false), (true, true)] {
         let directory = temporary_directory("restart-lost-turn");
         let config = provider_config(
             &directory,
@@ -4662,6 +5002,9 @@ fn restart_lost_turn_preserves_rejected_completion_without_changing_ordinary_rec
             let state_path = directory.join("codex-provider-state.json");
             let mut saved: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
             saved["activeTerminalToolRejected"] = json!(true);
+            if retryable {
+                saved["activeTerminalToolRejectionRetryable"] = json!(true);
+            }
             fs::write(state_path, serde_json::to_vec(&saved).unwrap()).unwrap();
         }
         fs::write(
@@ -4688,7 +5031,7 @@ fn restart_lost_turn_preserves_rejected_completion_without_changing_ordinary_rec
         assert!(!events
             .iter()
             .any(|event| event.event_type == "run.result.proposed"));
-        if rejected {
+        if rejected && !retryable {
             let failure = events
                 .iter()
                 .position(|event| event.event_type == "session.failed")
@@ -5808,6 +6151,176 @@ fn durable_backend_settles_tools_before_a_natural_terminal_event() {
     assert_eq!(late.result["status"], "settled_after_turn");
 
     executor.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+fn start_turn_with_pending_tool(executor: &mut CodexCommandExecutor, config: CodexProviderConfig) {
+    executor
+        .execute(&command(
+            "prepare",
+            1,
+            "run.prepare",
+            json!({"provider": config, "authorizedTools": task_context_tool_set()}),
+        ))
+        .unwrap();
+    executor
+        .execute(&command("open", 2, "session.open", json!({})))
+        .unwrap();
+    executor
+        .execute(&command(
+            "turn",
+            3,
+            "turn.start",
+            json!({"text": "Call the tool."}),
+        ))
+        .unwrap();
+}
+
+#[test]
+fn a_rejected_recorded_result_still_answers_the_provider_and_frees_the_session() {
+    // Chat-eval cohort 13: the controller recorded a REST-shaped result whose
+    // `{ ok, operationId }` the bridge reads as a mismatched semantic envelope.
+    // The rejected delivery left OpenCode waiting ~290 s and the call pending,
+    // so the next run's run.attach failed with durable_pending_tool_calls.
+    let directory = temporary_directory("rejected-recorded-result");
+    let config = provider_config(&directory, &["--require-dynamic-tool", "--emit-tool-call"]);
+    let mut executor =
+        CodexCommandExecutor::with_runner_config(&directory, &durable_config(&directory));
+    start_turn_with_pending_tool(&mut executor, config);
+    let deadline = event_deadline();
+    let mut input_seen = false;
+    while !input_seen && std::time::Instant::now() < deadline {
+        input_seen = poll_and_ack(&mut executor)
+            .unwrap()
+            .iter()
+            .any(|event| event.event_type == "semantic_tool.input");
+    }
+    assert!(input_seen, "the provider requests its tool");
+
+    let rejected = json!({
+        "callId": "semantic-call-1", "operationId": "get_task_context", "isError": false,
+        "result": {"ok": true, "status": 200, "operationId": "GET /api/companies/{companyId}/workflows",
+            "contentType": "application/json; charset=utf-8", "data": []},
+    });
+    let delivered = executor
+        .execute(&command(
+            "result",
+            4,
+            "semantic_tool.result",
+            rejected.clone(),
+        ))
+        .expect("a recorded result must settle its call even when the bridge rejects it");
+    assert_eq!(delivered.result["status"], "delivered");
+    let mut observed = Vec::new();
+    let deadline = event_deadline();
+    while !observed.iter().any(|event: &PolledEvent| {
+        event.event_type == "turn.failed" || event.event_type == "turn.completed"
+    }) && std::time::Instant::now() < deadline
+    {
+        observed.extend(poll_and_ack(&mut executor).unwrap());
+    }
+    let diagnostic = delivered
+        .events
+        .iter()
+        .find(|(_, _, payload)| payload["code"] == "semantic_tool_result_undeliverable")
+        .map(|(_, _, payload)| payload)
+        .expect("the rejected delivery is named");
+    assert_eq!(diagnostic["callId"], "semantic-call-1");
+    assert!(diagnostic["reason"]
+        .as_str()
+        .unwrap()
+        .contains("envelope does not match"));
+    let settled = observed
+        .iter()
+        .find(|event| event.event_type == "semantic_tool.result")
+        .expect("the call has a recorded settlement");
+    assert_eq!(settled.payload["semantic_tool"]["outcome"], "failed");
+    let calls = fs::read_to_string(directory.join("calls.log")).unwrap();
+    assert!(
+        calls.contains("tool-response:failure"),
+        "the provider must receive an answer, not wait for its client timeout: {calls}"
+    );
+
+    // A crash before the command finished replays the same delivery.
+    let replay = executor
+        .execute(&command(
+            "result-replay",
+            5,
+            "semantic_tool.result",
+            rejected,
+        ))
+        .expect("an exact replay of the rejected delivery is a duplicate");
+    assert_eq!(replay.result["status"], "duplicate");
+
+    executor
+        .execute(&command(
+            "attach",
+            6,
+            "run.attach",
+            json!({"authorizedTools": task_context_tool_set()}),
+        ))
+        .expect("the next run attaches to the same session");
+    executor.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn run_attach_expires_a_call_left_pending_by_a_closed_turn() {
+    // The provider stopped waiting when its turn ended, and the next run's
+    // controller never delivers the old run's result. Attachment records the
+    // call as expired instead of refusing every later run.
+    let directory = temporary_directory("closed-turn-pending-attach");
+    let config = provider_config(
+        &directory,
+        &[
+            "--require-dynamic-tool",
+            "--emit-tool-call",
+            "--finish-turn-with-pending-tool",
+        ],
+    );
+    let runner_config = durable_config(&directory);
+    let mut first = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    start_turn_with_pending_tool(&mut first, config);
+    let mut observed = Vec::new();
+    let deadline = event_deadline();
+    while !observed.iter().any(|event| event == "turn.completed")
+        && std::time::Instant::now() < deadline
+    {
+        observed.extend(
+            poll_and_ack(&mut first)
+                .unwrap()
+                .into_iter()
+                .map(|event| event.event_type),
+        );
+    }
+    assert!(observed.iter().any(|event| event == "semantic_tool.input"));
+    assert!(!observed.iter().any(|event| event == "semantic_tool.result"));
+    // A deploy lands here: the next Runner restores this saved state.
+    first.shutdown().unwrap();
+    drop(first);
+
+    let mut resumed = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    let attached = resumed
+        .execute(&command(
+            "attach",
+            4,
+            "run.attach",
+            json!({"authorizedTools": task_context_tool_set()}),
+        ))
+        .expect("a call left by a closed turn must not block the next run");
+    let expired = attached
+        .events
+        .iter()
+        .find(|(event_type, _, payload)| {
+            event_type == "harness.diagnostic" && payload["code"] == "semantic_tool_result_expired"
+        })
+        .map(|(_, _, payload)| payload.clone())
+        .expect("the expired call is named");
+    assert_eq!(
+        expired["calls"],
+        json!([{"callId": "semantic-call-1", "operationId": "get_task_context"}])
+    );
+    resumed.shutdown().unwrap();
     fs::remove_dir_all(directory).unwrap();
 }
 

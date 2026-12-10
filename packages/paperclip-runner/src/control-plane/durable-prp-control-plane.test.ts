@@ -24,7 +24,9 @@ import { describe, expect, it, vi } from "vitest";
 
 import { configuredEnvironmentProjection } from "../configured-environment.js";
 import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
-import { createCapabilityRunnerdCodexTransport, createCapabilityRunnerdProviderEnvironment } from "../live/runnerd-codex-transport.js";
+import { canonicalNativeRuntimeContextDigest, type NativeRuntimeContextSnapshot } from "../contracts/runtime-context.js";
+import { authorizedToolSetForProvider, createCapabilityRunnerdCodexTransport, createCapabilityRunnerdProviderEnvironment, runnerCodexDynamicToolsFit, waitForRunnerCommand } from "../live/runnerd-codex-transport.js";
+import { providerTurnStartBefore } from "../live/provider-turn-tool-order.js";
 import { ACPX_CREDENTIAL_BINDING_ENV, createAcpxSidecarHostEnvironment } from "../drivers/acpx/environment.js";
 import { validatePrpEvent } from "../protocol/replay-contract.js";
 import { digestPaperclipSemanticContent } from "../semantic-tools/receipts.js";
@@ -33,6 +35,7 @@ import {
   decodeDurablePrpCheckpoint,
   captureLegacyDurablePrpCheckpoint,
   inspectDurablePrpCheckpointHeader,
+  inspectUnauthenticatedBootstrapCheckpoint,
   inspectUnclaimedBootstrapCheckpoint,
   inspectUnclaimedBootstrapState,
   inspectStagedRunAttachment,
@@ -42,6 +45,7 @@ import {
   type DurablePrpControlPlaneStore,
   type RunnerProcessHandle,
   durableRecoveryInternals,
+  runAttachToolCatalogFits,
   SemanticToolNotDispatchedError,
   inspectWarmRunTransition,
   spawnRunner,
@@ -90,6 +94,444 @@ it("admits only source maintenance while the authenticated owner differs", async
     expect(core.queueCommand("turn.stop").type).toBe("turn.stop");
     expect(() => core.enableSemanticInputDispatch(identity)).toThrow("source_attachment_pending");
   } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+
+function fillAndRetireCommandJournal(core: DurablePrpControlPlane): void {
+  for (let index = 0; index < 500; index += 1) {
+    core.queueCommand("semantic_tool.result", { callId: `call-${index}`, result: { ok: true }, isError: false },
+      `command_tool_full_${index}`);
+  }
+  expect(() => core.queueCommand("turn.start", { text: "more work" })).toThrow("command_journal_full");
+  expect(() => core.queueCommand("session.snapshot")).toThrow("command_journal_full");
+  for (const type of ["turn.stop", "runner.drain", "runner.suspend", "session.close"]) {
+    expect(core.queueCommand(type, {}, `command_retire_${type.replace(".", "_")}`).type).toBe(type);
+  }
+}
+
+it("keeps room to retire a session whose work filled the command journal", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-full-journal-retirement-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let reopened: DurablePrpControlPlane | undefined;
+  try {
+    fillAndRetireCommandJournal(core);
+    expect(core.store.state.commands).toHaveLength(504);
+    await core.stop();
+    reopened = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    expect(reopened.store.state.commands).toHaveLength(504);
+    expect(reopened.queueCommand("runner.suspend", {}, "command_retire_again").type).toBe("runner.suspend");
+  } finally {
+    await reopened?.stop();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("bounds the retirement reserve and leaves the journal unchanged when it is full", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-full-journal-reserve-bound-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  try {
+    fillAndRetireCommandJournal(core);
+    for (let index = 504; index < 563; index += 1) {
+      core.queueCommand("runner.suspend", {}, `command_retire_suspend_${index}`);
+    }
+    expect(core.store.state.commands).toHaveLength(563);
+    expect(core.queueCommand("session.close", {}, "command_retire_last").controllerSeq).toBe(564);
+    expect(core.store.state.commands).toHaveLength(564);
+    const before = JSON.stringify(core.store.state.commands);
+    expect(() => core.queueCommand("runner.suspend", {}, "command_retire_overflow")).toThrow("command_journal_full");
+    expect(() => core.queueCommand("session.snapshot")).toThrow("command_journal_full");
+    expect(JSON.stringify(core.store.state.commands)).toBe(before);
+  } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("allows terminal completion semantic_tool.result commands in a bounded slice of the retirement reserve", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-full-journal-terminal-tool-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  try {
+    for (let index = 0; index < 500; index += 1) {
+      core.queueCommand("semantic_tool.result", { callId: `call-${index}`, operationId: "call_api", result: { ok: true }, isError: false },
+        `command_tool_full_${index}`);
+    }
+    expect(() => core.queueCommand("semantic_tool.result", {
+      callId: "call-overflow", operationId: "call_api", result: { ok: true }, isError: false,
+    }, "command_tool_overflow")).toThrow("command_journal_full");
+    // Queue retirement commands first (500..516) to verify terminal completion
+    // tool results still receive their 16-slot allowance regardless of ordering.
+    for (let index = 0; index < 16; index += 1) {
+      core.queueCommand("turn.stop", {}, `command_retire_first_${index}`);
+    }
+    expect(core.queueCommand("semantic_tool.result", {
+      callId: "call-finish-1", operationId: "paperclip_finish", result: { accepted: true }, isError: false,
+    }, "command_finish_1").controllerSeq).toBe(517);
+    expect(core.queueCommand("semantic_tool.result", {
+      callId: "call-block-1", operationId: "paperclip_block", result: { accepted: true }, isError: false,
+    }, "command_block_1").controllerSeq).toBe(518);
+    for (let index = 2; index < 16; index += 1) {
+      core.queueCommand("semantic_tool.result", {
+        callId: `call-finish-${index}`, operationId: "paperclip_finish", result: { accepted: true }, isError: false,
+      }, `command_finish_${index}`);
+    }
+    expect(() => core.queueCommand("semantic_tool.result", {
+      callId: "call-finish-overflow", operationId: "paperclip_finish", result: { accepted: true }, isError: false,
+    }, "command_finish_overflow")).toThrow("command_journal_full");
+    // Retirement commands still have room after the terminal tool reserve is exhausted.
+    expect(core.queueCommand("runner.suspend", {}, "command_retire_suspend").type).toBe("runner.suspend");
+    expect(core.queueCommand("session.close", {}, "command_retire_close").type).toBe("session.close");
+  } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it("checkpoints a retired session whose work filled the command journal", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-full-journal-checkpoint-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let checkpoint!: DurablePrpCheckpoint;
+  core.setCheckpointPersistence(async value => { checkpoint = value; });
+  try {
+    fillAndRetireCommandJournal(core);
+    await core.flushCheckpoint();
+    expect(core.store.state.commands).toHaveLength(504);
+    const restored = decodeDurablePrpCheckpoint(checkpoint.records);
+    expect([...restored.records.keys()].filter(key => key.startsWith("command:"))).toHaveLength(504);
+  } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function writePreviousReleaseUncompactedState(
+  stateDirectory: string,
+  commands: Array<{ type: string; commandId: string; payload?: Record<string, unknown>; status?: "completed" | "failed" | "indeterminate" }>,
+  options?: { committedEvents?: Array<Record<string, unknown>>; ackedSourceSeq?: number },
+): void {
+  const now = new Date().toISOString();
+  const builtCommands = commands.map((entry, index) => {
+    const controllerSeq = index + 1;
+    const status = entry.status ?? "completed";
+    return {
+      schema: "paperclip.prp.command.v1",
+      commandId: entry.commandId,
+      controllerSeq,
+      type: entry.type,
+      issuedAt: now,
+      payload: entry.payload ?? {},
+      status,
+      result: {
+        commandId: entry.commandId,
+        commandType: entry.type,
+        controllerSeq,
+        status,
+        result: { ok: status === "completed" },
+      },
+    };
+  });
+  const commandDeliveryCounts = Object.fromEntries(
+    builtCommands.map(command => [command.commandId, 1]),
+  );
+  // Previous-release v2 control-plane-state.json shape (no compactedThroughControllerSeq field).
+  const state = {
+    schema: "paperclip.runner.durable.control-plane-state.v2",
+    identity,
+    tickets: {},
+    leases: {},
+    commands: builtCommands,
+    committedEvents: options?.committedEvents ?? [],
+    ackedSourceSeq: options?.ackedSourceSeq ?? 0,
+    connectionCount: 1,
+    commandDeliveryCounts,
+    replayDeliveries: 0,
+    duplicateCommandResults: 0,
+    freshBootstraps: 1,
+    malformedFrames: 0,
+    lastLeaseId: null,
+    lastLeaseExpiresAt: null,
+  };
+  const filePath = resolve(stateDirectory, "control-plane-state.json");
+  chmodSync(stateDirectory, 0o700);
+  writeFileSync(filePath, `${JSON.stringify(state)}\n`, { mode: 0o600 });
+  chmodSync(filePath, 0o600);
+}
+
+it("upgrades previous-release uncompacted state past 500 commands, preserves cleanup anchors, and reconnects an active Runner across mid-run restart", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-compact-command-journal-"));
+  const checkpointRoot = mkdtempSync(resolve(tmpdir(), "runner-compact-command-journal-ckpt-"));
+  const restoredRoot = mkdtempSync(resolve(tmpdir(), "runner-compact-command-journal-restored-"));
+  const initialCommands = [
+    { type: "run.prepare", commandId: "cmd_prepare", payload: { completionContractId: "contract-1" } },
+    { type: "session.open", commandId: "cmd_open" },
+    { type: "turn.start", commandId: "cmd_turn_1", payload: { text: "initial turn" } },
+    ...Array.from({ length: 497 }, (_, index) => ({
+      type: "semantic_tool.result",
+      commandId: `cmd_tool_${index + 1}`,
+      payload: { callId: `call-${index + 1}`, result: { ok: true }, isError: false },
+    })),
+  ];
+  writePreviousReleaseUncompactedState(root, initialCommands);
+  writePreviousReleaseUncompactedState(checkpointRoot, initialCommands);
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  const ckptCore = new DurablePrpControlPlane({ stateDirectory: checkpointRoot, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let reopened: DurablePrpControlPlane | undefined;
+  let fromCheckpoint: DurablePrpControlPlane | undefined;
+  let client: AuthenticatedClient | null = null;
+  let reconnected: AuthenticatedClient | null = null;
+  const checkpoints: DurablePrpCheckpoint[] = [];
+  try {
+    ckptCore.setCheckpointPersistence(async value => { checkpoints.push(value); });
+    await ckptCore.flushCheckpoint();
+    expect(core.store.state.commands).toHaveLength(500);
+
+    // Connect an active Runner on the upgraded controller before crossing the 500-command boundary.
+    await core.start();
+    client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    const leaseToken = client.leaseToken!;
+    expect(leaseToken).toBeTruthy();
+
+    // Queuing more work must compact the oldest evictable settled commands instead of throwing command_journal_full.
+    const next1 = core.queueCommand("semantic_tool.result", { callId: "call-498", result: { ok: true }, isError: false }, "cmd_tool_498");
+    const next2 = core.queueCommand("session.snapshot", {}, "cmd_snapshot_502");
+    expect(next1.controllerSeq).toBe(501);
+    expect(next2.controllerSeq).toBe(502);
+    expect(core.store.state.commands).toHaveLength(500);
+    // Both run.prepare (retained cleanup evidence) and latest completed turn.start anchors must stay in the journal.
+    expect(core.store.state.commands.some(command => command.commandId === "cmd_prepare")).toBe(true);
+    expect(core.store.state.commands.some(command => command.commandId === "cmd_turn_1")).toBe(true);
+    // Oldest non-anchor settled commands (session.open at seq 2 and cmd_tool_1 at seq 4) were compacted.
+    expect(core.store.state.commands.some(command => command.commandId === "cmd_open")).toBe(false);
+    expect(core.store.state.commands.some(command => command.commandId === "cmd_tool_1")).toBe(false);
+    expect(core.store.state.commandDeliveryCounts["cmd_open"]).toBeUndefined();
+    expect(core.store.state.commandDeliveryCounts["cmd_tool_1"]).toBeUndefined();
+
+    // Mid-run restart while compacted-journal commands 501 and 502 are pending: reconnect the active Runner using its lease.
+    client.socket.destroy();
+    client = null;
+    await core.stop();
+    reopened = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    expect(reopened.store.state.commands).toHaveLength(500);
+    await reopened.start();
+    reconnected = (await authenticate(reopened, leaseToken))!;
+    expect(reconnected.welcome.payload).toMatchObject({
+      pendingCommands: [
+        expect.objectContaining({ commandId: "cmd_tool_498", controllerSeq: 501 }),
+        expect.objectContaining({ commandId: "cmd_snapshot_502", controllerSeq: 502 }),
+      ],
+    });
+    const next3 = reopened.queueCommand("session.snapshot", {}, "cmd_snapshot_503");
+    expect(next3.controllerSeq).toBe(503);
+    expect(reopened.store.state.commands).toHaveLength(500);
+
+    // Checkpoint round-trip: evicted commands appear in removedRecords and restored checkpoint opens cleanly.
+    ckptCore.queueCommand("semantic_tool.result", { callId: "call-498", result: { ok: true }, isError: false }, "cmd_tool_498");
+    ckptCore.queueCommand("session.snapshot", {}, "cmd_snapshot_502");
+    await ckptCore.flushCheckpoint();
+    const latest = checkpoints.at(-1)!;
+    expect(latest.removedRecords).toEqual(expect.arrayContaining(["command:2", "command:4"]));
+    const decoded = decodeDurablePrpCheckpoint(latest.records);
+    expect([...decoded.records.keys()].filter(key => key.startsWith("command:"))).toHaveLength(500);
+
+    decoded.restoreSessionDirectory(restoredRoot);
+    fromCheckpoint = new DurablePrpControlPlane({
+      stateDirectory: resolve(restoredRoot, "control-plane"),
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+    });
+    expect(fromCheckpoint.store.state.commands).toHaveLength(500);
+    expect(fromCheckpoint.store.state.commands.at(-1)?.controllerSeq).toBe(502);
+    expect(fromCheckpoint.store.state.commands.some(command => command.commandId === "cmd_prepare")).toBe(true);
+  } finally {
+    reconnected?.socket.destroy();
+    client?.socket.destroy();
+    await fromCheckpoint?.stop();
+    await reopened?.stop();
+    await ckptCore.stop();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+    rmSync(checkpointRoot, { recursive: true, force: true });
+    rmSync(restoredRoot, { recursive: true, force: true });
+  }
+});
+
+it("evicts paired settled semantic_tool.input events, does not repeat compacted inputs during recovery, and keeps unsettled ones", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-compact-semantic-pair-"));
+  const unsettledCallId = "call-unsettled-1";
+  const settledCallId = "call-paired-1";
+  const settledCommandId = `command_tool_${createHash("sha256").update(`${identity.runId}\0${settledCallId}`).digest("hex").slice(0, 32)}`;
+  const correlation = {
+    runId: identity.runId,
+    normalizedSessionId: identity.normalizedSessionId,
+    turnId: identity.turnId,
+    itemId: identity.itemId,
+  };
+  const input = { query: "test" };
+  const inputDigest = createHash("sha256").update(JSON.stringify(input)).digest("hex");
+  const unsettledEventId = `${identity.runnerInstanceId}:${identity.runId}:1`;
+  const settledEventId = `${identity.runnerInstanceId}:${identity.runId}:2`;
+  const makeInputEvent = (sourceSeq: number, sourceEventId: string, callId: string) => ({
+    sourceSeq,
+    sourceEventId,
+    eventType: "semantic_tool.input",
+    priority: 0,
+    envelope: {
+      payload: {
+        runId: identity.runId,
+        normalizedSessionId: identity.normalizedSessionId,
+        sourceEventId,
+        eventType: "semantic_tool.input",
+        itemId: identity.itemId,
+        payload: {
+          semantic_tool: {
+            callId,
+            operationId: "search_api",
+            input,
+            correlation,
+          },
+        },
+      },
+    },
+    deliveryCount: 1,
+    logicalEffectCount: 1,
+  });
+  writePreviousReleaseUncompactedState(
+    root,
+    [
+      {
+        type: "semantic_tool.result",
+        commandId: settledCommandId,
+        payload: {
+          callId: settledCallId,
+          operationId: "search_api",
+          sourceEventId: settledEventId,
+          sourceEventType: "semantic_tool.input",
+          correlation,
+          inputDigest,
+          result: { ok: true },
+          isError: false,
+        },
+      },
+      {
+        type: "semantic_tool.result",
+        commandId: "cmd_failed_tool",
+        status: "failed",
+        payload: { callId: "call-failed", result: { ok: false }, isError: true },
+      },
+      ...Array.from({ length: 498 }, (_, index) => ({
+        type: "semantic_tool.result",
+        commandId: `cmd_fill_${index + 1}`,
+        payload: { callId: `call-fill-${index + 1}`, result: { ok: true }, isError: false },
+      })),
+    ],
+    {
+      // Place the unsettled input BEFORE the settled input so recovering the unsettled input
+      // queues seq 501 and compacts the later settled input during the same recovery pass.
+      committedEvents: [
+        makeInputEvent(1, unsettledEventId, unsettledCallId),
+        makeInputEvent(2, settledEventId, settledCallId),
+      ],
+      ackedSourceSeq: 2,
+    },
+  );
+  const recoveredCallIds: string[] = [];
+  const core = new DurablePrpControlPlane({
+    stateDirectory: root,
+    identity,
+    expectedRunnerVersion,
+    expectedRunnerDigest,
+    recoverSemanticToolInput: async (call) => {
+      recoveredCallIds.push(call.callId);
+      return { result: { ok: true }, isError: false };
+    },
+  });
+  try {
+    await core.recoverPendingSemanticInputs();
+    expect(recoveredCallIds).toEqual([unsettledCallId]);
+    // Compacting seq 1 evicted both settledCommandId and its paired settledEventId.
+    expect(core.store.state.commands.some(command => command.commandId === settledCommandId)).toBe(false);
+    expect(core.store.state.committedEvents.some(event => event.sourceEventId === settledEventId)).toBe(false);
+    // The failed semantic_tool.result must NOT be evicted even when another command is queued.
+    const next2 = core.queueCommand("session.snapshot", {}, "cmd_after_failed");
+    expect(next2.controllerSeq).toBe(502);
+    expect(core.store.state.commands.some(command => command.commandId === "cmd_failed_tool")).toBe(true);
+    expect(core.semanticToolResultsSettled()).toBe(false);
+  } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("resets command compaction state when rotating run identity", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-compact-rotate-"));
+  writePreviousReleaseUncompactedState(
+    root,
+    Array.from({ length: 500 }, (_, index) => ({
+      type: "session.snapshot",
+      commandId: `cmd_snap_${index + 1}`,
+    })),
+  );
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let client: AuthenticatedClient | null = null;
+  try {
+    await core.start();
+    client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    const compacted = core.queueCommand("session.snapshot", {}, "cmd_snap_501", true);
+    expect(compacted.controllerSeq).toBe(501);
+    expect(await receiveSecure(client)).toMatchObject({ kind: "command", payload: { commandId: "cmd_snap_501", controllerSeq: 501 } });
+    sendSecure(client, {
+      protocol: "paperclip.runner",
+      version: 1,
+      kind: "command_result",
+      payload: {
+        commandId: "cmd_snap_501",
+        commandType: "session.snapshot",
+        controllerSeq: 501,
+        status: "completed",
+        result: { ok: true },
+      },
+    });
+    await vi.waitFor(() => expect(core.commandOutcome("cmd_snap_501")?.status).toBe("completed"));
+
+    core.rotateRunIdentity({ ...identity, runId: "run_rotated_after_compaction" });
+    const fresh = core.queueCommand("session.snapshot", {}, "cmd_fresh_1");
+    expect(fresh.controllerSeq).toBe(1);
+    expect(core.store.state.commands).toHaveLength(1);
+  } finally {
+    client?.socket.destroy();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("renumbers remaining pending commands monotonically when withdrawing terminal commands after compaction", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-compact-withdraw-"));
+  writePreviousReleaseUncompactedState(
+    root,
+    Array.from({ length: 500 }, (_, index) => ({
+      type: "session.snapshot",
+      commandId: `cmd_snap_${index + 1}`,
+    })),
+  );
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let reopened: DurablePrpControlPlane | undefined;
+  try {
+    // Queue a terminal command followed by a pending non-terminal command past the 500 limit.
+    const suspend = core.queueCommand("runner.suspend", {}, "cmd_suspend_501");
+    const followUp = core.queueCommand("session.snapshot", {}, "cmd_snap_502");
+    expect(suspend.controllerSeq).toBe(501);
+    expect(followUp.controllerSeq).toBe(502);
+    expect(core.withdrawUndeliveredTerminalCommands()).toEqual(["runner.suspend"]);
+    expect(core.getCommand("cmd_snap_502")?.controllerSeq).toBe(501);
+    expect(core.store.state.commands.at(-1)?.controllerSeq).toBe(501);
+    await core.stop();
+    reopened = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    expect(reopened.getCommand("cmd_snap_502")?.controllerSeq).toBe(501);
+  } finally {
+    await reopened?.stop();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 it("keeps already-dispatching target work independent of predecessor completion", async () => {
@@ -164,6 +606,101 @@ it("recognizes a complete unclaimed bootstrap through cold checkpoint restoratio
     await core.flushCheckpoint();
     expect(inspectUnclaimedBootstrapCheckpoint(checkpoint.records, identity)).toBeNull();
   } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+
+it("proves a launched bootstrap never authenticated after its credentials were issued", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-unauthenticated-bootstrap-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let checkpoint!: DurablePrpCheckpoint;
+  core.setCheckpointPersistence(async value => { checkpoint = value; });
+  try {
+    const template = { provider: { provider: "codex", command: "fixture" }, authorizedTools: {} };
+    core.persistRunAttachTemplate(template);
+    core.queueCommand("run.prepare", template);
+    core.queueCommand("session.open", { reuse: "same_session" });
+    core.issueBootstrapTicket(60_000);
+    core.issueBootstrapTicket(60_000);
+    await core.flushCheckpoint();
+    expect(inspectUnclaimedBootstrapCheckpoint(checkpoint.records, identity)).toBeNull();
+    expect(inspectUnauthenticatedBootstrapCheckpoint(checkpoint.records, identity)).toBe(true);
+    expect(inspectUnauthenticatedBootstrapCheckpoint(checkpoint.records, { ...identity, runId: "foreign" })).toBe(false);
+    for (const mutate of [
+      (header: { state: Record<string, unknown> }) => { header.state.connectionCount = 1; },
+      (header: { state: Record<string, unknown> }) => { header.state.lastLeaseId = "lease"; },
+      (header: { state: Record<string, unknown> }) => {
+        const tickets = header.state.tickets as Record<string, Record<string, unknown>>;
+        for (const ticket of Object.values(tickets)) ticket.usedAt = "2026-01-01T00:00:00.000Z";
+      },
+    ]) {
+      const changed = new Map(checkpoint.records), header = JSON.parse(changed.get("header")!);
+      mutate(header); changed.set("header", JSON.stringify(header));
+      expect(inspectUnauthenticatedBootstrapCheckpoint(changed, identity)).toBe(false);
+    }
+    core.queueCommand("turn.start", { prompt: "queued but never delivered" });
+    await core.flushCheckpoint();
+    expect(inspectUnauthenticatedBootstrapCheckpoint(checkpoint.records, identity)).toBe(true);
+  } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+
+it("resumes a checkpoint saved for the parked build on a relaunched newer build, across a restart before authentication", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-relaunched-build-cutover-"));
+  const relaunched = { version: "0.3.1", digest: `sha256:${"b".repeat(64)}` };
+  let checkpoint!: DurablePrpCheckpoint;
+  const parked = new DurablePrpControlPlane({ stateDirectory: resolve(root, "parked"), identity, expectedRunnerVersion, expectedRunnerDigest });
+  parked.setCheckpointPersistence(async value => { checkpoint = value; });
+  let claiming: DurablePrpControlPlane | undefined, restarted: DurablePrpControlPlane | undefined;
+  let client: AuthenticatedClient | null = null;
+  try {
+    parked.queueCommand("session.open", { reuse: "same_session" });
+    await parked.flushCheckpoint();
+    await parked.stop();
+    expect(checkpoint).toMatchObject({ runnerVersion: expectedRunnerVersion, runnerDigest: expectedRunnerDigest });
+    checkpoint.restoreSessionDirectory(resolve(root, "claiming"));
+    claiming = new DurablePrpControlPlane({ stateDirectory: resolve(root, "claiming", "control-plane"), identity,
+      expectedRunnerVersion: checkpoint.runnerVersion, expectedRunnerDigest: checkpoint.runnerDigest });
+    claiming.setCheckpointPersistence(async value => { checkpoint = value; });
+    const ticket = claiming.issueBootstrapTicket();
+    expect(claiming.expectedRunner()).toEqual({ version: expectedRunnerVersion, digest: expectedRunnerDigest });
+    claiming.acceptRelaunchedRunner(ticket, relaunched);
+    expect(claiming.expectedRunner()).toEqual(relaunched);
+    await claiming.flushCheckpoint();
+    expect(checkpoint).toMatchObject({ runnerVersion: relaunched.version, runnerDigest: relaunched.digest });
+    await claiming.stop();
+    checkpoint.restoreSessionDirectory(resolve(root, "restarted"));
+    restarted = new DurablePrpControlPlane({ stateDirectory: resolve(root, "restarted", "control-plane"), identity,
+      expectedRunnerVersion: checkpoint.runnerVersion, expectedRunnerDigest: checkpoint.runnerDigest });
+    await restarted.start();
+    expect(await authenticate(restarted, ticket, identity, expectedRunnerDigest, undefined, false, 1, 0, expectedRunnerVersion)).toBeNull();
+    client = await authenticate(restarted, ticket, identity, relaunched.digest, undefined, false, 1, 0, relaunched.version);
+    expect(client).not.toBeNull();
+    expect(restarted.activeRunnerConnectionCount()).toBe(1);
+  } finally {
+    client?.socket.destroy();
+    await claiming?.stop(); await restarted?.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("hands the ticket refresh to the process owner for the first launch only", () => {
+  const launches: RunnerProcessLaunchSpec[] = [];
+  const refreshBootstrapTicket = vi.fn(async () => "fresh-ticket");
+  const handle = spawnRunner({
+    connection: { mode: "connect", connectUrl: "ws://127.0.0.1:43127" },
+    stateDirectory: "/tmp/paperclip-runner-refresh-test", identity, ticket: "bootstrap-ticket",
+    maxOutboxBytes: 256 * 1024, p0ReserveBytes: 64 * 1024,
+    runnerVersion: expectedRunnerVersion, runnerDigest: expectedRunnerDigest,
+    refreshBootstrapTicket,
+    processLauncher: spec => {
+      launches.push(spec);
+      return { child: { pid: 42, exitCode: null, kill: () => true },
+        completion: Promise.resolve({ code: 0, signal: null, stdout: "", stderr: "" }), isExitConfirmed: () => true };
+    },
+  });
+  expect(launches[0]?.refreshBootstrapTicket).toBe(refreshBootstrapTicket);
+  expect(launches[0]?.environment.PAPERCLIP_RUNNER_BOOTSTRAP_TICKET).toBe("bootstrap-ticket");
+  handle.restart!("replacement-ticket");
+  expect(launches[1]?.refreshBootstrapTicket).toBeUndefined();
+  expect(launches[1]?.environment.PAPERCLIP_RUNNER_BOOTSTRAP_TICKET).toBe("replacement-ticket");
 });
 
 it("retains ever-issued bootstrap history after credential pruning and cold restore", async () => {
@@ -247,6 +784,71 @@ it("recovers only the matching run's admitted instructions from a valid checkpoi
   } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
 });
 
+it("recovers retained instructions across an authorized MCP-only tool refresh while failing closed on non-MCP changes", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-retained-instructions-mcp-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  const promptText = "Follow Paperclip instructions.";
+  const promptDigest = createHash("sha256").update(promptText).digest("hex");
+  const buildContext = (
+    mcpDigest: string,
+    instructionsBundleDigest = "a".repeat(64),
+  ): NativeRuntimeContextSnapshot => {
+    const base: Omit<NativeRuntimeContextSnapshot, "aggregateDigest"> = {
+      prompt: { revision: "paperclip-execution.v8", text: promptText, digest: promptDigest },
+      instructions: {
+        entryPath: "AGENTS.md",
+        bundle: {
+          schema: "paperclip.runtime-asset.v1",
+          rootPath: "/remote/context/instructions",
+          digest: instructionsBundleDigest,
+          manifestDigest: "b".repeat(64),
+          fileCount: 1,
+          totalBytes: 128,
+        },
+      },
+      skills: [],
+      mcp: { assignmentSetId: `sha256:${mcpDigest}`, digest: mcpDigest, bindingId: `native-mcp:${identity.runId}` },
+    };
+    return { ...base, aggregateDigest: canonicalNativeRuntimeContextDigest(base) };
+  };
+  const priorContext = buildContext("1".repeat(64));
+  const refreshedContext = buildContext("2".repeat(64));
+  const changedInstructionsContext = buildContext("2".repeat(64), "c".repeat(64));
+  const template = { provider: { instructions: "Exact admitted instructions.\n", runtimeContext: priorContext } };
+  try {
+    core.persistRunAttachTemplate(template);
+    // Without tool-refresh MCP allowance, a different aggregateDigest still fails closed.
+    expect(inspectRetainedRunInstructions(core.store.state, {
+      runId: identity.runId,
+      normalizedSessionId: identity.normalizedSessionId,
+      runtimeContextDigest: refreshedContext.aggregateDigest,
+    })).toBeNull();
+    // With an authorized MCP-only refresh, retained instructions are recovered.
+    expect(inspectRetainedRunInstructions(core.store.state, {
+      runId: identity.runId,
+      normalizedSessionId: identity.normalizedSessionId,
+      runtimeContextDigest: refreshedContext.aggregateDigest,
+      runtimeContextMcp: refreshedContext.mcp,
+    })).toBe(template.provider.instructions);
+    // Any non-MCP change (e.g. instructions bundle digest) still fails closed.
+    expect(inspectRetainedRunInstructions(core.store.state, {
+      runId: identity.runId,
+      normalizedSessionId: identity.normalizedSessionId,
+      runtimeContextDigest: changedInstructionsContext.aggregateDigest,
+      runtimeContextMcp: changedInstructionsContext.mcp,
+    })).toBeNull();
+    // A tampered/malformed stored runtimeContext still fails closed.
+    const tampered = structuredClone(core.store.state);
+    (tampered.runAttachTemplate as { provider: { runtimeContext: { aggregateDigest: string } } }).provider.runtimeContext.aggregateDigest = "f".repeat(64);
+    expect(inspectRetainedRunInstructions(tampered, {
+      runId: identity.runId,
+      normalizedSessionId: identity.normalizedSessionId,
+      runtimeContextDigest: refreshedContext.aggregateDigest,
+      runtimeContextMcp: refreshedContext.mcp,
+    })).toBeNull();
+  } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+
 it("persists an undispatched source-to-target attachment before bootstrap and preserves it after cache loss", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-staged-attachment-"));
   const target = { ...identity, runId: "00000000-0000-4000-8000-000000000002", turnId: "next-turn", itemId: "next-item" };
@@ -305,6 +907,101 @@ it("persists an undispatched source-to-target attachment before bootstrap and pr
   } finally {
     client?.socket.destroy();
     await restored?.stop(); await core.stop(); rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function denseToolCatalog(toolCount: number, valuesPerTool: number): Record<string, unknown>[] {
+  return Array.from({ length: toolCount }, (_, tool) => ({
+    name: `connector_tool_${tool}`,
+    description: "Dense connector tool",
+    inputSchema: {
+      type: "object",
+      properties: Object.fromEntries(Array.from({ length: valuesPerTool / 10 }, (_, property) => [
+        `p${property}`, { type: "string", enum: Array.from({ length: 10 }, (_, value) => String(value)) },
+      ])),
+    },
+  }));
+}
+
+it("stages and restores a run attachment for every tool catalog the provider protocol admits", async () => {
+  let valuesPerTool = 10;
+  while (runnerCodexDynamicToolsFit(denseToolCatalog(250, valuesPerTool + 10))) valuesPerTool += 10;
+  const tools = denseToolCatalog(250, valuesPerTool);
+  expect(runnerCodexDynamicToolsFit(tools)).toBe(true);
+  const connectorCatalog = denseToolCatalog(180, 400);
+  expect(Buffer.byteLength(JSON.stringify(connectorCatalog))).toBeLessThan(768 * 1024);
+  expect(runnerCodexDynamicToolsFit(connectorCatalog)).toBe(false);
+  const root = mkdtempSync(resolve(tmpdir(), "runner-large-catalog-"));
+  const target = { ...identity, runId: "00000000-0000-4000-8000-000000000003", turnId: "catalog-turn", itemId: "catalog-item" };
+  const template = { provider: { provider: "acpx", command: "fixture", instructions: "assigned" }, authorizedTools: authorizedToolSetForProvider("acpx", tools) };
+  const core = new DurablePrpControlPlane({ stateDirectory: resolve(root, "first"), identity, expectedRunnerVersion, expectedRunnerDigest });
+  let checkpoint!: DurablePrpCheckpoint;
+  core.setCheckpointPersistence(async value => { checkpoint = value; });
+  try {
+    core.stageRunAttachment(target, template);
+    await core.flushCheckpoint();
+    expect(() => decodeDurablePrpCheckpoint(checkpoint.records)).not.toThrow();
+    checkpoint.restoreSessionDirectory(resolve(root, "replacement"));
+    const restored = new DurablePrpControlPlane({ stateDirectory: resolve(root, "replacement", "control-plane"), identity, expectedRunnerVersion, expectedRunnerDigest });
+    try {
+      expect(inspectStagedRunAttachment(restored.store.state, target)).toMatchObject({ runAttachTemplate: template });
+    } finally {
+      await restored.stop();
+    }
+  } finally {
+    await core.stop(); rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("refuses rather than throws for a tool schema nested past the canonical depth", () => {
+  let schema: Record<string, unknown> = { type: "string" };
+  for (let depth = 0; depth < 70; depth += 1) schema = { type: "object", properties: { child: schema } };
+  expect(runnerCodexDynamicToolsFit([{ name: "deep_tool", description: "Deep", inputSchema: schema }])).toBe(false);
+});
+
+it("admits a tool catalog exactly up to the run attachment command budget", () => {
+  const catalog = authorizedToolSetForProvider("acpx", denseToolCatalog(40, 100));
+  const catalogBytes = Buffer.byteLength(durableRecoveryInternals.controllerJson(catalog));
+  const commandBudget = Math.floor((1024 * 1024 - 4 * 1024) / 2);
+  const reserveAtLimit = commandBudget - 32 * 1024 - catalogBytes;
+  expect(runAttachToolCatalogFits(catalog, reserveAtLimit)).toBe(true);
+  expect(runAttachToolCatalogFits(catalog, reserveAtLimit + 1)).toBe(false);
+});
+
+it("leaves room in the run attachment for the instructions it reserves", async () => {
+  const instructions = "Large agent instructions. ".repeat(6_000);
+  const runtimeContext = { skills: Array.from({ length: 200 }, (_, index) => ({ runtimeName: `skill-${index}`, description: "Skill summary ".repeat(6) })) };
+  const criterionIds = Array.from({ length: 400 }, (_, index) => `criterion-${index}-with-a-longer-identifier`);
+  const reserved = Buffer.byteLength(JSON.stringify(instructions)) + Buffer.byteLength(JSON.stringify(runtimeContext))
+    + Buffer.byteLength(JSON.stringify(criterionIds));
+  let valuesPerTool = 10;
+  while (runnerCodexDynamicToolsFit(denseToolCatalog(100, valuesPerTool + 10))) valuesPerTool += 10;
+  const unreserved = denseToolCatalog(100, valuesPerTool);
+  expect(runnerCodexDynamicToolsFit(unreserved, reserved)).toBe(false);
+  let fitting = 10;
+  while (runnerCodexDynamicToolsFit(denseToolCatalog(100, fitting + 10), reserved)) fitting += 10;
+  const tools = denseToolCatalog(100, fitting);
+  const root = mkdtempSync(resolve(tmpdir(), "runner-reserved-catalog-"));
+  const target = { ...identity, runId: "00000000-0000-4000-8000-000000000004", turnId: "reserved-turn", itemId: "reserved-item" };
+  const template = { observeCredentials: true, authorizedTools: authorizedToolSetForProvider("acpx", tools),
+    completionContract: { revision: 1, criterionIds },
+    provider: { provider: "acpx", command: "fixture", instructions, runtimeContext } };
+  const core = new DurablePrpControlPlane({ stateDirectory: resolve(root, "first"), identity, expectedRunnerVersion, expectedRunnerDigest });
+  let checkpoint!: DurablePrpCheckpoint;
+  core.setCheckpointPersistence(async value => { checkpoint = value; });
+  let client: AuthenticatedClient | null = null;
+  try {
+    expect(() => core.stageRunAttachment(target, template)).not.toThrow();
+    await core.flushCheckpoint();
+    await core.start(); client = await authenticate(core, core.issueBootstrapTicket());
+    expect(client).not.toBeNull();
+    expect(() => core.queueCommand("run.attach", { ...template, paperclipNextAuthority: { identity: target,
+      connection: { mode: "connect", connectUrl: core.connectUrl } } }, "reserved-next-attach")).not.toThrow();
+    await core.flushCheckpoint();
+    expect(() => decodeDurablePrpCheckpoint(checkpoint.records)).not.toThrow();
+  } finally {
+    client?.socket.destroy();
+    await core.stop(); rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -580,6 +1277,89 @@ it("excludes streamed output from checkpoints even when the live window is full"
   }
 });
 
+function turnEvent(sourceSeq: number, eventType: string, payload: Record<string, unknown>, priority = 0): Record<string, unknown> {
+  const envelope = semanticInputEvent(sourceSeq);
+  Object.assign(envelope.payload as Record<string, unknown>, { sourceEventId: `turn-event-${sourceSeq}`, eventType, priority, payload });
+  return envelope;
+}
+
+function storedTurnEvent(sourceSeq: number, eventType: string, payload: Record<string, unknown>, priority: 0 | 1 | 2 = 0) {
+  return { sourceSeq, sourceEventId: `turn-event-${sourceSeq}`, eventType, priority,
+    envelope: turnEvent(sourceSeq, eventType, payload, priority), deliveryCount: 1, logicalEffectCount: 1 as const };
+}
+
+const providerStart = (turnId: string) => ({ provider: "acpx", providerTurnId: turnId, status: "inProgress",
+  turn: { id: turnId, status: "inProgress" }, origin: "provider" });
+const failedTurn = (turnId: string) => ({ provider: "acpx", providerTurnId: turnId, status: "failed" });
+
+async function commitThroughFullWindow(prefix: ReturnType<typeof storedTurnEvent>[], sent: Array<[string, Record<string, unknown>]>) {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-provider-turn-window-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  core.store.state.committedEvents = [...prefix, ...Array.from({ length: 4096 - prefix.length }, (_, index) =>
+    storedTurnEvent(prefix.length + index + 1, "item.delta", { text: "streaming output" }, 2))];
+  core.store.state.ackedSourceSeq = 4096;
+  (core.store as WritableCoreStore).save();
+  try {
+    await core.start();
+    const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    for (const [index, [eventType, payload]] of sent.entries()) {
+      sendSecure(client, turnEvent(4097 + index, eventType, payload));
+      expect(await receiveSecure(client)).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 4097 + index } });
+    }
+    client.socket.destroy();
+    return core.store.state.committedEvents.map(event => ({ ...event }));
+  } finally {
+    await core.stop();
+    await core.drainPendingConnectionProcessing();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+it("finds a provider turn's start across ordinary events the full window removed", async () => {
+  const window = await commitThroughFullWindow([storedTurnEvent(1, "turn.started", providerStart("provider-a"))],
+    [["item.completed", { provider: "acpx", itemId: "message-a", kind: "agentMessage", status: "completed", text: "Done." }]]);
+  expect(window.map(event => event.sourceSeq).slice(0, 3)).toEqual([1, 3, 4]);
+  expect(providerTurnStartBefore(window, 4097)?.turnId).toBe("provider-a");
+});
+
+it("finds no provider turn start once the window removed that turn's terminal for a later startless one", async () => {
+  const window = await commitThroughFullWindow(
+    [storedTurnEvent(1, "turn.started", providerStart("provider-a")), storedTurnEvent(2, "turn.failed", failedTurn("provider-a"))],
+    [["harness.diagnostic", {}], ["turn.failed", failedTurn("controller-b")], ["harness.diagnostic", {}]]);
+  expect(window.map(event => event.sourceSeq).slice(0, 2)).toEqual([1, 5]);
+  expect(window.slice(-3).map(event => event.eventType)).toEqual(["harness.diagnostic", "turn.failed", "harness.diagnostic"]);
+  for (const sourceSeq of [4097, 4098, 4099]) expect(providerTurnStartBefore(window, sourceSeq)).toBeNull();
+});
+
+it("finds a provider turn's start in a restored checkpoint that dropped the turn's streamed deltas", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-provider-turn-checkpoint-"));
+  const options = { stateDirectory: resolve(root, "control-plane"), identity, expectedRunnerVersion, expectedRunnerDigest };
+  const core = new DurablePrpControlPlane(options);
+  core.store.state.committedEvents = [storedTurnEvent(1, "turn.started", providerStart("provider-a")),
+    storedTurnEvent(2, "item.delta", { text: "streaming output" }, 2), storedTurnEvent(3, "item.delta", { text: "streaming output" }, 2),
+    storedTurnEvent(4, "item.completed", { provider: "acpx", itemId: "message-a", kind: "agentMessage", status: "completed", text: "Done." }, 1)];
+  core.store.state.ackedSourceSeq = 4;
+  (core.store as WritableCoreStore).save();
+  const snapshots: DurablePrpCheckpoint[] = [];
+  core.setCheckpointPersistence(async saved => { snapshots.push(saved); });
+  const restoredRoot = mkdtempSync(resolve(tmpdir(), "runner-provider-turn-restored-"));
+  let restored: DurablePrpControlPlane | undefined;
+  try {
+    core.queueCommand("session.snapshot", {}, "provider-turn-checkpoint");
+    await core.flushCheckpoint();
+    decodeDurablePrpCheckpoint(snapshots.at(-1)!.records).restoreSessionDirectory(restoredRoot);
+    restored = new DurablePrpControlPlane({ ...options, stateDirectory: resolve(restoredRoot, "control-plane") });
+    const window = restored.store.state.committedEvents;
+    expect(window.map(event => event.sourceSeq)).toEqual([1, 4]);
+    expect(providerTurnStartBefore(window, 4)?.turnId).toBe("provider-a");
+  } finally {
+    await restored?.stop();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+    rmSync(restoredRoot, { recursive: true, force: true });
+  }
+});
+
 it.each(["unsupported", "invalid cursor", "invalid proof"])("does not advance recovery from an unauthenticated cursor: %s", async fault => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-recovery-cursor-auth-"));
   const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
@@ -725,6 +1505,134 @@ it.each([false, true])("recovers checkpoint persistence and the same connection 
     resumed.socket.destroy();
     client.socket.destroy();
   } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("keeps one waiting checkpoint behind a slow write and saves every queued command before resolving", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-checkpoint-coalesce-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  const stored = new Map<string, string>();
+  const writes: DurablePrpCheckpoint[] = [];
+  let release!: () => void;
+  let gate: Promise<void> = Promise.resolve();
+  core.setCheckpointPersistence(async snapshot => {
+    writes.push(snapshot);
+    await gate;
+    if (snapshot.reset) stored.clear();
+    for (const key of snapshot.removedRecords) stored.delete(key);
+    for (const [key, value] of snapshot.changedRecords) stored.set(key, value);
+  });
+  try {
+    await core.flushCheckpoint();
+    gate = new Promise<void>(resolveWrite => { release = resolveWrite; });
+    core.queueCommand("session.snapshot", {}, "in-flight-command");
+    const inFlight = core.flushCheckpoint();
+    await vi.waitFor(() => expect(writes).toHaveLength(2));
+    const settled: string[] = [];
+    const waiting = Array.from({ length: 40 }, (_, index) => {
+      const commandId = `waiting-command-${index}`;
+      core.queueCommand("session.snapshot", {}, commandId);
+      return core.flushCheckpoint().then(() => {
+        expect([...stored.values()].join("\n")).toContain(commandId);
+        settled.push(commandId);
+      });
+    });
+    await new Promise<void>(resolveTurn => setImmediate(resolveTurn));
+    expect(writes).toHaveLength(2);
+    expect(settled).toEqual([]);
+    release();
+    await inFlight;
+    await Promise.all(waiting);
+    expect(writes).toHaveLength(3);
+    expect(settled).toHaveLength(40);
+    expect(stored).toEqual(writes.at(-1)!.records);
+    expect(decodeDurablePrpCheckpoint(stored).records).toEqual(writes.at(-1)!.records);
+    await core.flushCheckpoint();
+    expect(writes).toHaveLength(3);
+  } finally {
+    release?.();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("writes a waiting checkpoint for each run in order when the run changes behind a slow write", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-checkpoint-coalesce-handoff-"));
+  const target = { ...identity, runId: "00000000-0000-4000-8000-000000000002", turnId: "next-turn", itemId: "next-item" };
+  const template = { provider: { provider: "codex", command: "fixture" }, authorizedTools: {} };
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  const writes: DurablePrpCheckpoint[] = [];
+  let release!: () => void;
+  let gate: Promise<void> = Promise.resolve();
+  core.setCheckpointPersistence(async snapshot => { writes.push(snapshot); await gate; });
+  const contents = (checkpoint: DurablePrpCheckpoint) => [...checkpoint.records.values()].join("\n");
+  try {
+    await core.flushCheckpoint();
+    gate = new Promise<void>(resolveWrite => { release = resolveWrite; });
+    core.queueCommand("session.snapshot", {}, "source-in-flight");
+    const inFlight = core.flushCheckpoint();
+    await vi.waitFor(() => expect(writes).toHaveLength(2));
+    core.queueCommand("session.snapshot", {}, "source-waiting");
+    const sourceWaiting = core.flushCheckpoint();
+    core.stageRunAttachment(target, template);
+    const targetWaiting = core.flushCheckpoint();
+    core.queueCommand("session.snapshot", {}, "target-later");
+    const targetLater = core.flushCheckpoint();
+    expect(targetLater).toBe(targetWaiting);
+    expect(sourceWaiting).not.toBe(targetWaiting);
+    release();
+    await Promise.all([inFlight, sourceWaiting, targetWaiting, targetLater]);
+    expect(writes.map(write => write.runId)).toEqual([identity.runId, identity.runId, identity.runId, target.runId]);
+    expect(contents(writes[2]!)).toContain("source-waiting");
+    expect(contents(writes[2]!)).not.toContain("target-later");
+    expect(writes[2]!.records.has("staged-attachment-template")).toBe(false);
+    expect(writes[3]).toMatchObject({ reset: true, predecessor: { runId: identity.runId } });
+    expect(contents(writes[3]!)).toContain("target-later");
+    expect(writes[3]!.records.has("staged-attachment-template")).toBe(true);
+    await core.flushCheckpoint();
+    expect(writes).toHaveLength(4);
+  } finally {
+    release?.();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("rejects every caller waiting on a coalesced checkpoint whose write fails", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-checkpoint-coalesce-failure-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  const writes: DurablePrpCheckpoint[] = [];
+  let release!: () => void;
+  let gate: Promise<void> = Promise.resolve();
+  let fail = true;
+  core.setCheckpointPersistence(async snapshot => {
+    writes.push(snapshot);
+    await gate;
+    if (fail && [...snapshot.records.values()].join("\n").includes("second-waiting")) throw new Error("coalesced write failed");
+  });
+  try {
+    await core.flushCheckpoint();
+    gate = new Promise<void>(resolveWrite => { release = resolveWrite; });
+    core.queueCommand("session.snapshot", {}, "in-flight-command");
+    const inFlight = core.flushCheckpoint();
+    await vi.waitFor(() => expect(writes).toHaveLength(2));
+    const waiting = ["first-waiting", "second-waiting"].map(commandId => {
+      core.queueCommand("session.snapshot", {}, commandId);
+      return core.flushCheckpoint();
+    });
+    const rejected = waiting.map(promise => expect(promise).rejects.toThrow("coalesced write failed"));
+    release();
+    await inFlight;
+    await Promise.all(rejected);
+    expect(writes).toHaveLength(3);
+    fail = false;
+    await core.flushCheckpoint();
+    expect(writes.at(-1)!.reset).toBe(true);
+    expect([...writes.at(-1)!.records.values()].join("\n")).toContain("second-waiting");
+  } finally {
+    release?.();
     await core.stop();
     rmSync(root, { recursive: true, force: true });
   }
@@ -1678,6 +2586,245 @@ it("answers lease renewal while an earlier event commit is still in flight", asy
   }
 });
 
+function replayBacklogCore(root: string, commitMs: number) {
+  let stopped = false;
+  const commits = vi.fn(async () => {
+    if (stopped) throw new Error("replay_test_stopped");
+    await new Promise<void>(resolveCommit => setTimeout(resolveCommit, commitMs));
+  });
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity,
+    expectedRunnerVersion, expectedRunnerDigest, onCommittedEvent: commits });
+  return { core, commits, stop: () => { stopped = true; } };
+}
+
+function commandResultFrame(client: AuthenticatedClient, command: { commandId: string; type: string; controllerSeq: number },
+  result: Record<string, unknown> = { status: "completed" }, status = "completed"): Record<string, unknown> {
+  return { protocol: "paperclip.runner", version: client.welcome.version, kind: "command_result",
+    payload: { commandId: command.commandId, commandType: command.type, controllerSeq: command.controllerSeq, status, result } };
+}
+
+async function receiveCommand(client: AuthenticatedClient): Promise<Record<string, unknown>> {
+  for (;;) {
+    const frame = await receiveSecure(client);
+    if (frame === null) throw new Error("connection closed before the command arrived");
+    if (frame.kind === "command") return frame;
+  }
+}
+
+it("answers a command issued during a 1,000-event replay within its deadline", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-command-under-replay-"));
+  const { core, commits, stop } = replayBacklogCore(root, 50);
+  try {
+    await core.start();
+    const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    for (let seq = 1; seq <= 1_000; seq++) sendSecure(client, ordinaryOutput(seq));
+    await vi.waitFor(() => expect(commits).toHaveBeenCalled());
+    const snapshot = core.queueCommand("session.snapshot", {}, "snapshot-during-replay", true);
+    expect((await receiveCommand(client)).payload).toMatchObject({ commandId: snapshot.commandId });
+    sendSecure(client, commandResultFrame(client, snapshot));
+    await vi.waitFor(() => expect(core.commandOutcome(snapshot.commandId)?.status).toBe("completed"),
+      { timeout: 30_000, interval: 10 });
+    expect(core.store.state.ackedSourceSeq).toBeLessThan(1_000);
+    client.socket.destroy();
+  } finally {
+    stop();
+    await core.stop();
+    await core.drainPendingConnectionProcessing();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+it("keeps a failed command result behind the events the Runner sent before it", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-failed-result-order-"));
+  const { core, stop } = replayBacklogCore(root, 20);
+  try {
+    await core.start();
+    const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    const snapshot = core.queueCommand("session.snapshot", {}, "failed-after-evidence", true);
+    await receiveCommand(client);
+    for (let seq = 1; seq <= 20; seq++) sendSecure(client, ordinaryOutput(seq));
+    sendSecure(client, commandResultFrame(client, snapshot, { code: "command_execution_failed" }, "failed"));
+    await vi.waitFor(() => expect(core.commandOutcome(snapshot.commandId)?.status).toBe("failed"), { timeout: 10_000 });
+    expect(core.store.state.ackedSourceSeq).toBe(20);
+    client.socket.destroy();
+  } finally {
+    stop();
+    await core.stop();
+    await core.drainPendingConnectionProcessing();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+function staleToolResult(core: DurablePrpControlPlane) {
+  return core.queueCommand("semantic_tool.result", { callId: "call-earlier-generation", operationId: "get_task_context",
+    sourceEventId: "tool-input-earlier-generation", sourceEventType: "semantic_tool.input", inputDigest: "digest",
+    correlation: { ...identity }, result: { ok: true }, isError: false }, "command_tool_earlier_generation");
+}
+
+it("delivers every command pending at attach so an earlier generation's result cannot hold the recovery probe", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-stale-pending-at-attach-"));
+  const { core, stop } = replayBacklogCore(root, 50);
+  try {
+    const stale = staleToolResult(core);
+    const probe = core.queueCommand("runner.drain", {}, "command_resume_probe_attach");
+    await core.start();
+    const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    const pending = (client.welcome.payload as { pendingCommands: Array<{ commandId: string }> }).pendingCommands;
+    expect(pending.map(command => command.commandId)).toEqual([stale.commandId, probe.commandId]);
+    sendSecure(client, commandResultFrame(client, stale));
+    sendSecure(client, commandResultFrame(client, probe, { status: "completed", retainedEventsDrained: false }));
+    for (let seq = 1; seq <= 1_000; seq++) sendSecure(client, ordinaryOutput(seq));
+    await vi.waitFor(() => expect(core.commandOutcome(probe.commandId)?.status).toBe("completed"), { timeout: 5_000 });
+    expect(core.commandOutcome(stale.commandId)?.status).toBe("completed");
+    expect(core.store.state.commandDeliveryCounts).toEqual({ [stale.commandId]: 1, [probe.commandId]: 1 });
+    client.socket.destroy();
+  } finally {
+    stop();
+    await core.stop();
+    await core.drainPendingConnectionProcessing();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it("never delivers a lifecycle command ahead of its turn at attach", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-attach-lifecycle-fence-"));
+  const { core, stop } = replayBacklogCore(root, 1);
+  try {
+    const stale = staleToolResult(core);
+    const drain = core.queueCommand("runner.drain", {}, "command_drain_before_suspend");
+    core.queueCommand("runner.suspend", {}, "command_suspend_after_drain");
+    core.queueCommand("session.snapshot", {}, "command_snapshot_after_suspend");
+    await core.start();
+    const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    const pending = (client.welcome.payload as { pendingCommands: Array<{ commandId: string }> }).pendingCommands;
+    expect(pending.map(command => command.commandId)).toEqual([stale.commandId, drain.commandId]);
+    sendSecure(client, commandResultFrame(client, stale));
+    sendSecure(client, commandResultFrame(client, drain, { status: "completed", retainedEventsDrained: true }));
+    expect((await receiveCommand(client)).payload).toMatchObject({ commandId: "command_suspend_after_drain" });
+    client.socket.destroy();
+  } finally {
+    stop();
+    await core.stop();
+    await core.drainPendingConnectionProcessing();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+function completedItem(sourceSeq: number): Record<string, unknown> {
+  const envelope = ordinaryOutput(sourceSeq);
+  Object.assign(envelope.payload as Record<string, unknown>, {
+    sourceEventId: `completed-${sourceSeq}`, eventType: "item.completed", priority: 1,
+    payload: { item: { id: `item-${sourceSeq}` } },
+  });
+  return envelope;
+}
+
+it("acknowledges a replayed burst once per batch, never ahead of its durable checkpoint", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-batched-ack-"));
+  const { core, stop } = replayBacklogCore(root, 5);
+  let persistedCursor = 0;
+  const persisted: number[] = [];
+  core.setCheckpointPersistence(async saved => {
+    await new Promise<void>(resolveWrite => setTimeout(resolveWrite, 5));
+    persistedCursor = JSON.parse(saved.records.get("cursor")!).ackedSourceSeq;
+    persisted.push(persistedCursor);
+  });
+  try {
+    await core.start();
+    const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    const before = persisted.length;
+    for (let seq = 1; seq <= 300; seq++) sendSecure(client, completedItem(seq));
+    const acks: number[] = [];
+    while (acks.at(-1) !== 300) {
+      const frame = await receiveSecure(client);
+      if (frame === null) throw new Error("connection closed before the burst was acknowledged");
+      if (frame.kind !== "ack") continue;
+      const acked = (frame.payload as { ackedSourceSeq: number }).ackedSourceSeq;
+      expect(acked).toBeLessThanOrEqual(persistedCursor);
+      acks.push(acked);
+    }
+    expect(acks).toEqual([...acks].sort((left, right) => left - right));
+    expect(acks.length).toBeLessThan(300 / 16);
+    expect(persisted.length - before).toBeLessThan(300 / 16);
+    expect(core.store.state.committedEvents.map(event => event.sourceSeq)).toEqual(Array.from({ length: 300 }, (_, index) => index + 1));
+    client.socket.destroy();
+  } finally {
+    stop();
+    await core.stop();
+    await core.drainPendingConnectionProcessing();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+it("still acknowledges a lifecycle event inside a burst before the next frame", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-batched-ack-lifecycle-"));
+  const { core, stop } = replayBacklogCore(root, 5);
+  try {
+    await core.start();
+    const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    const turn = completedItem(11);
+    Object.assign(turn.payload as Record<string, unknown>, { sourceEventId: "turn-11", eventType: "turn.completed", priority: 0,
+      payload: { turnId: identity.turnId } });
+    for (let seq = 1; seq <= 20; seq++) sendSecure(client, seq === 11 ? turn : completedItem(seq));
+    const acks: number[] = [];
+    while (acks.at(-1) !== 20) {
+      const frame = await receiveSecure(client);
+      if (frame === null) throw new Error("connection closed before the burst was acknowledged");
+      if (frame.kind === "ack") acks.push((frame.payload as { ackedSourceSeq: number }).ackedSourceSeq);
+    }
+    expect(acks).toContain(11);
+    client.socket.destroy();
+  } finally {
+    stop();
+    await core.stop();
+    await core.drainPendingConnectionProcessing();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+it("answers a snapshot from a Runner whose provider stays wedged until its whole replay is acknowledged", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-wedged-provider-replay-"));
+  const { core, stop } = replayBacklogCore(root, 20);
+  try {
+    await core.start();
+    const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    const backlog = 250;
+    for (let seq = 1; seq <= backlog; seq++) sendSecure(client, completedItem(seq));
+    const snapshot = core.queueCommand("session.snapshot", {}, "snapshot-behind-wedged-provider", true);
+    const runner = (async () => {
+      let delivered = false;
+      let acked = 0;
+      while (!delivered || acked < backlog) {
+        const frame = await receiveSecure(client, null);
+        if (frame === null) return;
+        if (frame.kind === "command") delivered = true;
+        if (frame.kind === "ack") acked = (frame.payload as { ackedSourceSeq: number }).ackedSourceSeq;
+      }
+      sendSecure(client, commandResultFrame(client, snapshot));
+    })();
+    await waitForRunnerCommand({
+      type: "session.snapshot",
+      deadline: Date.now() + 2_000,
+      abortOnClose: false,
+      isClosed: () => false,
+      throwIfFailed: () => undefined,
+      command: () => core.getCommand(snapshot.commandId),
+      runnerHasExited: async () => false,
+      failureCode: () => "provider_transport_failed",
+      answeredProgressAt: () => core.queuedCommandResultProgressAt(snapshot.commandId),
+      replayProgressAt: () => core.committedEventProgressAt?.() ?? null,
+    });
+    expect(core.store.state.ackedSourceSeq).toBe(backlog);
+    await runner;
+    client.socket.destroy();
+  } finally {
+    stop();
+    await core.stop();
+    await core.drainPendingConnectionProcessing();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
 it("keeps a staged tool-progress write when a lease renewal lands mid-write", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-lease-renewal-staged-write-"));
   let release!: () => void;
@@ -2134,6 +3281,7 @@ it("preserves an explicit OpenCode permission mode at the runner spawn boundary"
       PAPERCLIP_OPENCODE_RUNTIME_DIR: "/runner/opencode",
       PAPERCLIP_NATIVE_MCP_STDIO: "[]",
       PAPERCLIP_NATIVE_MCP_PROXY: "/runner/paperclip-runnerd",
+      PAPERCLIP_ACPX_AUTH_JSON_FILE: "/host/auth.json",
       DATABASE_URL: "must-not-reach-runnerd",
       PAPERCLIP_API_KEY: "must-not-reach-runnerd",
       NODE_OPTIONS: "--require=/untrusted/bootstrap.cjs",
@@ -2171,6 +3319,7 @@ it("preserves an explicit OpenCode permission mode at the runner spawn boundary"
     PAPERCLIP_OPENCODE_RUNTIME_DIR: "/runner/opencode",
     PAPERCLIP_NATIVE_MCP_STDIO: "[]",
     PAPERCLIP_NATIVE_MCP_PROXY: "/runner/paperclip-runnerd",
+    PAPERCLIP_ACPX_AUTH_JSON_FILE: "/host/auth.json",
   });
   expect(launches[0]!.environment.DATABASE_URL).toBeUndefined();
   expect(launches[0]!.environment.PAPERCLIP_API_KEY).toBeUndefined();
@@ -2505,13 +3654,13 @@ class ServerFrameReader {
     socket.once("close", () => this.#publish(null));
   }
 
-  next(): Promise<Record<string, unknown> | null> {
+  next(timeoutMs: number | null = 2_000): Promise<Record<string, unknown> | null> {
     const queued = this.#frames.shift();
     if (queued !== undefined) return Promise.resolve(queued);
     return new Promise((resolveFrame, rejectFrame) => {
-      const timer = setTimeout(
+      const timer = timeoutMs === null ? undefined : setTimeout(
         () => rejectFrame(new Error("Server WebSocket frame timed out.")),
-        2_000,
+        timeoutMs,
       );
       this.#waiters.push((value) => {
         clearTimeout(timer);
@@ -2681,6 +3830,7 @@ async function authenticate(
   withoutWarmCapability = false,
   protocolMax = 1,
   acknowledgedSourceSeq = 0,
+  runnerVersion = expectedRunnerVersion,
 ): Promise<AuthenticatedClient | null> {
   const { socket, reader } = await upgradeSocket(controlPlane.connectUrl);
   const material = credentialMaterial(token);
@@ -2688,6 +3838,7 @@ async function authenticate(
   (hello.payload as Record<string, unknown>).protocolMax = protocolMax;
   (hello.payload as Record<string, unknown>).resume = { ackedSourceSeq: acknowledgedSourceSeq, nextSourceEventSeq: acknowledgedSourceSeq + 1 };
   (hello.payload as Record<string, unknown>).runnerDigest = runnerDigest;
+  (hello.payload as Record<string, unknown>).runnerVersion = runnerVersion;
   if (warmTransitionId !== undefined)
     (hello.payload as Record<string, unknown>).warmTransitionId =
       warmTransitionId;
@@ -2946,8 +4097,9 @@ function sendSecure(
 
 async function receiveSecure(
   client: AuthenticatedClient,
+  frameTimeoutMs: number | null = 2_000,
 ): Promise<Record<string, unknown> | null> {
-  const frame = await client.reader.next();
+  const frame = await client.reader.next(frameTimeoutMs);
   if (frame === null) return null;
   const counter = BigInt(frame.counter as number);
   expect(counter).toBe(client.receiveCounter);
@@ -4434,11 +5586,6 @@ describe("DurablePrpControlPlane", () => {
         { callId: "call-1" },
         "command-tool-1",
       );
-      controlPlane.queueCommand(
-        "turn.interrupt",
-        { turnId: "turn-1" },
-        "command-interrupt-1",
-      );
       const client = await authenticate(
         controlPlane,
         controlPlane.issueBootstrapTicket(),
@@ -4448,6 +5595,11 @@ describe("DurablePrpControlPlane", () => {
           expect.objectContaining({ commandId: "command-tool-1" }),
         ],
       });
+      controlPlane.queueCommand(
+        "turn.interrupt",
+        { turnId: "turn-1" },
+        "command-interrupt-1",
+      );
 
       // Exactly what runnerd replays after it is killed between journaling a
       // command and confirming its effect. Its durable contract promotes such a
@@ -4655,10 +5807,12 @@ describe("DurablePrpControlPlane", () => {
       core.persistPreparedLaunchConfiguration(identity, "prior-configuration");
       core.persistPreparedLaunchConfiguration(nextIdentity, "next-configuration");
       if (usesExternalPersistence) rmSync(resolve(root, "control-plane"), { recursive: true });
+      const transitionCatalog = authorizedToolSetForProvider("acpx", denseToolCatalog(100, 200));
       const command = core.queueCommand(
         "run.attach",
         {
           provider: { kind: "mock", run: "next" },
+          authorizedTools: transitionCatalog,
           paperclipNextAuthority: {
             identity: nextIdentity,
             connection: { mode: "connect", connectUrl: core.connectUrl },
@@ -5008,7 +6162,7 @@ describe("DurablePrpControlPlane", () => {
         core.persistPreparedLaunchConfiguration({ ...nextIdentity, runId: "third-run" }, "third-configuration");
         expect(core.preparedLaunchConfigurationId(identity)).toBeUndefined();
         expect(core.store.state.preparedLaunchConfigurations).toHaveLength(2);
-        expect(core.store.state.runAttachTemplate).toEqual({ provider: { kind: "mock", run: "next" } });
+        expect(core.store.state.runAttachTemplate).toEqual({ provider: { kind: "mock", run: "next" }, authorizedTools: transitionCatalog });
         expect(
           (successor!.welcome.payload as Record<string, unknown>)
             .pendingCommands,
@@ -5370,6 +6524,54 @@ describe("DurablePrpControlPlane", () => {
         kind: "command", payload: { commandId: "command-suspend-retry" },
       });
       expect(controlPlane.store.state.commandDeliveryCounts[retry.commandId]).toBe(1);
+      client?.socket.destroy();
+    } finally {
+      await controlPlane.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("acknowledges an indeterminate suspension in the Runner's journal status and keeps its fence", async () => {
+    // A runnerd killed inside runner.suspend journals it as indeterminate. The
+    // next runnerd replays it from the welcome as `failed` with
+    // execution_indeterminate and then exits as suspended. Shipped Runners
+    // compare the acknowledgement with their journal status and exited with
+    // "terminal command result acknowledgement changed its durable identity".
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-prp-indeterminate-suspend-"));
+    const controlPlane = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+    });
+    try {
+      await controlPlane.start();
+      const stale = controlPlane.queueCommand("runner.suspend", {}, "command-suspend-stale");
+      const next = controlPlane.queueCommand("session.snapshot", {}, "command-snapshot-next");
+      const client = await authenticate(controlPlane, controlPlane.issueBootstrapTicket());
+      sendSecure(client!, {
+        protocol: "paperclip.runner", version: 1, kind: "command_result",
+        payload: {
+          commandId: stale.commandId, commandType: stale.type, controllerSeq: stale.controllerSeq,
+          status: "failed",
+          result: {
+            code: "execution_indeterminate",
+            message: "runner recovered after journaling this command; it will not execute twice",
+          },
+        },
+      });
+      await expect(receiveSecure(client!)).resolves.toMatchObject({
+        kind: "command_result_ack",
+        payload: {
+          commandId: "command-suspend-stale",
+          commandType: "runner.suspend",
+          controllerSeq: stale.controllerSeq,
+          status: "indeterminate",
+        },
+      });
+      expect(controlPlane.getCommand(stale.commandId)?.status).toBe("failed");
+      // The Runner is leaving as suspended; nothing may follow on this connection.
+      expect(controlPlane.store.state.commandDeliveryCounts[next.commandId]).toBeUndefined();
       client?.socket.destroy();
     } finally {
       await controlPlane.stop();

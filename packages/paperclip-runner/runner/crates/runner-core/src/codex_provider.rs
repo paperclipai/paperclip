@@ -18,7 +18,7 @@ use crate::process_supervisor::{
     is_node_interpreter, BoundedLogBuffer, ProcessExitFact, ProcessOutput, SupervisedProcess,
     VerifiedProcessArgument, VerifiedProcessLaunch,
 };
-use crate::provider_bridge::{AuthorizedTool, DurableReplayFilter, ToolResult};
+use crate::provider_bridge::{AuthorizedTool, DurableReplayFilter, PendingToolCall, ToolResult};
 use crate::provider_events::normalized_codex_terminal_event_type;
 use crate::qualified_launch::verify_launch_artifact;
 use crate::question_response::validate_question_response;
@@ -30,26 +30,26 @@ pub(crate) fn runtime_notification_codex_args(
     paths: &[PathBuf; 4],
 ) -> Vec<String> {
     let prefix = "shell_environment_policy.include_only=";
-    let Some(keys) = args.iter().rev().find_map(|arg| arg.strip_prefix(prefix)) else {
-        return vec![];
-    };
-    let Ok(mut keys) = serde_json::from_str::<Vec<String>>(keys) else {
-        return vec![];
-    };
-    for key in [
-        crate::runtime_notifications::CONTEXT_ENV,
-        crate::runtime_notifications::HELPER_ENV,
-    ] {
-        if !keys.iter().any(|existing| existing == key) {
-            keys.push(key.into());
+    let mut extra = Vec::new();
+    if let Some(keys) = args.iter().rev().find_map(|arg| arg.strip_prefix(prefix)) {
+        let Ok(mut keys) = serde_json::from_str::<Vec<String>>(keys) else {
+            return vec![];
+        };
+        for key in [
+            crate::runtime_notifications::CONTEXT_ENV,
+            crate::runtime_notifications::HELPER_ENV,
+        ] {
+            if !keys.iter().any(|existing| existing == key) {
+                keys.push(key.into());
+            }
         }
+        extra.extend([
+            "-c".into(),
+            format!("{prefix}{}", serde_json::to_string(&keys).unwrap()),
+            "-c".into(),
+            "shell_environment_policy.inherit=\"all\"".into(),
+        ]);
     }
-    let mut extra = vec![
-        "-c".into(),
-        format!("{prefix}{}", serde_json::to_string(&keys).unwrap()),
-        "-c".into(),
-        "shell_environment_policy.inherit=\"all\"".into(),
-    ];
     for profile in BTreeSet::from([profile, "paperclip-runner-workspace-read-only"]) {
         let prefix = format!("permissions.{profile}.filesystem=");
         let Some(value) = args.iter().rev().find_map(|arg| arg.strip_prefix(&prefix)) else {
@@ -94,15 +94,22 @@ const OPENCODE_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
     "OTEL_LOG_TOOL_CONTENT",
     "PAPERCLIP_AI_PROVIDER_KEY",
     "PAPERCLIP_AI_PROVIDER_URL",
+    "PAPERCLIP_OPENROUTER_PROXY_URL",
+    "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
     "PAPERCLIP_AGENT_KEY_ID",
     "PAPERCLIP_AGENT_PUBLIC_KEY",
     "PAPERCLIP_AGENT_PRIVATE_KEY",
     "OPENROUTER_API_KEY",
-    "PAPERCLIP_NATIVE_MCP_NAME",
-    "PAPERCLIP_NATIVE_MCP_URL",
-    "PAPERCLIP_NATIVE_MCP_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
+    "XAI_API_KEY",
+    "GROQ_API_KEY",
+    "OPENCODE_API_KEY",
     "PAPERCLIP_OPENCODE_PERMISSION_MODE",
     "PAPERCLIP_OPENCODE_RUNTIME_DIR",
+    "PAPERCLIP_RUNNER_HARNESS_STATE_DIR",
     "PAPERCLIP_OPENCODE_PERFORMANCE_DIAGNOSTICS",
     "PAPERCLIP_RUNNER_INSTANCE_ID",
     "PAPERCLIP_RUN_ID",
@@ -127,6 +134,7 @@ const MAX_PROVIDER_STDERR_LINES: usize = 32;
 const MAX_PROVIDER_STDERR_BYTES: usize = 8 * 1024;
 const MAX_INSTRUCTIONS_BYTES: usize = 1024 * 1024;
 const MAX_PENDING_TOOL_REQUESTS: usize = 4_096;
+const MAX_DEFERRED_TOOL_REQUESTS: usize = 8;
 const MAX_PENDING_TOOL_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COMPLETED_TOOL_CALL_IDS: usize = 4_096;
 const MAX_PENDING_RUNTIME_REQUESTS: usize = 128;
@@ -850,6 +858,8 @@ pub struct CodexProvider {
     pending_message_bytes: usize,
     authorized_tool_ids: BTreeSet<String>,
     pending_tool_requests: BTreeMap<String, PendingToolRequest>,
+    deferred_tool_requests: VecDeque<String>,
+    deferred_tool_wake: bool,
     completed_tool_call_ids: BTreeSet<String>,
     durable_tool_call_replays: bool,
     pending_tool_request_bytes: usize,
@@ -1294,6 +1304,8 @@ impl CodexProvider {
             pending_message_bytes: 0,
             authorized_tool_ids,
             pending_tool_requests: BTreeMap::new(),
+            deferred_tool_requests: VecDeque::new(),
+            deferred_tool_wake: false,
             completed_tool_call_ids: BTreeSet::new(),
             durable_tool_call_replays: false,
             pending_tool_request_bytes: 0,
@@ -2534,17 +2546,23 @@ impl CodexProvider {
         Ok(())
     }
 
-    /// Provider evidence for a `turn/start` whose outcome a process loss hid.
-    /// Returns `true` only when this resumed Codex thread has no active turn
-    /// and its newest recorded turn is absent or one Paperclip already settled:
-    /// Codex records a turn in the thread before it runs anything, so the
-    /// ambiguous start never created one. Any other history, an incomplete
-    /// page, or another provider returns `false` and keeps the start ambiguous.
+    /// Provider evidence for a `turn/start` whose outcome a process loss or a
+    /// transport timeout hid. Returns `true` only when this resumed thread has
+    /// no active turn and its newest recorded turn is absent or one Paperclip
+    /// already settled: the provider records a turn before it runs anything,
+    /// so the ambiguous start never created one. Codex lists its thread turns.
+    /// The OpenCode proxy answers from the session's stored messages: OpenCode
+    /// stores the user message of a prompt before it runs the prompt, so a
+    /// session with no message never received it. Any other history, an
+    /// incomplete page, or another provider returns `false` and keeps the
+    /// start ambiguous.
     pub(crate) fn ambiguous_turn_start_never_created_a_turn(
         &mut self,
         settled_provider_turn_ids: &BTreeSet<String>,
     ) -> Result<bool, LocalRunnerError> {
-        if self.config.provider != "codex" || self.active_provider_turn_id.is_some() {
+        if !matches!(self.config.provider.as_str(), "codex" | "opencode")
+            || self.active_provider_turn_id.is_some()
+        {
             return Ok(false);
         }
         let page = self.request("thread/turns/list", self.newest_turn_page_params())?;
@@ -3627,6 +3645,36 @@ impl CodexProvider {
         self.deliver_tool_result_with_courtesy(result, false)
     }
 
+    pub(crate) fn defer_tool_request(&mut self, call_id: &str) -> bool {
+        if self.config.provider != "codex"
+            || self.deferred_tool_requests.len() >= MAX_DEFERRED_TOOL_REQUESTS
+        {
+            return false;
+        }
+        // Keep only the identity. The existing pending RPC owns the bounded
+        // input, and cancellation clears both before another turn can start.
+        self.deferred_tool_requests.push_back(call_id.to_owned());
+        true
+    }
+
+    pub(crate) fn take_deferred_tool_wake(&mut self) -> bool {
+        std::mem::take(&mut self.deferred_tool_wake)
+    }
+
+    pub(crate) fn next_deferred_tool_request(&self) -> Option<PendingToolCall> {
+        let call_id = self.deferred_tool_requests.front()?;
+        let request = self.pending_tool_requests.get(call_id)?;
+        Some(PendingToolCall {
+            call_id: call_id.clone(),
+            operation_id: request.operation_id.clone(),
+            input: request.input.clone(),
+        })
+    }
+
+    pub(crate) fn advance_deferred_tool_requests(&mut self) {
+        self.deferred_tool_requests.pop_front();
+    }
+
     pub(crate) fn deliver_tool_rejection(
         &mut self,
         result: &ToolResult,
@@ -3678,6 +3726,9 @@ impl CodexProvider {
                 .pending_tool_request_bytes
                 .saturating_sub(completed.retained_bytes);
             self.completed_tool_call_ids.insert(result.call_id.clone());
+        }
+        if !courtesy_rejection && !self.deferred_tool_requests.is_empty() {
+            self.deferred_tool_wake = true;
         }
         Ok(())
     }
@@ -3858,6 +3909,8 @@ impl CodexProvider {
     fn cancel_pending_requests(&mut self) -> Result<(), LocalRunnerError> {
         let pending_runtime = std::mem::take(&mut self.pending_runtime_requests);
         let pending = std::mem::take(&mut self.pending_tool_requests);
+        self.deferred_tool_requests.clear();
+        self.deferred_tool_wake = false;
         self.pending_runtime_request_bytes = 0;
         self.pending_tool_request_bytes = 0;
         let mut first_error = None;
@@ -5200,6 +5253,115 @@ mod tests {
         assert!(!proves(page(json!([{"status": "completed"}]), Value::Null)));
     }
 
+    /// A provider whose resumed history page is `page`. It answers only the
+    /// requests the ambiguous-start probe sends after a resume.
+    #[cfg(unix)]
+    fn history_probe_provider(provider: &str, page: &str) -> CodexProvider {
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
+    *'"method":"thread/start"'*) printf '%s\n' '{"id":2,"result":{"thread":{"id":"history-probe-thread"}}}' ;;
+    *'"method":"thread/turns/list"'*) printf '{"id":3,"result":%s}\n' "$HISTORY_PAGE" ;;
+  esac
+done
+"#;
+        let config = CodexProviderConfig {
+            provider: "codex".to_owned(),
+            driver: "codex_app_server".to_owned(),
+            provider_version: "history-probe-fixture".to_owned(),
+            command: PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_owned(), format!("HISTORY_PAGE='{page}'\n{script}")],
+            cwd: std::env::current_dir()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            model: None,
+            provider_session_id: None,
+            instructions: "Test only.".to_owned(),
+            approval_policy: "never".to_owned(),
+            externally_sandboxed: false,
+            read_only: false,
+            include_skill_instructions: None,
+            conversation_mode: None,
+        };
+        let mut started = CodexProvider::start(&config, None).unwrap();
+        // The probe reads only the configured provider kind; the launch
+        // contract of the real OpenCode proxy is not under test here.
+        started.config.provider = provider.to_owned();
+        started
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ambiguous_start_probe_reads_opencode_history_and_refuses_other_providers() {
+        let settled = BTreeSet::from(["turn-settled".to_owned()]);
+        // The OpenCode proxy reports a session without any stored message:
+        // OpenCode never received the cut-off prompt.
+        let mut empty = history_probe_provider("opencode", r#"{"data":[],"nextCursor":null}"#);
+        assert!(empty
+            .ambiguous_turn_start_never_created_a_turn(&settled)
+            .unwrap());
+        empty.process.terminate_group_immediately().unwrap();
+        // A stored message that Paperclip never settled may be the prompt.
+        let mut stored = history_probe_provider(
+            "opencode",
+            r#"{"data":[{"id":"msg_unsettled","status":"unsettled"}],"nextCursor":null}"#,
+        );
+        assert!(!stored
+            .ambiguous_turn_start_never_created_a_turn(&settled)
+            .unwrap());
+        stored.process.terminate_group_immediately().unwrap();
+        // Cursor Cloud keeps no history the probe can read.
+        let mut cursor = history_probe_provider("cursor_cloud", r#"{"data":[],"nextCursor":null}"#);
+        assert!(!cursor
+            .ambiguous_turn_start_never_created_a_turn(&settled)
+            .unwrap());
+        cursor.process.terminate_group_immediately().unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn runtime_notification_grants_file_access_without_an_environment_allowlist() {
+        let profile = "paperclip-runner-workspace-read-only";
+        let args = vec![
+            "shell_environment_policy.inherit=\"all\"".to_string(),
+            "shell_environment_policy.exclude=[\"OPENAI_API_KEY\"]".to_string(),
+            format!("permissions.{profile}.filesystem={{\":root\"=\"none\"}}"),
+        ];
+        let paths = [
+            PathBuf::from("/runtime/runnerd"),
+            PathBuf::from("/state/private/runtime-notifications.json"),
+            PathBuf::from("/tmp/prn-channel/activity.lock"),
+            PathBuf::from("/tmp/prn-channel/activity.fifo"),
+        ];
+        let extra = runtime_notification_codex_args(&args, profile, &paths);
+        assert!(!extra
+            .iter()
+            .any(|arg| arg.starts_with("shell_environment_policy.include_only=")));
+        let prefix = format!("permissions.{profile}.filesystem=");
+        let value = extra
+            .iter()
+            .find_map(|arg| arg.strip_prefix(&prefix))
+            .unwrap();
+        let config = format!("filesystem={value}")
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        let filesystem = config["filesystem"].as_inline_table().unwrap();
+        assert_eq!(
+            filesystem
+                .get("/tmp/prn-channel")
+                .and_then(toml_edit::Value::as_str),
+            Some("write")
+        );
+        assert_eq!(
+            filesystem
+                .get("/runtime/runnerd")
+                .and_then(toml_edit::Value::as_str),
+            Some("read")
+        );
+    }
+
     #[test]
     #[cfg(unix)]
     fn runtime_notification_policy_grants_only_discovery_files_and_ipc() {
@@ -5896,6 +6058,10 @@ done
     #[test]
     #[cfg(unix)]
     fn exited_child_reader_deadline_bounds_continuous_descendant_stdout() {
+        // The provider exits and leaves its flooding subshell orphaned until
+        // shutdown stops it. Declared first, so it is released last.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let _orphans = crate::process_lineage::host_orphans::may_orphan();
         let mut provider = completion_tail_provider_with_stdout_flood(true);
         let cwd = provider.config.cwd.clone();
         provider.start_turn("Replacement", &cwd).unwrap_err();

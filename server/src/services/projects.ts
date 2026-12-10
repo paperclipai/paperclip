@@ -1,6 +1,6 @@
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
-import { resolveProjectEnvironment, type ProjectCreationEnvironment } from "./project-environments.js";
+import { withDefaultProjectStorage, type ProjectCreationEnvironment } from "./project-environments.js";
 import { listProjectWorkspaceProviders, resolveProjectWorkspaceProvider } from "./project-workspace-provider.js";
 import { retireRemovedPluginWorkspaceDependents } from "./plugin-workspaces.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -19,6 +19,8 @@ import {
   plugins,
   projectWorkspaces,
   workspaceRuntimeServices,
+  costEvents,
+  financeEvents,
 } from "@paperclipai/db";
 import {
   deriveProjectUrlKey,
@@ -57,6 +59,12 @@ type ProjectRow = typeof projects.$inferSelect;
 function legacyProjectEnvironmentId(policy: Record<string, unknown> | null | undefined) {
   const id = policy?.environmentId;
   return typeof id === "string" || id === null ? id : undefined;
+}
+
+function withoutLegacyProjectEnvironment<T extends Record<string, unknown> | null | undefined>(policy: T): T {
+  if (legacyProjectEnvironmentId(policy) === undefined) return policy;
+  const normalized = parseProjectExecutionWorkspacePolicy(policy);
+  return (normalized ? { ...normalized } : null) as T;
 }
 
 type ProjectWorkspaceRow = typeof projectWorkspaces.$inferSelect;
@@ -143,7 +151,7 @@ export async function ensurePersonalPrivateProject(dbOrTx: any, companyId: strin
   return project;
 }
 
-interface ProjectWithGoals extends Omit<ProjectRow, "executionWorkspacePolicy"> {
+interface ProjectWithGoals extends Omit<ProjectRow, "executionWorkspacePolicy" | "legacyEnvironmentId"> {
   urlKey: string;
   goalIds: string[];
   goals: ProjectGoalRef[];
@@ -195,8 +203,9 @@ async function attachGoals(db: Db, rows: ProjectRow[]): Promise<ProjectWithGoals
 
   return rows.map((r) => {
     const g = map.get(r.id) ?? [];
+    const { legacyEnvironmentId: _legacyEnvironmentId, ...project } = r;
     return {
-      ...r,
+      ...project,
       urlKey: deriveProjectUrlKey(r.name, r.id),
       goalIds: g.map((x) => x.id),
       goals: g,
@@ -318,22 +327,66 @@ function pickPrimaryWorkspace(
   return toWorkspace(primary, runtimeServicesByWorkspaceId?.get(primary.id) ?? []);
 }
 
-/** Batch-load workspace refs for a set of projects. */
-async function attachWorkspaces(db: Db, rows: ProjectWithGoals[]): Promise<ProjectWithGoals[]> {
+type ProjectWorkspaceAttachment = {
+  codebase: ProjectCodebase;
+  workspaces: ProjectWorkspace[];
+  primaryWorkspace: ProjectWorkspace | null;
+  managedByPlugin: ProjectManagedByPlugin | null;
+  workspaceProvider?: ProjectWithGoals["workspaceProvider"];
+};
+
+/** Batch-load workspace refs for a set of projects without requiring goals first. */
+async function loadProjectWorkspaceAttachments(
+  db: Db,
+  rows: ReadonlyArray<{
+    id: string;
+    companyId: string;
+    executionWorkspacePolicy: ProjectExecutionWorkspacePolicy | null;
+  }>,
+  options: { workspaceProvider?: boolean } = {},
+): Promise<ProjectWorkspaceAttachment[]> {
   if (rows.length === 0) return [];
 
-  const providerCatalog = await listProjectWorkspaceProviders(db, rows[0]!.companyId);
+  const companyId = rows[0]!.companyId;
   const projectIds = rows.map((r) => r.id);
-  const workspaceRows = await db
-    .select()
-    .from(projectWorkspaces)
-    .where(inArray(projectWorkspaces.projectId, projectIds))
-    .orderBy(desc(projectWorkspaces.isPrimary), asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id));
-  const runtimeServicesByWorkspaceId = await listCurrentRuntimeServicesForProjectWorkspaces(
-    db,
-    rows[0]!.companyId,
-    workspaceRows.map((workspace) => workspace.id),
-  );
+  const [providerCatalog, workspaceBundle, managedRows] = await Promise.all([
+    options.workspaceProvider === false
+      ? Promise.resolve(null)
+      : listProjectWorkspaceProviders(db, companyId),
+    db
+      .select()
+      .from(projectWorkspaces)
+      .where(inArray(projectWorkspaces.projectId, projectIds))
+      .orderBy(desc(projectWorkspaces.isPrimary), asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id))
+      .then(async (workspaceRows) => {
+        const runtimeServicesByWorkspaceId = await listCurrentRuntimeServicesForProjectWorkspaces(
+          db,
+          companyId,
+          workspaceRows.map((workspace) => workspace.id),
+        );
+        return { workspaceRows, runtimeServicesByWorkspaceId };
+      }),
+    db
+      .select({
+        id: pluginManagedResources.id,
+        pluginId: pluginManagedResources.pluginId,
+        pluginKey: pluginManagedResources.pluginKey,
+        manifestJson: plugins.manifestJson,
+        resourceKind: pluginManagedResources.resourceKind,
+        resourceKey: pluginManagedResources.resourceKey,
+        resourceId: pluginManagedResources.resourceId,
+        defaultsJson: pluginManagedResources.defaultsJson,
+        createdAt: pluginManagedResources.createdAt,
+        updatedAt: pluginManagedResources.updatedAt,
+      })
+      .from(pluginManagedResources)
+      .innerJoin(plugins, eq(pluginManagedResources.pluginId, plugins.id))
+      .where(and(
+        eq(pluginManagedResources.resourceKind, "project"),
+        inArray(pluginManagedResources.resourceId, projectIds),
+      )),
+  ]);
+  const { workspaceRows, runtimeServicesByWorkspaceId } = workspaceBundle;
   const sharedRuntimeServicesByWorkspaceId = new Map(
     Array.from(runtimeServicesByWorkspaceId.entries()).map(([workspaceId, services]) => [
       workspaceId,
@@ -351,25 +404,6 @@ async function attachWorkspaces(db: Db, rows: ProjectWithGoals[]): Promise<Proje
     arr.push(row);
   }
 
-  const managedRows = await db
-    .select({
-      id: pluginManagedResources.id,
-      pluginId: pluginManagedResources.pluginId,
-      pluginKey: pluginManagedResources.pluginKey,
-      manifestJson: plugins.manifestJson,
-      resourceKind: pluginManagedResources.resourceKind,
-      resourceKey: pluginManagedResources.resourceKey,
-      resourceId: pluginManagedResources.resourceId,
-      defaultsJson: pluginManagedResources.defaultsJson,
-      createdAt: pluginManagedResources.createdAt,
-      updatedAt: pluginManagedResources.updatedAt,
-    })
-    .from(pluginManagedResources)
-    .innerJoin(plugins, eq(pluginManagedResources.pluginId, plugins.id))
-    .where(and(
-      eq(pluginManagedResources.resourceKind, "project"),
-      inArray(pluginManagedResources.resourceId, projectIds),
-    ));
   const managedByProjectId = new Map<string, ProjectManagedByPlugin>();
   for (const row of managedRows) {
     managedByProjectId.set(row.resourceId, {
@@ -395,7 +429,6 @@ async function attachWorkspaces(db: Db, rows: ProjectWithGoals[]): Promise<Proje
     );
     const primaryWorkspace = pickPrimaryWorkspace(projectWorkspaceRows, sharedRuntimeServicesByWorkspaceId);
     return {
-      ...row,
       codebase: deriveProjectCodebase({
         companyId: row.companyId,
         projectId: row.id,
@@ -405,10 +438,26 @@ async function attachWorkspaces(db: Db, rows: ProjectWithGoals[]): Promise<Proje
       workspaces,
       primaryWorkspace,
       managedByPlugin: managedByProjectId.get(row.id) ?? null,
-      workspaceProvider: resolveProjectWorkspaceProvider(row.executionWorkspacePolicy, providerCatalog,
-        workspaces.some(workspace => Boolean(workspace.repoUrl))),
+      ...(providerCatalog ? {
+        workspaceProvider: resolveProjectWorkspaceProvider(row.executionWorkspacePolicy, providerCatalog,
+          workspaces.some(workspace => Boolean(workspace.repoUrl))),
+      } : {}),
     };
   });
+}
+
+/** Batch-load workspace refs for a set of projects. */
+async function attachWorkspaces(
+  db: Db,
+  rows: ProjectWithGoals[],
+  options: { workspaceProvider?: boolean } = {},
+): Promise<ProjectWithGoals[]> {
+  if (rows.length === 0) return [];
+  const attachments = await loadProjectWorkspaceAttachments(db, rows, options);
+  return rows.map((row, index) => ({
+    ...row,
+    ...attachments[index]!,
+  }));
 }
 
 type TaskCountRow = { projectId: string | null; count: number };
@@ -439,18 +488,20 @@ export function buildProjectListMetricMaps(taskCountRows: TaskCountRow[], budget
 }
 
 /**
- * Attach lightweight list-only metrics (task count + budget) to a set of
- * projects using two aggregate queries (no N+1). Used by the projects list
- * view (IA Phase 4 — PAP-60).
+ * Load lightweight list-only metrics (task count + budget) for a set of
+ * projects using two aggregate queries (no N+1).
  */
-async function attachListMetrics(
+async function loadProjectListMetrics(
   db: Db,
   companyId: string,
-  rows: ProjectWithGoals[],
-): Promise<ProjectWithGoals[]> {
-  if (rows.length === 0) return rows;
-
-  const projectIds = rows.map((r) => r.id);
+  projectIds: string[],
+) {
+  if (projectIds.length === 0) {
+    return {
+      taskCountByProjectId: new Map<string, number>(),
+      budgetByProjectId: new Map<string, ProjectBudgetSummary>(),
+    };
+  }
 
   const [taskCountRows, budgetRows] = await Promise.all([
     db
@@ -479,16 +530,7 @@ async function attachListMetrics(
       ),
   ]);
 
-  const { taskCountByProjectId, budgetByProjectId } = buildProjectListMetricMaps(
-    taskCountRows,
-    budgetRows,
-  );
-
-  return rows.map((row) => ({
-    ...row,
-    taskCount: taskCountByProjectId.get(row.id) ?? 0,
-    budget: budgetByProjectId.get(row.id) ?? null,
-  }));
+  return buildProjectListMetricMaps(taskCountRows, budgetRows);
 }
 
 /** Sync the project_goals join table for a single project. */
@@ -681,14 +723,8 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     // skipped validation whenever `goalIds: []` and `goalId` arrive
     // together (goalIds wins resolution, mirroring the update path).
     const legacyGoalId = ids?.[0] ?? null;
-    const legacyEnvironmentId = legacyProjectEnvironmentId(projectData.executionWorkspacePolicy);
-    const workspacePolicy = parseProjectExecutionWorkspacePolicy(projectData.executionWorkspacePolicy);
-    const selected = await resolveProjectEnvironment(db, companyId,
-      legacyEnvironmentId !== undefined ? workspacePolicy : projectData.executionWorkspacePolicy ?? null, {
-        ...environment, environmentId: environment.environmentId ?? projectData.environmentId ?? legacyEnvironmentId ?? undefined,
-      });
-    const executionWorkspacePolicy = selected.executionWorkspacePolicy as typeof projectData.executionWorkspacePolicy;
-    projectData.environmentId = selected.environmentId;
+    const executionWorkspacePolicy = await withDefaultProjectStorage(db, companyId,
+      withoutLegacyProjectEnvironment(projectData.executionWorkspacePolicy) ?? null, environment) as typeof projectData.executionWorkspacePolicy;
 
     return db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
@@ -707,7 +743,10 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     });
   };
 
-  const getProjectById = async (id: string): Promise<ProjectWithGoals | null> => {
+  const getProjectById = async (
+    id: string,
+    options: { workspaceProvider?: boolean } = {},
+  ): Promise<ProjectWithGoals | null> => {
     const row = await db
       .select()
       .from(projects)
@@ -716,7 +755,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     if (!row) return null;
     const [withGoals] = await attachGoals(db, [row]);
     if (!withGoals) return null;
-    const [enriched] = await attachWorkspaces(db, [withGoals]);
+    const [enriched] = await attachWorkspaces(db, [withGoals], options);
     return enriched ?? null;
   };
 
@@ -753,9 +792,26 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         ? eq(projects.companyId, companyId)
         : and(eq(projects.companyId, companyId), isNull(projects.archivedAt));
       const rows = await db.select().from(projects).where(where);
-      const withGoals = await attachGoals(db, rows);
-      const withWorkspaces = await attachWorkspaces(db, withGoals);
-      return attachListMetrics(db, companyId, withWorkspaces);
+      if (rows.length === 0) return [];
+      const projectIds = rows.map((r) => r.id);
+      const [withGoals, workspaceAttachments, { taskCountByProjectId, budgetByProjectId }] = await Promise.all([
+        attachGoals(db, rows),
+        loadProjectWorkspaceAttachments(
+          db,
+          rows.map((row) => ({
+            id: row.id,
+            companyId: row.companyId,
+            executionWorkspacePolicy: parseProjectExecutionWorkspacePolicy(row.executionWorkspacePolicy),
+          })),
+        ),
+        loadProjectListMetrics(db, companyId, projectIds),
+      ]);
+      return withGoals.map((row, index) => ({
+        ...row,
+        ...workspaceAttachments[index]!,
+        taskCount: taskCountByProjectId.get(row.id) ?? 0,
+        budget: budgetByProjectId.get(row.id) ?? null,
+      }));
     },
 
     listByIds: async (companyId: string, ids: string[]): Promise<ProjectWithGoals[]> => {
@@ -984,47 +1040,27 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
 
     update: async (
       id: string,
-      data: Partial<typeof projects.$inferInsert> & { goalIds?: string[]; expectedStorageProviderPluginId?: string | null },
+      data: Partial<typeof projects.$inferInsert> & { goalIds?: string[] },
     ): Promise<ProjectWithGoals | null> => db.transaction(async tx => {
       const db = tx as unknown as Db;
-      const { goalIds: inputGoalIds, expectedStorageProviderPluginId, ...projectData } = data;
+      const { goalIds: inputGoalIds, ...projectData } = data;
       const ids = resolveGoalIds({ goalIds: inputGoalIds, goalId: projectData.goalId });
       const existingProject = await db
-        .select({ id: projects.id, companyId: projects.companyId, name: projects.name, archivedAt: projects.archivedAt, environmentId: projects.environmentId, executionWorkspacePolicy: projects.executionWorkspacePolicy })
+        .select({ id: projects.id, companyId: projects.companyId, name: projects.name, archivedAt: projects.archivedAt, executionWorkspacePolicy: projects.executionWorkspacePolicy })
         .from(projects)
         .where(eq(projects.id, id)).for("update")
         .then((rows) => rows[0] ?? null);
       if (!existingProject) return null;
-      const legacyEnvironmentId = legacyProjectEnvironmentId(projectData.executionWorkspacePolicy);
-      if (projectData.environmentId === undefined && legacyEnvironmentId !== undefined) {
-        projectData.environmentId = legacyEnvironmentId;
-      }
-      if (legacyEnvironmentId !== undefined) {
-        const normalized = parseProjectExecutionWorkspacePolicy(projectData.executionWorkspacePolicy);
-        projectData.executionWorkspacePolicy = normalized ? { ...normalized } : null;
-      }
+      projectData.executionWorkspacePolicy = withoutLegacyProjectEnvironment(projectData.executionWorkspacePolicy);
       const currentStorage = parseProjectExecutionWorkspacePolicy(existingProject.executionWorkspacePolicy)?.storageProviderPluginId;
-      if (currentStorage && projectData.executionWorkspacePolicy !== undefined) {
+      if (projectData.executionWorkspacePolicy !== undefined) {
         const requestedStorage = parseProjectExecutionWorkspacePolicy(projectData.executionWorkspacePolicy)?.storageProviderPluginId;
-        if (requestedStorage !== undefined && requestedStorage !== currentStorage) {
-          throw conflict("A plugin-backed project stays attached to its storage plugin");
+        if (requestedStorage !== undefined && requestedStorage !== (currentStorage ?? null)) {
+          throw conflict("A project stays on the workspace storage chosen when it was created", { code: "project_storage_locked" });
         }
-        if (requestedStorage === undefined) {
+        if (requestedStorage === undefined && currentStorage) {
           projectData.executionWorkspacePolicy = { enabled: true, ...projectData.executionWorkspacePolicy, storageProviderPluginId: currentStorage };
         }
-      }
-      const requestedStorage = parseProjectExecutionWorkspacePolicy(projectData.executionWorkspacePolicy)?.storageProviderPluginId;
-      const storageChanged = requestedStorage !== undefined && requestedStorage !== currentStorage;
-      const selectedEnvironmentId = projectData.environmentId === undefined && storageChanged
-        ? existingProject.environmentId : projectData.environmentId;
-      if (selectedEnvironmentId && (selectedEnvironmentId !== existingProject.environmentId || storageChanged || expectedStorageProviderPluginId !== undefined)) {
-        const selected = await resolveProjectEnvironment(db, existingProject.companyId,
-          projectData.executionWorkspacePolicy ?? existingProject.executionWorkspacePolicy,
-          { environmentId: selectedEnvironmentId, expectedStorageProviderPluginId });
-        projectData.executionWorkspacePolicy = selected.executionWorkspacePolicy as typeof projectData.executionWorkspacePolicy;
-      }
-      if (!currentStorage && requestedStorage) {
-        await retireRemovedPluginWorkspaceDependents(db, id);
       }
       if (ids && ids.length > 0) {
         await assertGoalsBelongToCompany(db, existingProject.companyId, ids);
@@ -1101,7 +1137,6 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       const rows = await db
         .select({
           id: projects.id,
-          environmentId: projects.environmentId,
           executionWorkspacePolicy: projects.executionWorkspacePolicy,
         })
         .from(projects)
@@ -1109,12 +1144,10 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
 
       let cleared = 0;
       for (const row of rows) {
-        const policy = parseProjectExecutionWorkspacePolicy(row.executionWorkspacePolicy);
-        if (row.environmentId !== environmentId && legacyProjectEnvironmentId(row.executionWorkspacePolicy) !== environmentId) continue;
+        if (legacyProjectEnvironmentId(row.executionWorkspacePolicy) !== environmentId) continue;
 
         await projectService(db).update(row.id, {
-          environmentId: null,
-          ...(legacyProjectEnvironmentId(row.executionWorkspacePolicy) === environmentId ? { executionWorkspacePolicy: policy ? { ...policy } : null } : {}),
+          executionWorkspacePolicy: withoutLegacyProjectEnvironment(row.executionWorkspacePolicy),
         });
         cleared += 1;
       }
@@ -1133,12 +1166,23 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
           code: "project_execution_admission_pending",
         });
       }
+      const [retainedTask] = await tx.select({ id: issues.id }).from(issues)
+        .where(eq(issues.projectId, id)).limit(1);
+      if (retainedTask) throw conflict("This project still has tasks. Move or delete its tasks before deleting the project.", {
+        code: "project_tasks_pending",
+      });
+      await tx.update(costEvents).set({ projectId: null })
+        .where(and(eq(costEvents.companyId, project.companyId), eq(costEvents.projectId, id)));
+      await tx.update(financeEvents).set({ projectId: null })
+        .where(and(eq(financeEvents.companyId, project.companyId), eq(financeEvents.projectId, id)));
       await tx.select({ id: projectWorkspaces.id }).from(projectWorkspaces).where(eq(projectWorkspaces.projectId, id)).for("update");
       await recordProjectLifecycleEvent(tx as unknown as Db, project.companyId, id, "delete");
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillSourceSync);
       await notifyStatusCardIssueChange(tx, project.companyId);
       const [row] = await tx.delete(projects).where(eq(projects.id, id)).returning();
-      return row ? { ...row, urlKey: deriveProjectUrlKey(row.name, row.id) } : null;
+      if (!row) return null;
+      const { legacyEnvironmentId: _legacyEnvironmentId, ...publicProject } = row;
+      return { ...publicProject, urlKey: deriveProjectUrlKey(row.name, row.id) };
     }),
 
     listWorkspaces: async (projectId: string): Promise<ProjectWorkspace[]> => {
