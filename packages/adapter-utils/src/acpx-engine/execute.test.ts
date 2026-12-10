@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { summarizeStartupReuse } from "../startup-reuse.js";
 import os from "node:os";
 import path from "node:path";
@@ -29,6 +30,9 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async (importActual) => {
 });
 import {
   buildAcpxRunSummary,
+  buildSessionFingerprint,
+  buildSessionKey,
+  classifyAcpxTurnFailureErrorFamily,
   createAcpxEngineExecutor,
   findAncestorBin,
   geminiVersionSupportsNativeAcpFlag,
@@ -36,6 +40,7 @@ import {
   referencedSourceContentSignature,
   resolveStalledToolTimeoutMs,
   rewriteGeminiAcpFlagForVersion,
+  summarizeAcpProcessTerminal,
   summarizeAcpStopActivity,
   summarizeAcpxTurnUsage,
   type AcpxEngineExecutorOptions,
@@ -47,17 +52,19 @@ import {
   ACPX_STALLED_TOOL_TIMEOUT_MS,
 } from "./constants.js";
 import { sessionCodec } from "./session-codec.js";
-import { runChildProcess } from "../server-utils.js";
+import { resolvePaperclipInstanceRootForAdapter, runChildProcess } from "../server-utils.js";
 import { createPromptContextFixture } from "../test-fixtures/prompt-context.js";
 import { setExpensiveWorkspaceGitExecutor } from "../git-workspace-sync.js";
 import { createWorkspaceRestoreTeardown } from "../workspace-restore-teardown.js";
 import { withWorkspaceRestoreDiagnostics, withWorkspaceRestoreStep } from "../workspace-restore-diagnostics.js";
 import { resolveReferencedSourceIgnore } from "../sandbox-managed-runtime.js";
+import { managedAiSessionFingerprintConfig } from "../managed-ai-runtime-env.js";
 import {
   getActiveStepContext,
   runWithRuntimeParent,
   SANDBOX_STARTUP_SPAN_ATTRS,
 } from "./startup-timing.js";
+import type { AcpxAgentSpawnHooks } from "./stock-runtime-options.js";
 
 
 const tempRoots: string[] = [];
@@ -179,6 +186,10 @@ function buildRuntime(
 async function runExecutor(
   config: Record<string, unknown>,
   options: {
+    runId?: string;
+    expectedExitCode?: number;
+    onStartTurn?: () => void;
+    stagedRuntimes?: AcpxEngineExecutorOptions["stagedRuntimes"];
     context?: Record<string, unknown>;
     runtime?: Record<string, unknown>;
     executionTransport?: Record<string, unknown>;
@@ -207,21 +218,25 @@ async function runExecutor(
   const events: Array<{ eventType: string; payload?: Record<string, unknown> }> = [];
   const receipts: unknown[] = [];
   const execute = createAcpxEngineExecutor({
+    ...(options.stagedRuntimes ? { stagedRuntimes: options.stagedRuntimes } : {}),
     ...(options.prepareRemoteManagedHome
       ? { prepareRemoteManagedHome: options.prepareRemoteManagedHome }
       : {}),
-    createRuntime: (options) => {
-      runtimeOptions.push(options as unknown as Record<string, unknown>);
+    createRuntime: (runtimeInput) => {
+      runtimeOptions.push(runtimeInput as unknown as Record<string, unknown>);
       return buildRuntime(
         ({ key, value }) => configOptions.push({ key, value }),
         (input) => sessionInputs.push(input),
-        (input) => turnInputs.push(input),
+        (input) => {
+          turnInputs.push(input);
+          options.onStartTurn?.();
+        },
       ) as never;
     },
   });
 
   const result = await execute({
-    runId: "run-1",
+    runId: options.runId ?? "run-1",
     agent: {
       id: "agent-1",
       companyId: "company-1",
@@ -248,7 +263,7 @@ async function runExecutor(
     onUsage: async (receipt: unknown) => { receipts.push(receipt); },
   } as never);
 
-  expect(result.exitCode).toBe(0);
+  expect(result.exitCode).toBe(options.expectedExitCode ?? 0);
   return { logs, meta, events, receipts, runtimeOptions, configOptions, sessionInputs, turnInputs, result };
 }
 
@@ -414,8 +429,9 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(turnInputs[0]).toMatchObject({
       handle: { backendSessionId: "backend-session", agentSessionId: "agent-session", runtimeSessionName: "runtime-session" },
       text: meta[0]?.prompt, mode: "prompt", requestId: "run-1", timeoutMs: 120_000,
-      onTerminalSessionFailure: expect.any(Function),
     });
+    // Typed failures arrive on the turn result `_meta`, not through an ACPX callback.
+    expect(turnInputs[0]).not.toHaveProperty("onTerminalSessionFailure");
     expect(meta[0]?.prompt).toBeTypeOf("string");
     expect(turnInputs[0]?.text).toBeTypeOf("string");
     expect((meta[0]?.prompt as string).length).toBeGreaterThan(0);
@@ -700,7 +716,7 @@ describe("shared ACPX engine runtime behavior", () => {
         } : {}),
       });
       const config = JSON.parse(String((meta[0]?.env as Record<string, string>).CODEX_CONFIG ?? "{}"));
-      expect(config.shell_environment_policy?.include_only).toContain("SLACK_BOT_TOKEN");
+      expect(config.shell_environment_policy?.include_only).toEqual(expect.arrayContaining(["SLACK_BOT_TOKEN", "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS", "DENO_CERT", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"]));
       if (withIdentity) expect(config.shell_environment_policy.include_only).toEqual(expect.arrayContaining([
         "PAPERCLIP_API_KEY", "PAPERCLIP_AGENT_PRIVATE_KEY",
       ]));
@@ -912,7 +928,8 @@ describe("shared ACPX engine runtime behavior", () => {
       expect(sessionOptions.env).not.toHaveProperty("PAPERCLIP_WAKE_PAYLOAD_JSON");
       const prompt = String(run.turnInputs[0]?.text);
       expect(prompt).not.toContain("stale configured wake");
-      for (const action of completedActions) expect(prompt).toContain(JSON.stringify(action));
+      for (const { runId: _runId, ...action } of completedActions) expect(prompt).toContain(JSON.stringify(action));
+      expect(prompt).not.toContain("prior-run");
     }
     const freshPrompt = String(fresh.turnInputs[0]?.text);
     for (const message of messages) expect(freshPrompt).toContain(JSON.stringify(message));
@@ -970,7 +987,7 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(String(reset.meta[0]?.prompt)).toContain(custom ? "Custom agent instructions." : "You are agent agent-1");
     const ordinary = await runExecutor({ ...config, promptTemplate: "" }, { context: { ...context, conversationMode: false } });
     expect(String(ordinary.meta[0]?.prompt)).not.toContain("Execution contract:");
-    expect(String(ordinary.meta[0]?.prompt)).toContain("Create child issues from the approved plan");
+    expect(String(ordinary.meta[0]?.prompt)).toContain("Implement the accepted plan on this issue.");
   });
 
   it("uses only the guarded external-chat contract for a default ACPX prompt", async () => {
@@ -1626,6 +1643,34 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(statusLine?.text).toContain('"cost"');
   });
 
+  it.each([
+    { preferRequestedModel: true, expected: "acme-claude-sonnet-gw" },
+    { preferRequestedModel: undefined, expected: "opus" },
+  ])("labels usage with the model $expected when preferRequestedModel is $preferRequestedModel", async ({ preferRequestedModel, expected }) => {
+    const root = await makeTempRoot();
+    const onUsage = vi.fn();
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ...buildRuntime(),
+        getStatus: async () => ({ models: { currentModelId: "opus", availableModelIds: [] } }),
+      }) as never,
+      resolveBillingIdentity: () => ({ provider: "anthropic", biller: "anthropic", billingType: "api", preferRequestedModel }),
+    });
+    const result = await execute({
+      runId: "run-requested-model",
+      onUsage,
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), model: "acme-claude-sonnet-gw" },
+      context: {},
+      onLog: async () => {},
+      onMeta: async () => {},
+    } as never);
+    expect(result.exitCode).toBe(0);
+    expect(result.model).toBe(expected);
+    expect(onUsage).toHaveBeenLastCalledWith(expect.objectContaining({ model: expected, complete: true }));
+  });
+
   it.each(["checkpoint", "terminal"])("returns received usage after the %s receipt sink rejects and still closes the runtime", async (failedSave) => {
     const root = await makeTempRoot();
     const close = vi.fn(async () => {});
@@ -2166,11 +2211,11 @@ describe("shared ACPX engine runtime behavior", () => {
     );
     const changedEnv = await runExecutor(
       { ...baseConfig, env: { OPENROUTER_API_KEY: "value-2" } },
-      { context: { taskId: "issue-1", wakeReason: "issue_assigned" } },
+      { context: { taskId: "issue-1", wakeReason: "issue_assigned" }, runtime: { sessionParams: first.result.sessionParams } },
     );
     const sameEnvNewWake = await runExecutor(
       { ...baseConfig, env: { OPENROUTER_API_KEY: "value-1" } },
-      { context: { taskId: "issue-1", wakeReason: "comment", wakeCommentId: "c-9" } },
+      { context: { taskId: "issue-1", wakeReason: "comment", wakeCommentId: "c-9" }, runtime: { sessionParams: first.result.sessionParams } },
     );
 
     const fp = (r: { result: { sessionParams?: unknown } }) =>
@@ -2180,9 +2225,38 @@ describe("shared ACPX engine runtime behavior", () => {
     // the next launch sources the latest env.
     expect(fp(first)).toBeDefined();
     expect(fp(changedEnv)).not.toBe(fp(first));
+    expect(changedEnv.result.resultJson?.sessionReset).toMatchObject({ code: "acpx_session_identity_changed" });
     // A new heartbeat with the same config env keeps the fingerprint stable, so
     // per-wake PAPERCLIP_* churn does not needlessly reset the session.
     expect(fp(sameEnvNewWake)).toBe(fp(first));
+    expect(sameEnvNewWake.result.resultJson?.sessionReset).toBeUndefined();
+  });
+
+  it("reports a named reset when a session saved under a long key resumes as a digest key", async () => {
+    const root = await makeTempRoot();
+    const config = { agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state") };
+    const taskId = `summary-slot:company-1:execution_workspace:${"a".repeat(36)}:header`;
+
+    const current = await runExecutor(config, { context: { taskId, wakeReason: "issue_assigned" } });
+    const savedParams = current.result.sessionParams as Record<string, unknown>;
+    expect(savedParams.sessionKey).toMatch(/^paperclip:sha256:[0-9a-f]{32}$/);
+
+    const previousReleaseParams = {
+      ...savedParams,
+      sessionKey: `paperclip:company-1:agent-1:${taskId}:${String(savedParams.configFingerprint)}`,
+    };
+    const upgraded = await runExecutor(config, {
+      context: { taskId, wakeReason: "comment", wakeCommentId: "c-1" },
+      runtime: { sessionParams: previousReleaseParams },
+    });
+    expect((upgraded.result.sessionParams as Record<string, unknown>).sessionKey).toBe(savedParams.sessionKey);
+    expect(upgraded.result.resultJson?.sessionReset).toMatchObject({ code: "acpx_session_identity_changed" });
+
+    const resumed = await runExecutor(config, {
+      context: { taskId, wakeReason: "comment", wakeCommentId: "c-2" },
+      runtime: { sessionParams: upgraded.result.sessionParams },
+    });
+    expect(resumed.result.resultJson?.sessionReset).toBeUndefined();
   });
 
   it("keeps rotated run scratch paths out of session identity while retaining user temp overrides", async () => {
@@ -2537,6 +2611,91 @@ describe("shared ACPX engine runtime behavior", () => {
     ).toBe("second");
   });
 
+  it.each(["create_runtime", "ensure_session", "configure_session", "turn"])(
+    "preserves sanitized JSON-RPC diagnostics when %s fails",
+    async (phase) => {
+      for (const shape of ["string", "details", "message"]) {
+        const root = await makeTempRoot();
+        const detail = "Invalid session configuration: model_context_window must be a number; private-setting-value";
+        const data = shape === "string" ? detail : { [shape]: detail };
+        const err = Object.assign(new Error("Internal error"), { code: -32603, data });
+        const fail = () => { throw err; };
+        const logs: string[] = [];
+        const execute = createAcpxEngineExecutor({
+          createRuntime: () => {
+            if (phase === "create_runtime") fail();
+            return {
+              ...buildRuntime(),
+              ...(phase === "ensure_session" ? { ensureSession: fail } : {}),
+              ...(phase === "configure_session" ? { setConfigOption: fail } : {}),
+              ...(phase === "turn" ? { startTurn: () => ({
+                events: (async function* () { fail(); })(),
+                result: Promise.resolve({ status: "completed", stopReason: "end_turn" }),
+                cancel: async () => {},
+              }) } : {}),
+            } as never;
+          },
+        });
+        const result = await execute({
+          runId: "run-1",
+          agent: { id: "agent-1", companyId: "company-1" },
+          runtime: {},
+          config: {
+            agent: "custom",
+            agentCommand: "node ./fake-acp.js",
+            stateDir: path.join(root, "state"),
+            thinkingEffort: "high",
+            env: { PRIVATE_SETTING: "private-setting-value" },
+          },
+          context: {},
+          onLog: async (_stream: string, text: string) => { logs.push(text); },
+          onMeta: async () => {},
+        } as never);
+        expect(result.exitCode).toBe(1);
+        expect(result.errorMessage).toContain("Internal error\nInvalid session configuration: model_context_window must be a number;");
+        expect(result.errorMessage).not.toContain("private-setting-value");
+        expect(result.summary).toBe(result.errorMessage);
+        expect(result.errorMeta).toMatchObject({ phase, rpcCode: -32603 });
+        const payload = JSON.parse(logs.find((text) => text.includes('"type":"acpx.error"'))!.trim());
+        expect(payload.message).toBe(result.errorMessage);
+        expect(payload.rpcCode).toBe(-32603);
+      }
+    },
+  );
+
+  it("does not repeat JSON-RPC details already in the message and leaves plain errors unchanged", async () => {
+    const run = async (err: Error) => {
+      const root = await makeTempRoot();
+      const execute = createAcpxEngineExecutor({
+        createRuntime: () => ({
+          ...buildRuntime(),
+          ensureSession: async () => { throw err; },
+        }) as never,
+      });
+      return execute({
+        runId: "run-1",
+        agent: { id: "agent-1", companyId: "company-1" },
+        runtime: {},
+        config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state") },
+        context: {},
+        onLog: async () => {},
+        onMeta: async () => {},
+      } as never);
+    };
+
+    const repeated = await run(Object.assign(
+      new Error("Internal error: Invalid session configuration"),
+      { code: -32603, data: { details: "Invalid session configuration" } },
+    ));
+    expect(repeated.errorMessage).toBe("Internal error: Invalid session configuration");
+    expect(repeated.errorMeta).toMatchObject({ rpcCode: -32603 });
+
+    const plain = await run(new Error("session/new failed"));
+    expect(plain.errorMessage).toBe("session/new failed");
+    expect(plain.summary).toBe("session/new failed");
+    expect(plain.errorMeta?.rpcCode).toBeUndefined();
+  });
+
   it("enriches acpx.error diagnostics and child stderr when ensureSession rejects", async () => {
     const root = await makeTempRoot();
     const stateDir = path.join(root, "state");
@@ -2732,10 +2891,35 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(fp(second)).toBe(fp(first));
   });
 
+  it("launches the agent with exactly this run's prepared environment and blocks the host Grok key", async () => {
+    const root = await makeTempRoot();
+    let runtimeOptions: (AcpRuntimeOptions & AcpxAgentSpawnHooks) | undefined;
+    let sessionEnvironment: Record<string, string> | undefined;
+    const execute = createAcpxEngineExecutor({
+      createRuntime: (options) => {
+        runtimeOptions = options;
+        const runtime = buildRuntime() as { ensureSession: (input: { sessionOptions?: { env?: Record<string, string> } }) => Promise<unknown> };
+        const ensure = runtime.ensureSession;
+        runtime.ensureSession = async (input) => { sessionEnvironment = input.sessionOptions?.env; return await ensure(input); };
+        return runtime as never;
+      },
+    });
+    const result = await execute({
+      runId: "run-environment", agent: { id: "agent-1", companyId: "company-1" }, runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), cwd: root },
+      context: {}, onLog: async () => {}, onMeta: async () => {},
+    } as never);
+    expect(result.exitCode).toBe(0);
+    expect(runtimeOptions).not.toHaveProperty("spawnEnvironment");
+    expect(runtimeOptions?.agentProcessEnvBlock).toEqual(["XAI_API_KEY"]);
+    expect(sessionEnvironment).toBeDefined();
+    expect(runtimeOptions?.agentEnvironment?.()).toEqual(sessionEnvironment);
+  });
+
   it("routes child stderr in-process while keeping the unfiltered run log", async () => {
     const root = await makeTempRoot();
     const stateDir = path.join(root, "state");
-    let runtimeOptions: AcpRuntimeOptions | undefined;
+    let runtimeOptions: (AcpRuntimeOptions & AcpxAgentSpawnHooks) | undefined;
     const execute = createAcpxEngineExecutor({
       createRuntime: (options) => {
         runtimeOptions = options;
@@ -2776,7 +2960,7 @@ describe("shared ACPX engine runtime behavior", () => {
     const root = await makeTempRoot();
     const stateDir = path.join(root, "state");
     const warmHandles = new Map();
-    let runtimeOptions: AcpRuntimeOptions | undefined;
+    let runtimeOptions: (AcpRuntimeOptions & AcpxAgentSpawnHooks) | undefined;
     const execute = createAcpxEngineExecutor({
       warmHandles,
       createRuntime: (options) => {
@@ -3444,16 +3628,61 @@ describe("ACP activity diagnostics", () => {
     await fs.mkdir(cwd, { recursive: true });
     const execute = createAcpxEngineExecutor({
       classifyTerminalSessionFailure: () => ({ errorCode: "claude_transient_upstream", errorFamily: "transient_upstream" }),
-      createRuntime: () => ({ ...buildRuntime(), startTurn: (options: { onTerminalSessionFailure: (failure: unknown) => void }) => {
-        options.onTerminalSessionFailure({ category: "service", details: "API Error: 400 tools.17.custom.name: String should have at most 128 characters" });
-        return { events: (async function* () {})(), result: Promise.resolve({ status: "failed", error: new Error("turn failed") }), cancel: async () => {} };
-      } }) as never,
+      createRuntime: (options: { clientCapabilities?: unknown }) => {
+        expect(options.clientCapabilities).toEqual({ _meta: { jetbrains: { air: { version: 1, capabilities: ["sessionFailure"] } } } });
+        // The agent reports the failure on its prompt response; ACP's stop reason stays normal.
+        return { ...buildRuntime(), startTurn: () => ({ events: (async function* () {})(), cancel: async () => {},
+          result: Promise.resolve({ status: "completed", stopReason: "end_turn", _meta: { jetbrains: { air: { version: 1, sessionFailure: {
+            severity: "error", category: "service", details: "API Error: 400 tools.17.custom.name: String should have at most 128 characters",
+          } } } } }) }) } as never;
+      },
     });
     const result = await execute({ runId: "invalid-definition", agent: { id: "agent-1", companyId: "company-1" }, runtime: {},
       config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), cwd, env: { SECRET: "128" } },
       context: {}, onMeta: async () => {}, onLog: async () => {} } as never);
     expect(result).toMatchObject({ errorCode: "provider_tool_definition_invalid", errorFamily: "configuration" });
     expect(JSON.stringify(result.resultJson?.terminalSessionFailure)).not.toContain("128");
+  });
+  it.each([
+    {
+      name: "falls back to transient_upstream for a stall no classifier claimed",
+      category: "connection",
+      adapter: null,
+      expected: { errorCode: "acpx_turn_failed", errorFamily: "transient_upstream" },
+    },
+    {
+      name: "keeps the adapter classification ahead of the stall fallback",
+      category: "connection",
+      adapter: { errorCode: "provider_quota", errorFamily: "provider_quota" as const },
+      expected: { errorCode: "provider_quota", errorFamily: "provider_quota" },
+    },
+    {
+      name: "does not relabel an unclaimed limit failure that mentions a stall",
+      category: "limit",
+      adapter: null,
+      expected: { errorCode: "acpx_turn_failed", errorFamily: undefined },
+    },
+  ])("$name", async ({ category, adapter, expected }) => {
+    const root = await makeTempRoot(), cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const execute = createAcpxEngineExecutor({
+      classifyTerminalSessionFailure: () => adapter,
+      createRuntime: () => ({ ...buildRuntime(), startTurn: () => ({
+        events: (async function* () {})(),
+        cancel: async () => {},
+        result: Promise.resolve({
+          status: "completed",
+          stopReason: "end_turn",
+          _meta: { jetbrains: { air: { version: 1, sessionFailure: { severity: "error", category, details: "Response stalled mid-stream" } } } },
+        }),
+      }) }) as never,
+    });
+    const result = await execute({ runId: `stall-${category}`, agent: { id: "agent-1", companyId: "company-1" }, runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), cwd },
+      context: {}, onMeta: async () => {}, onLog: async () => {} } as never);
+    expect(result.errorCode).toBe(expected.errorCode);
+    expect(result.errorFamily).toBe(expected.errorFamily);
+    expect(result.resultJson?.errorFamily).toBe(expected.errorFamily);
   });
   it.each(["terminal", "relay_error", "no_events"])(
     "snapshots %s activity before usage reads, failure logging, and cleanup", async (outcome) => {
@@ -3949,6 +4178,39 @@ describe("summarizeAcpStopActivity", () => {
   });
 });
 
+describe("summarizeAcpProcessTerminal", () => {
+  it("reports nothing before the process session records terminal evidence", () => {
+    expect(summarizeAcpProcessTerminal(null)).toEqual({});
+    expect(summarizeAcpProcessTerminal(undefined)).toEqual({});
+  });
+
+  it("reports a signal-killed remote process", () => {
+    expect(summarizeAcpProcessTerminal({
+      source: "remote_event", outcome: "exit", exitCode: "unknown", signal: "SIGKILL",
+    })).toEqual({
+      acpProcessTerminalSource: "remote_event",
+      acpProcessTerminalOutcome: "exit",
+      acpProcessTerminalSignal: "SIGKILL",
+    });
+  });
+
+  it("reports an exit code and omits an unknown signal", () => {
+    expect(summarizeAcpProcessTerminal({
+      source: "remote_event", outcome: "exit", exitCode: 137, signal: "unknown",
+    })).toEqual({
+      acpProcessTerminalSource: "remote_event",
+      acpProcessTerminalOutcome: "exit",
+      acpProcessTerminalExitCode: 137,
+    });
+  });
+
+  it("reports a host proxy close with no exit details", () => {
+    expect(summarizeAcpProcessTerminal({
+      source: "proxy_close", outcome: "error", exitCode: "unknown", signal: "unknown",
+    })).toEqual({ acpProcessTerminalSource: "proxy_close", acpProcessTerminalOutcome: "error" });
+  });
+});
+
 describe("summarizeAcpxTurnUsage", () => {
   it("uses the post-turn amount alone when the cumulative cost counter reset", () => {
     const summary = summarizeAcpxTurnUsage({
@@ -4400,6 +4662,194 @@ describe("ACPX engine remote managed-home seam (PR 2: per-adapter home seed)", (
     };
     return { root, stateDir, localCwd, remoteCwd, executionTarget };
   }
+
+  it.each(["custom", "claude", "codex", "gemini"].flatMap(agent => ["turn", "bridge"].flatMap(failure => [
+    { inPlace: false, legacySettings: false }, { inPlace: true, legacySettings: false },
+    ...(agent === "claude" ? [{ inPlace: true, legacySettings: true }] : []),
+  ].map(workspace => ({ agent, failure, ...workspace })))))(
+    "stages the configured SSH account and restores credentials after $failure failure (agent=$agent, inPlace=$inPlace, legacySettings=$legacySettings)", async ({ agent, failure, inPlace, legacySettings }) => {
+    const { root, stateDir, localCwd, remoteCwd: copyRemoteCwd } = await setupRemoteSandbox();
+    const remoteMount = path.join(root, "remote-filesystem");
+    await fs.writeFile(remoteMount, "This path is not a directory on the controller.");
+    const remoteCwd = inPlace && !legacySettings ? path.join(remoteMount, "workspace") : copyRemoteCwd;
+    const settingsPath = path.join(remoteCwd, ".claude/settings.local.json");
+    const legacyPermissions = { allow: ["Read(legacy-file)"], additionalDirectories: [path.join(root, "legacy-read-root")], defaultMode: "acceptEdits" };
+    const settingsContents = JSON.stringify({ permissions: legacyPermissions, legacySetting: "preserved" });
+    if (legacySettings) {
+      await fs.mkdir(path.dirname(settingsPath), { recursive: true });
+      await fs.writeFile(settingsPath, settingsContents);
+    }
+    const homes = await Promise.all(["first", "second", "third"].map(async name => {
+      const home = path.join(root, `selected-account-${name}`);
+      await fs.mkdir(path.join(home, "provider"), { recursive: true });
+      return home;
+    }));
+    const home = path.join(homes[0]!, "provider");
+    const workspace = inPlace ? remoteCwd : path.posix.join(remoteCwd, ".paperclip-runtime/runs/run-1/workspace");
+    const runtimeRootDir = path.join(root, "private-runtime");
+    const executionTarget = { kind: "remote", transport: "ssh", remoteCwd, spec: { useHostAuth: false, host: "ssh.example.test", port: 22, username: "agent", remoteCwd, remoteWorkspacePath: remoteCwd, privateKey: null, knownHosts: null, strictHostKeyChecking: true } };
+    if (inPlace) Object.assign(executionTarget, { workspaceRealization: { mode: "in_place", authoritativeRoot: remoteCwd, pathAliases: [], outboundRestorePaths: [] } });
+    let copybackHome = "";
+    const restore = vi.fn(async () => {
+      await fs.mkdir(copybackHome, { recursive: true });
+      await fs.writeFile(path.join(copybackHome, "copyback"), "fixture refreshed credential");
+    }), dispose = vi.fn(async () => {});
+    const stopControl = vi.fn(async () => {}), stopProcess = vi.fn(async () => {});
+    const stagedRuntimes: NonNullable<AcpxEngineExecutorOptions["stagedRuntimes"]> = new Map();
+    const seam = vi.fn(async (input: Parameters<NonNullable<AcpxEngineExecutorOptions["prepareRemoteManagedHome"]>>[0]) => {
+      copybackHome = input.env.CODEX_HOME!;
+      const stagedRuntime = await input.stage([{ key: "home", localDir: copybackHome }]);
+      input.env.CODEX_HOME = stagedRuntime.assetDirs.home!;
+      return { stagedRuntime, rebindRun: async ({ env }: { env: Readonly<Record<string, string>> }) => { copybackHome = env.CODEX_HOME!; } };
+    });
+    const actual = await vi.importActual<typeof import("@paperclipai/adapter-utils/execution-target")>("@paperclipai/adapter-utils/execution-target");
+    vi.mocked(prepareAdapterExecutionTargetRuntime).mockResolvedValue({ target: executionTarget as never, workspaceRemoteDir: workspace, runtimeRootDir,
+      assetDirs: { home: path.posix.join(runtimeRootDir, "home") }, additionalSourceDirs: {}, additionalSourceFailures: [], workspaceSyncSnapshot: null, restoreWorkspace: restore, disposeRuntime: dispose });
+    vi.mocked(startAdapterExecutionTargetPaperclipBridge).mockResolvedValue({ env: { PAPERCLIP_API_URL: "http://127.0.0.1:3210", PAPERCLIP_API_KEY: "bridge-fixture" }, stop: stopControl });
+    vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mockResolvedValue({ agentCommand: "/fixture/agent-proxy.cjs", stop: stopProcess });
+    try {
+      const configForTurn = (turn: number) => ({ agent, agentCommand: "fixture-acp-client", stateDir, cwd: inPlace ? remoteCwd : localCwd,
+        paperclipSkillKeys: [], paperclipRuntimeSkills: [],
+        managedAiConnection: { identity: `credential-revision-${turn}`, sessionIdentity: "selected-agent-account" },
+        env: { CODEX_HOME: path.join(homes[turn]!, "provider"), HOME: homes[turn]!, XDG_CONFIG_HOME: path.join(homes[turn]!, "config"),
+          XDG_DATA_HOME: path.join(homes[turn]!, "data"), OPENAI_API_KEY: `fixture-token-${turn}`, USER_OPTION: "kept" }, mode: "persistent" });
+      const config = configForTurn(0);
+      let failTurn = false;
+      const options = { authToken: "run-fixture", executionTarget, prepareRemoteManagedHome: seam, stagedRuntimes,
+        onStartTurn: () => { if (failTurn) throw new Error("fixture SSH turn failed"); } };
+      const result = await runExecutor(config, options);
+      let savedParams = result.result.sessionParams;
+      if (agent === "claude" && inPlace) {
+        const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(canonical)
+          : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, entry]) => [key, canonical(entry)])) : value;
+        const legacyHash = (value: unknown) => createHash("sha256").update(JSON.stringify(canonical(value))).digest("hex").slice(0, 16);
+        const instanceRoot = resolvePaperclipInstanceRootForAdapter({ homeDir: process.env.PAPERCLIP_HOME?.trim() || path.join(os.homedir(), ".paperclip"), instanceId: process.env.PAPERCLIP_INSTANCE_ID?.trim() || "default" });
+        const { commandNotes: _notes, ...skillsIdentity } = savedParams!.skills as Record<string, unknown>;
+        expect(skillsIdentity.selectedSkills).toEqual([]);
+        const legacyFingerprint = buildSessionFingerprint({
+          acpxAgent: "claude", agentCommand: "fixture-acp-client", cwd: remoteCwd, mode: "persistent",
+          permissionMode: "approve-all", nonInteractivePermissions: "deny", requestedModel: "", requestedThinkingEffort: "", fastMode: false,
+          remoteExecutionIdentity: savedParams!.remoteExecution as Record<string, unknown>,
+          additionalSourcesIdentity: [] as unknown as Record<string, unknown>, skillsIdentity, skillPromptInstructions: "",
+          paperclipClaudeSettings: {
+            allow: [...(legacySettings ? legacyPermissions.allow : []), "Bash(curl:*)", "Bash(env:*)", "Bash(env)", `Bash(${remoteCwd}/scripts/paperclip-issue-update.sh:*)`, `Bash(${remoteCwd}/scripts/paperclip:*)`].sort(),
+            additionalDirectories: [...(legacySettings ? legacyPermissions.additionalDirectories : []), stateDir, path.join(instanceRoot, "companies/company-1")].sort(),
+            defaultMode: legacySettings ? "acceptEdits" : "default",
+          },
+          mcpServers: [], secretManifestHash: legacyHash([]),
+          adapterEnvHash: legacyHash(managedAiSessionFingerprintConfig({ env: config.env, managedAiConnection: config.managedAiConnection }, config.env.HOME)),
+        });
+        const legacyParams = sessionCodec.serialize({ ...savedParams, configFingerprint: legacyFingerprint,
+          sessionKey: buildSessionKey({ companyId: "company-1", agentId: "agent-1", taskKey: "default" }, legacyFingerprint) });
+        expect(savedParams!.configFingerprint).toBe(legacyParams!.configFingerprint);
+        expect(savedParams!.sessionKey).toBe(legacyParams!.sessionKey);
+        savedParams = sessionCodec.deserialize(JSON.parse(JSON.stringify(legacyParams)));
+        if (legacySettings) await expect(fs.readFile(settingsPath, "utf8")).resolves.toBe(settingsContents);
+      }
+      expect(seam).toHaveBeenCalledOnce();
+      expect(seam.mock.calls[0]![0].executionTarget).toMatchObject({ kind: "remote", transport: "ssh" });
+      if (inPlace) {
+        expect(result.sessionInputs[0]?.cwd).toBe(remoteCwd);
+        const hostSpawnCwd = result.runtimeOptions[0]!.spawnCwd as string;
+        expect(hostSpawnCwd).not.toBe(remoteCwd);
+        const hostProcess = await runChildProcess("ssh-acp-host-cwd", process.execPath, ["-e", "process.stdout.write(process.cwd())"], {
+          cwd: hostSpawnCwd, env: {}, timeoutSec: 10, graceSec: 1, onLog: async () => {},
+        });
+        expect(hostProcess.exitCode).toBe(0);
+        expect(hostProcess.stdout).toBe(await fs.realpath(hostSpawnCwd));
+        await expect(fs.readFile(remoteMount, "utf8")).resolves.toBe("This path is not a directory on the controller.");
+        expect(vi.mocked(prepareAdapterExecutionTargetRuntime).mock.calls[0]![0]).toMatchObject({
+          syncWorkspace: false, workspaceRemoteDir: remoteCwd, privateRuntime: true, retainRuntime: true,
+        });
+      }
+      expect(prepareAdapterExecutionTargetRuntime).toHaveBeenCalledWith(expect.objectContaining({ assets: [{ key: "home", localDir: home }] }));
+      if (!inPlace) expect(result.sessionInputs[0]?.cwd).toMatch(new RegExp(`${remoteCwd}/\\.paperclip-runtime/runs/[a-f0-9]+/workspace$`));
+      const bridgeInput = vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mock.calls[0]![0];
+      const env = typeof bridgeInput.env === "function" ? await bridgeInput.env() : bridgeInput.env;
+      expect(env.CODEX_HOME).toBe(path.posix.join(runtimeRootDir, "home"));
+      expect(env.HOME).toBe(runtimeRootDir);
+      const bin = path.join(root, "remote-user-bin");
+      await fs.mkdir(bin);
+      await fs.writeFile(path.join(bin, "fixture-acp-client"), '#!/bin/sh\nprintf "%s" "$HOME"\n', { mode: 0o700 });
+      const shell = path.join(root, "remote-profile-shell");
+      await fs.writeFile(shell, '#!/bin/sh\nif [ "$1" = "-lc" ]; then PATH=/usr/bin:/bin; export PATH; fi\nexec /bin/sh -c "$2"\n', { mode: 0o700 });
+      const { execFile } = await import("node:child_process");
+      const { promisify } = await import("node:util");
+      const launched = await promisify(execFile)(shell, bridgeInput.args!, {
+        cwd: root, env: { ...env, PATH: `${bin}:/usr/bin:/bin` },
+      });
+      expect(launched.stdout).toBe(runtimeRootDir);
+      expect(restore).toHaveBeenCalledOnce();
+      expect(stopControl).toHaveBeenCalledOnce();
+      expect(stopProcess).toHaveBeenCalledOnce();
+      expect(dispose).not.toHaveBeenCalled();
+      await fs.rm(homes[0]!, { recursive: true, force: true });
+      const resumed = await runExecutor(configForTurn(1), { ...options, runId: "run-2", runtime: { sessionParams: savedParams } });
+      expect(resumed.sessionInputs[0]?.cwd).toBe(result.sessionInputs[0]?.cwd);
+      expect(resumed.sessionInputs[0]?.resumeSessionId).toBe(result.result.sessionId);
+      const resumeBridge = vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mock.calls.at(-1)![0];
+      const resumedEnv = typeof resumeBridge.env === "function" ? await resumeBridge.env() : resumeBridge.env;
+      expect(resumedEnv.OPENAI_API_KEY).toBe("fixture-token-1");
+      expect(seam).toHaveBeenCalledOnce();
+      expect(restore).toHaveBeenCalledTimes(2);
+      await expect(fs.readFile(path.join(homes[1]!, "provider", "copyback"), "utf8")).resolves.toBe("fixture refreshed credential");
+      await expect(fs.stat(homes[0]!)).rejects.toMatchObject({ code: "ENOENT" });
+      if (failure === "bridge") {
+        vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mockRejectedValueOnce(new Error("fixture SSH bridge unavailable"));
+        await expect(runExecutor(configForTurn(2), { ...options, runId: "run-3", runtime: { sessionParams: resumed.result.sessionParams } })).rejects.toThrow("fixture SSH bridge unavailable");
+      } else {
+        failTurn = true;
+        await runExecutor(configForTurn(2), { ...options, runId: "run-3", expectedExitCode: 1, runtime: { sessionParams: resumed.result.sessionParams } });
+      }
+      expect(restore).toHaveBeenCalledTimes(3);
+      await expect(fs.readFile(path.join(homes[2]!, "provider", "copyback"), "utf8")).resolves.toBe("fixture refreshed credential");
+      await expect(fs.stat(homes[0]!)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(stopControl.mock.invocationCallOrder[2]).toBeLessThan(restore.mock.invocationCallOrder[2]!);
+      expect(restore.mock.invocationCallOrder[2]).toBeLessThan(dispose.mock.invocationCallOrder[0]!);
+      expect(dispose).toHaveBeenCalledOnce();
+      expect(stopControl).toHaveBeenCalledTimes(3);
+      expect(stopProcess).toHaveBeenCalledTimes(failure === "bridge" ? 2 : 3);
+      expect(stagedRuntimes.size).toBe(0);
+      failTurn = true;
+      const changed = configForTurn(0);
+      if (failure === "turn") changed.managedAiConnection.sessionIdentity = "different-agent-account";
+      else changed.env.USER_OPTION = "changed";
+      const reset = await runExecutor(changed, { ...options, runId: "run-4", expectedExitCode: 1,
+        runtime: { sessionParams: resumed.result.sessionParams } });
+      if (inPlace) expect(reset.sessionInputs[0]?.cwd).toBe(remoteCwd);
+      else expect(reset.sessionInputs[0]?.cwd).not.toBe(result.sessionInputs[0]?.cwd);
+      expect(reset.sessionInputs[0]?.resumeSessionId).not.toBe(result.result.sessionId);
+      expect(seam).toHaveBeenCalledTimes(2);
+      expect(restore).toHaveBeenCalledTimes(4);
+      expect(dispose).toHaveBeenCalledTimes(2);
+      expect(stagedRuntimes.size).toBe(0);
+      if (inPlace && failure === "turn" && ["codex", "gemini"].includes(agent)) {
+        const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(canonical)
+          : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, entry]) => [key, canonical(entry)])) : value;
+        const legacyHash = (value: unknown) => createHash("sha256").update(JSON.stringify(canonical(value))).digest("hex").slice(0, 16);
+        const { commandNotes: _notes, ...legacySkills } = result.result.sessionParams!.skills as Record<string, unknown>;
+        const legacyFingerprint = buildSessionFingerprint({ acpxAgent: agent, agentCommand: "fixture-acp-client", cwd: remoteCwd,
+          mode: "persistent", permissionMode: "approve-all", nonInteractivePermissions: "deny", requestedModel: "", requestedThinkingEffort: "", fastMode: false,
+          remoteExecutionIdentity: result.result.sessionParams!.remoteExecution as Record<string, unknown>,
+          additionalSourcesIdentity: [] as unknown as Record<string, unknown>, skillsIdentity: legacySkills, skillPromptInstructions: "",
+          paperclipClaudeSettings: null, mcpServers: [], secretManifestHash: legacyHash([]),
+          adapterEnvHash: legacyHash(managedAiSessionFingerprintConfig({ env: config.env, managedAiConnection: config.managedAiConnection }, config.env.HOME)) });
+        expect(legacyFingerprint).not.toBe(result.result.sessionParams!.configFingerprint);
+        const stored = sessionCodec.serialize({ ...result.result.sessionParams, configFingerprint: legacyFingerprint,
+          sessionKey: buildSessionKey({ companyId: "company-1", agentId: "agent-1", taskKey: "default" }, legacyFingerprint) });
+        failTurn = false;
+        const upgraded = await runExecutor(configForTurn(1), { ...options, runId: "run-upgrade",
+          runtime: { sessionParams: sessionCodec.deserialize(JSON.parse(JSON.stringify(stored))) } });
+        expect(upgraded.sessionInputs[0]?.resumeSessionId).toBeUndefined();
+        expect(upgraded.result.resultJson?.sessionReset).toMatchObject({ code: "acpx_session_identity_changed" });
+        await expect(fs.readFile(remoteMount, "utf8")).resolves.toBe("This path is not a directory on the controller.");
+      }
+    } finally {
+      vi.mocked(prepareAdapterExecutionTargetRuntime).mockReset().mockImplementation(actual.prepareAdapterExecutionTargetRuntime);
+      vi.mocked(startAdapterExecutionTargetPaperclipBridge).mockReset().mockImplementation(actual.startAdapterExecutionTargetPaperclipBridge);
+      vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mockReset().mockImplementation(actual.startAdapterExecutionTargetProcessSessionBridge);
+    }
+  });
 
   it("test_remote_seam_receives_adapter_agnostic_context", async () => {
     const { stateDir, localCwd, remoteCwd, executionTarget } = await setupRemoteSandbox();
@@ -6620,7 +7070,7 @@ describe("ACPX engine per-step startup timing (run.startup.step events)", () => 
     const root = await makeTempRoot();
     const warmHandles = new Map();
     const events: Array<{ eventType: string; payload?: Record<string, unknown> }> = [];
-    let runtimeOptions: AcpRuntimeOptions;
+    let runtimeOptions: AcpRuntimeOptions & AcpxAgentSpawnHooks;
     const runtime = buildRuntime(undefined, () => {
       // Exercise the real engine spawn observer, including a second launch in
       // the same ensure call. A session ID cannot hide either startup cost.
@@ -8045,12 +8495,13 @@ describe("ACPX engine sandbox bridge run-disposition seam (fail-closed)", () => 
     runtime: unknown,
     sandbox: Awaited<ReturnType<typeof setupRemoteSandbox>>,
     deps: Partial<AcpxEngineExecutorOptions> = {},
+    processSessionBridge: Record<string, unknown> = {},
   ) {
     vi.mocked(startAdapterExecutionTargetPaperclipBridge).mockImplementationOnce(
       async () => handle as never,
     );
     vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mockImplementationOnce(
-      async () => ({ agentCommand: null, stop: async () => {} }) as never,
+      async () => ({ agentCommand: null, stop: async () => {}, ...processSessionBridge }) as never,
     );
     const execute = createAcpxEngineExecutor({
       createRuntime: () => runtime as never,
@@ -8171,6 +8622,73 @@ describe("ACPX engine sandbox bridge run-disposition seam (fail-closed)", () => 
     expect(result.resultJson).toMatchObject({ status: "failed" });
   });
 
+  it("tags a mid-stream transport-stall terminal with errorFamily transient_upstream", async () => {
+    const sandbox = await setupRemoteSandbox();
+    const fake = createFakeBridgeHandle();
+    // The turn ends with a failed terminal whose error is the observed
+    // transport stall — the class the bounded transient-retry ladder exists for.
+    const runtime = {
+      ensureSession: async () => ({
+        backendSessionId: "backend-session",
+        agentSessionId: "agent-session",
+        runtimeSessionName: "runtime-session",
+      }),
+      startTurn: () => ({
+        events: (async function* () {
+          yield { type: "done", stopReason: "end_turn" };
+        })(),
+        result: Promise.resolve({
+          status: "failed" as const,
+          error: { message: "Response stalled mid-stream", retryable: true },
+        }),
+        cancel: async () => {},
+      }),
+      setConfigOption: async () => {},
+      close: async () => {},
+    };
+
+    const result = await runRemote(fake.handle, runtime, sandbox);
+
+    expect(result.errorCode).toBe("acpx_turn_failed");
+    // The engine emits the family both at the top level (which the server
+    // merges into resultJson) and inside resultJson, so the heartbeat
+    // classifier reads it and arms the bounded retry ladder.
+    expect(result.errorFamily).toBe("transient_upstream");
+    expect(result.resultJson?.errorFamily).toBe("transient_upstream");
+  });
+
+  it("leaves a capacity/session-cap terminal unclassified so it keeps its own quota path", async () => {
+    const sandbox = await setupRemoteSandbox();
+    const fake = createFakeBridgeHandle();
+    // A hard session cap shares the acpx_turn_failed code but must NOT become
+    // transient_upstream — it belongs on the provider_quota wait path (#10344).
+    const runtime = {
+      ensureSession: async () => ({
+        backendSessionId: "backend-session",
+        agentSessionId: "agent-session",
+        runtimeSessionName: "runtime-session",
+      }),
+      startTurn: () => ({
+        events: (async function* () {
+          yield { type: "done", stopReason: "end_turn" };
+        })(),
+        result: Promise.resolve({
+          status: "failed" as const,
+          error: { message: "You've hit your session limit · resets 11pm" },
+        }),
+        cancel: async () => {},
+      }),
+      setConfigOption: async () => {},
+      close: async () => {},
+    };
+
+    const result = await runRemote(fake.handle, runtime, sandbox);
+
+    expect(result.errorCode).toBe("acpx_turn_failed");
+    expect(result.errorFamily ?? null).toBeNull();
+    expect(result.resultJson?.errorFamily ?? null).toBeNull();
+  });
+
   it("releases the runtime locally and places no remote close call once the duplex channel is lost", async () => {
     const sandbox = await setupRemoteSandbox();
     const fake = createFakeBridgeHandle();
@@ -8263,6 +8781,36 @@ describe("ACPX engine sandbox bridge run-disposition seam (fail-closed)", () => 
     // Distinct from a session-identity failure and from the deadline code.
     expect(result.errorCode).not.toBe("acpx_session_init_failed");
     expect(result.errorCode).not.toBe("acpx_handshake_timeout");
+  }, 10000);
+
+  it("reports how the agent process session ended when the process exits during the handshake", async () => {
+    const sandbox = await setupRemoteSandbox();
+    const fake = createFakeBridgeHandle();
+    const runtime = {
+      ensureSession: async () => {
+        throw new Error("agent process exited during initialize");
+      },
+      startTurn: () => {
+        throw new Error("startTurn must not run after a failed handshake");
+      },
+      setConfigOption: async () => {},
+      close: async () => {},
+    };
+
+    const result = await runRemote(fake.handle, runtime, sandbox, {}, {
+      readTerminalEvidence: () => ({
+        source: "remote_event", outcome: "exit", exitCode: 137, signal: "SIGKILL",
+      }),
+    });
+
+    expect(result.exitCode).not.toBe(0);
+    expect(result.resultJson).toMatchObject({
+      phase: "ensure_session",
+      acpProcessTerminalSource: "remote_event",
+      acpProcessTerminalOutcome: "exit",
+      acpProcessTerminalExitCode: 137,
+      acpProcessTerminalSignal: "SIGKILL",
+    });
   }, 10000);
 
   it("aborts an in-flight turn and fails the run when the duplex channel latches a loss mid-turn", async () => {
@@ -8984,4 +9532,100 @@ describe("ACPX startup handshake guard and late-completion fence", () => {
       vi.useRealTimers();
     }
   }, 10000);
+});
+
+describe("classifyAcpxTurnFailureErrorFamily", () => {
+  it("tags the observed mid-stream transport stall as transient_upstream", () => {
+    expect(
+      classifyAcpxTurnFailureErrorFamily({ message: "Response stalled mid-stream" }),
+    ).toBe("transient_upstream");
+  });
+
+  it("tags idle-timeout / connection-reset transport stalls as transient_upstream", () => {
+    for (const message of [
+      "Stream idle timeout - partial response received",
+      "The response stream stalled before completion",
+      "connection reset by peer",
+      "socket hang up",
+      "HTTP/2 bridge session stalled: no PING ack within the stall bound.",
+    ]) {
+      expect(classifyAcpxTurnFailureErrorFamily({ message })).toBe("transient_upstream");
+    }
+  });
+
+  it("tags a connection closed mid-response as transient_upstream (bare and API-error-prefixed forms)", () => {
+    for (const message of [
+      "Connection closed mid-response. The response above may be incomplete.",
+      "API Error: Connection closed mid-response. The response above may be incomplete.",
+      "Internal error: API Error: Connection closed mid-response. The response above may be incomplete.",
+      "ACP agent disconnected during request (connection_close, exit=null, signal=null)",
+    ]) {
+      expect(classifyAcpxTurnFailureErrorFamily({ message })).toBe("transient_upstream");
+    }
+  });
+
+  it("leaves pre-stream connect failures and auth/context failures unset", () => {
+    // ConnectionRefused / ENOTFOUND fail before any stream exists; they are a
+    // different subclass (#6731) and stay out of the mid-stream signature.
+    for (const message of [
+      "Internal error: API Error: Unable to connect to API (ConnectionRefused)",
+      "Internal error: API Error: Unable to connect to API (ENOTFOUND)",
+      "Prompt is too long",
+      "API Error: 401 authentication_error: invalid x-api-key",
+    ]) {
+      expect(classifyAcpxTurnFailureErrorFamily({ message })).toBeNull();
+    }
+  });
+
+  it("also matches a transport-stall signal carried on the runtime error code, not the message", () => {
+    expect(
+      classifyAcpxTurnFailureErrorFamily({
+        message: "turn failed",
+        detailCode: "TRANSPORT_STALL",
+      }),
+    ).toBe("transient_upstream");
+  });
+
+  it("does NOT tag a capacity / session-cap failure — it stays on its own (provider_quota) path", () => {
+    for (const message of [
+      "You've hit your session limit · resets 11pm",
+      "You've hit your usage limit for this model.",
+      "The model is at capacity for this model",
+      "weekly limit reached",
+    ]) {
+      expect(classifyAcpxTurnFailureErrorFamily({ message })).toBeNull();
+    }
+  });
+
+  it("keeps the capacity guard winning even when a cap message also mentions a stall word", () => {
+    // The two subclasses must never be lumped: a cap message is vetoed first,
+    // regardless of any stall-ish wording it happens to carry.
+    expect(
+      classifyAcpxTurnFailureErrorFamily({
+        message: "You've hit your session limit; the stream stalled. resets 11pm",
+      }),
+    ).toBeNull();
+  });
+
+  it("reads typed AIR terminalSessionFailure title/details when the turn error message is generic", () => {
+    expect(
+      classifyAcpxTurnFailureErrorFamily(
+        { message: "ACP agent reported a terminal connection failure.", code: "RUNTIME" },
+        { category: "connection", details: "Response stalled mid-stream" },
+      ),
+    ).toBe("transient_upstream");
+    expect(
+      classifyAcpxTurnFailureErrorFamily(
+        { message: "ACP agent reported a terminal connection failure.", code: "RUNTIME" },
+        { category: "connection", title: "Session limit reached", details: "Response stalled mid-stream" },
+      ),
+    ).toBeNull();
+  });
+
+  it("returns null for an unrelated failure and for an empty error", () => {
+    expect(
+      classifyAcpxTurnFailureErrorFamily({ message: "tool call raised a TypeError" }),
+    ).toBeNull();
+    expect(classifyAcpxTurnFailureErrorFamily({ message: "" })).toBeNull();
+  });
 });

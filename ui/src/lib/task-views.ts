@@ -21,6 +21,8 @@ export const TASK_VIEW_KEYS = [
   "blocked",
   "recent",
   "everything",
+  "archived",
+  "needs_attention",
   "all",
   "active",
   "backlog",
@@ -40,6 +42,7 @@ export interface TaskView {
   statuses?: string[];
   /** One-line description shown in the Views menu. */
   hint: string;
+  coordinatorOnly?: boolean;
 }
 
 export interface TaskViewGroup {
@@ -56,13 +59,15 @@ export const TASK_VIEW_GROUPS: TaskViewGroup[] = [
       { key: "blocked", label: "Blocked", surface: "inbox", inboxTab: "blocked", hint: "Blocked tasks, grouped by blocker" },
       { key: "recent", label: "Recent", surface: "inbox", inboxTab: "recent", hint: "Everything you touched lately" },
       { key: "everything", label: "Everything", surface: "inbox", inboxTab: "all", hint: "Tasks, approvals, failed runs and join requests" },
+      { key: "archived", label: "Archived", surface: "issues", statuses: [], hint: "Tasks archived for you" },
     ],
   },
   {
     label: "Organization",
     views: [
+      { key: "needs_attention", label: "Needs attention", surface: "issues", statuses: [], hint: "Tasks with pending decisions", coordinatorOnly: true },
       { key: "all", label: "All tasks", surface: "issues", statuses: [], hint: "Every task in the organization" },
-      { key: "active", label: "Active", surface: "issues", statuses: ["todo", "in_progress", "in_review", "blocked"], hint: "Open tasks, running or not" },
+      { key: "active", label: "Active", surface: "issues", statuses: ["todo", "in_progress", "monitoring", "in_review", "blocked"], hint: "Open tasks, running or not" },
       { key: "backlog", label: "Backlog", surface: "issues", statuses: ["backlog"], hint: "Not started yet" },
       { key: "done", label: "Done", surface: "issues", statuses: ["done", "cancelled"], hint: "Completed and cancelled" },
     ],
@@ -73,7 +78,7 @@ const VIEWS_BY_KEY = new Map<TaskViewKey, TaskView>(
   TASK_VIEW_GROUPS.flatMap((group) => group.views.map((view) => [view.key, view] as const)),
 );
 
-export const DEFAULT_TASK_VIEW: TaskViewKey = "mine";
+export const DEFAULT_TASK_VIEW: TaskViewKey = "all";
 export const TASK_VIEW_PARAM = "view";
 export const TASK_LAST_VIEW_KEY = "paperclip:tasks:last-view";
 
@@ -150,4 +155,34 @@ export function resolveInitialTaskView(
   // opens All tasks rather than silently dropping the filter.
   if (hasOrganizationScopedParam && (!explicit || taskView(explicit).surface === "inbox")) return "all";
   return explicit ?? lastUsed;
+}
+
+/**
+ * Extracts the raw company prefix segment from a pathname + search when the URL
+ * targets the Mine inbox surface (`/inbox`, `/inbox/mine`, explicit `?view=mine`
+ * or `?view=inbox`, or bare `/issues`/`/tasks` without an explicit non-Mine
+ * view or organization-scoped query parameter).
+ */
+export function extractLikelyMineCompanyPrefix(pathname: string, search: string): string | null {
+  const parts = pathname.split("/").filter(Boolean);
+  if (parts.length < 2) return null;
+  const prefix = parts[0]!;
+  const second = parts[1];
+  if (second === "inbox") {
+    return parts.length === 2 || (parts.length === 3 && parts[2] === "mine") ? prefix : null;
+  }
+  if (parts.length === 2 && (second === "issues" || second === "tasks")) {
+    const params = new URLSearchParams(search);
+    const view = params.get(TASK_VIEW_PARAM);
+    if (view === "mine" || view === "inbox") return prefix;
+    if (view !== null) return null;
+    return ORGANIZATION_SCOPED_PARAMS.some((param) => (params.get(param) ?? "").length > 0)
+      ? null
+      : prefix;
+  }
+  return null;
+}
+
+export function isLikelyMineRoute(pathname: string, search: string): boolean {
+  return extractLikelyMineCompanyPrefix(pathname, search) !== null;
 }

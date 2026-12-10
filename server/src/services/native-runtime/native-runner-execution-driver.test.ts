@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
-import { prepareNativeRemoteRunner, createNativeRunnerExecutionDriver } from "./native-runner-execution-driver.js";
+import pino from "pino";
+import { environmentRunnerIngressErrorData, JsonRpcCallError, PluginEnvironmentRunnerIngressError } from "@paperclipai/plugin-sdk";
+import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver } from "./native-runner-execution-driver.js";
 
 const transport = vi.hoisted(() => ({
   register: vi.fn(),
@@ -38,6 +40,24 @@ beforeEach(() => {
 });
 
 describe("shared Runner execution driver", () => {
+  it.each(["ingress", "preparation", "unknown"])("limits ingress evidence and public error serialization at %s", async phase => {
+    const failure = { phase: "private_preview", httpStatus: 502 } as const;
+    const raw = new JsonRpcCallError({ code: -32000, message: "fixture-private-provider-response",
+      data: phase === "unknown" ? undefined : environmentRunnerIngressErrorData(new PluginEnvironmentRunnerIngressError(failure)) });
+    const acquire = vi.fn(async () => { throw raw; });
+    const driver = createNativeRunnerExecutionDriver({ binding, runnerIngressAuthorized: true,
+      target: { ...sandbox(), getRunnerIngressEndpoint: acquire } as AdapterExecutionTarget,
+      prepareRemote: async () => { if (phase === "preparation") throw raw; },
+    });
+    const error = await driver.controlPlaneRegistration!(authority).catch(error => error);
+    if (phase === "ingress") {
+      expect(error).toBeInstanceOf(NativeRunnerIngressAcquisitionError);
+      expect(error.failure).toEqual(failure);
+      expect(JSON.stringify(pino.stdSerializers.err(error))).not.toContain("fixture-private");
+    } else expect(error).toBe(raw);
+    expect(transport.connect).not.toHaveBeenCalled();
+    expect(transport.register).not.toHaveBeenCalled();
+  });
   it("installs both staged checkpoint writers under the business lease without acquiring endpoints", async () => {
     const prepare = vi.fn();
     const persistence = { db: {} as never, bootId: "boot-c", authorityRunId: "run-c" };
@@ -163,6 +183,26 @@ describe("shared Runner execution driver", () => {
     expect(transport.connect.mock.results[0].value.close).toHaveBeenCalledOnce();
   });
 
+  it("quiesces its ingress when the Runner's exit is committed, before release closes it", async () => {
+    const quiesce = vi.fn();
+    const close = vi.fn(async () => {});
+    transport.connect.mockReturnValue({ ready: Promise.resolve(), quiesce, close });
+    const driver = createNativeRunnerExecutionDriver({
+      target: { ...sandbox(), getRunnerIngressEndpoint: async () => endpoint() } as AdapterExecutionTarget,
+      binding, runnerIngressAuthorized: true, prepareRemote: async () => {}, processStarted: Promise.resolve(),
+    });
+    const connection = await driver.controlPlaneRegistration!(authority);
+    connection.quiesce!();
+    expect(quiesce).not.toHaveBeenCalled();
+    await connection.activate!();
+    await connection.ready!();
+    connection.quiesce!();
+    expect(quiesce).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+    await connection.release();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
   it("does not fall back to outbound WSS when sandbox ingress is unauthorized", async () => {
     const prepare = vi.fn();
     const acquire = vi.fn();
@@ -214,6 +254,25 @@ describe("shared Runner execution driver", () => {
     });
     const connection = await driver.controlPlaneRegistration!(authority);
     await expect(connection.ready!()).rejects.toThrow("process_identity_invalid");
+  });
+
+  it("waits for remote process dispatch before marking direct outbound registration ready", async () => {
+    let started!: () => void;
+    const processStarted = new Promise<void>(resolve => { started = resolve; });
+    const driver = createNativeRunnerExecutionDriver({
+      target: sandbox(false), binding, runnerPublicUrl: "wss://core.example",
+      prepareRemote: async () => {}, processStarted,
+    });
+    const connection = await driver.controlPlaneRegistration!(authority);
+    expect(connection.connection?.mode).toBe("connect");
+    expect(connection.ready).toBeTypeOf("function");
+    let readyResolved = false;
+    const readyPromise = connection.ready!().then(() => { readyResolved = true; });
+    await Promise.resolve();
+    expect(readyResolved).toBe(false);
+    started();
+    await readyPromise;
+    expect(readyResolved).toBe(true);
   });
 });
 

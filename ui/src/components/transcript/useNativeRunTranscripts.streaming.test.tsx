@@ -288,3 +288,15 @@ it("does not skip compact conversation rows committed during an older catch-up",
   await act(async () => vi.advanceTimersByTimeAsync(90_000));
   expect(conversationEvents).toHaveBeenCalledTimes(settledReads);
 });
+
+it("does not refetch already-hydrated terminal runs when the live stream reconnects", async () => {
+  events.mockResolvedValue([]);
+  await render("company-1", true, true);
+  await negotiate();
+  const olderCallsBeforeReconnect = events.mock.calls.filter(([id]) => id === "older").length;
+  expect(olderCallsBeforeReconnect).toBe(1);
+  await act(async () => store.close());
+  await negotiate();
+  const olderCallsAfterReconnect = events.mock.calls.filter(([id]) => id === "older").length;
+  expect(olderCallsAfterReconnect).toBe(1);
+});

@@ -10,18 +10,34 @@ import {
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { ArtifactEmptyGraphic } from "@/components/artifacts/v1/ArtifactEmptyGraphic";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
+import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { ArtifactCard } from "../components/artifacts/ArtifactCard";
 import { ArtifactGroupCard } from "../components/artifacts/ArtifactGroupCard";
 import { useSearchParams, Link } from "@/lib/router";
-import { ArtifactsToolbar, ARTIFACT_KIND_FILTERS } from "@/components/artifacts/ArtifactsToolbar";
+import { ArtifactLayoutToggle, ArtifactsToolbar, ARTIFACT_KIND_FILTERS, type ArtifactsLayout } from "@/components/artifacts/ArtifactsToolbar";
+import { useArtifactPreview } from "@/components/artifacts/ArtifactPreview";
+import { ArtifactsListView } from "@/components/artifacts/ArtifactsListView";
 import { ArtifactSingleTile, ArtifactStackTile, ArtifactTileGrid, ArtifactsV1Filters, artifactsV1View, subjectFromCompanyArtifact, type ArtifactsV1View } from "@/components/artifacts/v1";
 import { useArtifactsV1Enabled } from "@/hooks/useArtifactsV1Enabled";
 export { ARTIFACT_KIND_FILTERS, ARTIFACT_GROUP_OPTIONS, artifactGroupByLabel } from "@/components/artifacts/ArtifactsToolbar";
 
 const ARTIFACTS_PAGE_SIZE = 30;
 const SEARCH_DEBOUNCE_MS = 250;
+
+const LAYOUT_STORAGE_KEY = "paperclip.artifacts.layout";
+const LAYOUTS = new Set<ArtifactsLayout>(["grid", "compact", "list"]);
+
+function readStoredLayout(): ArtifactsLayout {
+  try {
+    const stored = window.localStorage.getItem(LAYOUT_STORAGE_KEY);
+    return stored && LAYOUTS.has(stored as ArtifactsLayout) ? (stored as ArtifactsLayout) : "grid";
+  } catch {
+    return "grid";
+  }
+}
 
 const KIND_VALUES = new Set(ARTIFACT_KIND_FILTERS.map((filter) => filter.value));
 
@@ -46,7 +62,17 @@ export function Artifacts() {
   const urlGroupBy = parseGroupBy(searchParams.get("groupBy"));
   // Artifacts V1 has one row of views: a kind is always a flat view, so a kind in the URL
   // overrides a grouping there — the view row then says what the page shows.
-  const groupBy: ArtifactGroupBy = v1 && kind !== "all" ? "none" : urlGroupBy;
+  const groupBy: ArtifactGroupBy = !v1 ? urlGroupBy : kind !== "all" || urlGroupBy === "none" ? "none" : "task";
+  const [layout, setLayout] = useState<ArtifactsLayout>(readStoredLayout);
+  const selectLayout = useCallback((next: ArtifactsLayout) => {
+    setLayout(next);
+    try {
+      window.localStorage.setItem(LAYOUT_STORAGE_KEY, next);
+    } catch {
+      return;
+    }
+  }, []);
+  const preview = useArtifactPreview();
   const groupIssueId = searchParams.get("groupIssueId") ?? undefined;
 
   const [draftQuery, setDraftQuery] = useState(query);
@@ -167,15 +193,7 @@ export function Artifacts() {
     [buildTo, groupBy],
   );
 
-  const {
-    data,
-    isLoading,
-    isFetching,
-    isFetchingNextPage,
-    hasNextPage,
-    fetchNextPage,
-    error,
-  } = useInfiniteQuery({
+  const artifactsQuery = useInfiniteQuery({
     queryKey: queryKeys.artifacts.list(selectedCompanyId!, kind, query, groupBy, groupIssueId),
     queryFn: ({ pageParam }) =>
       artifactsApi.list(selectedCompanyId!, {
@@ -190,6 +208,14 @@ export function Artifacts() {
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
   });
+  const {
+    data,
+    isFetching,
+    isFetchingNextPage,
+    hasNextPage,
+    fetchNextPage,
+  } = artifactsQuery;
+  const artifactsView = useQueryView(artifactsQuery);
 
   useEffect(() => {
     const target = loadMoreRef.current;
@@ -231,6 +257,7 @@ export function Artifacts() {
 
   const showGroupCards = viewingStackList;
   const items = showGroupCards ? groups : artifacts;
+  const singleArtifacts = showGroupCards ? groups.flatMap((group) => (group.count === 1 && group.previewArtifacts[0] ? [group.previewArtifacts[0]] : [])) : artifacts;
 
   const emptyMessage = showGroupCards
     ? searching
@@ -241,7 +268,7 @@ export function Artifacts() {
       : viewingSelectedStack
         ? "No artifacts in this stack match the current filters."
         : kind === "all"
-          ? "No artifacts yet. Outputs attached to issues will appear here."
+          ? "No artifacts yet. Outputs attached to tasks will appear here."
           : "No artifacts of this type yet.";
 
   return (
@@ -254,6 +281,7 @@ export function Artifacts() {
         kind={kind}
         onKindChange={selectKind}
         filters={v1 ? <ArtifactsV1Filters view={artifactsV1View(groupBy, kind)} onViewChange={selectV1View} /> : undefined}
+        viewControls={v1 ? <ArtifactLayoutToggle layout={layout} onLayoutChange={selectLayout} /> : undefined}
       />
 
       {viewingSelectedStack ? (
@@ -275,39 +303,52 @@ export function Artifacts() {
         </div>
       ) : null}
 
-      {error && <p className="text-sm text-destructive">{error.message}</p>}
-
-      {isLoading ? (
+      {/* Loaded artifacts stay on screen through a failed refetch; an outage
+          before the first load shows the skeleton, a real failure shows copy. */}
+      {artifactsView.kind === "loading" || artifactsView.kind === "reconnecting" ? (
         <PageSkeleton variant="list" />
+      ) : artifactsView.kind === "error" ? (
+        <QueryErrorState
+          error={artifactsView.error}
+          action="load artifacts"
+          onRetry={artifactsView.retry}
+          retrying={artifactsView.isFetching}
+        />
       ) : items.length === 0 ? (
-        <EmptyState icon={showGroupCards ? Layers : Package} message={emptyMessage} />
+        <EmptyState icon={showGroupCards ? Layers : Package} message={emptyMessage}
+          graphic={<ArtifactEmptyGraphic stack={showGroupCards} kind={kind === "all" ? "file" : kind === "text" ? "code" : kind} />} />
       ) : v1 ? (
         <>
           {/* Artifacts V1 (doc/plans/2026-10-22-artifacts-mvp-v1.md): a task with several artifacts is a stack
               whose newest artifact is the first page; a task with one, and every flat view, is a single tile. */}
-          <ArtifactTileGrid>
-            {showGroupCards
-              ? groups.map((group) => {
-                  const preview = group.previewArtifacts[0];
-                  if (group.count > 1 || !preview) {
-                    return (
-                      <ArtifactStackTile
-                        key={group.id}
-                        identifier={group.issue.identifier}
-                        title={group.title}
-                        count={group.count}
-                        updatedAt={group.updatedAt}
-                        front={preview ? subjectFromCompanyArtifact(preview) : { kind: "file", title: group.title, updatedAt: group.updatedAt, taskIdentifier: group.issue.identifier }}
-                        to={stackTo(group.issue.id)}
-                      />
-                    );
-                  }
-                  return <ArtifactSingleTile key={group.id} subject={subjectFromCompanyArtifact(preview)} to={preview.href} />;
-                })
-              : artifacts.map((artifact) => (
-                  <ArtifactSingleTile key={`${artifact.source}:${artifact.id}`} subject={subjectFromCompanyArtifact(artifact)} to={artifact.href} />
-                ))}
-          </ArtifactTileGrid>
+          {layout === "list" ? (
+            <ArtifactsListView companyId={selectedCompanyId} groups={showGroupCards ? groups : null} artifacts={artifacts} kind={kind} query={query} openTarget={preview.openTarget} />
+          ) : (
+            <ArtifactTileGrid layout={layout}>
+              {showGroupCards
+                ? groups.map((group) => {
+                    const first = group.previewArtifacts[0];
+                    if (group.count > 1 || !first) {
+                      return (
+                        <ArtifactStackTile
+                          key={group.id}
+                          identifier={group.issue.identifier}
+                          title={group.title}
+                          count={group.count}
+                          updatedAt={group.updatedAt}
+                          front={first ? subjectFromCompanyArtifact(first) : { kind: "file", title: group.title, updatedAt: group.updatedAt, taskIdentifier: group.issue.identifier }}
+                          to={stackTo(group.issue.id)}
+                        />
+                      );
+                    }
+                    return <ArtifactSingleTile key={group.id} subject={subjectFromCompanyArtifact(first)} {...preview.openTarget(first, singleArtifacts)} />;
+                  })
+                : artifacts.map((artifact) => (
+                    <ArtifactSingleTile key={`${artifact.source}:${artifact.id}`} subject={subjectFromCompanyArtifact(artifact)} {...preview.openTarget(artifact, artifacts)} />
+                  ))}
+            </ArtifactTileGrid>
+          )}
+          {preview.modal}
           <div ref={loadMoreRef} className="flex min-h-10 items-center justify-center pb-2 text-xs text-muted-foreground">
             {isFetchingNextPage ? "Loading more artifacts..." : hasNextPage ? null : isFetching ? "Updating artifacts..." : null}
           </div>

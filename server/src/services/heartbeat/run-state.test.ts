@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { createDatabaseResponseCapture, installDatabaseResponseCapture } from "@paperclipai/db/response-capture";
+import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "../../__tests__/helpers/full-database-response-capture.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -18,15 +18,19 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "../../__tests__/helpers/embedded-postgres.js";
 import * as legacy from "../heartbeat.js";
+import { buildHostServices } from "../plugin-host-services.js";
 import * as extracted from "./run-state.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { decideQueuedCommentQueueSteering } from "../issue-queued-comment-queue.js";
+import { latestFailedRunsByAgent } from "@paperclipai/shared";
+import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_HELD_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE } from "../../storage/storage-unavailable.js";
 
 // SQL_ASCII needs a separate database cluster. Inspect its selected SQL here;
 // the PostgreSQL tests below exercise the session queries and transactions.
 function readingDatabase(serverEncoding: string, ...results: unknown[][]) {
   const scopes: unknown[][] = [];
   const columns: Record<string, unknown>[] = [];
+  const offsets: number[] = [];
   const execute = vi.fn(async () => [{ server_encoding: serverEncoding }]);
   const select = vi.fn((projection: Record<string, unknown> = {}) => {
     columns.push(projection);
@@ -40,11 +44,15 @@ function readingDatabase(serverEncoding: string, ...results: unknown[][]) {
       },
       orderBy: () => query,
       limit: () => query,
+      offset: (value: number) => {
+        offsets.push(value);
+        return query;
+      },
       then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
     };
     return query;
   });
-  return { db: { execute, select } as unknown as Db, execute, select, columns, scopes };
+  return { db: { execute, select } as unknown as Db, execute, select, columns, scopes, offsets };
 }
 
 describe("heartbeat run state module", () => {
@@ -75,6 +83,19 @@ describe("heartbeat run state module", () => {
     expect(second.scopes[0]).toEqual(["company-two", "agent-two", "claude_local", "task-two"]);
   });
 
+  it("passes offset through to the run list query only when one is set", async () => {
+    const paged = readingDatabase("UTF8", [{ id: "run-3" }]);
+    const pagedState = extracted.createHeartbeatRunState(paged.db);
+    const page = await pagedState.listRuns("company-one", undefined, 2, { offset: 2 });
+    expect(page.map((row) => row.id)).toEqual(["run-3"]);
+    expect(paged.offsets).toEqual([2]);
+
+    const unpaged = readingDatabase("UTF8", [{ id: "run-1" }]);
+    const unpagedState = extracted.createHeartbeatRunState(unpaged.db);
+    await unpagedState.listRuns("company-one");
+    expect(unpaged.offsets).toEqual([]);
+  });
+
   it("keeps encoding caches local to each factory and preserves full-result reads", async () => {
     const ascii = readingDatabase("SQL_ASCII");
     const utf8 = readingDatabase("UTF8");
@@ -88,6 +109,8 @@ describe("heartbeat run state module", () => {
     expect(projectedSql(utf8.columns[0].resultJson)).toContain("pg_column_size");
     await asciiState.getRun("evidence", { includeExecutionEvidence: true });
     expect(projectedSql(ascii.columns[2].resultJson)).toContain("startupPreparationSettledAt");
+    // A pending reassignment Stop is read through this projection on SQL_ASCII.
+    expect(projectedSql(ascii.columns[2].resultJson)).toContain("reassignmentStopRequested");
     await asciiState.getRunWorkspaceSettlement("settlement");
     expect(projectedSql(ascii.columns[3].error)).toBe("NULL");
     expect(ascii.execute).toHaveBeenCalledTimes(1);
@@ -186,13 +209,13 @@ describePostgres("heartbeat run state database wiring", () => {
       stdoutExcerpt: payload, stderrExcerpt: payload,
     }).returning();
     const observed = createDb(database.connectionString), events: Array<Record<string, unknown>> = [], now = Date.now();
-    const capture = createDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
+    const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
     installDatabaseResponseCapture(observed, { heartbeatRuns }, capture);
     try {
       const state = extracted.createHeartbeatRunState(observed);
       const read = await state.getRunExecutionWait(companyId, run.id);
       capture.flush();
-      const summary = events.find(event => event.event === "paperclip.db_response_capture.summary.v1")!;
+      const summary = events.find(event => event.event === "paperclip.test_db_response_capture.summary.v1")!;
       expect(summary.completedQueries).toBe(2);
       expect(summary.responseValueBytes).toBeLessThan(4096);
       expect(read).toMatchObject({ id: run.id, companyId, agentId: agent.id, status: "cancelled", contextSnapshot: context,
@@ -228,7 +251,7 @@ describePostgres("heartbeat run state database wiring", () => {
       resultJson: { stdout: payload }, stdoutExcerpt: payload, stderrExcerpt: payload,
     }).returning();
     const observed = createDb(database.connectionString), events: Array<Record<string, unknown>> = [], now = Date.now();
-    const capture = createDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
+    const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
     installDatabaseResponseCapture(observed, { heartbeatRuns }, capture);
     try {
       const state = extracted.createHeartbeatRunState(observed);
@@ -236,7 +259,7 @@ describePostgres("heartbeat run state database wiring", () => {
         id: run.id, companyId, scopeKind: "issue", issueId: issue.id, executionWorkspaceId: workspaceId,
       });
       capture.flush();
-      const summary = events.find(event => event.event === "paperclip.db_response_capture.summary.v1")!;
+      const summary = events.find(event => event.event === "paperclip.test_db_response_capture.summary.v1")!;
       expect(summary.completedQueries).toBe(1);
       expect(summary.responseValueBytes).toBeLessThan(1024);
       expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]).toEqual(run);
@@ -260,7 +283,7 @@ describePostgres("heartbeat run state database wiring", () => {
     }).returning();
     const observed = createDb(database.connectionString);
     const events: Array<Record<string, unknown>> = [], now = Date.now();
-    const capture = createDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
+    const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
     installDatabaseResponseCapture(observed, { heartbeatRuns }, capture);
     try {
       const state = extracted.createHeartbeatRunState(observed);
@@ -270,7 +293,7 @@ describePostgres("heartbeat run state database wiring", () => {
         runtimeModeResolvedAt: null, startedAt: run.startedAt, createdAt: run.createdAt,
         contextSnapshot: { issueId: issue.id }, runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } } });
       capture.flush();
-      const summary = events.find(event => event.event === "paperclip.db_response_capture.summary.v1")!;
+      const summary = events.find(event => event.event === "paperclip.test_db_response_capture.summary.v1")!;
       expect(summary.completedQueries).toBe(2);
       expect(summary.responseValueBytes).toBeLessThan(2048);
       expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]).toEqual(run);
@@ -321,7 +344,7 @@ describePostgres("heartbeat run state database wiring", () => {
     await state.getRunWorkspaceSettlement(run.id);
     const events: Array<Record<string, unknown>> = [];
     const now = Date.now();
-    const capture = createDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
+    const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
     installDatabaseResponseCapture(db, { heartbeatRuns }, capture);
     expect(await state.getRunCleanupState(run.id)).toEqual({
       id: run.id, companyId, agentId: agent.id, runtimeMode: run.runtimeMode,
@@ -334,7 +357,7 @@ describePostgres("heartbeat run state database wiring", () => {
       contextSnapshot: { timerClaimWasFirstHeartbeat: true },
     });
     capture.flush();
-    const summary = events.find(event => event.event === "paperclip.db_response_capture.summary.v1")!;
+    const summary = events.find(event => event.event === "paperclip.test_db_response_capture.summary.v1")!;
     expect(summary.completedQueries).toBe(2);
     expect(summary.responseValueBytes).toBeLessThan(2000);
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]).toEqual(run);
@@ -393,6 +416,19 @@ describePostgres("heartbeat run state database wiring", () => {
     expect(await state.listRuns(companyId, agent.id, -10)).toHaveLength(1);
     expect(await state.listRuns(companyId, agent.id, NaN)).toHaveLength(200);
     expect(await state.listRuns(companyId, foreign.agent.id)).toEqual([]);
+  });
+
+  it("lists a previously saved storage retry promise under native recovery truthfully", async () => {
+    const { companyId, agent, state } = await fixture();
+    const [held] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "failed",
+      errorCode: "native_continuation_requires_reconciliation", error: STORAGE_UNAVAILABLE_MESSAGE }).returning();
+    const [waiting] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "failed",
+      errorCode: STORAGE_UNAVAILABLE_CODE, error: STORAGE_UNAVAILABLE_MESSAGE }).returning();
+    for (const summary of [false, true]) {
+      const rows = await state.listRuns(companyId, agent.id, 100, { summary });
+      expect(rows.find(row => row.id === held.id)?.error).toBe(STORAGE_UNAVAILABLE_HELD_MESSAGE);
+      expect(rows.find(row => row.id === waiting.id)?.error).toBe(STORAGE_UNAVAILABLE_MESSAGE);
+    }
   });
 
   it("preserves legacy context text, native issue precedence and summary privacy", async () => {
@@ -467,6 +503,23 @@ describePostgres("heartbeat run state database wiring", () => {
     expect((await state.listRuns(companyId)).map((row) => row.id)).toEqual([run.id]);
   });
 
+  it("pages listRuns with limit and offset in newest-first order", async () => {
+    const { companyId, agent, state } = await fixture();
+    const insertRun = async (createdAt: string) =>
+      (await db.insert(heartbeatRuns).values({
+        companyId, agentId: agent.id, invocationSource: "assignment", status: "succeeded",
+        createdAt: new Date(createdAt),
+      }).returning())[0];
+    const oldest = await insertRun("2026-01-01T00:00:00Z");
+    const middle = await insertRun("2026-01-02T00:00:00Z");
+    const newest = await insertRun("2026-01-03T00:00:00Z");
+
+    expect((await state.listRuns(companyId)).map((row) => row.id)).toEqual([newest.id, middle.id, oldest.id]);
+    expect((await state.listRuns(companyId, undefined, 2)).map((row) => row.id)).toEqual([newest.id, middle.id]);
+    expect((await state.listRuns(companyId, undefined, 2, { offset: 2 })).map((row) => row.id)).toEqual([oldest.id]);
+    expect((await state.listRuns(companyId, undefined, undefined, { offset: 1 })).map((row) => row.id)).toEqual([middle.id, oldest.id]);
+  });
+
   it("subtracts prior cumulative usage while excluding the current run", async () => {
     const { companyId, agent, state } = await fixture();
     await db.insert(heartbeatRuns).values({
@@ -538,5 +591,128 @@ describePostgres("heartbeat run state database wiring", () => {
     expect(await state.clearTaskSessions(companyId, agent.id, { taskKey: issue.id, expectedRunId: run.id })).toBe(0);
     const [retained] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.id, saved!.id));
     expect(retained.sessionDisplayId).toBe("retained");
+  });
+
+  it("matches latestFailedRunsByAgent within the bounded window with single-pass JSONB extraction", async () => {
+    const { companyId, agent: failedAgent, issue, state } = await fixture();
+    const [timedOutAgent, supersededAgent, windowCutoffAgent, tiedAgent, tieSucceededWinsAgent, tieFailedWinsAgent] = await db.insert(agents).values([
+      { companyId, name: "Timed out agent", adapterType: "process" },
+      { companyId, name: "Superseded agent", adapterType: "process" },
+      { companyId, name: "Outside window agent", adapterType: "process" },
+      { companyId, name: "Tied timestamp agent", adapterType: "process" },
+      { companyId, name: "Same-agent tie succeeded wins", adapterType: "process" },
+      { companyId, name: "Same-agent tie failed wins", adapterType: "process" },
+    ]).returning();
+    const largeBlob = randomBytes(96 * 1024).toString("hex");
+    const tiedAt = new Date("2026-06-01T00:00:05Z");
+    const tieSucceededLowId = randomUUID().replace(/^.{8}/, "00000001");
+    const tieSucceededHighId = randomUUID().replace(/^.{8}/, "fffffffe");
+    const tieFailedLowId = randomUUID().replace(/^.{8}/, "00000002");
+    const tieFailedHighId = randomUUID().replace(/^.{8}/, "ffffffff");
+    await db.insert(heartbeatRuns).values([
+      // Outside the 10-run window: should be excluded by both SQL and JS filtering.
+      {
+        companyId, agentId: windowCutoffAgent!.id, status: "failed", createdAt: new Date("2026-06-01T00:00:01Z"),
+        resultJson: { costUsd: 9.99 },
+      },
+      // Superseded failure: newer succeeded run hides the older failed run.
+      {
+        companyId, agentId: supersededAgent!.id, status: "failed", createdAt: new Date("2026-06-01T00:00:02Z"),
+        resultJson: { cost_usd: 1.5, blob: largeBlob },
+        usageJson: { inputTokens: 100, cachedInputTokens: 10, outputTokens: 20, totalTokens: 120 },
+      },
+      {
+        companyId, agentId: supersededAgent!.id, status: "succeeded", createdAt: new Date("2026-06-01T00:00:04Z"),
+        contextSnapshot: { issueId: issue.id, prompt: largeBlob },
+        resultJson: { total_cost_usd: 2.25, blob: largeBlob },
+      },
+      // Active failed run with snake_case cost_usd and TOASTed context/result.
+      {
+        companyId, agentId: failedAgent.id, issueId: issue.id, status: "failed", createdAt: new Date("2026-06-01T00:00:03Z"),
+        contextSnapshot: { issueId: issue.id, prompt: largeBlob },
+        usageJson: { inputTokens: 250, cachedInputTokens: 50, outputTokens: 75, totalTokens: 325 },
+        resultJson: { summary: "Failed cleanly", cost_usd: 0.42, blob: largeBlob },
+      },
+      // Active timed_out run with non-object usageJson/resultJson.
+      {
+        companyId, agentId: timedOutAgent!.id, status: "timed_out", createdAt: tiedAt,
+        usageJson: ["legacy-array"] as never,
+        resultJson: ["legacy-array"] as never,
+      },
+      // Timestamp tie on another agent with total_cost_usd fallback.
+      {
+        companyId, agentId: tiedAgent!.id, status: "failed", createdAt: tiedAt,
+        resultJson: { total_cost_usd: "0.75" },
+      },
+      // Same-agent timestamp tie: higher UUID succeeded hides lower UUID failed deterministically.
+      {
+        id: tieSucceededLowId, companyId, agentId: tieSucceededWinsAgent!.id, status: "failed", createdAt: tiedAt,
+      },
+      {
+        id: tieSucceededHighId, companyId, agentId: tieSucceededWinsAgent!.id, status: "succeeded", createdAt: tiedAt,
+      },
+      // Same-agent timestamp tie: higher UUID failed wins over lower UUID succeeded deterministically.
+      {
+        id: tieFailedLowId, companyId, agentId: tieFailedWinsAgent!.id, status: "succeeded", createdAt: tiedAt,
+      },
+      {
+        id: tieFailedHighId, companyId, agentId: tieFailedWinsAgent!.id, status: "failed", createdAt: tiedAt,
+      },
+      // Newer succeeded run on a different agent inside the window.
+      {
+        companyId, agentId: supersededAgent!.id, status: "succeeded", createdAt: new Date("2026-06-01T00:00:06Z"),
+      },
+    ]);
+
+    for (const summary of [true, false]) {
+      const fullWindow = await state.listRuns(companyId, undefined, 10, { summary });
+      const expected = latestFailedRunsByAgent(fullWindow);
+      const actual = await state.listRuns(companyId, undefined, 10, { summary, latestFailuresOnly: true });
+      expect(actual).toEqual(expected);
+      expect(actual.map((row) => row.agentId)).not.toContain(supersededAgent!.id);
+      expect(actual.map((row) => row.agentId)).not.toContain(windowCutoffAgent!.id);
+      expect(actual.map((row) => row.agentId)).not.toContain(tieSucceededWinsAgent!.id);
+      expect(actual.find((row) => row.agentId === tieFailedWinsAgent!.id)?.id).toBe(tieFailedHighId);
+      const failedRow = actual.find((row) => row.agentId === failedAgent.id)!;
+      expect(Number(failedRow.costUsd)).toBeCloseTo(0.42);
+      expect(Number(failedRow.inputTokens)).toBe(250);
+      expect(Number(failedRow.totalTokens)).toBe(325);
+      const timedOutRow = actual.find((row) => row.agentId === timedOutAgent!.id)!;
+      expect(timedOutRow.costUsd).toBeNull();
+      expect(timedOutRow.inputTokens).toBeNull();
+      const tiedRow = actual.find((row) => row.agentId === tiedAgent!.id)!;
+      expect(Number(tiedRow.costUsd)).toBeCloseTo(0.75);
+      // Agent-scoped latestFailuresOnly returns empty when the agent's latest run succeeded.
+      expect(await state.listRuns(companyId, supersededAgent!.id, 10, { summary, latestFailuresOnly: true })).toEqual([]);
+      expect(await state.listRuns(companyId, failedAgent.id, 10, { summary, latestFailuresOnly: true }))
+        .toEqual(latestFailedRunsByAgent(await state.listRuns(companyId, failedAgent.id, 10, { summary })));
+    }
+  });
+
+  it("does not re-create a plugin session row after the plugin closed the session", async () => {
+    const { companyId, agent, state } = await fixture();
+    const eventBus = { forPlugin: () => ({ emit: async () => {}, subscribe: () => {}, clear: () => {} }) };
+    const host = buildHostServices(db, randomUUID(), "paperclip.boardroom-test", eventBus as never);
+    const { sessionId } = await host.agentSessions.create({ companyId, agentId: agent.id });
+    const [created] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.id, sessionId));
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: agent.id, invocationSource: "automation", status: "running",
+      contextSnapshot: { taskKey: created.taskKey },
+    }).returning();
+    const input = {
+      companyId, agentId: agent.id, adapterType: agent.adapterType, taskKey: created.taskKey,
+      sessionParamsJson: { sessionId: "provider-session" }, sessionDisplayId: "provider-session",
+      lastRunId: run.id, lastError: null,
+    };
+
+    // A run of an open session still saves its session state on the plugin's row.
+    expect(await state.upsertTaskSession(input)).toMatchObject({ id: sessionId, sessionDisplayId: "provider-session" });
+
+    // The plugin closes the session on the terminal run event, before run
+    // finalization writes the session state again.
+    await host.agentSessions.close({ companyId, sessionId });
+    expect(await state.upsertTaskSession({ ...input, sessionDisplayId: "late-finalization" })).toBeNull();
+    expect(await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, created.taskKey))).toEqual([]);
+    host.dispose();
   });
 });

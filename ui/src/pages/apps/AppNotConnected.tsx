@@ -7,6 +7,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { toolsApi } from "@/api/tools";
+import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AppLogo } from "./AppLogo";
@@ -21,6 +22,7 @@ import {
 import { connectionAddress } from "./AppDetail";
 import { ReviewPanel } from "./app-detail/ReviewPanel";
 import { appApplicationTabHref, appTabHref, appTabLabel, isAppTabKey, type AppTabKey } from "./app-tabs";
+import { appGalleryPluginKey, appPluginHref } from "./app-plugin-routes";
 
 export function AppNotConnected() {
   const { applicationId = "", tab } = useParams<{ applicationId: string; tab?: string }>();
@@ -74,17 +76,32 @@ export function AppNotConnected() {
     queryFn: () => toolsApi.listConnectionGrants(previousConnection!.id),
     enabled: !!previousConnection && !!activeTab,
   });
+  const applicationsView = useQueryView(applicationsQuery);
+  const connectionsView = useQueryView(connectionsQuery);
+  const grantsView = useQueryView(grantsQuery);
 
-  const appName = application?.name ?? "App";
+  const logoEntry = useMemo(() => {
+    const gallery = (galleryQuery.data?.apps ?? []) as AppGalleryDisplayEntry[];
+    const name = application?.name.toLowerCase();
+    return (appSourceSlug
+      ? gallery.find((entry) => appDefinitionSlug(entry) === appSourceSlug)
+      : undefined) ?? gallery.find((entry) => appDefinitionName(entry).toLowerCase() === name);
+  }, [appSourceSlug, application?.name, galleryQuery.data]);
+  const pluginName = logoEntry ? appDefinitionName(logoEntry) : application?.name;
+  const pluginKey = logoEntry
+    ? appGalleryPluginKey(appDefinitionSlug(logoEntry))
+    : application?.status === "archived" ? null : `application:${applicationId}`;
   useEffect(() => {
-    if (!activeTab) return;
+    if (!activeTab || !pluginName) return;
+    const tabLabel = appTabLabel(activeTab);
     setBreadcrumbs([
-      { label: "Connectors", href: "/apps" },
-      { label: appName, href: appApplicationTabHref(applicationId, "permissions") },
-      { label: appTabLabel(activeTab) },
+      { label: "Plugins", href: "/apps" },
+      ...(pluginKey
+        ? [{ label: pluginName, href: appPluginHref(pluginKey) }, { label: tabLabel }]
+        : [{ label: `${pluginName} ${tabLabel}` }]),
     ]);
     return () => setBreadcrumbs([]);
-  }, [setBreadcrumbs, appName, applicationId, activeTab]);
+  }, [setBreadcrumbs, pluginName, pluginKey, activeTab]);
 
   if (tab === "activity") {
     return <Navigate to="/activity?action=tool_" replace />;
@@ -98,7 +115,22 @@ export function AppNotConnected() {
   if (!applicationId || !activeTab) {
     return <Navigate to={applicationId ? appApplicationTabHref(applicationId, "permissions") : "/apps"} replace />;
   }
-  if (applicationsQuery.isLoading || connectionsQuery.isLoading) {
+  const loadFailure = [applicationsView, connectionsView].find((view) => view.kind === "error");
+  if (loadFailure) {
+    return (
+      <QueryErrorState
+        size="page"
+        error={loadFailure.error}
+        action="load this app"
+        onRetry={loadFailure.retry}
+        retrying={loadFailure.isFetching}
+      />
+    );
+  }
+  if (
+    applicationsQuery.isLoading || connectionsQuery.isLoading
+    || applicationsView.kind === "reconnecting" || connectionsView.kind === "reconnecting"
+  ) {
     return (
       <div className="max-w-3xl space-y-3">
         <Skeleton className="h-10 w-64" />
@@ -118,12 +150,6 @@ export function AppNotConnected() {
     return <Navigate to={appTabHref(activeConnection.id, activeTab)} replace />;
   }
 
-  const gallery = (galleryQuery.data?.apps ?? []) as AppGalleryDisplayEntry[];
-  const logoEntry = (appSourceSlug
-    ? gallery.find((entry) => appDefinitionSlug(entry) === appSourceSlug)
-    : undefined) ?? gallery.find(
-      (entry) => appDefinitionName(entry).toLowerCase() === application.name.toLowerCase(),
-    );
   const logoUrl = appDefinitionLogoUrl(logoEntry);
   const darkLogoUrl = appDefinitionDarkLogoUrl(logoEntry);
 
@@ -147,9 +173,9 @@ export function AppNotConnected() {
         && grantsQuery.data?.capabilities.canConnectAsCurrentUser,
       )
       : grantsQuery.data?.capabilities.canConfigure === true);
-  const reconnectUnavailableMessage = grantsQuery.isLoading
+  const reconnectUnavailableMessage = grantsQuery.isLoading || grantsView.kind === "reconnecting"
     ? "Checking who can reconnect this identity…"
-    : grantsQuery.isError
+    : grantsView.kind === "error"
       ? "We couldn't verify who can reconnect this identity. Reload the page to try again."
       : previousConnection?.credentialPolicy === "per_user"
         && retainedPersonalUserId !== grantsQuery.data?.currentUserId
