@@ -1,6 +1,6 @@
 import { isPreDispatchReviewWait } from "./pre-dispatch-review-wait.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
-import { and, desc, eq, gt, inArray, not, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, not, notInArray, or, sql } from "drizzle-orm";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
 import { z } from "zod";
 import { agentWakeupRequests, chatConversations, chatEndpoints, environmentLeases, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeRunFinalizations, toolConnections, type Db } from "@paperclipai/db";
@@ -99,6 +99,12 @@ export function executionBlockerPredicate() {
     not(preDispatchExecutionWaitRecoveryActionPredicate()),
     or(unreconciledNativeExportPredicate(), and(
       inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]),
+      // A settled action (resolved/cancelled) must not hold the issue forever.
+      // `automaticRecovery.replay: "blocked"` forbids replaying the recorded
+      // run; it is not a permanent block on a *new* wake. An `issue_reassigned`
+      // cancellation resolves the watchdog action and leaves that flag behind,
+      // which used to deadlock every later review dispatch on the issue.
+      notInArray(issueRecoveryActions.status, ["resolved", "cancelled"]),
       or(inArray(issueRecoveryActions.status, ["active", "escalated"]),
         sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`),
     )),

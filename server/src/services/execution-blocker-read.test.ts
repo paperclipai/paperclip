@@ -143,6 +143,19 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
     },
   );
 
+  it("stops holding a new wake once an issue_reassigned watchdog action is resolved", async () => {
+    // Regression: a reassignment cancels the executor run, records the watchdog
+    // action and resolves it, but leaves `automaticRecovery.replay = "blocked"`.
+    // That flag must only forbid replaying the recorded run, not every wake.
+    const f = await fixture({ status: "cancelled", errorCode: "issue_reassigned" }, {
+      automaticRecovery: { policy: "preserve_without_replay_v1", replay: "blocked", actionOutcome: "unknown" },
+    });
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).not.toBeNull();
+    await db.update(issueRecoveryActions).set({ status: "resolved" })
+      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+  });
+
   it.each([null, [], "scalar", 42, { issueId: 42, taskId: false }].map(context => ({ context })))("preserves decisions for malformed context $context", async ({ context }) => {
     const f = await fixture({ contextSnapshot: context as Record<string, unknown> | null });
     expect(await compare(f)).toMatchObject({ canRetry: true });
