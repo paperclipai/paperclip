@@ -17,7 +17,7 @@ vi.mock("../services/activity-log.js", () => ({
   logActivity: mocks.activity,
 }));
 
-import { ambientClaudeLocalBlankedEnv } from "../services/ai-connection-runtime.js";
+import { ambientLocalBlankedEnv } from "../services/ai-connection-runtime.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
 
 const personalAnthropicIntent: AiConnectionLoginIntent = {
@@ -40,9 +40,9 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-describe("ambientClaudeLocalBlankedEnv", () => {
+describe("ambientLocalBlankedEnv", () => {
   it("blanks API key env vars while keeping CLAUDE_CONFIG_DIR and CLAUDE_CODE_OAUTH_TOKEN", () => {
-    const env = ambientClaudeLocalBlankedEnv();
+    const env = ambientLocalBlankedEnv(["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"]);
     expect(env.ANTHROPIC_API_KEY).toBe("");
     expect(env).not.toHaveProperty("CLAUDE_CONFIG_DIR");
     expect(env).not.toHaveProperty("CLAUDE_CODE_OAUTH_TOKEN");
@@ -105,7 +105,7 @@ describe("localAiLoginService.useExistingLogin", () => {
         companyId: "company-1",
         config: expect.objectContaining({
           managedAiConnection: { method: "subscription" },
-          env: ambientClaudeLocalBlankedEnv(),
+          env: ambientLocalBlankedEnv(["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"]),
         }),
       }),
     );

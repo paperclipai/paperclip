@@ -1,4 +1,4 @@
-import { ambientClaudeLocalBlankedEnv } from "./ai-connection-runtime.js";
+import { ambientLocalBlankedEnv } from "./ai-connection-runtime.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { randomUUID } from "node:crypto";
@@ -61,6 +61,17 @@ registerIdleLocalWorkProbe(() => browserRetirements.size || deferredRetirements.
 
 /** Local sign-ins share the durable attempt/credential lifecycle, but never seed
  * their home from the operator's rotating CLI credential. */
+const AMBIENT_CLAUDE_KEPT_ENV_KEYS = ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"] as const;
+
+function canUseAmbientClaudeLogin(intent: Pick<AiConnectionLoginIntent, "provider" | "method" | "ownership">): boolean {
+  return (
+    process.platform === "win32" &&
+    intent.provider === "anthropic" &&
+    intent.method === "subscription" &&
+    intent.ownership === "personal"
+  );
+}
+
 export function localAiLoginService(db: Db) {
   const scope = databaseWorkScopeKey(db);
   function retirementReady(id: string) {
@@ -313,7 +324,7 @@ export function localAiLoginService(db: Db) {
     } catch {
       const login = id ? browserLogins.get(id) : undefined;
       return { status: "sign_in_required", authorizationUrl: login?.authorizationUrl, code: login?.code,
-        ...(process.platform === "win32" && intent.provider === "anthropic" && intent.ownership === "personal" ? { canUseExistingLogin: true } : {}),
+        ...(canUseAmbientClaudeLogin(intent) ? { canUseExistingLogin: true } : {}),
         ...(!login
           ? { error: "The server restarted during sign-in. Start sign-in again." }
           : login?.outcome
@@ -466,7 +477,7 @@ export function localAiLoginService(db: Db) {
     intent: AiConnectionLoginIntent,
     managementContext?: ConnectionManagementContext,
   ) {
-    if (process.platform !== "win32" || intent.provider !== "anthropic" || intent.method !== "subscription" || intent.ownership !== "personal") {
+    if (!canUseAmbientClaudeLogin(intent)) {
       throw unprocessable("Using an existing local login is only supported for personal Claude Code subscriptions on Windows.");
     }
     await managementContext?.reauthorize();
@@ -475,7 +486,7 @@ export function localAiLoginService(db: Db) {
       adapterType: "claude_local",
       config: {
         managedAiConnection: { method: "subscription" },
-        env: ambientClaudeLocalBlankedEnv(),
+        env: ambientLocalBlankedEnv(AMBIENT_CLAUDE_KEPT_ENV_KEYS),
       },
     });
     const passed = probe.checks.some((check) => check.code === "claude_hello_probe_passed" && check.level === "info");

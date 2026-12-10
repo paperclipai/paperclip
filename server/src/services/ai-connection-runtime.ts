@@ -338,7 +338,7 @@ export async function prepareManagedAiRuntime(
     await mkdir(providerHome, { mode: 0o700 });
     if (retainedCleanupScope) releaseCredentialHome = bindRetainedAiCredentialHome(providerHome, retainedCleanupScope);
     const blankedAuthEnv = ambientLocalLogin
-      ? ambientClaudeLocalBlankedEnv()
+      ? ambientLocalBlankedEnv(input.binding.provider === "anthropic" ? ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"] : [])
       : Object.fromEntries(AI_AUTH_ENV_KEYS.map((key) => [key, ""]));
     const env: Record<string, unknown> = {
       ...stripAiAuthBindings(input.config.env),
@@ -672,8 +672,9 @@ export async function withManagedAiProbe<T>(
   }
 }
 
-export function ambientClaudeLocalBlankedEnv(): Record<string, string> {
+export function ambientLocalBlankedEnv(keptKeys: readonly string[] = []): Record<string, string> {
+  const kept = new Set(keptKeys);
   return Object.fromEntries(
-    AI_AUTH_ENV_KEYS.filter((key) => key !== "CLAUDE_CONFIG_DIR" && key !== "CLAUDE_CODE_OAUTH_TOKEN").map((key) => [key, ""]),
+    AI_AUTH_ENV_KEYS.filter((key) => !kept.has(key)).map((key) => [key, ""]),
   );
 }
