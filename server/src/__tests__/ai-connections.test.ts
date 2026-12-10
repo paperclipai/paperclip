@@ -3502,9 +3502,18 @@ describe("AI connection recovery delivery", () => {
   );
 
   it("persists and clears ambientLocalLogin on save/reconnect and returns empty credential()", async () => {
+    const owner = "ambient-claude-owner";
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalId: owner,
+      principalType: "user",
+      status: "active",
+      membershipRole: "member",
+    });
+
     const saved = await service.save(
       companyId,
-      "alice",
+      owner,
       {
         provider: "anthropic",
         method: "subscription",
@@ -3516,18 +3525,26 @@ describe("AI connection recovery delivery", () => {
       },
       "",
     );
-    const [inserted] = await db.select().from(toolConnections).where(eq(toolConnections.id, saved.id));
+    const [inserted] = await db.select().from(toolConnections).where(eq(toolConnections.id, saved.connectionId));
     expect((inserted.config.ai as Record<string, unknown>).ambientLocalLogin).toBe(true);
 
-    const selected = await service.select(companyId, agentId, { provider: "anthropic", connectionId: saved.id }, "alice");
+    const selected = await service.select({
+      companyId,
+      userId: owner,
+      agentId,
+      adapterType: "claude_local",
+      binding: { provider: "anthropic", method: "subscription", mode: "responsible_user" },
+    });
+    expect(selected.connection.id).toBe(saved.connectionId);
+    expect(await service.credential(selected)).toBe("");
     expect(await service.runtimeCredential(selected)).toBe("");
 
     // Reconnect with a non-ambient credential clears ambientLocalLogin
     await service.save(
       companyId,
-      "alice",
+      owner,
       {
-        connectionId: saved.id,
+        connectionId: saved.connectionId,
         provider: "anthropic",
         method: "subscription",
         name: "Ambient Claude DB Test",
@@ -3537,15 +3554,15 @@ describe("AI connection recovery delivery", () => {
       },
       "sk-ant-oat01-reconnected-token",
     );
-    const [cleared] = await db.select().from(toolConnections).where(eq(toolConnections.id, saved.id));
+    const [cleared] = await db.select().from(toolConnections).where(eq(toolConnections.id, saved.connectionId));
     expect((cleared.config.ai as Record<string, unknown>).ambientLocalLogin).toBeUndefined();
 
     // Reconnect with ambientLocalLogin: true sets the flag again
     await service.save(
       companyId,
-      "alice",
+      owner,
       {
-        connectionId: saved.id,
+        connectionId: saved.connectionId,
         provider: "anthropic",
         method: "subscription",
         name: "Ambient Claude DB Test",
@@ -3556,7 +3573,7 @@ describe("AI connection recovery delivery", () => {
       },
       "",
     );
-    const [restored] = await db.select().from(toolConnections).where(eq(toolConnections.id, saved.id));
+    const [restored] = await db.select().from(toolConnections).where(eq(toolConnections.id, saved.connectionId));
     expect((restored.config.ai as Record<string, unknown>).ambientLocalLogin).toBe(true);
   });
 
@@ -3619,7 +3636,8 @@ describe("AI connection recovery delivery", () => {
       expect((await request(publicApp).post(url).send(payload)).status).toBe(422);
       const created = await request(app).post(url).set("x-local", "yes").send(payload);
       expect(created.status).toBe(201);
-      const [row] = await db.select().from(toolConnections).where(eq(toolConnections.id, created.body.id));
+      expect(created.body.connectionId).toEqual(expect.any(String));
+      const [row] = await db.select().from(toolConnections).where(eq(toolConnections.id, created.body.connectionId));
       expect((row.config.ai as Record<string, unknown>).ambientLocalLogin).toBe(true);
     } finally {
       adapterSpy.mockRestore();
