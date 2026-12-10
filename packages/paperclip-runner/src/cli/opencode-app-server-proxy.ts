@@ -9,7 +9,7 @@ import type {
   HarnessSession,
   PersistedHarnessSession,
 } from "../contracts/harness-driver.js";
-import { OpenCodeServerDriver } from "../drivers/opencode/opencode-server-driver.js";
+import { OpenCodeServerDriver, openCodeSessionNewestTurnPage } from "../drivers/opencode/opencode-server-driver.js";
 import { parseNativeRuntimeContext } from "../contracts/runtime-context.js";
 import {
   openCodeProxyCompletionContract,
@@ -24,6 +24,7 @@ import {
   shouldForwardOpenCodeProxyItem,
 } from "./opencode-proxy-events.js";
 import { enqueueOpenCodeProxyInput, openCodeProxyCompletionFeedback } from "./opencode-proxy-input.js";
+import { createOpenCodeFinishDiagnosticForwarder } from "./opencode-proxy-finish-diagnostics.js";
 import { createBackpressuredFrameWriter, createOpenCodeProxyOutput } from "./opencode-proxy-output.js";
 import { createOpenCodeProxyControllerRequests } from "./opencode-proxy-controller.js";
 import {
@@ -35,7 +36,7 @@ import {
   trustedOpenCodeLaunchBinding,
   withoutAmbientOpenCodeCommand,
 } from "./opencode-proxy-command.js";
-import { OpenCodeProxyUsageLedger } from "./opencode-proxy-usage.js";
+import { OpenCodeProxyUsageLedger, openCodeProxyUpstreamUsage } from "./opencode-proxy-usage.js";
 import { parseProviderPerformanceSpans, PROVIDER_PERFORMANCE_DIAGNOSTIC } from "../contracts/provider-performance.js";
 
 type RpcMessage = {
@@ -113,6 +114,7 @@ async function open(
         JSON.parse(readFileSync(runtimeContextPath, "utf8")),
       )
     : null;
+  const finishDiagnostics = createOpenCodeFinishDiagnosticForwarder(send);
   driver = new OpenCodeServerDriver({
     model,
     permissionMode: parseOpenCodeProxyPermissionMode(
@@ -122,6 +124,9 @@ async function open(
     commandFd: launchBinding.commandFd,
     commandLifecycle: launchBinding.commandLifecycle,
     runtimeDirectory: runtimeDirectory(),
+    ...(process.env.PAPERCLIP_RUNNER_HARNESS_STATE_DIR
+      ? { harnessStateDirectory: process.env.PAPERCLIP_RUNNER_HARNESS_STATE_DIR }
+      : {}),
     environment: withoutAmbientOpenCodeCommand(process.env),
     runnerInstanceId:
       process.env.PAPERCLIP_RUNNER_INSTANCE_ID ?? "paperclip-runnerd-opencode",
@@ -146,7 +151,10 @@ async function open(
         tool: call.tool,
         arguments: call.arguments,
       }, false, call.signal),
-    onDiagnostic: (message) => process.stderr.write(`[opencode] ${message}\n`),
+    onDiagnostic: (message) => {
+      process.stderr.write(`[opencode] ${message}\n`);
+      finishDiagnostics.diagnostic(message);
+    },
     // runnerd gives this proxy its own process group. Keep `opencode serve` in
     // that same group so runnerd's TERM/KILL fallback cannot orphan it.
     isolateProcessGroup: false,
@@ -160,6 +168,11 @@ async function open(
       runId: activeRunId,
       normalizedSessionId:
         process.env.PAPERCLIP_NORMALIZED_SESSION_ID ?? threadId,
+      // runnerd keeps no snapshot of its own for this proxy, so the resumed
+      // session is read from the directory runnerd launched it with.
+      ...(process.env.PAPERCLIP_RUNNER_HARNESS_STATE_DIR
+        ? { harnessStateDirectory: process.env.PAPERCLIP_RUNNER_HARNESS_STATE_DIR }
+        : {}),
       activeTurnId: null,
       lastSourceSequence: 0,
     };
@@ -175,6 +188,7 @@ async function open(
       workingDirectory: cwd,
     });
   }
+  finishDiagnostics.bind(session.ids().driverSessionId);
   activeCompletionContract = openCodeProxyCompletionContract(params.completionContract);
   eventPump = pumpEvents(session);
   void eventPump.catch((error) => failProxy(error));
@@ -236,11 +250,14 @@ async function pumpEvents(opened: HarnessSession): Promise<void> {
         }),
       );
       if (payload.kind === "usage") {
-        const usage = usageLedger.update({
-          turnId: text(event.turnId),
-          messageId: text(payload.usageMessageId),
-          usage: payload.usage,
-        });
+        const usage = {
+          ...usageLedger.update({
+            turnId: text(event.turnId),
+            messageId: text(payload.usageMessageId),
+            usage: payload.usage,
+          }),
+          ...openCodeProxyUpstreamUsage(payload.usage),
+        };
         send({
           method: "thread/tokenUsage/updated",
           params: {
@@ -424,6 +441,12 @@ async function handle(message: RpcMessage): Promise<void> {
             : [],
         },
       };
+      break;
+    case "thread/turns/list":
+      // runnerd asks only after a resume, to prove that a turn start whose
+      // outcome a timeout or a process loss hid never reached OpenCode.
+      if (!session) throw new Error("OpenCode thread is not open");
+      result = await openCodeSessionNewestTurnPage(session);
       break;
     default:
       throw new Error(`Unsupported OpenCode proxy method ${message.method}`);

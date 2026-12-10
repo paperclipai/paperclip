@@ -107,6 +107,7 @@ function assertPutFileInput(input: PutFileInput): void {
 export function createStorageService(provider: StorageProvider): StorageService {
   return {
     provider: provider.id,
+    ...(provider.immutableObjectNamespace ? { immutableObjectNamespace: provider.immutableObjectNamespace } : {}),
 
     async putFile(input: PutFileInput): Promise<PutFileResult> {
       assertPutFileInput(input);
@@ -157,5 +158,29 @@ export function createStorageService(provider: StorageProvider): StorageService 
       await cancellable(options?.signal, () => provider.deleteObject({ objectKey, signal: options?.signal,
         ...(options?.allVersions ? { allVersions: true } : {}) }));
     },
+
+    async abortIncompleteUploads(companyId: string, objectKey: string, options) {
+      ensureCompanyPrefix(companyId, objectKey);
+      if (!provider.abortIncompleteUploads) return 0;
+      return cancellable(options?.signal, () => provider.abortIncompleteUploads!({ objectKey, signal: options?.signal }));
+    },
+
+    ...(provider.presignPutObject
+      ? {
+          async presignPutObject(companyId: string, objectKey: string, options) {
+            ensureCompanyPrefix(companyId, objectKey);
+            return provider.presignPutObject!({ objectKey, ...options });
+          },
+        }
+      : {}),
+
+    ...(provider.presignGetObject
+      ? {
+          async presignGetObject(companyId: string, objectKey: string, options) {
+            ensureCompanyPrefix(companyId, objectKey);
+            return provider.presignGetObject!({ objectKey, ...options });
+          },
+        }
+      : {}),
   };
 }

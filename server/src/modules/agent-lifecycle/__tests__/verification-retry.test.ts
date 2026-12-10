@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { agents, companies, createDb, applyPendingMigrations, closeRegisteredClients, type Db } from "@paperclipai/db";
+import { agents, companies, companyMemberships, createDb, applyPendingMigrations, closeRegisteredClients, type Db } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
@@ -11,6 +11,8 @@ import { createLifecycleWorker } from "../application/worker.js";
 import type { LifecycleAgent } from "../application/ports.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { resolveExternalTestDatabaseUrl } from "../../../__tests__/helpers/external-test-database.js";
+
+import { aiConnectionService } from "../../../services/ai-connections.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_LIFECYCLE_VERIFICATION_RETRY_TEST_DATABASE_URL");
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -53,6 +55,80 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     return { agent: await current(agent.id), work, driver, runHost };
   }
 
+  it("parks a real missing-default selection across restart and permits repair through the normal ready handoff", async () => {
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active" });
+    let repaired = false;
+    const runHost = vi.fn(async (agent: LifecycleAgent) => {
+      if (agent.lifecycleState === "verifying" && !repaired) await aiConnectionService(db).select({
+        companyId, userId, agentId: agent.id, adapterType: "paperclip_runner", runnerProvider: "opencode",
+        model: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+        binding: { mode: "responsible_user", provider: "openrouter", method: "api_key" },
+      });
+      return "complete" as const;
+    });
+    const onReady = vi.fn();
+    const driver = { requiredPluginIds: async () => [], runHost, runPlugin: async () => "complete" as const, onReady };
+    const work = configureAgentLifecycle(db, driver); workers.push(work);
+    const hired = await createAgentLifecycle(db).requestHire(companyId, { name: "Missing default", adapterType: "process" });
+    await work.process(hired.id);
+    const held = await current(hired.id);
+    expect(held).toMatchObject({ lifecycleState: "verifying", status: "paused", lifecycleOperation: { retryRequired: true } });
+    expect(held.lifecycleError).toContain("personal default");
+    expect(held.lifecycleError).not.toContain("retry automatically");
+    expect(held.lifecycleOperation).not.toHaveProperty("retryAt");
+    expect(onReady).not.toHaveBeenCalled();
+    await work.stop();
+    const restarted = startAgentLifecycle(db, createAgentLifecycleEffects(), driver, () => true); workers.push(restarted);
+    const calls = runHost.mock.calls.length;
+    expect(await restarted.hasPending()).toBe(false);
+    expect(restarted.nextRunAt()).toBeNull();
+    await restarted.sweep();
+    expect(runHost).toHaveBeenCalledTimes(calls);
+    // Repair and Retry must still pass verification before the normal ready handoff.
+    repaired = true;
+    await createAgentLifecycle(db).retry(hired.id);
+    await restarted.sweep();
+    expect(await current(hired.id)).toMatchObject({ lifecycleState: "ready", status: "idle", lifecycleError: null });
+    expect(onReady).toHaveBeenCalledOnce();
+  });
+
+  it("parks owned account failures after pause/resume and accepts a durable connection repair recheck", async () => {
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active" });
+    let repaired = false;
+    const runHost = vi.fn(async (agent: LifecycleAgent) => {
+      if (agent.lifecycleState === "resuming" && !repaired) await aiConnectionService(db).select({ companyId, userId,
+        agentId: agent.id, adapterType: "paperclip_runner", runnerProvider: "opencode",
+        model: "openrouter/deepseek/deepseek-v4.1-flash-1017", binding: { mode: "responsible_user", provider: "openrouter", method: "api_key" } });
+      return "complete" as const;
+    });
+    const onReady = vi.fn();
+    const driver = { requiredPluginIds: async () => [], runHost, runPlugin: async () => "complete" as const, onReady };
+    const lifecycle = createAgentLifecycle(db), work = configureAgentLifecycle(db, driver); workers.push(work);
+    const hired = await lifecycle.requestHire(companyId, { name: "Resume account repair", adapterType: "process" });
+    await work.process(hired.id);
+    await lifecycle.pauseAgent(hired.id); await work.process(hired.id);
+    expect((await current(hired.id)).lifecycleState).toBe("paused");
+    onReady.mockClear();
+    await lifecycle.resumeAgent(hired.id); await work.process(hired.id);
+    const held = await current(hired.id);
+    expect(held).toMatchObject({ lifecycleState: "resuming", lifecycleOperation: { retryRequired: true } });
+    expect(held.lifecycleOperation).not.toHaveProperty("retryAt");
+    await work.stop();
+    const restarted = startAgentLifecycle(db, createAgentLifecycleEffects(), driver, () => true); workers.push(restarted);
+    const calls = runHost.mock.calls.length;
+    expect(await restarted.hasPending()).toBe(false);
+    expect(restarted.nextRunAt()).toBeNull();
+    await restarted.sweep(); expect(runHost).toHaveBeenCalledTimes(calls);
+    repaired = true;
+    expect(await db.transaction(tx => requestAgentLifecycleRecheckInTransaction(tx, { companyId, agentId: hired.id,
+      configurationRepaired: true }, () => notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle)))).toBe(true);
+    await restarted.sweep();
+    expect((await current(hired.id)).lifecycleState).toBe("ready");
+    expect(onReady).toHaveBeenCalledOnce();
+  });
+
   it("persists a failed test across worker restarts without scanning, claiming, or probing it again", async () => {
     const { agent, work, driver, runHost } = await failed();
     expect(agent).toMatchObject({ lifecycleState: "verifying", status: "paused", lifecycleOperation: { retryRequired: true } });
@@ -75,20 +151,69 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await current(agent.id)).lifecycleOperation).toEqual(agent.lifecycleOperation);
   });
 
-  it("permits an explicit retry of the same operation and completes verification before readiness", async () => {
+  it("does not let an in-flight failed verifier overwrite a completed connection repair", async () => {
+    const [agent] = await db.insert(agents).values({ companyId, name: "Repair while checking", status: "paused",
+      lifecycleState: "verifying", lifecycleHolds: [], lifecycleRequiredPluginIds: [],
+      lifecycleOperation: { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 0, verificationFailures: 2 } }).returning();
+    const store = createLifecycleStore(db, createAgentLifecycleEffects());
+    const owner = "old-account-check";
+    const claimed = await store.claim(agent!.id, owner, new Date());
+    expect(claimed).not.toBeNull();
+    await db.transaction(async tx => {
+      expect(await requestAgentLifecycleRecheckInTransaction(tx, { companyId, agentId: agent!.id,
+        expectedVersion: agent!.lifecycleVersion, configurationRepaired: true },
+      () => notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle))).toBe(true);
+    });
+    await store.defer(claimed!, owner, "Old missing account", new Date(), { retryRequired: true });
+    const repaired = await current(agent!.id);
+    expect(repaired.lifecycleError).toBeNull();
+    expect(repaired.lifecycleOperation).not.toHaveProperty("retryRequired");
+    expect(repaired.lifecycleOperation).not.toHaveProperty("retryAt");
+    expect(repaired.lifecycleOperation).not.toHaveProperty("verificationFailures");
+    expect(await store.claim(agent!.id, "new-check", new Date())).not.toBeNull();
+  });
+
+  it.each([false, true].flatMap(leased => [undefined, "saved-owner"].map(responsibleUserId => ({ leased, responsibleUserId }))))(
+    "repairs missing retry identity and fences older attempts: %j", async ({ leased, responsibleUserId }) => {
+      const operation: NonNullable<LifecycleAgent["lifecycleOperation"]> = { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 0, responsibleUserId,
+        ...(leased ? { leaseOwner: "active-verifier", leaseUntil: new Date(Date.now() + 60_000).toISOString() } : { retryRequired: true }) };
+      const [agent] = await db.insert(agents).values({ companyId, name: "Retry identity", status: "paused",
+        lifecycleState: "verifying", lifecycleRequiredPluginIds: [], lifecycleOperation: operation }).returning();
+      const store = createLifecycleStore(db, createAgentLifecycleEffects());
+      await createAgentLifecycle(db).retry(agent.id, "requesting-user");
+      const retried = await current(agent.id);
+      if (!responsibleUserId) {
+        expect(retried.lifecycleOperation).toMatchObject({ responsibleUserId: "requesting-user", hostComplete: false, completedPluginIds: [] });
+        expect(retried.lifecycleOperation).not.toHaveProperty("leaseOwner");
+        expect(retried.lifecycleOperation!.id).not.toBe(operation.id);
+        expect(retried.lifecycleVersion).toBe(agent.lifecycleVersion + 1);
+        expect(await store.completeHost(agent, "active-verifier")).toBe(false);
+        return;
+      }
+      expect(retried.lifecycleOperation).toMatchObject({ id: operation.id,
+        responsibleUserId: responsibleUserId ?? "requesting-user",
+        ...(leased ? { leaseOwner: operation.leaseOwner, leaseUntil: operation.leaseUntil, recheckRequested: true } : {}) });
+      expect(retried.lifecycleVersion).toBe(agent.lifecycleVersion);
+    },
+  );
+
+  it("completes verification under the repaired identity before readiness", async () => {
     const { agent, work, runHost } = await failed();
     let release!: () => void;
     const verification = new Promise<void>(resolve => { release = resolve; });
-    runHost.mockImplementation(async () => { await verification; return "complete"; });
+    runHost.mockImplementation(async agent => {
+      expect(agent.lifecycleOperation?.responsibleUserId).toBe("requesting-user");
+      await verification; return "complete";
+    });
     let processing: Promise<void> | undefined;
     try {
-      await createAgentLifecycle(db).retry(agent.id);
+      await createAgentLifecycle(db).retry(agent.id, "requesting-user");
       processing = work.process(agent.id);
       const retried = await current(agent.id);
       expect(retried).toMatchObject({ lifecycleState: "verifying", status: "paused" });
       expect(retried.lifecycleOperation).not.toHaveProperty("retryRequired");
       expect(retried.lifecycleOperation).not.toHaveProperty("verificationFailures");
-      expect(retried.lifecycleOperation!.id).toBe(agent.lifecycleOperation!.id);
+      expect(retried.lifecycleOperation!.id).not.toBe(agent.lifecycleOperation!.id);
     } finally {
       release();
       await processing;

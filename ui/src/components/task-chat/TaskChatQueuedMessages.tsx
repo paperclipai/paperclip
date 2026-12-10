@@ -29,12 +29,32 @@ import type {
   IssueQueuedCommentQueue,
 } from "@paperclipai/shared";
 import { cn } from "@/lib/utils";
+import type { CompanyUserProfile } from "@/lib/company-members";
+import {
+  paperclipHumanAvatarUrl,
+  resolveIssueChatHumanAuthor,
+} from "@/lib/issue-chat-human-author";
+import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
+import {
+  initialsForProfile,
+  resolveActorProfileAttribution,
+} from "@/components/CommentStructuredMeta";
+import { deriveInitials } from "@/components/Identity";
+import { MarkdownBody } from "@/components/MarkdownBody";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+import { extractImageRefs, stripStandaloneImageEmbeds } from "./task-chat-attachments";
 import { TaskChatComposerBar } from "./TaskChatComposerBar";
 import {
   queuedMessageAutoSteerDeadline,
   queuedMessageAutoSteerEligible,
   queuedMessageAutoSteerKey,
 } from "./queued-message-auto-steer";
+import { isQueuedInterruptHandoff } from "@/lib/issue-queued-comment-queue";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -81,8 +101,108 @@ function queueActionErrorCode(error: unknown): string | null {
   return typeof detailCode === "string" ? detailCode : null;
 }
 
+export type QueuedMessageSender =
+  | {
+      kind: "agent";
+      name: string;
+      agent: AvatarAgent;
+    }
+  | {
+      kind: "human";
+      name: string;
+      avatarUrl: string | null;
+      initials: string;
+    };
+
+/**
+ * Resolves the sender badge for a queued message when it came from someone
+ * other than the current viewer (an agent, another teammate, or an actor
+ * profile). The viewer's own messages omit an avatar.
+ */
+export function resolveQueuedMessageSender(params: {
+  entry: IssueQueuedCommentEntry;
+  currentUserId?: string | null;
+  agentMap?: ReadonlyMap<string, AvatarAgent>;
+  userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
+}): QueuedMessageSender | null {
+  const { entry, currentUserId, agentMap, userLabelMap, userProfileMap } = params;
+  const { comment } = entry;
+  if (
+    comment.presentation?.kind === "system_notice" ||
+    comment.authorType === "system"
+  ) {
+    return null;
+  }
+
+  const agentId = comment.authorAgentId ?? comment.derivedAuthorAgentId ?? null;
+  if (agentId) {
+    const agent = agentMap?.get(agentId);
+    const name = agent?.name?.trim() || "Agent";
+    return {
+      kind: "agent",
+      name,
+      agent: agent ?? { id: agentId, name },
+    };
+  }
+  if (comment.authorType === "agent" && entry.source?.kind !== "interaction") {
+    return {
+      kind: "agent",
+      name: "Agent",
+      agent: { name: "Agent" },
+    };
+  }
+
+  const actorProfile = comment.actorProfile?.trim() || null;
+  if (actorProfile) {
+    const attribution = resolveActorProfileAttribution({
+      actorProfile,
+      authorUserId: comment.authorUserId,
+      userLabelMap,
+      userProfileMap,
+    });
+    const name = attribution?.viaUserLabel
+      ? `${attribution.profile} via ${attribution.viaUserLabel}`
+      : actorProfile;
+    return {
+      kind: "human",
+      name,
+      avatarUrl: null,
+      initials: initialsForProfile(actorProfile),
+    };
+  }
+
+  if (
+    comment.id.startsWith("optimistic-") ||
+    !comment.authorUserId ||
+    !currentUserId ||
+    comment.authorUserId === currentUserId
+  ) {
+    return null;
+  }
+
+  const human = resolveIssueChatHumanAuthor({
+    authorUserId: comment.authorUserId,
+    authorName: userLabelMap?.get(comment.authorUserId) ?? null,
+    currentUserId,
+    userProfileMap,
+  });
+  if (human.isCurrentUser) return null;
+
+  return {
+    kind: "human",
+    name: human.authorName,
+    avatarUrl: paperclipHumanAvatarUrl(human.avatarUrl),
+    initials: deriveInitials(human.authorName),
+  };
+}
+
 export interface TaskChatQueuedMessagesProps {
   queue: IssueQueuedCommentQueue;
+  currentUserId?: string | null;
+  agentMap?: ReadonlyMap<string, AvatarAgent>;
+  userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   onEdit: (commentId: string) => void;
   onReorder: (orderedCommentIds: string[], revision: string) => Promise<void>;
   onSteer: (commentId: string, revision: string) => Promise<void>;
@@ -97,6 +217,7 @@ export interface TaskChatQueuedMessagesProps {
 function SortableQueuedMessage({
   entry,
   queue,
+  sender,
   busy,
   queueMutationDisabled,
   action,
@@ -109,6 +230,7 @@ function SortableQueuedMessage({
 }: {
   entry: IssueQueuedCommentEntry;
   queue: IssueQueuedCommentQueue;
+  sender: QueuedMessageSender | null;
   busy: boolean;
   queueMutationDisabled: boolean;
   action: QueueAction;
@@ -121,7 +243,10 @@ function SortableQueuedMessage({
   onCancelAutoSteer: () => void;
 }) {
   const immutableResponse = entry.source?.kind === "interaction";
-  const label = queuedMessageLabel(entry);
+  const body = queuedMessageLabel(entry);
+  const images = extractImageRefs(body).filter(image =>
+    /^\/api\/(?:attachments|assets)\/[^/?#\\]+\/content(?:\?[^#\\]*)?$/.test(image.url));
+  const label = stripStandaloneImageEmbeds(body);
   const sortable = useSortable({
     id: entry.comment.id,
     disabled: queueMutationDisabled || immutableResponse,
@@ -144,7 +269,7 @@ function SortableQueuedMessage({
       ref={sortable.setNodeRef}
       style={style}
       className={cn(
-        "group flex h-11 min-w-0 items-center gap-1 border-b border-border/55 bg-card/95 px-2.5 text-sm last:border-b-0",
+        "group flex min-h-11 min-w-0 flex-wrap items-center gap-1 border-b border-border/55 bg-card/95 px-2.5 py-1 text-sm last:border-b-0",
         sortable.isDragging &&
           "relative z-20 rounded-lg border border-border shadow-lg",
       )}
@@ -156,7 +281,7 @@ function SortableQueuedMessage({
         {...sortable.attributes}
         {...sortable.listeners}
         disabled={queueMutationDisabled || immutableResponse}
-        aria-label={`Reorder queued message: ${label}`}
+        aria-label={`Reorder queued message: ${label || "Images"}`}
         className="flex h-7 w-7 shrink-0 cursor-grab items-center justify-center rounded-md text-muted-foreground/70 transition-colors hover:bg-accent hover:text-foreground active:cursor-grabbing disabled:cursor-default disabled:opacity-40"
       >
         <GripVertical className="h-3.5 w-3.5" aria-hidden />
@@ -166,9 +291,46 @@ function SortableQueuedMessage({
         className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
         aria-hidden
       />
-      <span className="min-w-0 flex-1 truncate px-1" title={label}>
-        {label}
-      </span>
+      <div className="flex min-w-24 max-w-full flex-1 flex-col items-start gap-1 overflow-hidden px-1 sm:flex-row sm:items-center sm:gap-2" title={label || undefined}>
+        {label ? <MarkdownBody
+          replayContent="work"
+          className="w-full min-w-0 line-clamp-2 sm:w-auto sm:flex-1 sm:line-clamp-1 [&_p]:m-0!"
+          linkIssueReferences={false}
+          mediaMode="omit"
+        >{label}</MarkdownBody> : null}
+        {images.length ? <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1" role="group" aria-label="Queued images">
+          {images.slice(0, 3).map(image => <img
+            key={image.url} src={image.url} alt={image.name} loading="lazy"
+            className="size-8 shrink-0 rounded-md border border-border object-cover"
+          />)}
+          {images.length > 3 ? <span className="text-xs text-muted-foreground">+{images.length - 3}</span> : null}
+        </div> : null}
+      </div>
+
+      {sender ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span
+              tabIndex={0}
+              role="img"
+              aria-label={`Queued by ${sender.name}`}
+              data-testid={`task-chat-queued-sender-${entry.comment.id}`}
+              data-queued-sender-kind={sender.kind}
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {sender.kind === "agent" ? (
+                <AgentAvatar agent={sender.agent} name={sender.name} size={20} />
+              ) : (
+                <Avatar size="xs" aria-hidden="true">
+                  {sender.avatarUrl ? <AvatarImage src={sender.avatarUrl} alt="" /> : null}
+                  <AvatarFallback>{sender.initials}</AvatarFallback>
+                </Avatar>
+              )}
+            </span>
+          </TooltipTrigger>
+          <TooltipContent side="top">{sender.name}</TooltipContent>
+        </Tooltip>
+      ) : null}
 
       {autoSteerSecondsLeft !== null ? (
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-auto-steer-${entry.comment.id}`}>
@@ -234,11 +396,7 @@ function SortableQueuedMessage({
       <button
         type="button"
         onClick={onDiscard}
-        disabled={
-          busy ||
-          (!queue.queueId && !entry.comment.id.startsWith("optimistic-")) ||
-          !entry.canDiscard
-        }
+        disabled={busy || !entry.canDiscard}
         title="Discard queued message"
         aria-label={`Discard queued message: ${label}`}
         className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive disabled:opacity-40"
@@ -277,6 +435,10 @@ function SortableQueuedMessage({
 /** Compact production queue shown immediately above the default task composer. */
 export function TaskChatQueuedMessages({
   queue,
+  currentUserId = null,
+  agentMap,
+  userLabelMap,
+  userProfileMap,
   onEdit,
   onReorder,
   onSteer,
@@ -433,12 +595,10 @@ export function TaskChatQueuedMessages({
     commentId: string,
     action: Exclude<QueueAction, null>,
   ) {
-    const locallyDiscardable =
-      action === "discard" && commentId.startsWith("optimistic-");
     if (
       pending ||
       reordering ||
-      (!queue.queueId && action !== "interrupt" && !locallyDiscardable)
+      (!queue.queueId && action !== "interrupt" && action !== "discard")
     ) {
       return;
     }
@@ -464,7 +624,8 @@ export function TaskChatQueuedMessages({
       if (action === "steer") await onSteer(commentId, queue.revision);
       else if (action === "interrupt") {
         const updatedQueue = await onInterrupt?.();
-        if (updatedQueue?.state === "deferred") {
+        // The stopped turn is handing off to these messages: they are sent.
+        if (updatedQueue?.state === "deferred" && !isQueuedInterruptHandoff(updatedQueue)) {
           for (const entry of updatedQueue.entries) optimisticDeliveryIds.current.delete(entry.comment.id);
           setEntries(updatedQueue.entries.filter(entry => !optimisticDeliveryIds.current.has(entry.comment.id)));
           setDeferredStatus({ queueId: updatedQueue.queueId, message: updatedQueue.executionWait?.message ?? "Messages are still queued. They will send when the task is ready." });
@@ -512,7 +673,14 @@ export function TaskChatQueuedMessages({
     }
   }
 
-  if (entries.length === 0 && !visibleError && !deferredStatus) return null;
+  // A chat message held in the outbox (for example by the agent's daily
+  // limit) has no receipt or run whose task status could explain the wait,
+  // so the queue says why it waits. Receipt-backed waits keep the task status.
+  const statusMessage = deferredStatus?.message
+    ?? (queue.state === "deferred" && !queue.queueId && !queue.targetRunId && entries.length > 0
+      ? queue.executionWait?.message ?? null : null);
+
+  if (entries.length === 0 && !visibleError && !statusMessage) return null;
 
   return (
     <TaskChatComposerBar
@@ -537,11 +705,19 @@ export function TaskChatQueuedMessages({
             const queueMutationDisabled = Boolean(
               !queue.queueId || pending || reordering,
             );
+            const sender = resolveQueuedMessageSender({
+              entry,
+              currentUserId,
+              agentMap,
+              userLabelMap,
+              userProfileMap,
+            });
             return (
               <SortableQueuedMessage
                 key={entry.comment.id}
                 entry={entry}
                 queue={queue}
+                sender={sender}
                 busy={busy}
                 queueMutationDisabled={queueMutationDisabled}
                 action={action}
@@ -564,7 +740,7 @@ export function TaskChatQueuedMessages({
           </div>
         </SortableContext>
       </DndContext>
-      {deferredStatus ? <p role="status" className="border-t border-border px-3 py-1.5 text-xs text-muted-foreground">{deferredStatus.message}</p> : null}
+      {statusMessage ? <p role="status" className="border-t border-border px-3 py-1.5 text-xs text-muted-foreground">{statusMessage}</p> : null}
       {visibleError ? (
         <div
           role="status"

@@ -6,7 +6,7 @@ import { notifyNativeStatusReassessment } from "../../../services/native-status-
 import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-workspace-export-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../../../services/cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
-import { and, asc, desc, eq, gt, gte, inArray, ne, notInArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -23,6 +23,7 @@ import { visibleIssueCondition } from "../../../services/issue-visibility.js";
 import { logActivity } from "../../../services/activity-log.js";
 import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
 import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js";
+import { settledHeartbeat } from "../../../services/heartbeat/agent-status.js";
 import {
   executeIssuePostCommitActions,
   issueService,
@@ -31,7 +32,7 @@ import {
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
 import { RECOVERY_ORIGIN_KINDS } from "../../../services/recovery/origins.js";
 import { isTerminalIssueStatus } from "../domain/policy.js";
-import type { WatchdogRunReader, WatchdogWriter } from "../application/ports.js";
+import type { FindLatestDecisionResult, WatchdogRunReader, WatchdogWriter } from "../application/ports.js";
 import type {
   EvaluationIssueSnapshot,
   FoldOutcome,
@@ -159,43 +160,62 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
     return row?.pending ?? true;
   }
 
-  async function findLatestDecision(companyId: string, runId: string, now: Date) {
-    const [quietUntilRows, dismissedRows] = await Promise.all([
-      db
-        .select({
+  async function findLatestDecisions(companyId: string, runIds: readonly string[], now: Date) {
+    const ids = [...new Set(runIds)];
+    const result = new Map<string, FindLatestDecisionResult>();
+    if (ids.length === 0) return result;
+    // Combine active snooze/continue and false-positive dismissal lookups into
+    // one indexed scan over (company_id, run_id, created_at), returning at most
+    // two rows per run (latest quiet-until + dismissed marker).
+    const decisionBucket = sql`case when ${heartbeatRunWatchdogDecisions.decision} = 'dismissed_false_positive' then 0 else 1 end`;
+    const rows = await db
+      .selectDistinctOn(
+        [heartbeatRunWatchdogDecisions.runId, decisionBucket],
+        {
+          runId: heartbeatRunWatchdogDecisions.runId,
           decision: heartbeatRunWatchdogDecisions.decision,
           snoozedUntil: heartbeatRunWatchdogDecisions.snoozedUntil,
-        })
-        .from(heartbeatRunWatchdogDecisions)
-        .where(
-          and(
-            eq(heartbeatRunWatchdogDecisions.companyId, companyId),
-            eq(heartbeatRunWatchdogDecisions.runId, runId),
-            inArray(heartbeatRunWatchdogDecisions.decision, ["snooze", "continue"]),
-            gt(heartbeatRunWatchdogDecisions.snoozedUntil, now),
-          ),
-        )
-        .orderBy(desc(heartbeatRunWatchdogDecisions.createdAt))
-        .limit(1),
-      db
-        .select({ id: heartbeatRunWatchdogDecisions.id })
-        .from(heartbeatRunWatchdogDecisions)
-        .where(
-          and(
-            eq(heartbeatRunWatchdogDecisions.companyId, companyId),
-            eq(heartbeatRunWatchdogDecisions.runId, runId),
+        },
+      )
+      .from(heartbeatRunWatchdogDecisions)
+      .where(
+        and(
+          eq(heartbeatRunWatchdogDecisions.companyId, companyId),
+          inArray(heartbeatRunWatchdogDecisions.runId, ids),
+          or(
             eq(heartbeatRunWatchdogDecisions.decision, "dismissed_false_positive"),
+            and(
+              inArray(heartbeatRunWatchdogDecisions.decision, ["snooze", "continue"]),
+              gt(heartbeatRunWatchdogDecisions.snoozedUntil, now),
+            ),
           ),
-        )
-        .limit(1),
-    ]);
-    const quietUntilRow = quietUntilRows[0];
-    return {
-      dismissedFalsePositive: dismissedRows.length > 0,
-      quietUntilDecision: quietUntilRow && quietUntilRow.snoozedUntil
-        ? { decision: quietUntilRow.decision as "snooze" | "continue", snoozedUntil: quietUntilRow.snoozedUntil }
-        : null,
-    };
+        ),
+      )
+      .orderBy(heartbeatRunWatchdogDecisions.runId, decisionBucket, desc(heartbeatRunWatchdogDecisions.createdAt));
+    const quietUntilByRun = new Map<string, { decision: "snooze" | "continue"; snoozedUntil: Date }>();
+    const dismissed = new Set<string>();
+    for (const row of rows) {
+      if (row.decision === "dismissed_false_positive") {
+        dismissed.add(row.runId);
+      } else if (
+        (row.decision === "snooze" || row.decision === "continue")
+        && row.snoozedUntil
+        && !quietUntilByRun.has(row.runId)
+      ) {
+        quietUntilByRun.set(row.runId, { decision: row.decision, snoozedUntil: row.snoozedUntil });
+      }
+    }
+    for (const runId of ids) {
+      result.set(runId, {
+        dismissedFalsePositive: dismissed.has(runId),
+        quietUntilDecision: quietUntilByRun.get(runId) ?? null,
+      });
+    }
+    return result;
+  }
+
+  async function findLatestDecision(companyId: string, runId: string, now: Date): Promise<FindLatestDecisionResult> {
+    return (await findLatestDecisions(companyId, [runId], now)).get(runId)!;
   }
 
   function selectEvaluationIssueSnapshot() {
@@ -211,21 +231,29 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
     };
   }
 
-  async function findOpenStaleRunEvaluation(companyId: string, runId: string): Promise<EvaluationIssueSnapshot | null> {
-    const [row] = await db
-      .select(selectEvaluationIssueSnapshot())
+  async function findOpenStaleRunEvaluations(companyId: string, runIds: readonly string[]) {
+    const ids = [...new Set(runIds)];
+    const result = new Map<string, EvaluationIssueSnapshot>();
+    if (ids.length === 0) return result;
+    const rows = await db
+      .selectDistinctOn([issues.originId], selectEvaluationIssueSnapshot())
       .from(issues)
       .where(
         and(
           eq(issues.companyId, companyId),
           eq(issues.originKind, STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND),
-          eq(issues.originId, runId),
+          inArray(issues.originId, ids),
           visibleIssueCondition(),
           notInArray(issues.status, ["done", "cancelled"]),
         ),
       )
-      .limit(1);
-    return row ?? null;
+      .orderBy(issues.originId);
+    for (const row of rows) if (row.originId) result.set(row.originId, row);
+    return result;
+  }
+
+  async function findOpenStaleRunEvaluation(companyId: string, runId: string): Promise<EvaluationIssueSnapshot | null> {
+    return (await findOpenStaleRunEvaluations(companyId, [runId])).get(runId) ?? null;
   }
 
   async function findEvaluationIssueById(companyId: string, issueId: string): Promise<EvaluationIssueSnapshot | null> {
@@ -502,9 +530,10 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
       const runningCount = Number(runningCountRow?.count ?? 0);
       const nextAgentStatus = runningCount > 0 ? "running" : "idle";
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
+      const now = new Date();
       await tx
         .update(agents)
-        .set({ status: nextAgentStatus, lastHeartbeatAt: new Date(), updatedAt: new Date() })
+        .set({ status: nextAgentStatus, lastHeartbeatAt: settledHeartbeat(now), updatedAt: now })
         .where(and(
           eq(agents.id, input.run.agentId),
           eq(agents.companyId, companyId),
@@ -532,7 +561,9 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
     findRunForCompany,
     isRuntimeSettlementPending,
     findLatestDecision,
+    findLatestDecisions,
     findOpenStaleRunEvaluation,
+    findOpenStaleRunEvaluations,
     findEvaluationIssueById,
     findLatestSameRunTerminalEvidence,
     findSourceIssue,

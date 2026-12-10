@@ -1,3 +1,4 @@
+import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { isLockedIssueStub } from "@/components/LockedIssueChip";
 import { IssuePullRequestLinks } from "../IssuePullRequestLinks";
 import { useIssueWorkProducts } from "../../hooks/useIssueWorkProducts";
@@ -32,13 +33,14 @@ import { useIssuePlanDocument } from "@/hooks/useIssuePlanDocument";
 import { useIssueDocuments } from "@/hooks/useIssueDocuments";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
 import { selectArtifactAttachments } from "@/lib/issue-artifacts";
-import { projectsApi } from "../../api/projects";
 import { useCompany } from "../../context/CompanyContext";
 import { useSidebar } from "../../context/SidebarContext";
 import { queryKeys } from "../../lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "../../lib/native-model-catalog";
 import { buildCompanyUserInlineOptions, buildCompanyUserLabelMap, buildCompanyUserProfileMap, isAgentTaskTarget } from "../../lib/company-members";
 import { ISSUE_OVERRIDE_ADAPTER_TYPES, type IssueModelLane } from "../../lib/issue-assignee-overrides";
+import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { useProjectOrder } from "../../hooks/useProjectOrder";
 import {
   getRecentAssigneeIds,
@@ -49,7 +51,13 @@ import {
 import { getRecentProjectIds } from "../../lib/recent-projects";
 import { orderItemsBySelectedAndRecent } from "../../lib/recent-selections";
 import { formatAssigneeUserLabel, formatUserLabel } from "../../lib/assignees";
-import { buildExecutionPolicy, stageParticipantValues } from "../../lib/issue-execution-policy";
+import {
+  buildExecutionPolicy,
+  getPendingExecutionStageForUser,
+  stageParticipantValues,
+  statusRequiresExecutionStageDecision,
+} from "../../lib/issue-execution-policy";
+import { ExecutionStageDecisionCard } from "../ExecutionStageDecisionCard";
 import { useExecutionPolicy } from "../../hooks/useExecutionPolicy";
 import {
   areAutomaticMonitorChecksPaused,
@@ -106,6 +114,14 @@ import {
   type WorkspaceRuntimeControlRequest,
 } from "../WorkspaceRuntimeControls";
 import { ExternalObjectRows } from "./external-object-rows";
+import {
+  IssueChannelRow,
+  IssueClaimLeaseRow,
+  IssueKvLabelsRow,
+  IssueProfileAttributionRow,
+  IssueResultSchemaRow,
+  type KvLabelMutationPayload,
+} from "./structured-task-rows";
 import {
   asRecord,
   compactRecord,
@@ -203,6 +219,8 @@ interface IssuePropertiesProps {
   issueLinkState?: unknown;
   onAddSubIssue?: () => void;
   onUpdate: (data: Record<string, unknown>) => void;
+  onFocusExecutionDecision?: () => void;
+  onSubmitExecutionDecision?: (data: Record<string, unknown>) => Promise<boolean>;
   inline?: boolean;
   /** Whether an agent run is currently in flight on this issue, so the assignee
    * picker can warn that reassigning will interrupt it. */
@@ -218,6 +236,14 @@ interface IssuePropertiesProps {
   sidePanelContentOnly?: boolean;
   /** Overrides the fetched Context row (Storybook fixtures); null hides it. */
   contextUsage?: import("react").ReactNode;
+  canEditKvLabels?: boolean;
+  onUpdateKvLabels?: (
+    payload: KvLabelMutationPayload,
+  ) =>
+    | Promise<{ kvLabels?: Record<string, string> } | void>
+    | { kvLabels?: Record<string, string> }
+    | void;
+  leaseNowMs?: number;
 }
 
 export interface IssuePropertiesDocumentDeepLink {
@@ -246,6 +272,8 @@ export function IssueProperties({
   issueLinkState,
   onAddSubIssue,
   onUpdate,
+  onFocusExecutionDecision,
+  onSubmitExecutionDecision,
   inline,
   hasActiveRun = false,
   externalObjects,
@@ -257,6 +285,9 @@ export function IssueProperties({
   documentDeepLink,
   sidePanelContentOnly = false,
   contextUsage,
+  canEditKvLabels = true,
+  onUpdateKvLabels,
+  leaseNowMs,
 }: IssuePropertiesProps) {
   const policyResult = useExecutionPolicy(issue.executionPolicy);
   const policyAvailable = policyResult.success;
@@ -452,8 +483,7 @@ export function IssueProperties({
     enabled: !!companyId,
   });
   const { data: projects } = useQuery({
-    queryKey: queryKeys.projects.list(companyId!, { includeArchived: true }),
-    queryFn: () => projectsApi.list(companyId!, { includeArchived: true }),
+    ...companyProjectsQuery(companyId!, { includeArchived: true }),
     enabled: !!companyId,
   });
   const activeProjects = useMemo(
@@ -758,8 +788,11 @@ export function IssueProperties({
   const assigneeAdapterType = assignee?.adapterType ?? null;
   const assigneeAdapterOverrides = issue.assigneeAdapterOverrides ?? null;
   const showAssigneeAdapterOptions = assigneeAdapterOverrides !== null;
+  const cloud = Boolean(useCloudInstance());
+  const harnessPolicy = useCloudHarnessPolicy();
   const supportsAssigneeOverrides = Boolean(
-    assigneeAdapterType && (ISSUE_OVERRIDE_ADAPTER_TYPES.has(assigneeAdapterType) || nativeCatalog),
+    assigneeAdapterType && (!cloud || harnessPolicy.isCloudHarnessAllowed(assigneeAdapterType, assignee?.adapterConfig))
+      && (ISSUE_OVERRIDE_ADAPTER_TYPES.has(assigneeAdapterType) || nativeCatalog),
   );
   const assigneeOverrideLane = overrideLane(assigneeAdapterOverrides);
   const assigneeOverrideAdapterConfig = asRecord(assigneeAdapterOverrides?.adapterConfig);
@@ -1111,6 +1144,11 @@ export function IssueProperties({
     }
     return `${stageLabel} pending${participantLabel ? ` with ${participantLabel}` : ""}`;
   })();
+  const pendingExecutionStage = useMemo(
+    () => getPendingExecutionStageForUser(issue, currentUserId),
+    [issue, currentUserId],
+  );
+  const inlineExecutionDecisionNoteRef = useRef<HTMLTextAreaElement | null>(null);
   useEffect(() => {
     setMonitorAtInput(toDateTimeLocalValue(executionPolicy?.monitor?.nextCheckAt));
     setMonitorNotesInput(executionPolicy?.monitor?.notes ?? "");
@@ -2371,7 +2409,20 @@ export function IssueProperties({
             {...taskStatusIconProps(issue)}
             glyphContainerClassName="inline-flex size-6 shrink-0 items-center justify-center"
             blockerAttention={issue.blockerAttention}
-            onChange={(status) => onUpdate({ status })}
+            onChange={(status) => {
+              if (statusRequiresExecutionStageDecision(status, pendingExecutionStage)) {
+                if (onFocusExecutionDecision) {
+                  onFocusExecutionDecision();
+                  return;
+                }
+                if (onSubmitExecutionDecision) {
+                  inlineExecutionDecisionNoteRef.current?.scrollIntoView?.({ block: "nearest" });
+                  inlineExecutionDecisionNoteRef.current?.focus();
+                  return;
+                }
+              }
+              onUpdate({ status });
+            }}
             showLabel
           />
         </PropertyRow>
@@ -2468,6 +2519,14 @@ export function IssueProperties({
         >
           {labelsContent}
         </PropertyPicker>
+
+        <IssueChannelRow issue={issue} />
+
+        <IssueKvLabelsRow
+          issue={issue}
+          canEdit={canEditKvLabels}
+          onUpdateKvLabels={onUpdateKvLabels}
+        />
       </PropertySection>
 
       <PropertySection title="Relationships" streamlined={streamlinedPropertiesEnabled}>
@@ -2654,6 +2713,13 @@ export function IssueProperties({
       </PropertySection>
 
       <PropertySection title="Execution" streamlined={streamlinedPropertiesEnabled}>
+        <IssueClaimLeaseRow
+          issue={issue}
+          resolveAgentName={(id) => agentName(id)}
+          resolveUserName={(id) => actualUserLabel(id)}
+          nowMs={leaseNowMs}
+        />
+        <IssueResultSchemaRow issue={issue} />
         {/* Read-only: agents set the policy, the board does not. */}
         {reviewPolicyBadge ? (
           <PropertyRow label="Approvals">
@@ -2714,9 +2780,39 @@ export function IssueProperties({
           </PropertyRow>
         )}
 
+        {pendingExecutionStage ? (
+          onFocusExecutionDecision ? (
+            <PropertyRow label="">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onFocusExecutionDecision}
+                data-testid="issue-properties-execution-decision-action"
+              >
+                Record decision
+              </Button>
+            </PropertyRow>
+          ) : onSubmitExecutionDecision ? (
+            <div className="pt-1.5">
+              <ExecutionStageDecisionCard
+                issue={issue}
+                currentUserId={currentUserId}
+                onSubmit={onSubmitExecutionDecision}
+                noteRef={inlineExecutionDecisionNoteRef}
+                variant="compact"
+              />
+            </div>
+          ) : null
+        ) : null}
+
         {showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "workspace_busy" ? (
           <PropertyRow label="Workspace">
             <span className="text-sm text-muted-foreground">Waiting for workspace</span>
+          </PropertyRow>
+        ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "environment_provider_wait" ? (
+          <PropertyRow label="Sandbox">
+            <span className="text-sm text-muted-foreground">Waiting for the provider</span>
           </PropertyRow>
         ) : showScheduledRetryRow && scheduledRetryContent ? (
           <PropertyPicker
@@ -2948,7 +3044,13 @@ export function IssueProperties({
       ) : null}
 
       <PropertySection title="About" streamlined={streamlinedPropertiesEnabled}>
-        {originatingActor ? (
+        {issue.createdByProfile?.trim() && !issue.createdByAgentId ? (
+          <IssueProfileAttributionRow
+            createdByProfile={issue.createdByProfile}
+            createdByUserId={issue.createdByUserId}
+            resolvedHumanLabel={creatorUserLabel ?? originatingUserProfile?.label ?? null}
+          />
+        ) : originatingActor ? (
           <PropertyRow label="Originating">
             {originatingActor.kind === "agent" ? (
               <Link

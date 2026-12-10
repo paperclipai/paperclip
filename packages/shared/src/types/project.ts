@@ -9,7 +9,8 @@ import type { AgentEnvConfig } from "./secrets.js";
 export interface ProjectGitAuthorization {
   grantId: string | null;
   authorizedByUserId: string | null;
-  options: Array<{ grantId: string; connectionName: string; login: string }>;
+  authorizedRepositoryIds?: string[];
+  options: Array<{ grantId: string; connectionName: string; login: string; repositoryIds?: string[] }>;
 }
 
 export type ProjectWorkspaceSourceType = "local_path" | "git_repo" | "remote_managed" | "non_git_path";
@@ -107,10 +108,21 @@ export interface ProjectDiscoveryPage {
   nextCursor: string | null;
 }
 
+export interface ProjectEnvironmentOptions {
+  groups: Array<{
+    storageProviderPluginId: string | null;
+    requiresGitAuthorization?: boolean;
+    environments: Array<{ id: string; name: string }>;
+  }>;
+  defaultEnvironmentId: string | null;
+  error: string | null;
+}
+
 export interface ProjectWorkspaceProviderConfiguration {
   source: "project" | "core";
   pluginId: string | null;
   displayName: string;
+  requiresGitAuthorization?: boolean;
   providers: Array<{ id: string; displayName: string; isDefault: boolean }>;
   effectivePolicy: ProjectExecutionWorkspacePolicy | null;
   error: string | null;
@@ -120,6 +132,7 @@ export interface Project {
   id: string;
   companyId: string;
   urlKey: string;
+  configurationWarnings?: import("../runner-configuration-warnings.js").AgentConfigurationWarning[];
   /** @deprecated Use goalIds / goals instead */
   goalId: string | null;
   goalIds: string[];
@@ -134,6 +147,13 @@ export interface Project {
   privacyOwnerUserId?: string | null;
   status: ProjectStatus;
   leadAgentId: string | null;
+  /**
+   * PAP-749 task 1d: the project's decision owner. A Needs You card on this
+   * project's work that names no person goes to this user's "For you" list,
+   * before the company's default decision owner. Placement only — the resolver
+   * policy still gates who may act. Omitted by older servers/fixtures.
+   */
+  decisionOwnerUserId?: string | null;
   targetDate: string | null;
   color: string | null;
   icon: string | null;

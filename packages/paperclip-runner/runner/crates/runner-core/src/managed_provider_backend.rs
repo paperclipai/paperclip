@@ -2003,6 +2003,7 @@ fn terminal_events(state: &ManagedDurableState, event_type: &str) -> Vec<Normali
             "ownerClass": "human",
         })] },
         "artifacts": [],
+        "runnerFallback": true,
     });
     let turn_terminal_state = if succeeded {
         "completed"
@@ -2617,6 +2618,8 @@ mod tests {
             reconnect_delay: Duration::from_millis(1),
             reconnect_grace: None,
             max_runtime: Duration::from_secs(60),
+            turn_scoped: false,
+            controller_silence: crate::durable::DEFAULT_CONTROLLER_SILENCE,
         }
     }
 

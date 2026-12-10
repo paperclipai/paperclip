@@ -41,6 +41,13 @@ On the CLI engine, version and `--effort` capability probes have a bounded
 20-second budget when `timeoutSec` is zero or unset. A positive run timeout below
 20 seconds also limits these probes, with a minimum probe budget of one second.
 
+The local ACP engine normally uses the Claude Code bundled with the ACP bridge.
+If that version is too old for the selected model, the task shows the bundled
+version and the minimum it needs. Paperclip saves follow-up messages while the
+incompatible ACP configuration is blocked. To continue, select a compatible model,
+set `CLAUDE_CODE_EXECUTABLE` in the agent's `env` to the absolute path of a compatible
+Claude Code executable, or set `engine: cli` to use a compatible local CLI.
+
 ## Default model
 
 An omitted, empty, or whitespace-only `model` uses Claude Opus 5
@@ -97,7 +104,7 @@ What the adapter does automatically:
 On-call checklist if you see this in production:
 
 - Confirm `errorCode` is `claude_poisoned_previous_message_id` in the run row — that means the guards fired correctly and the issue auto-recovers on the next heartbeat.
-- If the same issue still loops after one heartbeat, check that `agentTaskSessions` for that `(agentId, taskKey)` was cleared. If not, the adapter return value was lost (e.g. a malformed run finalization) — escalate; do **not** manually edit the row, file a child issue with the run id.
+- If the same issue still loops after one heartbeat, check that `agentTaskSessions` for that `(agentId, taskKey)` was cleared. If not, the adapter return value was lost (e.g. a malformed run finalization) — escalate; do **not** manually edit the row, include the run id in the escalation.
 - For remote execution targets (sandbox/SSH), the poisoned JSONL is on the remote and the adapter only logs the cleanup intent. The fresh-session retry still succeeds because it uses a new session id, and the server-side `clearSession: true` is authoritative regardless of remote disk state.
 
 ## Skills Injection

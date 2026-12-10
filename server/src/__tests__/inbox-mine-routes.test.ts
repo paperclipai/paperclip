@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { agents, authUsers, companyMemberships, heartbeatRuns, issueInboxArchives, issues } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, heartbeatRuns, issueInboxArchives, issues } from "@paperclipai/db";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, type CompactIssue, type InboxMineSnapshot } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -94,6 +94,7 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     const rich = await request(app).get(`/api/companies/${f.companyId}/issues`)
       .query({ view: "rows", ids: failureIds.join(","), includeRoutineExecutions: true, limit: 100 }).expect(200);
 
+    expect(snapshot.companyId).toBe(f.companyId);
     expect(snapshot.userId).toBe(f.userId);
     expect(snapshot.issues).toEqual(index.body);
     expect(snapshot.failureRuns).toEqual(failures.body);
@@ -105,6 +106,19 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     expect(snapshot.contextIssues.find(row => row.id === resolvedTask.id)?.interruption).toMatchObject({ state: "resolved", canRetry: false });
     expect(snapshot.failureRuns.map(run => run.agentId)).not.toContain(supersededAgent.id);
     expect(snapshotResponse.headers["cache-control"]).toBe("private, no-store");
+    const timingPhases = new Map((snapshotResponse.headers["server-timing"] ?? "").split(", ").map((entry: string) => {
+      const match = /^([a-z_]+);dur=(\d+\.\d)$/.exec(entry);
+      expect(match, entry).not.toBeNull();
+      return [match![1]!, Number(match![2])] as const;
+    }));
+    for (const phase of [
+      "paperclip_inbox", "inbox_access", "inbox_issues", "inbox_parents", "inbox_failures", "inbox_failure_context",
+      "inbox_issues_candidates", "inbox_issues_query", "inbox_issues_labels", "inbox_issues_user_stats", "inbox_issues_read_stats",
+      "inbox_issues_last_activity", "inbox_issues_archives", "inbox_issues_live_descendants",
+    ]) expect(timingPhases.get(phase), phase).toBeGreaterThanOrEqual(0);
+    // Attribution: list sub-phases run inside inbox_issues, and every phase inside the request.
+    expect(timingPhases.get("inbox_issues")!).toBeGreaterThanOrEqual(timingPhases.get("inbox_issues_candidates")! + timingPhases.get("inbox_issues_query")! - 0.2);
+    expect(timingPhases.get("paperclip_inbox")!).toBeGreaterThanOrEqual(timingPhases.get("inbox_issues")! - 0.1);
     expect(snapshot).not.toHaveProperty("failureError");
     expect(snapshot).not.toHaveProperty("contextError");
   });
@@ -142,6 +156,51 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     const legacy = await request(app).get(`/api/companies/${f.companyId}/heartbeat-runs`)
       .query({ summary: true, latestFailuresOnly: true, limit: 200 }).expect(200);
     expect(snapshot.failureRuns).toEqual(legacy.body);
+  });
+
+  it("limits an agent's Mine read to tasks the agent may open", async () => {
+    const f = await seed("Agent Mine privacy");
+    const owner = `owner-${randomUUID()}`;
+    const agent = await addAgent(f.companyId);
+    const privateId = randomUUID();
+    const visible = await addTask(f.companyId, owner, { title: "OPEN_OWNER_TASK" });
+    await addTask(f.companyId, owner, {
+      id: privateId, identifier: "AMP-77", title: "PRIVATE_OWNER_TITLE", description: "PRIVATE_OWNER_DESCRIPTION",
+      visibility: "private", privacyRootIssueId: privateId, responsibleUserId: owner,
+    });
+    const app = appFor(null, {}, { type: "agent", agentId: agent.id, companyId: f.companyId, source: "agent_key" });
+
+    await request(app).get(`/api/issues/${privateId}`).expect(404);
+    const res = await request(app).get("/api/agents/me/inbox/mine").query({ userId: owner }).expect(200);
+
+    expect((res.body as Array<{ id: string }>).map(row => row.id)).toEqual([visible.id]);
+    for (const leaked of [privateId, "AMP-77", "PRIVATE_OWNER_TITLE", "PRIVATE_OWNER_DESCRIPTION"]) {
+      expect(JSON.stringify(res.body)).not.toContain(leaked);
+    }
+  });
+
+  it("keeps an agent's assigned private task in its queue only when its responsible user may open it", async () => {
+    const f = await seed("Agent queue privacy");
+    const other = `other-${randomUUID()}`;
+    const agent = await addAgent(f.companyId);
+    const ownId = randomUUID(), otherId = randomUUID();
+    await addTask(f.companyId, f.userId, {
+      id: ownId, title: "OWN_PRIVATE_TASK", visibility: "private", privacyRootIssueId: ownId,
+      responsibleUserId: f.userId, assigneeAgentId: agent.id,
+    });
+    await addTask(f.companyId, other, {
+      id: otherId, title: "OTHER_PRIVATE_TASK", visibility: "private", privacyRootIssueId: otherId,
+      responsibleUserId: other, assigneeAgentId: agent.id,
+    });
+    const app = appFor(null, {}, {
+      type: "agent", agentId: agent.id, companyId: f.companyId, source: "agent_key", onBehalfOfUserId: f.userId,
+    });
+
+    const queue = await request(app).get("/api/agents/me/inbox-lite").expect(200);
+    expect((queue.body as Array<{ id: string }>).map(row => row.id)).toEqual([ownId]);
+    const mine = await request(app).get("/api/agents/me/inbox/mine").query({ userId: f.userId }).expect(200);
+    expect((mine.body as Array<{ id: string }>).map(row => row.id)).toEqual([ownId]);
+    expect(JSON.stringify([queue.body, mine.body])).not.toContain("OTHER_PRIVATE_TASK");
   });
 
   it("owns the 100-task and 200-run bounds and rejects caller filters or unauthorized identities", async () => {
@@ -284,7 +343,13 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
       release();
       const responses = await Promise.all(requests);
       expect(responses.every(response => response.status === 200)).toBe(true);
-      if (coalesced) expect((await coalesced).headers["x-paperclip-request-cache"]).toBe("coalesced");
+      if (coalesced) {
+        const shared = await coalesced as { headers: Record<string, string> };
+        expect(shared.headers["x-paperclip-request-cache"]).toBe("coalesced");
+        // The coalesced reader reports the shared read's phases, not only its own access check.
+        expect(shared.headers["server-timing"]).toMatch(/inbox_issues;dur=/);
+        expect(shared.headers["server-timing"]).toMatch(/inbox_issues_query;dur=/);
+      }
       // The aborted snapshot can outlive the seven ordinary reads. A coalesced
       // response waits for that compute to settle before we require a fresh one.
       const settled = await request(app).get(snapshotPath).expect(200);
@@ -298,5 +363,41 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
       await aborted;
       await Promise.allSettled(requests);
     }
+  });
+
+  it("serves the Mine snapshot by case-insensitive company prefix with strict company access enforcement", async () => {
+    const f = await seed("Prefix snapshot");
+    const foreign = await seed("Foreign prefix snapshot");
+    const [companyRow] = await ctx.db
+      .select({ issuePrefix: companies.issuePrefix })
+      .from(companies)
+      .where(eq(companies.id, f.companyId));
+    const [foreignRow] = await ctx.db
+      .select({ issuePrefix: companies.issuePrefix })
+      .from(companies)
+      .where(eq(companies.id, foreign.companyId));
+    await addTask(f.companyId, f.userId, { title: "Prefix task" });
+
+    const app = appFor(f.userId);
+    const byId = await request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200);
+    const byPrefix = await request(app)
+      .get(`/api/companies/by-prefix/${companyRow!.issuePrefix.toLowerCase()}/inbox/mine`)
+      .expect(200);
+    expect(byPrefix.body).toEqual(byId.body);
+    expect(byPrefix.body.companyId).toBe(f.companyId);
+    expect(byPrefix.headers["cache-control"]).toBe("private, no-store");
+
+    // Rejects unexpected query parameters just like the ID route.
+    await request(app)
+      .get(`/api/companies/by-prefix/${companyRow!.issuePrefix}/inbox/mine?limit=10`)
+      .expect(400);
+
+    // Unknown or inaccessible company prefixes both return 404 (no prefix enumeration).
+    await request(app).get("/api/companies/by-prefix/NO_SUCH_PREFIX/inbox/mine").expect(404);
+    await request(app).get(`/api/companies/by-prefix/${foreignRow!.issuePrefix}/inbox/mine`).expect(404);
+
+    // Unauthenticated callers are rejected with 401.
+    const anonApp = appFor(null);
+    await request(anonApp).get(`/api/companies/by-prefix/${companyRow!.issuePrefix}/inbox/mine`).expect(401);
   });
 });

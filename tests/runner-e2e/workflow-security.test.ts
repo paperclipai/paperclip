@@ -146,13 +146,16 @@ describe("public repository paid workflow security", () => {
       expect(pnpmSetupStepIndexes, name).toHaveLength(trustedPnpmBootstraps[name as keyof typeof trustedPnpmBootstraps]);
       for (const pnpmSetupStepIndex of pnpmSetupStepIndexes) {
         const pnpmSetupStep = steps[pnpmSetupStepIndex]!;
-        const nodeBootstrapStep = steps[pnpmSetupStepIndex - 1]!;
+        const nodeBootstrapStep = steps.slice(0, pnpmSetupStepIndex).findLast(step => step.includes("uses: actions/setup-node@"))!;
         expect(nodeBootstrapStep, name).toContain("uses: actions/setup-node@");
         expect(nodeBootstrapStep, name).not.toContain("cache: pnpm");
 
-        const nodeVersionMatch = nodeBootstrapStep.match(
-          /^\s*node-version:\s*["']?(\d+)(?:\.(\d+))?/mu,
-        );
+        const nodeVersionFile = nodeBootstrapStep.match(/^\s*node-version-file:\s*["']?([^\s"']+)/mu)?.[1];
+        if (nodeVersionFile) expect(nodeVersionFile, name).toBe(".nvmrc");
+        const nodeVersion = nodeVersionFile
+          ? (await readFile(path.join(repositoryRoot, nodeVersionFile), "utf8")).trim()
+          : nodeBootstrapStep.match(/^\s*node-version:\s*["']?([^\s"']+)/mu)?.[1] ?? "";
+        const nodeVersionMatch = nodeVersion.match(/^(\d+)(?:\.(\d+))?/u);
         expect(nodeVersionMatch, name).not.toBeNull();
         const nodeMajor = Number(nodeVersionMatch![1]);
         const nodeMinor = Number(nodeVersionMatch![2] ?? 0);
@@ -704,6 +707,11 @@ describe("public repository paid workflow security", () => {
     expect(buildJob).toContain(
       "node packages/paperclip-runner/scripts/materialize-opencode-binary.mjs",
     );
+    // The source server imports the plugin SDK from generated output. Build,
+    // check and ship it once so a missing dist fails here, not in every cell.
+    expect(buildJob).toContain("node scripts/ensure-plugin-build-deps.mjs");
+    expect(buildJob).toMatch(/archive_paths=\(\n(?:\s+\S+\n)*?\s+packages\/plugins\/sdk\/dist\n/u);
+    expect(testJob).toContain("Campaign outputs lack $entry");
     expect(buildJob).toContain("runner-e2e-build-bundle.tar.gz.sha256");
     expect(buildJob).toContain("runner-e2e-provider-pack.tar.gz.sha256");
     expect(buildJob).toContain(
