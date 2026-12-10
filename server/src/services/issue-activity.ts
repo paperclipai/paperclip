@@ -1,9 +1,9 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { issues } from "@paperclipai/db";
-import type { IssueActivityDay } from "@paperclipai/shared";
+import type { IssueActivityDay, LowTrustBoundary } from "@paperclipai/shared";
 import { executionIssueCondition } from "./issue-visibility.js";
-import { participatedByAgentCondition } from "./issues.js";
+import { lowTrustBoundaryIssueCondition, participatedByAgentCondition } from "./issues.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 
 export const ISSUE_ACTIVITY_WINDOW_DAYS = 14;
@@ -25,7 +25,18 @@ export function issueActivityService(db: Db) {
        * private tasks the caller cannot open (RAM-3348). Callers must pass
        * `issueReadSqlCondition(db, actor)`.
        */
-      filters: { participantAgentId?: string; readCondition: SQL<boolean> },
+      filters: {
+        participantAgentId?: string;
+        readCondition: SQL<boolean>;
+        /**
+         * Present only for a low-trust agent whose company-scope read was
+         * refused: the aggregate must then be confined to the same
+         * containment boundary the sibling list/count reads apply
+         * (RAM-3348), or it would leak company-wide activity the agent may
+         * not see. A caller with company-scope read omits it.
+         */
+        lowTrustBoundary?: (LowTrustBoundary & { companyId: string }) | null;
+      },
     ): Promise<IssueActivityDay[]> => {
       const windowStart = new Date();
       windowStart.setUTCDate(windowStart.getUTCDate() - (ISSUE_ACTIVITY_WINDOW_DAYS - 1));
@@ -34,6 +45,9 @@ export function issueActivityService(db: Db) {
       const participantCondition = filters.participantAgentId
         ? sql`AND ${participatedByAgentCondition(companyId, filters.participantAgentId)}`
         : sql``;
+      const boundaryCondition = filters.lowTrustBoundary
+        ? lowTrustBoundaryIssueCondition(companyId, filters.lowTrustBoundary)
+        : null;
 
       const rows = (await retryIdempotentDatabaseOperation(() => db.execute(sql`
         SELECT
@@ -45,6 +59,7 @@ export function issueActivityService(db: Db) {
         WHERE ${issues.companyId} = ${companyId}
           AND ${executionIssueCondition()}
           AND ${filters.readCondition}
+          ${boundaryCondition ? sql`AND ${boundaryCondition}` : sql``}
           AND ${issues.createdAt} >= ${windowStart.toISOString()}::timestamptz
           ${participantCondition}
         GROUP BY date, status, priority

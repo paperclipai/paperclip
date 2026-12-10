@@ -108,6 +108,30 @@ describeEmbeddedPostgres("issue activity service", () => {
     expect(activity.find((r) => r.date === utcDateKey(outsideWindow))).toBeUndefined();
   });
 
+  // RAM-3348: a low-trust agent without company-scope read must only see
+  // activity inside its containment boundary, the same way the sibling
+  // company-wide list/count reads confine it. Returning the unconfined
+  // aggregate leaked day/status/priority counts for tasks outside it.
+  it("confines the aggregate to a low-trust agent's containment boundary", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Boundary Co", issuePrefix: "BND" });
+    const today = utcDay(0);
+
+    await db.insert(issues).values([
+      { id: randomUUID(), companyId, title: "In boundary", status: "todo", priority: "high", createdAt: today, projectId: null },
+      { id: randomUUID(), companyId, title: "Outside boundary", status: "todo", priority: "high", createdAt: today, projectId: null },
+    ]);
+
+    const activity = await issueActivityService(db).last14Days(companyId, {
+      readCondition: READ_ALL,
+      // A boundary with no ids/root matches nothing — the same "contained to
+      // nothing" shape `archiveMember`'s callers produce (a boundary that
+      // has no open scope yields `false`).
+      lowTrustBoundary: { companyId },
+    });
+    expect(activity).toEqual([]);
+  });
+
   // RAM-3348 Greptile finding 1: without a read condition, this aggregate
   // leaked the creation dates, statuses, priorities, and counts of private
   // tasks the caller cannot open. `readCondition` is required precisely so

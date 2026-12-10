@@ -9641,11 +9641,35 @@ export function issueRoutes(
       return;
     }
     const participantAgentId = req.query.participantAgentId as string | undefined;
-    const activity = await issueActivity.last14Days(companyId, {
-      participantAgentId,
-      readCondition: await issueReadSqlCondition(db, req.actor),
-    });
-    res.json(activity);
+    const readCondition = await issueReadSqlCondition(db, req.actor);
+    if (await actorCanReadCompanyScope(req, companyId)) {
+      res.json(await issueActivity.last14Days(companyId, { participantAgentId, readCondition }));
+      return;
+    }
+    // Mirror the sibling company-wide list/count reads: an actor without
+    // company-scope access is either denied outright or, as a low-trust
+    // agent, confined to its containment boundary. Returning the
+    // company-wide aggregate unconfined here would leak day/status/priority
+    // counts for tasks outside that boundary — more granular than the
+    // dashboard's coarse totals, so it cannot be treated as public.
+    const trustResolution =
+      req.actor.type === "agent"
+        ? await resolveAgentTrustForIssue(
+            { agentId: req.actor.agentId, runId: req.actor.runId },
+            companyId,
+            null,
+          )
+        : null;
+    if (trustResolution?.kind === "denied") throw forbidden(trustResolution.detail);
+    if (trustResolution?.kind === "low_trust_review") {
+      res.json(await issueActivity.last14Days(companyId, {
+        participantAgentId,
+        readCondition,
+        lowTrustBoundary: trustResolution.boundary,
+      }));
+      return;
+    }
+    res.status(403).json({ error: "Issue activity is outside this actor's authorization boundary" });
   });
 
   router.get("/companies/:companyId/issues/count", async (req, res) => {
