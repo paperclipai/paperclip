@@ -1429,8 +1429,15 @@ describe("IssueThreadInteractionCard tool-action card", () => {
     const interaction = structuredClone(pendingToolActionWriteInteraction);
     interaction.payload.toolAction!.approvalId = "aaaaaaa1-1111-4111-8111-111111111111";
     const host = renderCard({ interaction, onAcceptInteraction: vi.fn(), onRejectInteraction: vi.fn(), presentationVariant });
-    expect(host.querySelector('a[href="/approvals/aaaaaaa1-1111-4111-8111-111111111111"]')).not.toBeNull();
+    const link = host.querySelector('a[href="/approvals/aaaaaaa1-1111-4111-8111-111111111111"]');
+    expect(link).not.toBeNull();
     expect(host.textContent).toContain("board approval");
+    const noteClass = link!.parentElement!.className;
+    if (presentationVariant === "coordinator-decision") {
+      expect(noteClass).not.toContain("mt-3");
+    } else {
+      expect(noteClass).toContain("mt-3");
+    }
   });
 
   it("keeps reviewed argument values visible across preview paragraphs", () => {

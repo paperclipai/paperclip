@@ -2065,7 +2065,7 @@ function RequestToolActionCard({
   const formalApprovalId = typeof payload.approvalId === "string" && payload.approvalId.trim().length > 0
     ? payload.approvalId : null;
   const formalApprovalNote = isPending && formalApprovalId ? (
-    <p className="mt-3 text-xs text-muted-foreground">
+    <p className={cn("text-xs text-muted-foreground", !compact && "mt-3")}>
       This action also requires a formal board approval before it can run.{" "}
       <Link to={`/approvals/${formalApprovalId}`} className="underline underline-offset-4 hover:text-foreground">Review the board approval</Link>
     </p>
