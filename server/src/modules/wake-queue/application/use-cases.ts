@@ -170,6 +170,23 @@ async function runReleaseDrain(
     }
     processedWakeIds.add(candidate.id);
 
+    // A parked monitor wake is stale once the monitor was re-armed for a
+    // later time while the wake waited behind the active run.
+    if (
+      (candidate.wakeReason ?? candidate.reason) === "issue_monitor_due" &&
+      issue.monitorNextCheckAt &&
+      issue.monitorNextCheckAt.getTime() > input.now.getTime()
+    ) {
+      await ports.transaction.cancelDeferredWake({
+        companyId: run.companyId,
+        wakeId: candidate.id,
+        agentId: candidate.agentId,
+        reason: "Monitor was re-armed for a later time",
+        now: input.now,
+      });
+      continue;
+    }
+
     if (locked.handoffAssigneeAgentId && candidate.agentId !== locked.handoffAssigneeAgentId) {
       preservedWakeIds.push(candidate.id);
       continue;
