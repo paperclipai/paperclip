@@ -660,7 +660,7 @@ function Settings({
           </div>
         )}
         <AlertDialog open={channelToRemove !== null} onOpenChange={(open) => { if (!open && !removeChannel.isPending) setChannelToRemove(null); }}>
-          <AlertDialogContent>
+          <AlertDialogContent className={ANALYTICS_MASK_CLASS}>
             <AlertDialogHeader>
               <AlertDialogTitle>Remove {channelToRemove?.label}?</AlertDialogTitle>
               <AlertDialogDescription>
