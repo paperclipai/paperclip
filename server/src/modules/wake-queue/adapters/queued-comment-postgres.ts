@@ -1,3 +1,7 @@
+import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
+import { assertAgentInteraction } from "../../../services/agent-interaction-policy.js";
+import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
+import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
 import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
 import { notifyNativeStatusReassessment } from "../../../services/native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-workspace-export-notifications.js";
@@ -5,9 +9,9 @@ import { notifyCancelledWorkspacePreservation } from "../../../services/cancelle
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
 import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, connectionIntentDeliveries, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import {
   buildQueuedCommentQueueSnapshot,
@@ -18,10 +22,13 @@ import {
 } from "../../../services/issue-queued-comment-queue.js";
 import { logActivity as persistActivityLogRow, type ActivityPublication } from "../../../services/activity-log.js";
 import { decideQueuedCommentWakeLookup } from "../domain/policy.js";
+import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { firstTurnClaimedCommentIds, firstTurnQueuedCommentIds, firstTurnWakeColumns } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
 import type {
   LockedQueuedCommentState,
+  QueuedCommentActor,
   QueuedCommentActivityLogInput,
   QueuedCommentActivityPublication,
   QueuedCommentIssueLockWriter,
@@ -52,9 +59,19 @@ export type QueuedCommentQueuePostgresAdapterDeps = {
   syncCommentExternalObjectsSafely(commentId: string, tx: Db): Promise<void>;
 };
 
-function buildTransaction(tx: Db, companyId: string, issueId: string, deps: QueuedCommentQueuePostgresAdapterDeps): QueuedCommentQueueTransaction {
+function buildTransaction(tx: Db, companyId: string, issueId: string, deps: QueuedCommentQueuePostgresAdapterDeps, wakeAgentId: string, actor: QueuedCommentActor): QueuedCommentQueueTransaction {
+  // Messages the active run took into its first turn leave the visible queue
+  // but stay on the wake until that turn is accepted, so a run that fails
+  // before then still leaves them queued. Queue edits keep them.
+  let heldByFirstTurn: string[] = [];
   return {
     async updateCommentBody({ issueId, commentId, body, updatedAt }) {
+      const [existing] = await tx.select({ body: issueComments.body }).from(issueComments).where(and(
+        eq(issueComments.id, commentId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId)));
+      if (!existing) return false;
+      await assertAgentInteraction(tx, { companyId, actorAgentId: actor.actorType === "agent" ? actor.actorId : null,
+        operation: "comment", issueId, texts: body === existing.body ? [] : [body], lock: true });
+      await notifyStatusCardIssueChange(tx, companyId);
       const updated = await tx
         .update(issueComments)
         .set({ body, updatedAt })
@@ -65,13 +82,15 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
     },
 
     async touchIssueUpdatedAt({ issueId, updatedAt }) {
+      await notifyStatusCardIssueChange(tx, companyId);
       await tx.update(issues).set({ updatedAt }).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
     },
 
     async updateWakeQueuedCommentIds({ wakeId, payload, ids, updatedAt }) {
+      const kept = [...heldByFirstTurn.filter((id) => !ids.includes(id)), ...ids];
       const row = await tx
         .update(agentWakeupRequests)
-        .set({ payload: withQueuedCommentIdsInWakePayload(payload, ids), updatedAt })
+        .set({ payload: withQueuedCommentIdsInWakePayload(payload, kept), updatedAt })
         .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, companyId)))
         .returning()
         .then((rows) => rows[0]);
@@ -99,7 +118,24 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
       return row ? (row as IssueComment) : null;
     },
 
+    async settleSavedResponseDelivery({ interactionId, now }) {
+      await tx.update(connectionIntentDeliveries).set({ deliveredAt: now }).where(and(
+        eq(connectionIntentDeliveries.interactionId, interactionId),
+        eq(connectionIntentDeliveries.companyId, companyId), isNull(connectionIntentDeliveries.deliveredAt)));
+    },
+
     async cancelWake({ wakeId, reason, now }) {
+      if (heldByFirstTurn.length > 0) {
+        const [held] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+          .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, companyId)));
+        if (held) {
+          await tx.update(agentWakeupRequests)
+            .set({ payload: withQueuedCommentIdsInWakePayload(held.payload, heldByFirstTurn), updatedAt: now })
+            .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, companyId)));
+          return;
+        }
+      }
+      await notifyStrandedAgentStatus(tx, { companyId, agentId: wakeAgentId });
       await notifyChatInboundWakeNotices(tx, { companyId, issueId });
       await tx
         .update(agentWakeupRequests)
@@ -108,6 +144,7 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
     },
 
     async cancelQueueRun({ queueRunId, reason, now }) {
+      await notifyExecutionRunWork(tx, { companyId, runId: queueRunId });
       await notifyUnsafeWorkspaceExportRecovery(tx, { companyId, issueId });
       await notifyInstructionCollection(tx, { companyId, runId: queueRunId });
       await notifyExternalAgentSettlement(tx, { companyId, runId: queueRunId });
@@ -132,7 +169,13 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
     },
 
     async buildQueueSnapshot({ issue, actor, wake, state, queueRun, activeRun }): Promise<IssueQueuedCommentQueue> {
-      const commentIds = queuedCommentIdsFromWakePayload(wake?.payload ?? null);
+      const response = wake && queuedInteractionId(wake.payload)
+        ? await readQueuedInteractionResponse(tx, companyId, issue.id, wake.payload)
+        : null;
+      const wakeCommentIds = queuedCommentIdsFromWakePayload(wake?.payload ?? null);
+      const claimed = state === "deferred" ? firstTurnClaimedCommentIds(activeRun) : new Set<string>();
+      if (wake) heldByFirstTurn = wakeCommentIds.filter((id) => claimed.has(id));
+      const commentIds = wakeCommentIds.filter((id) => !claimed.has(id));
       const rows =
         commentIds.length > 0
           ? await tx
@@ -147,10 +190,13 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
               )
           : [];
       const byId = new Map(rows.map((row) => [row.id, row]));
-      const comments = commentIds.flatMap((id) => {
-        const row = byId.get(id);
-        return row && !row.deletedAt ? [row] : [];
-      });
+      const receiptEntry = response ? queuedInteractionEntry(response, actor) : null;
+      const comments: Array<IssueComment | (typeof rows)[number]> = wake && queuedInteractionId(wake.payload)
+        ? receiptEntry ? [receiptEntry.comment] : []
+        : commentIds.flatMap((id) => {
+            const row = byId.get(id);
+            return row && !row.deletedAt ? [row] : [];
+          });
 
       const assignedAgent = issue.assigneeAgentId
         ? await tx
@@ -175,7 +221,7 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
       const steeringDisposition: IssueQueuedCommentQueue["steeringDisposition"] =
         steering.kind === "probe" ? "temporarily_unavailable" : steering.kind;
 
-      return buildQueuedCommentQueueSnapshot({
+      const queue = buildQueuedCommentQueueSnapshot({
         issueId: issue.id,
         queueId: wake?.id ?? null,
         state,
@@ -186,6 +232,22 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         actorType: actor.actorType,
         actorId: actor.actorId,
       });
+      if (wake && queuedInteractionId(wake.payload)) {
+        queue.entries = receiptEntry ? [receiptEntry] : [];
+        return queue;
+      }
+      // Same view as the read path: what the starting run's first turn takes is sent.
+      const firstTurnWake = wake && state === "deferred" && activeRun?.status === "running" && wakeCommentIds.length > 0
+        ? await tx.select(firstTurnWakeColumns).from(agentWakeupRequests)
+            .where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, companyId)))
+            .limit(1).then((wakeRows) => wakeRows[0] ?? null)
+        : null;
+      const firstTurnCommentIds = wake && firstTurnWake && activeRun
+        ? await firstTurnQueuedCommentIds(tx, { companyId, issueId: issue.id, runId: activeRun.id,
+            wake: { ...firstTurnWake, status: wake.status, payload: wake.payload } })
+        : [];
+      if (firstTurnCommentIds.length > 0) queue.firstTurnCommentIds = firstTurnCommentIds;
+      return queue;
     },
 
     async syncCommentReferences(commentId) {
@@ -252,7 +314,8 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
         const lookup = decideQueuedCommentWakeLookup({
           wakePresent: wakeRow !== null,
           wakeIssueIdMatches: readNonEmptyString(wakePayload.issueId) === input.issue.id,
-          hasQueuedCommentIds: queuedCommentIdsFromWakePayload(wakeRow?.payload ?? null).length > 0,
+          hasQueuedCommentIds: queuedCommentIdsFromWakePayload(wakeRow?.payload ?? null).length > 0
+            || Boolean(queuedInteractionId(wakeRow?.payload ?? null)),
           wakeStatus: wakeRow?.status ?? null,
           wakeHasRunId: Boolean(wakeRow?.runId),
         });
@@ -308,7 +371,7 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
               .then((rows) => rows[0] ?? null)
           : null;
 
-        const transaction = buildTransaction(tx, companyId, input.issue.id, deps);
+        const transaction = buildTransaction(tx, companyId, input.issue.id, deps, wakeRow.agentId, input.actor);
         const wake = toWakeRow(wakeRow);
         const queueRun = queueRunRow ? toRunRow(queueRunRow) : null;
         const activeRun = activeRunRow ? toRunRow(activeRunRow) : null;
@@ -322,7 +385,10 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
           activeRun,
         });
 
-        const locked: LockedQueuedCommentState = { wake, state, queueRun, activeRun, queue };
+        const locked: LockedQueuedCommentState = { wake, state, queueRun, activeRun, queue,
+          savedResponse: Boolean(queuedInteractionId(wakeRow.payload)) };
+        await assertAgentInteraction(tx, { companyId, actorAgentId: input.actor.actorType === "agent" ? input.actor.actorId : null,
+          operation: "comment", issueId: input.issue.id, lock: true });
         return fn(locked, transaction);
       });
     },

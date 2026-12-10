@@ -1,3 +1,5 @@
+import { projectEnvironmentOptions } from "../services/project-environments.js";
+import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } from "../services/protected-environment-keys.js";
 import { projectGitAuthorizationService } from "../services/project-git-authorization.js";
 import { skillAccessRequestContext } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
@@ -53,8 +55,6 @@ import {
 import { assertCanManageProjectWorkspaceRuntimeServices } from "./workspace-runtime-service-authz.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { appendWithCap } from "../adapters/utils.js";
-import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
-import { environmentService } from "../services/environments.js";
 import { secretService } from "../services/secrets.js";
 
 const WORKSPACE_CONTROL_OUTPUT_MAX_CHARS = 256 * 1024;
@@ -86,7 +86,6 @@ export function projectRoutes(db: Db) {
     enabled: async () => (await instanceSettings.getExperimental()).enableExternalObjects === true,
   });
   const strictSecretsMode = process.env.PAPERCLIP_SECRETS_STRICT_MODE === "true";
-  const environmentsSvc = environmentService(db);
 
   /**
    * Managed-sandbox-only policy (`enableManagedSandboxOnly`): a project
@@ -113,19 +112,24 @@ export function projectRoutes(db: Db) {
     );
   }
 
-  async function assertProjectEnvironmentSelection(companyId: string, environmentId: string | null | undefined) {
-    if (environmentId === undefined || environmentId === null) return;
-    await assertEnvironmentSelectionForCompany(environmentsSvc, companyId, environmentId, {
-      allowedDrivers: ["local", "ssh", "sandbox"],
-    });
-  }
-
-  function readProjectPolicyEnvironmentId(policy: unknown): string | null | undefined {
-    if (!policy || typeof policy !== "object" || !("environmentId" in policy)) {
-      return undefined;
+  /**
+   * PAP-749 task 1d: the project's decision owner gets this project's ownerless
+   * Needs You cards, so only a board user may choose them, and they must be an
+   * active member of the company. `null` clears it; agents cannot change it.
+   */
+  async function assertProjectDecisionOwner(
+    req: Request,
+    companyId: string,
+    decisionOwnerUserId: unknown,
+    current: string | null = null,
+  ) {
+    if (decisionOwnerUserId === undefined || decisionOwnerUserId === current) return;
+    if (req.actor.type !== "board") throw forbidden("Only board users can set a project's decision owner");
+    if (typeof decisionOwnerUserId !== "string") return;
+    const membership = await access.getMembership(companyId, "user", decisionOwnerUserId);
+    if (membership?.status !== "active") {
+      throw unprocessable("Project decision owner must be an active member of this company");
     }
-    const environmentId = (policy as { environmentId?: unknown }).environmentId;
-    return typeof environmentId === "string" || environmentId === null ? environmentId : undefined;
   }
 
   async function resolveCompanyIdForProjectReference(req: Request) {
@@ -271,13 +275,23 @@ export function projectRoutes(db: Db) {
   }
 
   async function filterProjectsForActor<T extends { id: string; companyId: string }>(req: Request, rows: T[]) {
-    const decisions = await Promise.all(rows.map((project) =>
-      access.decide({
-        actor: req.actor,
-        action: "project:read",
-        resource: { type: "project", companyId: project.companyId, projectId: project.id },
-      })
-    ));
+    if (rows.length === 0) return [];
+    const resources = rows.map((project) => ({
+      type: "project" as const,
+      companyId: project.companyId,
+      projectId: project.id,
+    }));
+    const decisions = typeof access.decideReads === "function"
+      ? await access.decideReads(req.actor, resources)
+      : await Promise.all(
+          resources.map((resource) =>
+            access.decide({
+              actor: req.actor,
+              action: "project:read",
+              resource,
+            }),
+          ),
+        );
     return rows.filter((_, index) => decisions[index]?.allowed);
   }
 
@@ -297,6 +311,14 @@ export function projectRoutes(db: Db) {
     res.json(await toolAccessService(db).listProjectRepositories(companyId, viewer.userId, viewer.localTrusted));
   });
 
+  router.get("/companies/:companyId/project-git-authorizations", async (req, res) => {
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    if (!req.actor.userId) throw forbidden("A signed-in user is required");
+    res.json(await projectGitAuthorizationService(db).options(companyId, req.actor.userId));
+  });
+
   router.get("/projects/:id/git-authorization", async (req, res) => {
     assertBoard(req);
     const project = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Project not found");
@@ -313,14 +335,22 @@ export function projectRoutes(db: Db) {
     res.json(await projectGitAuthorizationService(db).set(project.companyId, project.id, req.actor.userId, req.body.grantId));
   });
 
-  router.put("/projects/:id/repositories", validate(z.object({ repositoryIds: z.array(z.string().regex(/^\d+$/)) })), async (req, res) => {
+  router.put("/projects/:id/repositories", validate(z.object({ repositoryIds: z.array(z.string().regex(/^\d+$/)), gitAuthorizationGrantId: z.string().uuid().optional() }).strict()), async (req, res) => {
     assertBoard(req);
     const project = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Project not found");
     if (!project) return;
     if (!(await assertProjectReadAllowed(req, res, project))) return;
     if (!(await assertProjectWorkspaceWriteAllowed(req, res, project))) return;
     const repositories = await selectedRepositories(req, project.companyId, req.body.repositoryIds, project.workspaces);
-    const updated = await svc.replaceRepositories(project.id, repositories);
+    const result = await db.transaction(async tx => {
+      const updated = await projectService(tx as unknown as Db).replaceRepositories(project.id, repositories);
+      const publication = req.body.gitAuthorizationGrantId
+        ? await projectGitAuthorizationService(tx as unknown as Db).setInTransaction(project.companyId, project.id,
+          req.actor.userId!, req.body.gitAuthorizationGrantId) : null;
+      return { updated, publication };
+    });
+    if (result.publication) publishActivity(result.publication);
+    const updated = result.updated;
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: project.companyId, actorType: actor.actorType, actorId: actor.actorId,
@@ -375,24 +405,36 @@ export function projectRoutes(db: Db) {
     res.json(summary);
   });
 
+  router.get("/companies/:companyId/project-environments", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    res.json(await projectEnvironmentOptions(db, companyId, {
+      userId: req.actor.type === "board" ? req.actor.userId : req.actor.onBehalfOfUserId,
+      agentId: req.actor.type === "agent" ? req.actor.agentId : null,
+    }));
+  });
+
   router.post("/companies/:companyId/projects", validate(createProjectSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     type CreateProjectPayload = Parameters<typeof svc.create>[1] & {
       workspace?: Parameters<typeof svc.createWorkspace>[1];
       repositoryIds?: string[];
+      environmentId?: string;
+      expectedStorageProviderPluginId?: string | null;
     };
 
-    const { workspace, repositoryIds, repositoryUrls, idempotencyKey, ...projectData } = req.body as CreateProjectPayload & { idempotencyKey?: string; repositoryUrls?: string[] };
+    const { workspace, repositoryIds, repositoryUrls, idempotencyKey, environmentId, expectedStorageProviderPluginId, gitAuthorizationGrantId, ...projectData } = req.body as CreateProjectPayload & { idempotencyKey?: string; repositoryUrls?: string[]; gitAuthorizationGrantId?: string };
+    if (gitAuthorizationGrantId) {
+      assertBoard(req);
+      if (!req.actor.userId) throw forbidden("A signed-in user must authorize project GitHub access");
+    }
     const receiptOnly = req.get("X-Paperclip-Receipt-Only") === "true";
     if (receiptOnly && !idempotencyKey) throw unprocessable("Project receipt recovery requires an idempotency key");
     projectData.privacyOwnerUserId = req.actor.type === "board" ? req.actor.userId ?? null : req.actor.type === "agent" ? req.actor.onBehalfOfUserId ?? null : null;
     const runContext = req.actor.type === "agent" && req.actor.source === "agent_jwt" && req.actor.runId
       ? await projectToolContext(db, req.actor, true) : null;
-    await assertProjectEnvironmentSelection(
-      companyId,
-      readProjectPolicyEnvironmentId(projectData.executionWorkspacePolicy),
-    );
+    await assertProjectDecisionOwner(req, companyId, projectData.decisionOwnerUserId);
     assertNoAgentHostWorkspaceCommandMutation(
       req,
       [
@@ -408,11 +450,13 @@ export function projectRoutes(db: Db) {
         { strictMode: strictSecretsMode, fieldPath: "env" },
       );
     }
+    const configurationWarnings = projectData.env !== undefined
+      ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), projectData.env, "env") : [];
     if (workspace && (repositoryIds || repositoryUrls)) throw unprocessable("Use either workspace or repositoryIds/repositoryUrls when creating a project");
     const urlRepositories = (repositoryUrls ?? []).map(normalizeProjectRepositoryUrl);
     const repositories = repositoryIds ? await selectedRepositories(req, companyId, repositoryIds) : null;
     const actor = getActorInfo(req);
-    const fingerprint = createHash("sha256").update(JSON.stringify({ projectData, workspace, repositoryIds, repositoryUrls })).digest("hex");
+    const fingerprint = createHash("sha256").update(JSON.stringify({ projectData, workspace, repositoryIds, repositoryUrls, environmentId, expectedStorageProviderPluginId, ...(gitAuthorizationGrantId ? { gitAuthorizationGrantId } : {}) })).digest("hex");
     const receiptKey = idempotencyKey ? `project:${companyId}:${actor.actorId}:${runContext?.issue.id ?? "board"}:${idempotencyKey}` : null;
     const result = await db.transaction(async (tx) => {
       if (receiptKey) {
@@ -451,13 +495,19 @@ export function projectRoutes(db: Db) {
           if (prior.details?.fingerprint !== fingerprint) throw conflict("Project idempotency key was used with different inputs");
           const project = await projectService(tx as unknown as Db).getById(prior.entityId);
           if (!project) throw conflict("Previously created project is no longer available");
-          return { project, publication: null, duplicate: true };
+          return { project, publication: null, gitPublication: null, duplicate: true };
         }
       }
       if (receiptOnly) return null;
       if (runContext && !museActor) await projectToolContext(tx as unknown as Db, req.actor, true);
       const service = projectService(tx as unknown as Db);
-      const project = repositories ? await service.createWithRepositories(companyId, projectData, repositories) : await service.create(companyId, projectData);
+      const environment = {
+        environmentId,
+        expectedStorageProviderPluginId,
+        userId: req.actor.type === "board" ? req.actor.userId : req.actor.onBehalfOfUserId,
+        agentId: req.actor.type === "agent" ? req.actor.agentId : null,
+      };
+      const project = repositories ? await service.createWithRepositories(companyId, projectData, repositories, environment) : await service.create(companyId, projectData, environment);
       if (project.visibility === "private") await addActorAsPrivateProjectPrincipal(req, project, tx as unknown as Db);
       const attachedUrls = new Set((repositories ?? []).map(repo => repo.url.toLowerCase()));
       const registeredUrls: typeof urlRepositories = [];
@@ -469,6 +519,11 @@ export function projectRoutes(db: Db) {
       }
       const createdWorkspace = workspace ? await service.createWorkspace(project.id, workspace) : null;
       if (workspace && !createdWorkspace) throw unprocessable("Invalid project workspace payload");
+      if (project.env) await secretsSvc.syncEnvBindingsForTarget?.(
+        companyId, { targetType: "project", targetId: project.id }, project.env, { db: tx },
+      );
+      const gitPublication = gitAuthorizationGrantId ? await projectGitAuthorizationService(tx as unknown as Db)
+        .setInTransaction(companyId, project.id, req.actor.userId!, gitAuthorizationGrantId) : null;
       const hydrated = await service.getById(project.id);
       const activity = await persistActivity(tx as unknown as Db, {
         companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId,
@@ -485,17 +540,17 @@ export function projectRoutes(db: Db) {
           ...(receiptKey ? { idempotencyKey: receiptKey, fingerprint } : {}),
         },
       });
-      return { project: hydrated ?? project, publication: activity.publication, duplicate: false };
+      return { project: hydrated ?? project, publication: activity.publication, gitPublication, duplicate: false };
     });
     if (!result) { res.status(204).end(); return; }
     if (result.publication) publishActivity(result.publication);
-    if (result.project.env) await secretsSvc.syncEnvBindingsForTarget?.(companyId, { targetType: "project", targetId: result.project.id }, result.project.env);
+    if (result.gitPublication) publishActivity(result.gitPublication);
     if (result.duplicate) { res.status(200).json(result.project); return; }
     const telemetryClient = getTelemetryClient();
     if (telemetryClient) {
       trackProjectCreated(telemetryClient);
     }
-    res.status(result.duplicate ? 200 : 201).json(result.project);
+    res.status(result.duplicate ? 200 : 201).json({ ...result.project, ...(configurationWarnings.length ? { configurationWarnings } : {}) });
   });
 
   router.patch("/projects/:id", validate(updateProjectSchema), async (req, res) => {
@@ -512,10 +567,7 @@ export function projectRoutes(db: Db) {
       req,
       collectProjectExecutionWorkspaceCommandPaths(body.executionWorkspacePolicy),
     );
-    await assertProjectEnvironmentSelection(
-      existing.companyId,
-      readProjectPolicyEnvironmentId(body.executionWorkspacePolicy),
-    );
+    await assertProjectDecisionOwner(req, existing.companyId, body.decisionOwnerUserId, existing.decisionOwnerUserId ?? null);
     if (typeof body.archivedAt === "string") {
       body.archivedAt = new Date(body.archivedAt);
     }
@@ -525,17 +577,20 @@ export function projectRoutes(db: Db) {
         fieldPath: "env",
       });
     }
-    const project = await svc.update(id, body);
+    const configurationWarnings = body.env !== undefined
+      ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), body.env, "env") : [];
+    const project = body.env === undefined
+      ? await svc.update(id, body)
+      : await db.transaction(async (tx) => {
+        const updated = await projectService(tx as unknown as Db).update(id, body);
+        if (updated) await secretsSvc.syncEnvBindingsForTarget?.(
+          updated.companyId, { targetType: "project", targetId: updated.id }, updated.env, { db: tx },
+        );
+        return updated;
+      });
     if (!project) {
       res.status(404).json({ error: "Project not found" });
       return;
-    }
-    if (body.env !== undefined) {
-      await secretsSvc.syncEnvBindingsForTarget?.(
-        project.companyId,
-        { targetType: "project", targetId: project.id },
-        project.env,
-      );
     }
 
     const actor = getActorInfo(req);
@@ -556,7 +611,7 @@ export function projectRoutes(db: Db) {
       },
     });
 
-    res.json(project);
+    res.json({ ...project, ...(configurationWarnings.length ? { configurationWarnings } : {}) });
   });
 
   router.get("/projects/:id/access-members", async (req, res) => {

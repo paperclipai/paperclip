@@ -22,6 +22,10 @@ export interface Breadcrumb {
   trailing?: ReactNode;
   /** Stable identity for the action, following leadingKey semantics. */
   trailingKey?: string;
+  /** Optional control that replaces the visible label and its leading/trailing nodes. */
+  control?: ReactNode;
+  /** Stable identity for the control, following leadingKey semantics. */
+  controlKey?: string;
 }
 
 interface BreadcrumbContextValue {
@@ -58,6 +62,7 @@ function breadcrumbsEqual(left: Breadcrumb[], right: Breadcrumb[]) {
       || left[index]?.identifier !== right[index]?.identifier
       || left[index]?.leadingKey !== right[index]?.leadingKey
       || left[index]?.trailingKey !== right[index]?.trailingKey
+      || left[index]?.controlKey !== right[index]?.controlKey
     ) {
       return false;
     }
@@ -68,7 +73,12 @@ function breadcrumbsEqual(left: Breadcrumb[], right: Breadcrumb[]) {
 export function buildDocumentTitle(breadcrumbs: Breadcrumb[], companyName?: string | null) {
   const pageParts = breadcrumbs.length === 0
     ? []
-    : [...breadcrumbs].reverse().map((breadcrumb) => breadcrumb.label);
+    : [...breadcrumbs].reverse().map((breadcrumb) => {
+      const identifier = breadcrumb.identifier?.trim();
+      return identifier && identifier !== breadcrumb.label.trim()
+        ? `${identifier} — ${breadcrumb.label}`
+        : breadcrumb.label;
+    });
   const companyPart = companyName?.trim() ? [companyName.trim()] : [];
   const parts = [...pageParts, ...companyPart, "Paperclip"];
   return parts.join(" • ");
