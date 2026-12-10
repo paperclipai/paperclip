@@ -1662,6 +1662,11 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
       expect(staleResponse.status).toBe(409);
       const staleBody = await staleResponse.json() as { details?: { reason?: string; commentIds?: string[] } };
       expect(staleBody.details).toMatchObject({ reason: "newer_comment_not_delivered", commentIds: [humanComment.id] });
+      expect(staleBody.details).toMatchObject({
+        retryable: true,
+        comments: [{ id: humanComment.id, authorUserId: "local-board", createdAt: expect.any(String) }],
+      });
+      expect(staleBody.details).not.toHaveProperty("comments.0.body");
       const afterStale = await fetch(`${fixture.apiUrl}/api/issues/${fixture.issueId}/interactions`);
       expect(afterStale.status).toBe(200);
       expect(await afterStale.json()).toEqual([]);

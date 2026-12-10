@@ -572,6 +572,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
   it("rejects a source-run question when a newer human comment was not delivered", async () => {
     const fixture = await seedSourceQuestionFixture({ paperclipWake: { comments: [] } });
     const commentId = randomUUID();
+    const earlierCommentId = randomUUID();
     await db.insert(issueComments).values({
       id: commentId,
       companyId: fixture.companyId,
@@ -579,21 +580,40 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       authorType: "user",
       authorUserId: "board-user",
       body: "The requested scope is already specified.",
+      createdAt: new Date("2026-07-25T12:03:00.000Z"),
+      updatedAt: new Date("2026-07-25T12:03:00.000Z"),
+    });
+    await db.insert(issueComments).values({
+      id: earlierCommentId,
+      companyId: fixture.companyId,
+      issueId: fixture.issueId,
+      authorType: "user",
+      authorUserId: "other-user",
+      body: "SECRET-BODY-TEXT",
       createdAt: new Date("2026-07-25T12:01:00.000Z"),
       updatedAt: new Date("2026-07-25T12:01:00.000Z"),
     });
 
-    await expect(interactionsSvc.create(
+    const rejection = await interactionsSvc.create(
       { id: fixture.issueId, companyId: fixture.companyId },
       questionCreateInput(fixture.runId),
       { agentId: fixture.agentId, runId: fixture.runId },
-    )).rejects.toMatchObject({
+    ).then(() => null, (error: unknown) => error as { status: number; details: Record<string, unknown> });
+    expect(rejection).toMatchObject({
       status: 409,
       details: expect.objectContaining({
         reason: "newer_comment_not_delivered",
-        commentIds: [commentId],
+        commentIds: expect.arrayContaining([commentId, earlierCommentId]),
+        retryable: true,
+        retryHint: expect.stringContaining("next wake"),
       }),
     });
+    expect(rejection!.details.comments).toEqual([
+      { id: earlierCommentId, createdAt: "2026-07-25T12:01:00.000Z", authorUserId: "other-user" },
+      { id: commentId, createdAt: "2026-07-25T12:03:00.000Z", authorUserId: "board-user" },
+    ]);
+    expect(JSON.stringify(rejection!.details)).not.toContain("SECRET-BODY-TEXT");
+    expect(JSON.stringify(rejection!.details)).not.toContain("already specified");
     expect(await interactionsSvc.listForIssue(fixture.issueId)).toEqual([]);
   });
 
