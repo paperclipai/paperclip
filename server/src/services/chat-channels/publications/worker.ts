@@ -1033,8 +1033,11 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                 }
                 const isControlPublication =
                   publication.idempotencyKey.startsWith("control:");
+                const isInboundWakeNotice = Boolean(
+                  parseInboundWakePublicationKey(publication.idempotencyKey),
+                );
                 const authoredComment =
-                  !isControlPublication && publication.commentId
+                  !isControlPublication && !isInboundWakeNotice && publication.commentId
                     ? await tx
                         .select({
                           authorType: issueComments.authorType,
@@ -1050,13 +1053,14 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                         .limit(1)
                         .then((rows) => rows[0] ?? null)
                     : null;
-                const outboundActorKind = isControlPublication
-                  ? "system"
-                  : authoredComment?.authorType === "user"
-                    ? "linked_user"
-                    : authoredComment?.authorType === "system"
-                      ? "system"
-                      : "agent";
+                const outboundActorKind =
+                  isControlPublication || isInboundWakeNotice
+                    ? "system"
+                    : authoredComment?.authorType === "user"
+                      ? "linked_user"
+                      : authoredComment?.authorType === "system"
+                        ? "system"
+                        : "agent";
                 const outboundActorUserId =
                   authoredComment?.authorType === "user"
                     ? authoredComment.authorUserId

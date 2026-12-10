@@ -1136,14 +1136,19 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       )
       .returning({ id: chatPublications.id });
     if (newlyPublished) {
+      const sendActor = send.send.actor as EmailActor | null | undefined;
       emitChatChannelMessageAfterCommit({
         endpoint,
         direction: "outbound",
         messageKind: "email",
         conversationId: send.publication.conversationId,
         issueId: send.publication.issueId,
-        actorKind: "agent",
-        actorUserId: endpoint.sponsorUserId,
+        actorKind: sendActor?.agentId
+          ? "agent"
+          : sendActor?.userId
+            ? "linked_user"
+            : "system",
+        actorUserId: sendActor?.userId ?? endpoint.sponsorUserId,
         hasAttachments: (message.attachments?.length ?? 0) > 0,
         isDm: true,
       });
