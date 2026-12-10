@@ -494,6 +494,37 @@
       "evidenceLimit": "Live proof covers anonymous MCP initialize/discovery and one narrow public React documentation lookup through Paperclip's actual Apps connection and Test dialog, including a successful repeat after reload. It does not prove elevated API-key rate limits, private-repository access, or any non-public provider content."
     },
     {
+      "app": "aeogeo",
+      "method": "free",
+      "auth": "none",
+      "policy": "endpoint",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Plan an audit, scan one public URL for AI-search readiness and get fixes for failed fundamentals, list rule categories, read sample rules, and get a hook snippet. export_report creates a private shareable report link on aeogeo.site for the scanned URLs; it changes nothing in the user's own systems. The server's tools/list marks five tools read-only and export_report as non-read-only, non-destructive, open-world.",
+      "evidence": [
+        "https://aeogeo.site/docs/mcp",
+        "https://registry.modelcontextprotocol.io/v0/servers?search=site.aeogeo"
+      ],
+      "reviewedAt": "2026-12-06",
+      "liveProof": "not-run",
+      "evidenceLimit": "Tool list taken from an unauthenticated tools/list call to https://mcp.aeogeo.site on 2026-12-06 (6 tools). Not yet run through Paperclip's Apps connection and Test dialog."
+    },
+    {
+      "app": "aeogeo",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "provider-default",
+      "providerDefaultReason": "aeogeo's OAuth server defines no scopes to request: the sign-in identifies the buyer's checkout email and the plan decides which tools are available.",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Everything in the free method plus plan tools: scan_site, get_site_scan, fetch_rules, search_rules, get_insights, get_changelog, lint_html, lint_text, audit_schema and set_retention_webhook, with full-detail reports. Tools read public pages and the aeogeo rulebook; set_retention_webhook sets where aeogeo posts a notice for the user's own account and export_report creates private report links. The connection acts as the signed-in aeogeo user.",
+      "evidence": [
+        "https://aeogeo.site/docs/mcp"
+      ],
+      "reviewedAt": "2026-12-06",
+      "liveProof": "not-run"
+    },
+    {
       "app": "ditto",
       "method": "mcp-oauth",
       "auth": "oauth",

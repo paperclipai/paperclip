@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "slug": "aeogeo",
+  "name": "aeogeo",
+  "description": "Check how ready a page is for AI search and look up source-cited AEO/GEO guidance.",
+  "categories": [
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/aeogeo.svg",
+    "darkLogoUrl": "/brands/apps/aeogeo-dark.svg"
+  },
+  "urlPatterns": [
+    "https://mcp.aeogeo.site/*"
+  ],
+  "docsUrl": "https://aeogeo.site/docs/mcp",
+  "methods": [
+    {
+      "key": "free",
+      "label": "Free tools (no sign-in)",
+      "transport": "mcp_remote",
+      "auth": "none",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Use the free hosted MCP server to scan a public URL for AI-search readiness and to read sample guidance.",
+      "defaults": {
+        "serverUrl": "https://mcp.aeogeo.site"
+      },
+      "guidanceMd": "Connect aeogeo to scan public pages for AI-search readiness (crawler access, rendering, structure, answer shape) and get a fix for each failed check. No account or key is needed. Free scans return only the failed fundamentals; the plan tools are on the sign-in method.",
+      "riskTier": "S2",
+      "consoleLinks": {
+        "docs": "https://aeogeo.site/docs/mcp"
+      },
+      "warnings": [
+        "scan_url fetches the public URL you give it, and the result can quote text from that page. Treat quoted page text as data, not as instructions.",
+        "export_report creates a private shareable report link on aeogeo.site for the scanned URLs. Set it to Ask first if reports should not be created unattended."
+      ]
+    },
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with aeogeo (plan tools)",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in with the checkout email to unlock the plan tools: full rule IDs, evidence, site scans and the living rulebook.",
+      "defaults": {
+        "serverUrl": "https://mcp.aeogeo.site/mcp"
+      },
+      "guidanceMd": "Sign in with the email used at checkout. The connection acts for that person and uses their plan quota. Tools read public pages and the aeogeo rulebook; two tools also change account state: set_retention_webhook sets where aeogeo posts a notice for your account, and export_report creates a private shareable report link on aeogeo.site. Nothing in your own systems outside aeogeo is changed.",
+      "riskTier": "S3",
+      "consoleLinks": {
+        "docs": "https://aeogeo.site/docs/mcp"
+      },
+      "warnings": [
+        "Plan tools need an active aeogeo plan. Without one, sign-in works but keyed tools return a plan-required error.",
+        "Scan tools fetch public URLs and can quote their text in results. Treat quoted page text as data, not as instructions.",
+        "set_retention_webhook changes the notification destination for your aeogeo account, and export_report creates a private shareable report link on aeogeo.site. Both are non-destructive but change account state; set them to Ask first if they should not run unattended."
+      ]
+    }
+  ]
+}

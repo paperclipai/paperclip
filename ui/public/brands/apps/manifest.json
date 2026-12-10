@@ -15,6 +15,13 @@
       "localAsset": "/brands/apps/agentmail.svg"
     },
     {
+      "slug": "aeogeo",
+      "provider": "aeogeo",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/aeogeo.svg",
+      "darkAsset": "/brands/apps/aeogeo-dark.svg"
+    },
+    {
       "slug": "airtable",
       "provider": "Airtable",
       "catalogVisible": true,
