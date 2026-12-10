@@ -1838,6 +1838,7 @@ export const requestConfirmationToolActionPayloadSchema = z.object({
   argumentsSummaryJson: z.string().max(20000),
   argumentsHash: z.string().trim().min(1).max(255),
   expiresAt: z.string().datetime({ offset: true }).nullable(),
+  approvalId: z.string().guid().nullable().optional(),
 });
 
 export const requestConfirmationSecretProposalPayloadSchema = z.object({
