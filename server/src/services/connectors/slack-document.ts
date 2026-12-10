@@ -78,15 +78,19 @@ function isUnexpectedSlackDownloadContentType(
   responseHeader: string | null,
   expectedMimeType?: string,
 ): boolean {
-  const responseType = (responseHeader ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
-  if (
-    responseType === "text/html" ||
-    responseType === "application/xhtml+xml"
-  ) {
-    return true;
-  }
+  const responseType =
+    (responseHeader ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
   const expectedType =
     (expectedMimeType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  const isHtmlResponse =
+    responseType === "text/html" ||
+    responseType === "application/xhtml+xml";
+  const expectsHtml =
+    expectedType === "text/html" ||
+    expectedType === "application/xhtml+xml";
+  if (isHtmlResponse) {
+    return !expectsHtml;
+  }
   if (
     responseType.startsWith("text/") &&
     expectedType !== "" &&

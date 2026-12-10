@@ -514,14 +514,28 @@ describe("Slack contracts and transport", () => {
     } as SlackTaskAuthority;
     const api = vi.fn(async (method: string, args?: Record<string, unknown>): Promise<Record<string, unknown>> => {
       if (method === "files.info") {
-        const mime = args?.file === "F0IMG" ? "image/png" : "text/plain";
+        const fileId = String(args?.file);
+        const mime =
+          fileId === "F0IMG"
+            ? "image/png"
+            : fileId === "F0VALIDHTML"
+              ? "text/html"
+              : fileId === "F0NOMIME"
+                ? undefined
+                : "text/plain";
+        const name =
+          fileId === "F0IMG"
+            ? "chart.png"
+            : fileId === "F0VALIDHTML"
+              ? "report.html"
+              : "notes.txt";
         return {
           file: {
-            id: String(args?.file),
-            name: args?.file === "F0IMG" ? "chart.png" : "notes.txt",
-            mimetype: mime,
+            id: fileId,
+            name,
+            ...(mime ? { mimetype: mime } : {}),
             size: 64,
-            url_private_download: `https://files.slack.com/files-pri/T1-${String(args?.file)}/download/file`,
+            url_private_download: `https://files.slack.com/files-pri/T1-${fileId}/download/file`,
             shares: { private: { G0SUPPORT1: [{ ts: "1796875000.123456" }] } },
           },
         };
@@ -597,8 +611,57 @@ describe("Slack contracts and transport", () => {
       status: 403,
     });
 
+    // Missing verified MIME type returning text/html must also fail closed.
+    const preparedNoMime = await prepareSlackForwardedAttachment({
+      db: dmDb,
+      attachment: {
+        type: "file",
+        name: "notes.txt",
+        fetchMetadata: { kind: "slack_forwarded_file", fileId: "F0NOMIME" },
+      },
+      resolveContext: async () => ({
+        authority: dmAuthority,
+        api,
+        botToken: "xoxb-test",
+        destinationChannel: "D0DM1",
+      }),
+      fetchImpl: htmlFetch,
+    });
+    await expect(preparedNoMime.attachment.fetchData!()).rejects.toMatchObject({
+      status: 403,
+    });
+
+    // A valid forwarded HTML file whose files.info verifies text/html must download cleanly.
+    const validHtmlBody = "<!doctype html><html><body><h1>Backup Report</h1></body></html>";
+    const validHtmlFetch = vi.fn(
+      async () =>
+        new Response(validHtmlBody, {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        }),
+    ) as unknown as typeof fetch;
+    const preparedValidHtml = await prepareSlackForwardedAttachment({
+      db: dmDb,
+      attachment: {
+        type: "file",
+        name: "report.html",
+        mimeType: "text/html",
+        fetchMetadata: { kind: "slack_forwarded_file", fileId: "F0VALIDHTML" },
+      },
+      resolveContext: async () => ({
+        authority: dmAuthority,
+        api,
+        botToken: "xoxb-test",
+        destinationChannel: "D0DM1",
+      }),
+      fetchImpl: validHtmlFetch,
+    });
+    const downloadedHtml = await preparedValidHtml.attachment.fetchData!();
+    expect(downloadedHtml.toString("utf8")).toBe(validHtmlBody);
+    expect(insertedBoundaries).toEqual([]);
+
     // Once retained, commitBoundary records slack_private_source in the provided transaction/db.
-    await preparedHtml.commitBoundary(dmDb);
+    await preparedValidHtml.commitBoundary(dmDb);
     expect(insertedBoundaries).toMatchObject([
       {
         kind: "slack_private_source",
