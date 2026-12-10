@@ -257,7 +257,7 @@ test.describe("Onboarding wizard", () => {
     await expect(tabs.getByRole("tab", { name: "Advanced" })).toHaveAttribute("aria-selected", "true");
 
     const row = page.getByRole("radiogroup", { name: "Model source" });
-    await expect(row.getByRole("radio")).toHaveCount(4);
+    await expect(row.getByRole("radio")).toHaveCount(3);
     await row.getByRole("radio", { name: /Gemini/ }).click();
 
     const key = page.getByPlaceholder("Enter API key here");
