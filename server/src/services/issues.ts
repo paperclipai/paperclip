@@ -3007,7 +3007,7 @@ async function getWorkspaceInheritanceIssue(
   return issue;
 }
 
-function participatedByAgentCondition(companyId: string, agentId: string) {
+export function participatedByAgentCondition(companyId: string, agentId: string) {
   return sql<boolean>`
     (
       ${issues.createdByAgentId} = ${agentId}

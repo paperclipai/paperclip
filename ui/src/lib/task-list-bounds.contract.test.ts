@@ -72,3 +72,50 @@ describe("bounded task-list reads (RAM-3346)", () => {
     expect(MY_ISSUES_QUERY_FILTERS.sortDir).toBe("desc");
   });
 });
+
+// RAM-3348 finding 1: the "Last 14 days" charts need a complete count for
+// the window, not a capped, `updated`-sorted recent-issues page re-bucketed
+// by `createdAt`. These fail if a chart call site is ever wired back to the
+// bounded `issues`/`assignedIssues` list instead of the `activity` aggregate.
+const CHART_ACTIVITY_SOURCE_FILES = [
+  "../pages/Dashboard.tsx",
+  "../pages/AgentDetail.production.tsx",
+] as const;
+
+describe("chart inputs use the complete activity aggregate, not a bounded list page (RAM-3348)", () => {
+  it.each([...CHART_ACTIVITY_SOURCE_FILES])("%s feeds PriorityChart/IssueStatusChart from `activity`", (file) => {
+    const text = source(file);
+    const chartCalls = [...text.matchAll(/<(PriorityChart|IssueStatusChart)\s/g)];
+    expect(chartCalls.length, `${file} should render both charts`).toBeGreaterThan(0);
+    for (const match of chartCalls) {
+      const start = match.index!;
+      const end = text.indexOf("/>", start);
+      const call = text.slice(start, end === -1 ? text.length : end);
+      expect(call, `${file}: ${match[1]} must be fed \`activity=\`, not a bounded \`issues=\` page\n${call}`)
+        .toMatch(/\bactivity=\{/);
+      expect(call, `${file}: ${match[1]} must not be fed the bounded recent-issues list\n${call}`)
+        .not.toMatch(/\bissues=\{/);
+    }
+  });
+});
+
+// RAM-3348 finding 2: the relation picker's cycle-guard read must never share
+// a query key with IssueDetail's complete-subtree read — a picker fetch
+// landing on the same key would silently replace the complete list (with
+// `includeBlockedBy`) with its own compact, capped page.
+describe("relation picker descendants query key is distinct from the complete subtree key (RAM-3348)", () => {
+  it("IssueProperties' cycle guard uses relationPickerDescendants, not listByDescendantRoot", () => {
+    const text = source("../components/issue-properties/IssueProperties.tsx");
+    expect(text).toContain("queryKeys.issues.relationPickerDescendants(");
+    expect(text).not.toContain("queryKeys.issues.listByDescendantRoot(");
+  });
+
+  it("the two query-key builders never collide for the same company and root issue", async () => {
+    const { queryKeys } = await import("./queryKeys");
+    const companyId = "11111111-1111-1111-1111-111111111111";
+    const rootIssueId = "22222222-2222-2222-2222-222222222222";
+    const complete = queryKeys.issues.listByDescendantRoot(companyId, rootIssueId);
+    const picker = queryKeys.issues.relationPickerDescendants(companyId, rootIssueId);
+    expect(JSON.stringify(picker)).not.toBe(JSON.stringify(complete));
+  });
+});

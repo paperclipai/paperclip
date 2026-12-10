@@ -104,6 +104,7 @@ import {
   type BudgetPolicySummary,
   type HeartbeatRun,
   type AgentRuntimeState,
+  type IssueActivityDay,
   type LiveEvent,
   isResponsibleUserDenialCode,
   responsibleUserLabel,
@@ -434,6 +435,17 @@ export function AgentDetail() {
       sortField: "updated",
       sortDir: "desc",
     }),
+    enabled: !!resolvedCompanyId && !!resolvedAgentId && needsDashboardData,
+  });
+
+  // RAM-3348: the charts are labelled "Last 14 days" and need a complete
+  // count for that window — the recent-tasks page above is ordered by
+  // `updated` and capped at AGENT_RECENT_TASK_LIMIT, so it silently drops
+  // older-updated tasks created in the window once an agent has more than
+  // that many participated tasks.
+  const { data: issueActivity } = useQuery({
+    queryKey: queryKeys.issues.creationActivity(resolvedCompanyId!, resolvedAgentId ?? undefined),
+    queryFn: ({ signal }) => issuesApi.activity(resolvedCompanyId!, { participantAgentId: resolvedAgentId! }, { signal }),
     enabled: !!resolvedCompanyId && !!resolvedAgentId && needsDashboardData,
   });
 
@@ -1024,6 +1036,7 @@ export function AgentDetail() {
           agent={agent}
           runs={heartbeats ?? []}
           assignedIssues={assignedIssues}
+          issueActivity={issueActivity ?? []}
           runtimeState={runtimeState}
           agentId={agent.id}
           agentRouteId={canonicalAgentRef}
@@ -1310,6 +1323,7 @@ function AgentOverview({
   agent,
   runs,
   assignedIssues,
+  issueActivity,
   runtimeState,
   agentId,
   agentRouteId,
@@ -1317,6 +1331,7 @@ function AgentOverview({
   agent: AgentDetailRecord;
   runs: HeartbeatRun[];
   assignedIssues: { id: string; title: string; status: string; priority: string; identifier?: string | null; createdAt: Date }[];
+  issueActivity: IssueActivityDay[];
   runtimeState?: AgentRuntimeState;
   agentId: string;
   agentRouteId: string;
@@ -1340,11 +1355,11 @@ function AgentOverview({
         {/* PAP-411: "Tasks by Priority" chart hidden behind SHOW_TASK_PRIORITY_UI. */}
         {SHOW_TASK_PRIORITY_UI && (
           <ChartCard title="Tasks by Priority" subtitle="Last 14 days">
-            <PriorityChart issues={assignedIssues} />
+            <PriorityChart activity={issueActivity} />
           </ChartCard>
         )}
         <ChartCard title="Tasks by Status" subtitle="Last 14 days">
-          <IssueStatusChart issues={assignedIssues} />
+          <IssueStatusChart activity={issueActivity} />
         </ChartCard>
         <ChartCard title="Success Rate" subtitle="Last 14 days">
           <SuccessRateChart runs={runs} />

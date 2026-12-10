@@ -24,6 +24,20 @@ export interface DashboardRunActivityDay {
   failedByErrorCode: Record<string, number>;
 }
 
+/**
+ * One day's issue creation counts for a status/priority pair, bounded by
+ * `createdAt` over a fixed window (currently 14 days) rather than by row
+ * count. Complete for the window no matter how many issues it holds — unlike
+ * a capped recent-issues page, which silently drops older rows once the cap
+ * is hit (RAM-3348).
+ */
+export interface IssueActivityDay {
+  date: string;
+  status: string;
+  priority: string;
+  count: number;
+}
+
 export interface DashboardSummary {
   companyId: string;
   agents: {

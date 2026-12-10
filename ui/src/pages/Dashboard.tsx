@@ -195,6 +195,15 @@ export function Dashboard() {
     }, { signal }),
     enabled: !!selectedCompanyId,
   });
+  // RAM-3348: the charts below are labelled "Last 14 days" and need a
+  // complete count for that window, not the same bounded recent-issues page
+  // used for the activity list — that page silently undercounts once the
+  // company creates more than its row cap in two weeks.
+  const { data: issueActivity } = useQuery({
+    queryKey: queryKeys.issues.creationActivity(selectedCompanyId!),
+    queryFn: ({ signal }) => issuesApi.activity(selectedCompanyId!, {}, { signal }),
+    enabled: !!selectedCompanyId,
+  });
   const { userId: accountUserId, settled: accountSettled } = useAccountIdentity();
   const recentIndexRows = useMemo(() => recentTaskIndexRows(issues ?? []), [issues]);
   const recentIds = useMemo(() => recentIndexRows.map((issue) => issue.id).sort(), [recentIndexRows]);
@@ -492,11 +501,11 @@ export function Dashboard() {
             {/* PAP-411: "Tasks by Priority" chart hidden behind SHOW_TASK_PRIORITY_UI. */}
             {SHOW_TASK_PRIORITY_UI && (
               <ChartCard title="Tasks by Priority" subtitle="Last 14 days">
-                <PriorityChart issues={issues ?? []} />
+                <PriorityChart activity={issueActivity ?? []} />
               </ChartCard>
             )}
             <ChartCard title="Tasks by Status" subtitle="Last 14 days">
-              <IssueStatusChart issues={issues ?? []} />
+              <IssueStatusChart activity={issueActivity ?? []} />
             </ChartCard>
             <ChartCard title="Success Rate" subtitle="Last 14 days">
               <SuccessRateChart activity={data.runActivity} />

@@ -11643,6 +11643,24 @@ for (const route of [
 
 registerCurrentRoute({
   method: "get",
+  path: "/api/companies/{companyId}/issues/activity",
+  tags: ["companies"],
+  summary: "Get the 14-day issue-creation activity for a company, by status and priority",
+  description: "Bounded by createdAt rather than row count, so it stays complete for the window regardless of how many issues it holds. Optionally scoped to one participant agent.",
+  query: z.object({ participantAgentId: z.string().uuid().optional() }),
+});
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/companies/{companyId}/issues/assigned-open-count",
+  tags: ["companies"],
+  summary: "Count a user's open assigned tasks by status",
+  description: "The true total, not capped by a list page size — for dialogs (e.g. member removal) that must not understate how many tasks an action affects.",
+  query: z.object({ assigneeUserId: z.string().uuid(), status: z.string() }),
+});
+
+registerCurrentRoute({
+  method: "get",
   path: "/api/companies/{companyId}/folders",
   tags: ["folders"],
   summary: "List folders for a company item kind",

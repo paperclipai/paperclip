@@ -203,6 +203,19 @@ export function CompanyAccess() {
       }),
     enabled: !!selectedCompanyId && !!removingMember,
   });
+  // RAM-3348: the preview page above is capped at MEMBER_REASSIGNMENT_TASK_LIMIT
+  // and `archiveMember` reassigns every open assigned task, not just the
+  // preview page — the dialog must show the true total, not the page size.
+  const assignedIssuesCountQuery = useQuery({
+    queryKey: queryKeys.issues.assignedOpenCount(selectedCompanyId ?? "", removingMember?.principalId ?? "", reassignmentIssueStatuses),
+    queryFn: () =>
+      issuesApi.assignedOpenCount(selectedCompanyId!, {
+        assigneeUserId: removingMember!.principalId,
+        status: reassignmentIssueStatuses,
+      }),
+    enabled: !!selectedCompanyId && !!removingMember,
+  });
+  const totalAssignedIssueCount = assignedIssuesCountQuery.data?.count ?? assignedIssuesQuery.data?.length ?? 0;
 
   const archiveMemberMutation = useMutation({
     mutationFn: async (input: { memberId: string; target: string }) => {
@@ -525,13 +538,13 @@ export function CompanyAccess() {
                 <div className="text-sm font-medium">{memberDisplayName(removingMember)}</div>
                 <div className="text-sm text-muted-foreground">{removingMember.user?.email || removingMember.principalId}</div>
                 <div className="mt-2 text-sm text-muted-foreground">
-                  {assignedIssuesQuery.isLoading
+                  {assignedIssuesQuery.isLoading || assignedIssuesCountQuery.isLoading
                     ? "Checking assigned tasks..."
-                    : `${assignedIssues.length} open assigned task${assignedIssues.length === 1 ? "" : "s"}`}
+                    : `${totalAssignedIssueCount} open assigned task${totalAssignedIssueCount === 1 ? "" : "s"}`}
                 </div>
               </div>
 
-              {assignedIssues.length > 0 ? (
+              {totalAssignedIssueCount > 0 ? (
                 <div className="space-y-2">
                   <div className="text-sm font-medium">Task reassignment</div>
                   <select
@@ -566,9 +579,9 @@ export function CompanyAccess() {
                         <div className="truncate text-muted-foreground">{issue.title}</div>
                       </div>
                     ))}
-                    {assignedIssues.length > 6 ? (
+                    {totalAssignedIssueCount > 6 ? (
                       <div className="px-3 py-2 text-sm text-muted-foreground">
-                        {assignedIssues.length - 6} more task{assignedIssues.length - 6 === 1 ? "" : "s"}
+                        {totalAssignedIssueCount - 6} more task{totalAssignedIssueCount - 6 === 1 ? "" : "s"}
                       </div>
                     ) : null}
                   </div>

@@ -1,0 +1,59 @@
+import { sql } from "drizzle-orm";
+import type { Db } from "@paperclipai/db";
+import { issues } from "@paperclipai/db";
+import type { IssueActivityDay } from "@paperclipai/shared";
+import { executionIssueCondition } from "./issue-visibility.js";
+import { participatedByAgentCondition } from "./issues.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+
+export const ISSUE_ACTIVITY_WINDOW_DAYS = 14;
+
+/**
+ * RAM-3348: the dashboard and agent-detail "last 14 days" charts need a
+ * complete count for the window, not a capped recent-issues page re-bucketed
+ * by `createdAt`. This groups directly in SQL, bounded by `createdAt` rather
+ * than by row count, so it stays correct no matter how many issues the
+ * window holds.
+ */
+export function issueActivityService(db: Db) {
+  return {
+    last14Days: async (
+      companyId: string,
+      filters: { participantAgentId?: string } = {},
+    ): Promise<IssueActivityDay[]> => {
+      const windowStart = new Date();
+      windowStart.setUTCDate(windowStart.getUTCDate() - (ISSUE_ACTIVITY_WINDOW_DAYS - 1));
+      windowStart.setUTCHours(0, 0, 0, 0);
+
+      const participantCondition = filters.participantAgentId
+        ? sql`AND ${participatedByAgentCondition(companyId, filters.participantAgentId)}`
+        : sql``;
+
+      const rows = (await retryIdempotentDatabaseOperation(() => db.execute(sql`
+        SELECT
+          to_char(${issues.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date,
+          ${issues.status} AS status,
+          ${issues.priority} AS priority,
+          count(*)::double precision AS count
+        FROM ${issues}
+        WHERE ${issues.companyId} = ${companyId}
+          AND ${executionIssueCondition()}
+          AND ${issues.createdAt} >= ${windowStart.toISOString()}::timestamptz
+          ${participantCondition}
+        GROUP BY date, status, priority
+      `))) as unknown as Array<{
+        date: string;
+        status: string;
+        priority: string;
+        count: number | string;
+      }>;
+
+      return rows.map((row) => ({
+        date: row.date,
+        status: row.status,
+        priority: row.priority,
+        count: Number(row.count),
+      }));
+    },
+  };
+}

@@ -405,6 +405,19 @@ export const queryKeys = {
       ["issues", companyId, "created-from", issueId] as const,
     listByDescendantRoot: (companyId: string, rootIssueId: string) =>
       ["issues", companyId, "descendants", rootIssueId] as const,
+    /**
+     * The relation picker's own cycle-guard read, deliberately distinct from
+     * `listByDescendantRoot`: that key also holds the complete subtree (with
+     * blocked-by relations) rendered in the Tasks panel, and a picker's
+     * compact, capped page must never overwrite it (RAM-3348).
+     */
+    relationPickerDescendants: (companyId: string, rootIssueId: string) =>
+      ["issues", companyId, "descendants", rootIssueId, "relation-picker"] as const,
+    /** 14-day issue-creation activity for the dashboard/agent charts (RAM-3348). */
+    creationActivity: (companyId: string, participantAgentId?: string) =>
+      ["issues", companyId, "creation-activity", participantAgentId ?? "__company__"] as const,
+    assignedOpenCount: (companyId: string, assigneeUserId: string, status: string) =>
+      ["issues", companyId, "assigned-open-count", assigneeUserId, status] as const,
     listByExecutionWorkspace: (
       companyId: string,
       executionWorkspaceId: string,

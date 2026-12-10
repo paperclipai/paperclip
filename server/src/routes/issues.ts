@@ -23,6 +23,7 @@ import { registerIssueDocumentBatchRoute } from "./issue-document-batch.js";
 import { pullRequestWorkProductsQueryError, pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { activityService } from "../services/activity.js";
+import { issueActivityService } from "../services/issue-activity.js";
 import { listIssueNavigationState, listIssueReadAuthzRows, listIssueSummaries } from "../services/issue-summaries.js";
 import { listIssueStatusBlockerAttention } from "../services/issue-status-presentation.js";
 import { assertNoCaseHandoffMutation } from "../services/heartbeat/case-handoff-lifecycle.js";
@@ -3803,6 +3804,7 @@ export function issueRoutes(
   subscribeIssueListInvalidation();
   const router = Router();
   const svc = issueService(db);
+  const issueActivity = issueActivityService(db);
   const runRedactions = createRunSecretRedactionRegistry(db);
   const access = accessService(db);
   const secretProposals = createSecretProposalsService(db);
@@ -9624,6 +9626,42 @@ export function issueRoutes(
       identicalInFlightCount: coordinated.identicalInFlightCount,
     });
     res.json(coordinated.response.body);
+  });
+
+  // RAM-3348: a dedicated, time-bounded aggregate for the 14-day "created
+  // issues" charts. Grouped and bounded by createdAt in SQL so it is complete
+  // for the window, unlike re-bucketing a capped recent-issues page.
+  router.get("/companies/:companyId/issues/activity", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const participantAgentId = req.query.participantAgentId as string | undefined;
+    const activity = await issueActivity.last14Days(companyId, { participantAgentId });
+    res.json(activity);
+  });
+
+  // RAM-3348: the true count of a user's open assigned tasks, for dialogs
+  // that must not understate how many tasks an action (e.g. member removal)
+  // affects. `status` is required so the caller owns which statuses count as
+  // "open" rather than this route guessing.
+  router.get("/companies/:companyId/issues/assigned-open-count", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const assigneeUserId = req.query.assigneeUserId as string | undefined;
+    const status = req.query.status as string | undefined;
+    if (!assigneeUserId) {
+      res.status(400).json({ error: "assigneeUserId is required" });
+      return;
+    }
+    if (!status) {
+      res.status(400).json({ error: "status is required" });
+      return;
+    }
+    const count = await svc.count(companyId, {
+      readCondition: await issueReadSqlCondition(db, req.actor),
+      assigneeUserId,
+      status,
+    });
+    res.json({ count });
   });
 
   router.get("/companies/:companyId/issues/count", async (req, res) => {

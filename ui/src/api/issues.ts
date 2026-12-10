@@ -1,4 +1,4 @@
-import type { IssueInboxArchiveFilter, SetIssueTitle } from "@paperclipai/shared";
+import type { IssueActivityDay, IssueInboxArchiveFilter, SetIssueTitle } from "@paperclipai/shared";
 import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS, type IssueChatBootstrap } from "@paperclipai/shared";
 import type { RunForIssue } from "./activity";
 import type { ActiveRunForIssue, LiveRunForIssue } from "./heartbeats";
@@ -383,6 +383,35 @@ export const issuesApi = {
     if (filters.q) params.set("q", filters.q);
     return api.get<{ count: number }>(
       `/companies/${companyId}/issues/count?${params.toString()}`,
+    );
+  },
+  /**
+   * The 14-day issue-creation activity for the charts, grouped by day,
+   * status, and priority. Bounded by `createdAt`, not by row count — safe
+   * to feed straight into a chart without truncating the window. See
+   * RAM-3348.
+   */
+  activity: (companyId: string, filters: { participantAgentId?: string } = {}, options?: RequestOptions) => {
+    const params = new URLSearchParams();
+    if (filters.participantAgentId) params.set("participantAgentId", filters.participantAgentId);
+    const query = params.toString();
+    return api.get<IssueActivityDay[]>(
+      `/companies/${companyId}/issues/activity${query ? `?${query}` : ""}`,
+      options,
+    );
+  },
+  /**
+   * The true count of a user's open assigned tasks — not capped by a list
+   * page size. For dialogs (e.g. member removal) that must not understate
+   * how many tasks an action affects. See RAM-3348.
+   */
+  assignedOpenCount: (companyId: string, filters: { assigneeUserId: string; status: string }) => {
+    const params = new URLSearchParams({
+      assigneeUserId: filters.assigneeUserId,
+      status: filters.status,
+    });
+    return api.get<{ count: number }>(
+      `/companies/${companyId}/issues/assigned-open-count?${params.toString()}`,
     );
   },
   listLabels: (companyId: string) =>

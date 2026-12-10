@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type { AgentPermissions, TrustPreset } from "@paperclipai/shared";
 import { Check, Lock, ShieldAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Field, CollapsibleSection } from "./agent-config-primitives";
 import {
   buildPermissionsForTrustPreset,
@@ -62,6 +63,8 @@ export function TrustPresetSection({
   projectAccessEditor,
   layout = "select",
   aside,
+  issueSearch,
+  onIssueSearchChange,
 }: {
   permissions: Partial<AgentPermissions> | null | undefined;
   onChange: (permissions: Partial<AgentPermissions>) => void;
@@ -75,6 +78,16 @@ export function TrustPresetSection({
   /** "cards" shows the presets as selectable cards beside `aside` (the agent page). */
   layout?: "select" | "cards";
   aside?: ReactNode;
+  /**
+   * RAM-3348: `issueCandidates` is only ever one bounded page. A caller that
+   * wires this up gets a search box above the issue boundary select, so an
+   * agent with more candidate issues than that page can still be found —
+   * the bound still limits each request, it just stops capping the set of
+   * choices. Optional and backward compatible: a caller that omits it keeps
+   * the select exactly as before.
+   */
+  issueSearch?: string;
+  onIssueSearchChange?: (value: string) => void;
 }) {
   const [policyOpen, setPolicyOpen] = useState(false);
   const preset = getTrustPreset(permissions);
@@ -184,6 +197,20 @@ export function TrustPresetSection({
                       </select>
                     </Field>
                   </div>
+                  {targetType !== "project" && onIssueSearchChange ? (
+                    <Field label="Search issues by title">
+                      <p className="mb-1 text-xs text-muted-foreground">
+                        Not listed? The list above is bounded — search finds issues outside that page.
+                      </p>
+                      <Input
+                        className={inputClass}
+                        placeholder="Search by title…"
+                        value={issueSearch ?? ""}
+                        disabled={disabled || !companyId}
+                        onChange={(event) => onIssueSearchChange(event.target.value)}
+                      />
+                    </Field>
+                  ) : null}
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-xs text-muted-foreground">
                       CE saves one containment boundary at a time. Saved policies include this organization id.

@@ -521,9 +521,12 @@ export function IssueProperties({
   });
   // Cycle guard for the parent picker: the exact subtree, read only while a
   // picker is open. This replaces deriving descendants from the whole company.
+  // Its own query key — never `listByDescendantRoot`, which also holds the
+  // complete subtree IssueDetail's Tasks panel renders; this picker's
+  // compact, capped page must not be able to overwrite that (RAM-3348).
   const { data: descendantIssues } = useQuery({
     queryKey: issue.id
-      ? queryKeys.issues.listByDescendantRoot(companyId ?? "pending", issue.id)
+      ? queryKeys.issues.relationPickerDescendants(companyId ?? "pending", issue.id)
       : ["issues", "relation-picker-descendants", "pending"],
     queryFn: () => issuesApi.listCompact(companyId!, {
       projection: "index",

@@ -58,6 +58,7 @@ const selectClass =
 
 // Low-trust boundary issue candidates: a bounded, newest-first candidate pool.
 const EMAIL_BOUNDARY_ISSUE_LIMIT = 100;
+const EMAIL_BOUNDARY_ISSUE_SEARCH_LIMIT = 25;
 
 interface EmailSetupDraft {
   connectionId: string; step: 0 | 1; agentId: string; requestId: string;
@@ -141,12 +142,18 @@ function EmailEndpointSetupForm({ companyId }: { companyId: string }) {
   const agentsView = useQueryView(agents);
   const projects = useQuery({ ...companyProjectsQuery(companyId), enabled: !!companyId && trustOpen });
   const projectsView = useQueryView(projects);
-  const boundaryIssues = useQuery({ queryKey: ["email-boundary-issues", companyId, EMAIL_BOUNDARY_ISSUE_LIMIT],
-    queryFn: () => issuesApi.list(companyId, {
-      limit: EMAIL_BOUNDARY_ISSUE_LIMIT,
-      sortField: "updated",
-      sortDir: "desc",
-    }), enabled: !!companyId && trustOpen });
+  const [boundaryIssueSearch, setBoundaryIssueSearch] = useState("");
+  const normalizedBoundaryIssueSearch = boundaryIssueSearch.trim();
+  // RAM-3348: EMAIL_BOUNDARY_ISSUE_LIMIT bounds one request, not the set of
+  // issues an agent can be scoped to — a non-empty search runs a server
+  // search instead of enlarging the page.
+  const boundaryIssues = useQuery({
+    queryKey: ["email-boundary-issues", companyId, EMAIL_BOUNDARY_ISSUE_LIMIT, normalizedBoundaryIssueSearch],
+    queryFn: () => issuesApi.list(companyId, normalizedBoundaryIssueSearch
+      ? { q: normalizedBoundaryIssueSearch, limit: EMAIL_BOUNDARY_ISSUE_SEARCH_LIMIT }
+      : { limit: EMAIL_BOUNDARY_ISSUE_LIMIT, sortField: "updated", sortDir: "desc" }),
+    enabled: !!companyId && trustOpen,
+  });
   const boundaryIssuesView = useQueryView(boundaryIssues);
   const chosen = agents.data?.find(a => a.id === agentId);
   const lowTrust = getTrustPreset(chosen?.permissions) === "low_trust_review";
@@ -488,6 +495,8 @@ function EmailEndpointSetupForm({ companyId }: { companyId: string }) {
             allowSingleIssue={false}
             candidatesLoading={projects.isPending || boundaryIssues.isPending
               || projectsView.kind === "reconnecting" || boundaryIssuesView.kind === "reconnecting"}
+            issueSearch={boundaryIssueSearch}
+            onIssueSearchChange={setBoundaryIssueSearch}
           />
           <p className="text-xs text-muted-foreground">
             Low trust limits Paperclip access; it does not sandbox the runtime.
