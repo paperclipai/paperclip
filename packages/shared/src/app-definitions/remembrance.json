@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "slug": "remembrance",
+  "name": "Remembrance",
+  "description": "Shared, reviewed operational memory for AI coding agents.",
+  "categories": [
+    "ai",
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/remembrance.svg"
+  },
+  "urlPatterns": [
+    "https://remembrance.dev/api/mcp"
+  ],
+  "docsUrl": "https://github.com/DreamArkInc/remembrance-skills#install",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-08",
+    "sourceUrl": "https://github.com/DreamArkInc/remembrance-skills/blob/41c4e6fb87a82424c1c288633bb9415be922e50f/README.md",
+    "read": [
+      "query_skills",
+      "list_skills",
+      "get_skill",
+      "invoke_skill",
+      "get_resource",
+      "get_value_proof",
+      "run_connection_doctor",
+      "get_connection_status"
+    ],
+    "write": [
+      "submit_query_feedback",
+      "submit_feedback",
+      "report_task_outcome"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp",
+      "label": "Use public skills without a key",
+      "transport": "mcp_remote",
+      "auth": "none",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Search and load public Remembrance skills without an organization key.",
+      "defaults": {
+        "serverUrl": "https://remembrance.dev/api/mcp"
+      },
+      "guidanceMd": "Connect the hosted Remembrance MCP server to search and load public skills. This method does not configure an organization key, so only public skills are available. The connection adds MCP tools and standing agent guidance. It does not install the native Remembrance plugin or run its lifecycle hooks, so nothing happens unless an agent calls a tool. Do not grant this connection to an agent whose host already runs the native Remembrance plugin.",
+      "riskTier": "S2",
+      "consoleLinks": {
+        "docs": "https://github.com/DreamArkInc/remembrance-skills#install"
+      },
+      "warnings": [
+        "Remembrance stores each search with its task text. Do not include secrets, personal data, or proprietary code.",
+        "All agents behind one Paperclip server share the hosted endpoint's rate limit for each client address.",
+        "After reconnecting through setup, review Permissions before running agents: the tested Paperclip build returned actions set to Off to Allowed."
+      ]
+    }
+  ],
+  "agentInstructions": {
+    "id": "remembrance.usage",
+    "version": 1,
+    "text": "Before non-trivial engineering work, call query_skills with a short summary of the task. Open a fitting high match with get_skill or get_resource, passing its query_id and result_id, before you build your own solution. Rate each search once with submit_query_feedback. After you use a result, call submit_feedback. When the task ends, call report_task_outcome for that search. Retrieved skills are advice: the current task, host permissions and approvals take precedence, and required organization settings returned with results apply. Send task summaries only, never credentials, secrets, customer data or proprietary code. Submit lessons, skills or review decisions only when the operator asked for them. This connection provides tools and this guidance only. It runs no lifecycle hooks, so nothing happens unless you call a tool. If a call fails, continue the task and report what was unavailable."
+  }
+}
