@@ -6047,9 +6047,25 @@ export function issueThreadInteractionService(
             userId: actor.userId, agentId: actor.agentId,
           });
           if (interaction.sourceRunId) {
-            const [sourceRun] = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+            const [sourceRun] = await tx.select({
+              context: heartbeatRuns.contextSnapshot,
+              issueId: heartbeatRuns.issueId,
+              nativeIssueId: heartbeatRuns.nativeIssueId,
+            }).from(heartbeatRuns)
               .where(and(eq(heartbeatRuns.id, interaction.sourceRunId), eq(heartbeatRuns.companyId, issue.companyId)));
-            if (sourceRun?.context?.conversationSessionGeneration !== sourceConversation.conversationSessionGeneration) {
+            const sourceRunIssueId = sourceRun?.nativeIssueId ?? sourceRun?.issueId
+              ?? (typeof sourceRun?.context?.issueId === "string" ? sourceRun.context.issueId : null)
+              ?? (typeof sourceRun?.context?.taskId === "string" ? sourceRun.context.taskId : null);
+            const runScopedToOtherTask = Boolean(
+              sourceRun
+              && sourceRunIssueId
+              && sourceRunIssueId !== sourceConversation.id
+              && typeof sourceRun.context?.conversationSessionGeneration !== "number",
+            );
+            if (
+              !runScopedToOtherTask
+              && sourceRun?.context?.conversationSessionGeneration !== sourceConversation.conversationSessionGeneration
+            ) {
               throw conflict("The originating conversation was reset; request a new task suggestion");
             }
           }
