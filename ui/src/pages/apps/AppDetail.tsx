@@ -59,6 +59,7 @@ import {
   type AppGalleryDisplayEntry,
 } from "./app-definition-display";
 import { APP_TABS, appTabHref, isAppTabKey, type AppTabKey } from "./app-tabs";
+import { appGalleryPluginKey, appPluginHref } from "./app-plugin-routes";
 import { ConnectionProvenanceChip } from "./ConnectionProvenanceChip";
 import { IdentitiesSection } from "./app-detail/IdentitiesSection";
 import { PermissionsPanel } from "./app-detail/PermissionsPanel";
@@ -66,7 +67,7 @@ import { AgentConnectionAccess } from "./app-detail/AgentConnectionAccess";
 import { ConnectedAggregatorApps } from "./app-detail/ConnectedAggregatorApps";
 import { isAppAggregator } from "@paperclipai/shared/aggregator-apps";
 import { useConnectionPermissionSave } from "./app-detail/useConnectionPermissionSave";
-import { accessFrom, accessIncludingInstalls, askFirstCatalogIds, enabledCatalogIds } from "./app-detail/saved-permissions";
+import { accessFrom, accessIncludingInstalls, askFirstCatalogIds, enabledCatalogIds, formattedExtraApprovalsByCatalogId } from "./app-detail/saved-permissions";
 import { actionPermissionMutation } from "./app-detail/action-permissions";
 import { RailwayAccessPanel } from "./app-detail/RailwayAccessPanel";
 import { ReviewPanel } from "./app-detail/ReviewPanel";
@@ -314,7 +315,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     ? connectionDisplayNameForOwner(connection, baseAppName, owner)
     : "App";
   // A connection made from the catalog belongs to a plugin page; anything else goes back to the marketplace.
-  const pluginHref = logoEntry ? `/apps/plugin/${encodeURIComponent(appDefinitionSlug(logoEntry))}` : null;
+  const pluginHref = logoEntry ? appPluginHref(appGalleryPluginKey(appDefinitionSlug(logoEntry))) : null;
   const successNoticeShownFor = useRef<string | null>(null);
 
   useEffect(() => {
@@ -384,6 +385,13 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const access = permissionDraft?.access ?? savedAccess;
   const managesRemoteMcpAccess = isRemoteMcpConnectorMethod(connection?.config?.sourceTemplateKey, connection?.config?.connectionMethodKey);
   const agents = agentsQuery.data ?? [];
+  const extraApprovalById = useMemo(
+    () => formattedExtraApprovalsByCatalogId({
+      connectionId, applicationId: connection?.applicationId, catalog: active,
+      profiles: profilesQuery.data?.profiles ?? [], policies: policiesQuery.data?.policies ?? [], agents,
+    }),
+    [connectionId, connection?.applicationId, active, profilesQuery.data?.profiles, policiesQuery.data?.policies, agents],
+  );
   const dedicatedSharing = useDedicatedAccountSharing(connectionId, agentsQuery.data, grantsQuery.data?.dedicatedAgentIds,
     (error) => pushToast({ title: "Couldn't share this account", body: describeError(error).body, tone: "error" }));
   const disconnectRemote = useMutation({
@@ -1200,6 +1208,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                 quarantined={quarantined}
                 enabledIds={enabledIds}
                 askFirstIds={askFirstIds}
+                extraApprovalById={extraApprovalById}
                 pending={pending}
                 refreshPending={refreshTools.isPending}
                 permissionChangeWarning={
@@ -1221,7 +1230,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                 canManage={grantsQuery.data?.capabilities.canConfigure === true}
                 onRemove={async (profileId) => {
                   await toolsApi.deleteProfile(profileId);
-                  await profilesQuery.refetch();
+                  await Promise.all([profilesQuery.refetch(), policiesQuery.refetch()]);
                   queryClient.invalidateQueries({ queryKey: queryKeys.tools.testAgentAccessesForConnection(connectionId) });
                 }}
               />

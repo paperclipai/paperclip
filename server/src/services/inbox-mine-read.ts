@@ -18,7 +18,7 @@ export function inboxFailureIssueId(run: RunRow): string | null {
 
 /** Compose canonical, authorized reads without a browser round trip between them. */
 export async function readInboxMine<I extends IssueRow, R extends RunRow>(deps: {
-  loadIssues(): Promise<I[]>;
+  loadIssues(options?: { onPageRows?: (rows: ReadonlyArray<IssueRow>) => void }): Promise<I[]>;
   loadFailures(): Promise<R[]>;
   loadContext(ids: string[], projection: "index" | "rows"): Promise<I[]>;
   sourceError(error: unknown, source: "failures" | "context"): InboxSourceError;
@@ -34,16 +34,32 @@ export async function readInboxMine<I extends IssueRow, R extends RunRow>(deps: 
       return { issues: [], error: deps.sourceError(error, "context") };
     }
   };
-  const issuesPromise = deps.loadIssues();
+  let settleEarlyIssues!: (
+    outcome: { ok: true; issues: ReadonlyArray<IssueRow> } | { ok: false },
+  ) => void;
+  const earlyIssuesPromise = new Promise<
+    { ok: true; issues: ReadonlyArray<IssueRow> } | { ok: false }
+  >((resolve) => {
+    settleEarlyIssues = resolve;
+  });
+  const issuesPromise = deps.loadIssues({
+    onPageRows: (rows) => settleEarlyIssues({ ok: true, issues: rows }),
+  });
+  issuesPromise.then(
+    (issues) => settleEarlyIssues({ ok: true, issues }),
+    () => settleEarlyIssues({ ok: false }),
+  );
   const failuresPromise = deps.loadFailures().then(
     (runs) => ({ runs, error: undefined as InboxSourceError | undefined }),
     (error: unknown) => ({ runs: [] as R[], error: deps.sourceError(error, "failures") }),
   );
-  // Start each branch as soon as its own input arrives. In particular, rich
-  // failure reads do not wait for the primary task list or its parent captions.
-  const parentsPromise = issuesPromise.then((issues) => {
-    const loaded = new Set(issues.map((issue) => issue.id));
-    const ids = [...new Set(issues.map((issue) => issue.parentId)
+  // Start each branch as soon as its own input arrives. Parent captions can
+  // start as soon as the primary query returns page rows (overlapping Wave 3
+  // enrichment), while rich failure reads do not wait for the primary task list.
+  const parentsPromise: Promise<ContextResult<I>> = earlyIssuesPromise.then((outcome): Promise<ContextResult<I>> => {
+    if (!outcome.ok) return Promise.resolve({ issues: [] as I[] });
+    const loaded = new Set(outcome.issues.map((issue) => issue.id));
+    const ids = [...new Set(outcome.issues.map((issue) => issue.parentId)
       .filter((id): id is string => typeof id === "string" && id.length > 0 && !loaded.has(id)))].sort();
     return loadContext(ids, "index");
   });

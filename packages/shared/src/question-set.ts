@@ -58,6 +58,7 @@ export function onboardingWelcomeQuestionPayload(): AskUserQuestionsPayload {
     questions: [{
       id: "what_next",
       prompt: "What would you like to do first?",
+      helpText: "If you choose the goals interview, I’ll use your signup name and email to look for public information about your work.",
       answerMode: "single_select",
       required: true,
       options: [

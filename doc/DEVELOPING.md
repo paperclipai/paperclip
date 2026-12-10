@@ -389,7 +389,12 @@ Prepare a new or updated agent worktree with one command:
 node scripts/agent-preflight.mjs
 ```
 
-It does what `pnpm install --frozen-lockfile`, the plugin SDK's `ensure-build-deps`,
+For UI or other JavaScript-only work, run `node scripts/agent-preflight.mjs --deps-only`.
+This installs workspace dependencies and builds the plugin SDK and shared package.
+It skips the Rust toolchain probes and Runner builds. Run the full command later
+if the task needs a Runner.
+
+The full command does what `pnpm install --frozen-lockfile`, the plugin SDK's `ensure-build-deps`,
 the Runner's `ensure:eval-build-deps`, `build:rust`, `build` and
 `build:runner-binaries` did, and skips work whose inputs are unchanged:
 
