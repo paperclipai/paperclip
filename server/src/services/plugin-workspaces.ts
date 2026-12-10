@@ -725,21 +725,22 @@ async function settleRemovedAfterUnsupportedRestoration(
   if (!binding) return { removed: false, workspace };
   const inspection = await inspectBinding(db, workers, workspace);
   if (!isRemovedInspection(inspection)) return { removed: false, workspace };
-  const removed = await callWorkspaceProvider(db, workers, {
-    workspace,
-    operation: { kind: "remove", binding, expectedHeadSha: null },
+  const operation = workspaceProviderOperationSchema.parse({
+    kind: "remove",
+    binding,
+    expectedHeadSha: null,
   });
-  if (removed.kind !== "removed")
-    throw conflict("Workspace restoration is incomplete");
-  const [settled] = await db.transaction(async (tx) => {
+  const operationId = createHash("sha256")
+    .update(JSON.stringify([workspace.id, generation, operation]))
+    .digest("hex");
+  const [pending] = await db.transaction(async (tx) => {
     await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
     return tx
       .update(executionWorkspaces)
       .set({
         metadata: {
           ...workspace.metadata,
-          workspaceProviderRemoved: true,
-          workspaceProviderRestoration: null,
+          workspaceProviderRemoval: { generation, operation, operationId },
         },
         updatedAt: new Date(),
       })
@@ -748,11 +749,15 @@ async function settleRemovedAfterUnsupportedRestoration(
           eq(executionWorkspaces.id, workspace.id),
           eq(executionWorkspaces.companyId, workspace.companyId),
           sql`coalesce((${executionWorkspaces.metadata}->>'lifecycleGeneration')::int, 0) = ${generation}`,
+          eq(executionWorkspaces.providerRef, binding.workspaceRef),
         ),
       )
       .returning();
   });
-  return { removed: true, workspace: settled ?? workspace };
+  if (!pending)
+    throw conflict("Workspace changed before removal could be recorded");
+  const settled = await finishPendingRemoval(db, workers, pending);
+  return { removed: true, workspace: settled };
 }
 
 async function finishPendingRestoration(
