@@ -543,8 +543,8 @@ export async function listExecutionBlockersForIssues(
   // Checking which requested issues actually have any `issue_recovery_actions`
   // row first (~0.1ms) lets the common no-recovery-action path skip both.
   const loadCandidateRecoveryIssueIds = async (): Promise<Set<string>> => {
-    const rows = await db
-      .selectDistinct({ sourceIssueId: issueRecoveryActions.sourceIssueId })
+    const query = db
+      .select({ sourceIssueId: issueRecoveryActions.sourceIssueId })
       .from(issueRecoveryActions)
       .where(and(
         eq(issueRecoveryActions.companyId, companyId),
@@ -552,6 +552,7 @@ export async function listExecutionBlockersForIssues(
           ? eq(issueRecoveryActions.sourceIssueId, uniqueIds[0]!)
           : inArray(issueRecoveryActions.sourceIssueId, uniqueIds),
       ));
+    const rows = uniqueIds.length === 1 ? await query.limit(1) : await query;
     return new Set(rows.map((row) => row.sourceIssueId));
   };
   const loadRestoreHolds = (targetIds: readonly string[]) => {
@@ -597,8 +598,7 @@ export async function listExecutionBlockersForIssues(
   let wakeupRows: Awaited<ReturnType<typeof loadWakeups>>;
 
   if (options?.restoreHoldsOnly) {
-    const candidateRecoveryIssueIds = await loadCandidateRecoveryIssueIds();
-    const restoreHoldRows = await loadRestoreHolds([...candidateRecoveryIssueIds]);
+    const restoreHoldRows = await loadRestoreHolds(uniqueIds);
     if (!restoreHoldRows.length) return result;
     restoreHoldByIssue = new Map(restoreHoldRows.map((row) => [row.sourceIssueId, row]));
     const heldIssueIds = restoreHoldRows.map((row) => row.sourceIssueId);

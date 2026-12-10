@@ -6870,59 +6870,36 @@ export function issueService(db: Db) {
 
   const { claimTokenHash: _claimTokenHashColumn, ...publicIssueColumns } = getTableColumns(issues);
 
-  async function resolveSingleIssueExternalConversationState(row: {
-    id: string;
-    companyId: string;
-    assigneeAgentId: string | null;
-  }): Promise<"active" | "waiting" | null> {
-    if (!row.assigneeAgentId) return null;
-    // Fast index probe: `externalConversationStateSql()` carries 12 correlated
-    // subqueries (~10ms PostgreSQL planning time). Skip it unless this issue
-    // actually has an active/waiting external chat conversation.
-    const hasConversation = await db
-      .select({ id: chatConversations.id })
-      .from(chatConversations)
-      .where(and(
-        eq(chatConversations.companyId, row.companyId),
-        eq(chatConversations.issueId, row.id),
-        inArray(chatConversations.state, ["active", "waiting"]),
-      ))
-      .limit(1);
-    if (hasConversation.length === 0) return null;
-    const [stateRow] = await db
-      .select({ externalConversationState: externalConversationStateSql() })
-      .from(issues)
-      .where(eq(issues.id, row.id))
-      .limit(1);
-    return stateRow?.externalConversationState ?? null;
-  }
-
-  async function enrichSingleIssueRow<T extends { id: string; companyId: string; assigneeAgentId: string | null }>(row: T) {
-    const [[enriched], externalConversationState] = await Promise.all([
-      withIssueLabels(db, [row]),
-      resolveSingleIssueExternalConversationState(row),
-    ]);
-    return { ...enriched, externalConversationState };
-  }
-
   async function getIssueByUuid(id: string) {
     const row = await retryIdempotentDatabaseOperation(() => db
-      .select({ ...publicIssueColumns, claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql() })
+      .select({
+        ...publicIssueColumns,
+        claimTokenHash: sql<null>`null`,
+        displayStatus: issueDisplayStatusSql(),
+        externalConversationState: externalConversationStateSql(),
+      })
       .from(issues)
       .where(eq(issues.id, id))
       .then((rows) => rows[0] ?? null));
     if (!row) return null;
-    return enrichSingleIssueRow(row);
+    const [enriched] = await withIssueLabels(db, [row]);
+    return enriched;
   }
 
   async function getIssueByIdentifier(identifier: string) {
     const row = await retryIdempotentDatabaseOperation(() => db
-      .select({ ...publicIssueColumns, claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql() })
+      .select({
+        ...publicIssueColumns,
+        claimTokenHash: sql<null>`null`,
+        displayStatus: issueDisplayStatusSql(),
+        externalConversationState: externalConversationStateSql(),
+      })
       .from(issues)
       .where(eq(issues.identifier, identifier.toUpperCase()))
       .then((rows) => rows[0] ?? null));
     if (!row) return null;
-    return enrichSingleIssueRow(row);
+    const [enriched] = await withIssueLabels(db, [row]);
+    return enriched;
   }
 
   async function projectHistoricalRunComments<

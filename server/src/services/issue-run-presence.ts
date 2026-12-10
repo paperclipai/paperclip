@@ -169,33 +169,58 @@ export function issueRunPresenceService(
     if (!run) return null;
 
     // Fetch only the agent identity fields needed for the active-run badge,
-    // avoiding `agentsSvc.getById`'s monthly `cost_events` spend aggregation.
+    // avoiding `agentsSvc.getById`'s monthly `cost_events` spend aggregation
+    // when a real Drizzle DB is available. Fall back to `deps.getAgentById`
+    // in unit tests that pass a minimal stub DB.
+    const loadAgent = async (agentId: string) => {
+      if (typeof (db as { select?: unknown })?.select === "function") {
+        const rows = await db
+          .select({
+            id: agentsTable.id,
+            name: agentsTable.name,
+            appearance: agentsTable.appearance,
+            adapterType: agentsTable.adapterType,
+          })
+          .from(agentsTable)
+          .where(eq(agentsTable.id, agentId))
+          .limit(1);
+        const row = rows[0] ?? null;
+        if (!row) return null;
+        const appearance = resolveAgentAppearance(row.appearance, row.id);
+        return {
+          id: row.id,
+          name: row.name,
+          appearance,
+          avatarUrl: agentAvatarUrl(appearance, 512),
+          adapterType: row.adapterType,
+        };
+      }
+      const fallback = await deps.getAgentById(agentId);
+      if (!fallback) return null;
+      return {
+        id: fallback.id,
+        name: fallback.name,
+        appearance: fallback.appearance,
+        avatarUrl: fallback.avatarUrl,
+        adapterType: fallback.adapterType,
+      };
+    };
+
     const [agent, execution, outputSilence] = await Promise.all([
-      db
-        .select({
-          id: agentsTable.id,
-          name: agentsTable.name,
-          appearance: agentsTable.appearance,
-          adapterType: agentsTable.adapterType,
-        })
-        .from(agentsTable)
-        .where(eq(agentsTable.id, run.agentId))
-        .limit(1)
-        .then((rows) => rows[0] ?? null),
+      loadAgent(run.agentId),
       executionProjectionForRun(db, issue.companyId, run.id),
       heartbeat.buildRunOutputSilence({ ...run, companyId: issue.companyId }),
     ]);
     if (!agent) return null;
 
-    const appearance = resolveAgentAppearance(agent.appearance, agent.id);
     const decoratedRun = heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id });
     return {
       ...decoratedRun,
       execution,
       agentId: agent.id,
       agentName: agent.name,
-      agentAppearance: appearance,
-      avatarUrl: agentAvatarUrl(appearance, 512),
+      agentAppearance: agent.appearance,
+      avatarUrl: agent.avatarUrl,
       adapterType: agent.adapterType,
       outputSilence,
     };
