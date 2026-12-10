@@ -82,6 +82,16 @@ async function acceptance(f: Awaited<ReturnType<typeof fixture>>, work: typeof d
   return () => port.settle({ sourceEventId: randomUUID(), payload: { requestId, binding, outcome: { status: "accepted" } } });
 }
 
+// Resolves to "deadlocked" if the work never settles, and clears its timer either way.
+async function withinDeadline<T>(work: Promise<T>): Promise<T | "deadlocked"> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([work, new Promise<"deadlocked">((resolve) => { timer = setTimeout(() => resolve("deadlocked"), 20_000); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 describe("durable Grok routine qualification", () => {
   it("preflights current connection authority without treating database failures as readiness", async () => {
     const f = await fixture();
@@ -370,11 +380,10 @@ describe("durable Grok routine qualification", () => {
     const single = createDb(temporary?.connectionString ?? resolveExternalTestDatabaseUrl("PAPERCLIP_GROK_ROUTINE_TEST_DATABASE_URL")!, { maxConnections: 1 });
     try {
       const service = grokRoutineService(single, f.delivery);
-      const bounded = <T,>(work: Promise<T>) => Promise.race([work, new Promise<"deadlocked">(resolve => setTimeout(() => resolve("deadlocked"), 20_000))]);
       f.delivery.mockClear();
-      expect(await bounded(service.send(f.company.id, f.agent.id, queued.id))).not.toBe("deadlocked");
+      expect(await withinDeadline(service.send(f.company.id, f.agent.id, queued.id))).not.toBe("deadlocked");
       expect(f.delivery).toHaveBeenCalledTimes(1);
-      expect(await bounded(service.acknowledge(f.principal, { correlationId: queued.id, bindingId: f.pairing.bindingId, bindingGeneration: 1 })))
+      expect(await withinDeadline(service.acknowledge(f.principal, { correlationId: queued.id, bindingId: f.pairing.bindingId, bindingGeneration: 1 })))
         .not.toBe("deadlocked");
       expect((await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.id, queued.id)))[0]?.acknowledgedAt).not.toBeNull();
     } finally { await single.$client.end({ timeout: 0 }); }

@@ -45,6 +45,16 @@ import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordin
 
 /** Real database/transport authority tests; synthetic provider receipts do not
  * count as live Muse/native qualification evidence. */
+// Resolves to "deadlocked" if the work never settles, and clears its timer either way.
+async function withinDeadline<T>(work: Promise<T>): Promise<T | "deadlocked"> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([work, new Promise<"deadlocked">((resolve) => { timer = setTimeout(() => resolve("deadlocked"), 20_000); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 describe("personal Muse control plane",()=>{
   let temporary:Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>|undefined,db:ReturnType<typeof createDb>,externalDatabaseUrl:string|undefined;
   beforeAll(async()=>{
@@ -314,7 +324,7 @@ describe("personal Muse control plane",()=>{
       app.use(errorHandler);
       const sent = request(app).post(`/api/companies/${f.company.id}/projects`).set("Authorization", "Bearer " + token)
         .set("X-Paperclip-Run-Id", f.runId).send({ name: "Muse one-connection project", idempotencyKey: randomUUID() }).then(response => response);
-      const response = await Promise.race([sent, new Promise<"deadlocked">(resolve => setTimeout(() => resolve("deadlocked"), 20_000))]);
+      const response = await withinDeadline(sent);
       expect(response).not.toBe("deadlocked");
       expect(response === "deadlocked" ? null : response.status).toBe(201);
     } finally {
@@ -1093,7 +1103,7 @@ describe("personal Muse control plane",()=>{
     const f=await fixture(false),single=createDb(externalDatabaseUrl??temporary!.connectionString,{maxConnections:1});
     try {
       const poll=museReceiver(single).signal(f.binding.id);
-      const result=await Promise.race([poll,new Promise<"deadlocked">(resolve=>setTimeout(()=>resolve("deadlocked"),20_000))]);
+      const result=await withinDeadline(poll);
       expect(result).not.toBe("deadlocked");
       expect(result).toMatchObject({version:1});
       await museReceiver(single).flush();
