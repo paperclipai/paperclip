@@ -6,6 +6,7 @@ import {
   PAPERCLIP_EXECUTION_PROMPT_REVISION,
   canonicalNativeRuntimeContextDigest,
   composeNativeSystemInstructions,
+  explicitTaskSkillNames,
   parseNativeRuntimeContext,
 } from "./runtime-context.js";
 
@@ -104,5 +105,30 @@ describe("persisted native execution prompts", () => {
     expect(() => parseNativeRuntimeContext({
       ...persisted, aggregateDigest: "f".repeat(64),
     })).toThrow("aggregateDigest does not match the canonical context");
+  });
+});
+
+describe("explicit task skill names", () => {
+  it("selects a skill by its unique short name", () => {
+    const assigned = ["my-skill--0123456789", "other-skill--abcdef0123"];
+    expect(explicitTaskSkillNames("Use $my-skill for this.", assigned)).toEqual(["my-skill--0123456789"]);
+    expect(explicitTaskSkillNames("Use /my-skill for this.", assigned)).toEqual(["my-skill--0123456789"]);
+  });
+
+  it("keeps an exact runtime name match authoritative", () => {
+    const assigned = ["bundled", "bundled--0123456789"];
+    expect(explicitTaskSkillNames("Use $bundled for this.", assigned)).toEqual(["bundled"]);
+    expect(explicitTaskSkillNames("Use $bundled--0123456789.", assigned)).toEqual(["bundled--0123456789"]);
+  });
+
+  it("ignores a short name two assigned skills share", () => {
+    const assigned = ["my-skill--0123456789", "my-skill--abcdef0123", "other-skill"];
+    expect(explicitTaskSkillNames("Use $my-skill for this.", assigned)).toEqual([]);
+  });
+
+  it("still requires an explicit reference", () => {
+    const assigned = ["my-skill--0123456789"];
+    expect(explicitTaskSkillNames("No skill reference here.", assigned)).toEqual([]);
+    expect(explicitTaskSkillNames(null, assigned)).toEqual([]);
   });
 });
