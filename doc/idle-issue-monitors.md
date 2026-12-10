@@ -44,3 +44,41 @@ There is no unconditional recovery poll for unsupported writers.
 An idle monitor worker can stop its SQL activity. This alone does not prove that
 the host or database will suspend. Cloud's existing external alarm and sleep
 safety checks remain in place; an in-process timer cannot wake a suspended host.
+
+## Change gate
+
+A monitor can list the pull or merge requests it watches in
+`executionPolicy.monitor.targets`:
+
+```json
+{ "forge": "github", "repo": "owner/name", "pr": 42 }
+{ "forge": "gitlab", "repo": "group/sub/project", "pr": 7 }
+{ "forge": "forgejo", "repo": "owner/name", "pr": 3, "baseUrl": "https://forge.example" }
+```
+
+`baseUrl` defaults to `https://api.github.com` (GitHub API root) and
+`https://gitlab.com`. Forgejo targets must set it.
+
+On a scheduled tick, the server reads each target's head SHA, state, combined
+CI result, review/comment count and base branch SHA. It skips the wake when
+nothing changed since the last run that woke the agent. A skip starts no run,
+uses no attempt, records `issue.monitor_skipped_unchanged`, and reschedules the
+check after the same interval the agent chose (capped at `timeoutAt`). The
+agent still wakes on the first check, on the last allowed attempt, at the
+timeout, while an open target's CI fails, and when the base moved while CI is
+not pending. A forge read that fails wakes the agent. "Check now" is never
+gated. Monitors without targets behave as before.
+
+The fingerprints from the last wake are stored in
+`executionState.monitor.changeSnapshot`.
+
+Forge credentials come from the server environment:
+
+| Variable | Use |
+| --- | --- |
+| `PAPERCLIP_MONITOR_GITHUB_TOKEN` | GitHub token, sent as `Authorization: Bearer` |
+| `PAPERCLIP_MONITOR_GITLAB_TOKEN` | GitLab token, sent as `PRIVATE-TOKEN` |
+| `PAPERCLIP_MONITOR_FORGEJO_TOKEN` | Forgejo token, sent as `Authorization: token` |
+| `PAPERCLIP_MONITOR_<FORGE>_BASE_URL` | The only origin that forge's token is sent to. Defaults to the public GitHub/GitLab URLs; Forgejo has no default, so set it to send the Forgejo token. |
+
+A target on any other origin, or with no token set, is read unauthenticated.

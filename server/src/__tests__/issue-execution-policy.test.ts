@@ -180,6 +180,29 @@ describe("normalizeIssueExecutionPolicy", () => {
   });
 });
 
+describe("monitor change-gate targets", () => {
+  const monitor = { nextCheckAt: "2026-04-11T12:30:00.000Z" };
+
+  it("keeps valid targets through normalization", () => {
+    const targets = [
+      { forge: "forgejo", repo: "owner/name", pr: 123, baseUrl: "https://forge.example" },
+      { forge: "gitlab", repo: "group/sub/project", pr: 4 },
+    ];
+    expect(normalizeIssueExecutionPolicy({ monitor: { ...monitor, targets } })?.monitor?.targets).toEqual(targets);
+  });
+
+  it.each([
+    ["an unknown forge", { forge: "bitbucket", repo: "a/b", pr: 1 }],
+    ["a Forgejo target without baseUrl", { forge: "forgejo", repo: "a/b", pr: 1 }],
+    ["a repo without an owner", { forge: "github", repo: "name", pr: 1 }],
+    ["a dot-segment repo", { forge: "github", repo: "a/..", pr: 1 }],
+    ["a non-positive pr", { forge: "github", repo: "a/b", pr: 0 }],
+    ["a non-http baseUrl", { forge: "gitlab", repo: "a/b", pr: 1, baseUrl: "file:///etc" }],
+  ])("rejects %s", (_label, target) => {
+    expect(() => normalizeIssueExecutionPolicy({ monitor: { ...monitor, targets: [target] } })).toThrow();
+  });
+});
+
 describe("parseIssueExecutionState", () => {
   it("returns null for null/undefined", () => {
     expect(parseIssueExecutionState(null)).toBeNull();
@@ -1914,6 +1937,39 @@ describe("issue execution policy transitions", () => {
           scheduledBy: "board",
         },
       });
+    });
+
+    it("keeps the change-gate snapshot when the agent re-arms a monitor with targets", () => {
+      const changeSnapshot = { "github|https://api.github.com|acme/app|7": {
+        head: "h", state: "open" as const, ci: "pending" as const, reviews: 0, base: "b" } };
+      const policy = normalizeIssueExecutionPolicy({
+        monitor: { nextCheckAt: "2026-04-11T13:00:00.000Z", targets: [{ forge: "github", repo: "acme/app", pr: 7 }] },
+      })!;
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_progress",
+          assigneeAgentId: coderAgentId,
+          assigneeUserId: null,
+          executionPolicy: null,
+          executionState: {
+            status: "idle", currentStageId: null, currentStageIndex: null, currentStageType: null,
+            currentParticipant: null, returnAssignee: null, completedStageIds: [], lastDecisionId: null,
+            lastDecisionOutcome: null,
+            monitor: { status: "triggered", nextCheckAt: null, lastTriggeredAt: "2026-04-11T12:30:00.000Z",
+              attemptCount: 1, notes: null, scheduledBy: "assignee", clearedAt: null, clearReason: null, changeSnapshot },
+          },
+          monitorAttemptCount: 1,
+          monitorLastTriggeredAt: new Date("2026-04-11T12:30:00.000Z"),
+        },
+        policy,
+        previousPolicy: null,
+        requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId },
+        monitorExplicitlyUpdated: true,
+      });
+      const monitorState = (result.patch.executionState as IssueExecutionState).monitor!;
+      expect(monitorState).toMatchObject({ status: "scheduled", attemptCount: 1, changeSnapshot });
+      expect(Date.parse(monitorState.scheduledAt!)).not.toBeNaN();
     });
 
     it("auto-clears a scheduled monitor when the issue moves to done", () => {
