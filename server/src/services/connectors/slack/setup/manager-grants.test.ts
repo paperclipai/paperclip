@@ -133,5 +133,16 @@ describe("createSlackManagerGrants defaultMethod on Cloud vs self-hosted", () =>
       PAPERCLIP_ID_CONNECTOR_INSTANCE_ID: "legacy-stack",
     });
     expect(createSlackManagerGrants(minimalStore()).defaultMethod()).toBe("automatic");
+
+    setEnv({
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-fixture",
+      PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_BASE_URL: "https://my.paperclip.app",
+      PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT: "production",
+      PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID: "stack-paperclip",
+      PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: "not-a-valid-ed25519-key",
+      PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY: "not-a-valid-x25519-key",
+    });
+    expect(createSlackManagerGrants(minimalStore()).defaultMethod()).toBe("automatic");
   });
 });

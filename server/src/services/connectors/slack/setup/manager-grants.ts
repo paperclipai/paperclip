@@ -34,10 +34,12 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
     // profile control live availability; PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED=false
     // provides an explicit per-instance disable switch.
     if (!isCloud || isManagedSetupDisabled(process.env.PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED)) return null;
-    let config: ReturnType<typeof paperclipCloudConnectorConfigFromEnv>;
-    try { config = paperclipCloudConnectorConfigFromEnv(); }
-    catch { return null; }
-    return config ? createPaperclipCloudConnector({ config }) : null;
+    try {
+      const config = paperclipCloudConnectorConfigFromEnv();
+      return config ? createPaperclipCloudConnector({ config }) : null;
+    } catch {
+      return null;
+    }
   }
   async function access(companyId: string, actor: SlackSetupActor, database: Database = db) {
     if (!(await instanceSettingsService(database as typeof db).getExperimental()).enableChatConnectors) throw forbidden("Chat connectors are disabled");
