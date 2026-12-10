@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect } from "storybook/test";
+import { expect, fn, userEvent, within } from "storybook/test";
+import { DecisionCardCancelContext } from "@/components/DecisionCardFooter";
 import { IssueChatThread } from "@/components/IssueChatThread";
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
 import {
@@ -638,6 +639,53 @@ export const RequestConfirmationPendingWithTarget: Story = {
       </ScenarioCard>
     </StoryFrame>
   ),
+};
+
+const cancelRequestNote = fn(async (_reason: string) => undefined);
+
+export const RequestConfirmationCancelWithNote: Story = {
+  parameters: {
+    paperclip: {
+      capabilities: ["questions-and-approvals/confirmations"],
+      implementation: "production",
+      boundary: "fixtures",
+      notes: "An inbox decision card offers Cancel… in its footer. It opens a note box on the card and sends the note with the close.",
+    },
+  },
+  render: () => (
+    <div className="mx-auto w-full max-w-sm">
+      <article className="coordinator-decision-card">
+        <DecisionCardCancelContext.Provider value={{ onCancel: cancelRequestNote }}>
+          <IssueThreadInteractionCard
+            interaction={{
+              ...pendingRequestConfirmationInteraction,
+              id: "cancel-with-note",
+              title: "Upload the screenshot again",
+              payload: {
+                version: 1,
+                prompt: "Upload your Nov 25 screenshot again, then tap Done.",
+                target: { type: "issue_attachment", attachmentId: "story-file", assetId: "story-asset", sha256: "story-hash" },
+              },
+            }}
+            presentationVariant="coordinator-decision"
+            agentMap={storybookAgentMap}
+            currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
+            userLabelMap={boardUserLabels}
+            onAcceptInteraction={() => undefined}
+            onRejectInteraction={() => undefined}
+          />
+        </DecisionCardCancelContext.Provider>
+      </article>
+    </div>
+  ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByRole("button", { name: "Request changes" })).toBeVisible();
+    await userEvent.click(canvas.getByRole("button", { name: "Cancel…" }));
+    await userEvent.type(canvas.getByLabelText("Note for the agent"), "Not needed. I fixed it myself.");
+    await userEvent.click(canvas.getByRole("button", { name: "Cancel request" }));
+    await expect(cancelRequestNote).toHaveBeenCalledWith("Not needed. I fixed it myself.");
+  },
 };
 
 export const RequestConfirmationPendingDecliningOptional: Story = {

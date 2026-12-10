@@ -132,6 +132,8 @@ export interface AttentionCloseRequest {
   mode: AttentionCloseMode;
   reason?: string | null;
   until?: string | null;
+  /** The success toast's title, when the person used a different verb ("Cancel…"). */
+  toastTitle?: string;
 }
 
 export interface AttentionWithdrawAllResult {
@@ -217,12 +219,12 @@ export function useAttentionCloseActions(
         // The version the person saw: the card returns only when it changes.
         fingerprint: mode === "withdraw" ? undefined : item.changeFingerprint || undefined,
       }),
-    onSuccess: (result, { item, mode }) => {
+    onSuccess: (result, { item, mode, toastTitle }) => {
       onClosed?.(item, mode);
       toasts?.pushToast({
         id: `attention-close-${item.id}`,
         dedupeKey: `attention-close-${item.dismissalKey}`,
-        title: CLOSE_TOAST_TITLE[mode],
+        title: toastTitle ?? CLOSE_TOAST_TITLE[mode],
         body: mode === "snooze" && result.until
           ? `Back ${new Date(result.until).toLocaleString()}.`
           : item.subject.title ?? undefined,
@@ -298,6 +300,8 @@ export function useAttentionCloseActions(
 
   return {
     close: close.mutate,
+    /** Like `close`, but resolves after the server accepted it and rejects when it failed (the toast still reports it). */
+    closeAsync: close.mutateAsync,
     closingItemId: close.isPending ? close.variables?.item.id ?? null : null,
     transfer: transfer.mutate,
     transferringItemId: transfer.isPending ? transfer.variables?.item.id ?? null : null,

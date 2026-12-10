@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from "react";
+import { useMemo, useRef, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
@@ -18,7 +18,7 @@ import {
   type SuggestTasksInteraction,
 } from "../lib/issue-thread-interactions";
 import { useAttentionActionConfirmation } from "./AttentionCloseMenu";
-import { DecisionCardFooter } from "./DecisionCardFooter";
+import { DecisionCardCancelContext, DecisionCardFooter, type DecisionCardCancel } from "./DecisionCardFooter";
 import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
 
 interface AttentionInteractionResolverProps {
@@ -42,6 +42,12 @@ interface AttentionInteractionResolverProps {
   onResolved?: (interaction?: IssueThreadInteraction) => void;
   /** Optional hydrated interaction already loaded by a batched endpoint (e.g. pending-questions). */
   initialInteraction?: IssueThreadInteraction | null;
+  /**
+   * Offer "Cancel…" in the card's footer: close the request for
+   * everyone and send the note to the agent. The caller runs the withdraw;
+   * the promise rejects when it failed.
+   */
+  onCancelRequest?: (reason: string) => Promise<void>;
 }
 
 export function replaceResolvedInteraction(
@@ -62,9 +68,11 @@ export function replaceResolvedInteraction(
  * confirmations and questions are answerable in-row without leaving the queue
  * (converged PAP-12628). Reviews never reach here — they deep-link.
  *
- * There is no Cancel here: closing a request is the card's Close… menu
- * ("Withdraw request"), which works for every interaction kind (PAP-749 plan
- * §2, Rule 6). The task page keeps its own controls.
+ * Closing a request runs the card's withdraw (PAP-749 plan §2, Rule 6), which
+ * works for every interaction kind. It is in the Close… menu ("Withdraw
+ * request") and, when the caller passes `onCancelRequest`, in the card's own
+ * footer as "Cancel…" with a note for the agent. The task page
+ * keeps its own controls.
  */
 export function AttentionInteractionResolver({
   companyId,
@@ -80,9 +88,14 @@ export function AttentionInteractionResolver({
   shareReviseDraft,
   onResolved,
   initialInteraction,
+  onCancelRequest,
 }: AttentionInteractionResolverProps) {
   const queryClient = useQueryClient();
   const confirmAction = useAttentionActionConfirmation();
+  // Callers pass a new closure each render; keep the context value stable.
+  const cancelRequestRef = useRef(onCancelRequest);
+  cancelRequestRef.current = onCancelRequest;
+  const canCancel = Boolean(onCancelRequest);
 
   const hydratedInitialInteraction = useMemo<IssueThreadInteraction | null>(() => {
     return initialInteraction && initialInteraction.id === interactionId && isIssueThreadInteraction(initialInteraction)
@@ -154,6 +167,13 @@ export function AttentionInteractionResolver({
     onSuccess: invalidate,
   });
 
+  // An answer already on its way and a cancel must not both reach the server.
+  const answering = acceptMutation.isPending || rejectMutation.isPending
+    || respondMutation.isPending || verdictsMutation.isPending;
+  const cancel = useMemo<DecisionCardCancel | null>(() => canCancel
+    ? { busy: answering, onCancel: async (reason) => { await confirmAction(); await cancelRequestRef.current?.(reason); } }
+    : null, [answering, canCancel, confirmAction]);
+
   if (!interaction && isLoading) {
     return (
       <div className="space-y-3 py-3">
@@ -176,7 +196,7 @@ export function AttentionInteractionResolver({
     );
   }
 
-  return (
+  const card = (
     <IssueThreadInteractionCard
       interaction={interaction}
       presentationVariant={presentation}
@@ -206,4 +226,7 @@ export function AttentionInteractionResolver({
       }}
     />
   );
+  return cancel && interaction.status === "pending"
+    ? <DecisionCardCancelContext.Provider value={cancel}>{card}</DecisionCardCancelContext.Provider>
+    : card;
 }

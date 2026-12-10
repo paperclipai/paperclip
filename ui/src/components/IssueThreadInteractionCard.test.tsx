@@ -8,6 +8,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
 import { ApiError } from "../api/client";
 import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
+import { DecisionCardCancelContext, type DecisionCardCancel } from "./DecisionCardFooter";
+import { resetReviseDraftsForTests } from "../lib/revise-draft-store";
 import { ThemeProvider } from "../context/ThemeContext";
 import { TooltipProvider } from "./ui/tooltip";
 import {
@@ -123,6 +125,7 @@ vi.mock("./task-chat/TaskChatRichInput", () => ({
 
 function renderCard(
   props: Partial<ComponentProps<typeof IssueThreadInteractionCard>> = {},
+  cancel: DecisionCardCancel | null = null,
 ) {
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -136,10 +139,12 @@ function renderCard(
       <QueryClientProvider client={queryClient}>
         <TooltipProvider>
           <ThemeProvider>
-            <IssueThreadInteractionCard
-              interaction={pendingAskUserQuestionsInteraction}
-              {...props}
-            />
+            <DecisionCardCancelContext.Provider value={cancel}>
+              <IssueThreadInteractionCard
+                interaction={pendingAskUserQuestionsInteraction}
+                {...props}
+              />
+            </DecisionCardCancelContext.Provider>
           </ThemeProvider>
         </TooltipProvider>
       </QueryClientProvider>,
@@ -1296,6 +1301,192 @@ describe("IssueThreadInteractionCard", () => {
       expect.objectContaining({ kind: "request_confirmation" }),
       "![bug.png](https://cdn.example/shot.png)",
     );
+  });
+
+  describe("Cancel… on an inbox decision card", () => {
+    // The card from the report: Confirm or decline, with an attachment, so it
+    // offers Request changes and hides the bare Decline.
+    const attachmentConfirmation = { ...pendingRequestConfirmationInteraction, payload: {
+      version: 1 as const, prompt: "Upload the screenshot again", target: {
+        type: "issue_attachment" as const, attachmentId: "immutable-file", assetId: "asset", sha256: "hash",
+      },
+    } };
+    const buttonLabels = (host: HTMLElement) => [...host.querySelectorAll("button")].map(button => button.textContent?.trim());
+    const buttonNamed = (host: HTMLElement, label: string) =>
+      [...host.querySelectorAll("button")].find(button => button.textContent?.trim() === label) as HTMLButtonElement | undefined;
+
+    it("closes the request with the person's note from the card footer", async () => {
+      const onCancel = vi.fn(async () => undefined);
+      const onRejectInteraction = vi.fn(async () => undefined);
+      const host = renderCard({
+        presentationVariant: "coordinator-decision",
+        interaction: attachmentConfirmation,
+        onAcceptInteraction: vi.fn(async () => undefined),
+        onRejectInteraction,
+      }, { onCancel });
+
+      expect(buttonLabels(host)).toEqual(expect.arrayContaining(["Cancel…", "Request changes"]));
+      await act(async () => buttonNamed(host, "Cancel…")!.click());
+
+      const note = host.querySelector<HTMLTextAreaElement>('[data-decision-cancel-panel] textarea')!;
+      expect(note.getAttribute("aria-label")).toBe("Note for the agent");
+      expect(host.textContent).toContain("closes the request for everyone and sends your note to the agent");
+      // The panel replaces the decision's own actions while it is open.
+      expect(buttonNamed(host, "Request changes")).toBeUndefined();
+      await act(async () => {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+        setValue.call(note, "Wrong feature, I already fixed it");
+        note.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => buttonNamed(host, "Cancel request")!.click());
+
+      expect(onCancel).toHaveBeenCalledWith("Wrong feature, I already fixed it");
+      expect(onRejectInteraction).not.toHaveBeenCalled();
+      expect(host.querySelector("[data-decision-cancel-panel]")).toBeNull();
+    });
+
+    it("keeps the note when the close fails, and Back returns to the decision", async () => {
+      const onCancel = vi.fn(async () => { throw new Error("Already answered"); });
+      const host = renderCard({
+        presentationVariant: "coordinator-decision",
+        interaction: attachmentConfirmation,
+        onAcceptInteraction: vi.fn(async () => undefined),
+        onRejectInteraction: vi.fn(async () => undefined),
+      }, { onCancel });
+      await act(async () => buttonNamed(host, "Cancel…")!.click());
+      const note = host.querySelector<HTMLTextAreaElement>('[data-decision-cancel-panel] textarea')!;
+      await act(async () => {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+        setValue.call(note, "Not needed");
+        note.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => buttonNamed(host, "Cancel request")!.click());
+      expect(onCancel).toHaveBeenCalledTimes(1);
+      expect(host.querySelector<HTMLTextAreaElement>('[data-decision-cancel-panel] textarea')?.value).toBe("Not needed");
+
+      await act(async () => buttonNamed(host, "Back")!.click());
+      expect(host.querySelector("[data-decision-cancel-panel]")).toBeNull();
+      expect(buttonNamed(host, "Request changes")).toBeDefined();
+    });
+
+    it("leaves Cancel… out of the revise panel and names its close button Back", async () => {
+      const host = renderCard({
+        presentationVariant: "coordinator-decision",
+        interaction: attachmentConfirmation,
+        onAcceptInteraction: vi.fn(async () => undefined),
+        onRejectInteraction: vi.fn(async () => undefined),
+      }, { onCancel: vi.fn(async () => undefined) });
+      await act(async () => buttonNamed(host, "Request changes")!.click());
+      const reviseFooter = [...host.querySelectorAll("[data-decision-footer]")].at(-1)!;
+      const reviseLabels = [...reviseFooter.querySelectorAll("button")].map(button => button.textContent?.trim());
+      expect(reviseLabels).toContain("Back");
+      expect(reviseLabels).not.toContain("Cancel…");
+      expect(reviseLabels).not.toContain("Cancel");
+    });
+
+    describe("while another answer to the same decision is sending", () => {
+      afterEach(() => resetReviseDraftsForTests());
+
+      const viewProps = (onAcceptInteraction: () => Promise<void>) => ({
+        presentationVariant: "coordinator-decision" as const,
+        interaction: attachmentConfirmation,
+        shareReviseDraft: true,
+        onAcceptInteraction,
+        onRejectInteraction: vi.fn(async () => undefined),
+      });
+
+      // The inbox card (which offers Cancel…) and the Review side panel (which
+      // does not) are two views of one decision sharing its in-flight answer.
+      function renderInboxAndReviewPanel(onAcceptInteraction: () => Promise<void>, cancel: DecisionCardCancel) {
+        container = document.createElement("div");
+        document.body.appendChild(container);
+        root = createRoot(container);
+        act(() => {
+          root?.render(
+            <QueryClientProvider client={new QueryClient()}>
+              <TooltipProvider>
+                <ThemeProvider>
+                  <div data-view="inbox">
+                    <DecisionCardCancelContext.Provider value={cancel}>
+                      <IssueThreadInteractionCard {...viewProps(onAcceptInteraction)} />
+                    </DecisionCardCancelContext.Provider>
+                  </div>
+                  <div data-view="review-panel">
+                    <IssueThreadInteractionCard {...viewProps(onAcceptInteraction)} />
+                  </div>
+                </ThemeProvider>
+              </TooltipProvider>
+            </QueryClientProvider>,
+          );
+        });
+        return {
+          inbox: container.querySelector<HTMLElement>('[data-view="inbox"]')!,
+          reviewPanel: container.querySelector<HTMLElement>('[data-view="review-panel"]')!,
+        };
+      }
+
+      it("holds Cancel… while Approve is sending from the same card", async () => {
+        let finishApprove!: () => void;
+        const host = renderCard(
+          viewProps(() => new Promise<void>(resolve => { finishApprove = resolve; })),
+          { onCancel: vi.fn(async () => undefined) },
+        );
+
+        await act(async () => buttonNamed(host, "Approve")!.click());
+        expect(buttonNamed(host, "Cancel…")!.disabled).toBe(true);
+
+        await act(async () => finishApprove());
+        expect(buttonNamed(host, "Cancel…")!.disabled).toBe(false);
+      });
+
+      it("locks Approve and Request changes in the other view while the cancel is sending", async () => {
+        let finishCancel!: () => void;
+        const onCancel = vi.fn(() => new Promise<void>(resolve => { finishCancel = resolve; }));
+        const onAccept = vi.fn(async () => undefined);
+        const { inbox, reviewPanel } = renderInboxAndReviewPanel(onAccept, { onCancel });
+
+        await act(async () => buttonNamed(inbox, "Cancel…")!.click());
+        await act(async () => buttonNamed(inbox, "Cancel request")!.click());
+        expect(onCancel).toHaveBeenCalledTimes(1);
+        expect(buttonNamed(reviewPanel, "Approve")!.disabled).toBe(true);
+        expect(buttonNamed(reviewPanel, "Request changes")!.disabled).toBe(true);
+        await act(async () => buttonNamed(reviewPanel, "Approve")!.click());
+        expect(onAccept).not.toHaveBeenCalled();
+
+        await act(async () => finishCancel());
+        expect(buttonNamed(reviewPanel, "Approve")!.disabled).toBe(false);
+      });
+
+      it("holds Cancel request while the other view is approving", async () => {
+        let finishApprove!: () => void;
+        const onCancel = vi.fn(async () => undefined);
+        const { inbox, reviewPanel } = renderInboxAndReviewPanel(
+          () => new Promise<void>(resolve => { finishApprove = resolve; }),
+          { onCancel },
+        );
+
+        await act(async () => buttonNamed(inbox, "Cancel…")!.click());
+        await act(async () => buttonNamed(reviewPanel, "Approve")!.click());
+        const send = buttonNamed(inbox, "Cancel request")!;
+        expect(send.disabled).toBe(true);
+        await act(async () => send.click());
+        expect(onCancel).not.toHaveBeenCalled();
+
+        await act(async () => finishApprove());
+        expect(buttonNamed(inbox, "Cancel request")!.disabled).toBe(false);
+      });
+    });
+
+    it("offers no Cancel… when the card's owner did not provide one", () => {
+      const host = renderCard({
+        presentationVariant: "coordinator-decision",
+        interaction: attachmentConfirmation,
+        onAcceptInteraction: vi.fn(async () => undefined),
+        onRejectInteraction: vi.fn(async () => undefined),
+      });
+      expect(buttonLabels(host)).not.toContain("Cancel…");
+      expect(buttonLabels(host)).toContain("Request changes");
+    });
   });
 
   it("opens a bound attachment directly without experimental panel routing", () => {

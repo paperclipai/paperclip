@@ -11,7 +11,9 @@ import { useCallback, useSyncExternalStore } from "react";
  * fresh, empty draft. Drafts survive closing the panel or switching cards for
  * the session (sessionStorage), and are cleared when the decision resolves.
  */
-export type ReviseDraftWork = "accept" | "reject" | "revise";
+/** "cancel" is the inbox card's Cancel…: it closes the decision, so it takes the
+ * same slot as the answers and no view can send a conflicting choice meanwhile. */
+export type ReviseDraftWork = "accept" | "reject" | "revise" | "cancel";
 
 export interface ReviseDraft {
   revising: boolean;

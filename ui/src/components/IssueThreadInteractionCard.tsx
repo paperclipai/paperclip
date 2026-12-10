@@ -60,7 +60,7 @@ import { QuestionForm } from "./task-chat/QuestionForm";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskCommitment } from "./coordinator/CoordinatorTaskCommitment";
 
-import { DecisionCardFooter } from "./DecisionCardFooter";
+import { DecisionCardCancelContext, DecisionCardFooter, type DecisionCardCancel } from "./DecisionCardFooter";
 import { ToolActionAuditHashCopy } from "./ToolActionAuditHashCopy";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./coordinator/NeedsYouCardKit";
 import { claimReviseDraftWork, clearReviseDraft, releaseReviseDraftWork, reviseDraftKey, useReviseDraft, type ReviseDraftWork } from "@/lib/revise-draft-store";
@@ -2607,6 +2607,7 @@ function ConfirmationActionRow({
   stackActionsOnMobile?: boolean;
 }) {
   const [localRevising, setLocalRevising] = useState(false);
+  const cancelOffered = useContext(DecisionCardCancelContext) !== null;
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
   const [localReason, setLocalReason] = useState("");
   const [attempted, setAttempted] = useState(false);
@@ -2719,6 +2720,8 @@ function ConfirmationActionRow({
             <p className="text-xs text-destructive">Add a note describing the changes you want.</p>
           ) : null}
           {revisePanelChildren}
+          {/* The revise panel is not where a request is cancelled. */}
+          <DecisionCardCancelContext.Provider value={null}>
           <DecisionCardFooter leading={footerSlot}>
             <div className="flex flex-wrap justify-end gap-2">
               <Button
@@ -2733,7 +2736,8 @@ function ConfirmationActionRow({
                   setAttempted(false);
                 }}
               >
-                Cancel
+                {/* Beside "Cancel…" (close the request), this only closes the panel. */}
+                {cancelOffered ? "Back" : "Cancel"}
               </Button>
               <Button
                 size="sm"
@@ -2752,6 +2756,7 @@ function ConfirmationActionRow({
               </Button>
             </div>
           </DecisionCardFooter>
+          </DecisionCardCancelContext.Provider>
         </div>
       ) : null}
 
@@ -3088,7 +3093,7 @@ function RequestConfirmationCard({
   onUploadImage?: (file: File) => Promise<string>;
   externalReferences?: MarkdownExternalReferenceMap;
 }) {
-  const [localWorking, setWorking] = useState<"accept" | "reject" | null>(null);
+  const [localWorking, setWorking] = useState<"accept" | "reject" | "cancel" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const resolutionErrorMessage = useResolutionErrorMessage();
   const target = interaction.payload.target;
@@ -3099,6 +3104,27 @@ function RequestConfirmationCard({
   const [sharedDraft] = useReviseDraft(draftKey);
   // Either view sending disables both, so one decision can't be sent twice.
   const working = localWorking ?? sharedDraft.working;
+  // The inbox card's Cancel… is one more answer: it takes the same in-flight
+  // slot, so Approve and Request changes wait for it in every view, and it
+  // waits for them.
+  const outerCancel = useContext(DecisionCardCancelContext);
+  const answerSending = working !== null && working !== "cancel";
+  const cancel = useMemo<DecisionCardCancel | null>(() => outerCancel ? {
+    busy: outerCancel.busy || answerSending,
+    onCancel: async (reason) => {
+      if (answerSending || (draftKey && !claimReviseDraftWork(draftKey, "cancel"))) {
+        throw new Error("Another answer to this decision is already sending.");
+      }
+      setWorking("cancel");
+      try {
+        await outerCancel.onCancel(reason);
+        if (draftKey) clearReviseDraft(draftKey);
+      } finally {
+        setWorking(null);
+        if (draftKey) releaseReviseDraftWork(draftKey);
+      }
+    },
+  } : null, [outerCancel, answerSending, draftKey]);
   const [shots, setShots] = useState<{ name: string; url: string }[]>([]);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -3201,6 +3227,7 @@ function RequestConfirmationCard({
     : null;
 
   return (
+    <DecisionCardCancelContext.Provider value={cancel}>
     <div className="space-y-4">
       {interaction.status === "pending" && compact ? (
         <div className="space-y-3">
@@ -3329,6 +3356,7 @@ function RequestConfirmationCard({
         <RequestConfirmationResolution interaction={interaction} />
       )}
     </div>
+    </DecisionCardCancelContext.Provider>
   );
 }
 
