@@ -19,7 +19,8 @@ import { addAbortSignal, Readable } from "node:stream";
 import { retryS3RequestTimeouts } from "./s3-request-timeout-retry.js";
 import { refreshS3CredentialsOnRejection } from "./s3-credential-refresh.js";
 import { S3_CLIENT_MAX_SOCKETS } from "./s3-client-limits.js";
-import type { StorageProvider, GetObjectResult, HeadObjectResult } from "./types.js";
+import { presignS3Url } from "./s3-presign.js";
+import type { StorageProvider, GetObjectResult, HeadObjectResult, PresignObjectInput, PresignedUrlResult } from "./types.js";
 import { notFound, unprocessable } from "../errors.js";
 
 interface S3ProviderConfig {
@@ -377,6 +378,44 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
         }),
         { abortSignal: input.signal },
       ), input.signal), input.signal);
+    },
+
+    async presignPutObject(input: PresignObjectInput): Promise<PresignedUrlResult> {
+      const credentials = await client.config.credentials();
+      return presignS3Url({
+        method: "PUT",
+        bucket,
+        region,
+        key: buildKey(prefix, input.objectKey),
+        endpoint: config.endpoint,
+        forcePathStyle: Boolean(config.forcePathStyle),
+        credentials: {
+          accessKeyId: credentials.accessKeyId,
+          secretAccessKey: credentials.secretAccessKey,
+          sessionToken: credentials.sessionToken,
+        },
+        expiresInSeconds: input.expiresInSeconds,
+        contentType: input.contentType,
+        contentLength: input.contentLength,
+      });
+    },
+
+    async presignGetObject(input: PresignObjectInput): Promise<PresignedUrlResult> {
+      const credentials = await client.config.credentials();
+      return presignS3Url({
+        method: "GET",
+        bucket,
+        region,
+        key: buildKey(prefix, input.objectKey),
+        endpoint: config.endpoint,
+        forcePathStyle: Boolean(config.forcePathStyle),
+        credentials: {
+          accessKeyId: credentials.accessKeyId,
+          secretAccessKey: credentials.secretAccessKey,
+          sessionToken: credentials.sessionToken,
+        },
+        expiresInSeconds: input.expiresInSeconds,
+      });
     },
   };
 }
