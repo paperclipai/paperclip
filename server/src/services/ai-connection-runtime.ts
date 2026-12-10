@@ -671,3 +671,9 @@ export async function withManagedAiProbe<T>(
     }
   }
 }
+
+export function ambientClaudeLocalBlankedEnv(): Record<string, string> {
+  return Object.fromEntries(
+    AI_AUTH_ENV_KEYS.filter((key) => key !== "CLAUDE_CONFIG_DIR" && key !== "CLAUDE_CODE_OAUTH_TOKEN").map((key) => [key, ""]),
+  );
+}

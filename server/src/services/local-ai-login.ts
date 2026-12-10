@@ -1,3 +1,4 @@
+import { ambientClaudeLocalBlankedEnv } from "./ai-connection-runtime.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { randomUUID } from "node:crypto";
@@ -474,7 +475,7 @@ export function localAiLoginService(db: Db) {
       adapterType: "claude_local",
       config: {
         managedAiConnection: { method: "subscription" },
-        env: { ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_BASE_URL: "" },
+        env: ambientClaudeLocalBlankedEnv(),
       },
     });
     const passed = probe.checks.some((check) => check.code === "claude_hello_probe_passed" && check.level === "info");
