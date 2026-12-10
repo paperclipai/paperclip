@@ -74,9 +74,25 @@ describe("applyCloudCatalogDefaults", () => {
     expect(experimental.enableNativeRunner).toBe(true);
   });
 
-  it("does not touch flags whose Cloud default is the enabled one", () => {
+  it("enables enableChatConnectors by default on Cloud while keeping self-hosted opt-in", () => {
+    expect(applyCloudCatalogDefaults(normalizeExperimentalSettings({}), {}, null).enableChatConnectors).toBe(false);
+    expect(applyCloudCatalogDefaults(normalizeExperimentalSettings({}), {}, managedConfig()).enableChatConnectors).toBe(true);
+    expect(
+      applyCloudCatalogDefaults(normalizeExperimentalSettings({ enableChatConnectors: false }), { enableChatConnectors: false }, managedConfig()).enableChatConnectors,
+    ).toBe(false);
+    const disabledOverlay = managedConfig({ enableChatConnectors: false });
+    expect(
+      applyManagedExperimentalOverlay(
+        applyCloudCatalogDefaults(normalizeExperimentalSettings({}), {}, disabledOverlay),
+        disabledOverlay,
+      ).experimental.enableChatConnectors,
+    ).toBe(false);
+  });
+
+  it("does not touch authority-elevating flags whose Cloud default is opt-in via managed config", () => {
     // enableOwnerInstanceAdmin defaults off for self-hosted and on for Cloud.
-    // That direction is resolved elsewhere; this helper must not flip it.
+    // Because it elevates instance-admin authority, it is resolved via explicit
+    // managed config rather than auto-enabled by this helper.
     const experimental = applyCloudCatalogDefaults(
       normalizeExperimentalSettings({}),
       {},
@@ -110,15 +126,26 @@ describe("stripCloudCatalogDefaultEchoes", () => {
     const stored = persisted({}, { enableStatusCards: true }, config);
     expect(stored.enableStatusCards).toBe(true);
     expect("enableNativeRunner" in stored).toBe(false);
-    // The Cloud default still applies on the next read.
+    expect("enableChatConnectors" in stored).toBe(false);
+    // The Cloud defaults still apply on the next read.
     expect(readBack(stored, config).enableNativeRunner).toBe(false);
+    expect(readBack(stored, config).enableChatConnectors).toBe(true);
   });
 
   it("treats a full-GET echo of the Cloud default as no choice", () => {
     const config = managedConfig();
-    const stored = persisted({}, { enableNativeRunner: false, enableStatusCards: true }, config);
+    const stored = persisted({}, { enableNativeRunner: false, enableChatConnectors: true, enableStatusCards: true }, config);
     expect("enableNativeRunner" in stored).toBe(false);
+    expect("enableChatConnectors" in stored).toBe(false);
     expect(readBack(stored, config).enableNativeRunner).toBe(false);
+    expect(readBack(stored, config).enableChatConnectors).toBe(true);
+  });
+
+  it("persists an explicit Cloud opt-out for enableChatConnectors", () => {
+    const config = managedConfig();
+    const stored = persisted({}, { enableChatConnectors: false }, config);
+    expect(stored.enableChatConnectors).toBe(false);
+    expect(readBack(stored, config).enableChatConnectors).toBe(false);
   });
 
   it("persists an explicit Cloud opt-in", () => {

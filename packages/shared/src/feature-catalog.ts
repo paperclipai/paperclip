@@ -160,7 +160,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     description:
       "Show experimental chat connector setup and task conversation controls. Existing connections keep running when hidden; AgentMail, GitHub review bots, and tool connectors are unaffected.",
     tier: "managed",
-    cloudDefault: false,
+    cloudDefault: true,
     selfHostedDefault: false,
   },
   enableMemoryConnectors: {
