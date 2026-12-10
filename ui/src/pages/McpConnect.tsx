@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Globe, Paperclip } from "lucide-react";
@@ -30,7 +31,7 @@ function ClientOrigin({ origin }: { origin: string }) {
     else if (["https://chatgpt.com", "https://chat.openai.com", "https://openai.com"].includes(url.origin)) favicon = "/brands/codex-color.svg";
   } catch { /* An unavailable origin keeps the neutral site icon. */ }
   return <div className="flex items-center gap-2 text-sm text-muted-foreground">
-    {favicon && !failed ? <img src={favicon} alt="" className="size-4 shrink-0 object-contain" referrerPolicy="no-referrer" crossOrigin="anonymous" onError={() => setFailed(true)} /> : <Globe className="size-4 shrink-0" aria-hidden="true" />}
+    {favicon && !failed ? <img src={appPath(favicon)} alt="" className="size-4 shrink-0 object-contain" referrerPolicy="no-referrer" crossOrigin="anonymous" onError={() => setFailed(true)} /> : <Globe className="size-4 shrink-0" aria-hidden="true" />}
     <bdi className="min-w-0 break-all">{origin}</bdi>
   </div>;
 }

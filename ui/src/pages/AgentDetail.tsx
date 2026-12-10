@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { describeError } from "../api/errors";
 import { useSelectedHeartbeatRun } from "../hooks/useSelectedHeartbeatRun";
@@ -899,7 +900,7 @@ export function AgentDetail() {
               className="flex shrink-0 items-center gap-1 rounded-sm no-underline transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
             >
               {agent.adapterType === "claude_local" || agent.adapterType === "codex_local"
-                ? <img src={`/brands/${agent.adapterType === "claude_local" ? "claude" : "codex"}-color.svg`} className="-ml-0.5 size-4" alt="" />
+                ? <img src={appPath(`/brands/${agent.adapterType === "claude_local" ? "claude" : "codex"}-color.svg`)} className="-ml-0.5 size-4" alt="" />
                 : null}
               <span>{getAdapterDisplay(agentDisplayAdapterType(agent)).label}</span>
             </Link>

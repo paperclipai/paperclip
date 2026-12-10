@@ -801,7 +801,7 @@ export async function createApp(
   const api = Router();
   const agentAvatars = agentAvatarRoutes();
   api.use(agentAvatars.router);
-  api.use(boardMutationGuard());
+  api.use(boardMutationGuard(opts.authPublicBaseUrl));
   api.use("/health", health);
   api.use(openApiRoutes());
   api.use("/cloud", cloudRoutes());

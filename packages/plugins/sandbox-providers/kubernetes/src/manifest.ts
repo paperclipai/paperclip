@@ -113,8 +113,9 @@ const manifest: PaperclipPluginManifestV1 = {
           },
           adapterType: {
             type: "string",
+            title: "Default adapter",
             description:
-              "The adapter type that Jobs in this environment will run (e.g. `claude_local`, `codex_local`). Defaults to `claude_local`. Each environment is bound to one adapter; create multiple environments for different adapters.",
+              "Adapter used to probe this environment and as a fallback when a run does not specify one (e.g. `claude_local`, `codex_local`, or `pi_local`). Defaults to `claude_local`. Agent creation uses the instance's enabled adapters.",
           },
           sandboxApiVersion: {
             type: "string",

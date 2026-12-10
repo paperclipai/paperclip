@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { useEffect, useState } from "react";
 import { loadLocalAppBrandAssets, type LocalAppBrandAssets } from "@/lib/app-brand-assets";
 import { cn } from "@/lib/utils";
@@ -12,6 +13,10 @@ const TILE_COLORS = [
   "bg-(--app-logo-tile-7)",
   "bg-(--app-logo-tile-8)",
 ];
+
+function brandLogoUrl(url: string): string {
+  return url.startsWith("/brands/") ? appPath(url) : url;
+}
 
 function colorFor(seed: string): string {
   let hash = 0;
@@ -109,7 +114,7 @@ export function AppLogo({
           <>
             {lightLogoUrlForRender ? (
               <img
-                src={lightLogoUrlForRender}
+                src={brandLogoUrl(lightLogoUrlForRender)}
                 alt=""
                 width={size}
                 height={size}
@@ -129,7 +134,7 @@ export function AppLogo({
             )}
             {darkLogoUrlForRender ? (
               <img
-                src={darkLogoUrlForRender}
+                src={brandLogoUrl(darkLogoUrlForRender)}
                 alt=""
                 width={size}
                 height={size}
@@ -150,7 +155,7 @@ export function AppLogo({
           </>
         ) : (
           <img
-            src={fallbackLogoUrl}
+            src={brandLogoUrl(fallbackLogoUrl)}
             alt=""
             width={size}
             height={size}

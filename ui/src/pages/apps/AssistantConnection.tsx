@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { useEffect, useState } from "react";
 import { assistantClientNames, mcpAuthorizationHandoffInstructions, mcpInvitation, mcpSetupSteps, type AssistantClient, type McpConnection } from "@paperclipai/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -25,7 +26,7 @@ type Assistant = AssistantClient;
 const assistants = assistantClientNames;
 
 function AssistantIcon({ assistant }: { assistant: Assistant }) {
-  if (assistant === "codex" || assistant === "claude") return <img src={`/brands/${assistant}-color.svg`} alt="" className="size-4 shrink-0" />;
+  if (assistant === "codex" || assistant === "claude") return <img src={appPath(`/brands/${assistant}-color.svg`)} alt="" className="size-4 shrink-0" />;
   if (assistant === "opencode") return <span aria-hidden="true" className="inline-flex shrink-0"><OpenCodeLogoIcon className="size-4" /></span>;
   const Icon = assistant === "browser" ? Globe : assistant === "headless" ? Terminal : Plug;
   return <Icon className="size-4" aria-hidden="true" />;

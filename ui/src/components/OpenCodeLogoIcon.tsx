@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { cn } from "../lib/utils";
 
 interface OpenCodeLogoIconProps {
@@ -8,12 +9,12 @@ export function OpenCodeLogoIcon({ className }: OpenCodeLogoIconProps) {
   return (
     <>
       <img
-        src="/brands/opencode-logo-light-square.svg"
+        src={appPath("/brands/opencode-logo-light-square.svg")}
         alt="OpenCode"
         className={cn("dark:hidden", className)}
       />
       <img
-        src="/brands/opencode-logo-dark-square.svg"
+        src={appPath("/brands/opencode-logo-dark-square.svg")}
         alt="OpenCode"
         className={cn("hidden dark:block", className)}
       />

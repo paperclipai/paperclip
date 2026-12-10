@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { SpekoProviderSetup } from "@/components/voice/SpekoProviderSetup";
 import { NativeVoiceConversation } from "@/components/voice/NativeVoiceConversation";
 import { buildSlackAppManifest, defaultSlackAppConfiguration } from "@paperclipai/shared";
@@ -625,7 +626,7 @@ function ChatSdkEndpointSetup() {
               </h1>
               <p className="flex flex-wrap items-center justify-center gap-2 text-base text-muted-foreground">
                 <span>You can now talk to {selectedAgent?.name ?? endpoint.assignedAgentName} in Slack</span>
-                <img src="/brands/apps/slack.svg" alt="" aria-hidden="true" className="size-6" />
+                <img src={appPath("/brands/apps/slack.svg")} alt="" aria-hidden="true" className="size-6" />
               </p>
               <Button asChild variant="link"><a href={slackConversationUrl(endpoint, identitySettled ? userId : null)} target="_blank" rel="noopener noreferrer">Open Slack <ExternalLink className="size-4" /></a></Button>
             </div>

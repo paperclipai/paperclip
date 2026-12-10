@@ -87,8 +87,10 @@ docker buildx build --load -f Dockerfile.control-plane \
 The base path is embedded in the browser bundle and becomes the server's
 default at runtime. Rebuild to change it. Route the prefix and WebSocket
 upgrades to Paperclip, preserving the request path. The root remains the
-default for builds without a prefix. For public authenticated deployments,
-configure the public auth origin and trusted proxy headers as usual.
+default for builds without a prefix. For authenticated deployments, set
+`PAPERCLIP_AUTH_PUBLIC_BASE_URL` to the external URL including the prefix,
+for example `https://board.example.com/tools/paperclip`. Paperclip uses its
+origin to validate browser writes when the reverse proxy rewrites `Host`.
 
 The Kubernetes plugin is rebuilt and bundled by default. This build argument
 accepts space-separated sandbox provider directory names, or an empty value
@@ -96,7 +98,11 @@ to omit sandbox plugins. Each selected plugin is built from the checkout and
 shipped with its standalone production dependencies. The Kubernetes Sandbox
 backend requires the Agent Sandbox controller serving the selected
 `agents.x-k8s.io` API version (`v1alpha1` or `v1beta1`). Configure it per
-environment or set the company default in the plugin settings.
+environment or set the company default in the plugin settings. The
+environment's default adapter controls probes and provides a fallback for
+runs. If `PAPERCLIP_ADAPTERS` or `PAPERCLIP_ADAPTERS_FILE` controls the
+instance adapter list, include an enabled `pi_local` entry to offer Pi during
+agent creation.
 
 ### Remote lead and worker pool
 
