@@ -254,6 +254,7 @@
     "packages/shared/src/customer-success.ts": "e0de6d58ed69578bedc0e16507af2d55ea373a29",
     "packages/shared/src/decision-models.ts": "a07aefd87d2fae34283ce21a0334d57e2108aa7e",
     "packages/shared/src/decision.test.ts": "d0783d18613c73102f662e8a5da795ff6e7faed5",
+    "packages/shared/src/deployment-base-path.ts": "fa0d14deb3c690c84f07c8d0368decb0149dcb3a",
     "packages/shared/src/document-anchors.test.ts": "6805d149ad66d91f2e3ba4841f82e9af05bf5d83",
     "packages/shared/src/document-anchors.ts": "2efc96cdb0bb37daea7a26bf945985fbfa3b1408",
     "packages/shared/src/dot-invitations.ts": "88cd4e0dc64edb571eafb252fd75a59406222d10",
