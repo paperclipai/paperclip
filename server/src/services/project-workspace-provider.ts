@@ -95,6 +95,7 @@ export function resolveProjectWorkspaceProvider(
     source: explicit ? "project" : "core",
     pluginId,
     displayName: selected?.manifestJson.displayName ?? (pluginId ? "Unavailable provider" : "Core / local"),
+    requiresGitAuthorization: Boolean(selected?.manifestJson.capabilities.includes("projects.git-credentials")),
     providers: providers.map(plugin => ({ id: plugin.id, displayName: plugin.manifestJson.displayName,
       isDefault: Boolean(plugin.manifestJson.workspaceProvider?.defaultForProjects) })),
     effectivePolicy,

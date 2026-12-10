@@ -1,6 +1,10 @@
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
 import { authorizationDeniedDetails } from "../authorization.js";
 import { budgetServiceInTransaction } from "../budgets.js";
+import { fitNativeTaskContext, nativeChildTaskContext, pageNativeTaskContextSnapshot, prepareNativeTaskContextSnapshot,
+  NATIVE_TASK_CONTEXT_SNAPSHOT_MAX_BYTES, type NativeTaskContextSnapshot } from "./native-task-context.js";
+import { authorizedRunExecutionContinuation, continuationReviewIssueIds, readableNativeTaskContextIssueIds,
+  reviewOutcomeIssueIds } from "./native-task-context-access.js";
 import { resolveTaskWatchdogMutationScope, taskWatchdogScopeAllowsIssueMutation } from "../task-watchdog-scope.js";
 import { resolveNewTaskParent } from "../issue-hierarchy.js";
 import { DOWNLOAD_ARTIFACT, DOWNLOAD_ARTIFACT_DEFINITION, downloadArtifactSchema, createArtifactInstaller, type ArtifactInstaller } from "./artifact-transfer.js";
@@ -80,7 +84,7 @@ import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runne
 import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
 import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
 import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_API_RESPONSE_DEADLINE_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
-import { and, desc, eq, inArray, isNull, notInArray, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, getTableColumns, inArray, isNull, notInArray, sql, type SQL } from "drizzle-orm";
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { enqueueWake } from "./status-decision-committer.js";
@@ -144,7 +148,9 @@ import {
   READ_CHAT_ATTACHMENT_TOOL_NAME,
   type NativeChatAttachmentReadScope,
 } from "./chat-attachment-read.js";
-import { commentsArrivedDuringRun, recordTaskHistoryRead, taskHistoryHandlingGuidance } from "../queued-comment-delivery.js";
+import {
+  commentsArrivedDuringRun, readFullContextProgress, recordFullContextProgress, recordTaskHistoryRead, taskHistoryHandlingGuidance,
+} from "../queued-comment-delivery.js";
 import { recordChildTaskRead } from "./native-child-completion-delivery.js";
 import { assertSchemaExists } from "../headless-schemas.js";
 import {
@@ -387,10 +393,21 @@ function hireAgentResult(value: unknown, provider: unknown) {
   return { ...apiToolResult(value), ...(provider === "openai_dot" ? { setupRequired: "This creates a separate Paperclip Dot agent. Its operator must pair a separate OpenAI Dot before it can run. The existing Dot binding and workspace permission are never inherited." } : {}) };
 }
 
+type FullContextSnapshot = {
+  snapshot: NativeTaskContextSnapshot;
+  scopeIssueIds: string[];
+  children: Parameters<typeof recordChildTaskRead>[1]["children"];
+  comments: Array<{ id: string; updatedAt: Date }>;
+};
+type ContextAccessSource = {
+  actor: { name: string; role: string };
+  run: { responsibleUserId: string | null; contextSnapshot?: unknown };
+};
+
 export class PaperclipRunnerToolAuthority {
   #taskAttachmentCache = new TaskAttachmentReadCache();
   #skillLibraryCache = new SkillLibraryReadCache();
-  close() { this.#taskAttachmentCache.close(); this.#skillLibraryCache.close(); this.binding.assignedMcpTools?.close?.(); }
+  close() { this.#fullContextSnapshot = null; this.#fullContextCoverage.clear(); this.#taskAttachmentCache.close(); this.#skillLibraryCache.close(); this.binding.assignedMcpTools?.close?.(); }
 
   async scheduleToolCallLoopContinuation(loop: ToolCallLoopError): Promise<boolean> {
     const review = this.binding.nativeReview;
@@ -882,8 +899,10 @@ export class PaperclipRunnerToolAuthority {
     ) {
       throw new Error("paperclip_runner_tool_not_advertised");
     }
-    const context = await this.#boundContext({ tool: call.tool });
     const input = record(call.arguments);
+    const cachedPage = call.tool === "get_task_context" && input.view === "full" && Number(input.offset) > 0 &&
+      input.contextDigest === this.#fullContextSnapshot?.snapshot.contextDigest;
+    const context = await this.#boundContext({ tool: call.tool, omitTaskText: cachedPage });
     if (call.tool === READ_CHAT_ATTACHMENT_TOOL_NAME) {
       const scope = this.binding.chatAttachmentReadScope;
       const identityKeys = ["companyId", "issueId", "runId", "agentId"] as const;
@@ -1041,17 +1060,25 @@ export class PaperclipRunnerToolAuthority {
         return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, call.arguments)));
       }
       case "get_task_context": {
+        const cached = this.#fullContextSnapshot;
+        if (cached && input.view === "full" && Number(input.offset) > 0 && input.contextDigest === cached.snapshot.contextDigest) {
+          await this.#authorizeContextSnapshot(context, cached.scopeIssueIds);
+          return await this.#deliverFullContextPage(cached, input);
+        }
         const channelActor = this.#channelActor(context);
         const contextBlocksBudget = createSchemaBlocksResponseBudget();
         if (this.#apiScope(context).kind === "skill_test") {
           const { accessiblePaths, inaccessibleIds } = await resolveAccessibleTaskChannelPaths(
             this.db, this.binding.companyId, channelActor, [context.issue.channelId],
           );
-          return {
+          const taskContext = {
             company: { id: this.binding.companyId }, actor: redactedActor(context.actor),
             activeTask: redactedTask(context.issue, accessiblePaths, inaccessibleIds, contextBlocksBudget), childTasks: [], childReviewOutcomes: [],
             run: { id: context.run.id, status: context.run.status, invocationSource: context.run.invocationSource },
+            ...(input.view === "full" ? await authorizedRunExecutionContinuation(this.db, this.#contextAccess(context),
+              await this.#runExecutionContinuationSnapshot(), this.binding.issueId) : {}),
           };
+          return input.view === "full" ? await this.#fullContextPage(taskContext, input) : fitNativeTaskContext(taskContext);
         }
         const monitorCheckAt = !this.binding.nativeReview && context.issue.workMode === "standard" &&
           context.issue.executionRunId === this.binding.runId
@@ -1078,11 +1105,10 @@ export class PaperclipRunnerToolAuthority {
           (task) => !task.channelId || !inaccessibleIds.has(task.channelId),
         );
         const shownChildren = channelVisibleChildren.slice(0, 100);
-        await recordChildTaskRead(this.db, { companyId: this.binding.companyId, agentId: this.binding.agentId,
-          runId: this.binding.runId, parentIssueId: this.binding.issueId, children: shownChildren }).catch(error =>
-          logger.warn({ err: error, runId: this.binding.runId }, "could not record the child tasks a run read"));
         const activeTask = redactedTask(context.issue, accessiblePaths, inaccessibleIds, contextBlocksBudget);
-        return {
+        const redactedChildren = shownChildren.map((child) => redactedTask(child, accessiblePaths, inaccessibleIds, contextBlocksBudget));
+        const children = nativeChildTaskContext(redactedChildren);
+        const taskContext = {
           company: { id: this.binding.companyId },
           actor: redactedActor(context.actor),
           taskQuestionContext: await readTaskQuestionContext(this.db, {
@@ -1098,9 +1124,9 @@ export class PaperclipRunnerToolAuthority {
                 runId: this.binding.runId, workspaceId: context.issue.executionWorkspaceId })
               ?? await readPublishedGitHubReviewCompletionContinuation({ db: this.db, binding: this.binding })
             : null,
-          childTasks: shownChildren.map((child) => redactedTask(child, accessiblePaths, inaccessibleIds, contextBlocksBudget)),
-          childTasksTruncated: childTasks.length > 100,
-          delegationGuidance: "Reuse existing child tasks for delegated work. Inspect a completed child's comments and documents before creating another task for the same deliverable. Use search_tasks if the child task list is truncated.",
+          childTasks: input.view === "full" ? redactedChildren : children.tasks,
+          childTasksTruncated: (input.view !== "full" && children.truncated) || childTasks.length > 100,
+          delegationGuidance: "Reuse existing child tasks for delegated work. Inspect a completed child's comments and documents before creating another task for the same deliverable. Child titles and descriptions can be excerpts, marked with titleTruncated or descriptionTruncated. Use get_task_context with view=full to read the complete authorized context in pages, including child requirements and exact approved plan revisions. The child list contains at most 100 tasks; do not infer that omitted tasks do not exist.",
           run: {
             id: this.binding.runId,
             status: context.run.status,
@@ -1109,14 +1135,25 @@ export class PaperclipRunnerToolAuthority {
           connectionGuidance: CONNECTION_INTENT_AGENT_GUIDANCE,
           acceptedPlan: await this.#acceptedPlan(context.run.contextSnapshot, context.issue),
           sourcePlanApproval: await this.#sourcePlanApproval(context),
-          childReviewOutcomes: await this.#readableChildReviewOutcomes(context.run),
+          childReviewOutcomes: await this.#readableChildReviewOutcomes(context),
           ...(this.binding.nativeReview ? {
             assignedReview: (await getNativeReviewAssignment(this.db, {
               ...this.binding, contextSnapshot: this.binding.nativeReview,
               allowResolvedByRunId: this.binding.runId,
             }))?.interaction,
           } : {}),
+          // The wake prompt bounds this history to fit one turn. The paged full
+          // view returns the envelope subject to current child-review access.
+          ...(input.view === "full" ? await authorizedRunExecutionContinuation(this.db, this.#contextAccess(context),
+            await this.#runExecutionContinuationSnapshot(), this.binding.issueId) : {}),
         };
+        if (input.view === "full") return await this.#fullContextPage(taskContext, input, shownChildren);
+        const result = fitNativeTaskContext(taskContext);
+        if (result === taskContext) {
+          const deliveredIds = new Set(children.tasks.map(child => child.id));
+          await this.#recordContextChildReads(shownChildren.filter(child => deliveredIds.has(child.id)));
+        }
+        return result;
       }
       case "get_task_history": {
         const readerIsLowTrust = await this.#isLowTrustReader(context.issue);
@@ -1994,13 +2031,10 @@ export class PaperclipRunnerToolAuthority {
     return new Set(ids.filter((_id, index) => decisions[index]?.allowed));
   }
 
-  async #readableChildReviewOutcomes(run: { responsibleUserId: string | null }) {
-    const outcomes = await childReviewOutcomes(this.db, this.binding.companyId, this.binding.issueId, this.#privacyActor(run));
-    if (!this.binding.museRuntime) return outcomes;
+  async #readableChildReviewOutcomes(context: ContextAccessSource) {
+    const outcomes = await childReviewOutcomes(this.db, this.binding.companyId, this.binding.issueId, this.#privacyActor(context.run));
     const taskId = (outcome: (typeof outcomes)[number]) => record(outcome.result).childTaskId;
-    const readable = await this.#readableMuseTaskIds(run, outcomes.flatMap(outcome => {
-      const id = taskId(outcome); return typeof id === "string" ? [id] : [];
-    }));
+    const readable = await readableNativeTaskContextIssueIds(this.db, this.#contextAccess(context), reviewOutcomeIssueIds(outcomes));
     return outcomes.filter(outcome => { const id = taskId(outcome); return typeof id === "string" && readable.has(id); });
   }
 
@@ -2026,9 +2060,106 @@ export class PaperclipRunnerToolAuthority {
     });
   }
 
-  async #boundContext(options: { includeChatWake?: boolean; tool?: string } = {}) {
+  /**
+   * One page of the complete context. The final page of a context that carries
+   * the run's continuation records its messages as read, like get_task_history,
+   * so queued delivery does not replay a message the agent recovered here.
+   */
+  // Next unread offset per full-context digest. Only a read that fetched every
+  // page in order from offset 0 counts as having read the whole history.
+  #fullContextCoverage = new Map<string, number>();
+  #fullContextSnapshot: FullContextSnapshot | null = null;
+
+  #contextAccess(context: ContextAccessSource) {
+    return { companyId: this.binding.companyId, actor: this.#privacyActor(context.run),
+      channelActor: this.#channelActor(context), requireReadDecision: this.binding.museRuntime };
+  }
+
+  async #authorizeContextSnapshot(context: ContextAccessSource, scopeIssueIds: string[]) {
+    const permitted = await readableNativeTaskContextIssueIds(this.db, this.#contextAccess(context), scopeIssueIds);
+    if (scopeIssueIds.some(id => !permitted.has(id))) {
+      this.#fullContextSnapshot = null;
+      throw forbidden("Task context snapshot is no longer accessible. Start a new full context read.");
+    }
+  }
+
+  async #recordContextChildReads(children: Parameters<typeof recordChildTaskRead>[1]["children"]) {
+    await recordChildTaskRead(this.db, { companyId: this.binding.companyId, agentId: this.binding.agentId,
+      runId: this.binding.runId, parentIssueId: this.binding.issueId, children }).catch(error =>
+      logger.warn({ err: error, runId: this.binding.runId }, "could not record the child tasks a run read"));
+  }
+
+  async #fullContextPage(taskContext: Record<string, unknown>, input: Record<string, unknown>,
+    children: Parameters<typeof recordChildTaskRead>[1]["children"] = []) {
+    const snapshot = prepareNativeTaskContextSnapshot(taskContext);
+    if (this.#fullContextSnapshot?.snapshot.contextDigest !== snapshot.contextDigest) this.#fullContextCoverage.clear();
+    this.#fullContextSnapshot = null;
+    if (snapshot.byteSize > NATIVE_TASK_CONTEXT_SNAPSHOT_MAX_BYTES) return pageNativeTaskContextSnapshot(snapshot, input);
+    const messages = (taskContext.executionContinuation as { messages?: unknown } | undefined)?.messages;
+    const comments = (Array.isArray(messages) ? messages as Array<Record<string, unknown>> : []).flatMap((message) => {
+      const updatedAt = typeof message?.updatedAt === "string" ? new Date(message.updatedAt) : null;
+      return typeof message?.id === "string" && message.deleted !== true && updatedAt && !Number.isNaN(updatedAt.getTime())
+        ? [{ id: message.id, updatedAt }] : [];
+    });
+    const sourceIssueId = (taskContext.sourcePlanApproval as { sourceIssueId?: unknown } | undefined)?.sourceIssueId;
+    // Review outcomes use a separate query and can name children outside the
+    // task overview. Their details need the same per-page access checks.
+    const reviewedChildIds = [...reviewOutcomeIssueIds(taskContext.childReviewOutcomes),
+      ...continuationReviewIssueIds(taskContext.executionContinuation)];
+    const cached = { snapshot, comments,
+      children: children.map(({ id, parentId, status, updatedAt, lastStatusDecisionId }) =>
+        ({ id, parentId, status, updatedAt, lastStatusDecisionId })),
+      scopeIssueIds: [...new Set([this.binding.issueId, ...children.map(child => child.id), ...reviewedChildIds,
+        ...(typeof sourceIssueId === "string" ? [sourceIssueId] : [])])] };
+    this.#fullContextSnapshot = cached;
+    return await this.#deliverFullContextPage(cached, input);
+  }
+
+  async #deliverFullContextPage(cached: FullContextSnapshot, input: Record<string, unknown>) {
+    const page = pageNativeTaskContextSnapshot(cached.snapshot, input);
+    if (!("jsonText" in page) || typeof page.contextDigest !== "string") return page;
+    const digest = page.contextDigest;
+    const offset = Number(page.offset ?? 0);
+    // A restarted controller continues from the progress the run saved.
+    const expected = this.#fullContextCoverage.get(digest) ?? (offset > 0
+      ? await readFullContextProgress(this.db, { companyId: this.binding.companyId, runId: this.binding.runId, contextDigest: digest })
+        .catch(() => null)
+      : null);
+    const contiguous = offset === 0 || expected === offset;
+    if (contiguous && page.nextOffset !== null) {
+      this.#fullContextCoverage.set(digest, page.nextOffset);
+      await recordFullContextProgress(this.db, { companyId: this.binding.companyId, agentId: this.binding.agentId,
+        runId: this.binding.runId, contextDigest: digest, nextOffset: page.nextOffset }).catch(error =>
+        logger.warn({ err: error, runId: this.binding.runId }, "could not save full context read progress"));
+    }
+    if (contiguous && page.nextOffset === null) {
+      this.#fullContextCoverage.delete(digest);
+      await this.#recordContextChildReads(cached.children);
+      await recordTaskHistoryRead(this.db, { companyId: this.binding.companyId, agentId: this.binding.agentId,
+        runId: this.binding.runId, comments: cached.comments }).catch(error =>
+        logger.warn({ err: error, runId: this.binding.runId }, "could not record the continuation a run read"));
+    }
+    return page;
+  }
+
+  /** #boundContext strips the continuation from its snapshot; the paged full view reads it here. */
+  async #runExecutionContinuationSnapshot() {
+    const [row] = await this.db.select({
+      executionContinuation: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionContinuation'`,
+    }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, this.binding.runId),
+      eq(heartbeatRuns.companyId, this.binding.companyId),
+      eq(heartbeatRuns.agentId, this.binding.agentId),
+      eq(heartbeatRuns.nativeIssueId, this.binding.issueId),
+    )).limit(1);
+    return { executionContinuation: row?.executionContinuation ?? null };
+  }
+
+  async #boundContext(options: { includeChatWake?: boolean; tool?: string; omitTaskText?: boolean } = {}) {
     if (this.binding.museRuntime && !this.binding.externalAuthorizingUserId) throw forbidden("Muse authorizer is unavailable");
-    const [row] = await this.db.select({ issue: issues, actor: agents, run: {
+    const [row] = await this.db.select({ issue: { ...getTableColumns(issues),
+      description: options.omitTaskText ? sql<string | null>`null` : issues.description,
+    }, actor: agents, run: {
       id: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
       agentId: heartbeatRuns.agentId,
@@ -3688,6 +3819,7 @@ export class PaperclipRunnerToolAuthority {
     const interactionKind = requiredString(input.interactionKind);
     const interactionKinds = {
       confirmation: "request_confirmation",
+      project_git_authorization: "request_confirmation",
       checkbox: "request_checkbox_confirmation",
       questions: "ask_user_questions",
       suggest_tasks: "suggest_tasks",
@@ -3705,7 +3837,9 @@ export class PaperclipRunnerToolAuthority {
       issue: typeof issues.$inferSelect;
       actor: typeof agents.$inferSelect;
     }, requireAcceptedReplay = false) => {
-        const suppliedPayload = record(input.payload);
+        const suppliedPayload = interactionKind === "project_git_authorization"
+          ? { projectGitAuthorization: { version: 1, projectId: requiredString(record(input.payload).projectId) } }
+          : record(input.payload);
         const targetRevisionId = nullableProviderId(input.targetRevisionId);
         const suppliedTarget = record(suppliedPayload.target);
         const inferredPlanningTarget = targetRevisionId !== null

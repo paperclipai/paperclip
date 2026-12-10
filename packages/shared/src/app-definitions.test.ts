@@ -8,12 +8,15 @@ import {
   APP_STORE_DEFINITIONS,
   APP_STORE_HIDDEN_SLUGS,
   CONNECTABLE_APP_DEFINITIONS,
+  DEFAULT_OWNERSHIP_AVAILABILITY,
   appSupportsCatalogSetup,
+  connectionMethodUsesManagedConnector,
   getAvailableConnectionMethod,
   getAvailableConnectionMethods,
   getAppDefinitionForUrl,
   getConnectableAppDefinition,
   getAppStoreDefinition,
+  getManagedConnectorFallbackMethod,
   getRecommendedConnectionMethod,
   recommendedDefaultsForApp,
   resolveConnectionMethodServerUrl,
@@ -331,6 +334,21 @@ describe("AppDefinition catalog", () => {
     expect(bot.branding).toEqual(github.branding);
     expect(bot.urlPatterns).toEqual([]);
   });
+  it("separates Slack tools from Slackbot without changing the chat provider identity", () => {
+    const slack = getConnectableAppDefinition("slack")!;
+    const slackbot = getConnectableAppDefinition("slackbot")!;
+    expect(slack.methods.map((method) => method.key)).toEqual(["mcp-oauth"]);
+    expect(slack.methods.every((method) => method.purpose === "tool")).toBe(true);
+    expect(slack.urlPatterns).toEqual([
+      "https://mcp.slack.com/*",
+      "https://app.slack.com/client/*",
+    ]);
+    expect(slackbot.name).toBe("Slackbot");
+    expect(slackbot.methods).toHaveLength(1);
+    expect(slackbot.methods[0]).toMatchObject({ provider: "slack", purpose: "channel", transport: "chat_sdk" });
+    expect(slackbot.branding).toEqual(slack.branding);
+    expect(slackbot.urlPatterns).toEqual([]);
+  });
   it("offers GitHub Copilot authentication as its own connector, separate from GitHub tools", () => {
     const github = getAppStoreDefinition("github")!;
     const copilot = getAppStoreDefinition("github-copilot")!;
@@ -375,35 +393,30 @@ describe("AppDefinition catalog", () => {
   });
   it("registers the five native chat providers with only required setup credentials", () => {
     const expected = {
-      slack: {
+      slackbot: {
         credentials: ["botToken", "signingSecret"],
         publicFields: [],
         resources: ["workspace", "channel"],
-        tool: true,
       },
       "github-code-review-bot": {
         credentials: ["appId", "privateKey"],
         publicFields: ["appId"],
         resources: ["organization", "repository"],
-        tool: false,
       },
       discord: {
         credentials: ["botToken", "applicationId", "guildId"],
         publicFields: ["applicationId", "guildId"],
         resources: ["channel"],
-        tool: false,
       },
       "microsoft-teams": {
         credentials: ["clientId", "tenantId", "clientSecret"],
         publicFields: ["clientId", "tenantId"],
         resources: ["team", "channel", "chat"],
-        tool: false,
       },
       telegram: {
         credentials: ["botToken"],
         publicFields: [],
         resources: ["chat", "group", "topic"],
-        tool: false,
       },
     } as const;
     for (const [slug, contract] of Object.entries(expected)) {
@@ -418,7 +431,7 @@ describe("AppDefinition catalog", () => {
         key: "chat-agent",
         label: "Chat with an agent",
         purpose: "channel",
-        provider: slug === "github-code-review-bot" ? "github" : slug,
+        provider: slug === "github-code-review-bot" ? "github" : slug === "slackbot" ? "slack" : slug,
         transport: "chat_sdk",
         auth: "api_key",
         ownershipModes: ["customer"],
@@ -445,17 +458,7 @@ describe("AppDefinition catalog", () => {
         app?.methods.filter(
           (candidate) => (candidate.purpose ?? "tool") === "tool",
         ) ?? [];
-      expect(toolMethods.length > 0, `${slug}: tool surface`).toBe(
-        contract.tool,
-      );
-      if (contract.tool)
-        expect(
-          toolMethods.some(
-            (candidate) =>
-              candidate.label === "Use this connection as an agent tool",
-          ),
-          slug,
-        ).toBe(true);
+      expect(toolMethods, `${slug}: dedicated chat connector has no tool surface`).toEqual([]);
     }
   });
   it("documents the minimum provider-owned chat app setup without broader permissions", () => {
@@ -500,8 +503,8 @@ describe("AppDefinition catalog", () => {
     expect(channel("telegram")?.guidanceMd).toContain(
       "public Paperclip webhook endpoint",
     );
-    expect(channel("slack")?.guidanceMd).toContain("reactions");
-    expect(channel("slack")?.guidanceMd).toContain("direct messages");
+    expect(channel("slackbot")?.guidanceMd).toContain("reactions");
+    expect(channel("slackbot")?.guidanceMd).toContain("direct messages");
   });
   it("keeps a complete, unique, dated evidence ledger for all 71 researched MCP providers", () => {
     // Ledger-wide date reflects the last full re-verification (2026-08-26);
@@ -954,7 +957,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(96);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(97);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1899,6 +1902,50 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     );
     expect(getAppDefinitionForUrl("https://mcp.buffer.com/mcp")?.slug).toBe("buffer");
     expect(getAppDefinitionForUrl("https://publish.buffer.com/settings/api")?.slug).toBe("buffer");
+    // Buffer's managed Cloud OAuth profile (buffer.mcp) is preferred when
+    // advertised by Paperclip Cloud; when unavailable, mcp-api-key comes next
+    // so hosted deployments avoid Buffer's DCR redirect-URI allowlist.
+    expect(buffer!.methods.map((method) => method.key)).toEqual([
+      "managed",
+      "mcp-api-key",
+      "mcp-oauth",
+    ]);
+    expect(getRecommendedConnectionMethod(buffer!.methods)?.key).toBe("managed");
+    expect(
+      getRecommendedConnectionMethod(
+        buffer!.methods.filter((method) => method.key !== "managed"),
+      )?.key,
+    ).toBe("mcp-api-key");
+
+    const managed = buffer!.methods.find((method) => method.key === "managed");
+    expect(managed).toMatchObject({
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["platform_shared"],
+      oauthStrategy: "paperclip_cloud_connector",
+      connectorProfile: "buffer.mcp",
+      capabilityProfile: {
+        key: "write",
+        label: "Read, draft, and schedule",
+      },
+      defaults: {
+        serverUrl: "https://mcp.buffer.com/mcp",
+        scopesHint: [
+          "account:read",
+          "posts:read",
+          "posts:write",
+          "ideas:read",
+          "ideas:write",
+          "offline_access",
+        ],
+      },
+      riskTier: "S4",
+    });
+    expect(managed!.defaults?.scopesHint).not.toContain("insights:read");
+    expect(recommendedDefaultsForApp(buffer!, "managed")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: [],
+    });
 
     const oauth = buffer!.methods.find((method) => method.key === "mcp-oauth");
     expect(oauth).toMatchObject({
@@ -1955,5 +2002,38 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       access: "all_agents",
       askFirstRiskLevels: [],
     });
+  });
+
+  it("classifies managed connector methods and resolves availability-filtered fallbacks", () => {
+    const buffer = getConnectableAppDefinition("buffer")!;
+    const github = getConnectableAppDefinition("github")!;
+    const asana = getConnectableAppDefinition("asana")!;
+
+    expect(connectionMethodUsesManagedConnector(buffer.methods.find((m) => m.key === "managed"))).toBe(true);
+    expect(connectionMethodUsesManagedConnector(buffer.methods.find((m) => m.key === "mcp-oauth"))).toBe(false);
+    expect(connectionMethodUsesManagedConnector(buffer.methods.find((m) => m.key === "mcp-api-key"))).toBe(false);
+
+    expect(getManagedConnectorFallbackMethod(asana)?.key).toBe("mcp-own-oauth");
+    expect(getManagedConnectorFallbackMethod(buffer)?.key).toBe("mcp-api-key");
+    expect(getManagedConnectorFallbackMethod(github)?.key).toBe("mcp-key");
+
+    expect(
+      getManagedConnectorFallbackMethod({
+        ...buffer,
+        ownershipAvailability: {
+          ...DEFAULT_OWNERSHIP_AVAILABILITY,
+          customer: false,
+        },
+      }),
+    ).toBeNull();
+    expect(
+      getManagedConnectorFallbackMethod({
+        ...github,
+        ownershipAvailability: {
+          ...DEFAULT_OWNERSHIP_AVAILABILITY,
+          customer: false,
+        },
+      }),
+    ).toBeNull();
   });
 });

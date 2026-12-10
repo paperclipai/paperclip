@@ -149,6 +149,7 @@ export type AssignedWorkFacts = {
   latestRun: {
     id: string;
     status: string;
+    runtimeMode?: string | null;
     errorCode: string | null;
     finishedAt: Date | null;
     /** Another server still holds this run's controller lease to settle it. */
@@ -180,7 +181,7 @@ export type AssignedWorkFacts = {
    * task's saved files must be recovered before any run can start. */
   savedWorkRecovery?: SavedWorkRecoveryFact | null;
   workspaceWriterRefused?: boolean;
-  agent: { status: string; invokable: boolean; updatedAt?: Date } | null;
+  agent: { status: string; invokable: boolean; updatedAt?: Date; configDigest?: string } | null;
   companyPaused: boolean;
   pauseHold: boolean;
   budgetStop: boolean;
@@ -360,10 +361,12 @@ function waitingReason(facts: AssignedWorkFacts, now: Date): WaitingReason | nul
 }
 
 /** Spacing and cap for automatic continuations of one task. `recent` are the
- * times of its earlier automatic continuations. At most CONTINUATION_CAP per
- * rolling hour (the server-restart lane's bound). Below the cap the spacing
- * doubles with each continuation in the hour, 2, 4, 8 and then 15 minutes at
- * most. At the cap the next one waits until the oldest leaves the hour. */
+ * times of its earlier started automatic continuations and `spacedBy` includes
+ * refused attempts too. At most CONTINUATION_CAP per rolling hour apply to both
+ * started and total attempts so repeated refusals cannot loop unboundedly.
+ * Below the cap the spacing doubles with each attempt in the hour, 2, 4, 8 and
+ * then 15 minutes at most. At the cap the next one waits until the oldest
+ * leaves the hour. */
 export function continuationAllowance(recent: Date[], now: Date = new Date(), spacedBy: Date[] = recent):
   { allowed: true } | { allowed: false; retryAt: Date; capped: boolean } {
   const windowed = (dates: Date[]) => dates.filter(at => at.getTime() > now.getTime() - CONTINUATION_CAP_WINDOW_MS)
@@ -374,6 +377,10 @@ export function continuationAllowance(recent: Date[], now: Date = new Date(), sp
     return { allowed: false, capped: true, retryAt: new Date(oldest.getTime() + CONTINUATION_CAP_WINDOW_MS) };
   }
   const spacingWindow = windowed(spacedBy);
+  if (spacingWindow.length >= CONTINUATION_CAP) {
+    const oldest = spacingWindow[CONTINUATION_CAP - 1];
+    return { allowed: false, capped: true, retryAt: new Date(oldest.getTime() + CONTINUATION_CAP_WINDOW_MS) };
+  }
   if (spacingWindow.length > 0) {
     const spacing = Math.min(CONTINUATION_MAX_BACKOFF_MS, CONTINUATION_BASE_BACKOFF_MS * 2 ** (spacingWindow.length - 1));
     const next = spacingWindow[0].getTime() + spacing;

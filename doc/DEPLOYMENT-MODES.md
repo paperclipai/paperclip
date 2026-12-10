@@ -120,6 +120,56 @@ routes, and child-runtime configuration, even when provider variables are
 temporarily stale. Self-hosted deployments continue to use their configured
 `PAPERCLIP_PUBLIC_URL` and do not participate in this protocol.
 
+### Signed bootstrap diagnostics
+
+Set `PAPERCLIP_CLOUD_BOOTSTRAP_DIAGNOSTICS=1` to enable local structured logs
+for verified signed bootstrap health requests. It is off by default. This flag
+adds no SQL probes, telemetry exporter, polling, or changes to activation limits.
+Unsigned, invalid, expired, cross-stack and wrong-endpoint requests emit no
+bootstrap diagnostics. At most eight verified requests have active collectors.
+
+Filter server logs on `event=cloud.bootstrap.diagnostics.v1`. Each collector
+uses a random `diagnosticId`, with `started`, optional `client_disconnected`,
+and `completed` records. No assertion, URL, SQL, result, user identifier, stack
+identifier or error message is included. `elapsedMs` uses a monotonic clock
+from signed-request middleware entry. The `started` record is emitted only
+after signature and claim validation, before the first identity SQL operation.
+
+A client disconnect records the current phases without ending collection or
+cancelling work. The health handler emits `completed` when it settles, even if
+the socket has closed. Its outcome is `ready`, `not_ready`, or `failed`, using
+the existing health status and bootstrap readiness rules. This describes the
+backend result, not proof that the caller received a response. Authentication
+or identity errors complete as `failed`. A response that finishes before the
+health handler completes also closes the collector. Work that never settles
+has a disconnect checkpoint but cannot have a completion record.
+
+Phases separate identity transaction opening, reads, write and transaction
+settlement; owner membership reads, user/company setup, membership transaction,
+permission grants and synchronization wait; and the health SQL probe and
+optional details. `identity.transaction_open` runs from the transaction call
+to callback entry. It includes pool acquisition, connection and driver setup,
+and BEGIN. `identity.transaction_settle` runs from callback exit to transaction
+settlement and includes COMMIT or ROLLBACK. Its failure count reflects rejection
+of the whole transaction, including errors inside the callback. Neither is a direct measurement of
+connection establishment alone. All phase times include driver, network,
+database and process scheduling waits, not just database execution time.
+
+Each phase has call, running and failure counts, its first start offset, total
+completed duration and maximum completed duration. Nested and parallel phases
+overlap; do not add them to calculate request latency. Retries accumulate in
+the same phase. A shared owner synchronization can start in another request;
+`owner.sync_wait` measures this caller's wait, while inner write phases belong
+to the request that started them. Background owner repairs can outlive health
+completion; their phases can still be running in the final snapshot.
+
+`processWindow` reports process-wide CPU time, page fault and event-loop deltas
+since validation, plus current RSS. Other concurrent requests contribute to
+these values. They are clues to process pressure, not per-request CPU, swap
+latency, database lock time, or event-loop delay histograms. Unsupported
+resource snapshots are omitted. Compare these logs with provider database and
+container metrics before attributing a slow phase to a specific cause.
+
 ## 4. Onboarding UX Contract
 
 Default onboarding remains interactive and flagless:

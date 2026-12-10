@@ -12,7 +12,7 @@ import { recoveryActionSweepCondition } from "./blocker-stall-wakeups.js";
 import { changedTaskCondition } from "./changed-tasks.js";
 import { createRecoveryPassReads, type RecoveryPassReads } from "./pass-reads.js";
 
-type Entry = { id: string; companyId: string; dueAt: number; fromDeadline?: true;
+type Entry = { id: string; companyId: string; dueAt: number; updatedAt?: number; fromDeadline?: true;
   origin?: "reload" | "reconnect" | "backstop" | "company" | "every_task" | "agent" | "hint" };
 type Scope = { companyId: string; issueId: string; onDeferredDeadline: (at: number, detail?: { unchanged: boolean }) => void;
   pass?: RecoveryPassReads };
@@ -256,7 +256,8 @@ export function registerIssueRecoveryWork(
     return true;
   }
   function register(queue: DeliveryQueue, statuses: string[] | null, check: (scope: Scope) => Promise<unknown>, eligible?: SQL) {
-    const cursors = new Map<string, string>();
+    const isStrandedQueue = queue === DELIVERY_QUEUES.strandedAssignments;
+    const cursors = new Map<string, { id: string; updatedAtText: string }>();
     const passes = fullPasses(queue);
     let enabled = false;
     let pass = createRecoveryPassReads();
@@ -269,6 +270,9 @@ export function registerIssueRecoveryWork(
       beforeChecks: entries => { pass = createRecoveryPassReads(entries.map(entry => entry.id)); },
       decodeScope: decodeIssueRecoveryHint,
       matches: issueRecoveryScopeMatches,
+      ...(isStrandedQueue
+        ? { priority: (entry: Entry) => -(entry.updatedAt ?? 0) }
+        : {}),
       load: async scope => {
         const key = scopeKey(scope);
         if (workSignalDebug.enabled) workSignalDebug.event(queue, "load", { scope: key });
@@ -277,25 +281,38 @@ export function registerIssueRecoveryWork(
         if (scope?.issueIds?.length === 0) return { rows: [], complete: true };
         const cursor = cursors.get(key);
         const changed = await passes.filter(scope, key, !cursor);
-        const rows = await db.select({ id: issues.id, companyId: issues.companyId }).from(issues).where(and(
+        const rows = await db.select({
+          id: issues.id,
+          companyId: issues.companyId,
+          updatedAt: issues.updatedAt,
+          updatedAtText: sql<string>`${issues.updatedAt}::text`,
+        }).from(issues).where(and(
           scope && !scope.reload ? eq(issues.companyId, scope.companyId) : undefined,
           changed ?? undefined,
           scope?.issueId ? eq(issues.id, scope.issueId) : undefined,
           scope?.issueIds ? inArray(issues.id, scope.issueIds) : undefined,
-          cursor ? gt(issues.id, cursor) : undefined,
+          cursor
+            ? (isStrandedQueue
+                ? sql`(${issues.updatedAt}, ${issues.id}) > (${cursor.updatedAtText}::timestamptz, ${cursor.id}::uuid)`
+                : gt(issues.id, cursor.id))
+            : undefined,
           statuses ? inArray(issues.status, statuses) : or(isNotNull(issues.checkoutRunId), isNotNull(issues.executionRunId)),
           statuses ? isNull(issues.hiddenAt) : undefined,
           statuses ? isNull(issues.assigneeUserId) : undefined,
           statuses ? or(isNotNull(issues.assigneeAgentId), eq(issues.status, "in_review")) : undefined,
           eligible,
-        )).orderBy(asc(issues.id)).limit(PAGE_SIZE);
+        )).orderBy(...(isStrandedQueue ? [asc(issues.updatedAt), asc(issues.id)] : [asc(issues.id)])).limit(PAGE_SIZE);
         const complete = rows.length < PAGE_SIZE;
-        if (complete) cursors.delete(key); else cursors.set(key, rows.at(-1)!.id);
+        if (complete) cursors.delete(key);
+        else {
+          const last = rows.at(-1)!;
+          cursors.set(key, { id: last.id, updatedAtText: last.updatedAtText });
+        }
         passes.seen(key, rows.map(row => row.id));
         await passes.loaded(scope, key, complete);
         const keepUnseen = changed ? { keepUnseen: true as const } : {};
         const origin = loadOrigin(scope);
-        return { rows: rows.map(row => ({ ...row, dueAt: Date.now(), ...(origin ? { origin } : {}) })), complete, ...keepUnseen };
+        return { rows: rows.map(row => ({ id: row.id, companyId: row.companyId, updatedAt: row.updatedAt.getTime(), dueAt: Date.now(), ...(origin ? { origin } : {}) })), complete, ...keepUnseen };
       },
       check: async entry => {
         if (!enabled) return null;
