@@ -10,11 +10,45 @@ Human messages use their stored authenticated author. Queued messages retain the
 
 Delegated work and interactions persist their originating context. Retries retain the originating run's active context. Background continuations carry their source run; dependency wakes use the task's continuation context, independently of its owner. Scheduled and webhook routines use the routine's responsible person; manual invocations use the caller, and edits preserve the routine's responsible person.
 
+An accepted connection request continues for the addressed person who connected
+the account. If an authorized transfer changed that person, the new run records
+a connection handoff and keeps the original context as its audit parent.
+Declined or automatically closed requests and ordinary approvals retain their
+originating identity. Automatic retirement observes the addressee's existing
+access; its wake does not attribute work to that person or authorize use of that
+person's accounts. A request transfer alone cannot authorize that identity.
+Retries keep the previous run's latest accepted context,
+even when the retry still references the original request. If that context is
+unavailable, a retry that references a connection request stops instead of replaying
+the handoff or falling back to another person. An ordinary approval retry
+restores the approval's saved originating context when the prior run never
+initialized an identity, including an explicitly absent person. Otherwise,
+an ordinary retry after a
+preparation failure retains its existing responsible-user resolution when no
+identity context was initialized. It prefers the source run's stored person
+when available and can process newly authorized messages. It does not adopt
+the task's old continuation identity. A new explicit operator action retains
+precedence.
+A transfer grants no
+credential access; connection selection still checks the new person's grants and
+policies.
+
 ## Managed GitHub operations
 
 Executions with managed GitHub configured receive token-free `git` and `gh` launchers. Each launcher invocation resolves one eligible credential from the current run's accepted identity at operation start. A `gh` command's child Git processes inherit that command's captured identity; later steering does not change already-started operations.
 
+When the broker returns a managed credential, `gh repo create`, its
+`gh repo new` alias, and `gh repo fork` stop before they run. The message
+names the connection's `create_repository` or `fork_repository` tool. Those
+tools apply the connection's tool access rules, approvals, owner defaults, and
+audit, which a raw `gh` command cannot. The agent then uses Git to push to the
+new repository or to clone the fork. `--help` still runs. Without a managed
+credential, `gh` runs these commands unchanged. This guidance is not a
+security boundary: any command that receives the token can call the GitHub API.
+
 A `git` command that never uses the network does not ask the broker. The launcher reads past the global options, such as `-C` and `-c`, and checks the subcommand against a short list (for example `status`, `diff`, `diff-files`, `write-tree`, `log`, `rev-parse`, `add`, `config`, `branch`, `checkout`). This includes the index comparison and tree writing used by workspace snapshots. An unknown subcommand or option still asks. `commit` and `var` still ask, because the managed author comes from the broker answer. The launcher keeps no broker answer between invocations and never writes a credential to a file.
+
+A local command can still need GitHub. In a partial (blobless) clone, `git show`, `git blame`, `git log -p` and a checkout of another revision fetch the file contents they need from the origin. For a local `git` command, the launcher sets itself as `GIT_ASKPASS`. Git calls askpass only after every credential helper declines. The launcher answers only for `https://github.com` and `https://www.github.com`. It asks the broker on the first password prompt and keeps that answer in memory for the rest of the command, so one command asks the broker at most once. A command that fetches nothing does not ask the broker. Askpass prompts reach the command's launcher through a Unix socket in a private temporary directory. If that socket cannot be created, each prompt asks the broker itself. Anonymous launchers and launchers without a broker capability do not set askpass.
 
 GitHub credential capture reads the current task, project, and retained trust
 policy bindings without transferring saved prompts, runner profiles, results,
@@ -24,7 +58,7 @@ including the native input required by project creation authorization.
 
 Native runners retain a session-owned broker and launcher path across warm turns. The provider keeps an opaque transport token, not a GitHub credential or the previous run's signed capability. After acquiring exclusive session ownership, the controller binds the broker to the current company, agent, task, and run. Requests cannot choose another run or responsible person. The broker rejects requests while idle and discards credential responses if their run binding changed during acquisition. Each operation still rechecks the live run, accepted identity, grants, and trust policy through the shared credential resolver. Changing run IDs alone no longer replaces the provider process; changes to authentication mode, provider credentials, permissions, or other session configuration retain their existing retirement rules.
 
-The session broker listens only on controller loopback and accepts only its authenticated GitHub credential operation. Remote executions reach it through the existing authenticated callback bridge. Its transport and launchers are retired with the provider session. If remote bridge startup fails, anonymous launchers keep ordinary work available; the next run retries setup with a fresh session. Controller restart/cold recovery still uses the existing checkpoint and process-recovery rules; the broker's in-memory authority is not persisted for adoption.
+The session broker listens only on controller loopback and accepts only its authenticated GitHub credential operation. Remote executions reach it through the existing authenticated callback bridge. Its transport and launchers are retired with the provider session. If remote bridge startup fails, anonymous launchers keep ordinary work available; the next run retries setup with a fresh session. Controller restart/cold recovery still uses the existing checkpoint and process-recovery rules; the broker's in-memory authority is not persisted for adoption. A remote launcher reads its broker file again while it retries an unreachable broker, for up to 60 seconds. A command that runs during a controller restart thus uses the replacement broker when the restored controller publishes it. A removed broker file ends the wait at once.
 
 The native GitHub callback bridge uses HTTP/2 only when the server-selected
 `enableSandboxDuplexBridge` flag and the sandbox's verified duplex capability
@@ -47,12 +81,40 @@ Read-only access must use separately authorized tools that enforce that boundary
 
 Server-side Git operations and GitHub gateway calls follow the same selection rules. Approved gateway operations retain their signed originating identity. Connection audience and tool policies continue to apply to the selected person's connection. Native catalogs remain stable across identity changes, but each invocation resolves the selected grant again. Personal OAuth secret declarations survive connection pauses and metadata edits.
 
+Native task completion verifies PR merges with the run's current accepted GitHub
+identity, using the same live grant and trust checks as managed commands. A
+revoked or unavailable managed connection cannot fall back to another identity.
+Runs without a managed identity retain the legacy company-token lookup and the
+public-repository restriction on instance-wide tokens. A saved work-product
+status is never proof of a merge; GitHub must confirm it before completion.
+Server-side reassessment may recheck a succeeded run using its persisted accepted
+identity and current grants. That check does not permit command credential
+acquisition after the run ends.
+Completion identity capture uses the same task/run locks and steering
+acknowledgement reconciliation as command credential capture. An unresolved
+steering reservation blocks credential lookup, including after a run succeeds.
+
 Managed commands disable ambient Git credential helpers, Git global/system configuration, host GitHub CLI configuration, and host SSH identity access. Per-operation GitHub CLI configuration is isolated in a writable configuration directory beneath the managed launcher directory. Missing credentials clear previous author and token values; no teammate, standing delegation, host token, or company-default user's account is substituted. Anonymous/local operations remain available where supported.
 
 OpenCode retains the controller-projected GitHub broker environment through
 runner startup and provider startup. Shell operations acquire credentials for
 the active run through that broker. They do not require a persistent GitHub CLI
 login or inherit an ambient host broker capability.
+
+Claude through native ACPX retains the controller-projected broker URL and
+session/bridge capabilities alongside its managed launcher paths through both
+the Rust daemon-to-sidecar and TypeScript provider launch boundaries. Both isolated
+and preconfigured homes use this transport for shell `git` and `gh` operations.
+These capabilities stay out of persisted session environment data. Raw GitHub
+tokens remain confined to each managed command; ambient host capabilities and
+task-supplied broker overrides are excluded. A working connector tool alone does
+not prove that the terminal received its broker transport.
+
+The Rust sidecar launch accepts this transport only for Claude with a nonempty
+managed launcher directory. Existing saved sessions retain their profile and
+checkpoint format. A running provider needs its normal retirement and restart
+to receive the repaired launch environment; reconnecting the GitHub account
+does not repair a process that already started without the transport.
 
 Without a managed identity, local commits default to
 `Paperclip <noreply@paperclip.ing>`. The launcher writes this token-free default
@@ -130,7 +192,9 @@ a reconnect requirement.
 
 An explicit dedicated-agent grant overrides personal selection. Revoked, disabled, unavailable, or ambiguous dedicated grants do not fall back to a person's account. Removing the dedicated configuration restores personal selection.
 
-Connection setup and permissions display: “This agent uses this GitHub account for everyone's work, instead of the person giving instructions.”
+A dedicated account signs in one agent. The person who connected the account, a company owner or admin, or an instance admin can share it with other agents of the company on the connection's permissions page. Each share is an audited delegation on the dedicated grant. An agent uses a shared account for managed git and for the connection's tools only through that share list: an install of the connection or an app profile binding never gives an agent the account. An agent that has its own dedicated account uses its own account first.
+
+Connection setup and permissions display: “This agent uses this GitHub account for everyone's work, instead of the person giving instructions.” The permissions page lists each agent that uses the account. A person who can share it sees “Share this account with other agents”.
 
 The GitHub permissions page shows repositories across all connected accounts in one scrollable list. It has no account filter or repository search. Repository icons, private-repository indicators, refresh, and GitHub configuration links remain available. The “Add More Repos on GitHub” button opens GitHub’s app installation and repository-access setup.
 
@@ -170,6 +234,15 @@ Native warm sessions retain their token-free launchers and inactive broker until
 session retirement; environment deletion and orderly controller shutdown close
 idle owners first. Cleanup failures are logged and do not change the run result.
 
+Remote native sessions verify the GitHub callback bridge from inside their execution
+environment before publishing the launcher environment. The probe authenticates
+to the inactive broker and acquires no GitHub credential. If the HTTP/2 bridge
+fails this startup check, the controller closes it and tries the existing file
+bridge once. Both transports use the same live identity and credential resolver.
+An unverified final bridge is stopped before anonymous launchers are returned.
+This startup fallback cannot replay an agent command. A later HTTP/2 loss
+still makes the warm session unavailable for reuse.
+
 ## Project authorization for background repository work
 
 Background provisioning and workspace maintenance have no responsible task user.
@@ -178,6 +251,40 @@ select their own active, company-installed GitHub Connector grant in project
 settings and explicitly authorize the project. The binding stores the exact grant
 ID and consenting user, never a credential. Revocation records a project lifecycle
 event so subscribed providers can reconcile the change.
+
+The project form asks for an existing connection when a person selects a private
+repository for managed storage. Creating the project or saving its repository
+selection records the explicit `gitAuthorizationGrantId` in the same transaction,
+before background provisioning can observe the change. The account chooser uses
+`GET /api/companies/:companyId/project-git-authorizations`; it exposes only the
+viewer's eligible grants and repository IDs, with no credentials.
+
+Missing background consent during managed workspace preparation produces a human
+GitHub connection card on the task instead of retrying an unspecified storage
+failure. Accepting the card rechecks project read/write access and grant ownership,
+records consent and the interaction verdict in one transaction, and uses the
+normal durable interaction continuation to resume the task. Declining does not
+authorize the project or resume execution. A plain chat confirmation cannot grant
+this access. Approval preserves authenticated sources and scoped-key/OAuth
+restrictions. On Cloud, consent requests and approval recheck current owner
+authority and the managed elevation setting for every authentication path.
+Cached flags and saved local admin roles cannot confer Cloud owner access;
+ordinary project permissions still apply when elevation is unavailable.
+The remote authority lookup finishes before approval opens its task transaction.
+The transaction rechecks the snapshot's identity and freshness and the managed
+setting; it does not refresh remote authority while holding the task lock.
+Failure settlement checks the accepted card and current repository
+coverage under the task lock, so approval can arrive before or after preparation
+fails. An early approval keeps its durable continuation and does not create a
+new configuration block. Repository visibility uses one indexed catalog snapshot
+per project read, consent check, or preparation check.
+
+An agent can request the same card through `request_human_input` with
+`interactionKind: "project_git_authorization"` and `payload: {projectId}`. The
+server binds the request to the current task and enforces human consent. Existing
+API clients can create a `request_confirmation` interaction with
+`payload.projectGitAuthorization: {version: 1, projectId}`. The accepting human
+selects one eligible grant in `selectedOptionIds`; an agent cannot accept it.
 
 `GET /api/projects/:id/git-authorization` returns the current binding and only the
 viewer's eligible personal grants. `PUT` accepts `{ grantId }` or `{ grantId: null }`.
@@ -210,8 +317,23 @@ tool, and proactive calls do not carry this authority. Repository URLs come from
 stored project workspaces. Foreground preparation uses the live run's accepted
 identity and standard trust checks, even when background project consent exists.
 Maintenance ignores originating run/agent context and uses project consent only.
+Core delivery-proof cleanup uses the same project consent before contacting GitHub,
+bound to the provider's stored source project and repository. It repeats authorization
+for the final proof before removal; a changed source or revoked grant retains storage.
 After archival, existing consent remains usable only for host-issued workspace
 inspection and removal. New provisioning and new consent remain blocked.
+
+A background refusal that only a person can clear carries a closed reason in the
+JSON-RPC error data: the project has no GitHub authorization, the selected
+authorization is gone, it does not include the repository, or its credential is
+unavailable. `readHostCallRefusalReason(error)` from `@paperclipai/plugin-sdk`
+returns `git_authorization_required` for these refusals and `null` for every
+other failure, including scope, trust-policy and transient errors. A credential
+lookup that fails temporarily, such as while another request refreshes the same
+OAuth grant, is a transient error and carries no reason. A storage
+provider can use it to report `credential_unavailable` instead of waiting for
+storage that cannot be provisioned until someone authorizes or reconnects GitHub.
+Core's message text stays in the RPC message; plugins must not parse it.
 
 The provider receives a transient GitHub token with its existing provider
 permissions. This is not a repository-scoped or read-only token minting API.
@@ -221,3 +343,15 @@ must send them only to trusted execution infrastructure over HTTPS. Revocation
 prevents subsequent credential acquisition; it cannot recall a token already
 sent to an in-flight operation. Existing tasks and Git credential fallback rules
 outside this plugin API are unchanged.
+
+### Plugin-owned task command environments
+
+Task-only environment plugins negotiate `githubCredentialBrokerVersion: 1` and
+receive the current run's broker capability through structured preparation.
+Core does not prescribe executable names, files, scripts, or a staging layout.
+The plugin owns its command implementation and isolates ambient host identity.
+See [the plugin broker contract](plugins/PLUGIN_RUNNER_EXECUTION.md#operation-time-github-credentials).
+These task providers use the signed, run-scoped public broker endpoint; they do
+not require the controller's remote shell or session callback bridge. Warm task
+preparation replaces the capability before the next run's commands. Credentials
+are still captured separately for each operation through the same live resolver.

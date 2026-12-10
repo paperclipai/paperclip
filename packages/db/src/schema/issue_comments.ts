@@ -3,10 +3,11 @@ import type {
   IssueCommentDerivedAuthorSource,
   IssueCommentMetadata,
   IssueCommentPresentation,
+  SchemaBlock,
   SourceTrustMetadata,
 } from "@paperclipai/shared";
 import { sql } from "drizzle-orm";
-import { pgTable, uuid, text, timestamp, index, jsonb, unique, integer } from "drizzle-orm/pg-core";
+import { pgTable, uuid, text, timestamp, index, jsonb, unique, integer, boolean } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
 import { issues } from "./issues.js";
 import { agents } from "./agents.js";
@@ -43,18 +44,26 @@ export const issueComments = pgTable(
     deletedByAgentId: uuid("deleted_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
     deletedByUserId: text("deleted_by_user_id"),
     deletedByRunId: uuid("deleted_by_run_id").references(() => heartbeatRuns.id, { onDelete: "set null" }),
+    actorProfile: text("actor_profile"),
+    kvLabels: jsonb("kv_labels").$type<Record<string, string>>().notNull().default({}),
+    schemaBlocks: jsonb("schema_blocks").$type<SchemaBlock[]>().notNull().default([]),
+    noSync: boolean("no_sync").notNull().default(false),
     sourceTrust: jsonb("source_trust").$type<SourceTrustMetadata | null>(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => ({
     clientRequestUq: unique("issue_comments_client_request_uq").on(table.issueId, table.authorUserId, table.clientRequestId),
+    agentClientRequestUq: unique("issue_comments_agent_client_request_uq").on(table.issueId, table.authorAgentId, table.clientRequestId),
     companyIdUq: unique("issue_comments_company_id_uq").on(table.companyId, table.id),
     issueIdx: index("issue_comments_issue_idx").on(table.issueId),
     reviewResponseReceiptIdx: index("issue_comments_review_response_receipt_idx").on(
       table.createdByRunId, table.companyId, table.issueId, table.authorAgentId,
     ).where(sql`${table.authorType} = 'agent' AND ${table.metadata}->>'authorizationReason' = 'allow_chat_run_presentation'`),
     companyIdx: index("issue_comments_company_idx").on(table.companyId),
+    companyCreatedAtIdx: index("issue_comments_company_created_at_idx")
+      .on(table.companyId, table.createdAt)
+      .concurrently(),
     companyIssueCreatedAtIdx: index("issue_comments_company_issue_created_at_idx").on(
       table.companyId,
       table.issueId,
@@ -66,6 +75,22 @@ export const issueComments = pgTable(
       table.issueId,
       table.createdAt,
     ),
+    companyDirectHumanAuthorIdx: index("issue_comments_company_direct_human_author_idx")
+      .on(table.companyId, table.authorUserId, table.issueId, table.id)
+      .where(
+        sql`${table.authorUserId} IS NOT NULL AND ${table.authorAgentId} IS NULL AND ${table.derivedAuthorAgentId} IS NULL AND ${table.createdByRunId} IS NULL AND COALESCE(${table.authorType}, 'user') = 'user' AND (${table.metadata} IS NULL OR COALESCE(${table.metadata}->>'sourceChannel', '') = '')`,
+      )
+      .concurrently(),
+    companyIssueHumanAuthorIdx: index("issue_comments_company_issue_human_author_idx")
+      .on(table.companyId, table.issueId, table.createdAt, table.authorUserId)
+      .where(
+        sql`${table.deletedAt} IS NULL AND ${table.authorUserId} IS NOT NULL AND ${table.authorAgentId} IS NULL AND ${table.derivedAuthorAgentId} IS NULL`,
+      )
+      .concurrently(),
+    companyIssueUserMentionIdx: index("issue_comments_company_issue_user_mention_idx")
+      .on(table.companyId, table.issueId, table.createdAt)
+      .where(sql`${table.deletedAt} IS NULL AND POSITION('](user://' IN ${table.body}) > 0`)
+      .concurrently(),
     bodySearchIdx: index("issue_comments_body_search_idx").using("gin", table.body.op("gin_trgm_ops")),
   }),
 );

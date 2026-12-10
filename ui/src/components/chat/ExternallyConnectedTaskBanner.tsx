@@ -1,7 +1,7 @@
 import { TaskVoiceLauncher } from "@/components/voice/TaskVoiceLauncher";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ExternalLink, Paperclip, Radio } from "lucide-react";
+import { ExternalLink, Paperclip } from "lucide-react";
 import type {
   ChatPublicationState,
   ChatFileTransferPhase,
@@ -27,6 +27,8 @@ import { classifySendFailure, type SendOutcome } from "@/lib/pending-send";
 import { useAutoResend } from "@/hooks/useDurableSubmit";
 import { useDraftOwner, useDraftOwnerReader } from "@/hooks/useDraftOwner";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
+import { retryTransientOnly } from "@/lib/query-client";
+import { useQueryView } from "@/components/QueryView";
 import {
   boardSendDraftKey,
   clearBoardSendDraft,
@@ -39,6 +41,8 @@ import {
 } from "./board-send-draft";
 
 import { LegacyBoardSendNotice } from "./LegacyBoardSendNotice";
+import { AppLogo } from "@/pages/apps/AppLogo";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 const providerNames: Record<ChatProvider, string> = {
   speko: "Speko",
@@ -119,15 +123,15 @@ const filePhaseLabels: Record<ChatFileTransferPhase, string> = {
 };
 
 export function useIssueChatBinding(companyId: string, issueId: string) {
-  const { enabled, githubEnabled } = useChatConnectorsEnabled();
-  const queryEnabled = (enabled || githubEnabled) && Boolean(companyId && issueId) && !issueId.startsWith("chat:");
+  const { enabled } = useChatConnectorsEnabled();
+  const queryEnabled = Boolean(companyId && issueId) && !issueId.startsWith("chat:");
   const query = useQuery({
     queryKey: ["issue-chat-binding", companyId, issueId],
     queryFn: () => chatEndpointsApi.getIssueBinding(issueId),
     enabled: queryEnabled,
   });
   return {
-    binding: queryEnabled && chatProviderVisible(query.data?.provider, enabled, githubEnabled) ? (query.data ?? null) : null,
+    binding: queryEnabled && chatProviderVisible(query.data?.provider, enabled) ? (query.data ?? null) : null,
     isLoading: queryEnabled && query.isLoading,
   };
 }
@@ -301,8 +305,12 @@ function ConnectedTaskComposer({
     staleTime: 0,
     refetchInterval: 2_000,
     refetchIntervalInBackground: false,
-    retry: false,
+    retry: retryTransientOnly(0),
   });
+  // Read publication status through the shared view: the receipt render uses
+  // the cached batch during transient refetch failures,and a no-data failure
+  // drops into readable copy.
+  const publicationStatusView = useQueryView(publicationStatus);
   useEffect(() => {
     const batch = publicationStatus.data;
     if (
@@ -462,7 +470,7 @@ function ConnectedTaskComposer({
     } catch (error) {
       if (mounted.current) {
         setUploadError(
-          `${error instanceof Error ? error.message : "Upload could not be confirmed."} No channel message was sent. Check task files before retrying the upload.`,
+          `${describeError(error).body} No channel message was sent. Check task files before retrying the upload.`,
         );
       }
     } finally {
@@ -518,7 +526,7 @@ function ConnectedTaskComposer({
   const currentPublication = publicationStatus.data?.publication ?? publication;
   const batch = publicationStatus.data;
   const dismissible =
-    !publicationStatus.isError &&
+    Boolean(publicationStatus.data) &&
     !publicationStatus.isFetching &&
     canDismissBoardSendBatch(batch);
   const mixedTerminal =
@@ -547,12 +555,18 @@ function ConnectedTaskComposer({
     >
       <div className="flex flex-wrap items-center gap-3">
         <div className="flex min-w-0 flex-1 basis-64 items-center gap-3">
-          <Radio className="h-4 w-4 shrink-0 text-muted-foreground" />
+          <AppLogo
+            name={providerNames[binding.provider]}
+            brandKey={binding.provider}
+            size={24}
+            compact
+            className="rounded-md"
+          />
           <div className="min-w-0 flex-1">
             <p className="font-medium">
               Connected to {providerNames[binding.provider]}
             </p>
-            <p className="truncate text-xs text-muted-foreground">
+            <p className={cn("truncate text-xs text-muted-foreground", ANALYTICS_MASK_CLASS)}>
               {binding.externalLabel} · {binding.provider === "slack"
                 ? "Messages you send here and agent replies are also posted to Slack."
                 : "Agent assignment is fixed for this external task."}
@@ -853,7 +867,7 @@ function ConnectedTaskComposer({
                     ))}
                 </ul>
               )}
-              {publicationStatus.isError && (
+              {publicationStatusView.kind === "error" && (
                 <p role="alert" className="text-muted-foreground">
                   Delivery status could not be refreshed. Your draft is kept;
                   Paperclip will check again without sending another update.

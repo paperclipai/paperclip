@@ -60,13 +60,16 @@ export type HideableCompanyPage = (typeof HIDEABLE_COMPANY_PAGES)[number];
 
 /**
  * Sub-surfaces of company settings pages that can be hidden individually.
- * UI-visibility keys only: the backing APIs stay live for agents and
- * integrations. Hiding the whole page (`company.secrets`) already removes
- * everything inside it; these keys hide one tab while the page stays up.
+ * Most are UI-visibility keys only so backing APIs stay live for agents and
+ * integrations; `company.connections.fastResponses` also floors the company
+ * fast-response configuration routes with `SETTINGS_OPERATOR_MANAGED_ERROR_CODE`.
+ * Hiding a whole page (such as `company.secrets`) already removes everything
+ * inside it; these keys hide one section or tab while the page stays up.
  */
 export const HIDEABLE_COMPANY_SECTIONS = [
   "company.secrets.vaults",
   "company.secrets.proposals",
+  "company.connections.fastResponses",
 ] as const;
 
 export type HideableCompanySection = (typeof HIDEABLE_COMPANY_SECTIONS)[number];

@@ -29,7 +29,10 @@ execution and finalization path.
 
 The provider descriptor, Codex thread ID, account session ID, active Codex turn
 ID, and unacknowledged normalized-event prefix are written to a private,
-bounded, atomically replaced sidecar in the runner state directory. On restart,
+bounded, atomically replaced sidecar in the runner state directory. runnerd
+writes the sidecar once for the provider frames read in one poll, not once per
+frame. The write always comes before an event, a command result, or a reply to
+the provider that depends on those frames leaves runnerd. On restart,
 runnerd resumes that exact thread and reconciles the active turn from
 `thread/read`. An unexpected provider exit retains the last active turn until
 that reconciliation proves whether it is still running, so cancellation and a
@@ -54,3 +57,13 @@ input events. Unknown notifications are ignored.
 Codex starts with an empty dynamic-tool inventory. Catalog presence is not
 authorization. The coordinator projects only the already landed, same-task
 read bindings for the exact company and native run.
+
+When parallel calls temporarily fill the result reservation, the local Codex
+bridge can hold up to eight additional JSON-RPC requests. These requests wait
+for a result to settle before the bridge rechecks admission. Calls beyond that
+queue get a retryable rejection. The Runner records a durable semantic input
+only after admission. Interruption, turn completion, or provider loss clears
+waiting requests with their provider connection. Hard receipt limits still stop
+the turn. A retryable rejection of a completion tool preserves recovery after
+a lost turn. If Codex reports that the turn completed, Runner still requires
+an accepted completion report to override the rejection.

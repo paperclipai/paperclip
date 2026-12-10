@@ -12,6 +12,12 @@
  * by hand-rolled fetches (health, uploads) classify the same way.
  */
 
+import {
+  isRetryableUpstreamFailure,
+  isUpstreamBadGatewayFailureCode,
+} from "@paperclipai/shared";
+import { CancelledError } from "@tanstack/react-query";
+
 export type ErrorKind =
   | "transient"
   | "auth"
@@ -78,6 +84,23 @@ const CODE_COPY: Record<string, { title: string; body: string }> = {
   TIMEOUT: {
     title: "Request timed out",
     body: "This took too long to respond. Please try again in a moment.",
+  },
+  // Queued message edits. The editor keeps the person's text in every case.
+  queued_comment_revision_conflict: {
+    title: "Queue changed",
+    body: "The queue changed in another session. Your edit is still here; save again to apply it to the latest queue.",
+  },
+  queued_comment_stale_queue: {
+    title: "Queue changed",
+    body: "The queue changed in another session. Your edit is still here; save again to apply it to the latest queue.",
+  },
+  queued_comment_stale_target: {
+    title: "Queued message changed",
+    body: "This queued message was already sent or removed. Your text is still here; you can queue it as a new message.",
+  },
+  queued_comment_not_pending: {
+    title: "Queued message changed",
+    body: "This queued message was already sent or removed. Your text is still here; you can queue it as a new message.",
   },
   // Issue-thread interaction resolution (moved from lib/interaction-resolution-error.ts).
   interaction_audience_denied: {
@@ -151,6 +174,34 @@ export function errorCodes(err: unknown): string[] {
   return [...new Set(codes.filter((code): code is string => code !== null))];
 }
 
+function structuredApplicationCodes(err: unknown): string[] {
+  const body = record(record(err)?.body);
+  if (!body) return [];
+  const codes = [
+    stringField(body.code),
+    stringField(record(body.details)?.code),
+  ];
+  return [...new Set(codes.filter((code): code is string => code !== null))];
+}
+
+function isStructuredUpstreamBadGateway(err: unknown): boolean {
+  if (isApiUnavailableError(err) || errorStatus(err) !== 502) return false;
+  const codes = structuredApplicationCodes(err);
+  if (!codes.some((code) => isUpstreamBadGatewayFailureCode(code))) return false;
+  return !errorCodes(err).some((code) => TRANSIENT_CODES.has(code));
+}
+
+function isRetryableUpstreamBadGateway(err: unknown): boolean {
+  const details = record(record(record(err)?.body)?.details);
+  const upstreamStatus = typeof details?.status === "number" && Number.isFinite(details.status)
+    ? details.status
+    : null;
+  return isRetryableUpstreamFailure(structuredApplicationCodes(err), {
+    providerError: stringField(details?.providerError),
+    status: upstreamStatus,
+  });
+}
+
 /**
  * True for a machine code (`tenant_app_unavailable`, `WORKER_UNAVAILABLE`,
  * `TIMEOUT`) rather than a sentence a person wrote. Single readable words such
@@ -159,13 +210,17 @@ export function errorCodes(err: unknown): string[] {
 export function isRawErrorCode(value: string): boolean {
   const text = value.trim();
   if (!text || /\s/.test(text)) return false;
-  return /^[A-Za-z0-9]+(?:[_.][A-Za-z0-9]+)+$/.test(text) || /^[A-Z][A-Z0-9_]{2,}$/.test(text);
+  return Object.hasOwn(KIND_COPY, text) || text === "unauthorized"
+    || /^[A-Za-z0-9]+(?:[_.][A-Za-z0-9]+)+$/.test(text) || /^[A-Z][A-Z0-9_]{2,}$/.test(text);
 }
 
 /** A server message that is safe to show: not a raw code, not a generic status line. */
 function readableServerMessage(err: unknown): string | null {
   const error = record(err);
-  const candidates = [stringField(record(error?.body)?.message), stringField(record(error?.body)?.error)];
+  const body = record(error?.body);
+  // OAuth endpoints (RFC 6749) put the readable sentence in `error_description`
+  // and a machine code in `error`.
+  const candidates = [stringField(body?.message), stringField(body?.error), stringField(body?.error_description)];
   if (err instanceof Error) candidates.push(stringField(err.message));
   for (const candidate of candidates) {
     if (!candidate) continue;
@@ -180,8 +235,9 @@ function readableServerMessage(err: unknown): string | null {
 // --- Classification ---------------------------------------------------------------
 
 function isAbortError(err: unknown): boolean {
-  const name = record(err)?.name;
-  return name === "AbortError" || name === "CancelledError";
+  // React Query's `CancelledError` keeps the default `name` ("Error"), so it
+  // can only be recognized by class.
+  return record(err)?.name === "AbortError" || err instanceof CancelledError;
 }
 
 function isNetworkTypeError(err: unknown): boolean {
@@ -202,6 +258,7 @@ export function classifyError(err: unknown): ErrorKind {
 
   const status = errorStatus(err);
   if (status === null) return "unknown";
+  if (isStructuredUpstreamBadGateway(err)) return "unknown";
   if (TRANSIENT_STATUSES.has(status)) return "transient";
   if (status === 401) return "auth";
   if (status === 403) return "forbidden";
@@ -224,6 +281,7 @@ export function isTransientError(err: unknown): boolean {
 export function isConnectivityError(err: unknown): boolean {
   if (isApiUnavailableError(err) || isNetworkTypeError(err)) return true;
   if (errorCodes(err).some((code) => CONNECTIVITY_CODES.has(code))) return true;
+  if (isStructuredUpstreamBadGateway(err)) return false;
   const status = errorStatus(err);
   if (status === null || !CONNECTIVITY_STATUSES.has(status)) return false;
   // A plugin worker 503 is one route, not the server.
@@ -267,7 +325,9 @@ export function errorRetryAfterMs(err: unknown): number | null {
  */
 export function describeError(err: unknown, options: DescribeErrorOptions = {}): ErrorDescription {
   const kind = classifyError(err);
-  const retryable = kind === "transient" || kind === "unknown";
+  const retryable = isStructuredUpstreamBadGateway(err)
+    ? isRetryableUpstreamBadGateway(err)
+    : (kind === "transient" || kind === "unknown");
   const coded = errorCodes(err).map((code) => CODE_COPY[code]).find(Boolean);
   const fallback = KIND_COPY[kind];
 

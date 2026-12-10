@@ -22,10 +22,6 @@ const meta = {
 } satisfies Meta<typeof SlackSetupFixture>;
 export default meta;
 type Story = StoryObj<typeof meta>;
-export const ChooseConnection: Story = {
-  name: "00 · Choose connection", args: { scenario: "choose" },
-  parameters: { initialEntries: ["/PAP/apps/chat/connect?provider=slack"] },
-};
 export const ChooseAgent: Story = {
   name: "01 · Choose agent", args: { scenario: "choose" }, parameters: { initialEntries: [start] },
 };
@@ -35,6 +31,7 @@ export const SendAMessage: Story = { name: "04 · Send a message", args: { scena
 export const Success: Story = { name: "04 · Success", args: { scenario: "success" }, play: async ({ canvasElement }) => {
   const canvas = within(canvasElement);
   await expect(await canvas.findByRole("heading", { name: "Success" })).toBeVisible();
+  await expect(canvas.getByRole("link", { name: /^Open Slack$/ })).toHaveAttribute("href", "https://app.slack.com/client/TSTORY/DSTORY");
 } };
 export const ChooseAgentSelected: Story = {
   name: "Choose agent · Advanced defaults", args: { scenario: "choose" }, parameters: { initialEntries: [`${start}&agentId=agent-codex`] },
@@ -62,9 +59,10 @@ export const AvatarUploadFailed: Story = { name: "Recovery · Avatar upload fail
 export const WelcomeFailed: Story = { name: "Recovery · Welcome DM failed", args: { scenario: "welcome_failed" } };
 export const Mobile: Story = { name: "Mobile · App configuration access token", args: { scenario: "create" }, globals: { viewport: { value: "mobile1", isRotated: false } } };
 
+export const AlreadyConnected: Story = { ...Success, name: "04 · Already connected", args: { scenario: "complete" } };
 export const SuccessMobile: Story = { name: "Mobile · Success", args: { scenario: "success" }, globals: { viewport: { value: "mobile1", isRotated: false } } };
 
-export const ChooseConnectionMobile: Story = {
-  ...ChooseConnection, name: "Mobile · Choose connection",
+export const ChooseAgentMobile: Story = {
+  ...ChooseAgent, name: "Mobile · Choose agent",
   globals: { viewport: { value: "mobile1", isRotated: false } },
 };

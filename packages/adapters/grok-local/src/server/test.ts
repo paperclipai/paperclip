@@ -15,6 +15,7 @@ import {
   prepareAdapterExecutionTargetRuntime,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetDirectory,
+  isAdapterExecutionTargetUnavailableError,
   resolveAdapterExecutionTargetCwd,
   runAdapterExecutionTargetProcess,
 } from "@paperclipai/adapter-utils/execution-target";
@@ -67,6 +68,13 @@ function normalizeEnv(input: unknown): Record<string, string> {
 
 const GROK_AUTH_REQUIRED_RE =
   /(?:not\s+logged\s+in|login\s+required|run\s+`?grok\s+login`?|authentication\s+required|unauthorized|invalid\s+credentials)/i;
+
+const GROK_MODEL_REFUSAL_RE =
+  /\bmodel\b[^\n]*\b(?:not\s+found|not\s+available|unavailable|unknown|invalid|unsupported|not\s+supported|does\s+not\s+exist|no\s+access)\b|\b(?:unknown|invalid|unsupported)\s+model\b/i;
+
+export function grokOutputRefusesModel(output: string, model: string): boolean {
+  return output.split(/\r?\n/).some((line) => line.includes(model) && GROK_MODEL_REFUSAL_RE.test(line));
+}
 
 export function parseGrokModelsOutput(stdout: string): GrokModelsProbe {
   const trimmedLines = stdout
@@ -144,6 +152,7 @@ export async function testEnvironment(
   } catch (err) {
     checks.push({
       code: "grok_cwd_invalid",
+      ...(isAdapterExecutionTargetUnavailableError(err) ? { retryable: true } : {}),
       level: "error",
       message: err instanceof Error ? err.message : "Invalid working directory",
       detail: cwd,
@@ -204,6 +213,7 @@ export async function testEnvironment(
   } catch (err) {
     checks.push({
       code: "grok_command_unresolvable",
+      ...(isAdapterExecutionTargetUnavailableError(err) ? { retryable: true } : {}),
       level: "error",
       message: err instanceof Error ? err.message : "Command is not executable",
       detail: command,
@@ -217,6 +227,7 @@ export async function testEnvironment(
       check.code !== "grok_environment_unprepared");
 
   const configuredModel = asString(config.model, DEFAULT_GROK_LOCAL_MODEL).trim();
+  let configuredModelUnlisted = false;
 
   if (canRunProbe) {
     const modelsProbe = await runAdapterExecutionTargetProcess(
@@ -297,6 +308,7 @@ export async function testEnvironment(
         // otherwise produced a spurious "not found" warning on every probe).
         const usesCliDefault = configuredModel === DEFAULT_GROK_LOCAL_MODEL;
         const available = usesCliDefault || parsedModels.models.includes(configuredModel);
+        configuredModelUnlisted = !available && parsedModels.models.length > 0;
         checks.push({
           code: available ? "grok_model_configured" : "grok_model_not_found",
           level: available ? "info" : "warn",
@@ -350,12 +362,18 @@ export async function testEnvironment(
         hint: "Retry the probe. If this persists, verify Grok can run a simple `--single` prompt manually.",
       });
     } else if ((helloProbe.exitCode ?? 1) !== 0) {
+      const modelUnavailable = !authRequired && configuredModelUnlisted &&
+        grokOutputRefusesModel(`${helloProbe.stdout}\n${helloProbe.stderr}`, configuredModel);
       checks.push({
-        code: authRequired ? "grok_hello_probe_auth_required" : "grok_hello_probe_failed",
+        code: authRequired
+          ? "grok_hello_probe_auth_required"
+          : modelUnavailable ? "grok_hello_probe_model_unavailable" : "grok_hello_probe_failed",
         level: authRequired ? "warn" : "error",
         message: authRequired
           ? "Grok CLI could not answer the hello probe because authentication is missing."
-          : "Grok hello probe failed.",
+          : modelUnavailable
+            ? `Grok could not run the hello probe with model "${configuredModel}", which this account does not list.`
+            : "Grok hello probe failed.",
         ...(detail ? { detail } : {}),
         hint: authRequired ? "Run `grok login` on the target host, then retry." : undefined,
       });
