@@ -32,9 +32,18 @@ function healthUrl(instanceId: string): string {
 
 async function probeHealth(instanceId: string): Promise<HealthResult> {
   try {
-    const response = await fetch(healthUrl(instanceId), { signal: AbortSignal.timeout(2_000) });
-    const body = await response.json() as { status?: unknown; serverVersion?: unknown; version?: unknown };
-    return { ok: response.ok && body.status === "ok", serverVersion: typeof body.serverVersion === "string" ? body.serverVersion : typeof body.version === "string" ? body.version : null };
+    const url = healthUrl(instanceId);
+    const response = await fetch(url, { signal: AbortSignal.timeout(2_000) });
+    const body = await response.json().catch((error: unknown) => {
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    }) as { status?: unknown; serverVersion?: unknown; version?: unknown; error?: unknown } | null;
+    const unexpected = `Unexpected health response from ${url} (HTTP ${response.status}, content-type ${response.headers.get("content-type") ?? "unknown"})`;
+    if (!body || typeof body !== "object") throw new Error(unexpected);
+    const ok = response.ok && body.status === "ok";
+    const reason = typeof body.error === "string" ? body.error : typeof body.status === "string" ? body.status : null;
+    const error = reason ? `Health check at ${url} returned HTTP ${response.status}: ${reason}` : unexpected;
+    return { ok, serverVersion: typeof body.serverVersion === "string" ? body.serverVersion : typeof body.version === "string" ? body.version : null, ...(ok ? {} : { error }) };
   } catch (error) {
     return { ok: false, serverVersion: null, error: error instanceof Error ? error.message : String(error) };
   }

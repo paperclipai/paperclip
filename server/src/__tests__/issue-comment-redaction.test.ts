@@ -282,6 +282,9 @@ describeEmbeddedPostgres("deleted issue comment redaction", () => {
       requestedCount: 2,
       includedCount: 1,
       missingCount: 1,
+      cutCount: 0,
+      cutCommentIds: [],
+      cutAttachmentCount: 0,
     });
     expect(JSON.stringify(wakePayload)).not.toContain("FOREIGN-ISSUE-SECRET");
   });
@@ -500,6 +503,44 @@ describeEmbeddedPostgres("deleted issue comment redaction", () => {
       false,
     );
     expect(typeof response.body[0].updatedAt).toBe("string");
+  });
+
+  it("treats a malformed comment id as not found instead of failing the query (PAPERCLIP-BACKEND-A3)", async () => {
+    const { companyId, issueId } = await seedIssue();
+    const commentId = randomUUID();
+    await db.insert(issueComments).values({
+      id: commentId,
+      companyId,
+      issueId,
+      authorUserId: "board-user-1",
+      body: "ordinary comment",
+    });
+    const shortPrefix = commentId.slice(0, 8);
+
+    await expect(issueService(db).getComment(shortPrefix)).resolves.toBeNull();
+
+    const app = createApp(companyId);
+    const read = await request(app).get(
+      `/api/issues/${issueId}/comments/${shortPrefix}`,
+    );
+    expect(read.status, JSON.stringify(read.body)).toBe(404);
+    expect(read.body).toEqual({ error: "Comment not found" });
+
+    const remove = await request(app).delete(
+      `/api/issues/${issueId}/comments/${shortPrefix}`,
+    );
+    expect(remove.status, JSON.stringify(remove.body)).toBe(404);
+
+    const heartbeatContext = await request(app)
+      .get(`/api/issues/${issueId}/heartbeat-context`)
+      .query({ wakeCommentId: shortPrefix });
+    expect(heartbeatContext.status, JSON.stringify(heartbeatContext.body)).toBe(
+      200,
+    );
+    expect(heartbeatContext.body.wakeComment).toBeNull();
+
+    const exact = await issueService(db).getComment(commentId.toUpperCase());
+    expect(exact?.id).toBe(commentId);
   });
 
   it("excludes deleted comment bodies from company search", async () => {

@@ -1,3 +1,4 @@
+import { conflict } from "../../errors.js";
 import { captureEnvironmentAcquisitionDiagnostic } from "../environment-acquisition-diagnostics.js";
 import { describe, expect, it } from "vitest";
 import type { heartbeatRuns } from "@paperclipai/db";
@@ -22,6 +23,20 @@ describe("run failure diagnostics", () => {
       originalFailureCode: "tool_name_collision", startedAt: "2026-10-14T00:00:00.000Z", finishedAt: "2026-10-14T00:00:01.000Z" });
     expect(diagnostic.exceptions[0]).toMatchObject({ code: "tool_name_collision" });
     expect(JSON.stringify(diagnostic)).not.toContain("private-token");
+  });
+  it("reads a bounded HTTP error detail code when the error has no own code", () => {
+    const code = (details?: unknown, extra: Record<string, unknown> = {}) =>
+      collect(Object.assign(conflict("Setup refused", details), extra)).exceptions[0]?.code;
+    expect(code({ code: "remote_workspace_writer_pending" })).toBe("remote_workspace_writer_pending");
+    expect(code({ code: "remote_workspace_execution_required", token: "private-token" })).toBe("remote_workspace_execution_required");
+    expect(code({ code: "remote_workspace_writer_pending" }, { code: "ECONNRESET" })).toBe("ECONNRESET");
+    expect(code({ code: "remote_workspace_writer_pending" }, { reasonCode: "tool_name_collision" })).toBe("tool_name_collision");
+    for (const details of [undefined, null, "remote_workspace_writer_pending", { code: "Bearer private-token" },
+      { code: "x".repeat(101) }, { code: 409 }, Object.defineProperty({}, "code", { get() { throw new Error("private"); } })]) {
+      expect(code(details)).toBeUndefined();
+    }
+    expect(JSON.stringify(collect(conflict("Setup refused", { code: "remote_workspace_writer_pending", token: "private-token" }))))
+      .not.toContain("private-token");
   });
   it("reports only private acquisition observations for the exact failed setup run", () => {
     const scope = { companyId: "company-fixture", environmentId: "environment-fixture", runId: "run-fixture" };
