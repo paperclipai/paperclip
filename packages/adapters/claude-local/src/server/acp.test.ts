@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixtures/prompt-context";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionContext, AdapterInvocationMeta } from "@paperclipai/adapter-utils";
 import { runChildProcess } from "@paperclipai/adapter-utils/server-utils";
 import { parseAcpxStdoutLine } from "@paperclipai/adapter-utils/acpx-engine/ui";
@@ -1853,6 +1853,15 @@ describe("resolveClaudeAcpBillingIdentity", () => {
   const originalOrganizationId = process.env.ANTHROPIC_ORGANIZATION_ID;
   const originalBedrock = process.env.CLAUDE_CODE_USE_BEDROCK;
   const originalBedrockBase = process.env.ANTHROPIC_BEDROCK_BASE_URL;
+
+  beforeEach(() => {
+    delete process.env.ANTHROPIC_API_KEY;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
+    delete process.env.ANTHROPIC_FEDERATION_RULE_ID;
+    delete process.env.ANTHROPIC_ORGANIZATION_ID;
+    delete process.env.CLAUDE_CODE_USE_BEDROCK;
+    delete process.env.ANTHROPIC_BEDROCK_BASE_URL;
+  });
 
   afterEach(() => {
     if (originalApiKey === undefined) delete process.env.ANTHROPIC_API_KEY;

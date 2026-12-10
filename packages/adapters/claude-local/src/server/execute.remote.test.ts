@@ -755,6 +755,16 @@ describe("claude remote execution", () => {
       expect(args).not.toContain("--model");
     });
 
+    it("ignores host-only API credentials when classifying remote billing", async () => {
+      vi.stubEnv("ANTHROPIC_API_KEY", "");
+      vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "host-only-token");
+      vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "1");
+
+      const { result } = await executeWithModel("paperclip-claude-billing-remote-", {});
+
+      expect(result).toMatchObject({ billingType: "subscription", biller: "anthropic" });
+    });
+
     it.each([
       ["claude-fable-5-1", "2.1.251", "2.1.247"],
       ["claude-opus-5-5", "2.1.280", "2.1.279"],
