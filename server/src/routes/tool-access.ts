@@ -90,6 +90,7 @@ import {
   invalidatePaperclipCloudConnectorCapabilities,
   type PaperclipCloudConnector,
   paperclipCloudConnectorCapabilitiesFromEnv,
+  paperclipCloudMcpOAuthRelayFromEnv,
 } from "../services/paperclip-cloud-connector.js";
 import { paperclipGoogleSignInAvailable } from "../services/google-sign-in-availability.js";
 import { runtimeCanonicalOrigin } from "../services/cloud-runtime-identity.js";
@@ -953,6 +954,15 @@ function connectorEnrollmentPrincipal(req: Request): string {
     activeToolMembership(req, companyId);
   }
 
+  function currentMcpOAuthRelay() {
+    if (options.paperclipCloudConnector === undefined) {
+      return paperclipCloudMcpOAuthRelayFromEnv();
+    }
+    return options.paperclipCloudConnector?.mcpOAuthRelay
+      ? options.paperclipCloudConnector.mcpOAuthRelay.getConfig()
+      : Promise.resolve(null);
+  }
+
   router.get("/companies/:companyId/tools/gallery", managementGuard("connections:read", "GET /companies/:companyId/tools/gallery", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
@@ -962,6 +972,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       : options.paperclipCloudConnector
         ? await options.paperclipCloudConnector.getCapabilities()
         : [];
+    const mcpOAuthRelay = await currentMcpOAuthRelay();
     const vercelConnect = vercelConnectIntegrationStatus();
     const settings = await instanceSettingsService(db).getExperimental();
     let oauthCallbackUrl: string | undefined;
@@ -982,6 +993,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const cloudHosted = paperclipGoogleSignInAvailable();
     res.json({
       ...(oauthCallbackUrl ? { oauthCallbackUrl } : {}),
+      ...(mcpOAuthRelay ? { mcpOAuthCallbackUrl: mcpOAuthRelay.callbackUrl } : {}),
       // Full definitions of plugin-provided connectors. Like the built-in
       // definitions the board bundles, they keep methods the gallery entry
       // hides until (for example) Cloud connector enrollment is active.
@@ -1145,15 +1157,19 @@ function connectorEnrollmentPrincipal(req: Request): string {
       const companyId = req.params.companyId as string;
       assertToolAppMutationAccess(req, companyId);
       assertNotThisPaperclip(req, req.body.link);
-      let redirectUri: string | null = null;
-      try {
-        redirectUri = oauthRedirectUri(req, true);
-      } catch {
-        redirectUri = null;
+      const mcpOAuthRelay = await currentMcpOAuthRelay();
+      let redirectUri: string | null = mcpOAuthRelay?.callbackUrl ?? null;
+      if (!redirectUri) {
+        try {
+          redirectUri = oauthRedirectUri(req, true);
+        } catch {
+          redirectUri = null;
+        }
       }
       const result = await svc.probeGenericMcpEndpoint(companyId, {
         link: req.body.link,
         redirectUri,
+        ...(mcpOAuthRelay ? { clientIdMetadataDocumentUrl: mcpOAuthRelay.clientMetadataUrl } : {}),
       });
       res.json(result);
     },
@@ -1673,6 +1689,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     // provider's body: they are provider-authored prose, and Paperclip maps the
     // `error` code to its own copy instead of reflecting them (PAP-17108).
     const iss = typeof req.query.iss === "string" ? req.query.iss : null;
+    const relayClaimId = typeof req.query.relay_claim_id === "string" ? req.query.relay_claim_id : null;
     const pendingState = state ? await svc.peekOAuthState(state) : null;
     if (!pendingState && req.get("accept")?.includes("text/html") === true) {
       res.type("html").send(connectionIntentOAuthOutcomeHtml({
@@ -1712,10 +1729,11 @@ function connectorEnrollmentPrincipal(req: Request): string {
         code,
         error,
         iss,
-        // A provider denial is bound and consumed by state alone. Avoid
-        // requiring this deployment's callback origin just to record that the
-        // user declined; successful code exchange still validates the origin.
-        redirectUri: error ? "" : oauthRedirectUri(req),
+        relayClaimId,
+        // A provider denial is bound and consumed by state alone, and a relayed
+        // callback carries its authoritative redirect URI inside the local state
+        // and sealed broker claim.
+        redirectUri: error || relayClaimId ? "" : oauthRedirectUri(req),
         actor: getActorInfo(req),
       });
     } catch (callbackError) {

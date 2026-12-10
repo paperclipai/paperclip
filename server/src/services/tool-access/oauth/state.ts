@@ -7,6 +7,7 @@ import { connectionIntentPayloadSchema } from "@paperclipai/shared";
 import { badRequest, forbidden } from "../../../errors.js";
 
 import { actorBinding } from "../actor.js";
+
 function oauthActorType(value: string | null): ActorInfo["actorType"] | null {
   return value === "agent" ||
     value === "user" ||

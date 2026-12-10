@@ -1486,6 +1486,27 @@ function StandardConnectionSetupFlow({
       ),
     );
   const identityConnection = resumeConnection ?? reconnectConnection;
+  const retainedManualOAuth = identityConnection
+    && identityConnection.ownership !== "dcr"
+    && identityConnection.config?.oauth
+    && typeof identityConnection.config.oauth === "object"
+    && !Array.isArray(identityConnection.config.oauth)
+    ? (identityConnection.config.oauth as {
+        clientId?: unknown;
+        clientRegistrationSource?: unknown;
+        clientRedirectUri?: unknown;
+      })
+    : null;
+  const reusingRetainedManualClient =
+    retainedManualOAuth?.clientRegistrationSource === "manual"
+    && typeof retainedManualOAuth.clientId === "string"
+    && retainedManualOAuth.clientId.trim().length > 0
+    && linkOAuthClientId.trim() === retainedManualOAuth.clientId.trim();
+  const genericMcpCallbackUrl = reusingRetainedManualClient
+    ? (typeof retainedManualOAuth.clientRedirectUri === "string" && retainedManualOAuth.clientRedirectUri.trim()
+        ? retainedManualOAuth.clientRedirectUri.trim()
+        : callbackUrlForSetup)
+    : (linkProbeResult?.oauthCallbackUrl ?? galleryQuery.data?.mcpOAuthCallbackUrl ?? callbackUrlForSetup);
   useEffect(() => {
     workspaceSelectionRef.current = null;
     setWorkspaceConsent(null);
@@ -3245,7 +3266,7 @@ function StandardConnectionSetupFlow({
           onOAuthClientIdChange={setLinkOAuthClientId}
           oauthClientSecret={linkOAuthClientSecret}
           onOAuthClientSecretChange={setLinkOAuthClientSecret}
-          callbackUrl={linkProbeResult?.oauthCallbackUrl ?? callbackUrlForSetup}
+          callbackUrl={genericMcpCallbackUrl}
           advancedOpen={linkAdvancedOpen}
           onAdvancedOpenChange={setLinkAdvancedOpen}
           guidance={linkGuidance}
