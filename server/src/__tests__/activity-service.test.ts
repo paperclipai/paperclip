@@ -10,6 +10,7 @@ import {
   createDb,
   documentRevisions,
   documents,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
   issueDocuments,
@@ -69,6 +70,7 @@ describeEmbeddedPostgres("activity service", () => {
     await db.delete(documentRevisions);
     await db.delete(documents);
     await db.delete(issues);
+    await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(agents);
@@ -273,6 +275,68 @@ describeEmbeddedPostgres("activity service", () => {
     });
     expect(rows.map((row) => row.action)).toContain("open.changed");
     expect(rows.map((row) => row.action)).not.toContain("private.changed");
+  });
+
+  it("reports the queued messages a run's own accepted first turn took", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    const acceptedRunId = randomUUID(), unacceptedRunId = randomUUID(), retryRunId = randomUUID();
+    const taken = [randomUUID(), randomUUID()], editedAfterSeal = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Paperclip",
+      issuePrefix: `F${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`, requireBoardApprovalForNewAgents: false });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Runner", role: "engineer", status: "running",
+      adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    await db.insert(issues).values({ id: issueId, companyId, title: "First turn", status: "in_progress",
+      priority: "medium", assigneeAgentId: agentId });
+    await db.insert(issueComments).values([...taken, editedAfterSeal].map((id, index) => ({
+      id, companyId, issueId, authorType: "user" as const, authorUserId: "board-user", body: `Message ${index}`,
+      createdAt: new Date("2026-11-14T23:59:00.000Z"),
+      // Edited after the run sealed its input: still waiting to be delivered.
+      updatedAt: new Date(id === editedAfterSeal ? "2026-11-15T00:00:05.000Z" : "2026-11-14T23:59:00.000Z"),
+    })));
+    const receipt = (runId: string) => ({ schema: "paperclip.first-turn-queued-input.v1", runId,
+      wakeupRequestIds: [], commentIds: [...taken, editedAfterSeal], claimedAt: "2026-11-15T00:00:00.000Z" });
+    await db.insert(heartbeatRuns).values([
+      { id: acceptedRunId, receiptRunId: acceptedRunId, status: "running" },
+      // Sealed its input, then failed to start: the receipt proves nothing.
+      { id: unacceptedRunId, receiptRunId: unacceptedRunId, status: "failed" },
+      // A retry copies its predecessor's context; that receipt is not its own.
+      { id: retryRunId, receiptRunId: acceptedRunId, status: "running" },
+    ].map((run, index) => ({
+      id: run.id, companyId, agentId, scopeKind: "issue" as const, issueId, invocationSource: "assignment",
+      status: run.status, createdAt: new Date(Date.now() - (3 - index) * 1000),
+      contextSnapshot: { issueId, firstTurnQueuedInput: receipt(run.receiptRunId) },
+    })));
+    await db.insert(heartbeatRunEvents).values([acceptedRunId, retryRunId].map(runId => ({
+      companyId, runId, agentId, seq: 1, eventType: "turn.accepted", stream: "system", level: "info",
+      message: "turn accepted" })));
+    const runs = await activityService(db).runsForIssue(companyId, issueId);
+    const ids = (runId: string) => runs.find(run => run.runId === runId)?.firstTurnCommentIds ?? null;
+    expect(ids(acceptedRunId)).toEqual(taken);
+    expect(ids(unacceptedRunId)).toBeNull();
+    expect(ids(retryRunId)).toBeNull();
+  });
+
+  it("tells the task view whether a failed /swarm needs the person before Retry, and nothing more", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Paperclip",
+      issuePrefix: `S${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`, requireBoardApprovalForNewAgents: false });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Runner", role: "engineer", status: "idle",
+      adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Swarm", status: "blocked", priority: "medium", assigneeAgentId: agentId });
+    const failure = (retryability: string) => ({ schema: "paperclip.provider-failure.v1", provider: "antigravity", phase: "turn",
+      category: "unknown", retryability, message: "The swarm ended without doing any work." });
+    const [refused, noResult, other] = [randomUUID(), randomUUID(), randomUUID()];
+    await db.insert(heartbeatRuns).values([
+      { id: refused, errorCode: "antigravity_swarm_unavailable", resultJson: { providerFailure: failure("requires_action") } },
+      { id: noResult, errorCode: "antigravity_swarm_unavailable", resultJson: { providerFailure: failure("unknown") } },
+      { id: other, errorCode: "adapter_failed", resultJson: { providerFailure: failure("unknown") } },
+    ].map((run, index) => ({ ...run, companyId, agentId, scopeKind: "issue" as const, issueId, invocationSource: "assignment",
+      status: "failed", createdAt: new Date(Date.now() - (3 - index) * 1000), contextSnapshot: { issueId } })));
+    const runs = await activityService(db).runsForIssue(companyId, issueId);
+    const summary = (id: string) => (runs.find(run => run.runId === id)?.resultJson as Record<string, unknown> | null)?.providerFailure;
+    expect(summary(refused)).toEqual({ provider: "antigravity", retryability: "requires_action" });
+    expect(summary(noResult)).toEqual({ provider: "antigravity", retryability: "unknown" });
+    expect(summary(other)).toBeUndefined();
   });
 
   it.each([null, "native_provider_model_rejected", "adapter_failed"])("returns compact issue runs with bounded model rejection details: %s", async (errorCode) => {
@@ -881,6 +945,77 @@ describeEmbeddedPostgres("activity service", () => {
       expect(await livenessOf([runId])).toEqual([null]);
 
       await waitForLiveness(service, companyId, issueId, [runId]);
+    });
+  });
+
+  describe("forIssue", () => {
+    it("returns issue events plus source-issue project and skill creations with company scoping", async () => {
+      const companyId = randomUUID();
+      const otherCompanyId = randomUUID();
+      const issueId = randomUUID();
+      const projectId = randomUUID();
+      const skillId = randomUUID();
+      await db.insert(companies).values([
+        { id: companyId, name: "Activity Co", issuePrefix: `A${companyId.slice(0, 4).toUpperCase()}` },
+        { id: otherCompanyId, name: "Other Co", issuePrefix: `B${otherCompanyId.slice(0, 4).toUpperCase()}` },
+      ]);
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Activity test issue",
+      });
+      await db.insert(activityLog).values([
+        {
+          companyId,
+          actorType: "user",
+          actorId: "user-1",
+          action: "issue.updated",
+          entityType: "issue",
+          entityId: issueId,
+          details: { field: "title" },
+          createdAt: new Date("2026-12-04T10:00:00Z"),
+        },
+        {
+          companyId,
+          actorType: "agent",
+          actorId: randomUUID(),
+          action: "project.created",
+          entityType: "project",
+          entityId: projectId,
+          details: { sourceIssueId: issueId },
+          createdAt: new Date("2026-12-04T10:01:00Z"),
+        },
+        {
+          companyId,
+          actorType: "agent",
+          actorId: randomUUID(),
+          action: "company.skill_created",
+          entityType: "company_skill",
+          entityId: skillId,
+          details: { sourceIssueId: issueId },
+          createdAt: new Date("2026-12-04T10:02:00Z"),
+        },
+        {
+          companyId: otherCompanyId,
+          actorType: "agent",
+          actorId: randomUUID(),
+          action: "project.created",
+          entityType: "project",
+          entityId: randomUUID(),
+          details: { sourceIssueId: issueId },
+          createdAt: new Date("2026-12-04T10:03:00Z"),
+        },
+      ]);
+
+      const service = activityService(db);
+      const scoped = await service.forIssue(issueId, undefined, companyId);
+      const inferred = await service.forIssue(issueId);
+      expect(scoped.map((row) => row.action)).toEqual([
+        "company.skill_created",
+        "project.created",
+        "issue.updated",
+      ]);
+      expect(inferred.map((row) => row.id)).toEqual(scoped.map((row) => row.id));
     });
   });
 });

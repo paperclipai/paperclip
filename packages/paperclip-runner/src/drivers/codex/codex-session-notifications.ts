@@ -32,6 +32,7 @@ import {
 import {
   RUNNERD_RUN_TERMINAL,
   RUNNERD_RUNTIME_ACTIVITY,
+  RUNNERD_SYNTHESIZED_FALLBACK,
   boundedText,
   differingJsonPaths,
   itemFromParams,
@@ -528,6 +529,29 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
         ? []
         : differingJsonPaths(state.result, validation.result);
       if (admitResult(state, validation.result, itemId, turnId) === "conflict") {
+        if (
+          (params as Record<PropertyKey, unknown>)[RUNNERD_SYNTHESIZED_FALLBACK] === true
+          && state.result !== null
+          && state.resultTurnId === turnId
+        ) {
+          // Runnerd synthesizes a terminal fallback run.result.proposed when a
+          // provider turn completes before semantic_tool.result reaches runnerd
+          // (for example, after command_journal_full or a disconnect race).
+          // Keep the already-committed authoritative result instead of failing
+          // closed with conflicting_semantic_result.
+          state.emit(
+            "harness.diagnostic",
+            {
+              code: "runner_fallback_result_ignored",
+              turnId,
+              itemId: itemId || null,
+              committedCallId: state.resultCallId,
+              differingFields,
+            },
+            { turnId, itemId: itemId || undefined },
+          );
+          return;
+        }
         state.failProtocol(
           "conflicting_semantic_result",
           `Provider supplied a different schema-valid semantic result after one was committed. Differing fields: ${differingFields.join(", ") || "unknown"}.`,
@@ -543,6 +567,7 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
       return;
     }
     if (notification.method === "turn/started") {
+      if (params.origin === "provider" && !state.awaitingProviderTurn) await state.recoveryReconciled;
       // A start replayed for an earlier generation's turn (for example, one
       // the runner recorded after the previous controller detached and then
       // lost on restore) is history, never a start of this session's turn. A
@@ -590,6 +615,7 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
         { status: text(turn.status, "inProgress"), ...(providerStartedTurn ? { origin: "provider" } : {}) },
         { turnId },
       );
+      if (providerStartedTurn) state.captureBoundary(state.sourceSequence);
       return;
     }
     if (notification.method === "turn/completed") {

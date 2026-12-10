@@ -1,3 +1,4 @@
+import { ensureProjectGitAuthorization } from "./project-git-authorization-request.js";
 import { isDeepStrictEqual } from "node:util";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { assertProjectStorageEnvironment, effectiveProjectWorkspacePolicy, requireWorkspaceProviderWorker, type WorkspaceWorkers } from "./project-workspace-provider.js";
@@ -133,7 +134,8 @@ export async function preparePluginWorkspace(
           ),
         )
     : [];
-  if (prior && prior.providerType !== "plugin" && !priorBinding && !prior.metadata?.workspaceProviderOwner) return null;
+  // A fresh attempt starts from the project source, so storage the provider does not own does not decide it.
+  if (!input.fresh && prior && prior.providerType !== "plugin" && !priorBinding && !prior.metadata?.workspaceProviderOwner) return null;
   const owner = priorBinding?.pluginId ?? prior?.metadata?.workspaceProviderOwner ??
     (!existing && input.selectedProviderPluginId !== undefined ? input.selectedProviderPluginId :
       !existing && project ? (await effectiveProjectWorkspacePolicy(db, input.companyId, project.executionWorkspacePolicy, false))?.storageProviderPluginId : null);
@@ -165,6 +167,10 @@ export async function preparePluginWorkspace(
     );
   const selectedProvider = await requireWorkspaceProviderWorker(db, workers, input.companyId, pluginId, true);
   if (input.environment) assertProjectStorageEnvironment(selectedProvider, input.environment);
+  if (selectedProvider.manifestJson.capabilities.includes("projects.git-credentials")) {
+    await ensureProjectGitAuthorization(db, { companyId: input.companyId, issueId: input.issueId,
+      projectId: project.id, agentId: input.agentId, runId: input.runId });
+  }
   const declaration = selectedProvider.manifestJson.workspaceProvider!;
   if (input.verifyExisting && declaration.workspaceVerificationVersion !== 1) return null;
   if (input.fresh && declaration.freshWorkspaceVersion !== 1)
@@ -364,7 +370,7 @@ export async function preparePluginWorkspace(
       (current.metadata?.lifecycleGeneration ?? 0) !==
         (workspace.metadata?.lifecycleGeneration ?? 0)
     ) {
-      throw conflict("Workspace lifecycle changed; reopen before preparing");
+      throw conflict("Workspace lifecycle changed; reopen before preparing", { code: "plugin_workspace_lifecycle_changed" });
     }
     if (taskLease) await authorize(replacement ? workspace.id : undefined);
     const replacementScope = replacement && taskLease ? and(

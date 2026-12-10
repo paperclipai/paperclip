@@ -11,6 +11,7 @@ import type {
 } from "./codex-driver-types.js";
 import {
   RUNNERD_CANONICAL_ITEM,
+  RUNNERD_SYNTHESIZED_FALLBACK,
   canonicalJson,
   record,
   terminalState,
@@ -175,14 +176,18 @@ export function mapTerminalTurn(
       }
       return;
     }
+    const resultItem = resultItemFromTurn(state, turn);
     const candidate = resultFromTurn(state, turn);
+    const isRunnerFallbackItem =
+      resultItem !== null
+      && (resultItem as Record<PropertyKey, unknown>)[RUNNERD_SYNTHESIZED_FALLBACK] === true;
     if (candidate !== null) {
       const admission = admitResult(state,
         candidate,
-        text(resultItemFromTurn(state, turn)?.id),
+        text(resultItem?.id),
         turnId,
       );
-      if (admission === "conflict") {
+      if (admission === "conflict" && !(isRunnerFallbackItem && state.resultTurnId === turnId)) {
         const message = `terminal turn ${turnId} contains a conflicting semantic result`;
         if (reconciling) throw new HarnessReconciliationError(message);
         state.failProtocol(
@@ -225,6 +230,7 @@ export function mapTerminalTurn(
       payload.error = { ...record(payload.error), providerFailure };
     }
     state.emit(eventType, payload, { turnId });
+    const terminalSourceSeq = state.sourceSequence;
     finalize(state, status);
     if (status === "failed" && isNativeRestartInterruption(turn.error) && state.result === null &&
         (!state.dispositionOnlyRecoveryConsumed || state.dispositionOnlyRecoveryTurnId === turnId)) {
@@ -252,6 +258,7 @@ export function mapTerminalTurn(
       state.terminal = false;
       state.dispositionOnlyRecoveryAvailable = true;
     }
+    if (state.awaitingProviderTurn) state.captureBoundary(terminalSourceSeq);
   }
 
 function replayFingerprint(state: CodexSessionState, value: unknown): string {
@@ -277,11 +284,16 @@ export function terminalReplayConflict(
     expectedFingerprint: string,
   ): TerminalReplayConflict | null {
     const turnId = text(turn.id);
+    const resultItem = resultItemFromTurn(state, turn);
     const candidate = resultFromTurn(state, turn);
+    const isRunnerFallbackItem =
+      resultItem !== null
+      && (resultItem as Record<PropertyKey, unknown>)[RUNNERD_SYNTHESIZED_FALLBACK] === true;
     if (
       candidate !== null &&
       state.resultFingerprint !== null &&
       state.resultTurnId === turnId &&
+      !isRunnerFallbackItem &&
       (state.normalizeReplayPayload
         ? replayFingerprint(state, candidate) !== replayFingerprint(state, JSON.parse(state.resultFingerprint))
         : canonicalJson(candidate) !== state.resultFingerprint)

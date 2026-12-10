@@ -1,5 +1,7 @@
+import { sql } from "drizzle-orm";
 import {
   foreignKey,
+  index,
   pgTable,
   uuid,
   text,
@@ -82,5 +84,9 @@ export const statusDecisions = pgTable(
       table.issueId,
       table.decisionDigest,
     ),
+    companyExternalWaitIdx: index("status_decisions_company_external_wait_idx")
+      .on(table.companyId, table.issueId, table.id, table.runId, table.createdAt)
+      .where(sql`${table.applicationState} = 'applied' AND ${table.toStatus} = 'in_review' AND ${table.reasonCode} = 'external_chat_response_waiting'`)
+      .concurrently(),
   }),
 );
