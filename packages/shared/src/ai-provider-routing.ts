@@ -1,5 +1,15 @@
 import { z } from "zod";
 
+export const SPARKMAAS_BASE_URL = "https://maas-api.cn-huabei-1.xf-yun.com/v2";
+export const SPARKMAAS_MODELS = [
+  { id: "spark-x2.6", label: "Spark-X2.6" },
+  { id: "spark-x2.6-4b", label: "Spark-X2.6-4B" },
+] as const;
+
+export function isSparkMaaSUrl(baseUrl: string | undefined): boolean {
+  return baseUrl?.replace(/\/+$/, "") === SPARKMAAS_BASE_URL;
+}
+
 /** Value-free routing stored on the connection, never supplied by an agent binding. */
 export const aiProviderRoutingSchema = z
   .object({
@@ -136,8 +146,9 @@ export function aiRoutingModel(
 }
 
 /** Catalog identity is derived from routing, including accounts saved before these rows existed. */
-export function aiConnectionCatalogSlug(provider: string, routing?: Pick<AiProviderRouting, "kind" | "protocol">): string {
+export function aiConnectionCatalogSlug(provider: string, routing?: Pick<AiProviderRouting, "kind" | "protocol" | "baseUrl">): string {
   if (routing?.kind === "gateway") {
+    if (routing.protocol === "chat" && isSparkMaaSUrl(routing.baseUrl)) return "sparkmaas";
     return routing.protocol === "messages" ? "messages-api"
       : routing.protocol === "chat" ? "chat-completions-api" : "responses-api";
   }
@@ -151,8 +162,11 @@ export function aiProviderSetupPreset(source: string | null): {
   provider: "openrouter" | "bedrock" | "gateway" | "local" | "google";
   protocol?: AiProviderRouting["protocol"];
   label?: string;
+  baseUrl?: string;
+  models?: ReadonlyArray<{ id: string; label?: string }>;
 } | undefined {
   switch (source) {
+    case "sparkmaas": return { provider: "gateway", protocol: "chat", label: "SparkMaaS", baseUrl: SPARKMAAS_BASE_URL, models: SPARKMAAS_MODELS };
     case "responses-api": return { provider: "gateway", protocol: "responses", label: "Responses API" };
     case "messages-api": return { provider: "gateway", protocol: "messages", label: "Messages API" };
     case "chat-completions-api": return { provider: "gateway", protocol: "chat", label: "Chat Completions API" };

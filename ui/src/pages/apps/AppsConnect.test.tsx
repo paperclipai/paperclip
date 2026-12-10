@@ -5,6 +5,7 @@ import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toolsApi } from "@/api/tools";
+import { aiConnectionsApi } from "@/api/ai-connections";
 import { AppsConnect } from "./AppsConnect";
 
 const mocks = vi.hoisted(() => ({
@@ -33,6 +34,7 @@ vi.mock("@/context/ToastContext", () => ({
 
 vi.mock("@/api/ai-connections", () => ({
   aiConnectionsApi: {
+    create: vi.fn().mockResolvedValue({ connectionId: "spark-connection", grantId: "spark-grant", method: "api_key" }),
     list: vi.fn().mockResolvedValue({ connections: [], canManageConnections: true }),
     loginSetup: vi.fn(),
     startLocalLogin: vi.fn().mockResolvedValue({
@@ -128,6 +130,45 @@ function renderAppsConnect() {
     );
   });
 }
+
+describe("AppsConnect SparkMaaS preset", () => {
+  function fill(input: HTMLInputElement, value: string) {
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  it("saves the supplied credential separately from the endpoint and both model IDs", async () => {
+    mocks.searchParams = new URLSearchParams({ source: "sparkmaas" });
+    renderAppsConnect();
+    await vi.waitFor(() => expect(host.textContent).toContain("SparkMaaS"));
+    expect((host.querySelector('[aria-label="Provider URL"]') as HTMLInputElement).value).toBe("https://maas-api.cn-huabei-1.xf-yun.com/v2");
+    expect((host.querySelector('[aria-label="Model IDs"]') as HTMLInputElement).value).toBe("spark-x2.6, spark-x2.6-4b");
+    expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
+    fill(host.querySelector('input[type="password"]')!, "fixture-spark-key");
+    await vi.waitFor(() => expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(false));
+    flushSync(() => host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    await vi.waitFor(() => expect(aiConnectionsApi.create).toHaveBeenCalledWith("company-1", expect.objectContaining({
+      provider: "openai", method: "api_key", apiKey: "fixture-spark-key", name: "Company SparkMaaS",
+      routing: { kind: "gateway", protocol: "chat", auth: "bearer", baseUrl: "https://maas-api.cn-huabei-1.xf-yun.com/v2", models: [{ id: "spark-x2.6", label: "Spark-X2.6" }, { id: "spark-x2.6-4b", label: "Spark-X2.6-4B" }] },
+    })));
+    await vi.waitFor(() => expect((host.querySelector('input[type="password"]') as HTMLInputElement).value).toBe(""));
+  });
+
+  it("preserves saved URL and model overrides when reconnecting", async () => {
+    vi.mocked(aiConnectionsApi.list).mockResolvedValueOnce({ canManageConnections: true, connections: [{
+      id: "spark-existing", provider: "openai", method: "api_key", ownership: "personal", name: "My saved Spark",
+      routing: { kind: "gateway", protocol: "chat", auth: "bearer", baseUrl: "https://maas-api.cn-huabei-1.xf-yun.com/v2/", models: [{ id: "spark-x2.6-4b" }] },
+    }] } as never);
+    mocks.searchParams = new URLSearchParams({ source: "sparkmaas", reconnect: "spark-existing" });
+    renderAppsConnect();
+    await vi.waitFor(() => expect(host.querySelector('[aria-label="Provider URL"]')).not.toBeNull());
+    expect((host.querySelector('[aria-label="Provider URL"]') as HTMLInputElement).value).toBe("https://maas-api.cn-huabei-1.xf-yun.com/v2/");
+    expect((host.querySelector('[aria-label="Model IDs"]') as HTMLInputElement).value).toBe("spark-x2.6-4b");
+    expect((host.querySelector('[aria-label="Provider URL"]') as HTMLInputElement).disabled).toBe(true);
+  });
+});
 
 describe("AppsConnect Antigravity routing and branding", () => {
   it.each(["google", "google-ai"])("redirects legacy source=%s links to source=antigravity while preserving query params", async (legacySource) => {

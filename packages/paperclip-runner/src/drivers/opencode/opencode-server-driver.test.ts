@@ -44,6 +44,13 @@ import {
 import { harnessStateSessionDirectoryName } from "../harness-state-directory.js";
 
 const upstreamTransport = vi.hoisted(() => ({ endpoint: "", urls: [] as string[] }));
+vi.mock("node:child_process", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, spawn: (command: string, args: string[], options: import("node:child_process").SpawnOptions) =>
+    process.platform === "win32" && command.endsWith("fake-opencode-server.mjs")
+      ? actual.spawn(process.execPath, [command, ...args], options)
+      : actual.spawn(command, args, options) };
+});
 vi.mock("node:https", async importOriginal => {
   const actual = await importOriginal<typeof import("node:https")>();
   const http = await import("node:http");
@@ -1095,25 +1102,28 @@ describe("OpenCodeServerDriver", () => {
     }
   });
 
-  it("projects a custom connection into the isolated OpenCode config", async () => {
+  it.each([
+    { modelId: "team/model-alias", baseUrl: "https://gateway.example/v1", options: undefined },
+    ...["spark-x2.6", "spark-x2.6-4b"].map(modelId => ({ modelId, baseUrl: "https://maas-api.cn-huabei-1.xf-yun.com/v2", options: { thinking: { type: "disabled" }, temperature: 1, top_p: 0.95, max_completion_tokens: 8192 } })),
+  ])("projects $modelId into the isolated OpenCode config", async ({ modelId, baseUrl, options }) => {
     await chmod(fixture, 0o755);
     const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-routing-"));
     roots.push(root);
     const driver = new OpenCodeServerDriver({
-      model: "paperclip/team/model-alias",
+      model: `paperclip/${modelId}`,
       runtimeDirectory: root,
       command: fixture,
-      environment: { PATH: process.env.PATH, PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example/v1", PAPERCLIP_AI_PROVIDER_KEY: "selected-gateway-key" },
+      environment: { PATH: process.env.PATH, PAPERCLIP_AI_PROVIDER_URL: baseUrl, PAPERCLIP_AI_PROVIDER_KEY: "selected-gateway-key" },
     });
     const session = await driver.openSession({ runId: "routing", normalizedSessionId: "routing", workingDirectory: root });
     try {
       const configPath = join(root, "routing", "config", "opencode", "opencode.json");
       expect(JSON.parse(await readFile(configPath, "utf8"))).toMatchObject({
-        model: "paperclip/team/model-alias", small_model: "paperclip/team/model-alias", plugin: [],
-        provider: { paperclip: { npm: "@ai-sdk/openai-compatible", options: { baseURL: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/v1$/), apiKey: expect.any(String) }, models: { "team/model-alias": { name: "team/model-alias" } } } },
+        model: `paperclip/${modelId}`, small_model: `paperclip/${modelId}`, plugin: [],
+        provider: { paperclip: { npm: "@ai-sdk/openai-compatible", options: { baseURL: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/v1$/), apiKey: expect.any(String) }, models: { [modelId]: { name: modelId, ...(options ? { temperature: false, options } : {}) } } } },
       });
-      expect((await stat(configPath)).mode & 0o777).toBe(0o600);
-      const shell = await promisify(execFile)("sh", ["-c", 'cat "$1"', "sh", configPath]);
+      if (process.platform !== "win32") expect((await stat(configPath)).mode & 0o777).toBe(0o600);
+      const shell = await promisify(execFile)(process.execPath, ["-e", "process.stdout.write(require('node:fs').readFileSync(process.argv[1]))", configPath]);
       expect(shell.stdout).not.toContain("selected-gateway-key");
       const environment = JSON.parse(await readFile(join(root, "routing", "data", "fake-environment.json"), "utf8"));
       expect(environment.keys).not.toContain("PAPERCLIP_AI_PROVIDER_KEY");

@@ -261,12 +261,30 @@ describe("AppDefinition catalog", () => {
   it("validates all Wave 1 definitions", () =>
     expect(() => appDefinitionsSchema.parse(APP_DEFINITIONS)).not.toThrow());
   it("lists model providers as regular tagged catalog entries", () => {
-    const slugs = ["openai", "anthropic", "openrouter", "xai", "antigravity", "github-copilot", "bedrock", "responses-api", "messages-api", "chat-completions-api", "local"];
+    const slugs = ["openai", "anthropic", "openrouter", "xai", "antigravity", "github-copilot", "bedrock", "responses-api", "messages-api", "chat-completions-api", "local", "sparkmaas"];
     expect(APP_STORE_DEFINITIONS.filter(app => app.tags?.includes("model-provider")).map(app => app.slug).sort()).toEqual(slugs.sort());
     for (const slug of slugs) {
       const app = APP_STORE_DEFINITIONS.find(app => app.slug === slug)!;
       expect(app.methods.some(method => method.purpose === "ai" && method.transport === "runtime_auth")).toBe(true);
     }
+  });
+
+  it("offers both SparkMaaS models and keeps saved official chat connections in its catalog", () => {
+    const preset = aiProviderSetupPreset("sparkmaas")!;
+    expect(preset).toMatchObject({ provider: "gateway", protocol: "chat", label: "SparkMaaS" });
+    expect(preset.models).toEqual([
+      { id: "spark-x2.6", label: "Spark-X2.6" },
+      { id: "spark-x2.6-4b", label: "Spark-X2.6-4B" },
+    ]);
+    for (const baseUrl of [preset.baseUrl, `${preset.baseUrl}/`]) {
+      expect(aiConnectionCatalogSlug("openai", { kind: "gateway", protocol: "chat", baseUrl })).toBe("sparkmaas");
+    }
+    for (const baseUrl of [undefined, "", "https://example.com/v2", `${preset.baseUrl}/other`, `${preset.baseUrl}?key=x`, "https://maas-api.cn-huabei-1.xf-yun.com.example.com/v2"]) {
+      expect(aiConnectionCatalogSlug("openai", { kind: "gateway", protocol: "chat", baseUrl })).toBe("chat-completions-api");
+    }
+    expect(aiConnectionCatalogSlug("openai", { kind: "gateway", protocol: "responses", baseUrl: preset.baseUrl })).toBe("responses-api");
+    expect(aiProviderSetupPreset(null)).toBeUndefined();
+    expect(aiProviderSetupPreset("unknown")).toBeUndefined();
   });
 
   it("contains every established provider plus the reviewed self-serve catalog", () => {
@@ -957,7 +975,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(97);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(98);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );

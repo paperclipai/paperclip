@@ -78,6 +78,8 @@ export function AiProviderSetup({
   environmentId,
   initialProvider,
   initialProtocol,
+  initialBaseUrl,
+  initialModels,
   providerLabel,
   advancedOnly = false,
   providerGrid = false,
@@ -93,6 +95,8 @@ export function AiProviderSetup({
   environmentId?: string;
   initialProvider?: ProviderChoice;
   initialProtocol?: AiProviderRouting["protocol"];
+  initialBaseUrl?: string;
+  initialModels?: ReadonlyArray<{ id: string; label?: string }>;
   providerLabel?: string;
   advancedOnly?: boolean;
   providerGrid?: boolean;
@@ -126,12 +130,12 @@ export function AiProviderSetup({
   const [auth, setAuth] = useState<AiProviderRouting["auth"]>(
     reconnect?.routing?.auth ?? "bearer",
   );
-  const [baseUrl, setBaseUrl] = useState(reconnect?.routing?.baseUrl ?? "");
+  const [baseUrl, setBaseUrl] = useState(reconnect?.routing?.baseUrl ?? initialBaseUrl ?? "");
   const [region, setRegion] = useState(
     reconnect?.routing?.region ?? "us-east-1",
   );
   const [models, setModels] = useState(
-    reconnect?.routing?.models.map((m) => m.id).join(", ") ?? "",
+    reconnect?.routing?.models.map((m) => m.id).join(", ") ?? initialModels?.map((m) => m.id).join(", ") ?? "",
   );
   const [apiKey, setApiKey] = useState("");
   const client = useQueryClient();
@@ -161,7 +165,7 @@ export function AiProviderSetup({
   const name =
     reconnect?.name ??
     `${ownership === "personal" ? "My" : "Company"} ${
-      provider === "gateway" && baseUrl
+      providerLabel && baseUrl === initialBaseUrl ? providerLabel : provider === "gateway" && baseUrl
         ? (() => {
             try {
               return new URL(baseUrl).hostname;
@@ -202,7 +206,10 @@ export function AiProviderSetup({
             .split(",")
             .map((id) => id.trim())
             .filter(Boolean)
-            .map((id) => ({ id })),
+            .map((id) => {
+              const preset = baseUrl === initialBaseUrl ? initialModels?.find((model) => model.id === id) : undefined;
+              return { id, ...(preset?.label ? { label: preset.label } : {}) };
+            }),
         });
       return aiConnectionsApi.create(
         companyId,
@@ -448,7 +455,7 @@ export function AiProviderSetup({
               </label>
             )
           }
-          {reconnect && <details><summary className="cursor-pointer text-sm text-muted-foreground">Model settings</summary>{modelSettings}</details>}
+          {(reconnect || initialModels) && <details><summary className="cursor-pointer text-sm text-muted-foreground">Model settings</summary>{modelSettings}</details>}
           <p className="text-xs text-muted-foreground">
             Test the connection with your chosen model in the agent’s execution
             environment after connecting.

@@ -1,4 +1,5 @@
 import { OPENROUTER_ATTRIBUTION_HEADERS, isOpenRouterUrl, openRouterClaudeHeaders, openRouterCodexHeaders } from "@paperclipai/shared/openrouter-attribution";
+import { isSparkMaaSUrl, SPARKMAAS_MODELS } from "@paperclipai/shared/ai-provider-routing";
 import {
   aiRoutingBaseUrl,
   aiRoutingModel,
@@ -18,6 +19,10 @@ export function managedProviderRouting(
   let hermesConfig = "";
   const baseUrl = aiRoutingBaseUrl(route, harness);
   const openrouter = isOpenRouterUrl(baseUrl);
+  const sparkModel = model.replace(/^paperclip\//, "");
+  const sparkOptions = route.protocol === "chat" && isSparkMaaSUrl(baseUrl) && SPARKMAAS_MODELS.some(({ id }) => id === sparkModel)
+    ? { thinking: { type: "disabled" }, temperature: 1, top_p: 0.95, max_completion_tokens: 8192 }
+    : undefined;
   if (route.kind === "bedrock") {
     env.CLAUDE_CODE_USE_BEDROCK = "1";
     env.AWS_REGION = route.region!;
@@ -62,7 +67,7 @@ export function managedProviderRouting(
             ? { npm: "@ai-sdk/openai-compatible", name: "Paperclip connection" }
             : {}),
           options: { baseURL: baseUrl, apiKey: credential, ...(openrouter ? { headers: OPENROUTER_ATTRIBUTION_HEADERS } : {}) },
-          models: id ? { [id]: { name: id } } : {},
+          models: id ? { [id]: { name: id, ...(sparkOptions ? { temperature: false, options: sparkOptions } : {}) } } : {},
         },
       },
       enabled_providers: [provider],
@@ -78,6 +83,9 @@ export function managedProviderRouting(
     // Hermes strips OPENAI_API_KEY from terminal children. A custom variable
     // would expose the reusable gateway key to task-controlled shell commands.
     hermesConfig = `model:\n  provider: ${route.kind === "openrouter" ? '"openrouter"' : '"custom"'}\n  default: ${JSON.stringify(model)}\n  base_url: ${JSON.stringify(baseUrl)}\n  api_mode: "chat_completions"\n${route.auth === "none" ? "" : '  api_key: "${OPENAI_API_KEY}"\n'}`;
+    if (sparkOptions) {
+      hermesConfig = `model:\n  provider: "paperclip-sparkmaas"\n  default: ${JSON.stringify(model)}\nproviders:\n  paperclip-sparkmaas:\n    base_url: ${JSON.stringify(baseUrl)}\n    api_mode: "chat_completions"\n    key_env: "OPENAI_API_KEY"\n    extra_body: ${JSON.stringify(sparkOptions)}\n`;
+    }
   }
   if (openrouter && hermesConfig) hermesConfig += `  default_headers: ${JSON.stringify(OPENROUTER_ATTRIBUTION_HEADERS)}\n`;
   return { env, config, codexConfig, hermesConfig };

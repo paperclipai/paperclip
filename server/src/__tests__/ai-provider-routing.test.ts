@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   aiProviderRoutingSchema,
+  aiProviderSetupPreset,
   aiRoutingHarness,
   aiRoutingModel,
   createAiConnectionSchema,
@@ -9,6 +10,34 @@ import {
 import { managedProviderRouting } from "../services/ai-provider-routing.js";
 
 describe("provider routing", () => {
+  it.each(["spark-x2.6", "spark-x2.6-4b"])("projects the SparkMaaS preset for %s without a separate Hermes plugin", (model) => {
+    const preset = aiProviderSetupPreset("sparkmaas")!;
+    const route = aiProviderRoutingSchema.parse({ kind: preset.provider, protocol: preset.protocol, baseUrl: preset.baseUrl, models: preset.models });
+    const options = { thinking: { type: "disabled" }, temperature: 1, top_p: 0.95, max_completion_tokens: 8192 };
+    for (const harness of ["opencode_local", "hermes_local"]) {
+      expect(isAiConnectionCompatible({ provider: "openai", method: "api_key", routing: route }, harness, model)).toBe(true);
+    }
+    for (const harness of ["codex_local", "claude_local", "pi_local", "hermes_gateway"]) {
+      expect(isAiConnectionCompatible({ provider: "openai", method: "api_key", routing: route }, harness, model)).toBe(false);
+    }
+    for (const inputModel of [model, `paperclip/${model}`]) {
+      const projected = managedProviderRouting(route, "opencode_local", "test-credential", inputModel);
+      const config = JSON.parse(projected.env.OPENCODE_CONFIG_CONTENT);
+      expect(config.provider.paperclip.models[model]).toEqual({ name: model, temperature: false, options });
+      expect(projected.config.model).toBe(`paperclip/${model}`);
+    }
+    const hermes = managedProviderRouting(route, "hermes_local", "test-credential", model);
+    expect(hermes.hermesConfig).toContain('provider: "paperclip-sparkmaas"');
+    expect(hermes.hermesConfig).toContain('key_env: "OPENAI_API_KEY"');
+    expect(JSON.parse(hermes.hermesConfig.split("extra_body: ")[1].trim())).toEqual(options);
+    expect(hermes.hermesConfig).not.toContain("test-credential");
+    for (const changed of [{ ...route, baseUrl: "https://other.example/v2" }, { ...route, baseUrl: `${route.baseUrl}/other` }]) {
+      const other = managedProviderRouting(changed, "opencode_local", "test-credential", model);
+      expect(JSON.parse(other.env.OPENCODE_CONFIG_CONTENT).provider.paperclip.models[model]).toEqual({ name: model });
+    }
+    const unknown = managedProviderRouting(route, "opencode_local", "test-credential", "future-model");
+    expect(JSON.parse(unknown.env.OPENCODE_CONFIG_CONTENT).provider.paperclip.models["future-model"]).toEqual({ name: "future-model" });
+  });
   it("routes managed OpenRouter accounts to direct and native Pi without OpenCode configuration", () => {
     const routing = aiProviderRoutingSchema.parse({ kind: "openrouter", protocol: "chat" });
     expect(aiRoutingHarness("paperclip_runner", "acpx", "pi")).toBe("pi_local");
