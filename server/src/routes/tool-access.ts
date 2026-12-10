@@ -297,6 +297,28 @@ export function cloudConnectorEnrollmentOutcomeHtml(issuePrefix: string, returnT
   return `<!doctype html><html><head><meta charset="utf-8"><title>Paperclip connected</title></head><body><p>Paperclip is connected. Return to your task to finish connecting the app.</p><script>if(window.opener&&window.opener!==window){window.close();}else{const link=document.createElement("a");link.href=${fallback};link.textContent=${JSON.stringify(issueId ? "Return to task" : "Continue setup")};document.body.append(link);}</script></body></html>`;
 }
 
+/**
+ * The provider may ask to show its own completion page after enrollment. Only
+ * an http(s) URL on the provider's own origin is followed; anything else is
+ * ignored and the usual return applies.
+ */
+export function cloudConnectorEnrollmentContinueUrl(continueUrl: unknown, brokerBaseUrl?: string | null): string | null {
+  if (typeof continueUrl !== "string" || !continueUrl || continueUrl.length > 2_048 || !brokerBaseUrl) return null;
+  try {
+    const parsed = new URL(continueUrl);
+    const broker = new URL(brokerBaseUrl);
+    if (
+      parsed.origin !== broker.origin
+      || (parsed.protocol !== "https:" && parsed.protocol !== "http:")
+      || parsed.username
+      || parsed.password
+    ) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 export function cloudConnectorEnrollmentReturnPath(issuePrefix: string, returnTo?: string | null): string {
   const companyRoot = `/${encodeURIComponent(issuePrefix)}`;
   const normalizedReturnTo = normalizeCloudConnectorEnrollmentReturnTo(returnTo);
@@ -1353,7 +1375,8 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const approvalCode = typeof req.query.approval_code === "string" ? req.query.approval_code : "";
     const state = typeof req.query.state === "string" ? req.query.state : "";
     if (!enrollmentId || !approvalCode || !state) throw badRequest("Invalid Paperclip Cloud enrollment callback");
-    const pending = loadPaperclipCloudConnectorIdentity()?.pending;
+    const identity = loadPaperclipCloudConnectorIdentity();
+    const pending = identity?.pending;
     if (pending?.companyId && !hasCompanyAccess(req, pending.companyId)) {
       throw notFound("Paperclip Cloud enrollment not found");
     }
@@ -1385,6 +1408,12 @@ function connectorEnrollmentPrincipal(req: Request): string {
         entityId: status.instanceId ?? enrollmentId,
         details: { environment: status.environment, status: status.status },
       });
+    }
+    const continueUrl = cloudConnectorEnrollmentContinueUrl(req.query.continue_url, identity?.brokerBaseUrl);
+    if (continueUrl) {
+      res.set("Cache-Control", "no-store");
+      res.redirect(303, continueUrl);
+      return;
     }
     const returnTo = normalizeCloudConnectorEnrollmentReturnTo(pending?.returnTo);
     if (returnTo && new URL(returnTo, "http://paperclip.local").searchParams.get("enrollment_host") === "dialog") {
