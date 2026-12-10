@@ -30,7 +30,7 @@ bot. Unfinished setups still complete their normal server verification first.
 
 ## Cloud deployment prerequisites
 
-Managed setup is enabled by default on Cloud deployments (set `PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED=false` as a kill switch to fall back to the own-app flow). Qualification requires all of:
+Managed setup is available automatically on Cloud deployments once the deployment provisions connector broker credentials and enables the `slack.manager` profile on the broker (set `PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED=false` as a per-instance kill switch to fall back to the own-app flow). Qualification requires all of:
 
 - The instance chat-connector rollout gate and connection-management permission.
 - Verified Cloud runtime identity, connector broker signing/sealing configuration,
@@ -41,7 +41,10 @@ Managed setup is enabled by default on Cloud deployments (set `PAPERCLIP_SLACK_M
 
 The broker must advertise its manager app identity as well as the enabled profile.
 Previously saved grants from a different manager app are not reused. A broker
-without this capability leaves managed setup unavailable.
+without this capability leaves managed setup unavailable. Do not enable the
+broker's `slack.manager` profile until real Slack qualification has passed;
+fixture coverage does not prove Marketplace eligibility or a workspace's approval
+policy.
 
 Self-hosted instances do not need a Paperclip account, broker enrollment, manager
 credentials, or hosted-service calls. They continue using the own-app flow.
