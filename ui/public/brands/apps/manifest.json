@@ -771,6 +771,12 @@
       "localAsset": "/brands/apps/tailscale.png"
     },
     {
+      "slug": "postsyncer",
+      "provider": "PostSyncer",
+      "catalogVisible": false,
+      "localAsset": "/brands/apps/postsyncer.svg"
+    },
+    {
       "slug": "spreadjam",
       "provider": "SpreadJam",
       "catalogVisible": true,

@@ -81,6 +81,20 @@ describe("reviewed connector risk dispatch", () => {
     expect(connectorToolPolicy("spreadjam").quarantineNewEntries).toBe(true);
   });
 
+  it("classifies PostSyncer's publishing, reply and delete tools as reviewed writes and destructive actions", () => {
+    for (const name of ["list-workspaces", "list-accounts", "list-posts", "get-analytics-post"]) {
+      expect(classifyRisk({ name }, "postsyncer")).toBe("read");
+    }
+    for (const name of ["create-post", "create-comment", "reply-to-mention", "retry-post"]) {
+      expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "postsyncer")).toBe("write");
+    }
+    for (const name of ["reply-to-review", "update-post", "hide-comment", "delete-post", "delete-comment", "delete-media", "delete-account"]) {
+      expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "postsyncer")).toBe("destructive");
+    }
+    expect(classifyRisk({ name: "a-new-tool", annotations: { readOnlyHint: true } }, "postsyncer")).toBe("write");
+    expect(connectorToolPolicy("postsyncer").quarantineNewEntries).toBe(true);
+  });
+
   it("classifies Okara dynamic MCP tools conservatively and quarantines drift", () => {
     expect(classifyRisk({ name: "audit_seo", annotations: { readOnlyHint: true } }, "okara")).toBe("read");
     expect(classifyRisk({ name: "draft_reddit_post" }, "okara")).toBe("write");
@@ -99,7 +113,7 @@ describe("reviewed connector risk dispatch", () => {
 });
 
 describe("reviewed connector catalog policies", () => {
-  it.each(["railway", "enterpret", "daytona", "unikraft", "braintrust", "spreadjam", "okara", "buffer"])("declares the initial drift policy for %s", source => {
+  it.each(["railway", "enterpret", "daytona", "unikraft", "braintrust", "spreadjam", "okara", "buffer", "postsyncer"])("declares the initial drift policy for %s", source => {
     expect(connectorToolPolicy(source).quarantineNewEntries).toBe(true);
   });
 
@@ -199,6 +213,22 @@ const support = await getEmbeddedPostgresTestSupport();
       expectedAskFirstWrites: true,
     },
     {
+      galleryKey: "postsyncer",
+      issuer: "https://postsyncer.com",
+      serverUrl: "https://postsyncer.com/mcp",
+      readTool: { name: "list-workspaces", annotations: { readOnlyHint: true } },
+      writeTool: { name: "create-post", annotations: { readOnlyHint: false, openWorldHint: true } },
+      destructiveTool: { name: "delete-post", annotations: { readOnlyHint: false, destructiveHint: true } },
+      moreAskFirstTools: [
+        { tool: { name: "create-comment", annotations: { readOnlyHint: false, openWorldHint: true } }, riskLevel: "write" },
+        { tool: { name: "reply-to-review", annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true } }, riskLevel: "destructive" },
+        { tool: { name: "delete-comment", annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true } }, riskLevel: "destructive" },
+        { tool: { name: "delete-media", annotations: { readOnlyHint: false, destructiveHint: true } }, riskLevel: "destructive" },
+      ],
+      expectedScope: "mcp:use",
+      expectedAskFirstWrites: true,
+    },
+    {
       galleryKey: "buffer",
       issuer: "https://auth.buffer.com",
       serverUrl: "https://mcp.buffer.com/mcp",
@@ -221,6 +251,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expectedPrompt,
     expectedInstructionsTemplateId,
     expectedAskFirstWrites,
+    moreAskFirstTools = [],
   }) => {
     const [company] = await db.insert(companies).values({
       name: `${galleryKey} OAuth policy fixture`,
@@ -233,7 +264,7 @@ const support = await getEmbeddedPostgresTestSupport();
       status: "active",
       membershipRole: "admin",
     });
-    let tools: McpToolDescriptor[] = [readTool, writeTool, destructiveTool];
+    let tools: McpToolDescriptor[] = [readTool, writeTool, destructiveTool, ...moreAskFirstTools.map((extra) => extra.tool)];
     const redirectUri = "http://localhost:3100/api/tools/oauth/callback";
     const request = vi.fn(async (url: string, init?: RequestInit) => {
       if (url.includes("/.well-known/oauth-protected-resource")) {
@@ -345,6 +376,10 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(askFirstIds.has(byName.get(readTool.name)!.id)).toBe(false);
     expect(askFirstIds.has(byName.get(writeTool.name)!.id)).toBe(expectedAskFirstWrites);
     expect(askFirstIds.has(byName.get(destructiveTool.name)!.id)).toBe(expectedAskFirstWrites);
+    for (const extra of moreAskFirstTools) {
+      expect(byName.get(extra.tool.name)).toMatchObject({ riskLevel: extra.riskLevel, status: "active" });
+      expect(askFirstIds.has(byName.get(extra.tool.name)!.id)).toBe(true);
+    }
 
     tools = [...tools, { name: "provider_added_tool", annotations: { readOnlyHint: true } }];
     const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });

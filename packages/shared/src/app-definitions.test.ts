@@ -32,6 +32,7 @@ import {
   SELF_SERVE_MCP_RESEARCH,
 } from "./self-serve-mcp-research.js";
 import { aiConnectionRouterAppDefinition } from "./ai-connection-router.js";
+import { reviewedToolRisk } from "./plugin-apps.js";
 import { aiConnectionCatalogSlug, aiProviderSetupPreset } from "./ai-provider-routing.js";
 import { appDefinitionSchema, appDefinitionsSchema } from "./validators/app-definition.js";
 
@@ -847,6 +848,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "spreadjam" ||
           app.slug === "okara" ||
           app.slug === "kitful" ||
+          app.slug === "postsyncer" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -950,6 +952,7 @@ describe("AppDefinition catalog", () => {
       "monday",
       "oreilly",
       "planetscale",
+      "postsyncer",
       "razorpay",
       "sanity",
       "similarweb",
@@ -2035,5 +2038,66 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
         },
       }),
     ).toBeNull();
+  });
+});
+
+describe("PostSyncer curated remote MCP connector", () => {
+  it("registers PostSyncer as connectable but hidden from the store, with DCR OAuth on the mcp:use scope and URL matching", () => {
+    const postsyncer = getConnectableAppDefinition("postsyncer");
+    expect(postsyncer).not.toBeNull();
+    expect(postsyncer!.name).toBe("PostSyncer");
+    expect(postsyncer!.branding).toEqual({ logoUrl: "/brands/apps/postsyncer.svg" });
+    expect(postsyncer!.redirectConstraints).toBe("https-or-loopback-http");
+    expect(postsyncer!.docsUrl).toBe("https://postsyncer.com/docs/mcp/overview");
+    expect(APP_STORE_HIDDEN_SLUGS.has("postsyncer")).toBe(true);
+    expect(getAppStoreDefinition("postsyncer")).toBeNull();
+    expect(getAppDefinitionForUrl("https://postsyncer.com/mcp")?.slug).toBe("postsyncer");
+
+    expect(postsyncer!.methods.map((method) => method.key)).toEqual(["mcp-oauth"]);
+    const oauth = postsyncer!.methods.find((method) => method.key === "mcp-oauth");
+    expect(oauth).toMatchObject({
+      label: "Sign in with PostSyncer",
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr"],
+      defaults: { serverUrl: "https://postsyncer.com/mcp", scopesHint: ["mcp:use"] },
+      riskTier: "S4",
+    });
+    expect(getRecommendedConnectionMethod(postsyncer!.methods)?.key).toBe("mcp-oauth");
+    // Publishing, public replies and permanent deletes stay on Ask first.
+    expect(recommendedDefaultsForApp(postsyncer!, "mcp-oauth")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    });
+  });
+
+  it("declares PostSyncer's reviewed tools from its published tool hints and quarantines new tools", () => {
+    const review = getConnectableAppDefinition("postsyncer")!.reviewedTools!;
+    expect(review).toMatchObject({
+      sourceUrl: "https://postsyncer.com/docs/mcp/tools-reference",
+      unlisted: "write",
+      quarantineNewEntries: true,
+    });
+    const read = review.read ?? [];
+    const write = review.write ?? [];
+    const destructive = review.destructive ?? [];
+    // Every tool the server lists, each in exactly one class.
+    expect(new Set([...read, ...write, ...destructive]).size).toBe(150);
+    expect(read.length + write.length + destructive.length).toBe(150);
+    expect(read).toEqual(expect.arrayContaining(["list-workspaces", "list-accounts", "list-posts", "get-analytics-post"]));
+    expect(write).toEqual(expect.arrayContaining(["create-post", "create-comment", "reply-to-mention", "retry-post"]));
+    expect(destructive).toEqual(expect.arrayContaining(["reply-to-review", "update-post", "hide-comment"]));
+    const deletes = [...read, ...write, ...destructive].filter((name) => name.startsWith("delete-"));
+    expect(deletes.length).toBeGreaterThan(0);
+    expect(destructive).toEqual(expect.arrayContaining(deletes));
+    // A reviewed write or delete keeps its class even when the tool claims to be read-only.
+    for (const name of ["create-post", "create-comment"]) {
+      expect(reviewedToolRisk(review, { name, annotations: { readOnlyHint: true } })).toBe("write");
+    }
+    for (const name of ["reply-to-review", ...deletes]) {
+      expect(reviewedToolRisk(review, { name, annotations: { readOnlyHint: true } })).toBe("destructive");
+    }
+    expect(reviewedToolRisk(review, { name: "list-workspaces", annotations: { readOnlyHint: true } })).toBe("read");
+    expect(reviewedToolRisk(review, { name: "a-new-tool", annotations: { readOnlyHint: true } })).toBe("write");
   });
 });

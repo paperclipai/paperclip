@@ -3074,6 +3074,26 @@
       "keyPermissions": "Use a dedicated IAM user for this connection. It needs AWSMCPSignInOAuthAccessPolicy, sts:GetFederationToken, and the permissions agents should have; Paperclip cannot raise them."
     },
     {
+      "app": "postsyncer",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp:use"
+      ],
+      "capability": "write",
+      "supportedActions": "Read workspaces, connected social accounts, posts, media, post and account analytics, comments, Google reviews, labels, campaigns and team members; write posts and save them as drafts, schedule them or publish them now; upload media; reply to and hide comments; reply to Google reviews; manage labels, campaigns, saved snippets, webhooks and notification channels. Delete tools (posts, media, comments, review replies, connected accounts and others) are permanent. Every tool declares readOnlyHint or destructiveHint. mcp:use is the only scope the server offers; every action stays limited to the workspaces the signed-in user belongs to and to that user's role in each. New connections start every write and destructive tool on Ask first; the definition's reviewedTools classifies all 150 tools from the published hints and quarantines any tool added later until it is reviewed.",
+      "evidence": [
+        "https://postsyncer.com/docs/mcp/overview",
+        "https://postsyncer.com/docs/mcp/tools-reference",
+        "https://postsyncer.com/.well-known/oauth-protected-resource/mcp",
+        "https://postsyncer.com/.well-known/oauth-authorization-server/mcp"
+      ],
+      "reviewedAt": "2026-12-04",
+      "liveProof": "Local instance on 2026-12-10, through Connect your own MCP server with https://postsyncer.com/mcp: DCR registered Paperclip's own client, the consent page asked for mcp:use, the token exchange succeeded and the catalog listed 148 actions (50 Read/98 Write). list-workspaces from Permissions > Test returned 7 workspaces in 0.8s. Connecting with galleryKey postsyncer and method mcp-oauth created a draft whose sign-in URL requests mcp:use with resource https://postsyncer.com/mcp. No write action was run.",
+      "evidenceLimit": "One account grant, the authenticated catalog and one safe read on a local instance. The protected-resource metadata advertises exactly mcp:use; the authorization server advertises DCR, PKCE S256 and the authorization_code and refresh_token grants. Governed writes, denied execution and token refresh remain unverified."
+    },
+    {
       "app": "spreadjam",
       "method": "mcp-oauth",
       "auth": "oauth",
