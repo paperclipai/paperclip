@@ -134,6 +134,11 @@ import {
   managedSecretLabel,
   type SecretOrigin,
 } from "./secrets/secret-origin";
+import {
+  EMPTY_OAUTH_SECRET_FORM, OAuthSecretFields, OAuthSecretPanel, isOAuthSecret,
+  oauthSecretEnvKey, oauthSecretFailureMessage, oauthSecretKey, oauthSecretFormError, oauthSecretName,
+  oauthSecretScopes, oauthSecretServiceName, oauthSecretsQueryKey, oauthSecretTokenEndpointAuthMethod, type OAuthSecretForm,
+} from "./secrets/OAuthSecret";
 import { HowSecretsWork, ManagedSecretGroup, SecretProvidedBy, SecretUsedBy } from "./secrets/secret-list-parts";
 import { ImportFromVaultDialog } from "./secrets/ImportFromVaultDialog";
 import { MyUserSecretsTab } from "./secrets/MyUserSecretsTab";
@@ -750,6 +755,28 @@ export function Secrets() {
   // `?definition=<id>` are the source of truth for the current selection, so
   // every open secret has a shareable URL and Back closes the sheet.
   const selectedSecretId = searchParams.get("secret");
+  const oauthOutcome = searchParams.get("oauth");
+  const oauthOutcomeCode = searchParams.get("code");
+  const oauthProviderError = searchParams.get("provider_error");
+  useEffect(() => {
+    if (!oauthOutcome) return;
+    if (oauthOutcome === "connected") {
+      pushToast({ title: "Signed in", body: "Agents with access can now use this secret.", tone: "success" });
+    } else {
+      pushToast({
+        title: "Sign-in did not finish",
+        body: oauthSecretFailureMessage(oauthOutcomeCode, oauthProviderError),
+        tone: "error",
+      });
+    }
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.delete("oauth");
+      next.delete("code");
+      next.delete("provider_error");
+      return next;
+    }, { replace: true });
+  }, [oauthOutcome, oauthOutcomeCode, oauthProviderError, pushToast, setSearchParams]);
   const selectedDefinitionId = searchParams.get("definition");
   const setDetailSelection = useCallback(
     (secretId: string | null, definitionId: string | null = null) => {
@@ -769,6 +796,8 @@ export function Secrets() {
   const [importInitialVaultId, setImportInitialVaultId] = useState<string | null>(null);
   const [secretValueProvider, setSecretValueProvider] = useState<SecretValueProvider>("company");
   const [createMode, setCreateMode] = useState<CreateMode>("managed");
+  const [createKind, setCreateKind] = useState<"static" | "oauth">("static");
+  const [oauthForm, setOauthForm] = useState<OAuthSecretForm>(EMPTY_OAUTH_SECRET_FORM);
   const [editingDefinition, setEditingDefinition] = useState<UserSecretDefinition | null>(null);
   const [createNamePrefix, setCreateNamePrefix] = useState<string | null>(null);
   const [createKeyDirty, setCreateKeyDirty] = useState(false);
@@ -971,12 +1000,22 @@ export function Secrets() {
   const createLeafName = createNamePrefix ? createForm.name.slice(createNamePrefix.length) : createForm.name;
   // What an agent given access now will read: the user secret's own key, or
   // the company secret's name as an environment variable.
+  const creatingOAuth = createKind === "oauth" && secretValueProvider === "company" && !editingDefinition;
   const createEnvKey =
-    secretValueProvider === "user" ? createForm.key.trim() : envKeyFromSecretName(secretLeafName(createForm.name));
-  const createNameError = !createLeafName.trim() ? "Give the secret a name." : null;
+    secretValueProvider === "user"
+      ? createForm.key.trim()
+      : creatingOAuth
+        ? oauthSecretEnvKey(secretLeafName(createForm.name), envKeyFromSecretName)
+        : envKeyFromSecretName(secretLeafName(createForm.name));
+  const createOAuthKey = oauthSecretKey({ enteredKey: createForm.key, keyEdited: createKeyDirty, envKey: createEnvKey });
+  const createNameError = !createLeafName.trim()
+    ? creatingOAuth ? "Name the service you sign in to." : "Give the secret a name."
+    : null;
   const createValueError =
     secretValueProvider !== "company"
       ? null
+      : creatingOAuth
+        ? oauthSecretFormError(oauthForm)
       : createMode === "managed"
         ? createForm.value
           ? null
@@ -997,7 +1036,7 @@ export function Secrets() {
       createValueError ||
       createKeyError ||
       createAccessError ||
-      (secretValueProvider === "company" && createProviderBlockReason),
+      (secretValueProvider === "company" && !creatingOAuth && createProviderBlockReason),
   );
   function submitCreate() {
     setCreateAttempted(true);
@@ -1205,6 +1244,8 @@ export function Secrets() {
   }
 
   function resetCreateExtras() {
+    setCreateKind("static");
+    setOauthForm(EMPTY_OAUTH_SECRET_FORM);
     setCreateAgentIds(new Set());
     setCreateValueVisible(false);
     setCreateMoreOpen(false);
@@ -1292,6 +1333,26 @@ export function Secrets() {
         };
       }
 
+      if (creatingOAuth) {
+        const created = await secretsApi.createOAuth(selectedCompanyId!, {
+          name: oauthSecretName(createForm.name),
+          ...(createOAuthKey ? { key: createOAuthKey } : {}),
+          description: createForm.description.trim() || null,
+          authorizationUrl: oauthForm.authorizationUrl.trim(),
+          tokenUrl: oauthForm.tokenUrl.trim(),
+          clientId: oauthForm.clientId.trim(),
+          clientSecret: oauthForm.clientSecret.trim() || null,
+          ...oauthSecretTokenEndpointAuthMethod(oauthForm),
+          scopes: oauthSecretScopes(oauthForm),
+        });
+        queryClient.invalidateQueries({ queryKey: oauthSecretsQueryKey(selectedCompanyId!) });
+        return {
+          kind: "company" as const,
+          item: created.secret,
+          action: "created" as const,
+          accessFailures: await grantAccess({ kind: "company", secret: created.secret }, createEnvKey),
+        };
+      }
       const input: CreateSecretInput = {
         name: createForm.name.trim(),
         provider: createForm.provider,
@@ -1798,10 +1859,12 @@ export function Secrets() {
           </DropdownMenuItem>
           {row.kind === "company" ? (
             <>
-              <DropdownMenuItem onSelect={() => openRotateSecret(row.secret)}>
-                <RefreshCw className="h-4 w-4" />
-                {rotateActionLabel(row.secret)}
-              </DropdownMenuItem>
+              {isOAuthSecret(row.secret) ? null : (
+                <DropdownMenuItem onSelect={() => openRotateSecret(row.secret)}>
+                  <RefreshCw className="h-4 w-4" />
+                  {rotateActionLabel(row.secret)}
+                </DropdownMenuItem>
+              )}
               <DropdownMenuSeparator />
               <DropdownMenuItem
                 disabled={statusMutation.isPending}
@@ -2588,10 +2651,12 @@ export function Secrets() {
                   </Button>
                 </div>
                 <div className="flex items-center gap-2">
-                  <Button variant="outline" size="sm" onClick={() => openRotateSecret(selectedSecret)}>
-                    <RefreshCw className="mr-1 h-3.5 w-3.5" />
-                    {rotateActionLabel(selectedSecret)}
-                  </Button>
+                  {isOAuthSecret(selectedSecret) ? null : (
+                    <Button variant="outline" size="sm" onClick={() => openRotateSecret(selectedSecret)}>
+                      <RefreshCw className="mr-1 h-3.5 w-3.5" />
+                      {rotateActionLabel(selectedSecret)}
+                    </Button>
+                  )}
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                       <Button variant="ghost" size="icon-sm" aria-label={`More actions for ${selectedSecret.name}`}>
@@ -2658,6 +2723,11 @@ export function Secrets() {
                 {otherSecretUses.length > 0 ? (
                   <DetailSection title="Also set in">
                     <SecretUsageTab loading={false} bindings={otherSecretUses} />
+                  </DetailSection>
+                ) : null}
+                {isOAuthSecret(selectedSecret) ? (
+                  <DetailSection title="Sign-in">
+                    <OAuthSecretPanel key={selectedSecret.id} secret={selectedSecret} />
                   </DetailSection>
                 ) : null}
                 <DetailSection title="Details">
@@ -2858,7 +2928,7 @@ export function Secrets() {
             }}
           >
             <div className="flex flex-col gap-1.5">
-              <label className="text-sm font-medium" htmlFor="new-secret-name">Name</label>
+              <label className="text-sm font-medium" htmlFor="new-secret-name">{creatingOAuth ? "Service name" : "Name"}</label>
               <div className="flex items-center gap-2">
                 {createNamePrefix && !editingDefinition ? (
                   <span
@@ -2882,7 +2952,7 @@ export function Secrets() {
                   value={createLeafName}
                   onChange={(event) => setCreateName(`${createNamePrefix && !editingDefinition ? createNamePrefix : ""}${event.target.value}`)}
                   onPaste={splitPastedAssignment}
-                  placeholder={secretValueProvider === "user" ? "Personal GitHub token" : "GITHUB_TOKEN"}
+                  placeholder={secretValueProvider === "user" ? "Personal GitHub token" : creatingOAuth ? "Accounting API" : "GITHUB_TOKEN"}
                   autoComplete="off"
                   spellCheck={false}
                   aria-invalid={createAttempted && Boolean(createNameError)}
@@ -2897,6 +2967,15 @@ export function Secrets() {
               >
                 {createAttempted && createNameError ? (
                   createNameError
+                ) : creatingOAuth ? (
+                  createLeafName.trim() ? (
+                    <>
+                      Saved as "{oauthSecretName(createLeafName)}" under Managed by Paperclip. Agents read it as{" "}
+                      <code className="font-mono text-foreground">{createEnvKey}</code>.
+                    </>
+                  ) : (
+                    "The service you sign in to. Paperclip names the tokens after it."
+                  )
                 ) : createEnvKey && createEnvKey !== createLeafName.trim() ? (
                   <>
                     Agents read it as <code className="font-mono text-foreground">{createEnvKey}</code>.
@@ -2947,7 +3026,44 @@ export function Secrets() {
               </div>
             ) : null}
 
-            {secretValueProvider === "company" && createMode === "managed" ? (
+            {!editingDefinition && secretValueProvider === "company" ? (
+              <div className="flex flex-col gap-1.5">
+                <p className="text-sm font-medium">Where the value comes from</p>
+                <RadioCardGroup
+                  ariaLabel="Where the value comes from"
+                  className="grid-cols-1 sm:grid-cols-2"
+                  disabled={createMutation.isPending}
+                  value={createKind}
+                  onValueChange={(value) => setCreateKind(value as "static" | "oauth")}
+                  options={[
+                    {
+                      value: "static",
+                      title: "A value you paste",
+                      description: "An API key or token that stays the same until you replace it.",
+                      icon: <Lock className="h-4 w-4" />,
+                    },
+                    {
+                      value: "oauth",
+                      title: "OAuth sign-in",
+                      description: "You sign in once. Paperclip keeps the access token current.",
+                      icon: <KeyRound className="h-4 w-4" />,
+                    },
+                  ]}
+                />
+              </div>
+            ) : null}
+
+            {creatingOAuth && selectedCompanyId ? (
+              <OAuthSecretFields
+                companyId={selectedCompanyId}
+                form={oauthForm}
+                onChange={setOauthForm}
+                showErrors={createAttempted}
+                disabled={createMutation.isPending}
+              />
+            ) : null}
+
+            {secretValueProvider === "company" && createMode === "managed" && !creatingOAuth ? (
               <div className="flex flex-col gap-1.5">
                 <label className="text-sm font-medium" htmlFor="new-secret-value">Value</label>
                 <div className="relative">
@@ -3007,7 +3123,7 @@ export function Secrets() {
               </div>
             ) : null}
 
-            {secretValueProvider === "company" && createMode === "external" ? (
+            {secretValueProvider === "company" && createMode === "external" && !creatingOAuth ? (
               <div className="flex flex-col gap-1.5">
                 <label className="text-sm font-medium" htmlFor="new-secret-ref">
                   Existing secret in {createVaultLabel}
@@ -3064,7 +3180,7 @@ export function Secrets() {
               </div>
             ) : null}
 
-            {secretValueProvider === "company" && createVaultOptions.length > 1 ? (
+            {secretValueProvider === "company" && createVaultOptions.length > 1 && !creatingOAuth ? (
               <div className="flex flex-col gap-1.5">
                 <label className="text-sm font-medium" htmlFor="new-secret-vault">Stored in</label>
                 <select
@@ -3120,7 +3236,7 @@ export function Secrets() {
                   <ProviderVaultInlineWarning config={selectedCreateProviderConfig} />
                 ) : null}
               </div>
-            ) : secretValueProvider === "company" && createProviderBlockReason ? (
+            ) : secretValueProvider === "company" && !creatingOAuth && createProviderBlockReason ? (
               <p className="text-xs text-destructive" role="alert">
                 {createProviderBlockReason}
               </p>
@@ -3212,7 +3328,7 @@ export function Secrets() {
                     </label>
                     <Input
                       id="new-secret-key"
-                      value={createForm.key}
+                      value={creatingOAuth && !createKeyDirty ? createOAuthKey : createForm.key}
                       onChange={(event) => {
                         if (editingDefinition) return;
                         setCreateKeyDirty(true);
@@ -4632,7 +4748,9 @@ function AgentAccessSection({
     ? envKey
     : reference.kind === "user"
       ? reference.definition.key
-      : envKeyFromSecretName(secretLeafName(referenceName));
+      : isOAuthSecret(reference.secret)
+        ? oauthSecretEnvKey(oauthSecretServiceName(secretLeafName(referenceName)), envKeyFromSecretName)
+        : envKeyFromSecretName(secretLeafName(referenceName));
 
   useEffect(() => {
     setAddOpen(false);

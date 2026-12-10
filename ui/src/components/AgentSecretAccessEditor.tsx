@@ -627,7 +627,7 @@ export function AgentSecretAccessEditor({
                         aria-label="Version"
                       >
                         <option value="latest">latest</option>
-                        {selectedSecret
+                        {selectedSecret && selectedSecret.providerMetadata?.oauthSecret !== true
                           ? Array.from({ length: Math.max(0, selectedSecret.latestVersion) }, (_, index) => {
                               const version = selectedSecret.latestVersion - index;
                               if (version <= 0) return null;

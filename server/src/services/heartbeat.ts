@@ -360,6 +360,7 @@ import {
   authorizeFailedChatRunRetryWake,
 } from "./durable-chat-wakeup.js";
 import { prepareHeartbeatGitHubLaunchers } from "./heartbeat-github-launchers.js";
+import { maskRefreshedSecretOutput, reachableSecretFreshEnvironment } from "./heartbeat/secret-fresh-environment.js";
 import {
   cleanupGitHubOperationLaunchers,
   prepareGitHubExecutionEnvironment,
@@ -567,7 +568,7 @@ import {
 } from "./agent-invokability.js";
 
 
-import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { createRunSecretRedactionRegistry, detachLiveRunOutputRedactor } from "./run-secret-redaction.js";
 
 
 import { environmentService } from "./environments.js";
@@ -2984,10 +2985,10 @@ export function heartbeatService(
       if (!executionConfiguration.prepared) return;
       let { mergedConfig, configSnapshot } = executionConfiguration;
       const { runScopedMentionedSkillKeys, githubSelection, useHostGitHub,
-        resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest,
+        resolvedConfig, secretKeys, secretManifest,
         runtimeSkillEntries, nativeRunnerPreparationSpans, agentIdentity, observability,
       } = executionConfiguration;
-      let { runtimeConfig } = executionConfiguration;
+      let { runtimeConfig, configuredTaskEnvironment } = executionConfiguration;
       const resolvedFailureSecrets = readFailureReportSecrets();
       readFailureReportSecrets = () => [
         ...resolvedFailureSecrets,
@@ -3347,6 +3348,10 @@ export function heartbeatService(
         runtimeConfig = { ...runtimeConfig, env: githubLaunchers.env };
         secretKeys.add("PAPERCLIP_GITHUB_BROKER_TOKEN");
       }
+      const secretFreshEnv = reachableSecretFreshEnvironment(executionTarget, parseObject(runtimeConfig.env));
+      runtimeConfig = { ...runtimeConfig, env: secretFreshEnv };
+      configuredTaskEnvironment = reachableSecretFreshEnvironment(executionTarget, configuredTaskEnvironment);
+      maskRefreshedSecretOutput(run.id, secretFreshEnv, (values) => identityRedactor.addSecretValues(values));
       context.paperclipEnvironment = selectedEnvironment && activeEnvironmentLease ? {
         id: selectedEnvironment.id,
         name: selectedEnvironment.name,
@@ -4276,6 +4281,9 @@ export function heartbeatService(
         ) {
           // Keep launchers during same-run recovery. At a terminal boundary all
           // operations have settled; clean before the remote lease can be stopped.
+          if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
+            detachLiveRunOutputRedactor(run.id);
+          }
           if (
             githubLauncherLocation &&
             latestRun &&

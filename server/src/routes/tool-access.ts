@@ -69,6 +69,8 @@ import {
 import { filterConnectionManagementRows, filterConnectionManagementPolicies, connectionManagementGuard, requiredConnectionUserAction, connectionRequestActor, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
 import { assertAgentConnectionInstallAccess, connectionManagementService } from "../services/connection-management.js";
 import { validate } from "../middleware/validate.js";
+import { oauthSecretReturnPath, registerSecretOAuthRoutes } from "./secret-oauth.js";
+import { secretOAuthService } from "../services/secret-oauth.js";
 import { getActorInfo, assertBoard, assertBoardOrAgent, assertCompanyAccess, assertInstanceAdmin, getAccessibleResource, hasCompanyAccess } from "./authz.js";
 import { badRequest, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { accessService, logActivity, toolAccessPolicyService, toolAccessService, vercelConnectIntegrationStatus } from "../services/index.js";
@@ -327,6 +329,12 @@ export function toolAccessRoutes(
   } = {},
 ) {
   const router = Router();
+  const secretOAuth = secretOAuthService(db, {
+    deploymentMode: options.deploymentMode,
+    deploymentExposure: options.deploymentExposure,
+    remoteHttpEndpointLookup: options.remoteHttpEndpointLookup,
+    remoteHttpRequest: options.remoteHttpRequest,
+  });
   const svc = toolAccessService(db, options);
   const policySvc = toolAccessPolicyService(db);
   const connectionIntents = connectionIntentService(db);
@@ -1674,6 +1682,72 @@ function connectorEnrollmentPrincipal(req: Request): string {
     // `error` code to its own copy instead of reflecting them (PAP-17108).
     const iss = typeof req.query.iss === "string" ? req.query.iss : null;
     const pendingState = state ? await svc.peekOAuthState(state) : null;
+    const pendingSecretState = !pendingState && state ? await secretOAuth.peekState(state) : null;
+    if (pendingSecretState) {
+      if (!hasCompanyAccess(req, pendingSecretState.companyId)) throw badRequest("Invalid or expired OAuth state");
+      const secretAcceptsHtml = req.get("accept")?.includes("text/html") === true;
+      if (secretAcceptsHtml && isCrossSiteOAuthCallbackNavigation(req)) {
+        res.set("Cache-Control", "no-store");
+        res.set("Referrer-Policy", "no-referrer");
+        res.type("html").send(oauthCallbackInterstitialHtml(req.originalUrl));
+        return;
+      }
+      const userId = req.actor.userId ?? null;
+      let completed: Awaited<ReturnType<typeof secretOAuth.completeAuthorization>>;
+      try {
+        completed = await secretOAuth.completeAuthorization({
+          state, code, error, userId, sessionId: req.actor.sessionId ?? null,
+        });
+      } catch (callbackError) {
+        if (!(callbackError instanceof HttpError)) {
+          logger.error({ err: callbackError, secretId: pendingSecretState.secretId }, "OAuth secret sign-in failed");
+        }
+        const details = callbackError instanceof HttpError && callbackError.details && typeof callbackError.details === "object"
+          ? callbackError.details as Record<string, unknown> : {};
+        const failureCode = typeof details.code === "string" ? details.code : "oauth_failed";
+        const providerError = safeOAuthProviderErrorCode(details.providerError);
+        await logActivity(db, {
+          companyId: pendingSecretState.companyId,
+          actorType: "user",
+          actorId: userId ?? "board",
+          action: "secret.oauth_failed",
+          entityType: "secret",
+          entityId: pendingSecretState.secretId,
+          details: {
+            code: failureCode,
+            ...(providerError ? { providerError } : {}),
+          },
+        });
+        if (!secretAcceptsHtml) throw callbackError;
+        res.redirect(303, await oauthSecretReturnPath(
+          db, pendingSecretState.companyId, pendingSecretState.secretId, "failed", failureCode, providerError,
+        ));
+        return;
+      }
+      await logActivity(db, {
+        companyId: completed.companyId,
+        actorType: "user",
+        actorId: userId ?? "board",
+        action: "secret.oauth_connected",
+        entityType: "secret",
+        entityId: completed.secretId,
+        details: { grantedScopes: completed.grant.grantedScopes },
+      });
+      for (const removed of completed.removedSecrets) {
+        await logActivity(db, {
+          companyId: removed.companyId,
+          actorType: "user",
+          actorId: userId ?? "board",
+          action: "secret.deleted",
+          entityType: "secret",
+          entityId: removed.id,
+          details: { name: removed.name, oauthSecretId: completed.secretId },
+        });
+      }
+      if (!secretAcceptsHtml) { res.json(completed.grant); return; }
+      res.redirect(303, await oauthSecretReturnPath(db, completed.companyId, completed.secretId, "connected"));
+      return;
+    }
     if (!pendingState && req.get("accept")?.includes("text/html") === true) {
       res.type("html").send(connectionIntentOAuthOutcomeHtml({
         interactionId: null,
@@ -3363,6 +3437,8 @@ function connectorEnrollmentPrincipal(req: Request): string {
     }
     res.json({ decision, auditEvent });
   });
+
+  registerSecretOAuthRoutes(router, db, { oauthRedirectUri, service: secretOAuth });
 
   return router;
 }

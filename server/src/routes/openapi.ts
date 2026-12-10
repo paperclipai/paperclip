@@ -167,6 +167,8 @@ import {
   createSecretSchema,
   updateSecretSchema,
   rotateSecretSchema,
+  createOAuthSecretSchema,
+  updateOAuthSecretSchema,
   rotateUserSecretValueSchema,
   createUserSecretDefinitionSchema,
   updateUserSecretDefinitionSchema,
@@ -1420,6 +1422,7 @@ const RUNTIME_TOOLS_SECURITY: Array<Record<string, string[]>> = [
 
 const RUNTIME_TOOLS_OPERATIONS = new Set([
   "POST /runtime-tools/github/credentials",
+  "POST /runtime-tools/secrets/fresh",
   "GET /mcp/runtime-tools",
   "POST /mcp/runtime-tools",
   "POST /runtime-tools/connections/search",
@@ -1504,6 +1507,11 @@ const mcpSkillsBoardOperations = [
 ] as const;
 
 const BOARD_ONLY_OPERATIONS = new Set([
+  "GET /api/companies/{companyId}/secrets/oauth",
+  "POST /api/companies/{companyId}/secrets/oauth",
+  "PATCH /api/secrets/{id}/oauth",
+  "POST /api/secrets/{id}/oauth/authorize",
+  "POST /api/secrets/{id}/oauth/refresh",
   // Workload identity status and key rotation are board-only (assertBoard in routes/workload-identity.ts).
   "GET /api/companies/{companyId}/workload-identity",
   "POST /api/companies/{companyId}/workload-identity/rotation",
@@ -6083,6 +6091,59 @@ registry.registerPath({
     body: jsonBody(rotateSecretSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/secrets/oauth",
+  tags: ["secrets"],
+  summary: "List OAuth secret sign-in settings and the redirect URI to register",
+  description: "Board only. Returns sign-in settings and state for each OAuth secret, never a token value.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/secrets/oauth",
+  tags: ["secrets"],
+  summary: "Create an OAuth secret",
+  description: "Board only. Creates a company secret whose value is a current OAuth access token. A board user must sign in before agents can read it.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: jsonBody(createOAuthSecretSchema),
+  },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/api/secrets/{id}/oauth",
+  tags: ["secrets"],
+  summary: "Update an OAuth secret's sign-in settings",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(updateOAuthSecretSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/secrets/{id}/oauth/authorize",
+  tags: ["secrets"],
+  summary: "Start an OAuth secret sign-in and return the provider's authorization URL",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/secrets/{id}/oauth/refresh",
+  tags: ["secrets"],
+  summary: "Refresh an OAuth secret's access token now",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
 });
 
 registry.registerPath({
@@ -12334,6 +12395,20 @@ registerCurrentRoute({
     401: r.unauthorized,
     403: r.forbidden,
     409: r.conflict,
+  },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/runtime-tools/secrets/fresh",
+  tags: ["connection-intents"],
+  summary:
+    "Return the current value of one OAuth secret using the run capability from its <NAME>_FRESH_TOKEN variable; browser sessions are rejected",
+  responses: {
+    200: { description: "The current access token as text/plain" },
+    401: r.unauthorized,
+    403: r.forbidden,
+    422: r.unprocessable,
   },
 });
 

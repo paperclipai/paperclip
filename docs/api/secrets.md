@@ -495,6 +495,111 @@ Creates a new version of the secret. Agents referencing `"version": "latest"`
 automatically get the new value on next heartbeat. Pin to a specific version
 when a bad `latest` rollout would affect many agents at once.
 
+## OAuth Secrets
+
+An OAuth secret is a company secret whose value is an OAuth access token.
+Paperclip signs in with the authorization-code flow and refreshes the token
+during a read when it has under five minutes left (a quarter of its lifetime
+for a token that lives under twenty minutes). Only the latest version can
+be read. Agents bind and
+read it like any other secret. All routes below are board only.
+
+```
+GET  /api/companies/{companyId}/secrets/oauth
+POST /api/companies/{companyId}/secrets/oauth
+PATCH /api/secrets/{secretId}/oauth
+POST /api/secrets/{secretId}/oauth/authorize
+POST /api/secrets/{secretId}/oauth/refresh
+```
+
+```json
+POST /api/companies/{companyId}/secrets/oauth
+{
+  "name": "Accounting API OAuth access token",
+  "authorizationUrl": "https://provider.example/oauth/authorize",
+  "tokenUrl": "https://provider.example/oauth/token",
+  "clientId": "client-id",
+  "clientSecret": "client-secret",
+  "scopes": ["accounting.read", "offline_access"]
+}
+```
+
+- `GET` returns `{ redirectUri, grants }`. Register `redirectUri` with the
+  provider. A grant carries the sign-in settings and `status` (`pending`,
+  `connected`, `needs_reauthorization`); it never carries a token or the client
+  secret.
+- `POST .../oauth` returns `{ secret, grant }` with status `pending`. Optional
+  fields: `key`, `description`, `tokenEndpointAuthMethod`, `usePkce` (default
+  true), `authorizationParams`. Parameters that Paperclip sets, such as
+  `redirect_uri` and `state`, are rejected with 422.
+- `PATCH` changes the settings. A new `tokenUrl` or `clientId` sets
+  `needs_reauthorization`; other changes apply at the next sign-in. A
+  `clientSecret` of `null` removes the saved client secret.
+- `authorize` returns `{ authorizationUrl, redirectUri }`. Open
+  `authorizationUrl` in the browser of the signed-in board user; the provider
+  returns to `GET /api/tools/oauth/callback`.
+- `refresh` refreshes now and returns the grant.
+
+The client secret and the refresh token are stored as two more company secrets
+with an `oauth_secret.` key. They are removed with the OAuth secret.
+
+Errors on the ordinary secret routes:
+
+| Request | Status | `details.code` |
+| --- | --- | --- |
+| Read before the first sign-in | 422 | `oauth_secret_not_connected` |
+| Read after the provider revoked the sign-in | 422 | `oauth_reauthorization_required` |
+| Read after a refresh whose outcome is unknown (the secret then needs a new sign-in) | 422 | `oauth_refresh_outcome_unknown` |
+| Read of a pinned version of an OAuth secret, or saving a binding or tool connection that pins one | 422 | `oauth_secret_version_pinned` |
+| `POST /api/secrets/{secretId}/rotate` on an OAuth secret | 422 | `oauth_secret_value_managed` |
+| `providerMetadata.oauthSecret` in a create or update of another secret | 422 | `oauth_secret_marker_reserved` |
+| Deleting, disabling or archiving a client secret or refresh token whose OAuth secret exists | 409 | `secret_used_by_oauth_secret` |
+| Callback for a user who is no longer an active, non-viewer member | 403 | `oauth_sign_in_forbidden` |
+| Callback after the client ID or token URL changed during the sign-in | 409 | `oauth_sign_in_superseded` |
+| Second callback for a sign-in that is already being finished | 400 | none (the shared unknown-state answer; the HTML page shows `oauth_state_missing`) |
+
+A sign-in replaces the stored refresh token. When the provider returns none, the
+earlier one is removed. Such a secret keeps serving its access token until that
+token expires and then needs a new sign-in. `refresh` answers
+`oauth_refresh_token_missing` (422) for it and leaves it connected.
+
+Other codes a read or `refresh` can return: `oauth_refresh_in_progress` (409,
+another refresh holds the lease), `oauth_refresh_superseded` (409, a sign-in
+replaced the refresh), `oauth_refresh_unavailable` (422, a read-only caller and
+an expired token), `oauth_client_secret_missing` (422), `oauth_secret_inactive` (422, `authorize`,
+`refresh` and the callback refuse a secret that is not active), and
+`oauth_token_exchange_failed` or `oauth_access_token_missing` (502, the provider
+refused or sent no token). Create and `PATCH` return
+`oauth_secret_reserved_parameter` (422) for a reserved authorize parameter.
+
+The callback redirects the browser to the Secrets page with
+`oauth=connected` or `oauth=failed`, `secret`, and on failure `code` and, when
+the provider sent an allow-listed `error`, `provider_error`. Failure codes:
+`oauth_state_missing`, `oauth_state_expired` (400), `oauth_session_mismatch`
+(403), `oauth_authorization_denied`, `oauth_code_missing` (400). The grant's
+`lastErrorCode` holds the code of the last failed sign-in or refresh.
+
+### Fetching The Current Token During A Run
+
+A run that receives an OAuth secret through an agent `env` binding `NAME` also
+receives `NAME_FRESH_URL` and `NAME_FRESH_TOKEN`. The token is valid for that
+one secret and binding while the run is running.
+
+```
+POST {NAME_FRESH_URL}
+Authorization: Bearer {NAME_FRESH_TOKEN}
+```
+
+The request needs no body and no `Content-Type`.
+
+The response body is the current access token as `text/plain`. The route
+answers 401 for a missing or invalid token, 403 for a browser request, a run
+that is no longer running or a removed binding, and the read errors above.
+
+A run on a remote execution target (SSH or sandbox) receives the access token
+but not `NAME_FRESH_URL` and `NAME_FRESH_TOKEN`. A sandbox task whose provider
+owns the command environment receives both.
+
 ## Using Secrets in Agent Config
 
 Reference secrets in agent adapter config instead of inline values:
