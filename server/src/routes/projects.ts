@@ -311,6 +311,14 @@ export function projectRoutes(db: Db) {
     res.json(await toolAccessService(db).listProjectRepositories(companyId, viewer.userId, viewer.localTrusted));
   });
 
+  router.get("/companies/:companyId/project-git-authorizations", async (req, res) => {
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    if (!req.actor.userId) throw forbidden("A signed-in user is required");
+    res.json(await projectGitAuthorizationService(db).options(companyId, req.actor.userId));
+  });
+
   router.get("/projects/:id/git-authorization", async (req, res) => {
     assertBoard(req);
     const project = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Project not found");
@@ -327,14 +335,22 @@ export function projectRoutes(db: Db) {
     res.json(await projectGitAuthorizationService(db).set(project.companyId, project.id, req.actor.userId, req.body.grantId));
   });
 
-  router.put("/projects/:id/repositories", validate(z.object({ repositoryIds: z.array(z.string().regex(/^\d+$/)) })), async (req, res) => {
+  router.put("/projects/:id/repositories", validate(z.object({ repositoryIds: z.array(z.string().regex(/^\d+$/)), gitAuthorizationGrantId: z.string().uuid().optional() }).strict()), async (req, res) => {
     assertBoard(req);
     const project = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Project not found");
     if (!project) return;
     if (!(await assertProjectReadAllowed(req, res, project))) return;
     if (!(await assertProjectWorkspaceWriteAllowed(req, res, project))) return;
     const repositories = await selectedRepositories(req, project.companyId, req.body.repositoryIds, project.workspaces);
-    const updated = await svc.replaceRepositories(project.id, repositories);
+    const result = await db.transaction(async tx => {
+      const updated = await projectService(tx as unknown as Db).replaceRepositories(project.id, repositories);
+      const publication = req.body.gitAuthorizationGrantId
+        ? await projectGitAuthorizationService(tx as unknown as Db).setInTransaction(project.companyId, project.id,
+          req.actor.userId!, req.body.gitAuthorizationGrantId) : null;
+      return { updated, publication };
+    });
+    if (result.publication) publishActivity(result.publication);
+    const updated = result.updated;
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: project.companyId, actorType: actor.actorType, actorId: actor.actorId,
@@ -408,7 +424,11 @@ export function projectRoutes(db: Db) {
       expectedStorageProviderPluginId?: string | null;
     };
 
-    const { workspace, repositoryIds, repositoryUrls, idempotencyKey, environmentId, expectedStorageProviderPluginId, ...projectData } = req.body as CreateProjectPayload & { idempotencyKey?: string; repositoryUrls?: string[] };
+    const { workspace, repositoryIds, repositoryUrls, idempotencyKey, environmentId, expectedStorageProviderPluginId, gitAuthorizationGrantId, ...projectData } = req.body as CreateProjectPayload & { idempotencyKey?: string; repositoryUrls?: string[]; gitAuthorizationGrantId?: string };
+    if (gitAuthorizationGrantId) {
+      assertBoard(req);
+      if (!req.actor.userId) throw forbidden("A signed-in user must authorize project GitHub access");
+    }
     const receiptOnly = req.get("X-Paperclip-Receipt-Only") === "true";
     if (receiptOnly && !idempotencyKey) throw unprocessable("Project receipt recovery requires an idempotency key");
     projectData.privacyOwnerUserId = req.actor.type === "board" ? req.actor.userId ?? null : req.actor.type === "agent" ? req.actor.onBehalfOfUserId ?? null : null;
@@ -436,7 +456,7 @@ export function projectRoutes(db: Db) {
     const urlRepositories = (repositoryUrls ?? []).map(normalizeProjectRepositoryUrl);
     const repositories = repositoryIds ? await selectedRepositories(req, companyId, repositoryIds) : null;
     const actor = getActorInfo(req);
-    const fingerprint = createHash("sha256").update(JSON.stringify({ projectData, workspace, repositoryIds, repositoryUrls, environmentId, expectedStorageProviderPluginId })).digest("hex");
+    const fingerprint = createHash("sha256").update(JSON.stringify({ projectData, workspace, repositoryIds, repositoryUrls, environmentId, expectedStorageProviderPluginId, ...(gitAuthorizationGrantId ? { gitAuthorizationGrantId } : {}) })).digest("hex");
     const receiptKey = idempotencyKey ? `project:${companyId}:${actor.actorId}:${runContext?.issue.id ?? "board"}:${idempotencyKey}` : null;
     const result = await db.transaction(async (tx) => {
       if (receiptKey) {
@@ -475,7 +495,7 @@ export function projectRoutes(db: Db) {
           if (prior.details?.fingerprint !== fingerprint) throw conflict("Project idempotency key was used with different inputs");
           const project = await projectService(tx as unknown as Db).getById(prior.entityId);
           if (!project) throw conflict("Previously created project is no longer available");
-          return { project, publication: null, duplicate: true };
+          return { project, publication: null, gitPublication: null, duplicate: true };
         }
       }
       if (receiptOnly) return null;
@@ -502,6 +522,8 @@ export function projectRoutes(db: Db) {
       if (project.env) await secretsSvc.syncEnvBindingsForTarget?.(
         companyId, { targetType: "project", targetId: project.id }, project.env, { db: tx },
       );
+      const gitPublication = gitAuthorizationGrantId ? await projectGitAuthorizationService(tx as unknown as Db)
+        .setInTransaction(companyId, project.id, req.actor.userId!, gitAuthorizationGrantId) : null;
       const hydrated = await service.getById(project.id);
       const activity = await persistActivity(tx as unknown as Db, {
         companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId,
@@ -518,10 +540,11 @@ export function projectRoutes(db: Db) {
           ...(receiptKey ? { idempotencyKey: receiptKey, fingerprint } : {}),
         },
       });
-      return { project: hydrated ?? project, publication: activity.publication, duplicate: false };
+      return { project: hydrated ?? project, publication: activity.publication, gitPublication, duplicate: false };
     });
     if (!result) { res.status(204).end(); return; }
     if (result.publication) publishActivity(result.publication);
+    if (result.gitPublication) publishActivity(result.gitPublication);
     if (result.duplicate) { res.status(200).json(result.project); return; }
     const telemetryClient = getTelemetryClient();
     if (telemetryClient) {

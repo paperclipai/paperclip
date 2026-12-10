@@ -46,7 +46,11 @@ export function createBridgeCallPairing(): BridgeCallPairing {
     },
     bridgeCall(callId, toolName) {
       if (paired.has(callId)) return paired.get(callId);
-      if (!toolName || executions.has(callId)) return undefined;
+      if (executions.has(callId)) {
+        remove(callId);
+        return undefined;
+      }
+      if (!toolName) return undefined;
       const executionId = inFlight.get(toolName)?.[0];
       if (!executionId) return undefined;
       paired.set(callId, executionId);
