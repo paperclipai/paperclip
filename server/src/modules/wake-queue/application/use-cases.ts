@@ -170,23 +170,6 @@ async function runReleaseDrain(
     }
     processedWakeIds.add(candidate.id);
 
-    if (
-      (candidate.wakeReason ?? candidate.reason) === "issue_monitor_due" &&
-      issue.monitorNextCheckAt &&
-      issue.monitorNextCheckAt.getTime() > input.now.getTime() &&
-      candidate.queuedCommentIds.length === 0 &&
-      candidate.deferredCommentIds.length === 0
-    ) {
-      await ports.transaction.cancelDeferredWake({
-        companyId: run.companyId,
-        wakeId: candidate.id,
-        agentId: candidate.agentId,
-        reason: "Monitor was re-armed for a later time",
-        now: input.now,
-      });
-      continue;
-    }
-
     if (locked.handoffAssigneeAgentId && candidate.agentId !== locked.handoffAssigneeAgentId) {
       preservedWakeIds.push(candidate.id);
       continue;
@@ -277,6 +260,23 @@ async function runReleaseDrain(
     const bindingOnlyCommentIds = new Set(retainDeliveredCommentBindings ? liveness.deliveredCommentIds ?? [] : []);
     // A length mismatch is the only way the lists can differ: the adapter derives `liveNonSelfCommentIds` with `.filter`, so it is always a subsequence of `queuedCommentIds`.
     const liveCommentIdsDiffer = liveness.liveNonSelfCommentIds.length !== candidate.queuedCommentIds.length;
+
+    if (
+      (candidate.wakeReason ?? candidate.reason) === "issue_monitor_due" &&
+      issue.monitorNextCheckAt &&
+      issue.monitorNextCheckAt.getTime() > input.now.getTime() &&
+      liveness.liveNonSelfCommentIds.length === 0 &&
+      candidate.deferredCommentIds.length === 0
+    ) {
+      await ports.transaction.cancelDeferredWake({
+        companyId: run.companyId,
+        wakeId: candidate.id,
+        agentId: candidate.agentId,
+        reason: "Monitor was re-armed for a later time",
+        now: input.now,
+      });
+      continue;
+    }
 
     const deferredAgent = await ports.transaction.findInvokableAgent({ companyId: run.companyId, agentId: candidate.agentId });
     const pauseHold = await ports.transaction.getPauseHoldFacts({
