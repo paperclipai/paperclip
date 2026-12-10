@@ -175,6 +175,15 @@ describeEmbeddedPostgres("a refused reassignment does not stop the assignee's ru
     await expectUntouched(f);
   });
 
+  it("keeps the run when the patch names a project workspace that no longer exists", async () => {
+    const f = await seed();
+    const res = await request(app(f.companyId)).patch(`/api/issues/${f.issueId}`)
+      .send({ assigneeAgentId: f.targetId, projectWorkspaceId: randomUUID() });
+    expect(res.status).toBe(404);
+    expect(res.body.error).toBe("Project workspace not found");
+    await expectUntouched(f);
+  });
+
   it("still stops the run and reassigns when the patch is valid", async () => {
     const f = await seed();
     await request(app(f.companyId)).patch(`/api/issues/${f.issueId}`)

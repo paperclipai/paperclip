@@ -2976,6 +2976,7 @@ type IssueAssignmentPatch = {
   assigneeUserId?: string | null;
   status?: string | null;
   blockedByIssueIds?: string[];
+  projectWorkspaceId?: unknown;
   conversationAgentId?: unknown;
   conversationUserId?: unknown;
   conversationState?: unknown;
@@ -3063,6 +3064,22 @@ export async function assertIssueAssignmentPatchAllowed(
   }
 }
 
+export async function assertIssueWorkspacePatchAllowed(
+  dbOrTx: Pick<Db, "select">,
+  companyId: string,
+  patch: Pick<IssueAssignmentPatch, "projectWorkspaceId">,
+) {
+  const projectWorkspaceId = patch.projectWorkspaceId;
+  if (typeof projectWorkspaceId !== "string" || !projectWorkspaceId) return;
+  const workspace = await dbOrTx
+    .select({ id: projectWorkspaces.id, companyId: projectWorkspaces.companyId })
+    .from(projectWorkspaces)
+    .where(eq(projectWorkspaces.id, projectWorkspaceId))
+    .then((rows: Array<{ id: string; companyId: string }>) => rows[0] ?? null);
+  if (!workspace) throw notFound("Project workspace not found");
+  if (workspace.companyId !== companyId) throw unprocessable("Project workspace must belong to same company");
+}
+
 export async function assertIssueReassignmentAllowed(
   dbOrTx: Pick<Db, "select">,
   existing: Pick<typeof issues.$inferSelect,
@@ -3072,6 +3089,7 @@ export async function assertIssueReassignmentAllowed(
   assertConversationIdentityPatchAllowed(existing, patch);
   if (patch.status) assertTransition(existing.status, patch.status);
   await assertIssueAssignmentPatchAllowed(dbOrTx, existing, patch);
+  await assertIssueWorkspacePatchAllowed(dbOrTx, existing.companyId, patch);
 }
 async function getProjectDefaultGoalId(
   db: ProjectGoalReader,
@@ -11962,7 +11980,9 @@ export function issueService(db: Db) {
           ? { ...nextExecutionWorkspaceSettings }
           : null;
       }
-      if (nextProjectWorkspaceId) await assertValidProjectWorkspace(existing.companyId, null, nextProjectWorkspaceId);
+      await assertIssueWorkspacePatchAllowed(dbOrTx, existing.companyId, {
+        projectWorkspaceId: nextProjectWorkspaceId,
+      });
       if (nextExecutionWorkspaceId) await assertValidExecutionWorkspace(existing.companyId, null, nextExecutionWorkspaceId);
       if (
         isolatedWorkspacesEnabled &&

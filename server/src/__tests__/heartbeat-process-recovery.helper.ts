@@ -49,9 +49,6 @@ import { currentControllerProcessStamp } from "../services/controller-process-id
 import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "../services/controller-instance-lease.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../services/recovery/ownership-invariant-report.js";
-import express from "express";
-import request from "supertest";
-import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import fs from "node:fs/promises";
 import os from "node:os";
