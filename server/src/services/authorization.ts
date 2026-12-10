@@ -357,6 +357,8 @@ type IssueAuthorizationRow = {
   parentId: string | null;
   assigneeAgentId: string | null;
   assigneeUserId: string | null;
+  conversationAgentId: string | null;
+  conversationUserId: string | null;
   checkoutRunId: string | null;
   status: string;
   executionPolicy: unknown;
@@ -958,7 +960,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     for (let offset = 0; offset < issueIds.length; offset += 500) {
       const rows = await db.select({
         id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
-        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, checkoutRunId: issues.checkoutRunId,
+        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+        conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
+        checkoutRunId: issues.checkoutRunId,
         status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
         visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
         responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
@@ -1218,6 +1222,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         parentId: issues.parentId,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
+        conversationAgentId: issues.conversationAgentId,
+        conversationUserId: issues.conversationUserId,
         checkoutRunId: issues.checkoutRunId,
         status: issues.status,
         executionPolicy: issues.executionPolicy,
@@ -1518,6 +1524,18 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       if (input.resolution.humanDirectedIssueId && input.resource.companyId === boundary.companyId &&
           input.resource.issueId === input.resolution.humanDirectedIssueId) {
         return lowTrustAllow("Allowed on the exact task directed by an authenticated human.");
+      }
+      if (input.resource.issueId) {
+        const targetIssue = await loadIssue(input.resource.issueId);
+        if (
+          targetIssue &&
+          targetIssue.companyId === boundary.companyId &&
+          targetIssue.conversationAgentId === input.actorAgentId &&
+          Boolean(targetIssue.conversationUserId) &&
+          (!input.actor.onBehalfOfUserId || targetIssue.conversationUserId === input.actor.onBehalfOfUserId)
+        ) {
+          return lowTrustAllow("Allowed on the actor's own agent conversation.");
+        }
       }
       if (input.action === "issue:comment" && input.directParentReportTarget) {
         if (

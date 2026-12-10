@@ -18925,13 +18925,21 @@ export function issueRoutes(
           }))
         )
           return;
+        const isLowTrustAllowedHumanInteraction =
+          (req.body.kind === "suggest_tasks" ||
+            req.body.kind === "ask_user_questions" ||
+            req.body.kind === "request_confirmation" ||
+            req.body.kind === "request_checkbox_confirmation" ||
+            req.body.kind === "request_item_verdicts") &&
+          !req.body.addresseeAgentId;
         if (
-          await assertLowTrustControlPlaneDenied(
+          !isLowTrustAllowedHumanInteraction &&
+          (await assertLowTrustControlPlaneDenied(
             req,
             res,
             issue.companyId,
             issue,
-          )
+          ))
         )
           return;
       } else {

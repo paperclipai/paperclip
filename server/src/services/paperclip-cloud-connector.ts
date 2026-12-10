@@ -54,7 +54,7 @@ export const GMAIL_CONNECTOR_SCOPES = [
 export { GOOGLE_WORKSPACE_CONNECTOR_PROFILES };
 
 export type PaperclipCloudConnectorEnvironment = "development" | "test" | "staging" | "production";
-export type PaperclipCloudConnectorOperation = "status" | "session" | "oauth-relay-session" | "claim" | "refresh" | "revoke" | "webhook-bind" | "event-lease" | "event-ack" | "github-app" | "slack-events" | "slack-forms" | "mcp-client-mirror" | "mcp-revocation-index";
+export type PaperclipCloudConnectorOperation = "status" | "session" | "oauth-relay-session" | "claim" | "refresh" | "revoke" | "webhook-bind" | "event-lease" | "event-ack" | "github-app" | "slack-events" | "slack-forms" | "mcp-client-mirror" | "mcp-revocation-index" | "mcp-dot-subscription-authority";
 export type PaperclipCloudConnectorProfileId = GoogleWorkspaceConnectorProfileId | GitHubConnectorProfileId | AsanaConnectorProfileId | BufferConnectorProfileId | LinkedInConnectorProfileId | "slack.manager" | "github.bot" | "tailscale.tailnet";
 export type PaperclipCloudConnectorProvider = "google" | "github" | "asana" | "buffer" | "linkedin" | "slack" | "tailscale";
 type SealedEnvelopeProvider = PaperclipCloudConnectorProvider | "mcp";
@@ -150,6 +150,7 @@ type ConnectorResponse = {
 
 const ENDPOINTS: Record<PaperclipCloudConnectorOperation, string> = {
   "mcp-client-mirror": "/v1/connector/mcp-client-mirror",
+  "mcp-dot-subscription-authority": "/v1/connector/mcp-dot-subscription-authority",
   "mcp-revocation-index": "/v1/connector/mcp-revocation-index",
   "slack-events": "/v1/connector/slack-events",
   "slack-forms": "/v1/connector/slack-forms",
@@ -406,6 +407,7 @@ export function createPaperclipCloudConnector(input: {
     try {
       response = await request(endpoint, {
         method: "POST",
+        ...(operation === "mcp-dot-subscription-authority" ? { redirect: "error" as const } : {}),
         headers: { "content-type": "application/json", accept: "application/json" },
         body: encodedBody,
         signal: AbortSignal.timeout(timeoutMs),
@@ -425,6 +427,25 @@ export function createPaperclipCloudConnector(input: {
       );
     }
     try {
+      if (operation === "mcp-dot-subscription-authority") {
+        const reader = response.body?.getReader();
+        if (!reader) throw new Error();
+        try {
+          const chunks: Uint8Array[] = [];
+          let size = 0;
+          while (true) {
+            const part = await reader.read();
+            if (part.done) break;
+            size += part.value.byteLength;
+            if (size > 16_384) throw new Error();
+            chunks.push(part.value);
+          }
+          return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))) as ConnectorResponse;
+        } finally {
+          await reader.cancel().catch(() => {});
+          reader.releaseLock();
+        }
+      }
       return await response.json() as ConnectorResponse;
     } catch {
       // A body that is not JSON (for example a gateway page during an outage)
@@ -667,6 +688,13 @@ export function createPaperclipCloudConnector(input: {
     async syncMcpRevocationIndex(values: { subject: string; companyId: string; serialized: string }): Promise<unknown> {
       const response = await call("mcp-revocation-index", values, { field: "binding", value: values.serialized });
       return (response as ConnectorResponse & { mcpRevocationIndex?: unknown }).mcpRevocationIndex;
+    },
+    async dotSubscriptionAuthority(values: { subject: string; companyId: string; serialized: string }): Promise<unknown> {
+      if (Buffer.byteLength(values.serialized, "utf8") > 28_000) {
+        throw new PaperclipCloudConnectorError("Invalid Dot subscription binding", "CONNECTOR_CONFIG_INVALID");
+      }
+      const response = await call("mcp-dot-subscription-authority", values, { field: "binding", value: values.serialized });
+      return (response as ConnectorResponse & { dotSubscriptionAuthority?: unknown }).dotSubscriptionAuthority;
     },
     eventWakeVersion: () => eventWakeVersion,
     async slackEventsAvailable() {
