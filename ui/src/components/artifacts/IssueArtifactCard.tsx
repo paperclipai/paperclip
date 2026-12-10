@@ -1,4 +1,5 @@
-import { isLocalAttachmentContentPath } from "@/lib/artifact-card-data";
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import { isPatchFile } from "@/lib/patch";
 import { loadAttachmentText, TEXT_PREVIEW_MAX_BYTES } from "@/lib/text-preview";
 import { useContext, useState } from "react";
@@ -17,7 +18,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { isImageLikeOutput, isVideoLikeOutput } from "@/lib/issue-output";
-import { attachmentDownloadPath, isTextAttachment } from "@/lib/issue-attachments";
+import { attachmentDownloadPath, isLocalAttachmentContentPath, isTextAttachment } from "@/lib/issue-attachments";
 import { workProductHref } from "@/lib/issue-artifacts";
 import { formatDateTime } from "@/lib/utils";
 import {
@@ -154,7 +155,7 @@ export function IssueArtifactFile(props: IssueArtifactFileProps) {
   if (patchEligible && patchData.data !== undefined) {
     return <DocumentCard {...props} patch body={patchData.data} actions={<>
       {openTextAction}
-      {downloadPath ? <Button asChild size="sm" variant="outline"><a href={downloadPath} download={props.filename}>Download file</a></Button> : null}
+      {downloadPath ? <Button asChild size="sm" variant="outline"><a href={withBasePath(downloadPath, appBasePath)} download={props.filename}>Download file</a></Button> : null}
     </>} />;
   }
   if (localCsv && !tooLarge && data.data) {
@@ -168,7 +169,7 @@ export function IssueArtifactFile(props: IssueArtifactFileProps) {
             {openTextAction}
             {downloadPath ? (
               <Button asChild size="sm" variant="outline">
-                <a href={downloadPath} download={props.filename}>
+                <a href={withBasePath(downloadPath, appBasePath)} download={props.filename}>
                   Download file
                 </a>
               </Button>

@@ -1,4 +1,4 @@
-import { isLocalAttachmentContentPath } from "./artifact-card-data";
+import { isLocalAttachmentContentPath } from "./issue-attachments";
 
 export const TEXT_PREVIEW_MAX_BYTES = 512 * 1024;
 

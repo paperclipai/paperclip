@@ -1749,7 +1749,7 @@ function requestConfirmationTargetHref({
     return `/issues/${target.issueId ?? interaction.issueId}${buildDocumentAnnotationHash({ documentKey: target.key, revisionId: target.revisionId, interactionId: interaction.id, threadId: null, commentId: null })}`;
   }
   if (target.type === "issue_attachment") {
-    return withBasePath(`/api/attachments/${encodeURIComponent(target.attachmentId)}/content`, appBasePath);
+    return `/api/attachments/${encodeURIComponent(target.attachmentId)}/content`;
   }
   const safeTargetHref = target.href ? normalizeRequestConfirmationTargetHref(target.href) : null;
   if (safeTargetHref) return safeTargetHref;
@@ -1789,7 +1789,7 @@ function RequestConfirmationTargetChip({
   if (!href) return <span className={className}>{content}</span>;
   if (target.type === "issue_attachment" || /^https?:\/\//i.test(href)) {
     return (
-      <a href={href} target="_blank" rel="noreferrer" className={className}>
+      <a href={withBasePath(href, appBasePath)} target="_blank" rel="noreferrer" className={className}>
         {content}
       </a>
     );
@@ -3822,7 +3822,7 @@ function ItemVerdictDeepLink({ item, interaction }: { item: RequestItemVerdictsI
     );
   }
   return (
-    <a href={href} target="_blank" rel="noreferrer" className={className}>
+    <a href={withBasePath(href, appBasePath)} target="_blank" rel="noreferrer" className={className}>
       {label}
     </a>
   );

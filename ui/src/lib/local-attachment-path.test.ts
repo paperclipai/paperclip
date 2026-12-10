@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { isLocalAttachmentContentPath } from "./artifact-card-data";
+import { isLocalAttachmentContentPath, localAttachmentContentId } from "./issue-attachments";
 
 describe("isLocalAttachmentContentPath", () => {
   it("accepts a raw attachment content path", () => {
@@ -31,5 +31,22 @@ describe("isLocalAttachmentContentPath", () => {
 
   it("rejects an absolute URL", () => {
     expect(isLocalAttachmentContentPath("https://evil.test/api/attachments/file-1/content", "")).toBe(false);
+  });
+});
+
+describe("localAttachmentContentId", () => {
+  it("returns the attachment id from a raw or prefixed content path", () => {
+    expect(localAttachmentContentId("/api/attachments/file-1/content", "")).toBe("file-1");
+    expect(localAttachmentContentId("/_paperclip/api/attachments/file-1/content", "/_paperclip")).toBe("file-1");
+  });
+
+  it("accepts a trailing slash", () => {
+    expect(localAttachmentContentId("/api/attachments/file-1/content/", "")).toBe("file-1");
+  });
+
+  it("returns null for anything that is not an attachment content path", () => {
+    expect(localAttachmentContentId("/api/attachments/file-1/content?download=1", "")).toBeNull();
+    expect(localAttachmentContentId("/api/attachments/../content", "")).toBeNull();
+    expect(localAttachmentContentId("/issues/PAP-1", "")).toBeNull();
   });
 });

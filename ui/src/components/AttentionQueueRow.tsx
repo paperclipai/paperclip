@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import { memo, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -590,7 +592,7 @@ function ThumbnailStack({ images }: { images: AttentionDetailImage[] }) {
         {visible.map((img, index) => (
           <img
             key={`${img.assetId}-${index}`}
-            src={attentionImageUrl(img.assetId)}
+            src={withBasePath(attentionImageUrl(img.assetId), appBasePath)}
             alt={img.alt ?? ""}
             loading="lazy"
             style={{ zIndex: visible.length - index }}
@@ -618,7 +620,7 @@ function ExpandedImages({ images, issueHref }: { images: AttentionDetailImage[];
   return (
     <div className="flex flex-wrap items-stretch gap-2" data-attention-expanded-images="true">
       {visible.map((img, index) => {
-        const src = attentionImageUrl(img.assetId);
+        const src = withBasePath(attentionImageUrl(img.assetId), appBasePath);
         const key = `${img.assetId}-${index}`;
         const image = (
           <img

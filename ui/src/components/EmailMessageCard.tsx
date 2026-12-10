@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import { createContext, useContext, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Mail, Paperclip } from "lucide-react";
@@ -101,7 +103,7 @@ export function EmailMessageCard({
             return (
               <a
                 key={id}
-                href={`/api/attachments/${id}/content`}
+                href={withBasePath(`/api/attachments/${id}/content`, appBasePath)}
                 target="_blank"
                 rel="noreferrer"
                 className="flex items-center gap-2 rounded-md border border-border px-3 py-2 text-xs"

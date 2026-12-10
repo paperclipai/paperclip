@@ -7,8 +7,6 @@ import type {
   WorkspaceFileSelector,
 } from "@paperclipai/shared";
 import { api, type RequestOptions } from "./client";
-import { appBasePath } from "@/lib/base-path-boot";
-import { withBasePath } from "@/lib/base-path";
 
 export interface FileResourceQuery {
   path: string;
@@ -48,7 +46,7 @@ function buildQuery(query: FileResourceQuery | FileResourceListQuery): string {
 export function buildFileResourceDownloadUrl(issueId: string, query: FileResourceQuery): string {
   const params = new URLSearchParams(buildQuery(query));
   params.set("download", "1");
-  return withBasePath(`/api/issues/${encodeURIComponent(issueId)}/file-resources/content?${params.toString()}`, appBasePath);
+  return `/api/issues/${encodeURIComponent(issueId)}/file-resources/content?${params.toString()}`;
 }
 
 export const fileResourcesApi = {

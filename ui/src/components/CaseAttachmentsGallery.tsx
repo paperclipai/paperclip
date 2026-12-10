@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import { useMemo, useState } from "react";
 import { FileText } from "lucide-react";
 import {
@@ -60,7 +62,7 @@ export function CaseAttachmentsGallery({ attachments }: { attachments: CaseAttac
             >
               {isImage ? (
                 <img
-                  src={caseAttachmentUrl(attachment)}
+                  src={withBasePath(caseAttachmentUrl(attachment), appBasePath)}
                   alt={filename}
                   loading="lazy"
                   className="h-full w-full object-cover transition-transform group-hover:scale-(--s-1_02)"
