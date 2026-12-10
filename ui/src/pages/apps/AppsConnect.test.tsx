@@ -5,6 +5,7 @@ import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toolsApi } from "@/api/tools";
+import { instanceSettingsApi } from "@/api/instanceSettings";
 import { AppsConnect } from "./AppsConnect";
 
 const mocks = vi.hoisted(() => ({
@@ -109,6 +110,7 @@ let root: Root;
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({} as never);
   mocks.params = {};
   mocks.searchParams = new URLSearchParams();
   host = document.createElement("div");
@@ -345,5 +347,109 @@ describe("AppsConnect Antigravity routing and branding", () => {
       expect(host.textContent).not.toContain("GitHub sign-in is unavailable");
       expect(host.querySelector('input[type="password"]')).not.toBeNull();
     });
+  });
+
+  it("defaults to managed Dreamdata sign-in when dreamdata.mcp is advertised and omits the agent instructions editor", async () => {
+    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
+      enableDreamdataConnector: true,
+    } as never);
+    const baseDreamdata = getConnectableAppDefinition("dreamdata")!;
+    const dreamdataWithManaged = {
+      ...baseDreamdata,
+      ownershipAvailability: {
+        ...DEFAULT_OWNERSHIP_AVAILABILITY,
+        platform_shared: true,
+      },
+    };
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: [dreamdataWithManaged],
+      capabilities: {
+        canCreateOrganizationGrant: true,
+        canSetCompanyInstall: true,
+      },
+    } as never);
+    mocks.searchParams = new URLSearchParams({ source: "dreamdata" });
+    renderAppsConnect();
+
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("Connect Dreamdata");
+      expect(host.textContent).toContain("Continue to sign in");
+    });
+    expect(host.querySelector('section[aria-label="Agent instructions"]')).toBeNull();
+    expect(host.textContent).not.toContain("Tell agents to use Dreamdata");
+  });
+
+  it("offers Use your own OAuth app when managed dreamdata.mcp is unavailable and can switch to local DCR OAuth", async () => {
+    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
+      enableDreamdataConnector: true,
+    } as never);
+    const baseDreamdata = getConnectableAppDefinition("dreamdata")!;
+    const dreamdataWithoutManaged = {
+      ...baseDreamdata,
+      methods: baseDreamdata.methods.filter((method) => method.key !== "managed"),
+      ownershipAvailability: {
+        ...DEFAULT_OWNERSHIP_AVAILABILITY,
+        platform_shared: false,
+      },
+    };
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: [dreamdataWithoutManaged],
+      capabilities: {
+        canCreateOrganizationGrant: true,
+        canSetCompanyInstall: true,
+      },
+    } as never);
+    mocks.searchParams = new URLSearchParams({ source: "dreamdata" });
+    renderAppsConnect();
+
+    let ownAppButton: HTMLButtonElement | undefined;
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("Dreamdata sign-in is unavailable");
+      ownAppButton = Array.from(host.querySelectorAll("button")).find(
+        (button) => button.textContent?.trim() === "Use your own Dreamdata OAuth app",
+      );
+      expect(ownAppButton).toBeDefined();
+    });
+
+    flushSync(() => {
+      ownAppButton!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(host.textContent).not.toContain("Dreamdata sign-in is unavailable");
+      expect(host.textContent).toContain("Client ID");
+    });
+    expect(host.querySelector('section[aria-label="Agent instructions"]')).toBeNull();
+  });
+
+  it("reaches Dreamdata local DCR OAuth directly via ?method=mcp-oauth when managed dreamdata.mcp is withheld", async () => {
+    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
+      enableDreamdataConnector: true,
+    } as never);
+    const baseDreamdata = getConnectableAppDefinition("dreamdata")!;
+    const dreamdataWithoutManaged = {
+      ...baseDreamdata,
+      methods: baseDreamdata.methods.filter((method) => method.key !== "managed"),
+      ownershipAvailability: {
+        ...DEFAULT_OWNERSHIP_AVAILABILITY,
+        platform_shared: false,
+      },
+    };
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: [dreamdataWithoutManaged],
+      capabilities: {
+        canCreateOrganizationGrant: true,
+        canSetCompanyInstall: true,
+      },
+    } as never);
+    mocks.searchParams = new URLSearchParams({ source: "dreamdata", method: "mcp-oauth" });
+    renderAppsConnect();
+
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("Connect Dreamdata");
+      expect(host.textContent).toContain("Continue to sign in");
+    });
+    expect(host.textContent).not.toContain("Dreamdata sign-in is unavailable");
+    expect(host.textContent).not.toContain("Connect with Paperclip");
   });
 });

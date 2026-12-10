@@ -184,6 +184,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableDreamdataConnector: {
+    title: "Dreamdata connector",
+    description: "Show and allow the built-in Dreamdata MCP connector while Dreamdata OAuth client allowlist approval is pending.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableAwsConnector: {
     title: "AWS connector (compatibility)",
     description: "Deprecated compatibility key. The AWS connector is always available; stored and managed values are ignored.",

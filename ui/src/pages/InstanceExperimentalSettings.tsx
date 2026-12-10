@@ -522,6 +522,18 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Dreamdata connector"
+          description="Show the built-in Dreamdata MCP connector while Dreamdata OAuth client allowlist approval is pending."
+          footnote="Off by default. While off, Dreamdata is hidden from Apps and cannot be set up or run."
+          checked={experimentalQuery.data?.enableDreamdataConnector === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableDreamdataConnector: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableDreamdataConnector"
+          managed={managedKeys.enableDreamdataConnector}
+          ariaLabel="Toggle Dreamdata connector experimental setting"
+        />
+
+        <ExperimentalToggleCard
           title="Google Workspace connector (Paperclip)"
           description="Show the built-in Google Workspace connector for Gmail, Drive, and Calendar while Google verification is pending."
           footnote="Off by default. While off, Google apps are offered through Composio and Arcade instead, and the built-in connector cannot be set up or run."

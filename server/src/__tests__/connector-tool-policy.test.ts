@@ -4,6 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { connectorToolPolicy } from "../services/connectors/tool-policy.js";
 import { DAYTONA_API_URL, DAYTONA_METHOD } from "../services/daytona.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { classifyRisk, toolAccessService, type McpToolDescriptor } from "../services/tool-access.js";
 import { RAILWAY_MCP_URL } from "../services/railway.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -14,6 +15,7 @@ describe("reviewed connector risk dispatch", () => {
       ["railway", "list-projects"], ["daytona", "daytona_api_list_sandboxes"],
       ["enterpret", "run_graph_query"], ["braintrust", "sql_query"],
       ["spreadjam", "get_me"], ["okara", "get_audit_report"],
+      ["dreamdata", "list_saved_reports"],
     ]) {
       for (const annotations of [{ destructiveHint: true }, { destructive: true }]) {
         expect(classifyRisk({ name, annotations }, source)).toBe("destructive");
@@ -434,5 +436,171 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(byName.get("get_aggregated_post_metrics")).toMatchObject({ riskLevel: "read", status: "active" });
     expect(byName.get("create_post")).toMatchObject({ riskLevel: "write", status: "active" });
     expect(byName.get("delete_post")).toMatchObject({ riskLevel: "destructive", status: "active" });
+  });
+
+  it("completes Dreamdata managed Cloud OAuth (dreamdata.mcp) with reviewed tools, agent instructions, refresh enforcement, and quarantine", async () => {
+    const [company] = await db.insert(companies).values({
+      name: "Dreamdata managed OAuth fixture",
+      issuePrefix: `DD${randomUUID().slice(0, 6)}`,
+    }).returning();
+    await db.insert(companyMemberships).values({
+      companyId: company!.id,
+      principalType: "user",
+      principalId: "dreamdata-operator",
+      status: "active",
+      membershipRole: "admin",
+    });
+
+    const canaryAccess = `dd_access_${randomUUID().replaceAll("-", "")}`;
+    const canaryRefresh = `dd_refresh_${randomUUID().replaceAll("-", "")}`;
+    let seenAuthHeader: string | null = null;
+    let tools: McpToolDescriptor[] = [
+      { name: "list_my_accounts", annotations: { readOnlyHint: true } },
+      { name: "get_account_currency", annotations: { readOnlyHint: true } },
+      { name: "run_saved_report", annotations: { readOnlyHint: true } },
+      { name: "save_audience" },
+      { name: "report_builder_save_report" },
+      { name: "create_dashboard" },
+    ];
+
+    let returnRefreshToken: string | null = canaryRefresh;
+    const cloudConnector = {
+      getCapabilities: vi.fn(async () => ["dreamdata.mcp" as const]),
+      startAuthorization: vi.fn(async ({ returnState }: { returnState: string }) => ({
+        confirmationUrl: "https://my.paperclip.app/connections/confirm?session=dd-test",
+        authorizationUrl: `https://authenticate.dreamdata.io/oauth/2.1/authorize?state=${encodeURIComponent(returnState)}`,
+        expiresAt: "2099-01-01T00:00:00Z",
+      })),
+      claim: vi.fn(async () => ({
+        v: 1 as const,
+        accessToken: canaryAccess,
+        refreshToken: returnRefreshToken,
+        tokenType: "Bearer",
+        accessTokenExpiresAt: "2099-01-01T00:00:00Z",
+        refreshTokenExpiresAt: null,
+        scopes: ["read", "reports:write", "audiences:write", "dashboards:write"],
+        subject: "dreamdata-operator",
+        companyId: company!.id,
+        instanceId: "inst-dd-1",
+        environment: "test" as const,
+        provider: "dreamdata" as const,
+        profile: "dreamdata.mcp" as const,
+      })),
+      refresh: vi.fn(),
+      revoke: vi.fn(),
+    };
+
+    const request = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "https://mcp.dreamdata.io/mcp") {
+        const headers = new Headers(init?.headers);
+        seenAuthHeader = headers.get("authorization");
+        if (seenAuthHeader !== `Bearer ${canaryAccess}`) {
+          return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+        }
+        const rpc = JSON.parse(String(init?.body ?? "{}"));
+        if (rpc.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: "dreamdata-mcp", version: "1" },
+            },
+          });
+        }
+        if (rpc.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (rpc.method === "tools/list") {
+          return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { tools } });
+        }
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const service = toolAccessService(db, {
+      remoteHttpRequest: request,
+      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }],
+      paperclipCloudConnector: cloudConnector as never,
+    });
+    const actor = { actorType: "user" as const, actorId: "dreamdata-operator" };
+    await expect(
+      service.connectGalleryApp(
+        company!.id,
+        {
+          galleryKey: "dreamdata",
+          connectionMethodKey: "managed",
+          grantKind: "user",
+        },
+        actor,
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await instanceSettingsService(db).updateExperimental({ enableDreamdataConnector: true });
+    const connected = await service.connectGalleryApp(
+      company!.id,
+      {
+        galleryKey: "dreamdata",
+        connectionMethodKey: "managed",
+        grantKind: "user",
+      },
+      actor,
+    );
+    const started = await service.startOAuth(
+      company!.id,
+      connected.connectionId,
+      { redirectUri: "https://tenant.example/api/tools/oauth/cloud-connector/callback", actor },
+    );
+    const state = new URL(started.authorizationUrl).searchParams.get("state")!;
+
+    // Reject callbacks missing a refresh token before consuming state.
+    returnRefreshToken = null;
+    await expect(
+      service.completePaperclipCloudConnectorCallback({
+        state,
+        claimId: "dd-claim-no-refresh",
+        actor,
+      }),
+    ).rejects.toMatchObject({ status: 422, details: { code: "oauth_refresh_missing" } });
+
+    returnRefreshToken = canaryRefresh;
+    const completed = await service.completePaperclipCloudConnectorCallback({
+      state,
+      claimId: "dd-claim-ok",
+      actor,
+    });
+
+    expect(seenAuthHeader).toBe(`Bearer ${canaryAccess}`);
+    expect(JSON.stringify(completed)).not.toContain(canaryAccess);
+    expect(JSON.stringify(completed)).not.toContain(canaryRefresh);
+    expect(completed.connection.config).toMatchObject({
+      sourceTemplateKey: "dreamdata",
+      quarantineNewEntries: true,
+    });
+    expect(completed.connection.agentInstructions).toMatchObject({
+      enabled: true,
+      template: { id: "dreamdata-default-v1", version: 1 },
+    });
+    expect(completed.suggestedDefaults).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: [],
+    });
+
+    const byName = new Map(completed.catalog.map((entry) => [entry.toolName, entry]));
+    expect(byName.get("list_my_accounts")).toMatchObject({ riskLevel: "read", status: "active" });
+    expect(byName.get("get_account_currency")).toMatchObject({ riskLevel: "read", status: "active" });
+    expect(byName.get("run_saved_report")).toMatchObject({ riskLevel: "read", status: "active" });
+    expect(byName.get("save_audience")).toMatchObject({ riskLevel: "write", status: "active" });
+    expect(byName.get("report_builder_save_report")).toMatchObject({ riskLevel: "write", status: "active" });
+    expect(byName.get("create_dashboard")).toMatchObject({ riskLevel: "write", status: "active" });
+
+    tools = [...tools, { name: "unlisted_dreamdata_tool", annotations: { readOnlyHint: true } }];
+    const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });
+    expect(refreshed.catalog.find((entry) => entry.toolName === "unlisted_dreamdata_tool")).toMatchObject({
+      riskLevel: "write",
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
   });
 });

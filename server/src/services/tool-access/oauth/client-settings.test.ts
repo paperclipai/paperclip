@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { toolConnections } from "@paperclipai/db";
-import { APP_DEFINITIONS, BUFFER_CONNECTOR_SCOPES, LINKEDIN_CONNECTOR_SCOPES } from "@paperclipai/shared";
+import { APP_DEFINITIONS, BUFFER_CONNECTOR_SCOPES, DREAMDATA_CONNECTOR_SCOPES, LINKEDIN_CONNECTOR_SCOPES } from "@paperclipai/shared";
 import {
   configuredOAuthClientForConnection,
   managedConnectorIssuer,
@@ -132,6 +132,7 @@ describe("instance OAuth clients", () => {
 
   it.each([
     ["asana", "mcp-own-oauth", "https://app.asana.com/-/oauth_token"],
+    ["dreamdata", "mcp-own-oauth", "https://authenticate.dreamdata.io/oauth/2.1/token"],
     ["linkedin", "oauth-own-app", "https://www.linkedin.com/oauth/v2/accessToken"],
     ["railway", "mcp-oauth", "https://backboard.railway.com/oauth/token"],
   ])("allows the token endpoint that the %s definition pins", (slug, methodKey, tokenUrl) => {
@@ -151,6 +152,13 @@ describe("instance OAuth clients", () => {
       scopes: BUFFER_CONNECTOR_SCOPES,
     });
     expect(managedConnectorIssuer(buffer!.provider)).toBe("https://auth.buffer.com");
+    const dreamdata = managedConnectorProfile("dreamdata.mcp");
+    expect(dreamdata).toEqual({
+      id: "dreamdata.mcp",
+      provider: "dreamdata",
+      scopes: DREAMDATA_CONNECTOR_SCOPES,
+    });
+    expect(managedConnectorIssuer(dreamdata!.provider)).toBe("https://authenticate.dreamdata.io/oauth/2.1");
     const linkedIn = managedConnectorProfile("linkedin.share");
     expect(linkedIn).toEqual({
       id: "linkedin.share",
