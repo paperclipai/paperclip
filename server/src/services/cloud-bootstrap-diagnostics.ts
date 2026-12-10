@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import type { RequestHandler, Response } from "express";
-import { captureDatabaseQueryTimings, withDatabaseQueryScope } from "@paperclipai/db/query-diagnostics";
+import { captureDatabaseQueryTimings, configureDatabaseQueryScopeTracking, withDatabaseQueryScope } from "@paperclipai/db/query-diagnostics";
 import { logger } from "../middleware/logger.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 
@@ -36,6 +36,21 @@ const context = new AsyncLocalStorage<Context>();
 const MAX_ACTIVE_TRACES = 8;
 let activeTraces = 0;
 const BACKGROUND_OPERATIONS = new Set<string>(Object.values(DELIVERY_QUEUES).map(queue => `delivery.${queue}`));
+
+export function initializeCloudBootstrapDiagnostics(env: NodeJS.ProcessEnv = process.env): void {
+  configureDatabaseQueryScopeTracking(env.PAPERCLIP_CLOUD_BOOTSTRAP_DIAGNOSTICS === "1");
+}
+
+export function createCloudBootstrapIdentityQueryScope() {
+  const scope = context.getStore();
+  const value = { token: scope, operation: "identity.transaction_open" };
+  return {
+    run<T>(action: () => T): T {
+      return scope?.trace && !scope.trace.done ? withDatabaseQueryScope(value, action) : action();
+    },
+    settling() { value.operation = "identity.transaction_settle"; },
+  };
+}
 
 function databaseSnapshot(scope: Context, trace: Trace) {
   const snapshot = trace.database.snapshot();
@@ -113,7 +128,7 @@ function emit(scope: Context, state: "started" | "client_disconnected" | "comple
 export function withCloudBootstrapDiagnostics<T>(response: Response, action: () => T): T {
   if (process.env.PAPERCLIP_CLOUD_BOOTSTRAP_DIAGNOSTICS !== "1") return action();
   const scope: Context = { response, started: performance.now() };
-  return withDatabaseQueryScope({ token: scope, operation: "identity.transaction_open" }, () => context.run(scope, action));
+  return withDatabaseQueryScope({ token: scope, operation: "bootstrap" }, () => context.run(scope, action));
 }
 
 export function activateCloudBootstrapDiagnostics() {

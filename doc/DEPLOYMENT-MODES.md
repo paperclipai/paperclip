@@ -190,6 +190,10 @@ name, timings and process-local sequence/pool numbers are included. Company
 insertion, name repair and defaults repair have separate phase names. Compare
 overlapping worker and bootstrap query intervals on the same pool to test for
 contention; overlap alone does not establish causation or per-worker CPU use.
+With the flag enabled, server startup retains operation labels before workers
+begin. A running worker keeps its label when a collector later activates, without
+recording queries or emitting logs before validation. Identity BEGIN and its
+COMMIT or ROLLBACK use separate query scopes; already recorded labels stay fixed.
 
 The driver publishes lifecycle hints only while a diagnostics-channel subscriber
 exists. Collection ends with the verified request, even after client disconnect.

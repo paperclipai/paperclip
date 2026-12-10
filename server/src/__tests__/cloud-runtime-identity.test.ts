@@ -343,9 +343,11 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
   it("logs verified phases through owner setup and health after a real client disconnect", async () => {
     process.env.PAPERCLIP_CLOUD_BOOTSTRAP_DIAGNOSTICS = "1";
     const records: Array<Record<string, any>> = [];
+    const queries: Array<Record<string, any>> = [];
     const disconnected = deferred();
     const completed = deferred();
     vi.spyOn(logger, "info").mockImplementation(((record: Record<string, any>) => {
+      if (record.event === "cloud.bootstrap.database.v1") queries.push(...record.queries);
       if (record.event !== "cloud.bootstrap.diagnostics.v1") return;
       records.push(record);
       if (record.state === "client_disconnected") disconnected.resolve();
@@ -395,6 +397,9 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
         "owner.sync_wait", "health.database_probe", "health.details",
       ]));
       expect(records[2]?.phases.every((phase: any) => phase.running === 0)).toBe(true);
+      expect(queries).toContainEqual(expect.objectContaining({ statement: "begin", phase: "identity.transaction_open" }));
+      expect(queries).toContainEqual(expect.objectContaining({ statement: "commit", phase: "identity.transaction_settle" }));
+      expect(queries.some(query => query.statement === "commit" && query.phase === "identity.transaction_open")).toBe(false);
       for (const value of [STACK_ID, CANONICAL_ORIGIN, "bootstrap@example.test", "test-tenant-server-token"]) {
         expect(JSON.stringify(records)).not.toContain(value);
       }

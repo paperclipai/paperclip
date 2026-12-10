@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { logger } from "../middleware/logger.js";
 import {
   activateCloudBootstrapDiagnostics, beginCloudBootstrapPhase, finishCloudBootstrapDiagnostics,
+  createCloudBootstrapIdentityQueryScope, initializeCloudBootstrapDiagnostics,
   markCloudBootstrapReady, measureCloudBootstrapPhase, withCloudBootstrapDiagnostics,
 } from "./cloud-bootstrap-diagnostics.js";
 
@@ -28,9 +29,10 @@ function capture() {
 }
 function enable() {
   vi.stubEnv("PAPERCLIP_CLOUD_BOOTSTRAP_DIAGNOSTICS", "1");
+  initializeCloudBootstrapDiagnostics();
 }
 
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); });
+afterEach(() => { initializeCloudBootstrapDiagnostics({}); vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 
 describe("signed bootstrap diagnostics", () => {
   it("does no sampling, logging or listener allocation when off or not verified", async () => {
@@ -168,5 +170,54 @@ describe("signed bootstrap diagnostics", () => {
     ]);
     expect(JSON.stringify(records)).not.toContain("private-");
     expect(databaseQueryDiagnosticsActive()).toBe(false);
+  });
+
+  it("retains a running worker label before any collector exists", async () => {
+    enable();
+    const records = capture();
+    const gate = deferred();
+    const worker = withDatabaseOperation("delivery.run-evidence-migration", async () => {
+      await gate.promise;
+      const query = { strings: ["select 1"] };
+      const lifecycle = channel("paperclip.postgres.query.v1");
+      lifecycle.publish({ query, state: "queued" });
+      lifecycle.publish({ query, state: "resolved" });
+    });
+    expect(databaseQueryDiagnosticsActive()).toBe(false);
+    expect(records).toEqual([]);
+    await withCloudBootstrapDiagnostics(response(), async () => {
+      activateCloudBootstrapDiagnostics();
+      gate.resolve();
+      await worker;
+      finishCloudBootstrapDiagnostics("ready");
+    });
+    expect(records.find(record => record.event === "cloud.bootstrap.database.v1")?.queries).toMatchObject([
+      { source: "background", worker: "delivery.run-evidence-migration" },
+    ]);
+  });
+
+  it("freezes opening labels and gives commit or rollback its settlement scope", async () => {
+    enable();
+    const records = capture();
+    const lifecycle = channel("paperclip.postgres.query.v1");
+    for (const verb of ["commit", "rollback"]) await withCloudBootstrapDiagnostics(response(), async () => {
+      activateCloudBootstrapDiagnostics();
+      const transaction = createCloudBootstrapIdentityQueryScope();
+      await transaction.run(async () => {
+        for (const text of ["begin", verb]) {
+          if (text !== "begin") transaction.settling();
+          await Promise.resolve();
+          const query = { strings: [text] };
+          lifecycle.publish({ query, state: "queued" });
+          lifecycle.publish({ query, state: "resolved" });
+        }
+      });
+      finishCloudBootstrapDiagnostics("ready");
+    });
+    const pages = records.filter(record => record.event === "cloud.bootstrap.database.v1");
+    expect(pages.map(page => page.queries.map((query: any) => [query.statement, query.phase]))).toEqual([
+      [["begin", "identity.transaction_open"], ["commit", "identity.transaction_settle"]],
+      [["begin", "identity.transaction_open"], ["rollback", "identity.transaction_settle"]],
+    ]);
   });
 });

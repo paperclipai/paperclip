@@ -22,6 +22,15 @@ type Pending = { entry: Entry; changedAt: number };
 const lifecycle = channel("paperclip.postgres.query.v1");
 const scope = new AsyncLocalStorage<Scope>();
 let captures = 0;
+let retainOperationScopes = false;
+
+export function configureDatabaseQueryScopeTracking(enabled: boolean): void {
+  retainOperationScopes = enabled;
+}
+
+export function databaseQueryScopeTrackingEnabled(): boolean {
+  return retainOperationScopes || captures > 0;
+}
 
 export function withDatabaseQueryScope<T>(value: Scope, action: () => T): T {
   return scope.run(value, action);
@@ -66,7 +75,7 @@ export function captureDatabaseQueryTimings(startedAt: number, now = () => perfo
         if (entries.length >= 128 || (other && otherQueries >= 64)) { droppedQueries++; return; }
         if (other) otherQueries++;
         pending = { entry: {
-          sequence: entries.length + 1, scope: current, statement: statement(query),
+          sequence: entries.length + 1, scope: current && { ...current }, statement: statement(query),
           startedMs: Math.max(0, at - startedAt), state, poolWaitMs: 0,
           connectionSetupMs: 0, roundTripMs: 0, dispatches: 0,
         }, changedAt: at };
