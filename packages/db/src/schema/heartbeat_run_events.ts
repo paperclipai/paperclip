@@ -1,3 +1,4 @@
+import { foldableProviderActivities } from "@paperclipai/shared/provider-activity-presentations";
 import { sql } from "drizzle-orm";
 import {
   pgTable,
@@ -14,6 +15,13 @@ import { companies } from "./companies.js";
 import { agents } from "./agents.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
 import { runEventPayload } from "../run-event-payload.js";
+
+// Use the same literal predicate in the compact query so prepared reads can use the partial index.
+export const workPreviewEventTypesSql = sql.join([
+  "item.started", "item.completed", "verification.recorded",
+  "tool.execution.started", "tool.execution.progressed", "tool.execution.completed",
+  ...foldableProviderActivities.map(([type]) => type),
+].map(type => sql.raw(`'${type}'`)), sql`, `);
 
 export const heartbeatRunEvents = pgTable(
   "heartbeat_run_events",
@@ -46,6 +54,11 @@ export const heartbeatRunEvents = pgTable(
       .where(sql`${table.sourceInstanceId} is not null and ${table.sourceSeq} is not null`),
     companyRunIdx: index("heartbeat_run_events_company_run_idx").on(table.companyId, table.runId),
     companyCreatedIdx: index("heartbeat_run_events_company_created_idx").on(table.companyId, table.createdAt),
+    // Compact thread previews skip high-volume text deltas and log chunks.
+    workPreviewRunIdx: index("heartbeat_run_events_work_preview_run_idx")
+      .on(table.runId, table.eventType)
+      .where(sql`${table.eventType} in (${workPreviewEventTypesSql})`)
+      .concurrently(),
     // Context-window readings: the few usage items per run, newest first.
     usageItemRunIdx: index("heartbeat_run_events_usage_item_run_idx")
       .on(table.runId, table.createdAt)

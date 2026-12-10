@@ -153,7 +153,8 @@ interface MarkdownBodyProps {
   resolveWorkspaceFileRef?: WorkspaceFileRefResolver;
   /**
    * How session replay treats this text. `customer` (default) always masks.
-   * `work` is for task descriptions, document bodies and artifact contents:
+   * `work` is for task descriptions, document bodies, artifact contents and
+   * whole chat text (`chatReplayContent`):
    * it shows only when the company holds no Google or Slack data
    * (`ANALYTICS_WORK_CONTENT_CLASS`).
    */

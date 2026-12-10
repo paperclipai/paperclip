@@ -456,9 +456,9 @@ and both must succeed before artifact metadata and source-bound hashes are
 recorded. Run Docker and native qualification on hosted CI rather than a local
 developer machine.
 
-Pi and Claude cold provider admission have an absolute 60-second budget, and
-the runner's ACPX sidecar and the sidecar's provider session handshake bound their `session.open` at 60 seconds too. A cold
-Claude `session.open` timed out at the earlier 30-second bound on a loaded host. Warm run attachment
+Pi, Claude, and Antigravity cold provider admission have an absolute 60-second budget, and
+the runner's ACPX sidecar bounds their `session.open` at 60 seconds too (matching Pi and Claude's 60-second provider session handshake and Antigravity's 60-second runtime request timeout). Cold
+Claude and Antigravity `session.open` handshakes timed out at the earlier 30-second bound on loaded hosts. Warm run attachment
 checkpoints the old ACPX sidecar and starts a new one, so it uses that same budget
 while retaining the existing Runner authority. Live adoption and ordinary
 commands retain their 30-second bounds. Closing the transport cancels admission;
@@ -1153,6 +1153,12 @@ times. Any other failure to settle a refresh against the host file, or a host
 file that keeps changing, fails the command or turn that observed it: a rotated
 refresh token must never be lost quietly. When the consumer opted in to credential observation, the
 `auth.credentials.updated` event follows the write-back as before.
+
+For Antigravity, Runner reads either native Google token format and updates
+the refresh token in the bound host file. If a second rotation arrives while
+an update event is pending, Runner saves the token immediately and leaves that
+event available for replay. After acknowledgment, Runner sends one follow-up
+event for the latest rotation. This also applies to the final poll at shutdown.
 
 The host directory must allow the Runner user to create and rename files.
 

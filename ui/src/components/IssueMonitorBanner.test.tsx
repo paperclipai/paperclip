@@ -121,8 +121,9 @@ it("tells a user that a reply rechecks usage and keeps Check now vertically cent
 });
 
 it("omits the reply wake copy for an ordinary scheduled retry", () => {
+  const checkNow = vi.fn();
   const container = render(
-    <IssueMonitorComposerStrip issue={waitingIssue("transient_failure")} onCheckNow={() => {}} />,
+    <IssueMonitorComposerStrip issue={waitingIssue("transient_failure")} onCheckNow={checkNow} />,
   );
   expect(container.textContent).not.toContain("wakes the agent now");
   expect(container.textContent).not.toContain("before the scheduled check");
@@ -130,6 +131,8 @@ it("omits the reply wake copy for an ordinary scheduled retry", () => {
 
   const button = findCheckNowButton(container);
   expect(button).toBeDefined();
+  button!.click();
+  expect(checkNow).toHaveBeenCalledWith("scheduled-retry");
   expect(button!.parentElement?.classList.contains("sm:flex-row")).toBe(true);
   expect(button!.parentElement?.classList.contains("sm:items-center")).toBe(true);
 });

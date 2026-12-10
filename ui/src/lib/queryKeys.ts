@@ -359,6 +359,17 @@ export const queryKeys = {
       ["issues", companyId, "assigned-to-me"] as const,
     listMineByMe: (companyId: string) =>
       ["issues", companyId, "mine-by-me"] as const,
+    listMineByMeIndex: (companyId: string, userId: string | null, limit: number = 100) =>
+      [
+        "issues",
+        companyId,
+        "mine-by-me",
+        "index",
+        "with-routine-executions",
+        "live-descendant-summary",
+        limit,
+        userId,
+      ] as const,
     listTouchedByMe: (companyId: string) =>
       ["issues", companyId, "touched-by-me"] as const,
     listUnreadTouchedByMe: (companyId: string) =>
@@ -818,3 +829,50 @@ export const queryKeys = {
       ["adapters", "availability", companyId, environmentId ?? null] as const,
   },
 };
+
+export const ISSUE_LIST_OLDER_PAGE_SEGMENT = "older" as const;
+
+export function issueListOlderPagesPrefix(baseKey: readonly unknown[]) {
+  return [...baseKey, ISSUE_LIST_OLDER_PAGE_SEGMENT] as const;
+}
+
+export function issueListOlderPageKey(baseKey: readonly unknown[], offset: number) {
+  return [...baseKey, ISSUE_LIST_OLDER_PAGE_SEGMENT, offset] as const;
+}
+
+export function parseIssueListOlderPageKey(
+  queryKey: readonly unknown[],
+): { baseKey: readonly unknown[]; offset: number } | null {
+  if (queryKey.length < 2) return null;
+  const marker = queryKey[queryKey.length - 2];
+  const offset = queryKey[queryKey.length - 1];
+  if (marker !== ISSUE_LIST_OLDER_PAGE_SEGMENT || typeof offset !== "number") return null;
+  return {
+    baseKey: queryKey.slice(0, -2),
+    offset,
+  };
+}
+
+const MINE_INDEX_KEY_TEMPLATE = queryKeys.issues.listMineByMeIndex("", null);
+
+export function parseMineOlderPageKey(
+  companyId: string,
+  queryKey: readonly unknown[],
+): { userId: string | null; offset: number } | null {
+  const parsed = parseIssueListOlderPageKey(queryKey);
+  if (!parsed) return null;
+  const prefix = queryKeys.issues.listMineByMe(companyId);
+  if (
+    parsed.baseKey.length <= prefix.length ||
+    !prefix.every((part, index) => parsed.baseKey[index] === part)
+  ) {
+    return null;
+  }
+  const userId =
+    parsed.baseKey.length === MINE_INDEX_KEY_TEMPLATE.length &&
+    parsed.baseKey[3] === MINE_INDEX_KEY_TEMPLATE[3] &&
+    typeof parsed.baseKey[MINE_INDEX_KEY_TEMPLATE.length - 1] === "string"
+      ? (parsed.baseKey[MINE_INDEX_KEY_TEMPLATE.length - 1] as string)
+      : null;
+  return { userId, offset: parsed.offset };
+}

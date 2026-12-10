@@ -429,7 +429,6 @@ test.describe("iMessage Photon setup and management", () => {
     externalUrl: "https://app.photon.codes/",
     setupHeading: /Connect iMessage Photon/,
     setupButton: "Connect selected number",
-    chatAndTool: false,
   };
   test.beforeAll(async ({ request }) => {
     seed = await seedCompanyAndAgent(request);

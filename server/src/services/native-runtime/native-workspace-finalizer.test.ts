@@ -42,8 +42,10 @@ import {
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resumeNativeWorkspaceFinalization } from "./native-workspace-finalizer.js";
+import { prepareNativeWorkspaceSync } from "./native-workspace-sync.js";
 import { nativeWorkspaceFinalizationWork } from "./native-workspace-finalization-work.js";
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
+import { environmentService } from "../environments.js";
 
 describe("native workspace finalization recovery", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
@@ -171,6 +173,49 @@ describe("native workspace finalization recovery", () => {
     await temporary?.cleanup();
     await fs.rm(workspaceRoot, { recursive: true, force: true });
     vi.unstubAllEnvs();
+  });
+
+  async function seedDotRunWithoutControllerFiles() {
+    const executionWorkspaceId = randomUUID();
+    const { issueId, runId } = await seedRun({ executionWorkspaceId, title: "External run on a replaced controller" });
+    const [leaseRow] = await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId,
+      provider: "daytona", providerLeaseId: randomUUID(), status: "active", leasePolicy: "ephemeral" }).returning();
+    const lease = await environmentService(db).getLeaseById(leaseRow.id);
+    if (!lease?.providerLeaseId) throw new Error("Expected the original sandbox lease");
+    const remoteCwd = "/workspace";
+    const nativeWorkspaceSync = { schema: "paperclip.native-workspace-sync/v3", state: "prepared",
+      descriptorSha256: "a".repeat(64), baselineSha256: "b".repeat(64), finalHostSha256: null,
+      workspaceId: executionWorkspaceId, leaseId: lease.id, providerLeaseId: lease.providerLeaseId, remoteCwd };
+    await db.update(heartbeatRuns).set({ driverKind: "openai_dot_mcp", runnerProfileJson: {
+      nativeWorkspaceSync,
+      nativeExecutionInput: { schema: "paperclip.native-execution-input.v6", provider: { kind: "openai_dot" },
+        workspace: { access: "none", cwd: null }, binding: { runId, companyId, issueId, agentId, executionWorkspaceId } },
+    } }).where(eq(heartbeatRuns.id, runId));
+    return { runId, lease, remoteCwd, executionWorkspaceId, nativeWorkspaceSync };
+  }
+
+  it("prepares a workspace-free Dot for recovery on the original sandbox without controller files", async () => {
+    const seed = await seedDotRunWithoutControllerFiles();
+    const { runId, lease, remoteCwd, executionWorkspaceId } = seed;
+    const input: Parameters<typeof prepareNativeWorkspaceSync>[0] = {
+      db, runId, companyId, lease, workspaceId: executionWorkspaceId, workspaceLocalDir: workspaceRoot,
+      target: { kind: "remote", transport: "sandbox", remoteCwd, reusableLeaseConfigured: false },
+      restartRecovery: { kind: "reattach_remote_runner", runId, leaseOwner: "new-controller", controllerGeneration: 2,
+        providerAttempt: 1, restartKind: "hard", recoveryRequestId: null,
+        remote: { providerLeaseId: lease.providerLeaseId!, remoteCwd } },
+    };
+    await expect(prepareNativeWorkspaceSync(input)).resolves.toBeNull();
+    const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(saved.runnerProfileJson?.nativeWorkspaceSync).toEqual(seed.nativeWorkspaceSync);
+    await expect(prepareNativeWorkspaceSync({ ...input, lease: { ...lease, id: randomUUID() } }))
+      .rejects.toThrow("native_remote_recovery_lease_mismatch");
+    await db.update(heartbeatRuns).set({ driverKind: "codex_app_server" }).where(eq(heartbeatRuns.id, runId));
+    await expect(prepareNativeWorkspaceSync(input)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("finalizes a workspace-free Dot without requiring the old controller's copyback files", async () => {
+    const { runId } = await seedDotRunWithoutControllerFiles();
+    expect(await resumeNativeWorkspaceFinalization({ db, runId })).toMatchObject({ status: "succeeded", executionWorkspaceId: null });
   });
 
   async function seedAbandonedCopyback() {

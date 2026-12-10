@@ -89,13 +89,27 @@ unrecognized private content`;
     const result = buildBrowserErrorContext({ boundary: "app" });
     document.documentElement.classList.add("translated-ltr");
     expect(result.contexts.browser_state).toEqual({
-      ready_state: "interactive", visibility_state: "hidden", translation_marker: false, automation: false,
+      ready_state: "interactive", visibility_state: "hidden", translation_marker: false, translation_wrapper: false,
+      automation: false,
     });
+  });
+
+  it("records only whether a translation wrapper is on the page", () => {
+    const font = document.body.appendChild(document.createElement("font"));
+    font.textContent = "private translated text";
+    try {
+      const result = buildBrowserErrorContext({ boundary: "route" });
+      expect(result.contexts.browser_state).toMatchObject({ translation_marker: false, translation_wrapper: true });
+      expect(JSON.stringify(result)).not.toContain("private translated text");
+    } finally {
+      font.remove();
+    }
   });
 
   it("keeps the component trace when browser-state reads throw", () => {
     vi.spyOn(document, "readyState", "get").mockImplementation(() => { throw new Error("unavailable"); });
     vi.spyOn(document.documentElement, "classList", "get").mockImplementation(() => { throw new Error("unavailable"); });
+    vi.spyOn(document, "getElementsByTagName").mockImplementation(() => { throw new Error("unavailable"); });
     expect(buildBrowserErrorContext({ boundary: "app", componentStack: "\n    at TaskDetail" })).toEqual({
       tags: { react_error_boundary: "app" },
       contexts: {
