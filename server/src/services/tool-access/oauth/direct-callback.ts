@@ -19,7 +19,8 @@ import { badRequest, forbidden, HttpError, unprocessable } from "../../../errors
 import { lockConnectionForSignIn } from "../connections/first-sign-in.js";
 import { secretService } from "../../secrets.js";
 
-import { decodeOAuthStateCodeVerifier, type OAuthStateStore } from "./state.js";
+import { type OAuthStateStore } from "./state.js";
+import { decodeOAuthStateCodeVerifier } from "./relay-state.js";
 import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
 import type { OAuthCredentialStore } from "./credential-store.js";
 import type { OAuthCatalogCompletion } from "./catalog-completion.js";
@@ -94,8 +95,8 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
       if (!input.relayClaimId) {
         throw badRequest("OAuth callback is missing a relay claim identifier", { code: "oauth_relay_claim_missing" });
       }
-      const cloudConnector = currentCloudConnector?.() ?? null;
-      if (!cloudConnector?.claimMcpOAuthRelayCallback) {
+      const relayClient = currentCloudConnector?.()?.mcpOAuthRelay ?? null;
+      if (!relayClient) {
         throw unprocessable(
           "Paperclip Cloud OAuth callback relay is not available on this instance yet",
           { code: "paperclip_cloud_connector_unavailable" },
@@ -105,7 +106,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
       if (!relaySubject) {
         throw forbidden("OAuth relay callback requires an authenticated subject");
       }
-      const sealed = await cloudConnector.claimMcpOAuthRelayCallback({
+      const sealed = await relayClient.claim({
         subject: relaySubject,
         companyId: validatedState.companyId,
         claimId: input.relayClaimId,

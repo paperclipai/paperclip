@@ -958,8 +958,8 @@ function connectorEnrollmentPrincipal(req: Request): string {
     if (options.paperclipCloudConnector === undefined) {
       return paperclipCloudMcpOAuthRelayFromEnv();
     }
-    return options.paperclipCloudConnector?.getMcpOAuthRelay
-      ? options.paperclipCloudConnector.getMcpOAuthRelay()
+    return options.paperclipCloudConnector?.mcpOAuthRelay
+      ? options.paperclipCloudConnector.mcpOAuthRelay.getConfig()
       : Promise.resolve(null);
   }
 

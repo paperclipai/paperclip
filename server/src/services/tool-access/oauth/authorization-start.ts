@@ -6,7 +6,7 @@ import type { ActorInfo } from "../types.js";
 import { createOAuthEndpointPolicy } from "./endpoint-policy.js";
 import { createOAuthDiscovery } from "./discovery.js";
 import { asRecord, isSmokeLabOAuthFixture, oauthConfig, normalizeOauthScopes, originOf } from "./metadata.js";
-import { encodeRelayedOAuthCodeVerifier } from "./state.js";
+import { encodeRelayedOAuthCodeVerifier } from "./relay-state.js";
 import { connectionMethodForConnection } from "../connection-methods.js";
 import { GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE, googleWorkspaceDraftRequestedScopes, googleWorkspaceSelectedScopes, type GoogleWorkspaceServiceSelection, isGoogleWorkspaceScopeGrant } from "@paperclipai/shared";
 import { paperclipGoogleSignInAvailable } from "../../google-sign-in-availability.js";
@@ -16,7 +16,7 @@ import { companies, agents, connectionGrants, issueThreadInteractions, toolConne
 import type { ConnectionGrantKind, ToolOAuthStartResult } from "@paperclipai/shared";
 import { getConnectableAppDefinition } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, tooManyRequests, unprocessable } from "../../../errors.js";
-import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, paperclipCloudConnectorConsentAllowed, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, paperclipCloudConnectorConsentAllowed, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "../../paperclip-cloud-connector.js";
 import { deriveVercelConnectSubject, vercelConnectCallbackUrl, VercelConnectClientError, type VercelConnectClient } from "../../vercel-connect.js";
 
 import type { ConnectionSetupPolicy } from "../connections/setup-policy.js";
@@ -33,6 +33,7 @@ type Dependencies = {
   setupPolicy: ConnectionSetupPolicy;
   fixedPersonalIdentityForReconnect: ReturnType<typeof createPersonalConnectionIdentity>;
   currentCloudConnector: () => PaperclipCloudConnector | null;
+  currentMcpOAuthRelay?: () => Promise<PaperclipCloudMcpOAuthRelayConfig | null>;
   vercelConnect: VercelConnectClient | null;
   ensureOAuthClient: ReturnType<typeof createOAuthClientRegistration>;
   oauthEndpointsForConnection: ReturnType<typeof createOAuthDiscovery>["oauthEndpointsForConnection"];
@@ -57,7 +58,7 @@ function cloudConnectorStartHttpError(error: unknown, provider: string, provider
 }
 
 export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies) {
-  const { now, getConnectionRow, setupPolicy, fixedPersonalIdentityForReconnect, currentCloudConnector, vercelConnect, ensureOAuthClient, oauthEndpointsForConnection, assertOAuthEndpointUrl } = dependencies;
+  const { now, getConnectionRow, setupPolicy, fixedPersonalIdentityForReconnect, currentCloudConnector, currentMcpOAuthRelay, vercelConnect, ensureOAuthClient, oauthEndpointsForConnection, assertOAuthEndpointUrl } = dependencies;
   const { assertConnectorConnectionSetupEnabled, assertExperimentalConnectorSetupEnabled } = setupPolicy;
   async function retainedSubjectAgentId(connection: typeof toolConnections.$inferSelect): Promise<string | undefined> {
     if (connection.credentialPolicy !== "per_agent") return undefined;
@@ -507,17 +508,39 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
       };
     }
     const storedOAuth = oauthConfig(connection);
-    const manualBoundToDirect =
+    const manualClient =
       storedOAuth.clientRegistrationSource === "manual" &&
-      connection.ownership !== "dcr" &&
-      typeof storedOAuth.clientRedirectUri === "string" &&
-      storedOAuth.clientRedirectUri === input.redirectUri;
-    const relayConnector = !galleryEntry && !isSmokeLabOAuthFixture(connection) && !manualBoundToDirect
-      ? currentCloudConnector()
-      : null;
-    const mcpOAuthRelay = relayConnector?.getMcpOAuthRelay && relayConnector.startMcpOAuthRelaySession
-      ? await relayConnector.getMcpOAuthRelay()
-      : null;
+      connection.ownership !== "dcr";
+    // Preserve manual clients bound to the direct tenant callback as well as
+    // legacy manual clients whose clientRedirectUri was never recorded; only
+    // route a manual client through the relay when explicitly bound to it.
+    const manualEligibleForRelay =
+      !manualClient ||
+      (typeof storedOAuth.clientRedirectUri === "string" &&
+        storedOAuth.clientRedirectUri !== input.redirectUri);
+    let advertisedRelay: PaperclipCloudMcpOAuthRelayConfig | null = null;
+    if (!galleryEntry && !isSmokeLabOAuthFixture(connection) && manualEligibleForRelay) {
+      try {
+        advertisedRelay = currentMcpOAuthRelay
+          ? await currentMcpOAuthRelay()
+          : ((await currentCloudConnector()?.mcpOAuthRelay?.getConfig()) ?? null);
+      } catch (error) {
+        if (!(error instanceof PaperclipCloudConnectorError)) throw error;
+        advertisedRelay = null;
+      }
+    }
+    const relayClient =
+      advertisedRelay && (!manualClient || storedOAuth.clientRedirectUri === advertisedRelay.callbackUrl)
+        ? (() => {
+            try {
+              return currentCloudConnector()?.mcpOAuthRelay ?? null;
+            } catch (error) {
+              if (error instanceof PaperclipCloudConnectorError) return null;
+              throw error;
+            }
+          })()
+        : null;
+    const mcpOAuthRelay = relayClient ? advertisedRelay : null;
     const effectiveRedirectUri = mcpOAuthRelay?.callbackUrl ?? input.redirectUri;
     const endpoints = await oauthEndpointsForConnection(
       connection,
@@ -573,11 +596,11 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
     let providerState = state;
     let providerRedirectUri = effectiveRedirectUri;
     let storedCodeVerifier = codeVerifier;
-    if (mcpOAuthRelay && relayConnector?.startMcpOAuthRelaySession) {
+    if (mcpOAuthRelay && relayClient) {
       const relaySubject = authorizationSubjectUserId ?? binding.actorId;
       let relaySession;
       try {
-        relaySession = await relayConnector.startMcpOAuthRelaySession({
+        relaySession = await relayClient.startSession({
           subject: relaySubject,
           companyId,
           returnUri: input.redirectUri,

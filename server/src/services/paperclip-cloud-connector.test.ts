@@ -1219,14 +1219,16 @@ describe("Paperclip Cloud MCP OAuth callback relay", () => {
     });
 
     const connector = createPaperclipCloudConnector({ config: keys.config, request });
-    const relay = await connector.getMcpOAuthRelay();
+    const relay = await connector.mcpOAuthRelay.getConfig();
     expect(relay).toEqual({
       version: 1,
       callbackUrl: expectedCallback,
       clientMetadataUrl: expectedMetadata,
     });
+    // Repeated relay config reads within TTL reuse the cached broker status.
+    await expect(connector.mcpOAuthRelay.getConfig()).resolves.toEqual(relay);
 
-    const session = await connector.startMcpOAuthRelaySession({
+    const session = await connector.mcpOAuthRelay.startSession({
       subject,
       companyId,
       returnUri: "https://tenant.paperclip.example/api/tools/oauth/callback",
@@ -1238,7 +1240,7 @@ describe("Paperclip Cloud MCP OAuth callback relay", () => {
       expiresAt: "2099-01-01T00:10:00.000Z",
     });
 
-    const claimed = await connector.claimMcpOAuthRelayCallback({
+    const claimed = await connector.mcpOAuthRelay.claim({
       subject,
       companyId,
       claimId: "relay-claim-1",
@@ -1326,10 +1328,10 @@ describe("Paperclip Cloud MCP OAuth callback relay", () => {
     });
 
     const connector = createPaperclipCloudConnector({ config: keys.config, request });
-    await expect(connector.getMcpOAuthRelay()).resolves.toBeNull();
+    await expect(connector.mcpOAuthRelay.getConfig()).resolves.toBeNull();
 
     mode = "bad_session_url";
-    await expect(connector.startMcpOAuthRelaySession({
+    await expect(connector.mcpOAuthRelay.startSession({
       subject,
       companyId,
       returnUri: "https://tenant.paperclip.example/api/tools/oauth/callback",
@@ -1337,11 +1339,31 @@ describe("Paperclip Cloud MCP OAuth callback relay", () => {
     })).rejects.toMatchObject({ code: "CONNECTOR_BAD_RESPONSE" });
 
     mode = "bad_claim_redirect";
-    await expect(connector.claimMcpOAuthRelayCallback({
+    await expect(connector.mcpOAuthRelay.claim({
       subject,
       companyId,
       claimId: "relay-claim-bad",
       redemptionId: "local-state-123456",
     })).rejects.toMatchObject({ code: "CONNECTOR_BAD_RESPONSE" });
+  });
+
+  it("caches transient broker failures on mcpOAuthRelay.getConfig() instead of re-querying on every sign-in", async () => {
+    invalidatePaperclipCloudConnectorCapabilities();
+    const keys = config();
+    let currentTime = Date.UTC(2026, 11, 10, 12, 0, 0);
+    const request = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ error: "RATE_LIMITED" }), { status: 429 }));
+    const connector = createPaperclipCloudConnector({
+      config: keys.config,
+      request,
+      now: () => currentTime,
+    });
+    await expect(connector.mcpOAuthRelay.getConfig()).resolves.toBeNull();
+    await expect(connector.mcpOAuthRelay.getConfig()).resolves.toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
+
+    // After the short unconfirmed hold expires, the next read asks again.
+    currentTime += 6_000;
+    await expect(connector.mcpOAuthRelay.getConfig()).resolves.toBeNull();
+    expect(request).toHaveBeenCalledTimes(2);
   });
 });

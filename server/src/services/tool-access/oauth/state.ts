@@ -8,56 +8,6 @@ import { badRequest, forbidden } from "../../../errors.js";
 
 import { actorBinding } from "../actor.js";
 
-const RELAY_CODE_VERIFIER_PREFIX = "paperclip-cloud-oauth-relay:";
-const NON_DIRECT_CODE_VERIFIERS = new Set(["vercel-connect", "paperclip-cloud-connector"]);
-
-export type DecodedOAuthStateCodeVerifier =
-  | { mode: "direct"; codeVerifier: string }
-  | { mode: "cloud_relay"; codeVerifier: string; redirectUri: string }
-  | { mode: "non_direct" };
-
-export function encodeRelayedOAuthCodeVerifier(input: {
-  codeVerifier: string;
-  redirectUri: string;
-}): string {
-  return `${RELAY_CODE_VERIFIER_PREFIX}${JSON.stringify({
-    v: 1,
-    codeVerifier: input.codeVerifier,
-    redirectUri: input.redirectUri,
-  })}`;
-}
-
-export function decodeOAuthStateCodeVerifier(raw: string): DecodedOAuthStateCodeVerifier {
-  if (NON_DIRECT_CODE_VERIFIERS.has(raw)) {
-    return { mode: "non_direct" };
-  }
-  if (!raw.startsWith(RELAY_CODE_VERIFIER_PREFIX)) {
-    return { mode: "direct", codeVerifier: raw };
-  }
-  try {
-    const parsed = JSON.parse(raw.slice(RELAY_CODE_VERIFIER_PREFIX.length)) as unknown;
-    if (
-      parsed
-      && typeof parsed === "object"
-      && !Array.isArray(parsed)
-      && (parsed as Record<string, unknown>).v === 1
-      && typeof (parsed as Record<string, unknown>).codeVerifier === "string"
-      && ((parsed as Record<string, unknown>).codeVerifier as string).length > 0
-      && typeof (parsed as Record<string, unknown>).redirectUri === "string"
-      && ((parsed as Record<string, unknown>).redirectUri as string).length > 0
-    ) {
-      return {
-        mode: "cloud_relay",
-        codeVerifier: (parsed as Record<string, unknown>).codeVerifier as string,
-        redirectUri: (parsed as Record<string, unknown>).redirectUri as string,
-      };
-    }
-  } catch {
-    // Fall through to non_direct so corrupt relay markers fail closed.
-  }
-  return { mode: "non_direct" };
-}
-
 function oauthActorType(value: string | null): ActorInfo["actorType"] | null {
   return value === "agent" ||
     value === "user" ||

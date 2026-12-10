@@ -401,7 +401,7 @@ function createRouteApp(
     deploymentExposure?: "public" | "private";
     remoteHttpEndpointLookup?: NonNullable<Parameters<typeof toolAccessService>[1]>["remoteHttpEndpointLookup"];
     remoteHttpRequest?: NonNullable<Parameters<typeof toolAccessService>[1]>["remoteHttpRequest"];
-    paperclipCloudConnector?: Parameters<typeof toolAccessRoutes>[1] extends { paperclipCloudConnector?: infer T } ? T : never;
+    paperclipCloudConnector?: NonNullable<Parameters<typeof toolAccessRoutes>[1]>["paperclipCloudConnector"];
   },
   requestLogger?: express.RequestHandler,
 ) {
@@ -4123,13 +4123,15 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
       });
       const connector = {
         getCapabilities: vi.fn(async () => []),
-        getMcpOAuthRelay: vi.fn(async () => ({
-          version: 1 as const,
-          callbackUrl: RELAY_CALLBACK_URL,
-          clientMetadataUrl: RELAY_METADATA_URL,
-        })),
-        startMcpOAuthRelaySession,
-        claimMcpOAuthRelayCallback,
+        mcpOAuthRelay: {
+          getConfig: vi.fn(async () => ({
+            version: 1 as const,
+            callbackUrl: RELAY_CALLBACK_URL,
+            clientMetadataUrl: RELAY_METADATA_URL,
+          })),
+          startSession: startMcpOAuthRelaySession,
+          claim: claimMcpOAuthRelayCallback,
+        },
       } as unknown as NonNullable<Parameters<typeof toolAccessRoutes>[1]>["paperclipCloudConnector"];
       return { connector, sessions, startMcpOAuthRelaySession, claimMcpOAuthRelayCallback };
     }
@@ -4318,6 +4320,97 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
         .expect(200);
       expect(new URL(reconnected.body.authorizationUrl as string).searchParams.get("redirect_uri")).toBe(REDIRECT_URI);
       expect(relay.startMcpOAuthRelaySession).not.toHaveBeenCalled();
+
+      // Legacy manual clients whose clientRedirectUri was never recorded also stay on REDIRECT_URI.
+      const [existingRow] = await db
+        .select()
+        .from(toolConnections)
+        .where(eq(toolConnections.id, initial.body.connectionId as string));
+      const legacyOAuth = { ...((existingRow!.config as Record<string, unknown>).oauth as Record<string, unknown>) };
+      delete legacyOAuth.clientRedirectUri;
+      const legacyConfig = { ...(existingRow!.config as Record<string, unknown>), oauth: legacyOAuth };
+      await db
+        .update(toolConnections)
+        .set({ config: legacyConfig, transportConfig: legacyConfig })
+        .where(eq(toolConnections.id, initial.body.connectionId as string));
+
+      const legacyStarted = await request(relayApp)
+        .post(`/api/tools/oauth/${initial.body.connectionId}/start`)
+        .send({})
+        .expect(200);
+      expect(new URL(legacyStarted.body.authorizationUrl as string).searchParams.get("redirect_uri")).toBe(REDIRECT_URI);
+      expect(relay.startMcpOAuthRelaySession).not.toHaveBeenCalled();
+
+      // A brand-new manual client submitted while relay is active binds to and uses RELAY_CALLBACK_URL.
+      const newManual = await request(relayApp)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({
+          link: MCP_URL,
+          name: "Relay Manual MCP",
+          authMode: "oauth",
+          oauthClient: { clientId: "manual-relay-client-456" },
+        })
+        .expect(201);
+      expect(new URL(newManual.body.auth.startUrl as string).searchParams.get("redirect_uri")).toBe(RELAY_CALLBACK_URL);
+      expect(relay.startMcpOAuthRelaySession).toHaveBeenCalledTimes(1);
+    });
+
+    it("handles broker-sealed provider denials, rejects redirect binding mismatches, and does not block direct sign-in on incomplete Cloud config", async () => {
+      const company = await createCompany(db);
+      vi.stubEnv("PAPERCLIP_PUBLIC_URL", PUBLIC_BASE_URL);
+      installMcpOAuthFixture({ auth: "oauth", dcr: true, cimd: false, issParameterSupported: true });
+
+      // 1. Sealed provider denial normalizes the error and rejects pending OAuth state.
+      const deniedRelay = createMockRelayConnector({
+        claimPayload: () => ({ error: "access_denied", iss: ISSUER }),
+      });
+      const deniedApp = createRouteApp(db, { paperclipCloudConnector: deniedRelay.connector });
+      const deniedStart = await request(deniedApp)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({ link: MCP_URL, name: "Denied Server" })
+        .expect(201);
+      const deniedBrokerState = new URL(deniedStart.body.auth.startUrl as string).searchParams.get("state")!;
+      const deniedLocalState = deniedRelay.sessions.get(deniedBrokerState)!.returnState;
+      const deniedCallback = await request(deniedApp)
+        .get("/api/tools/oauth/callback")
+        .query({ state: deniedLocalState, relay_claim_id: "relay-claim-denied" })
+        .expect(400);
+      expect(deniedCallback.body).toMatchObject({
+        details: { code: "oauth_authorization_denied", providerError: "access_denied" },
+      });
+
+      // 2. Sealed redirectUri mismatch fails closed without consuming tokens or calling /token.
+      const mismatchRelay = createMockRelayConnector({
+        claimPayload: () => ({
+          code: "relayed-auth-code",
+          iss: ISSUER,
+          redirectUri: "https://other.paperclip.example/v1/connector/oauth/mcp/callback",
+        }),
+      });
+      const mismatchApp = createRouteApp(db, { paperclipCloudConnector: mismatchRelay.connector });
+      const mismatchStart = await request(mismatchApp)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({ link: MCP_URL, name: "Mismatch Server" })
+        .expect(201);
+      const mismatchBrokerState = new URL(mismatchStart.body.auth.startUrl as string).searchParams.get("state")!;
+      const mismatchLocalState = mismatchRelay.sessions.get(mismatchBrokerState)!.returnState;
+      const mismatchCallback = await request(mismatchApp)
+        .get("/api/tools/oauth/callback")
+        .query({ state: mismatchLocalState, relay_claim_id: "relay-claim-mismatch" })
+        .expect(400);
+      expect(mismatchCallback.body).toMatchObject({
+        details: { code: "oauth_relay_binding_mismatch" },
+      });
+
+      // 3. Incomplete Cloud connector env settings must not block direct custom MCP sign-in.
+      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_BASE_URL", "https://my.paperclip.example");
+      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID", "inst-incomplete");
+      const envApp = createRouteApp(db);
+      const directConnected = await request(envApp)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({ link: MCP_URL, name: "Direct Despite Partial Cloud Config" })
+        .expect(201);
+      expect(new URL(directConnected.body.auth.startUrl as string).searchParams.get("redirect_uri")).toBe(REDIRECT_URI);
     });
   });
 });
