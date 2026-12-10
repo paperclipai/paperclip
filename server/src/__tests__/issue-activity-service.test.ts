@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { agents, companies, createDb, issues } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -125,9 +126,8 @@ describeEmbeddedPostgres("issue activity service", () => {
     const activity = await issueActivityService(db).last14Days(companyId, {
       readCondition: READ_ALL,
       // A boundary with no ids/root matches nothing — the same "contained to
-      // nothing" shape `archiveMember`'s callers produce (a boundary that
-      // has no open scope yields `false`).
-      lowTrustBoundary: { companyId },
+      // nothing" shape a low-trust policy with no open scope produces.
+      lowTrustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId },
     });
     expect(activity).toEqual([]);
   });
