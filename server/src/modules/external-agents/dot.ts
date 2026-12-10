@@ -313,7 +313,6 @@ function createBroker(db: Db) {
     async read(principal: McpPrincipal, assignmentId: string) {
       const { binding, assignment } = await authorizeAssignment(principal, assignmentId);
       return { assignmentId, revision: assignment.revision, status: assignment.status,
-        // Runner bounds long instructions in the saved projection. Keep the completion steps readable for existing assignments too.
         ...(binding.providerKind === "openai_dot" ? { completionInstructions: DOT_COMPLETION_INSTRUCTIONS } : {}),
         leaseInstructions: "Renew before expiry using the renewal tool for this provider (paperclip_grok_renew or paperclip_dot_renew) and a stable requestId. Renewal is bounded to 24 hours from admission and cannot revive an expired or fenced run.",
         expiresAt: assignment.expiresAt, ...assignment.projection,
