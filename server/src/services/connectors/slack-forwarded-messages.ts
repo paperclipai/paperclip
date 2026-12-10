@@ -826,3 +826,10 @@ export function formatSlackForwardedMessage(
 
   return lines.join("\n");
 }
+
+export function formatSlackForwardedOmissionNotice(
+  omittedCount: number,
+): string | null {
+  if (!Number.isInteger(omittedCount) || omittedCount <= 0) return null;
+  return `[${omittedCount} more forwarded ${omittedCount === 1 ? "message" : "messages"} omitted]`;
+}

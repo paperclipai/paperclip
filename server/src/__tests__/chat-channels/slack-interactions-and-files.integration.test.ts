@@ -4930,37 +4930,14 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
 
   it("ingests forwarded Slack message context and attached files and exposes them to Slack read tools", async () => {
     const { executeSlackTool } = await import("../../services/connectors/slack.js");
+    const { slackPublicationAllowed } = await import("../../services/connectors/slack-access.js");
     const { PaperclipSlackAdapter } = await import("../../services/chat-channels/slack/adapter.js");
+    const { fakeSlackFetch } = await import("./providers.js");
     const { ConsoleLogger } = await import("chat");
     await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
 
-    const fixture = await seedCompany();
-    const storage = createStorageService();
-    const { callbacks, endpoint, service } = await configuredSlackEndpoint(fixture, {
-      allowUnlinkedPeople: false,
-      storage: storage.storage,
-    });
-    const [principal] = await db
-      .insert(chatExternalPrincipals)
-      .values({
-        companyId: fixture.companyId,
-        provider: "slack",
-        providerAccountId: "T-PAPERCLIP",
-        externalId: "UFORWARDER",
-        displayName: "operator",
-        handle: "operator",
-        isBot: false,
-      })
-      .returning();
-    await db.insert(chatIdentityLinks).values({
-      companyId: fixture.companyId,
-      endpointId: endpoint.id,
-      principalId: principal.id,
-      paperclipUserId: "owner-user",
-      status: "linked",
-      confirmedAt: new Date(),
-    });
-
+    const reportText = "Backup failure report #5: snapshot write timeout";
+    const privateReportText = "Private incident diagnostics from G0SUPPORT1";
     const forwardedSlackEvent = {
       type: "app_mention",
       channel: "CUSERBUGS",
@@ -4998,16 +4975,74 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       ],
     };
 
-    const reportText = "Backup failure report #5: snapshot write timeout";
-    class TestSlackAdapter extends PaperclipSlackAdapter {
-      constructor(adapterConfig: ConstructorParameters<typeof PaperclipSlackAdapter>[0]) {
-        super(adapterConfig);
-        const client = this._client as unknown as {
-          files: { info: ReturnType<typeof vi.fn> };
-          conversations: { info: ReturnType<typeof vi.fn>; members: ReturnType<typeof vi.fn> };
-          users: { info: ReturnType<typeof vi.fn> };
-        };
-        client.files.info = vi.fn(async () => ({
+    const baseSlackFetch = fakeSlackFetch();
+    const slackApiFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "https://files.slack.com/files-pri/T-PAPERCLIP-F0REPORT5/download/backup-report.txt") {
+        return new Response(reportText, {
+          status: 200,
+          headers: { "content-type": "text/plain" },
+        });
+      }
+      if (url === "https://files.slack.com/files-pri/T-PAPERCLIP-F0PRIVDM/download/private-report.txt") {
+        return new Response(privateReportText, {
+          status: 200,
+          headers: { "content-type": "text/plain" },
+        });
+      }
+      const method = url.split("/").at(-1);
+      const args = Object.fromEntries(new URLSearchParams(String(init?.body ?? "")));
+      if (method === "users.info") {
+        return Response.json({ ok: true, user: { id: args.user ?? "UFORWARDER", team_id: "T-PAPERCLIP" } });
+      }
+      if (method === "conversations.info") {
+        return Response.json({
+          ok: true,
+          channel: {
+            id: args.channel,
+            is_member: true,
+            is_private: args.channel === "G0SUPPORT1",
+            is_im: args.channel === "D0DM1",
+            ...(args.channel === "D0DM1" ? { user: "UFORWARDER" } : {}),
+          },
+        });
+      }
+      if (method === "conversations.members") {
+        return Response.json({
+          ok: true,
+          members: ["UFORWARDER"],
+          response_metadata: { next_cursor: "" },
+        });
+      }
+      if (method === "conversations.history") {
+        return Response.json({
+          ok: true,
+          messages: [forwardedSlackEvent],
+          has_more: false,
+        });
+      }
+      if (method === "files.info") {
+        if (args.file === "F0OUTAGE") {
+          return new Response("upstream unavailable", { status: 503 });
+        }
+        if (args.file === "F0PRIVDM" || args.file === "F0PRIVPUB") {
+          return Response.json({
+            ok: true,
+            file: {
+              id: args.file,
+              name: "private-report.txt",
+              title: "private-report.txt",
+              mimetype: "text/plain",
+              size: Buffer.byteLength(privateReportText, "utf8"),
+              url_private_download:
+                "https://files.slack.com/files-pri/T-PAPERCLIP-F0PRIVDM/download/private-report.txt",
+              shares: {
+                private: { G0SUPPORT1: [{ ts: "1796875000.123456" }] },
+              },
+            },
+          });
+        }
+        return Response.json({
           ok: true,
           file: {
             id: "F0REPORT5",
@@ -5015,29 +5050,47 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
             title: "backup-report.txt",
             mimetype: "text/plain",
             size: Buffer.byteLength(reportText, "utf8"),
-            url_private:
-              "https://files.slack.com/files-pri/T-PAPERCLIP-F0REPORT5/backup-report.txt",
+            permalink: "https://example.slack.com/files/U0REPORTER1/F0REPORT5/backup-report.txt",
             url_private_download:
               "https://files.slack.com/files-pri/T-PAPERCLIP-F0REPORT5/download/backup-report.txt",
             shares: {
               public: { CUSERBUGS: [{ ts: "1796875712.324919" }] },
             },
           },
-        }));
-        client.conversations.info = vi.fn(async (args: Record<string, unknown>) => ({
-          ok: true,
-          channel: { id: args.channel, is_member: true, is_private: false },
-        }));
-        client.conversations.members = vi.fn(async () => ({
-          ok: true,
-          members: ["UFORWARDER"],
-          response_metadata: {},
-        }));
-        client.users.info = vi.fn(async (args: Record<string, unknown>) => ({
-          ok: true,
-          user: { id: args.user, team_id: "T-PAPERCLIP" },
-        }));
+        });
       }
+      return baseSlackFetch(input, init);
+    });
+
+    const fixture = await seedCompany();
+    const storage = createStorageService();
+    const { callbacks, endpoint, service } = await configuredSlackEndpoint(fixture, {
+      allowUnlinkedPeople: false,
+      storage: storage.storage,
+      fetch: slackApiFetch as typeof fetch,
+    });
+    const [principal] = await db
+      .insert(chatExternalPrincipals)
+      .values({
+        companyId: fixture.companyId,
+        provider: "slack",
+        providerAccountId: "T-PAPERCLIP",
+        externalId: "UFORWARDER",
+        displayName: "operator",
+        handle: "operator",
+        isBot: false,
+      })
+      .returning();
+    await db.insert(chatIdentityLinks).values({
+      companyId: fixture.companyId,
+      endpointId: endpoint.id,
+      principalId: principal.id,
+      paperclipUserId: "owner-user",
+      status: "linked",
+      confirmedAt: new Date(),
+    });
+
+    class TestSlackAdapter extends PaperclipSlackAdapter {
       parse(event: Record<string, unknown>, threadId: string) {
         this.chat = {
           getState: () => ({
@@ -5047,9 +5100,6 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
           }),
         } as never;
         return this.parseSlackMessage(event as never, threadId);
-      }
-      protected override async fetchSlackFile(): Promise<Buffer> {
-        return Buffer.from(reportText, "utf8");
       }
     }
     const slackAdapter = new TestSlackAdapter({
@@ -5111,6 +5161,178 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       },
     ]);
 
+    // Forwarding a private-channel file into a DM authorizes via the shared
+    // Slack access owner and records `slack_private_source` before storing it.
+    const dmForwardEvent = {
+      ...forwardedSlackEvent,
+      type: "message",
+      channel: "D0DM1",
+      channel_type: "im",
+      ts: "1796875750.000100",
+      text: "Please check this private report",
+      attachments: [
+        {
+          ...forwardedSlackEvent.attachments[0],
+          files: [
+            {
+              id: "F0PRIVDM",
+              name: "private-report.txt",
+              mimetype: "text/plain",
+            },
+          ],
+        },
+      ],
+    };
+    const parsedDmForward = await slackAdapter.parse(
+      dmForwardEvent,
+      "slack:D0DM1:1796875750.000100",
+    );
+    const dmThread = makeThread({
+      channelId: "D0DM1",
+      id: "slack:D0DM1:1796875750.000100",
+      isDM: true,
+      name: "operator-dm",
+    });
+    await deliverMessage({
+      callbacks,
+      endpointId: endpoint.id,
+      thread: dmThread.thread,
+      message: parsedDmForward,
+      trigger: "direct_message",
+    });
+    const dmConversation = (await readChatConversationsByEndpointId(endpoint.id)).find(
+      (entry) => entry.isDirectMessage,
+    );
+    expect(dmConversation).toBeDefined();
+    const dmAttachments = await db
+      .select({ originalFilename: assets.originalFilename })
+      .from(issueAttachments)
+      .innerJoin(assets, eq(assets.id, issueAttachments.assetId))
+      .where(eq(issueAttachments.issueId, dmConversation!.issueId));
+    expect(dmAttachments).toEqual([{ originalFilename: "private-report.txt" }]);
+    expect(
+      await slackPublicationAllowed(
+        db,
+        fixture.companyId,
+        endpoint.id,
+        dmConversation!.issueId,
+        "CUSERBUGS",
+        null,
+      ),
+    ).toBe(false);
+    expect(
+      await slackPublicationAllowed(
+        db,
+        fixture.companyId,
+        endpoint.id,
+        dmConversation!.issueId,
+        "D0DM1",
+        "UFORWARDER",
+      ),
+    ).toBe(true);
+
+    // Forwarding a private-channel file into a non-DM channel fails closed
+    // and records `download_unavailable` in the wakeup omission metadata.
+    const publicPrivateEvent = {
+      ...forwardedSlackEvent,
+      ts: "1796875760.000100",
+      attachments: [
+        {
+          ...forwardedSlackEvent.attachments[0],
+          files: [
+            {
+              id: "F0PRIVPUB",
+              name: "private-report.txt",
+              mimetype: "text/plain",
+            },
+          ],
+        },
+      ],
+    };
+    const parsedPublicPrivate = await slackAdapter.parse(
+      publicPrivateEvent,
+      "slack:CUSERBUGS:1796875760.000100",
+    );
+    parsedPublicPrivate.isMention = true;
+    await deliverMessage({
+      callbacks,
+      endpointId: endpoint.id,
+      thread: makeThread({
+        channelId: "slack:CUSERBUGS",
+        id: "slack:CUSERBUGS:1796875760.000100",
+        name: "user-bugs",
+      }).thread,
+      message: parsedPublicPrivate,
+      trigger: "mention",
+    });
+    const [publicPrivateDelivery] = await db
+      .select()
+      .from(chatDeliveries)
+      .where(
+        and(
+          eq(chatDeliveries.endpointId, endpoint.id),
+          eq(
+            chatDeliveries.providerEventId,
+            "slack:CUSERBUGS:1796875760.000100:1796875760.000100",
+          ),
+        ),
+      );
+    expect(publicPrivateDelivery?.state).toBe("processed");
+    const [publicPrivateWakeup] = await db
+      .select()
+      .from(chatActions)
+      .where(
+        and(
+          eq(chatActions.deliveryId, publicPrivateDelivery!.id),
+          eq(chatActions.kind, "inbound_wakeup"),
+        ),
+      );
+    expect(publicPrivateWakeup?.payload).toMatchObject({
+      attachmentOmissionReasons: { download_unavailable: 1 },
+    });
+
+    // A transient Slack 503 outage on files.info must NOT silently mark the
+    // delivery processed without the file; it surfaces so delivery can retry.
+    const outageEvent = {
+      ...forwardedSlackEvent,
+      ts: "1796875770.000100",
+      attachments: [
+        {
+          ...forwardedSlackEvent.attachments[0],
+          files: [{ id: "F0OUTAGE", name: "outage.txt", mimetype: "text/plain" }],
+        },
+      ],
+    };
+    const parsedOutage = await slackAdapter.parse(
+      outageEvent,
+      "slack:CUSERBUGS:1796875770.000100",
+    );
+    parsedOutage.isMention = true;
+    await deliverMessage({
+      callbacks,
+      endpointId: endpoint.id,
+      thread: makeThread({
+        channelId: "slack:CUSERBUGS",
+        id: "slack:CUSERBUGS:1796875770.000100",
+        name: "user-bugs",
+      }).thread,
+      message: parsedOutage,
+      trigger: "mention",
+    }).catch(() => undefined);
+    const [outageDelivery] = await db
+      .select()
+      .from(chatDeliveries)
+      .where(
+        and(
+          eq(chatDeliveries.endpointId, endpoint.id),
+          eq(
+            chatDeliveries.providerEventId,
+            "slack:CUSERBUGS:1796875770.000100:1796875770.000100",
+          ),
+        ),
+      );
+    expect(outageDelivery?.state).toBe("retry");
+
     const runId = randomUUID();
     await db.insert(heartbeatRuns).values({
       id: runId,
@@ -5135,53 +5357,6 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       runId,
       issueId: conversation.issueId,
     };
-
-    const slackApiFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url === "https://files.slack.com/files-pri/T-PAPERCLIP-F0REPORT5/download/backup-report.txt") {
-        return new Response(reportText, {
-          status: 200,
-          headers: { "content-type": "text/plain" },
-        });
-      }
-      const method = url.split("/").at(-1);
-      const args = Object.fromEntries(new URLSearchParams(String(init?.body ?? "")));
-      if (method === "users.info") {
-        return Response.json({ ok: true, user: { id: "UFORWARDER", team_id: "T-PAPERCLIP" } });
-      }
-      if (method === "conversations.info") {
-        return Response.json({
-          ok: true,
-          channel: { id: args.channel, is_member: true, is_private: false },
-        });
-      }
-      if (method === "conversations.history") {
-        return Response.json({
-          ok: true,
-          messages: [forwardedSlackEvent],
-          has_more: false,
-        });
-      }
-      if (method === "files.info") {
-        return Response.json({
-          ok: true,
-          file: {
-            id: "F0REPORT5",
-            name: "backup-report.txt",
-            title: "backup-report.txt",
-            mimetype: "text/plain",
-            size: Buffer.byteLength(reportText, "utf8"),
-            permalink: "https://example.slack.com/files/U0REPORTER1/F0REPORT5/backup-report.txt",
-            url_private_download:
-              "https://files.slack.com/files-pri/T-PAPERCLIP-F0REPORT5/download/backup-report.txt",
-            shares: {
-              public: { CUSERBUGS: [{ ts: "1796875712.324919" }] },
-            },
-          },
-        });
-      }
-      throw new Error(`Unexpected Slack request ${url}`);
-    });
 
     const history = await executeSlackTool(
       db,

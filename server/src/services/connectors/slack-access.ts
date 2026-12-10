@@ -148,7 +148,10 @@ export async function authorizeSlackWrite(
 /** Persist only source identity, never retrieved message text. Commit before returning private data. */
 export async function recordSlackReadBoundary(
   db: Db,
-  authority: SlackTaskAuthority,
+  authority: Pick<
+    SlackTaskAuthority,
+    "endpoint" | "issueId" | "conversation" | "principalId" | "slackUserId"
+  >,
   channel: SlackObject,
 ) {
   if (

@@ -53,18 +53,26 @@ describe("Slack forwarded message parsing", () => {
     logger: new ConsoleLogger("silent"),
   };
 
-  function makeAdapter(slackClientMocks?: {
-    filesInfo?: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
-    conversationsInfo?: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
-    conversationsMembers?: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
-    usersInfo?: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
-  }) {
+  function makeAdapter() {
     const state = {
       get: vi.fn(async () => null),
       getList: vi.fn(async () => []),
       appendToList: vi.fn(async () => undefined),
     };
     const chat = { getState: () => state } as unknown as ChatInstance;
+    const filesInfo = vi.fn(async () => {
+      throw new Error("files.info must not run during pre-admission parse");
+    });
+    const conversationsInfo = vi.fn(async () => {
+      throw new Error("conversations.info must not run during pre-admission parse");
+    });
+    const conversationsMembers = vi.fn(async () => {
+      throw new Error("conversations.members must not run during pre-admission parse");
+    });
+    const usersInfo = vi.fn(async (args: Record<string, unknown>) => ({
+      ok: true,
+      user: { id: args.user, name: "maya" },
+    }));
     class Candidate extends PaperclipSlackAdapter {
       constructor() {
         super(config);
@@ -73,60 +81,10 @@ describe("Slack forwarded message parsing", () => {
           conversations: { info: ReturnType<typeof vi.fn>; members: ReturnType<typeof vi.fn> };
           users: { info: ReturnType<typeof vi.fn> };
         };
-        client.files.info = vi.fn(
-          slackClientMocks?.filesInfo ??
-            (async (args: Record<string, unknown>) => ({
-              ok: true,
-              file: {
-                id: args.file,
-                name:
-                  args.file === "F0REPORT5"
-                    ? "backup-report.txt"
-                    : args.file === "F0NESTED2"
-                      ? "stacktrace.txt"
-                      : "backup-log.txt",
-                mimetype: "text/plain",
-                size: args.file === "F0REPORT5" ? 1024 : args.file === "F0NESTED2" ? 512 : 42,
-                url_private:
-                  args.file === "F0REPORT5"
-                    ? "https://files.slack.com/files-pri/T0TEST123-F0REPORT5/backup-report.txt"
-                    : args.file === "F0ONLYFILE"
-                      ? "https://files.slack.com/files-pri/T0TEST123-F0ONLYFILE/backup-log.txt"
-                      : undefined,
-                url_private_download:
-                  args.file === "F0NESTED2"
-                    ? "https://files.slack.com/files-pri/T0TEST123-F0NESTED2/download/stacktrace.txt"
-                    : undefined,
-                shares: {
-                  public: {
-                    C0BUGS123: [{ ts: "1796875712.324919" }],
-                  },
-                },
-              },
-            })),
-        );
-        client.conversations.info = vi.fn(
-          slackClientMocks?.conversationsInfo ??
-            (async (args: Record<string, unknown>) => ({
-              ok: true,
-              channel: {
-                id: args.channel,
-                is_member: true,
-                is_private: String(args.channel).startsWith("G"),
-              },
-            })),
-        );
-        client.conversations.members = vi.fn(
-          slackClientMocks?.conversationsMembers ??
-            (async () => ({ ok: true, members: ["U0OPERATOR"], response_metadata: {} })),
-        );
-        client.users.info = vi.fn(
-          slackClientMocks?.usersInfo ??
-            (async (args: Record<string, unknown>) => ({
-              ok: true,
-              user: { id: args.user, team_id: "T0TEST123" },
-            })),
-        );
+        client.files.info = filesInfo;
+        client.conversations.info = conversationsInfo;
+        client.conversations.members = conversationsMembers;
+        client.users.info = usersInfo;
       }
       parse(event: SlackEvent, threadId = "slack:C0BUGS123:1796875712.324919") {
         this.chat = chat;
@@ -137,15 +95,18 @@ describe("Slack forwarded message parsing", () => {
         return this.parseSlackMessageSync(event, threadId);
       }
     }
-    return new Candidate();
+    return Object.assign(new Candidate(), {
+      spies: { filesInfo, conversationsInfo, conversationsMembers, usersInfo },
+    });
   }
 
-  it("preserves forwarded message context, source metadata, and attached files from Slack share attachments", async () => {
+  it("preserves forwarded message context, source metadata, and deferred file descriptors without pre-admission API calls", async () => {
     const adapter = makeAdapter();
     const event = {
       type: "app_mention",
       channel: "C0BUGS123",
       team_id: "T0TEST123",
+      user: "U0OPERATOR",
       ts: "1796875712.324919",
       username: "operator",
       text: "<@U0BOT123> take a look",
@@ -185,27 +146,37 @@ describe("Slack forwarded message parsing", () => {
     expect(received.text).toContain("1796875000.123456");
     expect(received.text).toContain("Hi, this is top priority for us right now.");
     expect(received.text).toContain("backup-report.txt");
-    expect(received.attachments).toMatchObject([
+    expect(received.attachments).toEqual([
       {
         type: "file",
         name: "backup-report.txt",
         mimeType: "text/plain",
         size: 1024,
         fetchMetadata: {
-          url: "https://files.slack.com/files-pri/T0TEST123-F0REPORT5/backup-report.txt",
+          kind: "slack_forwarded_file",
+          fileId: "F0REPORT5",
+          channel: "C0BUGS123",
           teamId: "T0TEST123",
         },
-        fetchData: expect.any(Function),
       },
     ]);
+    expect(received.attachments[0]?.fetchData).toBeUndefined();
+    expect(received.attachments[0]?.url).toBeUndefined();
+    expect(adapter.spies.filesInfo).not.toHaveBeenCalled();
+    expect(adapter.spies.conversationsInfo).not.toHaveBeenCalled();
+    expect(adapter.spies.conversationsMembers).not.toHaveBeenCalled();
+    expect(adapter.spies.usersInfo).not.toHaveBeenCalledWith(
+      expect.objectContaining({ user: "U0OPERATOR" }),
+    );
     expect(received.raw).toBe(event);
 
     const syncReceived = adapter.parseSync(event);
     expect(syncReceived.text).toContain("Hi, this is top priority for us right now.");
-    expect(syncReceived.attachments).toEqual([]);
+    expect(syncReceived.attachments).toEqual(received.attachments);
+    expect(syncReceived.attachments[0]?.fetchData).toBeUndefined();
   });
 
-  it("extracts Block Kit message_blocks text and nested files with url_private_download fallback and deduplicates top-level files", async () => {
+  it("extracts Block Kit message_blocks text and deferred nested files and deduplicates top-level files", async () => {
     const adapter = makeAdapter();
     const sharedFile = {
       id: "F0DUP1",
@@ -254,6 +225,11 @@ describe("Slack forwarded message parsing", () => {
                     url_private_download:
                       "https://files.slack.com/files-pri/T0TEST123-F0NESTED2/download/stacktrace.txt",
                   },
+                  {
+                    name: "no-id.txt",
+                    mimetype: "text/plain",
+                    url_private: "https://files.slack.com/files-pri/T0TEST123-F0NOID/no-id.txt",
+                  },
                 ],
               },
             },
@@ -269,9 +245,18 @@ describe("Slack forwarded message parsing", () => {
     expect(received.text).toContain("stacktrace.txt");
     expect(received.attachments).toHaveLength(2);
     expect(received.attachments.map((a) => a.name)).toEqual(["shared.log", "stacktrace.txt"]);
-    expect(received.attachments[1]?.fetchMetadata?.url).toBe(
-      "https://files.slack.com/files-pri/T0TEST123-F0NESTED2/download/stacktrace.txt",
-    );
+    expect(received.attachments[1]).toEqual({
+      type: "file",
+      name: "stacktrace.txt",
+      mimeType: "text/plain",
+      size: 512,
+      fetchMetadata: {
+        kind: "slack_forwarded_file",
+        fileId: "F0NESTED2",
+        channel: "C0BUGS123",
+        teamId: "T0TEST123",
+      },
+    });
   });
 
   it("does not treat ordinary external link unfurls as forwarded Slack messages", async () => {
@@ -331,8 +316,19 @@ describe("Slack forwarded message parsing", () => {
     expect(fileOnly.text).toContain("FYI team");
     expect(fileOnly.text).toContain("reporter");
     expect(fileOnly.text).toContain("backup-log.txt");
-    expect(fileOnly.attachments).toMatchObject([
-      { name: "backup-log.txt", mimeType: "text/plain", fetchData: expect.any(Function) },
+    expect(fileOnly.attachments).toEqual([
+      {
+        type: "file",
+        name: "backup-log.txt",
+        mimeType: "text/plain",
+        size: 42,
+        fetchMetadata: {
+          kind: "slack_forwarded_file",
+          fileId: "F0ONLYFILE",
+          channel: "C0BUGS123",
+          teamId: "T0TEST123",
+        },
+      },
     ]);
 
     const quotedMentionEvent = {
@@ -434,121 +430,31 @@ describe("Slack forwarded message parsing", () => {
       })),
     });
     expect(twentyFive.forwardedMessages).toHaveLength(20);
+    expect(twentyFive.omittedForwardedMessages).toBe(5);
     expect(twentyFive.nonForwardedRawAttachments).toEqual([]);
   });
 
-  it("rejects non-Slack forwarded file URLs and private-channel forwarded files the sender cannot access", async () => {
-    const adapter = makeAdapter({
-      filesInfo: async (args) => {
-        if (args.file === "F0SECRET") {
-          return {
-            ok: true,
-            file: {
-              id: "F0SECRET",
-              name: "secret.txt",
-              mimetype: "text/plain",
-              size: 16,
-              url_private: "https://files.slack.com/files-pri/T0TEST123-F0SECRET/secret.txt",
-              shares: { private: { G0PRIVATE: [{ ts: "1796875000.123456" }] } },
-            },
-          };
-        }
-        if (args.file === "F0EVIL") {
-          return {
-            ok: true,
-            file: {
-              id: "F0EVIL",
-              name: "evil.txt",
-              mimetype: "text/plain",
-              size: 16,
-              url_private: "https://attacker.example.com/evil.txt",
-              shares: { public: { C0BUGS123: [{ ts: "1796875712.324919" }] } },
-            },
-          };
-        }
-        return { ok: false, error: "file_not_found" };
-      },
-      conversationsMembers: async () => ({
-        ok: true,
-        members: ["U0OTHER"],
-        response_metadata: {},
-      }),
-    });
-
+  it("renders a visible omission notice when more than 20 forwarded messages are present", async () => {
+    const adapter = makeAdapter();
     const event = {
-      type: "app_mention",
+      type: "message",
       channel: "C0BUGS123",
-      team_id: "T0TEST123",
-      user: "U0ATTACKER",
-      username: "attacker",
       ts: "1796875720.000100",
-      text: "<@U0BOT123> read these",
-      attachments: [
-        {
-          is_share: true,
-          author_name: "someone",
-          text: "Forwarded files",
-          files: [
-            {
-              id: "F0SECRET",
-              name: "secret.txt",
-              mimetype: "text/plain",
-              url_private: "https://files.slack.com/files-pri/T0TEST123-F0SECRET/secret.txt",
-            },
-            {
-              id: "F0EVIL",
-              name: "evil.txt",
-              mimetype: "text/plain",
-              url_private: "https://attacker.example.com/evil.txt",
-            },
-            {
-              name: "no-id.txt",
-              mimetype: "text/plain",
-              url_private: "https://files.slack.com/files-pri/T0TEST123-F0NOID/no-id.txt",
-            },
-          ],
-        },
-      ],
+      username: "operator",
+      text: "Check all of these",
+      attachments: Array.from({ length: 23 }, (_, i) => ({
+        is_share: true,
+        author_name: `user-${i}`,
+        text: `forwarded-${i}`,
+      })),
     } as unknown as SlackEvent;
 
     const received = await adapter.parse(event);
-    expect(received.attachments).toEqual([]);
+    expect(received.text).toContain("forwarded-19");
+    expect(received.text).not.toContain("forwarded-20");
+    expect(received.text).toContain("[3 more forwarded messages omitted]");
 
-    // In a DM where the sender IS a member of G0PRIVATE, the verified file is ingested.
-    const dmAdapter = makeAdapter({
-      filesInfo: async () => ({
-        ok: true,
-        file: {
-          id: "F0SECRET",
-          name: "secret.txt",
-          mimetype: "text/plain",
-          size: 16,
-          url_private: "https://files.slack.com/files-pri/T0TEST123-F0SECRET/secret.txt",
-          shares: { private: { G0PRIVATE: [{ ts: "1796875000.123456" }] } },
-        },
-      }),
-      conversationsMembers: async () => ({
-        ok: true,
-        members: ["U0MEMBER"],
-        response_metadata: {},
-      }),
-    });
-    const dmEvent = {
-      ...event,
-      type: "message",
-      channel: "D0DM123",
-      channel_type: "im",
-      user: "U0MEMBER",
-      text: "check this",
-    } as unknown as SlackEvent;
-    const dmReceived = await dmAdapter.parse(dmEvent, "slack:D0DM123:1796875720.000100");
-    expect(dmReceived.attachments).toMatchObject([
-      {
-        name: "secret.txt",
-        fetchMetadata: {
-          url: "https://files.slack.com/files-pri/T0TEST123-F0SECRET/secret.txt",
-        },
-      },
-    ]);
+    const syncReceived = adapter.parseSync(event);
+    expect(syncReceived.text).toContain("[3 more forwarded messages omitted]");
   });
 });

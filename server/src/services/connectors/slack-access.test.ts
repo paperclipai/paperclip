@@ -5,7 +5,11 @@ import {
   recordSlackReadBoundary,
   slackPublicationAllowed,
 } from "./slack-access.js";
-import { authorizeSlackDocument } from "./slack-document.js";
+import {
+  authorizeSlackDocument,
+  isSlackTransientLookupError,
+  verifySlackForwardedFileAccess,
+} from "./slack-document.js";
 import { slackClient } from "./slack-client.js";
 import type { SlackTaskAuthority } from "./slack-authority.js";
 import type { Db } from "@paperclipai/db";
@@ -259,7 +263,7 @@ describe("Slack contracts and transport", () => {
         },
       ],
     };
-    const api = vi.fn(async (method: string, args?: Record<string, unknown>) => {
+    const api = vi.fn(async (method: string, args?: Record<string, unknown>): Promise<Record<string, unknown>> => {
       if (method === "conversations.history") return { messages: [forwardedMessage] };
       if (method === "users.info") return { user: { id: "U1", team_id: "T1" } };
       if (method === "conversations.info") {
@@ -360,7 +364,7 @@ describe("Slack contracts and transport", () => {
         },
       ],
     };
-    const memberApi = vi.fn(async (method: string, args?: Record<string, unknown>) => {
+    const memberApi = vi.fn(async (method: string, args?: Record<string, unknown>): Promise<Record<string, unknown>> => {
       if (method === "conversations.history") return { messages: [privateMemberMessage] };
       if (method === "users.info") return { user: { id: "U1", team_id: "T1" } };
       if (method === "conversations.info") {
@@ -424,5 +428,67 @@ describe("Slack contracts and transport", () => {
         payload: { channelId: "G0SUPPORT1", requesterId: "U1", allowedDmChannel: "D0DM1" },
       },
     ]);
+  });
+
+  it("verifies forwarded files with destination short-circuit, closed denials, and retryable transient errors", async () => {
+    const destApi = vi.fn(async (method: string): Promise<Record<string, unknown>> => {
+      if (method === "files.info") {
+        return {
+          file: {
+            id: "F0DEST",
+            name: "dest.txt",
+            mimetype: "text/plain",
+            shares: { public: { C1: [{ ts: "1796875712.324919" }] } },
+          },
+        };
+      }
+      throw new Error(`Unexpected extra lookup: ${method}`);
+    });
+    const destFile = await verifySlackForwardedFileAccess(
+      fakeDb([]),
+      authority,
+      destApi,
+      { fileId: "F0DEST", destinationChannel: "C1" },
+    );
+    expect(destFile.id).toBe("F0DEST");
+    expect(destApi).toHaveBeenCalledTimes(1);
+
+    const deniedApi = vi.fn(async (): Promise<Record<string, unknown>> => {
+      throw unprocessable("Slack could not perform this operation: not_visible", {
+        code: "slack_not_visible",
+      });
+    });
+    await expect(
+      verifySlackForwardedFileAccess(fakeDb([]), authority, deniedApi, {
+        fileId: "F0HIDDEN",
+        destinationChannel: "C1",
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+
+    const outageError = unprocessable("Slack request failed", {
+      code: "slack_http_error",
+      status: 503,
+    });
+    const rateLimitError = tooManyRequests("Slack rate limit reached", {
+      code: "slack_rate_limited",
+    });
+    const outageApi = vi.fn(async (): Promise<Record<string, unknown>> => {
+      throw outageError;
+    });
+    await expect(
+      verifySlackForwardedFileAccess(fakeDb([]), authority, outageApi, {
+        fileId: "F0OUTAGE",
+        destinationChannel: "C1",
+      }),
+    ).rejects.toBe(outageError);
+    expect(isSlackTransientLookupError(outageError)).toBe(true);
+    expect(isSlackTransientLookupError(rateLimitError)).toBe(true);
+    expect(
+      isSlackTransientLookupError(
+        unprocessable("Slack could not perform this operation: not_visible", {
+          code: "slack_not_visible",
+        }),
+      ),
+    ).toBe(false);
   });
 });

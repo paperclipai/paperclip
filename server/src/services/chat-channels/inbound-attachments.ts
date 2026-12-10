@@ -28,6 +28,7 @@ import {
   chatActions,
   chatConversations,
   chatDeliveries,
+  chatExternalPrincipals,
   issueComments,
   issueAttachments,
 } from "@paperclipai/db";
@@ -46,11 +47,13 @@ import {
 } from "../chat-telegram-media-intake.js";
 
 import {
+  HttpError,
   forbidden,
 } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 
 import type { StorageService } from "../../storage/types.js";
+import type { createChatCredentials } from "./credentials.js";
 
 import { issueService } from "../issues.js";
 
@@ -61,6 +64,12 @@ import {
   GitHubAttachmentUnavailableError,
   prepareGitHubPublicAttachment,
 } from "../chat-github-attachments.js";
+import { slackClient, type SlackObject } from "../connectors/slack-client.js";
+import {
+  isSlackForwardedAttachment,
+  isSlackTransientLookupError,
+  prepareSlackForwardedAttachment,
+} from "../connectors/slack-document.js";
 
 import type {
   Attachment,
@@ -76,10 +85,12 @@ type InboundAttachmentsOptions = {
   issuesSvc: Pick<ReturnType<typeof issueService>, "createAttachment">;
   isExternalActionAuthorizationChange: (error: unknown) => boolean;
   redactError: (error: unknown) => string;
+  resolveCredentials: ReturnType<typeof createChatCredentials>["resolveCredentials"];
+  fetchImpl: typeof fetch;
 };
 
 export function createInboundAttachments(db: Db, options: InboundAttachmentsOptions) {
-  const { authorizeInboundWakeup, lifecycleRuntimeFence, sanitizeFilename, issuesSvc, isExternalActionAuthorizationChange, redactError } = options;
+  const { authorizeInboundWakeup, lifecycleRuntimeFence, sanitizeFilename, issuesSvc, isExternalActionAuthorizationChange, redactError, resolveCredentials, fetchImpl } = options;
 
 
   async function ingestAttachments(input: {
@@ -166,7 +177,14 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
     }
     const storedIds: string[] = [];
     const withCurrentAttachmentAuthorization = async <T>(
-      work: (tx: DbTransaction) => Promise<T>,
+      work: (
+        tx: DbTransaction,
+        current: {
+          delivery: DeliveryRow;
+          conversation: typeof chatConversations.$inferSelect;
+          action: typeof chatActions.$inferSelect;
+        },
+      ) => Promise<T>,
       enforceUnchangedSource = false,
       telegramMedia?: Attachment,
     ): Promise<T> => {
@@ -359,7 +377,11 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
                   },
                 );
             }
-            return await work(tx);
+            return await work(tx, {
+              delivery: current.delivery,
+              conversation: current.conversation,
+              action: lockedAction,
+            });
           });
         } catch (error) {
           if (!isExternalChatWaitAuthorizationContention(error) || attempt >= 4)
@@ -384,6 +406,91 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
       input.endpoint.provider === "microsoft-teams"
         ? AbortSignal.timeout(10_000)
         : undefined;
+    let slackBatchClient: {
+      botToken: string;
+      api: ReturnType<typeof slackClient>;
+    } | null = null;
+    const resolveSlackForwardedContext = async () => {
+      const admitted = await withCurrentAttachmentAuthorization(
+        async (tx, current) => {
+          if (!current.action.principalId || !input.endpoint.providerAccountId) {
+            throw forbidden("Slack sender is unavailable for forwarded file access");
+          }
+          const [principal] = await tx
+            .select({
+              id: chatExternalPrincipals.id,
+              externalId: chatExternalPrincipals.externalId,
+            })
+            .from(chatExternalPrincipals)
+            .where(
+              and(
+                eq(chatExternalPrincipals.companyId, input.endpoint.companyId),
+                eq(chatExternalPrincipals.id, current.action.principalId),
+                eq(chatExternalPrincipals.provider, "slack"),
+                eq(
+                  chatExternalPrincipals.providerAccountId,
+                  input.endpoint.providerAccountId,
+                ),
+                eq(chatExternalPrincipals.isBot, false),
+              ),
+            )
+            .limit(1);
+          if (!principal) {
+            throw forbidden("Slack sender is no longer available");
+          }
+          return {
+            conversation: current.conversation,
+            principalId: principal.id,
+            slackUserId: principal.externalId,
+          };
+        },
+      );
+      if (!slackBatchClient) {
+        const credentials = await resolveCredentials(input.endpoint, db, [
+          "botToken",
+        ]);
+        if (!credentials.botToken) {
+          throw forbidden("Slack bot credential is unavailable");
+        }
+        const rawApi = slackClient(credentials.botToken, fetchImpl);
+        const readCache = new Map<string, Promise<SlackObject>>();
+        const cachedApi: ReturnType<typeof slackClient> = (
+          method: string,
+          args: SlackObject = {},
+        ) => {
+          if (
+            method === "users.info" ||
+            method === "conversations.info" ||
+            method === "conversations.members"
+          ) {
+            const key = `${method}:${JSON.stringify(args)}`;
+            const existing = readCache.get(key);
+            if (existing) return existing;
+            const pending = rawApi(method, args).catch((error) => {
+              readCache.delete(key);
+              throw error;
+            });
+            readCache.set(key, pending);
+            return pending;
+          }
+          return rawApi(method, args);
+        };
+        slackBatchClient = { botToken: credentials.botToken, api: cachedApi };
+      }
+      return {
+        authority: {
+          endpoint: input.endpoint,
+          issueId: input.issueId,
+          conversation: admitted.conversation,
+          principalId: admitted.principalId,
+          slackUserId: admitted.slackUserId,
+        },
+        api: slackBatchClient.api,
+        botToken: slackBatchClient.botToken,
+        destinationChannel:
+          admitted.conversation.externalConversationId.replace(/^slack:/, ""),
+      };
+    };
     for (let attachment of boundedAttachments) {
       const teamsInlineImage =
         input.endpoint.provider === "microsoft-teams" &&
@@ -392,12 +499,17 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
       const telegramMedia =
         input.endpoint.provider === "telegram" &&
         hasTelegramMediaProvenance(attachment);
+      const slackForwardedFile =
+        input.endpoint.provider === "slack" &&
+        isSlackForwardedAttachment(attachment);
       const sourceBoundMedia =
         teamsInlineImage ||
         telegramMedia ||
         input.endpoint.provider === "imessage-photon";
       const requireCurrentAttachmentAuthorization =
-        input.endpoint.provider === "github" || sourceBoundMedia;
+        input.endpoint.provider === "github" ||
+        slackForwardedFile ||
+        sourceBoundMedia;
       try {
         if (teamsInlineImage && teamsInlineBatchSignal?.aborted) {
           omit("download_unavailable");
@@ -422,9 +534,18 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
             },
           );
         }
+        if (slackForwardedFile) {
+          attachment = await prepareSlackForwardedAttachment({
+            db,
+            attachment,
+            resolveContext: resolveSlackForwardedContext,
+            fetchImpl,
+          });
+        }
         if (
           requireCurrentAttachmentAuthorization &&
-          input.endpoint.provider !== "github"
+          input.endpoint.provider !== "github" &&
+          !slackForwardedFile
         )
           await withCurrentAttachmentAuthorization(
             async () => {},
@@ -626,10 +747,16 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
           )
         )
           throw error;
+        if (slackForwardedFile && isSlackTransientLookupError(error)) {
+          throw error;
+        }
         // Use the closed current-input omission vocabulary consumed by native
         // prompts; provider-specific diagnostics remain redacted log codes.
         omit(
-          error instanceof GitHubAttachmentUnavailableError
+          error instanceof GitHubAttachmentUnavailableError ||
+            (slackForwardedFile &&
+              error instanceof HttpError &&
+              error.status === 403)
             ? "download_unavailable"
             : "processing_failed",
         );

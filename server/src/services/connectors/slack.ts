@@ -124,12 +124,15 @@ const messageView = (
   channel: string,
   precomputed?: {
     forwardedMessages: ReturnType<typeof extractSlackForwardedMessages>["forwardedMessages"];
+    omittedForwardedMessages: number;
     files: ReturnType<typeof collectSlackMessageFiles>;
   },
 ) => {
+  const extracted = precomputed ? null : extractSlackForwardedMessages(message);
   const forwardedMessages =
-    precomputed?.forwardedMessages ??
-    extractSlackForwardedMessages(message).forwardedMessages;
+    precomputed?.forwardedMessages ?? extracted!.forwardedMessages;
+  const omittedForwardedMessages =
+    precomputed?.omittedForwardedMessages ?? extracted!.omittedForwardedMessages;
   const files = (
     precomputed?.files ?? collectSlackMessageFiles(message, forwardedMessages)
   ).map(toSlackFileView);
@@ -146,6 +149,7 @@ const messageView = (
           forwardedMessages: forwardedMessages.map(toSlackForwardedMessageView),
         }
       : {}),
+    ...(omittedForwardedMessages > 0 ? { omittedForwardedMessages } : {}),
     sourceUrl:
       typeof message.ts === "string"
         ? `https://app.slack.com/client/${team}/${channel}/thread/${channel}-${message.thread_ts ?? message.ts}`
@@ -283,9 +287,10 @@ export async function executeSlackTool(
       const messages = objects(result.messages);
       const needle = String(args.query).toLocaleLowerCase();
       const extracted = messages.map((m) => {
-        const { forwardedMessages } = extractSlackForwardedMessages(m);
+        const { forwardedMessages, omittedForwardedMessages } =
+          extractSlackForwardedMessages(m);
         const files = collectSlackMessageFiles(m, forwardedMessages);
-        return { message: m, forwardedMessages, files };
+        return { message: m, forwardedMessages, omittedForwardedMessages, files };
       });
       const candidates =
         args.contentType === "files"
@@ -311,11 +316,13 @@ export async function executeSlackTool(
       );
       const selected = found.slice(0, Number(args.limit ?? 20));
       matches.push(
-        ...selected.map(({ message: m, forwardedMessages, files }) =>
-          messageView(m, authority.endpoint.providerAccountId!, channel, {
-            forwardedMessages,
-            files,
-          }),
+        ...selected.map(
+          ({ message: m, forwardedMessages, omittedForwardedMessages, files }) =>
+            messageView(m, authority.endpoint.providerAccountId!, channel, {
+              forwardedMessages,
+              omittedForwardedMessages,
+              files,
+            }),
         ),
       );
       inspected.push({
