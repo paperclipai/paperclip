@@ -9,6 +9,7 @@ import { AgentGroupsSection } from "./AgentGroupsSection";
 
 const listGroupsMock = vi.hoisted(() => vi.fn());
 const assignConnectionMock = vi.hoisted(() => vi.fn());
+const boardAccess = vi.hoisted(() => ({ membershipRole: "admin" }));
 
 vi.mock("@/api/agentGroups", () => ({
   agentGroupsApi: {
@@ -23,7 +24,7 @@ vi.mock("@/api/access", () => ({
     getCurrentBoardAccess: async () => ({
       source: "session",
       isInstanceAdmin: false,
-      memberships: [{ companyId: "company-1", status: "active", membershipRole: "admin" }],
+      memberships: [{ companyId: "company-1", status: "active", membershipRole: boardAccess.membershipRole }],
     }),
   },
 }));
@@ -81,6 +82,7 @@ describe("AgentGroupsSection", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    boardAccess.membershipRole = "admin";
     container = document.createElement("div");
     document.body.appendChild(container);
     listGroupsMock.mockResolvedValue([
@@ -94,14 +96,14 @@ describe("AgentGroupsSection", () => {
     container.remove();
   });
 
-  async function renderSection(renderCount = 1) {
+  async function renderSection(renderCount = 1, canConfigureConnection = false) {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     root = createRoot(container);
     for (let render = 0; render < renderCount; render += 1) {
       await act(async () => {
         root.render(
           <QueryClientProvider client={queryClient}>
-            <AgentGroupsSection connection={personalGitHub} />
+            <AgentGroupsSection connection={personalGitHub} canConfigureConnection={canConfigureConnection} />
           </QueryClientProvider>,
         );
       });
@@ -132,6 +134,24 @@ describe("AgentGroupsSection", () => {
     await flushReact();
 
     expect(assignConnectionMock).toHaveBeenCalledWith("group-2", "connection-1");
+  });
+
+  it("lets a member assign a connection that they can configure, but not manage groups", async () => {
+    boardAccess.membershipRole = "member";
+    await renderSection(1, true);
+
+    expect(buttonNamed("Assign to group")).toBeDefined();
+    expect(buttonNamed("Remove")).toBeDefined();
+    expect(container.textContent).toContain("View groups");
+    expect(container.textContent).not.toContain("Manage groups");
+  });
+
+  it("hides group assignment from a member who cannot configure the connection", async () => {
+    boardAccess.membershipRole = "member";
+    await renderSection(1, false);
+
+    expect(buttonNamed("Assign to group")).toBeUndefined();
+    expect(buttonNamed("Remove")).toBeUndefined();
   });
 
   it("matches groups to the connection once across repeated renders at company size", async () => {

@@ -15,3 +15,7 @@ export const agentGroupsApi = {
     api.delete<AgentGroup>(`/agent-groups/${groupId}/connections/${connectionId}`),
   remove: (groupId: string) => api.delete<{ id: string }>(`/agent-groups/${groupId}`),
 };
+
+export async function assignConnectionToGroups(connectionId: string, groupIds: Iterable<string>) {
+  for (const groupId of groupIds) await agentGroupsApi.assignConnection(groupId, connectionId);
+}

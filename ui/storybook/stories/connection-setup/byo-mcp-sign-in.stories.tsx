@@ -6,6 +6,7 @@ import {
   ConnectionAccessDefaults,
   connectionDefaultSummarySentence,
   StepHeader,
+  type InstallChoice,
 } from "@/features/connections/ConnectionSetupFlow";
 import { GenericMcpConnectStep } from "@/features/connections/GenericMcpConnectStep";
 import {
@@ -77,7 +78,7 @@ function Screen({
   const [guidance, setGuidance] = useState(initialGuidance);
   const [submitting, setSubmitting] = useState(initialSubmitting);
   const [grantKind, setGrantKind] = useState<ConnectionGrantKind>("organization");
-  const [installChoice, setInstallChoice] = useState<"specific" | "all">("all");
+  const [installChoice, setInstallChoice] = useState<InstallChoice>("all");
   const [installAgentIds, setInstallAgentIds] = useState<Set<string>>(() => new Set());
 
   const authKind = authMode === "none" ? "none" : authMode === "oauth" ? "oauth" : "api_key";

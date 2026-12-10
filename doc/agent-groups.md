@@ -41,8 +41,20 @@ A connection with a dedicated account must have its account connected before it 
 
 - Every board member of the company can read groups.
 - A company owner or admin, or an instance admin, can create, change, and delete groups and assign connections. These people can also share a dedicated account, so a group cannot give an account to an agent against its owner's rules.
-- A change that gives or removes a connection also needs the right to manage connections (`tools:manage_connections`) and the right to change the settings of each affected agent (`agents:configure`). The connection's permissions page uses the same checks.
+- When an owner or admin gives or removes a connection, the change also needs the right to manage connections (`tools:manage_connections`) and the right to change the settings of each affected agent (`agents:configure`). The connection's permissions page uses the same checks.
+- Any other active member who created a connection, or who has `tools:manage_connections`, can assign that connection to a group and remove it again. An owner or admin chose the group's agents, so this needs no right on each agent. The member cannot change the group or its members.
 - Agents cannot manage groups.
+
+## Choosing agents for a connection
+
+When a person creates or edits an app connection, they choose which agents can use it:
+
+- **Just agents I pick**, **Agent groups** or **Any agent** for a company owner, admin or instance admin.
+- **Agent groups** only for every other member. The server refuses a member's request that adds or removes a single-agent or company-wide install (`PUT /api/tool-connections/:id/installs`, `POST /api/companies/:companyId/tools/apps/:id/finish`). A task that grants access to the agent that asked for it (`preserveExistingAccess`) still works.
+
+A member can also not pick **A dedicated account for an agent**, because that account belongs to one chosen agent.
+
+Saving a connection's permissions keeps the installs and profile bindings that a group gave, also when the saved list leaves those agents out. Remove group access on the group.
 
 Each change writes an activity entry (`agent_group.*`). The connection's own audit events record the share list and install changes.
 

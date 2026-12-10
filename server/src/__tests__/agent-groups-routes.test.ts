@@ -15,6 +15,8 @@ import {
   toolApplications,
   toolConnectionInstalls,
   toolConnections,
+  toolProfileBindings,
+  toolProfiles,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentGroupRoutes } from "../routes/agent-groups.js";
@@ -57,14 +59,14 @@ const support = await getEmbeddedPostgresTestSupport();
     return { companyId, botAgent, firstAgent, secondAgent, thirdAgent };
   }
 
-  async function seedConnection(companyId: string, credentialPolicy: "per_agent" | "per_user") {
+  async function seedConnection(companyId: string, credentialPolicy: "per_agent" | "per_user", createdBy: Role = "admin") {
     const applicationId = randomUUID();
     const connectionId = randomUUID();
     await db.insert(toolApplications).values({ id: applicationId, companyId, name: applicationId, type: "mcp_http" });
     await db.insert(toolConnections).values({
       id: connectionId, companyId, applicationId, name: `GitHub ${credentialPolicy}`, uid: connectionId,
       transport: "mcp_remote", status: "active", enabled: true, credentialPolicy,
-      config: { sourceTemplateKey: "github" }, createdByUserId: `${companyId}-admin`,
+      config: { sourceTemplateKey: "github" }, createdByUserId: `${companyId}-${createdBy}`,
     });
     return connectionId;
   }
@@ -107,6 +109,19 @@ const support = await getEmbeddedPostgresTestSupport();
   async function sharedAgentIds(grantId: string) {
     const rows = await db.select().from(connectionGrantDelegations).where(eq(connectionGrantDelegations.grantId, grantId));
     return rows.map((row) => row.agentId).sort();
+  }
+
+  async function seedAppProfile(companyId: string, connectionId: string, agentIds: string[]) {
+    const [profile] = await db.insert(toolProfiles).values({ companyId, profileKey: `app:${connectionId}`, name: `App ${connectionId}` }).returning();
+    if (agentIds.length > 0) {
+      await db.insert(toolProfileBindings).values(agentIds.map((targetId) => ({ companyId, profileId: profile!.id, targetType: "agent" as const, targetId })));
+    }
+    return profile!.id;
+  }
+
+  async function boundAgentIds(profileId: string) {
+    const rows = await db.select().from(toolProfileBindings).where(eq(toolProfileBindings.profileId, profileId));
+    return rows.map((row) => row.targetId).sort();
   }
 
   async function installedAgentIds(connectionId: string) {
@@ -370,5 +385,49 @@ const support = await getEmbeddedPostgresTestSupport();
 
     expect(grown.status).toBe(200);
     expect(await sharedAgentIds(dedicated.grantId)).toEqual([company.firstAgent, company.secondAgent].sort());
+  });
+
+  it("lets the person who created a connection assign it to a group without rights on each agent", async () => {
+    const company = await seedCompany();
+    const ownConnectionId = await seedConnection(company.companyId, "per_user", "operator");
+    const otherConnectionId = await seedConnection(company.companyId, "per_user", "admin");
+    const group = await createGroup(company.companyId, "Reviewers", [company.firstAgent, company.secondAgent]);
+
+    const refused = await request(app(company.companyId, "operator"))
+      .put(`/api/agent-groups/${group.body.id}/connections/${otherConnectionId}`).send({});
+    expect(refused.status).toBe(403);
+    expect(await installedAgentIds(otherConnectionId)).toEqual([]);
+
+    const assigned = await request(app(company.companyId, "operator"))
+      .put(`/api/agent-groups/${group.body.id}/connections/${ownConnectionId}`).send({});
+    expect(assigned.status).toBe(200);
+    expect(await installedAgentIds(ownConnectionId)).toEqual([company.firstAgent, company.secondAgent].sort());
+
+    const removed = await request(app(company.companyId, "operator"))
+      .delete(`/api/agent-groups/${group.body.id}/connections/${ownConnectionId}`);
+    expect(removed.status).toBe(200);
+    expect(await installedAgentIds(ownConnectionId)).toEqual([]);
+
+    const membersRefused = await request(app(company.companyId, "operator"))
+      .put(`/api/agent-groups/${group.body.id}/members`).send({ agentIds: [company.firstAgent] });
+    expect(membersRefused.status).toBe(403);
+  });
+
+  it("binds the connection's app profile for group members and removes only the group's bindings", async () => {
+    const company = await seedCompany();
+    const connectionId = await seedConnection(company.companyId, "per_user");
+    const profileId = await seedAppProfile(company.companyId, connectionId, [company.firstAgent]);
+    const group = await createGroup(company.companyId, "Reviewers", [company.firstAgent, company.secondAgent]);
+
+    const assigned = await request(app(company.companyId, "admin"))
+      .put(`/api/agent-groups/${group.body.id}/connections/${connectionId}`).send({});
+    expect(assigned.status).toBe(200);
+    expect(assigned.body.connections[0].missingAgentIds).toEqual([]);
+    expect(await boundAgentIds(profileId)).toEqual([company.firstAgent, company.secondAgent].sort());
+
+    const removed = await request(app(company.companyId, "admin"))
+      .delete(`/api/agent-groups/${group.body.id}/connections/${connectionId}`);
+    expect(removed.status).toBe(200);
+    expect(await boundAgentIds(profileId)).toEqual([company.firstAgent]);
   });
 });

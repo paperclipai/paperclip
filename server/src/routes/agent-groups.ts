@@ -1,27 +1,33 @@
 import { Router, type Request } from "express";
-import type { Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { toolConnections, type Db } from "@paperclipai/db";
 import {
   createAgentGroupSchema,
   replaceAgentGroupMembersSchema,
   updateAgentGroupSchema,
 } from "@paperclipai/shared";
-import { forbidden } from "../errors.js";
+import { forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
 import { agentGroupService, type AgentGroupActor, type AuthorizeAccessChange } from "../services/agent-groups.js";
 import { assertAgentConnectionInstallAccess } from "../services/connection-management.js";
 import { logActivity } from "../services/index.js";
-import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
-
-const GROUP_MANAGER_ROLES = ["owner", "admin"];
+import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, isBoardCompanyAdmin } from "./authz.js";
 
 function assertAgentGroupManager(req: Request, companyId: string) {
   assertBoard(req);
   assertCompanyAccess(req, companyId);
+  if (isBoardCompanyAdmin(req, companyId)) return;
+  throw forbidden("Only a company owner or admin can manage agent groups");
+}
+
+function assertActiveEditor(req: Request, companyId: string) {
+  assertBoard(req);
+  assertCompanyAccess(req, companyId);
   if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
   const membership = req.actor.memberships?.find((item) => item.companyId === companyId);
-  if (membership?.status === "active" && GROUP_MANAGER_ROLES.includes(String(membership.membershipRole))) return;
-  throw forbidden("Only a company owner or admin can manage agent groups");
+  if (membership?.status === "active" && membership.membershipRole !== "viewer") return;
+  throw forbidden("Only an active company member can assign a connection to an agent group");
 }
 
 function groupActor(req: Request): AgentGroupActor {
@@ -57,6 +63,30 @@ export function agentGroupRoutes(db: Db) {
       await assertConnectionManager(req, companyId, tx);
       await assertAgentConnectionInstallAccess(tx, req.actor, companyId, agentIds);
     };
+  }
+
+  async function assertConnectionOwner(req: Request, companyId: string, connectionId: string, client: Db = db) {
+    const [connection] = await client
+      .select({ createdByUserId: toolConnections.createdByUserId })
+      .from(toolConnections)
+      .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, companyId)))
+      .limit(1);
+    if (!connection) throw notFound("Tool connection not found");
+    const userId = getActorInfo(req).actorId;
+    if (connection.createdByUserId === userId) return;
+    if (await accessService(client).hasPermission(companyId, "user", userId, "tools:manage_connections")) return;
+    throw forbidden("Only a company owner or admin, or the person who created this connection, can assign it to an agent group");
+  }
+
+  async function authorizeGroupConnectionChange(req: Request, companyId: string, connectionId: string): Promise<AuthorizeAccessChange> {
+    if (isBoardCompanyAdmin(req, companyId)) {
+      await assertConnectionManager(req, companyId);
+      return authorizeAccessChange(req, companyId);
+    }
+    assertActiveEditor(req, companyId);
+    await assertConnectionOwner(req, companyId, connectionId);
+    // An owner or admin chose the group's agents, so the connection owner needs no per-agent rights.
+    return (tx) => assertConnectionOwner(req, companyId, connectionId, tx);
   }
 
   router.get("/companies/:companyId/agent-groups", async (req, res) => {
@@ -123,10 +153,9 @@ export function agentGroupRoutes(db: Db) {
   router.put("/agent-groups/:groupId/connections/:connectionId", async (req, res) => {
     const existing = await getAccessibleResource(req, res, svc.getById(req.params.groupId as string), "Agent group not found");
     if (!existing) return;
-    assertAgentGroupManager(req, existing.companyId);
-    await assertConnectionManager(req, existing.companyId);
     const connectionId = req.params.connectionId as string;
-    const group = await svc.assignConnection(existing.id, connectionId, groupActor(req), authorizeAccessChange(req, existing.companyId));
+    const authorize = await authorizeGroupConnectionChange(req, existing.companyId, connectionId);
+    const group = await svc.assignConnection(existing.id, connectionId, groupActor(req), authorize);
     await logActivity(db, {
       companyId: group.companyId,
       ...activityActor(req),
@@ -141,10 +170,9 @@ export function agentGroupRoutes(db: Db) {
   router.delete("/agent-groups/:groupId/connections/:connectionId", async (req, res) => {
     const existing = await getAccessibleResource(req, res, svc.getById(req.params.groupId as string), "Agent group not found");
     if (!existing) return;
-    assertAgentGroupManager(req, existing.companyId);
-    await assertConnectionManager(req, existing.companyId);
     const connectionId = req.params.connectionId as string;
-    const group = await svc.unassignConnection(existing.id, connectionId, groupActor(req), authorizeAccessChange(req, existing.companyId));
+    const authorize = await authorizeGroupConnectionChange(req, existing.companyId, connectionId);
+    const group = await svc.unassignConnection(existing.id, connectionId, groupActor(req), authorize);
     await logActivity(db, {
       companyId: group.companyId,
       ...activityActor(req),

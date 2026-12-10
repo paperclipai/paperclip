@@ -5,7 +5,7 @@ summary: Group agents and assign a connection to the whole group
 
 An agent group is a named set of agents in one company. When you assign a connection to a group, every agent of the group gets the connection.
 
-All routes need a board user. Agents cannot call them. Every board member of the company can read groups. A company owner or admin, or an instance admin, can change them.
+All routes need a board user. Agents cannot call them. Every board member of the company can read groups. A company owner or admin, or an instance admin, can change them. A member who created a connection, or who can manage connections, can assign that connection to a group and remove it.
 
 ## The Group Object
 
@@ -88,7 +88,7 @@ An agent that joins gets the group's connections. An agent that leaves loses the
 PUT /api/agent-groups/{groupId}/connections/{connectionId}
 ```
 
-The request has no body and is idempotent. Only app connections can be assigned. A connection with a dedicated account returns `409` until its account is connected. The caller also needs the right to manage connections and the right to change the settings of each agent of the group.
+The request has no body and is idempotent. Only app connections can be assigned. A connection with a dedicated account returns `409` until its account is connected. An owner or admin also needs the right to manage connections and the right to change the settings of each agent of the group. Any other member needs to have created the connection or to have the right to manage connections.
 
 ## Remove a Connection from a Group
 

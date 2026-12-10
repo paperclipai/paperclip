@@ -14,6 +14,7 @@ import {
   ConnectionAccessDefaults,
   connectionDefaultSummarySentence,
   StepHeader,
+  type InstallChoice,
 } from "../ConnectionSetupFlow";
 import type { RemoteMcpProvider } from "./providers";
 import type { RemoteMcpSetupActions, RemoteMcpSetupState } from "./types";
@@ -39,7 +40,7 @@ function FieldHelp({ label, children }: { label: string; children: ReactNode }) 
 
 /** Controlled presentation shared by provider setup, configuration imports and review stories.
  * Authentication, persistence and calls belong to the controller, never these views. */
-export function RemoteMcpConnectionSetup({ provider, state: s, actions: a, agents, companyId, connectionId, fixedGrantKind, lockedAgentId, host = "page", authorizationUrl, upstreamServiceName, onCancel, additionalSettings, settingsValid = true }: {
+export function RemoteMcpConnectionSetup({ provider, state: s, actions: a, agents, companyId, connectionId, fixedGrantKind, lockedAgentId, host = "page", authorizationUrl, upstreamServiceName, onCancel, additionalSettings, settingsValid = true, canChooseAgents = true }: {
   additionalSettings?: ReactNode;
   settingsValid?: boolean;
   companyId: string;
@@ -54,6 +55,8 @@ export function RemoteMcpConnectionSetup({ provider, state: s, actions: a, agent
   state: RemoteMcpSetupState;
   actions: RemoteMcpSetupActions;
   agents: { id: string; name: string }[];
+  /** Specific agents and every agent are for company owners and admins. */
+  canChooseAgents?: boolean;
 }) {
   const uid = useId();
   const heading = useRef<HTMLHeadingElement>(null);
@@ -86,14 +89,23 @@ export function RemoteMcpConnectionSetup({ provider, state: s, actions: a, agent
   // credential choice has to stay offered; deriving "none" here would silently
   // remove it and pin every Zapier connection to the organization.
   const authKind = "oauth";
+  const accessChoice = {
+    installChoice: (s.byGroups ? "groups" : s.allAgents ? "all" : "specific") as InstallChoice,
+    setInstallChoice: (choice: InstallChoice) => change({ allAgents: choice === "all", byGroups: choice === "groups" }),
+    installAgentIds: new Set(s.agentIds),
+    setInstallAgentIds: (ids: Set<string>) => change({ agentIds: [...ids] }),
+    installGroupIds: new Set(s.groupIds ?? []),
+    setInstallGroupIds: (ids: Set<string>) => change({ groupIds: [...ids] }),
+    canChooseAgents,
+  };
   const defaults = (extra: ReactNode) => <ConnectionAccessDefaults
     companyId={companyId}
     {...(companyId ? {} : { agents })}
     sentence={connectionDefaultSummarySentence({
       grantKind: s.grantKind,
       authKind,
-      installChoice: s.allAgents ? "all" : "specific",
-      installCount: s.agentIds.length,
+      installChoice: accessChoice.installChoice,
+      installCount: s.byGroups ? s.groupIds?.length ?? 0 : s.agentIds.length,
       lockedAgentId,
       preserveAgentAccess: s.setupComplete,
     })}
@@ -106,10 +118,7 @@ export function RemoteMcpConnectionSetup({ provider, state: s, actions: a, agent
     grantKinds={fixedGrantKind ? [fixedGrantKind] : undefined}
     grantKind={s.grantKind}
     setGrantKind={(grantKind) => { if (grantKind !== "agent") change({ grantKind }); }}
-    installChoice={s.allAgents ? "all" : "specific"}
-    setInstallChoice={(choice) => change({ allAgents: choice === "all" })}
-    installAgentIds={new Set(s.agentIds)}
-    setInstallAgentIds={(ids) => change({ agentIds: [...ids] })}
+    {...accessChoice}
     lockedAgentId={lockedAgentId}
     preserveAgentAccess={s.setupComplete}
   />;
@@ -139,8 +148,7 @@ export function RemoteMcpConnectionSetup({ provider, state: s, actions: a, agent
         {s.notice && <p role="status" className="text-sm text-muted-foreground">{s.notice}</p>}
 
         {s.step === "access" && <AccessStepContent agents={agents} lockedAgentId={lockedAgentId} authKind="oauth" grantKinds={fixedGrantKind ? [fixedGrantKind] : undefined} grantKind={s.grantKind} setGrantKind={(grantKind) => { if (grantKind !== "agent") change({ grantKind }); }}
-          installChoice={s.allAgents ? "all" : "specific"} setInstallChoice={(choice) => change({ allAgents: choice === "all" })}
-          installAgentIds={new Set(s.agentIds)} setInstallAgentIds={(ids) => change({ agentIds: [...ids] })}
+          {...accessChoice}
           submitLabel={s.setupComplete ? "Done" : "Continue"} onBack={s.setupComplete ? a.finish : a.saveExit} onContinue={s.setupComplete ? a.finish : () => a.navigate("connect")} />}
         {s.step === "permissions" && <>
           <div className="flex items-center justify-between gap-3"><h2 className="text-sm font-semibold">Permissions</h2><Button variant="outline" onClick={a.finish}>Connection settings</Button></div>

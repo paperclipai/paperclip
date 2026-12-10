@@ -41,13 +41,17 @@ export function canManageAgentGroups(companyId: string | null | undefined, board
   return membership?.membershipRole === "owner" || membership?.membershipRole === "admin";
 }
 
-export function useCanManageAgentGroups(companyId: string | null | undefined): boolean {
+export function useCompanyAdminAccess(companyId: string | null | undefined): { isAdmin: boolean; loaded: boolean } {
   const boardAccess = useQuery({
     queryKey: queryKeys.access.currentBoardAccess,
     queryFn: () => accessApi.getCurrentBoardAccess(),
     staleTime: 30_000,
   });
-  return canManageAgentGroups(companyId, boardAccess.data);
+  return { isAdmin: canManageAgentGroups(companyId, boardAccess.data), loaded: boardAccess.isSuccess };
+}
+
+export function useCanManageAgentGroups(companyId: string | null | undefined): boolean {
+  return useCompanyAdminAccess(companyId).isAdmin;
 }
 
 export function agentCountLabel(count: number): string {

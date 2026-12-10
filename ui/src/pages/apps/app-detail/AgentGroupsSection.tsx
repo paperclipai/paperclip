@@ -17,8 +17,9 @@ import {
 } from "../../agent-groups/agent-group-identity";
 import { useAgentGroupMutations } from "../../agent-groups/useAgentGroupMutations";
 
-export function AgentGroupsSection({ connection }: { connection: ToolConnection }) {
-  const canManage = useCanManageAgentGroups(connection.companyId);
+export function AgentGroupsSection({ connection, canConfigureConnection }: { connection: ToolConnection; canConfigureConnection: boolean }) {
+  const canManageGroups = useCanManageAgentGroups(connection.companyId);
+  const canManage = canManageGroups || canConfigureConnection;
   const mutations = useAgentGroupMutations(connection.companyId);
   const [assigning, setAssigning] = useState(false);
   const [assignError, setAssignError] = useState<string | null>(null);
@@ -49,7 +50,7 @@ export function AgentGroupsSection({ connection }: { connection: ToolConnection 
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="ghost" size="sm" asChild>
-            <Link to="/agents/groups">Manage groups</Link>
+            <Link to="/agents/groups">{canManageGroups ? "Manage groups" : "View groups"}</Link>
           </Button>
           {canManage ? (
             <Button
@@ -108,11 +109,11 @@ export function AgentGroupsSection({ connection }: { connection: ToolConnection 
         description={connection.name}
         choiceLabel="Group"
         choices={groupChoices}
-        emptyContent={groups.length === 0 ? (
+        emptyContent={groups.length === 0 ? canManageGroups ? (
           <>
             There are no agent groups yet. <Link to="/agents/groups" className="underline">Create a group</Link> first.
           </>
-        ) : "Every group already uses this connection."}
+        ) : "There are no agent groups yet. Ask a company owner or admin to create one." : "Every group already uses this connection."}
         describeOutcome={() => groupAssignmentOutcome(connection)}
         pending={mutations.assignConnection.isPending}
         error={assignError}
