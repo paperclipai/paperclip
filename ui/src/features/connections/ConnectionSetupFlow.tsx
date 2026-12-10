@@ -3268,7 +3268,7 @@ function StandardConnectionSetupFlow({
           onOAuthClientIdChange={setLinkOAuthClientId}
           oauthClientSecret={linkOAuthClientSecret}
           onOAuthClientSecretChange={setLinkOAuthClientSecret}
-          callbackUrl={linkProbeResult?.oauthCallbackUrl ?? callbackUrlForSetup}
+          callbackUrl={linkProbeResult?.oauthCallbackUrl ?? galleryQuery.data?.mcpOAuthCallbackUrl ?? callbackUrlForSetup}
           advancedOpen={linkAdvancedOpen}
           onAdvancedOpenChange={setLinkAdvancedOpen}
           guidance={linkGuidance}

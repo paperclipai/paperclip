@@ -5,7 +5,8 @@ import { assertOAuthClientBindingUnchanged, createOAuthClientRegistration } from
 import type { ActorInfo } from "../types.js";
 import { createOAuthEndpointPolicy } from "./endpoint-policy.js";
 import { createOAuthDiscovery } from "./discovery.js";
-import { asRecord, oauthConfig, normalizeOauthScopes, originOf } from "./metadata.js";
+import { asRecord, isSmokeLabOAuthFixture, oauthConfig, normalizeOauthScopes, originOf } from "./metadata.js";
+import { encodeRelayedOAuthCodeVerifier } from "./state.js";
 import { connectionMethodForConnection } from "../connection-methods.js";
 import { GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE, googleWorkspaceDraftRequestedScopes, googleWorkspaceSelectedScopes, type GoogleWorkspaceServiceSelection, isGoogleWorkspaceScopeGrant } from "@paperclipai/shared";
 import { paperclipGoogleSignInAvailable } from "../../google-sign-in-availability.js";
@@ -505,6 +506,19 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
         registrationSource: null,
       };
     }
+    const storedOAuth = oauthConfig(connection);
+    const manualBoundToDirect =
+      storedOAuth.clientRegistrationSource === "manual" &&
+      connection.ownership !== "dcr" &&
+      typeof storedOAuth.clientRedirectUri === "string" &&
+      storedOAuth.clientRedirectUri === input.redirectUri;
+    const relayConnector = !galleryEntry && !isSmokeLabOAuthFixture(connection) && !manualBoundToDirect
+      ? currentCloudConnector()
+      : null;
+    const mcpOAuthRelay = relayConnector?.getMcpOAuthRelay && relayConnector.startMcpOAuthRelaySession
+      ? await relayConnector.getMcpOAuthRelay()
+      : null;
+    const effectiveRedirectUri = mcpOAuthRelay?.callbackUrl ?? input.redirectUri;
     const endpoints = await oauthEndpointsForConnection(
       connection,
       null,
@@ -518,7 +532,8 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
     const resolvedClient = await ensureOAuthClient({
       connection,
       endpoints,
-      redirectUri: input.redirectUri,
+      redirectUri: effectiveRedirectUri,
+      ...(mcpOAuthRelay ? { clientIdMetadataDocumentUrl: mcpOAuthRelay.clientMetadataUrl } : {}),
       galleryEntry,
       actor: input.actor,
     });
@@ -550,16 +565,43 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
 
     const state = randomOauthToken();
     const codeVerifier = randomOauthToken(48);
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    let expiresAt = new Date(Date.now() + 10 * 60 * 1000);
     const binding = starterBinding;
     if (!binding.actorType || !binding.actorId) {
       throw forbidden("OAuth sign-in requires an authenticated board session");
+    }
+    let providerState = state;
+    let providerRedirectUri = effectiveRedirectUri;
+    let storedCodeVerifier = codeVerifier;
+    if (mcpOAuthRelay && relayConnector?.startMcpOAuthRelaySession) {
+      const relaySubject = authorizationSubjectUserId ?? binding.actorId;
+      let relaySession;
+      try {
+        relaySession = await relayConnector.startMcpOAuthRelaySession({
+          subject: relaySubject,
+          companyId,
+          returnUri: input.redirectUri,
+          returnState: state,
+        });
+      } catch (error) {
+        throw cloudConnectorStartHttpError(error, "mcp", connection.name || "MCP server", now());
+      }
+      providerState = relaySession.state;
+      providerRedirectUri = relaySession.callbackUrl;
+      const remoteExpiry = new Date(relaySession.expiresAt);
+      if (Number.isFinite(remoteExpiry.getTime())) {
+        expiresAt = new Date(Math.min(remoteExpiry.getTime(), now().getTime() + 10 * 60 * 1000));
+      }
+      storedCodeVerifier = encodeRelayedOAuthCodeVerifier({
+        codeVerifier,
+        redirectUri: relaySession.callbackUrl,
+      });
     }
     await db.insert(toolOauthStates).values({
       state,
       companyId,
       connectionId: connection.id,
-      codeVerifier,
+      codeVerifier: storedCodeVerifier,
       createdByActorType: binding.actorType,
       createdByActorId: binding.actorId,
       createdBySessionId: binding.sessionId,
@@ -584,8 +626,8 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
     );
     authorizationUrl.searchParams.set("response_type", "code");
     authorizationUrl.searchParams.set("client_id", client.clientId);
-    authorizationUrl.searchParams.set("redirect_uri", input.redirectUri);
-    authorizationUrl.searchParams.set("state", state);
+    authorizationUrl.searchParams.set("redirect_uri", providerRedirectUri);
+    authorizationUrl.searchParams.set("state", providerState);
     authorizationUrl.searchParams.set(
       "code_challenge",
       base64UrlSha256(codeVerifier),
@@ -744,7 +786,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
         eq(toolConnections.id, connection.id), eq(toolConnections.companyId, companyId),
       )).for("no key update");
       if (!saved) throw notFound("Tool connection not found");
-      assertOAuthClientBindingUnchanged(connection, saved, endpoints, input.redirectUri);
+      assertOAuthClientBindingUnchanged(connection, saved, endpoints, effectiveRedirectUri);
       const oauth = {
         provider: endpoints.provider,
         authorizationUrl: endpoints.authorizationUrl,
