@@ -835,7 +835,14 @@ export function aiConnectionService(db: Db) {
           ),
         );
       if (!app) throw unprocessable("Could not find the provider application");
-      if (reconnect)
+      if (reconnect) {
+        const reconnectAi = {
+          ...(reconnect.connection.config.ai && typeof reconnect.connection.config.ai === "object"
+            ? (reconnect.connection.config.ai as Record<string, unknown>)
+            : { provider: input.provider, method: input.method }),
+        };
+        if (ambientLocalLogin) reconnectAi.ambientLocalLogin = true;
+        else delete reconnectAi.ambientLocalLogin;
         await tx
           .update(toolConnections)
           .set({
@@ -843,10 +850,11 @@ export function aiConnectionService(db: Db) {
             status: "active",
             healthStatus: "ok",
             healthMessage: null,
-            config: { ...reconnect.connection.config, aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic" },
+            config: { ...reconnect.connection.config, ai: reconnectAi, aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic" },
             updatedAt: new Date(),
           })
           .where(eq(toolConnections.id, id));
+      }
       else
         await tx
           .insert(toolConnections)

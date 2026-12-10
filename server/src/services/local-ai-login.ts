@@ -312,7 +312,7 @@ export function localAiLoginService(db: Db) {
     } catch {
       const login = id ? browserLogins.get(id) : undefined;
       return { status: "sign_in_required", authorizationUrl: login?.authorizationUrl, code: login?.code,
-        ...(process.platform === "win32" && intent.provider === "anthropic" ? { canUseExistingLogin: true } : {}),
+        ...(process.platform === "win32" && intent.provider === "anthropic" && intent.ownership === "personal" ? { canUseExistingLogin: true } : {}),
         ...(!login
           ? { error: "The server restarted during sign-in. Start sign-in again." }
           : login?.outcome
@@ -465,14 +465,14 @@ export function localAiLoginService(db: Db) {
     intent: AiConnectionLoginIntent,
     managementContext?: ConnectionManagementContext,
   ) {
-    if (process.platform !== "win32" || intent.provider !== "anthropic" || intent.method !== "subscription") {
-      throw unprocessable("Using an existing local login is only supported for Claude Code subscriptions on Windows.");
+    if (process.platform !== "win32" || intent.provider !== "anthropic" || intent.method !== "subscription" || intent.ownership !== "personal") {
+      throw unprocessable("Using an existing local login is only supported for personal Claude Code subscriptions on Windows.");
     }
     await managementContext?.reauthorize();
     const probe = await requireServerAdapter("claude_local").testEnvironment({
       companyId,
       adapterType: "claude_local",
-      config: {},
+      config: { env: { ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "" } },
     });
     const passed = probe.checks.some((check) => check.code === "claude_hello_probe_passed" && check.level === "info");
     if (!passed) {

@@ -18,6 +18,7 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
   const [canUseExistingLogin, setCanUseExistingLogin] = useState(false);
   const [usingExistingLogin, setUsingExistingLogin] = useState(false);
   const existingLoginResult = useRef<{ connectionId: string; grantId: string } | null>(null);
+  const existingLoginSeq = useRef(0);
   const [generation, setGeneration] = useState(0);
   const latestIntent = useRef(intent);
   const restartRequested = useRef(false);
@@ -39,6 +40,7 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
   useEffect(() => {
     setAttempt(null);
     setError(null);
+    existingLoginSeq.current += 1;
     setAccountLabel(null);
     setCanUseExistingLogin(false);
     setUsingExistingLogin(false);
@@ -100,6 +102,7 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onFocus);
     return () => {
+      existingLoginSeq.current += 1;
       cancelled = true;
       checkRef.current = null;
       fastPollRemaining.current = 0;
@@ -120,6 +123,9 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
     preparing: active && !status && !error,
     error,
     cancel: () => {
+      existingLoginSeq.current += 1;
+      existingLoginResult.current = null;
+      setUsingExistingLogin(false);
       cancelCurrent();
       setAttempt(null);
       setStatus(null);
@@ -127,7 +133,7 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
       setCode(null);
       setError(null);
     },
-    retry: () => { restartRequested.current = true; cancelCurrent(); setGeneration((value) => value + 1); },
+    retry: () => { existingLoginSeq.current += 1; existingLoginResult.current = null; setUsingExistingLogin(false); restartRequested.current = true; cancelCurrent(); setGeneration((value) => value + 1); },
     submitCode: async (browserCode: string) => {
       if (!companyId || !attempt) throw new Error("Start sign-in before submitting a code.");
       try {
@@ -148,18 +154,21 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
     usingExistingLogin,
     useExistingLogin: async () => {
       if (!companyId) throw new Error("Choose a company before connecting.");
+      const requestId = ++existingLoginSeq.current;
       setUsingExistingLogin(true);
       setError(null);
       try {
         const saved = await aiConnectionsApi.useExistingLocalLogin(companyId, latestIntent.current);
+        if (existingLoginSeq.current !== requestId) return;
         existingLoginResult.current = saved;
         cancelCurrent();
         setStatus("ready");
         setAccountLabel("Existing Claude Code login");
       } catch (cause) {
+        if (existingLoginSeq.current !== requestId) return;
         setError(describeError(cause).body);
       } finally {
-        setUsingExistingLogin(false);
+        if (existingLoginSeq.current === requestId) setUsingExistingLogin(false);
       }
     },
     connect: (input = intent) => {
