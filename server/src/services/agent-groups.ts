@@ -35,6 +35,7 @@ type GrantRow = typeof connectionGrants.$inferSelect;
 export interface AgentGroupActor {
   userId: string;
   actorInfo: ActorInfo;
+  mayShareDedicatedAccount: (grant: GrantRow) => boolean;
 }
 
 export type AuthorizeAccessChange = (tx: Db, agentIds: string[]) => Promise<void>;
@@ -272,7 +273,7 @@ function createAccessSync(tx: Db, actor: AgentGroupActor) {
       agentIds: [...keptAgentIds.filter((agentId) => liveKeptAgentIds.has(agentId)), ...shareAgentIds],
       actorUserId: actor.userId,
       actor: actor.actorInfo,
-      mayShare: () => true,
+      mayShare: actor.mayShareDedicatedAccount,
     });
     const added = delegations.filter((row) => shareAgentIds.includes(row.agentId));
     if (added.length === 0) return;

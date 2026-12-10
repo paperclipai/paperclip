@@ -81,7 +81,10 @@ export function AgentGroupDialog({
       pushToast({ title: group ? "Group saved" : "Group created", body: saved.name, tone: "success" });
       onOpenChange(false);
     },
-    onError: (cause) => setError(describeError(cause).body),
+    onError: (cause) => {
+      setError(describeError(cause).body);
+      if (group) refresh(connectionIdsOf(group));
+    },
   });
 
   function submit(event: FormEvent<HTMLFormElement>) {

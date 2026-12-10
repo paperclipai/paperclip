@@ -2,6 +2,7 @@ import { type ClassValue, clsx } from "clsx";
 import { twMerge } from "tailwind-merge";
 import { deriveAgentUrlKey, deriveProjectUrlKey, normalizeProjectUrlKey, hasNonAsciiContent } from "@paperclipai/shared";
 import type { BillingType, FinanceDirection, FinanceEventKind } from "@paperclipai/shared";
+import { AGENT_FILTER_TABS } from "./agent-filter-tabs";
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -254,8 +255,11 @@ export function issueUrl(issue: { id: string; identifier?: string | null }): str
 }
 
 /** Build an agent route URL using the short URL key when available. */
+const RESERVED_AGENT_ROUTE_SEGMENTS = new Set<string>(["new", "groups", ...AGENT_FILTER_TABS]);
+
 export function agentRouteRef(agent: { id: string; urlKey?: string | null; name?: string | null }): string {
-  return agent.urlKey ?? deriveAgentUrlKey(agent.name, agent.id);
+  const key = agent.urlKey ?? deriveAgentUrlKey(agent.name, agent.id);
+  return RESERVED_AGENT_ROUTE_SEGMENTS.has(key) ? agent.id : key;
 }
 
 /** Build an agent URL using the short URL key when available. */

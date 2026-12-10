@@ -3802,8 +3802,12 @@ export function toolAccessService(
           createdByUserId: connectionActorUserId(actor),
         });
       }
-      const removedBindings = existingBindings.filter(binding => !(binding.targetType === "agent" && groupInstalledAgentIds.has(binding.targetId))
-        && !retainedBindings.has(`${binding.targetType}:${binding.targetId}`));
+      const replacedBindingTargets = new Set(addedBindings.map(binding => `${binding.targetType}:${binding.targetId}`));
+      const removedBindings = existingBindings.filter(binding => {
+        const key = `${binding.targetType}:${binding.targetId}`;
+        if (retainedBindings.has(key)) return false;
+        return replacedBindingTargets.has(key) || !(binding.targetType === "agent" && groupInstalledAgentIds.has(binding.targetId));
+      });
       if (removedBindings.length) await tx.delete(toolProfileBindings).where(and(
         eq(toolProfileBindings.companyId, companyId), inArray(toolProfileBindings.id, removedBindings.map(binding => binding.id)),
       ));

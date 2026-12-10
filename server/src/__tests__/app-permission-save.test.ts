@@ -380,6 +380,8 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(agentGroupConnectionAccess).values({ companyId: f.company.id, connectionId: f.connection.id, agentId: groupAgent.id, installId: groupInstall.id });
 
     await f.save([owner.id]);
+    await f.save([owner.id, groupAgent.id]);
+    await f.save([owner.id]);
 
     const installs = await db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, f.connection.id));
     expect(installs.map(install => install.targetId).sort()).toEqual([owner.id, groupAgent.id].sort());

@@ -40,6 +40,7 @@ function groupActor(req: Request): AgentGroupActor {
       sessionId: actor.actorType === "user" ? actor.sessionId : null,
       actorSource: actor.actorSource,
     },
+    mayShareDedicatedAccount: (grant) => isBoardCompanyAdmin(req, grant.companyId) || grant.createdByUserId === actor.actorId,
   };
 }
 

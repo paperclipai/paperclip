@@ -413,6 +413,23 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(membersRefused.status).toBe(403);
   });
 
+  it("refuses a connection manager who shares another person's dedicated account through a group", async () => {
+    const company = await seedCompany();
+    const dedicated = await seedDedicatedConnection(company.companyId, company.botAgent);
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.companyId, principalType: "user", principalId: `${company.companyId}-operator`,
+      permissionKey: "tools:manage_connections", scope: null, grantedByUserId: `${company.companyId}-owner`,
+    });
+    const group = await createGroup(company.companyId, "Releases", [company.firstAgent, company.secondAgent]);
+
+    const refused = await request(app(company.companyId, "operator"))
+      .put(`/api/agent-groups/${group.body.id}/connections/${dedicated.connectionId}`).send({});
+
+    expect(refused.status).toBe(403);
+    expect(await sharedAgentIds(dedicated.grantId)).toEqual([]);
+    expect(await installedAgentIds(dedicated.connectionId)).toEqual([]);
+  });
+
   it("binds the connection's app profile for group members and removes only the group's bindings", async () => {
     const company = await seedCompany();
     const connectionId = await seedConnection(company.companyId, "per_user");
