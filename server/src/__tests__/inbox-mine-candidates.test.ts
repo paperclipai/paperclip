@@ -1322,4 +1322,280 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       await planDb.$client.end({ timeout: 1 });
     }
   });
+
+  it("ranks agent participation candidates identically across all channels, sort orders, archives, privacy, and UUID edge cases", async () => {
+    const companyId = randomUUID();
+    const foreignCompanyId = randomUUID();
+    const userId = `board-${randomUUID()}`;
+    const otherUserId = `other-${randomUUID()}`;
+    await ctx.db.insert(companies).values([
+      { id: companyId, name: "Agent Participation Co", issuePrefix: `A${companyId.slice(0, 6).toUpperCase()}` },
+      { id: foreignCompanyId, name: "Foreign Agent Co", issuePrefix: `X${foreignCompanyId.slice(0, 6).toUpperCase()}` },
+    ]);
+    const [targetAgent, otherAgent] = await ctx.db.insert(agents).values([
+      { companyId, name: "Target Agent", adapterType: "process", status: "active" },
+      { companyId, name: "Other Agent", adapterType: "process", status: "active" },
+    ]).returning();
+    const [foreignAgent] = await ctx.db.insert(agents).values([
+      { companyId: foreignCompanyId, name: "Foreign Agent", adapterType: "process", status: "active" },
+    ]).returning();
+
+    const named = new Map<string, string>();
+    const add = async (
+      name: string,
+      values: Partial<typeof issues.$inferInsert> = {},
+      minute = named.size + 1,
+    ) => {
+      const [row] = await ctx.db.insert(issues).values({
+        companyId,
+        title: name,
+        status: "todo",
+        priority: "medium",
+        createdByAgentId: otherAgent!.id,
+        assigneeAgentId: otherAgent!.id,
+        createdAt: at(minute),
+        updatedAt: at(minute),
+        ...values,
+      }).returning();
+      named.set(name, row!.id);
+      return row!.id;
+    };
+
+    // Included via all 4 agent participation channels:
+    const assignedId = await add("assigned to agent", { assigneeAgentId: targetAgent!.id, priority: "high" }, 10);
+    const createdId = await add("created by agent", { createdByAgentId: targetAgent!.id, priority: "critical" }, 12);
+    const commentedId = await add("commented by agent", { priority: "low" }, 5);
+    const deletedCommentId = await add("deleted comment by agent", { priority: "medium" }, 6);
+    const activityId = await add("activity by agent", { priority: "medium" }, 7);
+    const boostedByCommentId = await add("boosted by later comment", { assigneeAgentId: targetAgent!.id, priority: "medium" }, 2);
+    const boostedByLogId = await add("boosted by later log", { createdByAgentId: targetAgent!.id, priority: "medium" }, 3);
+    const archivedActiveId = await add("archived still archived", { assigneeAgentId: targetAgent!.id }, 20);
+    const archivedReactivatedId = await add("archived then reactivated", { assigneeAgentId: targetAgent!.id }, 21);
+    const searchHitId = await add("Invoice reconciliation agent task", { createdByAgentId: targetAgent!.id }, 22);
+
+    // Excluded decoys:
+    const unrelatedId = await add("unrelated issue", {}, 50);
+    const uppercaseEntityId = await add("uppercase activity entity", {}, 51);
+    const paddedEntityId = await add("padded unhyphenated activity entity", {}, 52);
+    const hiddenId = await add("hidden agent issue", { assigneeAgentId: targetAgent!.id, hiddenAt: at(1) }, 53);
+    const pluginOpId = await add("plugin op agent issue", { assigneeAgentId: targetAgent!.id, originKind: "plugin:demo:operation" }, 54);
+    const privateId = randomUUID();
+    await add("private other user agent issue", {
+      id: privateId,
+      assigneeAgentId: targetAgent!.id,
+      visibility: "private",
+      privacyRootIssueId: privateId,
+      responsibleUserId: otherUserId,
+    }, 55);
+    await ctx.db.insert(issues).values({
+      companyId: foreignCompanyId,
+      title: "foreign company issue",
+      assigneeAgentId: foreignAgent!.id,
+      createdAt: at(60),
+      updatedAt: at(60),
+    });
+
+    await ctx.db.insert(issueComments).values([
+      { companyId, issueId: commentedId, authorAgentId: targetAgent!.id, body: "agent note", createdAt: at(100) },
+      { companyId, issueId: deletedCommentId, authorAgentId: targetAgent!.id, body: "deleted agent note", deletedAt: at(101), createdAt: at(101) },
+      { companyId, issueId: boostedByCommentId, authorAgentId: otherAgent!.id, body: "later boost comment", createdAt: at(400) },
+      { companyId, issueId: archivedReactivatedId, authorUserId: otherUserId, body: "human reply reactivates", createdAt: at(450) },
+      { companyId, issueId: unrelatedId, authorAgentId: otherAgent!.id, body: "other agent comment", createdAt: at(500) },
+    ]);
+    await ctx.db.insert(activityLog).values([
+      { companyId, entityType: "issue", entityId: activityId, actorType: "agent", actorId: targetAgent!.id, agentId: targetAgent!.id, action: "issue.updated", createdAt: at(110) },
+      { companyId, entityType: "issue", entityId: boostedByLogId, actorType: "agent", actorId: otherAgent!.id, agentId: otherAgent!.id, action: "issue.updated", createdAt: at(410) },
+      // Local inbox audit must NOT boost canonical activity:
+      { companyId, entityType: "issue", entityId: commentedId, actorType: "user", actorId: userId, action: "issue.read_marked", createdAt: at(999) },
+      // Non-issue entity and malformed / non-canonical UUIDs must neither match nor throw:
+      { companyId, entityType: "heartbeat_run", entityId: unrelatedId, actorType: "agent", actorId: targetAgent!.id, agentId: targetAgent!.id, action: "heartbeat.run.created", createdAt: at(200) },
+      { companyId, entityType: "issue", entityId: "not-a-uuid", actorType: "agent", actorId: targetAgent!.id, agentId: targetAgent!.id, action: "issue.updated", createdAt: at(201) },
+      { companyId, entityType: "issue", entityId: "", actorType: "agent", actorId: targetAgent!.id, agentId: targetAgent!.id, action: "issue.updated", createdAt: at(202) },
+      { companyId, entityType: "issue", entityId: uppercaseEntityId.toUpperCase(), actorType: "agent", actorId: targetAgent!.id, agentId: targetAgent!.id, action: "issue.updated", createdAt: at(203) },
+      { companyId, entityType: "issue", entityId: `${paddedEntityId.replaceAll("-", "")}    `, actorType: "agent", actorId: targetAgent!.id, agentId: targetAgent!.id, action: "issue.updated", createdAt: at(204) },
+    ]);
+    await ctx.db.insert(issueInboxArchives).values([
+      { companyId, issueId: archivedActiveId, userId, archivedAt: at(300) },
+      { companyId, issueId: archivedReactivatedId, userId, archivedAt: at(300) },
+    ]);
+
+    const expectedIds = new Set([
+      assignedId,
+      createdId,
+      commentedId,
+      deletedCommentId,
+      activityId,
+      boostedByCommentId,
+      boostedByLogId,
+      archivedActiveId,
+      archivedReactivatedId,
+      searchHitId,
+    ]);
+    const readCondition = await issueReadSqlCondition(ctx.db, {
+      type: "board",
+      source: "session",
+      userId,
+      authorizingUserId: userId,
+    } as never);
+    const svc = issueService(ctx.db);
+
+    const viewAllFilters: IssueFilters = {
+      readCondition,
+      participantAgentId: targetAgent!.id,
+      listProjection: "index",
+      inboxArchive: { mode: "include", userId },
+      includeRoutineExecutions: true,
+      includeAgentCreatedTasks: true,
+      sortField: "updated",
+      sortDir: "desc",
+      limit: 100,
+    };
+
+    const allUpdated = await svc.list(companyId, viewAllFilters);
+    expect(new Set(allUpdated.map((r) => r.id))).toEqual(expectedIds);
+    for (const excluded of [unrelatedId, uppercaseEntityId, paddedEntityId, hiddenId, pluginOpId, privateId]) {
+      expect(allUpdated.map((r) => r.id)).not.toContain(excluded);
+    }
+    // Cutoff promotion and archive attribution parity:
+    expect(allUpdated[0]!.id).toBe(archivedReactivatedId);
+    expect(allUpdated[1]!.id).toBe(boostedByLogId);
+    expect(allUpdated[2]!.id).toBe(boostedByCommentId);
+    expect(allUpdated.find((r) => r.id === archivedActiveId)?.isArchivedForMe).toBe(true);
+    expect(allUpdated.find((r) => r.id === archivedReactivatedId)?.isArchivedForMe).toBe(false);
+
+    // Bounded cutoff page (`limit: 3`) promotes `boostedByCommentId` & `boostedByLogId` despite old `updatedAt`:
+    const top3 = await svc.list(companyId, { ...viewAllFilters, limit: 3 });
+    expect(top3.map((r) => r.id)).toEqual([archivedReactivatedId, boostedByLogId, boostedByCommentId]);
+    const page2 = await svc.list(companyId, { ...viewAllFilters, limit: 3, offset: 3 });
+    expect(page2.map((r) => r.id)).toEqual(allUpdated.slice(3, 6).map((r) => r.id));
+
+    // Compare against ground-truth full company list filtered to `expectedIds` across every sort order:
+    for (const variant of [
+      { sortField: "updated" as const, sortDir: "asc" as const, limit: 5, offset: 2 },
+      { sortField: "created" as const, sortDir: "desc" as const, limit: 5, offset: 1 },
+      { sortField: "created" as const, sortDir: "asc" as const, limit: 5, offset: 0 },
+      { sortField: "id" as const, sortDir: "asc" as const, limit: 4, offset: 2 },
+      { sortField: "id" as const, sortDir: "desc" as const, limit: 4, offset: 1 },
+      { sortField: undefined, sortDir: undefined, limit: 4, offset: 0 },
+      { sortField: undefined, sortDir: undefined, limit: undefined, offset: 0 },
+    ]) {
+      const fullCompany = await svc.list(companyId, {
+        ...viewAllFilters,
+        participantAgentId: undefined,
+        limit: undefined,
+        offset: 0,
+        sortField: variant.sortField,
+        sortDir: variant.sortDir,
+      });
+      const expectedSlice = fullCompany
+        .filter((row) => expectedIds.has(row.id))
+        .slice(variant.offset, variant.limit !== undefined ? variant.offset + variant.limit : undefined);
+      const actual = await svc.list(companyId, {
+        ...viewAllFilters,
+        sortField: variant.sortField,
+        sortDir: variant.sortDir,
+        limit: variant.limit,
+        offset: variant.offset,
+      });
+      expect(JSON.parse(JSON.stringify(actual))).toEqual(JSON.parse(JSON.stringify(expectedSlice)));
+    }
+
+    // Search + participantAgentId and archived-only view:
+    const searched = await svc.list(companyId, { ...viewAllFilters, q: "reconciliation" });
+    expect(searched.map((r) => r.id)).toEqual([searchHitId]);
+    const archivedOnly = await svc.list(companyId, {
+      ...viewAllFilters,
+      inboxArchive: { mode: "archived", userId },
+    });
+    expect(archivedOnly.map((r) => r.id)).toEqual([archivedActiveId]);
+    const emptyAgent = await svc.list(companyId, { ...viewAllFilters, participantAgentId: randomUUID() });
+    expect(emptyAgent).toEqual([]);
+  });
+
+  it("uses all three concurrent agent-participation partial indexes under force_generic_plan", async () => {
+    const companyId = randomUUID();
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "Agent Plan Co",
+      issuePrefix: `P${companyId.slice(0, 6).toUpperCase()}`,
+    });
+    const [targetAgent, noiseAgent] = await ctx.db.insert(agents).values([
+      { companyId, name: "Target Plan Agent", adapterType: "process", status: "active" },
+      { companyId, name: "Noise Plan Agent", adapterType: "process", status: "active" },
+    ]).returning();
+
+    // Seed enough unrelated rows so the planner prefers index scans over seq scans.
+    await ctx.db.$client.unsafe(
+      `insert into issues(id, company_id, title, status, created_by_agent_id, assignee_agent_id, created_at, updated_at)
+       select gen_random_uuid(), $1::uuid, 'Noise ' || n, 'done',
+              case when n <= 5 then $2::uuid else $3::uuid end,
+              case when n between 6 and 10 then $2::uuid else $3::uuid end,
+              '2026-01-01'::timestamptz + n * interval '1 second',
+              '2026-01-01'::timestamptz + n * interval '1 second'
+       from generate_series(1, 2500) n`,
+      [companyId, targetAgent!.id, noiseAgent!.id],
+    );
+    await ctx.db.$client.unsafe(
+      `insert into issue_comments(company_id, issue_id, author_agent_id, body, created_at)
+       select $1::uuid, i.id,
+              case when rn <= 5 then $2::uuid else $3::uuid end,
+              'Comment body ' || rn,
+              '2026-02-01'::timestamptz + rn * interval '1 second'
+       from (select id, row_number() over (order by id) rn from issues where company_id = $1) i
+       cross join generate_series(1, 2) g`,
+      [companyId, targetAgent!.id, noiseAgent!.id],
+    );
+    await ctx.db.$client.unsafe(
+      `insert into activity_log(company_id, entity_type, entity_id, actor_type, actor_id, agent_id, action, details, created_at)
+       select $1::uuid, 'issue', i.id::text, 'agent',
+              (case when rn <= 5 then $2::uuid else $3::uuid end)::text,
+              case when rn <= 5 then $2::uuid else $3::uuid end,
+              'issue.updated', '{}'::jsonb,
+              '2026-02-02'::timestamptz + rn * interval '1 second'
+       from (select id, row_number() over (order by id) rn from issues where company_id = $1) i
+       cross join generate_series(1, 2) g`,
+      [companyId, targetAgent!.id, noiseAgent!.id],
+    );
+    await ctx.db.$client.unsafe("VACUUM ANALYZE issues, issue_comments, activity_log");
+
+    const planDb = createDb(ctx.connectionString, { maxConnections: 1 });
+    try {
+      const svc = issueService(planDb);
+      const userId = `plan-user-${randomUUID()}`;
+      const readCondition = await issueReadSqlCondition(planDb, {
+        type: "board",
+        source: "session",
+        userId,
+        authorizingUserId: userId,
+      } as never);
+      const { queries } = await captureClientQueries(planDb, () =>
+        svc.list(companyId, {
+          readCondition,
+          participantAgentId: targetAgent!.id,
+          listProjection: "index",
+          inboxArchive: { mode: "include", userId },
+          includeRoutineExecutions: true,
+          includeAgentCreatedTasks: true,
+          sortField: "updated",
+          sortDir: "desc",
+          limit: 100,
+        }),
+      );
+
+      const candidateQuery = queries.find((q) => q.query.includes("direct_agent_issues AS MATERIALIZED"));
+      expect(candidateQuery).toBeDefined();
+      const candidatePlan = await explainGenericPlan(planDb, candidateQuery!);
+      const usedIndexes = new Set(candidatePlan.map((node) => node.index).filter(Boolean));
+      expect(usedIndexes).toContain("issues_company_agent_creator_idx");
+      expect(usedIndexes).toContain("issue_comments_company_agent_author_idx");
+      expect(usedIndexes).toContain("activity_log_company_agent_issue_idx");
+
+      const archiveQuery = queries.find((q) => q.query.includes(`from "issue_inbox_archives"`));
+      expect(archiveQuery).toBeDefined();
+      const archivePlan = await explainGenericPlan(planDb, archiveQuery!);
+      expect(archivePlan.some((node) => node.type === "Seq Scan" && node.relation === "issues")).toBe(false);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+  });
 });

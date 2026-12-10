@@ -38,6 +38,7 @@ import { assertNoCaseHandoffMutation, cancelCaseHandoffsForIssue, completeTermin
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition } from "./issue-participation-candidates.js";
+import { agentParticipationIssueIdsSubquery } from "./issue-agent-participation-candidates.js";
 import { selectIssueListCandidatePage } from "./issue-list-candidates.js";
 import {
   ISSUE_BATCH_CHUNK_CONCURRENCY,
@@ -3008,27 +3009,7 @@ async function getWorkspaceInheritanceIssue(
 }
 
 function participatedByAgentCondition(companyId: string, agentId: string) {
-  return sql<boolean>`
-    (
-      ${issues.createdByAgentId} = ${agentId}
-      OR ${issues.assigneeAgentId} = ${agentId}
-      OR EXISTS (
-        SELECT 1
-        FROM ${issueComments}
-        WHERE ${issueComments.issueId} = ${issues.id}
-          AND ${issueComments.companyId} = ${companyId}
-          AND ${issueComments.authorAgentId} = ${agentId}
-      )
-      OR EXISTS (
-        SELECT 1
-        FROM ${activityLog}
-        WHERE ${activityLog.companyId} = ${companyId}
-          AND ${activityLog.entityType} = 'issue'
-          AND ${activityLog.entityId} = ${issues.id}::text
-          AND ${activityLog.agentId} = ${agentId}
-      )
-    )
-  `;
+  return sql<boolean>`${issues.id} = ANY(ARRAY(${agentParticipationIssueIdsSubquery(companyId, agentId)}))`;
 }
 
 function myLastCommentAtExpr(companyId: string, userId: string) {
@@ -8394,6 +8375,9 @@ export function issueService(db: Db) {
       const participationCandidates = filters?.touchedCandidates === "participation"
         && touchedByUserId !== undefined && !hasSearch && !filters?.oneChildPerParent
         && options?.rows !== "blocker_attention_roots";
+      const agentParticipationCandidates = Boolean(filters?.participantAgentId)
+        && !participationCandidates && !hasSearch && !filters?.oneChildPerParent
+        && !filters?.issueIds && options?.rows !== "blocker_attention_roots";
       if (filters?.createdFromIssueId) {
         conditions.push(createdFromIssueCondition(companyId, filters.createdFromIssueId));
       }
@@ -8428,7 +8412,7 @@ export function issueService(db: Db) {
       } else if (assigneeAgentFilter) {
         conditions.push(eq(issues.assigneeAgentId, assigneeAgentFilter));
       }
-      if (filters?.participantAgentId) {
+      if (filters?.participantAgentId && !agentParticipationCandidates) {
         conditions.push(
           participatedByAgentCondition(companyId, filters.participantAgentId),
         );
@@ -8558,6 +8542,8 @@ export function issueService(db: Db) {
         companyId,
         filters,
         participationCandidates,
+        agentParticipationCandidates,
+        participantAgentId: filters?.participantAgentId,
         touchedByUserId,
         inboxArchivedByUserId,
         hasSearch,
@@ -8639,10 +8625,33 @@ export function issueService(db: Db) {
                 return inboxArchiveRowsForIssues(db, companyId, contextUserId, archiveTargetIds);
               })
             : Promise.resolve([]),
-          inboxArchive?.mode === "include" && archivedCondition
+          inboxArchive?.mode === "include"
             ? timePhase("active_archives", async () => {
-              const archived = await db.select({ id: issues.id }).from(issues)
-                .where(and(eq(issues.companyId, companyId), inArray(issues.id, targetIds), archivedCondition));
+              const archived = await db
+                .select({ id: issues.id })
+                .from(issueInboxArchives)
+                .innerJoin(
+                  issues,
+                  and(
+                    eq(issues.companyId, issueInboxArchives.companyId),
+                    eq(issues.id, issueInboxArchives.issueId),
+                  ),
+                )
+                .where(
+                  and(
+                    eq(issueInboxArchives.companyId, companyId),
+                    eq(issueInboxArchives.userId, inboxArchive.userId),
+                    sql`${issueInboxArchives.issueId} = ANY(${sql.param(targetIds)}::uuid[])`,
+                    eq(issues.companyId, companyId),
+                    sql`${issues.id} = ANY(${sql.param(targetIds)}::uuid[])`,
+                    sql<boolean>`NOT ${inboxArchiveReactivatedCondition(companyId, inboxArchive.userId, {
+                      issueId: sql`${issues.id}`,
+                      status: sql`${issues.status}`,
+                      completedAt: sql`${issues.completedAt}`,
+                      archivedAt: sql`${issueInboxArchives.archivedAt}`,
+                    })}`,
+                  ),
+                );
               return new Set(archived.map(row => row.id));
             })
             : Promise.resolve(null),
@@ -8661,8 +8670,7 @@ export function issueService(db: Db) {
       const overlapPageQueryWithWave3 =
         pageIds !== null &&
         filters?.listProjection === "index" &&
-        !includeBlockedInboxAttention &&
-        inboxArchive?.mode !== "include";
+        !includeBlockedInboxAttention;
 
       if (overlapPageQueryWithWave3 && candidateSelection?.parentIdByIssueId) {
         options?.onPageRowRefs?.(
