@@ -137,39 +137,56 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     expect(scopedTelemetryRunId()).toBeUndefined();
   });
 
-  it("falls back to issueId, nativeIssueId, or contextSnapshot.taskId when contextSnapshot.issueId is absent", async () => {
+  it("follows canonical runBoundIssueReference precedence including paperclipIssue.id while excluding taskKey", async () => {
     await seedCompanyAndAgent();
     const issueId = randomUUID();
     const nativeIssueId = randomUUID();
     const contextTaskId = randomUUID();
+    const nestedIssueId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Failed issue", createdByUserId: "user-creator" });
+    const [byNativeOverIssue] = await db
+      .insert(heartbeatRuns)
+      .values({ companyId, agentId, scopeKind: "issue", issueId, nativeIssueId, status: "failed", contextSnapshot: null })
+      .returning();
     const [byIssueId] = await db
       .insert(heartbeatRuns)
       .values({ companyId, agentId, scopeKind: "issue", issueId, status: "failed", contextSnapshot: null })
-      .returning();
-    const [byNativeIssueId] = await db
-      .insert(heartbeatRuns)
-      .values({ companyId, agentId, nativeIssueId, status: "failed", contextSnapshot: {} })
       .returning();
     const [byContextTaskId] = await db
       .insert(heartbeatRuns)
       .values({ companyId, agentId, status: "failed", contextSnapshot: { taskId: contextTaskId } })
       .returning();
+    const [byNestedPaperclipIssue] = await db
+      .insert(heartbeatRuns)
+      .values({ companyId, agentId, status: "failed", contextSnapshot: { paperclipIssue: { id: nestedIssueId } } })
+      .returning();
+    const [byTaskKeyOnly] = await db
+      .insert(heartbeatRuns)
+      .values({ companyId, agentId, status: "failed", contextSnapshot: { taskKey: "lifecycle:op-1" } })
+      .returning();
 
+    await emitAgentTaskRun(db, byNativeOverIssue);
+    await emitAgentTaskRunById(db, { companyId, runId: byNativeOverIssue.id });
     await emitAgentTaskRun(db, byIssueId);
     await emitAgentTaskRunById(db, { companyId, runId: byIssueId.id });
-    await emitAgentTaskRun(db, byNativeIssueId);
-    await emitAgentTaskRunById(db, { companyId, runId: byNativeIssueId.id });
     await emitAgentTaskRun(db, byContextTaskId);
     await emitAgentTaskRunById(db, { companyId, runId: byContextTaskId.id });
+    await emitAgentTaskRun(db, byNestedPaperclipIssue);
+    await emitAgentTaskRunById(db, { companyId, runId: byNestedPaperclipIssue.id });
+    await emitAgentTaskRun(db, byTaskKeyOnly);
+    await emitAgentTaskRunById(db, { companyId, runId: byTaskKeyOnly.id });
 
     expect(mockTrackAgentTaskRun.mock.calls.map((call) => call[1].taskId)).toEqual([
-      issueId,
-      issueId,
       nativeIssueId,
       nativeIssueId,
+      issueId,
+      issueId,
       contextTaskId,
       contextTaskId,
+      nestedIssueId,
+      nestedIssueId,
+      undefined,
+      undefined,
     ]);
   });
 

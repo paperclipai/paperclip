@@ -123,9 +123,15 @@ export function createPostHogDirectTransport(
   let announcedVariantResolved = false;
   let announcedIdentity: { stackSlug: string | null; primaryHost: string | null; stackUrl: string | null } | null = null;
   let latestIdentity: { stackSlug: string; primaryHost: string; stackUrl: string } | null = null;
-  let announcedStackUrl: string | null = null;
   let explicitCloudTrialInferenceEnabled: boolean | null = null;
   let explicitOnboardingVariant: OnboardingVariant | null = null;
+  const configuredStackUrl = normalizeCloudStackUrl(config.stackUrl);
+
+  const activeStackUrl = (fallbackPrimaryHost?: string | null): string | null =>
+    latestIdentity?.stackUrl ??
+    configuredStackUrl ??
+    normalizeCloudStackUrl(fallbackPrimaryHost ?? announcedIdentity?.primaryHost) ??
+    null;
 
   const effectiveCloudTrialInferenceEnabled = (): boolean =>
     explicitCloudTrialInferenceEnabled ??
@@ -230,7 +236,7 @@ export function createPostHogDirectTransport(
   const identifyWorkspaceGroup = (
     client: PostHogNodeClient,
     activeConfig: CloudPostHogConfig,
-    identity: { stackSlug: string | null; primaryHost: string | null; stackUrl: string | null },
+    identity: { stackSlug: string | null; primaryHost: string | null },
   ) => {
     const variant = normalizeOnboardingVariant(
       activeConfig.onboardingVariant ??
@@ -239,14 +245,13 @@ export function createPostHogDirectTransport(
           : DEFAULT_ONBOARDING_VARIANT),
     );
     const resolved = activeConfig.onboardingVariantResolved === true;
-    const stackUrl = identity.stackUrl ?? activeConfig.stackUrl ?? normalizeCloudStackUrl(identity.primaryHost) ?? null;
     captureWorkspaceGroupIdentify(
       client,
       activeConfig.stackId,
       {
         stack_slug: identity.stackSlug,
         primary_host: identity.primaryHost,
-        ...(stackUrl ? { stack_url: stackUrl } : {}),
+        ...(activeConfig.stackUrl ? { stack_url: activeConfig.stackUrl } : {}),
         environment: activeConfig.environment,
         cloud_trial_inference_enabled: activeConfig.cloudTrialInferenceEnabled,
         cloud_trial_inference_cohort: cloudTrialInferenceCohort(activeConfig.cloudTrialInferenceEnabled),
@@ -281,7 +286,7 @@ export function createPostHogDirectTransport(
     const activeConfig = currentConfig();
     void clientPromise
       .then(async (client) => {
-        identifyWorkspaceGroup(client, activeConfig, { stackSlug, primaryHost, stackUrl });
+        identifyWorkspaceGroup(client, activeConfig, { stackSlug, primaryHost });
         await client.flush();
       })
       .catch(() => {
@@ -306,19 +311,23 @@ export function createPostHogDirectTransport(
     const enabled = effectiveCloudTrialInferenceEnabled();
     const onboardingVariant = effectiveOnboardingVariant();
     const onboardingVariantResolved = isVariantResolved();
-    const stackUrl = latestIdentity?.stackUrl ?? announcedStackUrl ?? config.stackUrl;
-    return enabled === config.cloudTrialInferenceEnabled &&
+    const stackUrl = activeStackUrl() ?? undefined;
+    if (
+      enabled === config.cloudTrialInferenceEnabled &&
       onboardingVariant === config.onboardingVariant &&
       onboardingVariantResolved === Boolean(config.onboardingVariantResolved) &&
       stackUrl === config.stackUrl
-      ? config
-      : {
-          ...config,
-          ...(stackUrl ? { stackUrl } : {}),
-          cloudTrialInferenceEnabled: enabled,
-          onboardingVariant,
-          onboardingVariantResolved,
-        };
+    ) {
+      return config;
+    }
+    const { stackUrl: _ignoredStackUrl, ...restConfig } = config;
+    return {
+      ...restConfig,
+      ...(stackUrl ? { stackUrl } : {}),
+      cloudTrialInferenceEnabled: enabled,
+      onboardingVariant,
+      onboardingVariantResolved,
+    };
   };
 
   const getClient = () => {
@@ -355,14 +364,16 @@ export function createPostHogDirectTransport(
     const identity = latestIdentity ?? {
       stackSlug: startup.stackSlug,
       primaryHost: startup.primaryHost,
-      stackUrl: config.stackUrl ?? normalizeCloudStackUrl(startup.primaryHost) ?? null,
     };
-    announcedStackUrl = identity.stackUrl;
+    announcedIdentity = {
+      stackSlug: identity.stackSlug,
+      primaryHost: identity.primaryHost,
+      stackUrl: activeStackUrl(identity.primaryHost),
+    };
     const activeConfig = currentConfig();
     announcedCohort = activeConfig.cloudTrialInferenceEnabled;
     announcedVariant = normalizeOnboardingVariant(activeConfig.onboardingVariant);
     announcedVariantResolved = activeConfig.onboardingVariantResolved === true;
-    announcedIdentity = { ...identity };
     identifyWorkspaceGroup(client, activeConfig, identity);
     capture(
       client,

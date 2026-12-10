@@ -7,6 +7,7 @@ import { parseObject } from "../adapters/utils.js";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
+import { runBoundIssueContextSnapshotProjection, runBoundIssueReference } from "./issue-creation-source.js";
 import { reportFinalizedRunDiagnostics } from "./run-platform-diagnostics.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
@@ -254,13 +255,7 @@ export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void>
     const client = getTelemetryClient();
     if (!client) return;
 
-    const context = parseObject(run.contextSnapshot);
-    const taskId =
-      readNonEmptyString(run.issueId) ??
-      readNonEmptyString(run.nativeIssueId) ??
-      readNonEmptyString(context.issueId) ??
-      readNonEmptyString(context.taskId) ??
-      undefined;
+    const taskId = runBoundIssueReference(run, { includeTaskKey: false }) ?? undefined;
     const taskRowId = taskId && UUID_RE.test(taskId) ? taskId : null;
 
     const agent = await db
@@ -359,7 +354,7 @@ export async function emitAgentTaskRunById(
         finishedAt: heartbeatRuns.finishedAt,
         usageJson: heartbeatRuns.usageJson,
         responsibleUserId: heartbeatRuns.responsibleUserId,
-        contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId', 'taskId', ${heartbeatRuns.contextSnapshot}->'taskId')`,
+        contextSnapshot: runBoundIssueContextSnapshotProjection({ includeTaskKey: false }),
         errorCode: heartbeatRuns.errorCode,
         error: heartbeatRuns.error,
         stderrExcerpt: heartbeatRuns.stderrExcerpt,
