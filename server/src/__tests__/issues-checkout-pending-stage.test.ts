@@ -17,8 +17,6 @@ vi.mock("../services/agent-interaction-policy.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/agent-interaction-policy.js")>();
   return {
     ...actual,
-    // Checkout calls this first in its write transaction, after its first pending-stage read.
-    // A test sets beforeWrite to make a concurrent write land in that gap.
     assertAgentInteraction: async (...args: Parameters<typeof actual.assertAgentInteraction>) => {
       const concurrentWrite = checkoutRace.beforeWrite;
       if (concurrentWrite && args[1].operation === "assign") {
@@ -165,7 +163,6 @@ const support = await getEmbeddedPostgresTestSupport();
       { id: reviewerRunId, companyId: seeded.companyId, agentId: seeded.firstReviewerId, status: "running" },
     ]);
     await db.update(issues).set({ executionRunId: executorRunId }).where(eq(issues.id, seeded.issueId));
-    // The executor's run ends and hands the issue to review before its execution lock is released.
     checkoutRace.beforeWrite = async () => {
       await db.update(heartbeatRuns)
         .set({ status: "failed", finishedAt: new Date() })

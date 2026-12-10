@@ -12923,9 +12923,6 @@ export function issueService(db: Db) {
         });
       }
 
-      // While a stage is pending, checkout by the assignee returns the issue unchanged.
-      // A review handoff can start a stage after this read, so each checkout write below
-      // also refuses such a row (notOwnPendingStage), under the row lock of its UPDATE.
       const loadOwnPendingStageIssue = () =>
         db
           .select()
@@ -13178,7 +13175,6 @@ export function issueService(db: Db) {
         return enriched;
       }
 
-      // A write above can refuse the row because a stage became pending after the first read.
       const pendingStageAfterWrite = await loadOwnPendingStageIssue();
       if (pendingStageAfterWrite) {
         const [enriched] = await withIssueLabels(db, [pendingStageAfterWrite]);
