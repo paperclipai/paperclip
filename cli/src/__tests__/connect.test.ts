@@ -71,7 +71,7 @@ describe("connect command", () => {
     vi.restoreAllMocks();
   });
 
-  it("drives the interactive board profile flow through prompts and context writes", async () => {
+  it.each(["user", "board"])("connects a human profile with --persona %s", async (persona) => {
     const contextPath = createTempContextPath();
     vi.mocked(prompts.text).mockResolvedValue(API_BASE);
     vi.mocked(prompts.select).mockResolvedValue(COMPANY_ID);
@@ -97,7 +97,7 @@ describe("connect command", () => {
     await createProgram().parseAsync([
       "connect",
       "--persona",
-      "board",
+      persona,
       "--profile",
       "cli-board",
       "--token-name",

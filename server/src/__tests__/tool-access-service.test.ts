@@ -20829,7 +20829,7 @@ describeEmbeddedPostgres("tool access service", () => {
       added: 2,
       removed: 0,
     });
-    expect(byType.disconnected?.actorDisplayName).toBe("The board");
+    expect(byType.disconnected?.actorDisplayName).toBe("User");
     expect(byType.actions_quarantined?.details).toMatchObject({ count: 3 });
   });
 

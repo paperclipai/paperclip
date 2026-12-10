@@ -5,7 +5,7 @@ import type { Agent, Company } from "@paperclipai/shared";
 import { createAgentKeySchema, createBoardApiKeySchema } from "@paperclipai/shared";
 import { loginBoardCli } from "../../client/board-auth.js";
 import { PaperclipApiClient } from "../../client/http.js";
-import { resolveProfile, readContext, setCurrentProfile, upsertProfile } from "../../client/context.js";
+import { parseCliPersona, resolveProfile, readContext, setCurrentProfile, upsertProfile } from "../../client/context.js";
 import {
   addCommonClientOptions,
   apiPath,
@@ -39,7 +39,7 @@ export function registerConnectCommand(program: Command): void {
     program
       .command("connect")
       .description("Interactively connect the CLI as a user or agent")
-      .option("--persona <persona>", "Persona to configure: user or agent")
+      .option("--persona <persona>", "Persona to configure: user or agent", parseCliPersona)
       .option("--api-key-env-var-name <name>", "Env var name to store in the profile", "PAPERCLIP_API_KEY")
       .option("--token-name <name>", "Token label to create")
       .action(async (opts: ConnectOptions) => {
@@ -161,8 +161,8 @@ async function verifyHealth(apiBase: string): Promise<void> {
   await api.get("/api/health");
 }
 
-async function choosePersona(input: string | undefined): Promise<"board" | "agent"> {
-  if (input === "board" || input === "agent") return input;
+async function choosePersona(input: ConnectOptions["persona"]): Promise<"board" | "agent"> {
+  if (input) return input;
   const selected = await p.select({
     message: "Connect as",
     options: [

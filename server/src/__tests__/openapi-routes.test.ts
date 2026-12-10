@@ -389,7 +389,7 @@ describe("openapi routes", () => {
   it("tells agents managed-agent profiles are created with the CLI, not a web page", () => {
     const route = buildOpenApiSpec().paths["/api/companies/{companyId}/managed-agent-profiles"];
     for (const operation of [route.get, route.post]) {
-      expect(operation.description).toContain("Board only");
+      expect(operation.description).toContain("Users only");
       expect(operation.description).toContain("There is no web page");
     }
     expect(route.post.description).toContain("paperclipai managed-agent setup --company-id <companyId>");

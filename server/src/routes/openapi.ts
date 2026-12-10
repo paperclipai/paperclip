@@ -2232,7 +2232,7 @@ registry.registerPath({
   tags: ["cloud"],
   summary: "Get Cloud starter inference status for a company",
   description:
-    "Requires an authenticated board session with access to companyId. Returns starter-inference state, trial-bound agents, and whether the caller can migrate them (canMigrate).",
+    "Requires an authenticated user session with access to companyId. Returns starter-inference state, trial-bound agents, and whether the caller can migrate them (canMigrate).",
   request: {
     params: z.object({ companyId: z.string().uuid() }),
     query: z.object({
@@ -2270,7 +2270,7 @@ registry.registerPath({
   tags: ["cloud"],
   summary: "Record Cloud starter inference onboarding exposure or prompt telemetry",
   description:
-    "Requires an authenticated board session with access to companyId. Emits Cloud-only PostHog funnel events (no-op on self-hosted instances).",
+    "Requires an authenticated user session with access to companyId. Emits Cloud-only PostHog funnel events (no-op on self-hosted instances).",
   request: {
     params: z.object({ companyId: z.string().uuid() }),
     body: jsonBody(cloudTrialTelemetryEventSchema),
@@ -2288,7 +2288,7 @@ registry.registerPath({
   tags: ["cloud"],
   summary: "Record server-side onboarding funnel telemetry",
   description:
-    "Requires an authenticated board session (and company access when companyId is supplied). Validates strict allowlisted event fields and forwards Cloud-only PostHog funnel events server-side. Sets X-Paperclip-Telemetry-Delivered to 1 when direct PostHog delivery is active, or 0 otherwise.",
+    "Requires an authenticated user session (and company access when companyId is supplied). Validates strict allowlisted event fields and forwards Cloud-only PostHog funnel events server-side. Sets X-Paperclip-Telemetry-Delivered to 1 when direct PostHog delivery is active, or 0 otherwise.",
   request: {
     body: jsonBody(onboardingTelemetryEventSchema),
   },
@@ -2520,7 +2520,7 @@ for (const [method, path, summary, body] of browserUseOperations) {
   });
 }
 
-// Voice endpoints accept current authenticated board sessions (or local implicit board),
+// Voice endpoints accept current authenticated user sessions (or local implicit board),
 // never agent keys or board API keys. Provider callbacks use signatures and are
 // intentionally documented separately from this board API contract.
 const voiceSessionResponseSchema = z.object({id:z.string().uuid(), companyId:z.string().uuid(), endpointId:z.string().uuid(), issueId:z.string().uuid(), assignedAgentId:z.string().uuid(), state:z.enum(VOICE_SESSION_STATES), mode:z.enum(["browser","inbound_phone","outbound_phone"]), generation:z.number().int(), callerAuthority:z.enum(["member","instance_admin","local_board","guest_intake","pending_approval"]), replyCursor:z.number().int(), createdAt:z.string(), expiresAt:z.string(), endedAt:z.string().nullable(), errorCode:z.string().nullable()}).strict();
@@ -3948,7 +3948,7 @@ registry.registerPath({
   tags: ["secrets"],
   summary: "Bind an existing company secret to an agent's environment variable, or propose a new company secret, for approval",
   description:
-    "This is how an agent gives itself or an agent in its reporting line (targetAgentId) access to a company secret: send kind \"binding\" with the secret's id from the secrets catalog and the agent configuration path (configPath, e.g. env.DEPLOY_API_KEY). Agents cannot PATCH agent configuration with secret refs; a board member approves the proposal, which applies the binding. Send kind \"secret\" to propose storing a new value.",
+    "This is how an agent gives itself or an agent in its reporting line (targetAgentId) access to a company secret: send kind \"binding\" with the secret's id from the secrets catalog and the agent configuration path (configPath, e.g. env.DEPLOY_API_KEY). Agents cannot PATCH agent configuration with secret refs; an authorized user approves the proposal, which applies the binding. Send kind \"secret\" to propose storing a new value.",
   request: { body: jsonBody(createAgentSecretProposalSchema) },
   responses: {
     201: r.ok(),
@@ -4653,7 +4653,7 @@ registry.registerPath({
   path: "/api/companies/by-prefix/{companyPrefix}/inbox/mine",
   tags: ["issues"],
   summary: "Get the user's initial Mine inbox by company issue prefix",
-  description: "Board-only presentation read equivalent to GET /api/companies/{companyId}/inbox/mine, resolving the company by its URL issuePrefix so cold browser loads can start the Mine snapshot in parallel with JS and session bootstrap. Returns 404 when the prefix does not match an accessible company.",
+  description: "User-only presentation read equivalent to GET /api/companies/{companyId}/inbox/mine, resolving the company by its URL issuePrefix so cold browser loads can start the Mine snapshot in parallel with JS and session bootstrap. Returns 404 when the prefix does not match an accessible company.",
   request: { params: z.object({ companyPrefix: z.string() }) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 429: r.tooManyRequests },
 });
@@ -4703,7 +4703,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/issues/summaries",
   tags: ["issues"],
   summary: "Get authorized recent-task summaries",
-  description: "Accepts one to fifty comma-separated UUIDs, bounded before deduplication. IDs are trimmed and normalized to lowercase. Repeated, array and nested query syntax is rejected, including mixed forms. Returns accessible, visible tasks in request order; unavailable IDs are omitted. With navigation=true, board viewers receive personal navigation state, including whether each task is archived for them. This private, no-store read excludes full task and workspace enrichment.",
+  description: "Accepts one to fifty comma-separated UUIDs, bounded before deduplication. IDs are trimmed and normalized to lowercase. Repeated, array and nested query syntax is rejected, including mixed forms. Returns accessible, visible tasks in request order; unavailable IDs are omitted. With navigation=true, signed-in users receive personal navigation state, including whether each task is archived for them. This private, no-store read excludes full task and workspace enrichment.",
   request: {
     params: z.object({ companyId: z.string() }),
     query: z.object({
@@ -8293,7 +8293,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/managed-agent-profiles",
   tags: ["agents"],
   summary: "Create or operator-attest a Claude Managed Agent profile",
-  description: "Users only: agent credentials get 403. A Claude Managed Agent runs on Anthropic's managed-agents beta. A user creates the company profile with an Anthropic API-key secret and a limited environment (no hosts, no packages), attests its qualification and explicitly acknowledges stateful retention before it can be enabled. There is no web page for this: the user runs the CLI command `paperclipai managed-agent setup --company-id <companyId> --profile-key <key> --display-name <name> --api-key-secret-id <secretId> --acknowledge-retention` with ANTHROPIC_API_KEY set in their shell (add --probe for a read-only qualification check first). It creates or adopts the limited Anthropic Agent and Environment, qualifies them and calls this route with board credentials. The secret itself is added on the company Secrets page, /<prefix>/company/settings/secrets.",
+  description: "Users only: agent credentials get 403. A Claude Managed Agent runs on Anthropic's managed-agents beta. A user creates the company profile with an Anthropic API-key secret and a limited environment (no hosts, no packages), attests its qualification and explicitly acknowledges stateful retention before it can be enabled. There is no web page for this: the user runs the CLI command `paperclipai managed-agent setup --company-id <companyId> --profile-key <key> --display-name <name> --api-key-secret-id <secretId> --acknowledge-retention` with ANTHROPIC_API_KEY set in their shell (add --probe for a read-only qualification check first). It creates or adopts the limited Anthropic Agent and Environment, qualifies them and calls this route with user credentials. The secret itself is added on the company Secrets page, /<prefix>/company/settings/secrets.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(
@@ -8414,7 +8414,7 @@ registry.registerPath({
   method: "get",
   path: "/api/companies/{companyId}/assigned-work-invariant",
   tags: ["runs"],
-  summary: "Report open agent tasks without a live run, pending start or wait on a person (board only)",
+  summary: "Report open agent tasks without a live run, pending start or wait on a person (users only)",
   request: { params: z.object({ companyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
 });
@@ -9962,7 +9962,7 @@ const tailscaleErrors = { 400: r.badRequest, 401: r.unauthorized, 403: r.forbidd
 registry.registerPath({
   method: "get", path: "/api/companies/{companyId}/tailscale-connections", tags: ["tailscale"],
   summary: "List company Tailscale connections",
-  description: "Requires an instance administrator with company access, or local implicit board access. Returns connection metadata without credentials or node state.",
+  description: "Requires an instance administrator with company access, or local implicit user access. Returns connection metadata without credentials or node state.",
   request: { params: tailscaleCompanyParams },
   responses: { 200: r.ok(z.array(tailscaleConnectionResponse)), ...tailscaleErrors },
 });
@@ -9970,7 +9970,7 @@ registry.registerPath({
 registry.registerPath({
   method: "post", path: "/api/companies/{companyId}/tailscale-connections", tags: ["tailscale"],
   summary: "Start Tailscale device sign-in",
-  description: "Requires an instance administrator with company access, or local implicit board access. Starts device sign-in without a Cloud broker or OAuth app. Reuses an unexpired sign-in for connectionId; a connected network must be disconnected before replacement. Pending sign-in is bound to its initiating user and has a fixed ten-minute deadline. The authorization URL is present when sign-in is ready; needsApproval identifies a device waiting for tailnet administrator approval.",
+  description: "Requires an instance administrator with company access, or local implicit user access. Starts device sign-in without a Cloud broker or OAuth app. Reuses an unexpired sign-in for connectionId; a connected network must be disconnected before replacement. Pending sign-in is bound to its initiating user and has a fixed ten-minute deadline. The authorization URL is present when sign-in is ready; needsApproval identifies a device waiting for tailnet administrator approval.",
   request: { params: tailscaleCompanyParams, body: jsonBody(z.object({
     name: z.string().trim().min(1).max(100).default("My tailnet"), connectionId: z.string().uuid().optional(),
   }).strict()) },
@@ -9980,7 +9980,7 @@ registry.registerPath({
 registry.registerPath({
   method: "post", path: "/api/companies/{companyId}/tailscale-connections/{connectionId}/device-login", tags: ["tailscale"],
   summary: "Resume Tailscale device sign-in and read its progress",
-  description: "Requires the initiating user to retain instance-admin and company access, or local implicit board access. Resumes the private client for an existing sign-in without extending its deadline. Returns connection metadata, an optional sign-in URL or device approval flag, and expiresAt (null when no sign-in is pending). Does not return credentials or node state.",
+  description: "Requires the initiating user to retain instance-admin and company access, or local implicit user access. Resumes the private client for an existing sign-in without extending its deadline. Returns connection metadata, an optional sign-in URL or device approval flag, and expiresAt (null when no sign-in is pending). Does not return credentials or node state.",
   request: { params: tailscaleConnectionParams },
   responses: { 200: tailscaleDeviceLoginResponse, ...tailscaleErrors },
 });
@@ -9988,7 +9988,7 @@ registry.registerPath({
 registry.registerPath({
   method: "get", path: "/api/companies/{companyId}/tailscale-connections/{connectionId}/devices", tags: ["tailscale"],
   summary: "List machines on a connected tailnet",
-  description: "Requires an instance administrator with company access, or local implicit board access. Resolves devices through this connection's private network client.",
+  description: "Requires an instance administrator with company access, or local implicit user access. Resolves devices through this connection's private network client.",
   request: { params: tailscaleConnectionParams },
   responses: { 200: r.ok(z.array(z.object({
     id: z.string(), name: z.string(), hostname: z.string(), address: z.string(), os: z.string(), online: z.boolean(),
@@ -9998,7 +9998,7 @@ registry.registerPath({
 registry.registerPath({
   method: "delete", path: "/api/companies/{companyId}/tailscale-connections/{connectionId}", tags: ["tailscale"],
   summary: "Disconnect a Tailscale network",
-  description: "Requires an instance administrator with company access, or local implicit board access. Invalidates pending consent and stops the private client. Keeps the saved connection record and does not remove the target machine from its tailnet.",
+  description: "Requires an instance administrator with company access, or local implicit user access. Invalidates pending consent and stops the private client. Keeps the saved connection record and does not remove the target machine from its tailnet.",
   request: { params: tailscaleConnectionParams },
   responses: { 200: r.ok(tailscaleConnectionResponse), ...tailscaleErrors },
 });
@@ -10006,7 +10006,7 @@ registry.registerPath({
 registry.registerPath({
   method: "post", path: "/api/companies/{companyId}/tailscale-connections/{connectionId}/pairing", tags: ["tailscale"],
   summary: "Prepare an SSH machine pairing command",
-  description: "Requires an instance administrator with company access, or local implicit board access. Generates a fresh SSH key, stores its private half in the company vault, and returns its secret ID and public install command.",
+  description: "Requires an instance administrator with company access, or local implicit user access. Generates a fresh SSH key, stores its private half in the company vault, and returns its secret ID and public install command.",
   request: { params: tailscaleConnectionParams, body: jsonBody(z.object({
     deviceId: z.string().min(1).max(256), port: z.number().int().min(1).max(65535).default(22),
   }).strict()) },
@@ -10075,7 +10075,7 @@ const agentSetupAgentErrors = {
 registry.registerPath({
   method: "post", path: "/api/companies/{companyId}/agent-setup-progress", tags: ["agent-setup-progress"],
   summary: "Create a setup checklist for a person's own agent",
-  description: "Board only. For aws_connection, subjectId must be a connection of this company that the caller may configure. Creates an empty checklist and returns it with a bearer token (shown once; only its hash is kept) and the URLs the agent uses to set the checklist, update items and finish. The token works for six hours and can only write to this checklist.",
+  description: "Users only. For aws_connection, subjectId must be a connection of this company that the caller may configure. Creates an empty checklist and returns it with a bearer token (shown once; only its hash is kept) and the URLs the agent uses to set the checklist, update items and finish. The token works for six hours and can only write to this checklist.",
   request: { params: z.object({ companyId: z.string().uuid() }), body: { content: { "application/json": { schema: createAgentSetupProgressSchema } } } },
   responses: {
     201: r.ok(z.object({ progress: agentSetupProgressDoc, token: z.string(), urls: z.object({ checklist: z.string().url(), item: z.string(), finish: z.string().url() }).strict() }).strict()),
@@ -10086,7 +10086,7 @@ registry.registerPath({
 registry.registerPath({
   method: "get", path: "/api/agent-setup-progress/{id}", tags: ["agent-setup-progress"],
   summary: "Read a setup checklist",
-  description: "Board only, for the person who started the setup; anyone else gets 404. Updates also arrive as agent_setup_progress.updated live events.",
+  description: "Users only, for the person who started the setup; anyone else gets 404. Updates also arrive as agent_setup_progress.updated live events.",
   request: { params: agentSetupProgressId },
   responses: { 200: r.ok(agentSetupProgressDoc), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
@@ -10118,7 +10118,7 @@ registry.registerPath({
 registry.registerPath({
   method: "get", path: "/api/companies/{companyId}/workload-identity", tags: ["workload-identity"],
   summary: "Company workload identity issuer and key states",
-  description: "Board only. Returns the issuer (or why it is unavailable) and the published keys. No private key material.",
+  description: "Users only. Returns the issuer (or why it is unavailable) and the published keys. No private key material.",
   request: { params: workloadIdentityParams },
   responses: { 200: r.ok(workloadIdentityKeyState), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
@@ -10126,7 +10126,7 @@ registry.registerPath({
 registry.registerPath({
   method: "post", path: "/api/companies/{companyId}/workload-identity/rotation", tags: ["workload-identity"],
   summary: "Rotate the company workload identity signing key",
-  description: "Board only. begin publishes a next key; complete makes it sign after 24 hours of publication; emergency replaces every key at once. Each step writes its activity entry in the same transaction as the key change.",
+  description: "Users only. begin publishes a next key; complete makes it sign after 24 hours of publication; emergency replaces every key at once. Each step writes its activity entry in the same transaction as the key change.",
   request: { params: workloadIdentityParams, body: jsonBody(z.object({ step: z.enum(["begin", "complete", "emergency"]) }).strict()) },
   responses: { 200: r.ok(z.object({
     step: z.enum(["begin", "complete", "emergency"]), keyId: z.string(), created: z.boolean().optional(), state: workloadIdentityKeyState,
@@ -10924,7 +10924,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/link-previews/cached",
   tags: ["companies"],
   summary: "Read a batch of stored link statuses without contacting providers",
-  description: `Board-only and company/viewer scoped. Reads at most ${LINK_PREVIEW_BATCH_LIMIT} URLs. Canonical links are reused across tasks. Stale records have maxAgeMs zero; absent records are omitted. This is a read-only cache projection.`,
+  description: `User-only and company/viewer scoped. Reads at most ${LINK_PREVIEW_BATCH_LIMIT} URLs. Canonical links are reused across tasks. Stale records have maxAgeMs zero; absent records are omitted. This is a read-only cache projection.`,
   request: {
     params: z.object({ companyId: z.string() }),
     query: z.object({ url: z.union([z.string().max(2048), z.array(z.string().max(2048)).min(1).max(LINK_PREVIEW_BATCH_LIMIT)]) }),
@@ -11474,7 +11474,7 @@ registerCurrentRoute({
   path: "/api/health/dev-server/restart",
   tags: ["health"],
   summary: "Request a managed dev-server instance restart",
-  description: "Request a restart of this Paperclip instance through its managed development-server supervisor. In authenticated deployments this requires a user account; an agent credential does not inherit user access from its responsible user or from a chat request. Hand that operation to an authorized board/operator when the route denies the current agent. Returns 404 when no managed supervisor is available and 409 when no restart is required. Acceptance is not proof that the restart completed. This operation does not delete stored conversations or task comments.",
+  description: "Request a restart of this Paperclip instance through its managed development-server supervisor. In authenticated deployments this requires a user account; an agent credential does not inherit user access from its responsible user or from a chat request. Hand that operation to an authorized user when the route denies the current agent. Returns 404 when no managed supervisor is available and 409 when no restart is required. Acceptance is not proof that the restart completed. This operation does not delete stored conversations or task comments.",
   responses: {
     202: r.ok(),
     403: r.forbidden,
@@ -12376,7 +12376,7 @@ registerCurrentRoute({
 });
 
 const ADDRESSED_CONNECTION_REQUEST = "Person-only: a connection request card is addressed to one person, its addresseeUserId. "
-  + "Only that person, signed in to their own browser, can open its setup, connect their account or decline it. The server refuses every other member, user and agent, so nobody can finish it for them. "
+  + "Only that person, signed in to their own browser, can open its setup, connect their account or decline it. The server refuses all other users and agents, so nobody can finish it for them. "
   + "When someone else offers to finish it, tell them the addressee must connect their own account from the card on its task, linked as [<identifier>](/<prefix>/issues/<identifier>). "
   + "Do not create another request for the addressee and do not search for another route.";
 
@@ -12626,7 +12626,7 @@ registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/observability/status", tags: ["agent-observability"],
   summary: "Read whether the company's agent trace export (observability to an OTLP collector or Braintrust) is configured and enabled",
   description: "Readable by the company's agents and members. Reports whether company agent trace export to an OpenTelemetry (OTLP) collector or Braintrust is configured, enabled, has saved credentials, and the result of its latest delivery test. It never returns the destination or any credential. "
-    + "Use it to answer what is saved for the company's trace export or test collector; agent configuration and company secrets do not hold these settings. Board connection managers change them in Company settings, Agent observability, at /<prefix>/company/settings.",
+    + "Use it to answer what is saved for the company's trace export or test collector; agent configuration and company secrets do not hold these settings. Connection managers change them in Company settings, Agent observability, at /<prefix>/company/settings.",
   responses: { 200: r.ok(z.object({
     configured: z.boolean(), enabled: z.boolean(), provider: z.enum(["otlp", "braintrust"]).nullable(),
     credentialsConfigured: z.boolean(), updatedAt: z.string().datetime().nullable(),
@@ -14827,7 +14827,7 @@ for (const route of [
   {
     method: "get",
     path: "/api/whoami",
-    summary: "Inspect current authenticated board or agent identity",
+    summary: "Inspect current authenticated user or agent identity",
     status: 200,
     query: z.object({
       companyId: z.string().optional(),
