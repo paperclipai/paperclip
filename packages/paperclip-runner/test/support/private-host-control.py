@@ -6,6 +6,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 
 LIMIT = 16 * 1024
@@ -57,10 +58,11 @@ def main():
     parent = socket.socket(fileno=parent_fd)
     os.dup2(child_fd, 4, inheritable=True)
     os.close(child_fd)
+    diagnostics = tempfile.TemporaryFile()
     try:
         child = subprocess.Popen(
             sys.argv[1:] + ["--host-control-fd", "4"],
-            pass_fds=(4,), stdin=subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr,
+            pass_fds=(4,), stdin=subprocess.DEVNULL, stdout=diagnostics, stderr=diagnostics,
         )
     finally:
         os.close(4)
@@ -111,9 +113,15 @@ def main():
     threading.Thread(target=forward, daemon=True).start()
     # Never report completion based on the wrapper's own lifetime.
     code = child.wait()
+    diagnostics.seek(0, os.SEEK_END)
+    diagnostics.seek(max(0, diagnostics.tell() - 4096))
+    failure = ("runner_ingress_bind_conflict" if code != 0 and
+               b"runner_ingress_bind_conflict" in diagnostics.read(4096) else None)
+    diagnostics.close()
     with output:
         emit({"fixture": "exited", "code": code if code >= 0 else None,
-              "signal": signal.Signals(-code).name if code < 0 else None})
+              "signal": signal.Signals(-code).name if code < 0 else None,
+              **({"failure": failure} if failure else {})})
 
 
 if __name__ == "__main__":
