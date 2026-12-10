@@ -396,6 +396,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
         },
         expiresInSeconds: input.expiresInSeconds,
         contentType: input.contentType,
+        contentLength: input.contentLength,
       });
     },
 

@@ -50,18 +50,22 @@ describe("presignS3Url", () => {
       },
       expiresInSeconds: 900,
       contentType: "application/octet-stream",
+      contentLength: 524288000,
       now: new Date("2026-04-01T12:00:00Z"),
     });
 
     expect(result.method).toBe("PUT");
-    expect(result.headers).toEqual({ "content-type": "application/octet-stream" });
+    expect(result.headers).toEqual({
+      "content-type": "application/octet-stream",
+      "content-length": "524288000",
+    });
     expect(result.expiresAt.toISOString()).toBe("2026-04-01T12:15:00.000Z");
 
     const parsed = new URL(result.url);
     expect(parsed.origin).toBe("http://127.0.0.1:9000");
     expect(parsed.pathname).toBe("/paperclip-staging/company-1/computer-uploads/transfer-1/data.sqlite");
     expect(parsed.searchParams.get("X-Amz-Algorithm")).toBe("AWS4-HMAC-SHA256");
-    expect(parsed.searchParams.get("X-Amz-SignedHeaders")).toBe("content-type;host");
+    expect(parsed.searchParams.get("X-Amz-SignedHeaders")).toBe("content-length;content-type;host");
     expect(parsed.searchParams.get("X-Amz-Security-Token")).toBe("temp-token-123");
     expect(parsed.searchParams.get("X-Amz-Expires")).toBe("900");
     expect(parsed.searchParams.get("X-Amz-Signature")).toMatch(/^[0-9a-f]{64}$/);

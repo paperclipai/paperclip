@@ -674,7 +674,7 @@ export async function createApp(
     environmentRuntime: environmentRuntimeService(db, { pluginWorkerManager: workerManager }),
     pluginWorkerManager: workerManager,
   });
-  app.use(computerTransferDownloadRoutes(computerFileUploadService, opts.storageService));
+  app.use("/api", computerTransferDownloadRoutes(computerFileUploadService, opts.storageService));
   app.use(runnerAttachmentDownloadRoutes(db, opts.storageService));
   const hostServicesDisposers = new Map<string, () => void>();
   let lifecyclePluginsReady = false;

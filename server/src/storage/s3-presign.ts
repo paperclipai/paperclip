@@ -20,6 +20,7 @@ export interface PresignS3UrlInput {
   credentials: S3PresignCredentials;
   expiresInSeconds: number;
   contentType?: string;
+  contentLength?: number;
   now?: Date;
 }
 
@@ -125,12 +126,23 @@ export function presignS3Url(input: PresignS3UrlInput): PresignedUrlResult {
     input.method === "PUT" && input.contentType?.trim()
       ? input.contentType.trim().toLowerCase()
       : undefined;
+  const normalizedContentLength =
+    input.method === "PUT" &&
+    typeof input.contentLength === "number" &&
+    Number.isSafeInteger(input.contentLength) &&
+    input.contentLength >= 0
+      ? String(input.contentLength)
+      : undefined;
 
   const headerEntries: Array<[string, string]> = [["host", host]];
   const returnHeaders: Record<string, string> = {};
   if (normalizedContentType) {
     headerEntries.push(["content-type", normalizedContentType]);
     returnHeaders["content-type"] = normalizedContentType;
+  }
+  if (normalizedContentLength !== undefined) {
+    headerEntries.push(["content-length", normalizedContentLength]);
+    returnHeaders["content-length"] = normalizedContentLength;
   }
   headerEntries.sort(([a], [b]) => a.localeCompare(b));
 

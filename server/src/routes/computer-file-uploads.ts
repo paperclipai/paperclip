@@ -7,7 +7,13 @@ import { validate } from "../middleware/validate.js";
 import { agentService, logActivity } from "../services/index.js";
 import type { ComputerFileUploadService } from "../services/computer-file-upload.js";
 import type { StorageService } from "../storage/types.js";
-import { assertAuthenticated, assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
+import {
+  assertAuthenticated,
+  assertBoard,
+  assertCompanyAccess,
+  getActorInfo,
+  hasCompanyAccess,
+} from "./authz.js";
 
 function resolveLocalTransferBaseUrl(
   req: Request,
@@ -32,7 +38,7 @@ export function computerTransferDownloadRoutes(
 
   // Short-lived signed-grant download endpoint used by the agent computer's
   // delivery script when the server is backed by local disk storage (no S3).
-  router.get("/api/computer-transfers/:transferId/content", async (req, res) => {
+  router.get("/computer-transfers/:transferId/content", async (req, res) => {
     res.set("Cache-Control", "no-store");
     const transferId = req.params.transferId as string;
     const match = /^Bearer ([A-Za-z0-9_-]{44,2048})$/.exec(req.get("Authorization") ?? "");
@@ -80,7 +86,7 @@ export function computerFileUploadRoutes(
       assertBoard(req);
       const agentId = req.params.agentId as string;
       const agent = await agentsSvc.getById(agentId);
-      if (!agent) {
+      if (!agent || !hasCompanyAccess(req, agent.companyId)) {
         throw notFound("Agent not found");
       }
       assertCompanyAccess(req, agent.companyId);
@@ -100,7 +106,7 @@ export function computerFileUploadRoutes(
     assertBoard(req);
     const transferId = req.params.transferId as string;
     const session = uploadService.getSession(transferId);
-    if (!session) {
+    if (!session || !hasCompanyAccess(req, session.companyId)) {
       throw notFound("Upload transfer session not found");
     }
     assertCompanyAccess(req, session.companyId);
@@ -125,7 +131,7 @@ export function computerFileUploadRoutes(
       const agentId = req.params.agentId as string;
       const transferId = req.params.transferId as string;
       const agent = await agentsSvc.getById(agentId);
-      if (!agent) {
+      if (!agent || !hasCompanyAccess(req, agent.companyId)) {
         throw notFound("Agent not found");
       }
       assertCompanyAccess(req, agent.companyId);

@@ -167,6 +167,9 @@ describe("computer file upload routes", () => {
   async function startTestServer(opts?: {
     storage?: StorageService;
     maxBytes?: number;
+    maxActiveSessionsPerCompany?: number;
+    sessionTtlMs?: number;
+    now?: () => number;
   }) {
     const app = express();
     const activeStorage = opts?.storage ?? storageService;
@@ -197,10 +200,13 @@ describe("computer file upload routes", () => {
         }),
       } as never,
       maxBytes: opts?.maxBytes ?? 1024 * 1024,
+      maxActiveSessionsPerCompany: opts?.maxActiveSessionsPerCompany,
+      sessionTtlMs: opts?.sessionTtlMs,
+      now: opts?.now,
       downloadGrantSecret: "test-computer-upload-secret-0123456789abcdef",
     });
 
-    app.use(computerTransferDownloadRoutes(uploadService, activeStorage));
+    app.use("/api", computerTransferDownloadRoutes(uploadService, activeStorage));
     app.use((req, _res, next) => {
       (req as unknown as { actor: Record<string, unknown> }).actor = currentActor;
       next();
@@ -334,7 +340,7 @@ describe("computer file upload routes", () => {
     );
 
     // Staged object cleaned up
-    const objectKey = `${COMPANY_ID}/computer-uploads/${createRes.body.transferId}/archive.sqlite`;
+    const objectKey = `${COMPANY_ID}/computer-uploads/${createRes.body.transferId}/payload.bin`;
     const head = await storageService.headObject(COMPANY_ID, objectKey);
     expect(head.exists).toBe(false);
 
@@ -441,14 +447,25 @@ describe("computer file upload routes", () => {
     expect(createRes.status).toBe(201);
     expect(createRes.body.uploadTarget).toBe("s3_presigned");
     expect(createRes.body.uploadUrl).toContain("X-Amz-Signature=putsig");
-    expect(presignPutObject).toHaveBeenCalledTimes(1);
+    expect(presignPutObject).toHaveBeenCalledWith(
+      COMPANY_ID,
+      expect.stringMatching(/\/payload\.bin$/),
+      expect.objectContaining({
+        contentType: "application/octet-stream",
+        contentLength: payload.length,
+      }),
+    );
 
     const commitRes = await request(baseUrl)
       .post(`/api/agents/${AGENT_ID}/computer/files/upload-sessions/${createRes.body.transferId}/commit`)
       .send({});
     expect(commitRes.status).toBe(200);
     expect(presignGetObject).toHaveBeenCalledTimes(1);
-    expect(deleteObject).toHaveBeenCalledTimes(1);
+    expect(deleteObject).toHaveBeenCalledWith(
+      COMPANY_ID,
+      expect.stringMatching(/\/payload\.bin$/),
+      { allVersions: true },
+    );
   });
 
   it("denies unauthenticated, agent, and cross-company actors", async () => {
@@ -481,7 +498,16 @@ describe("computer file upload routes", () => {
     const crossCompany = await request(baseUrl)
       .post(`/api/agents/${AGENT_ID}/computer/files/upload-sessions`)
       .send(body);
-    expect(crossCompany.status).toBe(403);
+    // Cross-company actor receives the same 404 as an unknown agent UUID (no existence oracle)
+    expect(crossCompany.status).toBe(404);
+    expect(crossCompany.body).toEqual({ error: "Agent not found" });
+
+    mockAgentService.getById.mockResolvedValueOnce(null);
+    const missingAgent = await request(baseUrl)
+      .post(`/api/agents/99999999-9999-4999-8999-999999999999/computer/files/upload-sessions`)
+      .send(body);
+    expect(missingAgent.status).toBe(404);
+    expect(missingAgent.body).toEqual(crossCompany.body);
 
     // Download endpoint rejects unauthenticated / invalid bearer tokens
     const badDownload = await request(baseUrl)
@@ -611,7 +637,7 @@ describe("computer file upload routes", () => {
     await expect(fs.stat(path.join(computerHomeDir, "verify/file.bin"))).rejects.toThrow();
 
     // Staged object cleaned up despite failure
-    const objectKey = `${COMPANY_ID}/computer-uploads/${createRes.body.transferId}/file.bin`;
+    const objectKey = `${COMPANY_ID}/computer-uploads/${createRes.body.transferId}/payload.bin`;
     const head = await storageService.headObject(COMPANY_ID, objectKey);
     expect(head.exists).toBe(false);
   });
@@ -650,7 +676,7 @@ describe("computer file upload routes", () => {
     // Staged object cleaned up
     const head = await storageService.headObject(
       COMPANY_ID,
-      `${COMPANY_ID}/computer-uploads/${createNoOverwrite.body.transferId}/existing.sqlite`,
+      `${COMPANY_ID}/computer-uploads/${createNoOverwrite.body.transferId}/payload.bin`,
     );
     expect(head.exists).toBe(false);
 
@@ -676,5 +702,153 @@ describe("computer file upload routes", () => {
       .send({});
     expect(okRes.status).toBe(200);
     expect(await fs.readFile(targetFile, "utf8")).toBe("replacement-content");
+  });
+
+  it("serializes concurrent commits before headObject so only one runs delivery", async () => {
+    let headStarted!: () => void;
+    const headStartedPromise = new Promise<void>((resolve) => {
+      headStarted = resolve;
+    });
+    let releaseHead!: () => void;
+    const headGate = new Promise<void>((resolve) => {
+      releaseHead = resolve;
+    });
+    const baseStorage = storageService;
+    const gatedStorage: StorageService = {
+      ...baseStorage,
+      async headObject(companyId, objectKey, options) {
+        headStarted();
+        await headGate;
+        return baseStorage.headObject(companyId, objectKey, options);
+      },
+    };
+    await startTestServer({ storage: gatedStorage });
+
+    const payload = Buffer.from("concurrent-commit-test", "utf8");
+    const createRes = await request(baseUrl)
+      .post(`/api/agents/${AGENT_ID}/computer/files/upload-sessions`)
+      .send({
+        remotePath: "concurrent/file.bin",
+        sizeBytes: payload.length,
+        sha256: sha256Hex(payload),
+        overwrite: false,
+      })
+      .expect(201);
+
+    await request(baseUrl)
+      .put(createRes.body.uploadUrl)
+      .set("content-type", "application/octet-stream")
+      .send(payload)
+      .expect(200);
+
+    const commitUrl = `${baseUrl}/api/agents/${AGENT_ID}/computer/files/upload-sessions/${createRes.body.transferId}/commit`;
+    const firstCommit = fetch(commitUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    await headStartedPromise;
+
+    const secondCommit = await request(baseUrl)
+      .post(`/api/agents/${AGENT_ID}/computer/files/upload-sessions/${createRes.body.transferId}/commit`)
+      .send({});
+    expect(secondCommit.status).toBe(409);
+
+    releaseHead();
+    const firstResult = await firstCommit;
+    expect(firstResult.status).toBe(200);
+    expect(executeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports destination filenames with consecutive dots like backup..sqlite", async () => {
+    await startTestServer();
+    const payload = Buffer.from("double-dot-filename-ok", "utf8");
+    const expectedSha = sha256Hex(payload);
+
+    const createRes = await request(baseUrl)
+      .post(`/api/agents/${AGENT_ID}/computer/files/upload-sessions`)
+      .send({
+        remotePath: "backups/backup..sqlite",
+        sizeBytes: payload.length,
+        sha256: expectedSha,
+      })
+      .expect(201);
+
+    await request(baseUrl)
+      .put(createRes.body.uploadUrl)
+      .set("content-type", "application/octet-stream")
+      .send(payload)
+      .expect(200);
+
+    const commitRes = await request(baseUrl)
+      .post(`/api/agents/${AGENT_ID}/computer/files/upload-sessions/${createRes.body.transferId}/commit`)
+      .send({})
+      .expect(200);
+    expect(commitRes.body.remotePath).toBe("backups/backup..sqlite");
+    expect((await fs.readFile(path.join(computerHomeDir, "backups/backup..sqlite"))).equals(payload)).toBe(true);
+  });
+
+  it("deletes staged objects with allVersions when an uncommitted session expires", async () => {
+    let clock = 1_700_000_000_000;
+    const deleteSpy = vi.spyOn(storageService, "deleteObject");
+    await startTestServer({
+      sessionTtlMs: 60_000,
+      now: () => clock,
+    });
+
+    const payload = Buffer.from("abandoned-upload-bytes", "utf8");
+    const createRes = await request(baseUrl)
+      .post(`/api/agents/${AGENT_ID}/computer/files/upload-sessions`)
+      .send({
+        remotePath: "abandoned.bin",
+        sizeBytes: payload.length,
+        sha256: sha256Hex(payload),
+      })
+      .expect(201);
+
+    await request(baseUrl)
+      .put(createRes.body.uploadUrl)
+      .set("content-type", "application/octet-stream")
+      .send(payload)
+      .expect(200);
+
+    const objectKey = `${COMPANY_ID}/computer-uploads/${createRes.body.transferId}/payload.bin`;
+    expect((await storageService.headObject(COMPANY_ID, objectKey)).exists).toBe(true);
+
+    // Advance clock past expiry and trigger eviction via a new request
+    clock += 120_000;
+    const commitRes = await request(baseUrl)
+      .post(`/api/agents/${AGENT_ID}/computer/files/upload-sessions/${createRes.body.transferId}/commit`)
+      .send({});
+    expect(commitRes.status).toBe(404);
+
+    // Give async expiry cleanup a tick to finish
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(deleteSpy).toHaveBeenCalledWith(COMPANY_ID, objectKey, { allVersions: true });
+    expect((await storageService.headObject(COMPANY_ID, objectKey)).exists).toBe(false);
+  });
+
+  it("enforces per-company active upload session quota", async () => {
+    await startTestServer({ maxActiveSessionsPerCompany: 2 });
+    const payload = Buffer.from("quota-test", "utf8");
+    const body = {
+      remotePath: "quota/file.bin",
+      sizeBytes: payload.length,
+      sha256: sha256Hex(payload),
+    };
+
+    await request(baseUrl)
+      .post(`/api/agents/${AGENT_ID}/computer/files/upload-sessions`)
+      .send(body)
+      .expect(201);
+    await request(baseUrl)
+      .post(`/api/agents/${AGENT_ID}/computer/files/upload-sessions`)
+      .send(body)
+      .expect(201);
+
+    const third = await request(baseUrl)
+      .post(`/api/agents/${AGENT_ID}/computer/files/upload-sessions`)
+      .send(body);
+    expect(third.status).toBe(429);
   });
 });

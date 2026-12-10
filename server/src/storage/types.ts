@@ -63,6 +63,7 @@ export interface PresignObjectInput {
   objectKey: string;
   expiresInSeconds: number;
   contentType?: string;
+  contentLength?: number;
 }
 
 export interface PresignedUrlResult {

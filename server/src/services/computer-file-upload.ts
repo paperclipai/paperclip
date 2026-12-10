@@ -22,6 +22,7 @@ import {
   HttpError,
   notFound,
   payloadTooLarge,
+  tooManyRequests,
   unprocessable,
 } from "../errors.js";
 import { logger } from "../middleware/logger.js";
@@ -33,9 +34,11 @@ import { pluginForAgentEnvironment } from "./plugin-environment-driver.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 const DEFAULT_SESSION_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_MAX_ACTIVE_SESSIONS_PER_COMPANY = 16;
 const PRESIGNED_GET_TTL_SECONDS = 10 * 60;
 const COMPUTER_INSTALL_TIMEOUT_MS = 10 * 60 * 1000;
 const DOWNLOAD_GRANT_TTL_MS = 10 * 60 * 1000;
+const STAGING_OBJECT_FILENAME = "payload.bin";
 const REQUIRED_COMPUTER_WORKER_METHODS = [
   "environmentAcquireLease",
   "environmentExecute",
@@ -108,16 +111,6 @@ export function normalizeComputerRemotePath(rawPath: string): string {
   }
 
   return segments.join("/");
-}
-
-function sanitizeFilenameForObjectKey(remotePath: string): string {
-  const base = path.posix.basename(remotePath);
-  const cleaned = base
-    .replace(/[^a-zA-Z0-9._-]+/g, "_")
-    .replace(/_{2,}/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 120);
-  return cleaned || "upload.bin";
 }
 
 /**
@@ -372,6 +365,7 @@ interface TransferSessionRecord {
   expiresAtMs: number;
   status: "pending" | "committing" | "committed" | "failed";
   committedResult: CommitComputerFileUploadResponse | null;
+  expiryTimer?: ReturnType<typeof setTimeout>;
 }
 
 interface DownloadGrantClaims {
@@ -390,6 +384,8 @@ export interface ComputerFileUploadServiceDeps {
   >;
   pluginWorkerManager?: PluginWorkerManager;
   maxBytes?: number;
+  maxActiveSessionsPerCompany?: number;
+  maxActiveBytesPerCompany?: number;
   sessionTtlMs?: number;
   downloadGrantSecret?: string;
   now?: () => number;
@@ -437,8 +433,12 @@ function parseJsonLine(text: string): Record<string, unknown> | null {
 
 export function createComputerFileUploadService(deps: ComputerFileUploadServiceDeps) {
   const sessions = new Map<string, TransferSessionRecord>();
+  const pendingCleanups = new Map<string, { companyId: string; objectKey: string }>();
   const now = deps.now ?? (() => Date.now());
   const maxBytes = deps.maxBytes ?? resolveComputerUploadMaxBytes();
+  const maxActiveSessionsPerCompany =
+    deps.maxActiveSessionsPerCompany ?? DEFAULT_MAX_ACTIVE_SESSIONS_PER_COMPANY;
+  const maxActiveBytesPerCompany = deps.maxActiveBytesPerCompany ?? maxBytes * 2;
   const sessionTtlMs = deps.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
   const grantSecret =
     deps.downloadGrantSecret?.trim() ||
@@ -487,12 +487,59 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
     }
   }
 
+  async function deleteStagedObject(companyId: string, objectKey: string, transferId?: string): Promise<void> {
+    pendingCleanups.set(objectKey, { companyId, objectKey });
+    try {
+      await deps.storageService.deleteObject(companyId, objectKey, { allVersions: true });
+      pendingCleanups.delete(objectKey);
+    } catch (cleanupErr) {
+      logger.warn(
+        { err: cleanupErr, companyId, transferId, objectKey },
+        "Failed to delete staged computer upload object during cleanup",
+      );
+    }
+  }
+
+  function clearSessionTimer(session: TransferSessionRecord) {
+    if (session.expiryTimer) {
+      clearTimeout(session.expiryTimer);
+      session.expiryTimer = undefined;
+    }
+  }
+
+  function expireSession(session: TransferSessionRecord) {
+    clearSessionTimer(session);
+    sessions.delete(session.transferId);
+    if (session.status !== "committed") {
+      void deleteStagedObject(session.companyId, session.objectKey, session.transferId);
+    }
+  }
+
+  function scheduleSessionExpiry(session: TransferSessionRecord) {
+    clearSessionTimer(session);
+    const delayMs = Math.max(1, session.expiresAtMs - now());
+    const timer = setTimeout(() => {
+      const currentSession = sessions.get(session.transferId);
+      if (!currentSession || currentSession.status === "committing") return;
+      expireSession(currentSession);
+    }, delayMs);
+    timer.unref?.();
+    session.expiryTimer = timer;
+  }
+
+  function flushPendingCleanups() {
+    for (const { companyId, objectKey } of pendingCleanups.values()) {
+      void deleteStagedObject(companyId, objectKey);
+    }
+  }
+
   function evictExpiredSessions() {
+    flushPendingCleanups();
     const current = now();
-    for (const [id, session] of sessions) {
+    for (const session of sessions.values()) {
       // Keep committed sessions for a short idempotency window (until expiresAtMs)
       if (session.status !== "committing" && current > session.expiresAtMs) {
-        sessions.delete(id);
+        expireSession(session);
       }
     }
   }
@@ -676,9 +723,34 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
         );
       }
 
+      // Enforce per-company active staging session and byte quotas so abandoned uploads
+      // cannot exhaust shared storage.
+      let activeCompanySessions = 0;
+      let activeCompanyBytes = 0;
+      for (const existing of sessions.values()) {
+        if (
+          existing.companyId === input.companyId &&
+          (existing.status === "pending" || existing.status === "committing")
+        ) {
+          activeCompanySessions += 1;
+          activeCompanyBytes += existing.transferSizeBytes;
+        }
+      }
+      if (activeCompanySessions >= maxActiveSessionsPerCompany) {
+        throw tooManyRequests(
+          `Company already has ${activeCompanySessions} active computer upload sessions (limit ${maxActiveSessionsPerCompany})`,
+          { code: "upload_session_quota_exceeded", maxActiveSessionsPerCompany },
+        );
+      }
+      if (activeCompanyBytes + transferSizeBytes > maxActiveBytesPerCompany) {
+        throw tooManyRequests(
+          `Company active computer upload byte quota exceeded (limit ${maxActiveBytesPerCompany} bytes)`,
+          { code: "upload_byte_quota_exceeded", maxActiveBytesPerCompany },
+        );
+      }
+
       const transferId = randomUUID();
-      const safeName = sanitizeFilenameForObjectKey(remotePath);
-      const objectKey = `${input.companyId}/computer-uploads/${transferId}/${safeName}`;
+      const objectKey = `${input.companyId}/computer-uploads/${transferId}/${STAGING_OBJECT_FILENAME}`;
       const expiresAtMs = now() + sessionTtlMs;
       const expiresInSeconds = Math.max(1, Math.ceil(sessionTtlMs / 1000));
 
@@ -691,6 +763,7 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
         const presigned = await deps.storageService.presignPutObject(input.companyId, objectKey, {
           expiresInSeconds,
           contentType: "application/octet-stream",
+          contentLength: transferSizeBytes,
         });
         uploadTarget = "s3_presigned";
         uploadUrl = presigned.url;
@@ -703,7 +776,7 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
         expiresAtIso = new Date(expiresAtMs).toISOString();
       }
 
-      sessions.set(transferId, {
+      const record: TransferSessionRecord = {
         transferId,
         companyId: input.companyId,
         agentId: input.agent.id,
@@ -720,7 +793,9 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
         expiresAtMs,
         status: "pending",
         committedResult: null,
-      });
+      };
+      sessions.set(transferId, record);
+      scheduleSessionExpiry(record);
 
       return {
         transferId,
@@ -754,7 +829,7 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
         throw badRequest("This upload session expects direct S3 upload, not local streaming");
       }
       if (now() > session.expiresAtMs) {
-        sessions.delete(input.transferId);
+        expireSession(session);
         throw new HttpError(410, "Upload session has expired", { code: "transfer_expired" });
       }
       if (session.status !== "pending") {
@@ -765,16 +840,17 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
       const tempFile = path.join(tempDir, "payload.bin");
       const hash = createHash("sha256");
       let byteSize = 0;
+      const maxTransferBytes = Math.min(maxBytes, session.transferSizeBytes);
 
       const limiter = new Transform({
         transform(chunk, _encoding, callback) {
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
           byteSize += buf.length;
-          if (byteSize > maxBytes) {
+          if (byteSize > maxTransferBytes) {
             callback(
               payloadTooLarge(
-                `Uploaded content exceeds maximum allowed size of ${maxBytes} bytes`,
-                { code: "file_too_large", maxBytes },
+                `Uploaded content exceeds maximum allowed size of ${maxTransferBytes} bytes`,
+                { code: "file_too_large", maxBytes: maxTransferBytes },
               ),
             );
             return;
@@ -835,22 +911,26 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
         });
       }
       if (now() > session.expiresAtMs) {
+        clearSessionTimer(session);
         sessions.delete(input.transferId);
-        await deps.storageService
-          .deleteObject(session.companyId, session.objectKey)
-          .catch(() => {});
+        await deleteStagedObject(session.companyId, session.objectKey, session.transferId);
         throw new HttpError(410, "Upload session has expired", { code: "transfer_expired" });
       }
 
-      const head = await deps.storageService.headObject(session.companyId, session.objectKey);
-      if (!head.exists) {
-        throw badRequest("Staged upload object not found; upload content before committing", {
-          code: "staged_object_missing",
-        });
-      }
-
+      // Claim the session synchronously before the first await so concurrent commits
+      // cannot race through headObject and run delivery twice.
       session.status = "committing";
+      let shouldDeleteStaged = false;
       try {
+        const head = await deps.storageService.headObject(session.companyId, session.objectKey);
+        if (!head.exists) {
+          session.status = "pending";
+          throw badRequest("Staged upload object not found; upload content before committing", {
+            code: "staged_object_missing",
+          });
+        }
+        shouldDeleteStaged = true;
+
         if (head.contentLength !== undefined && head.contentLength > maxBytes) {
           throw payloadTooLarge(
             `Staged object size ${head.contentLength} bytes exceeds maximum allowed size of ${maxBytes} bytes`,
@@ -912,17 +992,14 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
         session.committedResult = result;
         return { result, alreadyCommitted: false };
       } catch (err) {
-        session.status = "failed";
+        if (session.status === "committing") {
+          session.status = "failed";
+        }
         throw err;
       } finally {
-        await deps.storageService
-          .deleteObject(session.companyId, session.objectKey)
-          .catch((cleanupErr) => {
-            logger.warn(
-              { err: cleanupErr, companyId: session.companyId, transferId: session.transferId },
-              "Failed to delete staged computer upload object during cleanup",
-            );
-          });
+        if (shouldDeleteStaged) {
+          await deleteStagedObject(session.companyId, session.objectKey, session.transferId);
+        }
       }
     },
   };
