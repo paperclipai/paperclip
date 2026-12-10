@@ -363,7 +363,7 @@ function Markdown({ body, preview = false, replayMask = false }: { body: string;
           },
           a: ({ children, href }) => (
             <a
-              href={withBasePath(href, appBasePath)}
+              href={withBasePath(href, appBasePath) ?? undefined}
               target="_blank"
               rel="noreferrer"
               className="underline underline-offset-4"

@@ -1,3 +1,5 @@
+import { withBasePath } from "@/lib/base-path";
+import { appBasePath } from "@/lib/base-path-boot";
 import { getAdapterDisplay } from "@/adapters/adapter-display-registry";
 import { cn } from "@/lib/utils";
 
@@ -50,7 +52,7 @@ export function AdapterMark({
   return (
     <>
       <img
-        src={mark.src}
+        src={withBasePath(mark.src, appBasePath)}
         className={cn(
           "shrink-0 object-contain",
           mark.dark && "dark:hidden",
@@ -60,7 +62,7 @@ export function AdapterMark({
       />
       {mark.dark && (
         <img
-          src={mark.dark}
+          src={withBasePath(mark.dark, appBasePath)}
           className={cn("hidden shrink-0 object-contain dark:block", className)}
           alt=""
         />

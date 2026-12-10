@@ -4,9 +4,11 @@ import { describe, expect, it, vi } from "vitest";
 import type { IssueAttachment } from "@paperclipai/shared";
 import { buildFileResourceDownloadUrl } from "@/api/file-resources";
 import { caseAttachmentUrl } from "@/api/cases";
+import { AdapterMark } from "@/components/AdapterMark";
 import { ArtifactRow } from "@/components/artifacts/v1/ArtifactRow";
 import { fileRowSourceFromAttachment, subjectFromAttachment } from "@/components/artifacts/v1/adapters";
 import { NeedsYouPanelRow } from "@/components/coordinator/NeedsYouCardKit";
+import { OpenCodeLogoIcon } from "@/components/OpenCodeLogoIcon";
 import { artifactPreviewUrl, artifactUrl } from "./artifact-card-data";
 import { attentionImageUrl } from "./attention";
 import { attachmentDownloadPath, attachmentOpenPath } from "./issue-attachments";
@@ -82,5 +84,21 @@ describe("rendered links carry the base path exactly once", () => {
 
     expect(html).toContain(`href="/_paperclip${content}"`);
     expect(html).not.toContain("/_paperclip/_paperclip");
+  });
+});
+
+describe("static brand images carry the base path", () => {
+  it("prefixes both OpenCode logo variants", () => {
+    const html = renderToStaticMarkup(<OpenCodeLogoIcon />);
+
+    expect(html).toContain('src="/_paperclip/brands/opencode-logo-light-square.svg"');
+    expect(html).toContain('src="/_paperclip/brands/opencode-logo-dark-square.svg"');
+  });
+
+  it("prefixes an adapter mark and its dark variant", () => {
+    const html = renderToStaticMarkup(<AdapterMark type="copilot_runtime" />);
+
+    expect(html).toContain('src="/_paperclip/brands/apps/github-copilot.svg"');
+    expect(html).toContain('src="/_paperclip/brands/apps/github-copilot-dark.svg"');
   });
 });
