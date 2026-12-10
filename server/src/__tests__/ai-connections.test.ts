@@ -489,8 +489,10 @@ describe("managed AI connections", () => {
     await fs.chmod(target, 0o700);
     for (const entry of await fs.readdir(target)) await restoreOwnerAccess(path.join(target, entry));
   };
+  const readOnlyRepairApplies = process.platform === "linux";
+  const readOnlyModesApply = process.platform !== "win32" && process.getuid?.() !== 0;
 
-  it("removes a finished run home that holds a read-only module cache without changing symlink targets", async () => {
+  it.runIf(readOnlyRepairApplies)("removes a finished run home that holds a read-only module cache without changing symlink targets", async () => {
     const owner = "read-only-run-home";
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
     const account = await service.save(companyId, owner, { provider: "anthropic", method: "api_key", ownership: "personal", name: owner, apiKey: "fixture", agentIds: [], allAgents: true }, `fixture-${owner}`);
@@ -516,7 +518,7 @@ describe("managed AI connections", () => {
     }
   });
 
-  it("keeps the read-only repair inside the run home when a directory is swapped for a symlink mid-walk", async () => {
+  it.runIf(readOnlyRepairApplies && readOnlyModesApply)("keeps the read-only repair inside the run home when a directory is swapped for a symlink mid-walk", async () => {
     const owner = "read-only-swapped-home";
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
     const account = await service.save(companyId, owner, { provider: "anthropic", method: "api_key", ownership: "personal", name: owner, apiKey: "fixture", agentIds: [], allAgents: true }, `fixture-${owner}`);
@@ -549,7 +551,7 @@ describe("managed AI connections", () => {
     }
   });
 
-  it("still retains a run home with a read-only module cache when its credential save fails", async () => {
+  it.runIf(readOnlyRepairApplies)("still retains a run home with a read-only module cache when its credential save fails", async () => {
     const owner = "read-only-retained-home";
     const auth = (hour: string) => JSON.stringify({ tokens: { account_id: owner, id_token: "identity", access_token: `access-${hour}`, refresh_token: `refresh-${hour}` }, last_refresh: `2026-09-10T${hour}:00:00Z` });
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
@@ -572,6 +574,42 @@ describe("managed AI connections", () => {
       merge.mockRestore();
       await restoreOwnerAccess(runtime.home!);
       await runtime.cleanup().catch(() => {});
+    }
+  });
+
+  it.runIf(readOnlyModesApply)("leaves a read-only run home in place and warns when permissions cannot be repaired safely", async () => {
+    const owner = "read-only-fallback-home";
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const account = await service.save(companyId, owner, { provider: "anthropic", method: "api_key", ownership: "personal", name: owner, apiKey: "fixture", agentIds: [], allAgents: true }, `fixture-${owner}`);
+    await service.setDefault(companyId, owner, account.grantId);
+    const outside = await mkdtemp(path.join(home, "read-only-fallback-outside-"));
+    await writeFile(path.join(outside, "kept"), "outside");
+    await fs.chmod(outside, 0o555);
+    const runtime = await prepareManagedAiRuntime(db, { ...input, responsibleUserId: owner, config: {} });
+    const { logger } = await import("../middleware/logger.js");
+    const warn = vi.spyOn(logger, "warn");
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    try {
+      await writeReadOnlyModuleCache(runtime.home!);
+      await fs.chmod(path.join(runtime.home!, "go"), 0o755);
+      await fs.symlink(outside, path.join(runtime.home!, "go", "outside-link"));
+      await fs.chmod(path.join(runtime.home!, "go"), 0o555);
+      Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+      await expect(runtime.cleanup()).rejects.toMatchObject({ code: expect.stringMatching(/^(EACCES|EPERM)$/) });
+      Object.defineProperty(process, "platform", platform);
+      expect(warn).toHaveBeenCalledWith({ home: runtime.home }, expect.stringContaining("permissions were not repaired"));
+      expect(warn).toHaveBeenCalledWith(expect.objectContaining({ code: expect.stringMatching(/^(EACCES|EPERM)$/) }), "Managed AI run home could not be removed");
+      await expect(access(path.join(runtime.home!, "go", "pkg", "mod"))).resolves.toBeUndefined();
+      expect((await stat(path.join(runtime.home!, "go"))).mode & 0o777).toBe(0o555);
+      expect((await stat(outside)).mode & 0o777).toBe(0o555);
+      expect(await readFile(path.join(outside, "kept"), "utf8")).toBe("outside");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      warn.mockRestore();
+      await restoreOwnerAccess(runtime.home!);
+      await runtime.cleanup().catch(() => {});
+      await fs.chmod(outside, 0o700);
+      await rm(outside, { recursive: true, force: true });
     }
   });
 
