@@ -1704,7 +1704,9 @@ function connectorEnrollmentPrincipal(req: Request): string {
       // State is only peeked above, so the same-origin repeat still owns it.
       res.set("Cache-Control", "no-store");
       res.set("Referrer-Policy", "no-referrer");
-      res.type("html").send(oauthCallbackInterstitialHtml(req.originalUrl));
+      const prefix = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH);
+      const continuePath = withDeploymentBasePath(req.originalUrl, prefix);
+      res.type("html").send(oauthCallbackInterstitialHtml(continuePath));
       return;
     }
     let result: Awaited<ReturnType<typeof svc.completeOAuthCallback>>;

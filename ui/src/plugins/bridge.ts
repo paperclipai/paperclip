@@ -1,8 +1,7 @@
 /**
  * Plugin UI bridge runtime — concrete implementations of the bridge hooks.
  *
- * Plugin UI bundles import { appPath, appPathname } from "@/lib/deployment-base-path";
-import `usePluginData`, `usePluginAction`, and
+ * Plugin UI bundles import `usePluginData`, `usePluginAction`, and
  * `useHostContext` from `@paperclipai/plugin-sdk/ui`.  Those are type-only
  * declarations in the SDK package. The host provides the real implementations
  * by injecting this bridge runtime into the plugin's module scope.
@@ -34,6 +33,7 @@ import type {
   PluginLauncherRenderContextSnapshot,
   PluginLauncherRenderEnvironment,
 } from "@paperclipai/shared";
+import { appPath, appPathname } from "@/lib/deployment-base-path";
 import { pluginsApi } from "@/api/plugins";
 import { ApiError } from "@/api/client";
 import { isTransientError } from "@/api/errors";
