@@ -161,6 +161,29 @@ afterEach(() => {
 });
 
 describe("IssueThreadInteractionCard", () => {
+  it("renders a GitHub account chooser instead of a generic approval for project access", async () => {
+    const { projectsApi } = await import("@/api/projects");
+    const options = vi.spyOn(projectsApi, "gitAuthorization").mockResolvedValue({ grantId: null, authorizedByUserId: null,
+      options: [{ grantId: "grant", connectionName: "GitHub", login: "test-octo" }] });
+    const interaction = { ...pendingRequestConfirmationInteraction,
+      payload: { ...pendingRequestConfirmationInteraction.payload,
+        projectGitAuthorization: { version: 1 as const, projectId: "project" } } };
+    const accept = vi.fn();
+    try {
+      const host = renderCard({ interaction, onAcceptInteraction: accept });
+      await vi.waitFor(async () => {
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+        expect(host.querySelector('option[value="grant"]')).not.toBeNull();
+      });
+      const select = host.querySelector<HTMLSelectElement>('select[aria-label="GitHub account for project"]')!;
+      expect(select).not.toBeNull();
+      await act(async () => { select.value = "grant"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+      const button = [...host.querySelectorAll("button")].find(button => button.textContent === "Authorize and continue")!;
+      await act(async () => button.click());
+      expect(accept).toHaveBeenCalledWith(interaction, undefined, ["grant"]);
+    } finally { options.mockRestore(); }
+  });
+
   const canonicalDraftInteraction = {
     ...pendingAskUserQuestionsInteraction,
     payload: {

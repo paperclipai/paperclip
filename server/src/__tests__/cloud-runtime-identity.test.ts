@@ -1,3 +1,7 @@
+import { sql } from "drizzle-orm";
+import http from "node:http";
+import { actorMiddleware } from "../middleware/auth.js";
+import { logger } from "../middleware/logger.js";
 import { createCloudWarmStandby } from "../services/cloud-warm-standby.js";
 import { cloudWarmStandbyMiddleware } from "../middleware/cloud-warm-standby.js";
 import { generateKeyPairSync, sign } from "node:crypto";
@@ -42,6 +46,12 @@ const publicJwk = {
   use: "sig",
   alg: "EdDSA",
 };
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
 
 function encodeJson(value: Record<string, unknown>) {
   return Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -113,6 +123,7 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     for (const key of [
+      "PAPERCLIP_CLOUD_BOOTSTRAP_DIAGNOSTICS",
       "PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN",
       "PAPERCLIP_CLOUD_STACK_ID",
       "PAPERCLIP_CLOUD_API_ORIGIN",
@@ -329,7 +340,95 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
     });
   });
 
+  it("logs verified phases through owner setup and health after a real client disconnect", async () => {
+    process.env.PAPERCLIP_CLOUD_BOOTSTRAP_DIAGNOSTICS = "1";
+    const records: Array<Record<string, any>> = [];
+    const disconnected = deferred();
+    const completed = deferred();
+    vi.spyOn(logger, "info").mockImplementation(((record: Record<string, any>) => {
+      if (record.event !== "cloud.bootstrap.diagnostics.v1") return;
+      records.push(record);
+      if (record.state === "client_disconnected") disconnected.resolve();
+      if (record.state === "completed") completed.resolve();
+    }) as typeof logger.info);
+    const entered = deferred();
+    const release = deferred();
+    const transaction = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementationOnce(async (...args) => {
+      entered.resolve();
+      await release.promise;
+      return transaction(...args);
+    });
+    const app = express();
+    app.use(cloudRuntimeIdentityMiddleware(db));
+    app.use(actorMiddleware(db, { deploymentMode: "authenticated", resolveSession: async () => null }));
+    app.use("/api/health", healthRoutes(db, {
+      deploymentMode: "authenticated", deploymentExposure: "public",
+      authReady: true, companyDeletionEnabled: false,
+    }));
+    const server = http.createServer(app);
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address() as import("node:net").AddressInfo;
+    const requestTime = Math.floor(Date.now() / 1000);
+    const client = http.get({ hostname: "127.0.0.1", port: address.port, path: "/api/health", headers: {
+      "x-paperclip-cloud-runtime-identity": assertion({ claims: { iat: requestTime, exp: requestTime + 300 } }),
+      "x-paperclip-cloud-tenant-token": "test-tenant-server-token",
+      "x-paperclip-cloud-user-id": "bootstrap-diagnostics-fixture",
+      "x-paperclip-cloud-user-email": "bootstrap@example.test",
+      "x-paperclip-cloud-stack-id": STACK_ID,
+      "x-paperclip-cloud-stack-role": "owner",
+    } });
+    client.on("error", () => {});
+    try {
+      await entered.promise;
+      client.destroy();
+      await disconnected.promise;
+      expect(records.map(record => record.state)).toEqual(["started", "client_disconnected"]);
+      expect(records[1]?.phases).toContainEqual(expect.objectContaining({ name: "identity.transaction_open", running: 1 }));
+      release.resolve();
+      await completed.promise;
+      expect(records[2]).toMatchObject({ state: "completed", outcome: "ready", clientDisconnected: true });
+      expect(records[2]?.phases.map((phase: any) => phase.name)).toEqual(expect.arrayContaining([
+        "identity.transaction_open", "identity.read", "identity.write", "identity.read_back",
+        "identity.transaction_settle", "owner.authentication", "owner.user_upsert",
+        "owner.company_setup", "owner.membership_transaction", "owner.permission_grants",
+        "owner.sync_wait", "health.database_probe", "health.details",
+      ]));
+      expect(records[2]?.phases.every((phase: any) => phase.running === 0)).toBe(true);
+      for (const value of [STACK_ID, CANONICAL_ORIGIN, "bootstrap@example.test", "test-tenant-server-token"]) {
+        expect(JSON.stringify(records)).not.toContain(value);
+      }
+    } finally {
+      release.resolve();
+      client.destroy();
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      await db.execute(sql`TRUNCATE TABLE companies, "user" CASCADE`);
+    }
+  });
+
+  it("emits no diagnostics for unsigned, forged, expired, cross-stack or wrong-endpoint requests", async () => {
+    process.env.PAPERCLIP_CLOUD_BOOTSTRAP_DIAGNOSTICS = "1";
+    const info = vi.spyOn(logger, "info").mockImplementation(() => {});
+    const requestTime = Math.floor(Date.now() / 1000);
+    const app = express();
+    app.use(cloudRuntimeIdentityMiddleware(db));
+    app.get("/api/health", (_req, res) => res.sendStatus(204));
+    expect((await request(app).get("/api/health")).status).toBe(204);
+    for (const signed of [
+      assertion({ signingKey: generateKeyPairSync("ed25519").privateKey }),
+      assertion({ claims: { iat: requestTime - 600, exp: requestTime - 300 } }),
+      assertion({ claims: { sub: "another-stack", iat: requestTime, exp: requestTime + 300 } }),
+    ]) {
+      expect((await request(app).get("/api/health").set("x-paperclip-cloud-runtime-identity", signed)).status).toBe(401);
+    }
+    expect((await request(app).post("/api/health").set("x-paperclip-cloud-runtime-identity", assertion())).status).toBe(400);
+    expect(info).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("counts exempt bootstrap writes until they settle (failure=%s)", async (fail) => {
+    process.env.PAPERCLIP_CLOUD_BOOTSTRAP_DIAGNOSTICS = "1";
+    const info = vi.spyOn(logger, "info").mockImplementation(() => {});
     let enterWrite!: () => void, finishWrite!: () => void;
     const entered = new Promise<void>(resolve => { enterWrite = resolve; });
     const pending = new Promise<void>(resolve => { finishWrite = resolve; });
@@ -358,6 +457,10 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
       expect(response.status).toBe(fail ? 401 : 204);
     }
     expect(idleWorkSnapshot().active).toBe(0);
+    expect(info).toHaveBeenCalledWith(expect.objectContaining({
+      event: "cloud.bootstrap.diagnostics.v1", state: "completed", outcome: fail ? "failed" : "not_ready",
+      phases: expect.arrayContaining([expect.objectContaining({ name: "identity.transaction_open", failures: fail ? 1 : 0 })]),
+    }), "Cloud signed bootstrap diagnostics");
   });
 
   it("keeps probes idle until a verified durable claim and stays active across restart", async () => {
