@@ -308,7 +308,10 @@ export async function selectAgentParticipationCandidates(
               logGateSql: sql`NOT (SELECT use_recent_logs FROM recent_cutoff_flags)`,
               minCreatedAtSql: sql`COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz)`,
             })}
-            WHERE (SELECT cnt FROM remaining_stats) <= ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
+            WHERE (
+                (SELECT cnt FROM remaining_stats) <= ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
+                OR (SELECT t_cutoff FROM cutoff) IS NULL
+              )
               AND (
                 (SELECT t_cutoff FROM cutoff) IS NULL
                 OR GREATEST(e.updated_at, to_timestamp(0)) >= (SELECT t_cutoff FROM cutoff)
