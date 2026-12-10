@@ -255,5 +255,7 @@ describe("resolveCoreTrustPreset", () => {
       sourceRun: { id: "run", status: "failed", errorCode: "binding_not_allowed" },
     });
     expect(notice.body).toContain("low-trust boundary");
+    // "system" notices are hidden from the issue thread.
+    expect(notice.metadata?.recoveryResponsibility).toBe("user");
   });
 });
