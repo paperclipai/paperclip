@@ -1,4 +1,8 @@
 import { CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT } from "../progress-reasons.js";
+import {
+  classifyOutboundChatMessageKind,
+  emitChatChannelMessageAfterCommit,
+} from "../telemetry.js";
 import { slackAnswerNeedsFreshReply, enqueueSlackProgressCompletion } from "../slack/public-progress.js";
 import { notifyChatNativeProgress } from "../../chat-native-progress-notifications.js";
 import type { ChatPublicationPreparationWait } from "./preparation.js";
@@ -1026,6 +1030,22 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                       ),
                     );
                 }
+                emitChatChannelMessageAfterCommit({
+                  endpoint: authorizationClaim.endpoint,
+                  direction: "outbound",
+                  messageKind: classifyOutboundChatMessageKind({
+                    provider: authorizationClaim.endpoint.provider,
+                    idempotencyKey: publication.idempotencyKey,
+                    payload,
+                  }),
+                  conversationId: publication.conversationId,
+                  issueId: publication.issueId,
+                  actorKind: publication.idempotencyKey.startsWith("control:") ? "system" : "agent",
+                  actorUserId: authorizationClaim.endpoint.sponsorUserId,
+                  hasAttachments: Boolean(payload.attachmentIds && payload.attachmentIds.length > 0),
+                  isTest: authorizationClaim.endpoint.status === "verifying",
+                  isEdit: Boolean(replaceProviderMessageId),
+                });
                 if (authorizationActionId) {
                   const processedAuthorization = await tx
                     .update(chatActions)

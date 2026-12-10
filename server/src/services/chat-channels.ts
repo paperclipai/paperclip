@@ -1,4 +1,5 @@
 import { retrySlackFormAcknowledgement } from "./chat-channels/slack/form-retry.js";
+import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
 import { createSlackFormConnectorAccess, registerSlackFormWorkOwner, reconcilePendingSlackFormWork, stageSlackFormOwnerConfiguration } from "./chat-channels/slack/form-owner.js";
 import { createSlackFormDeliveryOwner } from "./chat-channels/slack/form-delivery.js";
 import { createSlackFormPublicationStage } from "./chat-channels/slack/form-publication.js";
@@ -2375,7 +2376,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             updatedAt: new Date(),
           })
           .where(eq(chatDeliveries.id, activeDelivery.id));
-        await taskTx
+        const insertedMessageLink = await taskTx
           .insert(chatMessageLinks)
           .values({
             companyId: endpoint.companyId,
@@ -2386,7 +2387,27 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             providerMessageId: message.id,
             direction: "inbound",
           })
-          .onConflictDoNothing();
+          .onConflictDoNothing()
+          .returning({ id: chatMessageLinks.id });
+        if (insertedMessageLink.length > 0) {
+          emitChatChannelMessageAfterCommit({
+            endpoint: taskEndpoint,
+            direction: "inbound",
+            messageKind: taskEndpoint.provider === "speko" ? "voice" : "message",
+            conversationId: conversation!.id,
+            issueId: conversation!.issueId,
+            actorKind: taskUserId ? "linked_user" : "external_guest",
+            actorUserId: taskUserId ?? null,
+            externalUserId: stableExternalPrincipalId(
+              endpoint.provider,
+              message.author,
+              message.raw,
+            ),
+            hasAttachments: message.attachments.length > 0,
+            isDm: Boolean(thread.isDM),
+            isTest: taskEndpoint.status === "verifying",
+          });
+        }
         if (taskEndpoint.provider === "slack" || taskEndpoint.provider === "speko") {
           await resumeExternalConversation(taskTx as unknown as Db, endpoint.companyId, conversation.issueId);
         }

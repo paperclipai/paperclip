@@ -1,5 +1,9 @@
 import { notifyChatEndpointConfiguration } from "./configuration-work-notifications.js";
 import { notifyChatConnectionHealth } from "./connection-health-notifications.js";
+import {
+  emitChatChannelConnectedAfterCommit,
+  emitChatChannelDisconnectedAfterCommit,
+} from "./telemetry.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
 import { CHAT_HUMAN_CREDENTIAL_FIELDS } from "./credentials.js";
 import { preparePhotonConfiguration, createPhotonConfiguration } from "./imessage-photon/setup.js";
@@ -242,6 +246,12 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
             ),
           );
         await credentialLease.assertOwned(tx);
+        emitChatChannelDisconnectedAfterCommit({
+          endpoint,
+          reason: "paused",
+          previousStatus: current.status,
+          actorUserId,
+        });
       });
       await invalidateRuntime(endpoint.id);
       await logActivity(db, {
@@ -446,6 +456,11 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         }
         throw error;
       }
+      emitChatChannelConnectedAfterCommit({
+        endpoint: activatedEndpoint,
+        transition: "resumed",
+        actorUserId,
+      });
       await logActivity(db, {
         companyId: endpoint.companyId,
         ...(managementContext?.audit ?? { actorType: "user" as const, actorId: actorUserId ?? "board" }),
@@ -547,6 +562,12 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
             .where(eq(toolApplications.id, record.applicationId));
         }
         await credentialLease.assertOwned(tx);
+        emitChatChannelDisconnectedAfterCommit({
+          endpoint,
+          reason: "removed",
+          previousStatus: current.status,
+          actorUserId,
+        });
       });
       if (endpoint.provider === "slack") await options.slackRegistration.cleanup(endpoint.id, credentialLease);
       await invalidateRuntime(endpoint.id).catch(() => undefined);

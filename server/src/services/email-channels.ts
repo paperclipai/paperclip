@@ -1,4 +1,9 @@
 import { budgetServiceInTransaction } from "./budgets.js";
+import {
+  emitChatChannelConnectedAfterCommit,
+  emitChatChannelDisconnectedAfterCommit,
+  emitChatChannelMessageAfterCommit,
+} from "./chat-channels/telemetry.js";
 import { notifyToolConnectionHealth, writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -928,6 +933,12 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
           .update(toolConnections)
           .set({ status: "active", enabled: true, healthStatus: "ok" })
           .where(eq(toolConnections.id, endpoint.connectionId));
+        emitChatChannelConnectedAfterCommit({
+          endpoint,
+          transition: "activated",
+          setupMethod: input.receiveMode,
+          actorUserId: actor.userId,
+        });
       });
       await audit(endpoint, "email_endpoint.connected", actor);
       return summary(await getEndpoint(endpoint.id));
@@ -1189,6 +1200,19 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         direction,
       })
       .onConflictDoNothing();
+    if (direction === "inbound") {
+      emitChatChannelMessageAfterCommit({
+        endpoint,
+        direction: "inbound",
+        messageKind: "email",
+        conversationId: conversation.id,
+        issueId: conversation.issueId,
+        actorKind: "external_guest",
+        externalUserId: message.from,
+        hasAttachments: attachments.ids.length > 0,
+        isDm: true,
+      });
+    }
   }
   async function processDelivery(
     endpoint: Endpoint,
@@ -1880,6 +1904,21 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
               inArray(emailSends.outcome, ["queued", "uncertain"]),
             ),
           );
+        emitChatChannelMessageAfterCommit({
+          endpoint,
+          direction: "outbound",
+          messageKind: "email",
+          conversationId: pub.conversationId,
+          issueId: pub.issueId,
+          actorKind: send.actor?.agentId
+            ? "agent"
+            : send.actor?.userId
+              ? "linked_user"
+              : "system",
+          actorUserId: send.actor?.userId ?? endpoint.sponsorUserId,
+          hasAttachments: attachments.length > 0,
+          isDm: true,
+        });
       });
       await admit(endpoint, {
         event_type: "message.sent",
@@ -2481,6 +2520,21 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
             status: action === "resume" ? "active" : "disabled",
           })
           .where(eq(toolConnections.id, endpoint.connectionId));
+        if (action === "resume") {
+          emitChatChannelConnectedAfterCommit({
+            endpoint,
+            transition: "resumed",
+            setupMethod: config.receiveMode,
+            actorUserId: actor.userId,
+          });
+        } else {
+          emitChatChannelDisconnectedAfterCommit({
+            endpoint,
+            reason: action === "pause" ? "paused" : "removed",
+            previousStatus: endpoint.status,
+            actorUserId: actor.userId,
+          });
+        }
       });
       sockets.get(id)?.socket.close();
       sockets.delete(id);
