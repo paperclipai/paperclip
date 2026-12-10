@@ -13,7 +13,7 @@ type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type TelemetryRun = Pick<HeartbeatRun,
   "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "usageJson" | "contextSnapshot"
   | "errorCode" | "resultJson">
-  & Partial<Pick<HeartbeatRun, "responsibleUserId" | "error" | "stderrExcerpt" | "driverKind" | "runtimeMode" | "nativePhase">>;
+  & Partial<Pick<HeartbeatRun, "issueId" | "nativeIssueId" | "responsibleUserId" | "error" | "stderrExcerpt" | "driverKind" | "runtimeMode" | "nativePhase">>;
 
 export type RunFailureStatus = "failed" | "timed_out" | "cancelled";
 export type RunFailureTransitionState = Pick<HeartbeatRun, "status" | "runtimeMode" | "nativePhase">;
@@ -254,8 +254,12 @@ export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void>
     const client = getTelemetryClient();
     if (!client) return;
 
+    const context = parseObject(run.contextSnapshot);
     const taskId =
-      readNonEmptyString(parseObject(run.contextSnapshot).issueId) ??
+      readNonEmptyString(run.issueId) ??
+      readNonEmptyString(run.nativeIssueId) ??
+      readNonEmptyString(context.issueId) ??
+      readNonEmptyString(context.taskId) ??
       undefined;
     const taskRowId = taskId && UUID_RE.test(taskId) ? taskId : null;
 
@@ -290,7 +294,7 @@ export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void>
     });
     const failureCause = resolveFailureCause(run);
 
-    withTelemetryActor({ companyId: run.companyId, person }, () => trackAgentTaskRun(client, {
+    withTelemetryActor({ companyId: run.companyId, person, runId: run.id }, () => trackAgentTaskRun(client, {
       agentId: run.agentId,
       state: run.status,
       ...(agent
@@ -348,12 +352,14 @@ export async function emitAgentTaskRunById(
         id: heartbeatRuns.id,
         companyId: heartbeatRuns.companyId,
         agentId: heartbeatRuns.agentId,
+        issueId: heartbeatRuns.issueId,
+        nativeIssueId: heartbeatRuns.nativeIssueId,
         status: heartbeatRuns.status,
         startedAt: heartbeatRuns.startedAt,
         finishedAt: heartbeatRuns.finishedAt,
         usageJson: heartbeatRuns.usageJson,
         responsibleUserId: heartbeatRuns.responsibleUserId,
-        contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId')`,
+        contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId', 'taskId', ${heartbeatRuns.contextSnapshot}->'taskId')`,
         errorCode: heartbeatRuns.errorCode,
         error: heartbeatRuns.error,
         stderrExcerpt: heartbeatRuns.stderrExcerpt,

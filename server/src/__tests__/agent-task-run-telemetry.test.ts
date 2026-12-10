@@ -6,7 +6,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { scopedTelemetryCompanyId, scopedTelemetryPerson } from "../telemetry-company-scope.js";
+import { scopedTelemetryCompanyId, scopedTelemetryPerson, scopedTelemetryRunId } from "../telemetry-company-scope.js";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { PAPERCLIP_ENUM_DESCRIPTIONS } from "@paperclipai/shared/telemetry";
 import { PAPERCLIP_RUNNER_ACPX_PROFILES, PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES } from "@paperclipai/adapter-utils";
@@ -119,18 +119,58 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     }
   });
 
-  it("tracks agent.task_run in the run's company scope", async () => {
+  it("tracks agent.task_run in the run's company and runId scope", async () => {
     await seedCompanyAndAgent();
-    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded" }).returning();
-    const scopedCompanies: Array<string | undefined> = [];
-    const recordScope = () => scopedCompanies.push(scopedTelemetryCompanyId());
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "failed" }).returning();
+    const scoped: Array<{ companyId: string | undefined; runId: string | undefined }> = [];
+    const recordScope = () => scoped.push({ companyId: scopedTelemetryCompanyId(), runId: scopedTelemetryRunId() });
     mockTrackAgentTaskRun.mockImplementationOnce(recordScope).mockImplementationOnce(recordScope);
 
     await emitAgentTaskRun(db, run);
     await emitAgentTaskRunById(db, { runId: run.id, companyId });
 
-    expect(scopedCompanies).toEqual([companyId, companyId]);
+    expect(scoped).toEqual([
+      { companyId, runId: run.id },
+      { companyId, runId: run.id },
+    ]);
     expect(scopedTelemetryCompanyId()).toBeUndefined();
+    expect(scopedTelemetryRunId()).toBeUndefined();
+  });
+
+  it("falls back to issueId, nativeIssueId, or contextSnapshot.taskId when contextSnapshot.issueId is absent", async () => {
+    await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    const nativeIssueId = randomUUID();
+    const contextTaskId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Failed issue", createdByUserId: "user-creator" });
+    const [byIssueId] = await db
+      .insert(heartbeatRuns)
+      .values({ companyId, agentId, scopeKind: "issue", issueId, status: "failed", contextSnapshot: null })
+      .returning();
+    const [byNativeIssueId] = await db
+      .insert(heartbeatRuns)
+      .values({ companyId, agentId, nativeIssueId, status: "failed", contextSnapshot: {} })
+      .returning();
+    const [byContextTaskId] = await db
+      .insert(heartbeatRuns)
+      .values({ companyId, agentId, status: "failed", contextSnapshot: { taskId: contextTaskId } })
+      .returning();
+
+    await emitAgentTaskRun(db, byIssueId);
+    await emitAgentTaskRunById(db, { companyId, runId: byIssueId.id });
+    await emitAgentTaskRun(db, byNativeIssueId);
+    await emitAgentTaskRunById(db, { companyId, runId: byNativeIssueId.id });
+    await emitAgentTaskRun(db, byContextTaskId);
+    await emitAgentTaskRunById(db, { companyId, runId: byContextTaskId.id });
+
+    expect(mockTrackAgentTaskRun.mock.calls.map((call) => call[1].taskId)).toEqual([
+      issueId,
+      issueId,
+      nativeIssueId,
+      nativeIssueId,
+      contextTaskId,
+      contextTaskId,
+    ]);
   });
 
   it.each([
