@@ -111,7 +111,8 @@ function readNonEmptyString(value: unknown): string | null {
 
 export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnvironmentSelectionInput) {
   const { run, agent } = input;
-  const { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, boundSourceWorkspace, hasSelectedWorkspaceSource, taskWorkspaceIntent, responsibleUserId } = input.task;
+  const { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, boundSourceWorkspace, hasSelectedWorkspaceSource, responsibleUserId } = input.task;
+  let taskWorkspaceIntent = input.task.taskWorkspaceIntent;
   const {
     trustPreset, requestedExecutionWorkspaceMode, isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled,
     projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings,
@@ -168,9 +169,16 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       });
     }
     if (!reopened.reopened && reopened.detached) {
+      const detachedWorkspaceId = existingExecutionWorkspace.id;
       existingExecutionWorkspace = null;
       requestedExecutionWorkspaceId = null;
-      if (issueRef) issueRef.executionWorkspaceId = null;
+      if (issueRef) {
+        issueRef.executionWorkspaceId = null;
+        issueRef.executionWorkspacePreference = null;
+      }
+      if (taskWorkspaceIntent?.selection.kind === "existing" && taskWorkspaceIntent.selection.workspaceId === detachedWorkspaceId) {
+        taskWorkspaceIntent = null;
+      }
     } else {
       existingExecutionWorkspace = await executionWorkspacesSvc.getStoredById(agent.companyId, existingExecutionWorkspace.id);
     }

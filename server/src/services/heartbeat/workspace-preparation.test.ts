@@ -3190,7 +3190,24 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
       issueId: plugin.issueId,
       status: "running",
     }).returning();
-    const [taskRow] = await db.select().from(issues).where(eq(issues.id, plugin.issueId));
+    const [taskRow] = await db.update(issues).set({
+      executionWorkspacePreference: "reuse_existing",
+      workspaceSelection: {
+        version: 1,
+        source: "explicit",
+        selection: { kind: "existing", workspaceId: prepared!.id },
+      },
+      workspacePendingSelection: {
+        version: 1,
+        requestKey: "detach-test",
+        expectedBindingRevision: 1,
+        intent: {
+          version: 1,
+          source: "explicit",
+          selection: { kind: "existing", workspaceId: prepared!.id },
+        },
+      },
+    }).where(eq(issues.id, plugin.issueId)).returning();
     const [projectRow] = await db.select().from(projects).where(eq(projects.id, plugin.input.projectId));
 
     const recordedPrepareCalls: Array<{ agentId: string | null; runId: string | null; environment?: unknown }> = [];
@@ -3226,7 +3243,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
         workspaceProjectContext: { hasWorkspace: true },
         boundSourceWorkspace: null,
         hasSelectedWorkspaceSource: true,
-        taskWorkspaceIntent: null,
+        taskWorkspaceIntent: taskRow.workspaceSelection,
         responsibleUserId: null,
       },
       policy: {
@@ -3259,7 +3276,12 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(selection.reusableExistingExecutionWorkspace).toBeNull();
     expect(selection.requestedShouldReuseExisting).toBe(false);
     expect(taskRow.executionWorkspaceId).toBeNull();
-    expect((await readIssue(plugin.issueId)).executionWorkspaceId).toBeNull();
+    expect(taskRow.executionWorkspacePreference).toBeNull();
+    const detachedIssueRow = await readIssue(plugin.issueId);
+    expect(detachedIssueRow.executionWorkspaceId).toBeNull();
+    expect(detachedIssueRow.executionWorkspacePreference).toBeNull();
+    expect(detachedIssueRow.workspaceSelection).toBeNull();
+    expect(detachedIssueRow.workspacePendingSelection).toBeNull();
 
     const envOrchestrator = environmentRunOrchestrator(db);
     const resolver = createHeartbeatWorkspaceResolver(db);

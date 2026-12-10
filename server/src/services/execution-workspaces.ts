@@ -4754,16 +4754,37 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           try {
             const restored = await restorePluginWorkspace(db, opts.pluginWorkerManager, row);
             if (restored.kind === "detached") {
-              await tx.update(issues).set({
-                executionWorkspaceId: null,
-                workspaceBindingRevision: sql`${issues.workspaceBindingRevision} + 1`,
-                updatedAt: now(),
-              }).where(and(
+              const [boundTask] = await tx.select({
+                id: issues.id,
+                executionWorkspaceId: issues.executionWorkspaceId,
+                workspaceSelection: issues.workspaceSelection,
+                workspacePendingSelection: issues.workspacePendingSelection,
+                workspaceBindingRevision: issues.workspaceBindingRevision,
+              }).from(issues).where(and(
                 eq(issues.id, issue.id),
                 eq(issues.companyId, issue.companyId),
-                eq(issues.executionWorkspaceId, row.id),
-              ));
-              await notifyStatusCardIssueChange(tx, issue.companyId);
+              )).for("update");
+              if (boundTask && boundTask.executionWorkspaceId === row.id) {
+                const selection = boundTask.workspaceSelection;
+                const pendingSelection = boundTask.workspacePendingSelection;
+                await tx.update(issues).set({
+                  executionWorkspaceId: null,
+                  executionWorkspacePreference: null,
+                  ...(selection?.selection.kind === "existing" && selection.selection.workspaceId === row.id
+                    ? { workspaceSelection: null }
+                    : {}),
+                  ...(pendingSelection?.intent.selection.kind === "existing" && pendingSelection.intent.selection.workspaceId === row.id
+                    ? { workspacePendingSelection: null }
+                    : {}),
+                  workspaceBindingRevision: boundTask.workspaceBindingRevision + 1,
+                  updatedAt: now(),
+                }).where(and(
+                  eq(issues.id, issue.id),
+                  eq(issues.companyId, issue.companyId),
+                  eq(issues.executionWorkspaceId, row.id),
+                ));
+                await notifyStatusCardIssueChange(tx, issue.companyId);
+              }
               const [currentRow] = await tx.select().from(executionWorkspaces).where(and(
                 eq(executionWorkspaces.id, row.id), eq(executionWorkspaces.companyId, issue.companyId)));
               return { ok: true, reopened: false, detached: true, workspace: toExecutionWorkspace(currentRow ?? row), generation };
