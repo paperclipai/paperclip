@@ -58,7 +58,7 @@ The skill/reference inventory and eval cases are the only normative behavior sou
 | skill:skills/paperclip/SKILL.md:delegating-review-tasks:341 | always_agent_tool | skills/paperclip/SKILL.md:341 |
 | skill:skills/paperclip/SKILL.md:managing-a-user-s-inbox:352 | control_plane_owned | skills/paperclip/SKILL.md:352 |
 | skill:skills/paperclip/SKILL.md:issue-dependencies-blockers:360 | control_plane_owned | skills/paperclip/SKILL.md:360 |
-| skill:skills/paperclip/SKILL.md:requesting-board-approval:385 | optional_agent_tool | skills/paperclip/SKILL.md:385 |
+| skill:skills/paperclip/SKILL.md:requesting-approval:385 | optional_agent_tool | skills/paperclip/SKILL.md:385 |
 | skill:skills/paperclip/SKILL.md:issue-thread-interactions:406 | optional_agent_tool | skills/paperclip/SKILL.md:406 |
 | skill:skills/paperclip/SKILL.md:standalone-decisions:436 | optional_agent_tool | skills/paperclip/SKILL.md:436 |
 | skill:skills/paperclip/SKILL.md:mcp-tool-approval-gates:540 | optional_agent_tool | skills/paperclip/SKILL.md:540 |
@@ -99,10 +99,10 @@ The skill/reference inventory and eval cases are the only normative behavior sou
 | skill:skills/paperclip/references/api-reference.md:5-work-is-done-update-status-and-comment-in-one-call:485 | always_agent_tool | skills/paperclip/references/api-reference.md:485 |
 | skill:skills/paperclip/references/api-reference.md:6-still-have-time-checkout-the-next-task:489 | control_plane_owned | skills/paperclip/references/api-reference.md:489 |
 | skill:skills/paperclip/references/api-reference.md:7-made-partial-progress-not-done-yet-comment-and-exit:496 | always_agent_tool | skills/paperclip/references/api-reference.md:496 |
-| skill:skills/paperclip/references/api-reference.md:worked-example-report-a-board-user-s-mine-inbox:501 | control_plane_owned | skills/paperclip/references/api-reference.md:501 |
-| skill:skills/paperclip/references/api-reference.md:board-user-created-the-requesting-issue:506 | optional_agent_tool | skills/paperclip/references/api-reference.md:506 |
-| skill:skills/paperclip/references/api-reference.md:fetch-the-board-user-s-mine-inbox-issues:510 | control_plane_owned | skills/paperclip/references/api-reference.md:510 |
-| skill:skills/paperclip/references/api-reference.md:summarize-it-back-to-the-board-in-a-comment-or-document:524 | always_agent_tool | skills/paperclip/references/api-reference.md:524 |
+| skill:skills/paperclip/references/api-reference.md:worked-example-report-a-user-s-mine-inbox:501 | control_plane_owned | skills/paperclip/references/api-reference.md:501 |
+| skill:skills/paperclip/references/api-reference.md:the-user-created-the-requesting-issue:506 | optional_agent_tool | skills/paperclip/references/api-reference.md:506 |
+| skill:skills/paperclip/references/api-reference.md:fetch-the-requesting-user-s-mine-inbox-issues:510 | control_plane_owned | skills/paperclip/references/api-reference.md:510 |
+| skill:skills/paperclip/references/api-reference.md:summarize-it-for-the-requester-in-a-comment-or-document:524 | always_agent_tool | skills/paperclip/references/api-reference.md:524 |
 | skill:skills/paperclip/references/api-reference.md:worked-example-archive-a-resolved-inbox-item:529 | control_plane_owned | skills/paperclip/references/api-reference.md:529 |
 | skill:skills/paperclip/references/api-reference.md:the-responsible-user-s-id-is-resolved-from-the-authenticated-agent-run:534 | optional_agent_tool | skills/paperclip/references/api-reference.md:534 |
 | skill:skills/paperclip/references/api-reference.md:reverse-the-archive-if-it-was-premature-or-no-longer-desired:543 | optional_agent_tool | skills/paperclip/references/api-reference.md:543 |
@@ -122,7 +122,7 @@ The skill/reference inventory and eval cases are the only normative behavior sou
 | skill:skills/paperclip/references/api-reference.md:receiving-cross-team-work:671 | optional_agent_tool | skills/paperclip/references/api-reference.md:671 |
 | skill:skills/paperclip/references/api-reference.md:questions-and-dependencies:681 | always_agent_tool | skills/paperclip/references/api-reference.md:681 |
 | skill:skills/paperclip/references/api-reference.md:company-context:693 | optional_agent_tool | skills/paperclip/references/api-reference.md:693 |
-| skill:skills/paperclip/references/api-reference.md:company-branding-ceo-board:705 | optional_agent_tool | skills/paperclip/references/api-reference.md:705 |
+| skill:skills/paperclip/references/api-reference.md:company-branding-ceo-users:705 | optional_agent_tool | skills/paperclip/references/api-reference.md:705 |
 | skill:skills/paperclip/references/api-reference.md:openclaw-invite-prompt-ceo:725 | optional_agent_tool | skills/paperclip/references/api-reference.md:725 |
 | skill:skills/paperclip/references/api-reference.md:setting-agent-instructions-path:744 | optional_agent_tool | skills/paperclip/references/api-reference.md:744 |
 | skill:skills/paperclip/references/api-reference.md:project-setup-create-workspace:777 | optional_agent_tool | skills/paperclip/references/api-reference.md:777 |

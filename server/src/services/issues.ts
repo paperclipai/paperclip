@@ -1,3 +1,4 @@
+import { userDisplayName } from "./user-display-name.js";
 import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
@@ -6133,7 +6134,7 @@ async function listIssueBlockedInboxAttentionMap(
                 userId: row.assigneeUserId,
                 label: null,
               }
-            : { type: "board", agentId: null, userId: null, label: "Board" },
+            : { type: "board", agentId: null, userId: null, label: "User input" },
           action: {
             label: isUserQuestion ? "Answer question" : "Answer confirmation",
             detail:
@@ -6155,7 +6156,7 @@ async function listIssueBlockedInboxAttentionMap(
           reason: "pending_board_decision",
           severity: "medium",
           stoppedSinceAt: approval.createdAt,
-          owner: { type: "board", agentId: null, userId: null, label: "Board" },
+          owner: { type: "board", agentId: null, userId: null, label: "User input" },
           action: {
             label: "Decide approval",
             detail:

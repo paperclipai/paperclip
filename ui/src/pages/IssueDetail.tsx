@@ -528,7 +528,7 @@ const JUMP_TO_LATEST_MAX_COMMENT_PAGES = 10;
 function treeControlPreviewErrorCopy(error: unknown): string {
   if (error instanceof ApiError) {
     if (error.status === 403)
-      return "Only board users can preview subtree controls.";
+      return "Only users can preview subtree controls.";
     if (error.status === 409)
       return "Preview is stale because subtree hold state changed. Retry to refresh.";
     if (error.status === 422)
@@ -713,7 +713,7 @@ function ActorIdentity({
     const profile = userProfileMap?.get(id);
     return (
       <Identity
-        name={profile?.label ?? "Board"}
+        name={profile?.label ?? "User"}
         avatarUrl={profile?.image}
         size="sm"
       />

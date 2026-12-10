@@ -1256,7 +1256,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       const companyId = req.params.companyId as string;
       activeToolMembership(req, companyId);
       if (!connectionRequestUserId(req) || connectionRequestUserId(req) !== req.body.subjectUserId) {
-        throw forbidden("Board users may only authorize their own connection subject");
+        throw forbidden("Users may only authorize their own connection subject");
       }
       const existing = await svc.getConnection(req.params.connectionId as string, companyId);
       await assertToolConnectionAccess(req, existing);

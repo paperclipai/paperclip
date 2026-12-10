@@ -184,7 +184,7 @@ clears its index. Other active transports cannot evict its progress. Records ove
 64 KiB are skipped by the correlation index without buffering or parsing their
 full contents; the original trace file retains them. Do not restore a full
 synchronous trace scan for each pending event: it blocks event delivery and can
-leave the board showing an active run after the provider turn has already ended.
+leave the app showing an active run after the provider turn has already ended.
 
 The package also builds `paperclip-runner-acpx-sidecar`. This bounded v2
 stdin/stdout bridge admits the pinned Claude, Codex, Grok and Cursor ACPX profiles.
@@ -464,7 +464,7 @@ while retaining the existing Runner authority. Live adoption and ordinary
 commands retain their 30-second bounds. Closing the transport cancels admission;
 an acknowledgement received after the admission deadline cannot revive it.
 
-The board's transcript parser coalesces consecutive identical Pi runtime-failure
+The app’s transcript parser coalesces consecutive identical Pi runtime-failure
 display rows within one run, turn and session, including the exit handler and
 its late prompt rejection. Both original PRP facts remain in the run log.
 Distinct failure details, intervening retry activity and later turns remain

@@ -38,8 +38,8 @@ export function registerConnectCommand(program: Command): void {
   addCommonClientOptions(
     program
       .command("connect")
-      .description("Interactively connect the CLI as a board operator or agent")
-      .option("--persona <persona>", "Persona to configure: board or agent")
+      .description("Interactively connect the CLI as a user or agent")
+      .option("--persona <persona>", "Persona to configure: user or agent")
       .option("--api-key-env-var-name <name>", "Env var name to store in the profile", "PAPERCLIP_API_KEY")
       .option("--token-name <name>", "Token label to create")
       .action(async (opts: ConnectOptions) => {
@@ -95,7 +95,7 @@ async function connectWizard(opts: ConnectOptions) {
       name: tokenName,
       requestedCompanyId: company?.id ?? null,
     }));
-    if (!key) throw new Error("Failed to create board token");
+    if (!key) throw new Error("Failed to create user token");
     upsertProfile(profileName, {
       apiBase,
       companyId: company?.id,
@@ -108,7 +108,7 @@ async function connectWizard(opts: ConnectOptions) {
       tokenCreatedAt: key.createdAt,
     }, opts.context);
     setCurrentProfile(profileName, opts.context);
-    p.outro(pc.green(`Connected profile '${profileName}' as board.`));
+    p.outro(pc.green(`Connected profile '${profileName}' as a user.`));
     return {
       ok: true,
       profile: profileName,
@@ -166,7 +166,7 @@ async function choosePersona(input: string | undefined): Promise<"board" | "agen
   const selected = await p.select({
     message: "Connect as",
     options: [
-      { value: "board", label: "Board operator" },
+      { value: "board", label: "User" },
       { value: "agent", label: "Agent in a company" },
     ],
   });
@@ -192,7 +192,7 @@ async function chooseCompany(
 ): Promise<Company | null> {
   if (companies.length === 0) {
     if (opts.optional) return null;
-    throw new Error("No companies are accessible with this board credential.");
+    throw new Error("No companies are accessible with this user credential.");
   }
   const preferred = preferredCompanyId ? companies.find((company) => company.id === preferredCompanyId) : null;
   if (companies.length === 1 && !opts.optional) return companies[0] ?? null;

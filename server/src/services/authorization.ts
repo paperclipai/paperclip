@@ -1565,7 +1565,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         return lowTrustDeny("Task target is outside this low-trust boundary.");
       }
       if (input.resource.assigneeUserId) {
-        return lowTrustDeny("Low-trust agents cannot assign work to board users.");
+        return lowTrustDeny("Low-trust agents cannot assign work to users.");
       }
       if (
         input.resource.assigneeAgentId &&
@@ -1679,7 +1679,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         return denyBridge("Task bridge key is outside its approved parent or project boundary.");
       }
       if (input.resource.assigneeUserId) {
-        return denyBridge("Task bridge keys cannot assign work to board users.");
+        return denyBridge("Task bridge keys cannot assign work to users.");
       }
       const allowedAssigneeAgentIds = input.scope.allowedAssigneeAgentIds ?? [];
       if (
@@ -2143,7 +2143,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         return allow({
           action: input.action,
           reason: "allow_local_board",
-          explanation: "Allowed because the actor is the local implicit board.",
+          explanation: "Allowed because the actor is the local user account.",
         });
       }
       // MCP grants always use their explicitly consented company membership,
@@ -2225,7 +2225,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         return deny({
           action: input.action,
           reason: "deny_unauthenticated",
-          explanation: "Board user id is required.",
+          explanation: "User id is required.",
         });
       }
       if (isConnectionManagementAction(input.action) && input.resource.type === "connection_management") {
@@ -2310,7 +2310,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
             return deny({
               action: input.action,
               reason: "deny_unsupported_action",
-              explanation: `No board permission mapping exists for ${input.action}.`,
+              explanation: `No user permission mapping exists for ${input.action}.`,
             });
           }
           const membership = await getActiveMembership(companyId, "user", input.actor.userId);
@@ -2379,7 +2379,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         return deny({
           action: input.action,
           reason: "deny_unsupported_action",
-          explanation: `No board permission mapping exists for ${input.action}.`,
+          explanation: `No user permission mapping exists for ${input.action}.`,
         });
       }
       if (taskAssignmentAction) {

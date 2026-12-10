@@ -91,7 +91,7 @@ export function registerContextCommands(program: Command): void {
     .option("--profile <name>", "Profile name (default: current profile)")
     .option("--api-base <url>", "Default API base URL")
     .option("--company-id <id>", "Default company ID")
-    .option("--persona <persona>", "Profile persona: board or agent")
+    .option("--persona <persona>", "Profile persona: user or agent")
     .option("--agent-id <id>", "Default agent ID for agent persona")
     .option("--agent-name <name>", "Default agent display name")
     .option("--api-key-env-var-name <name>", "Env var containing API key (recommended)")
@@ -154,5 +154,5 @@ function buildContextPatch(opts: ContextSetOptions): Partial<ClientContextProfil
 function parsePersona(value: string | undefined): "board" | "agent" | undefined {
   if (value === undefined) return undefined;
   if (value === "board" || value === "agent") return value;
-  throw new Error("Invalid --persona value. Use board or agent.");
+  throw new Error("Invalid --persona value. Use user or agent.");
 }

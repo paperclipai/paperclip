@@ -28,7 +28,7 @@ function assertSameOAuthActor(
   const actual = actorBinding(actor);
   if (!expected.actorType || !expected.actorId) {
     throw forbidden(
-      "OAuth sign-in state is not bound to an authenticated board session",
+      "OAuth sign-in state is not bound to an authenticated user session",
       { code: "oauth_session_mismatch" },
     );
   }

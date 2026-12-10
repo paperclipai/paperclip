@@ -514,7 +514,7 @@ describe("runner API request boundary", () => {
   });
   it("forwards only server-owned authentication and preserves API denials", async () => {
     const request = vi.fn<typeof fetch>(async () =>
-      Response.json({ error: "Board access required" }, { status: 403 }),
+      Response.json({ error: "User access required" }, { status: 403 }),
     );
     const result = await executeRunnerApi(
       { operationId: projects },
@@ -524,7 +524,7 @@ describe("runner API request boundary", () => {
     expect(result).toMatchObject({
       ok: false,
       status: 403,
-      data: { error: "Board access required" },
+      data: { error: "User access required" },
     });
     const options = request.mock.calls[0][1]!;
     expect(new Headers(options.headers).get("Authorization")).toBe(
@@ -713,7 +713,7 @@ describe("runner API request boundary", () => {
     ).toBe("POST");
   });
   it("passes uploaded JSON bodies through the same route validation as REST", async () => {
-    const request = vi.fn<typeof fetch>(async () => Response.json({ error: "Board access required" }, { status: 403 }));
+    const request = vi.fn<typeof fetch>(async () => Response.json({ error: "User access required" }, { status: 403 }));
     const transport = io(request);
     transport.readFile = async () => ({ bytes: Buffer.from('{"status":"idle"}'), filename: "update.json", contentType: "application/json" });
     expect(await executeRunnerApi({ operationId: "PATCH /api/agents/{id}", pathParams: { id: "fixture" }, files: [{ path: "update.json" }], contentType: "application/json" }, context, transport))

@@ -93,7 +93,7 @@ Use concise markdown with:
 ```markdown
 ## Update
 
-Submitted CTO hire request and linked it for board review.
+Submitted CTO hire request and linked it for review.
 
 - Approval: [ca6ba09d](/approvals/ca6ba09d-b558-4a53-a552-e7ef87e54a1b)
 - Pending agent: [CTO draft](/agents/66b3c071-6cb8-4424-b833-9d9b6318de0b)
@@ -121,6 +121,6 @@ Use issue-thread interactions when the user should respond through a structured 
 - `ask_user_questions` for structured questions
 - `request_confirmation` for explicit accept/reject decisions
 
-For yes/no decisions, create a `request_confirmation` card with `POST /api/issues/{issueId}/interactions`. Do not ask the board/user to type "yes" or "no" in markdown when the decision controls follow-up work.
+For yes/no decisions, create a `request_confirmation` card with `POST /api/issues/{issueId}/interactions`. Do not ask the user to type "yes" or "no" in markdown when the decision controls follow-up work.
 
-Set `supersedeOnUserComment: true` when a later board/user comment should invalidate the pending confirmation. If you wake from that comment, revise the proposal and create a fresh confirmation if the decision is still needed.
+Set `supersedeOnUserComment: true` when a later user comment should invalidate the pending confirmation. If you wake from that comment, revise the proposal and create a fresh confirmation if the decision is still needed.

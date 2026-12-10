@@ -444,7 +444,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
         subjectUserId !== binding.actorId
       ) {
         throw forbidden(
-          `Board users may only authorize their own ${providerName} identity`,
+          `Users may only authorize their own ${providerName} identity`,
         );
       }
       await db
@@ -553,7 +553,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
     const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
     const binding = starterBinding;
     if (!binding.actorType || !binding.actorId) {
-      throw forbidden("OAuth sign-in requires an authenticated board session");
+      throw forbidden("OAuth sign-in requires an authenticated user session");
     }
     await db.insert(toolOauthStates).values({
       state,

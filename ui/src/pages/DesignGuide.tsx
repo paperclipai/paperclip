@@ -2282,7 +2282,7 @@ export function DesignGuide() {
             <TaskDetailTasksPanel
               subtasks={[DESIGN_GUIDE_TASK]}
               createdTasks={[
-                { ...DESIGN_GUIDE_TASK, projectId: "design-board", project: { id: "design-board", name: "Board UI" } as Issue["project"] },
+                { ...DESIGN_GUIDE_TASK, projectId: "design-board", project: { id: "design-board", name: "Web app" } as Issue["project"] },
                 { ...DESIGN_GUIDE_TASK, id: "design-followup", identifier: "PAP-428", title: "Write release notes", status: "todo", projectId: null },
               ]}
               projects={[]}

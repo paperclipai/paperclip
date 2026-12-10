@@ -144,10 +144,10 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
     return queryClient;
   }
 
-  async function composeAndSubmit(value = "Visible board update") {
+  async function composeAndSubmit(value = "Visible task update") {
     await act(() => findButton(container, "Send to channel").click());
     const textarea = container.querySelector("textarea");
-    if (!textarea) throw new Error("Board update textarea missing");
+    if (!textarea) throw new Error("Task update textarea missing");
     await act(() => setTextareaValue(textarea, value));
     await act(() => {
       const sendButtons = [...container.querySelectorAll("button")].filter(
@@ -388,13 +388,13 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
     expect(mockChatEndpointsApi.publishBoardMessage).toHaveBeenCalledWith(
       "endpoint-1",
       "conversation-1",
-      "Visible board update",
+      "Visible task update",
       expect.any(String),
       [],
     );
     expect(pushToastMock).toHaveBeenCalledWith({
       title: "Sent to channel",
-      body: "The board update was published to the connected conversation.",
+      body: "The update was published to the connected conversation.",
       tone: "success",
     });
     expect(container.querySelector("textarea")).toBeNull();
@@ -442,7 +442,7 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
     if (!checkbox) throw new Error("Attachment checkbox missing");
     await act(() => (checkbox as HTMLButtonElement).click());
     const textarea = container.querySelector("textarea");
-    if (!textarea) throw new Error("Board update textarea missing");
+    if (!textarea) throw new Error("Task update textarea missing");
     await act(() => setTextareaValue(textarea, "Send the requested file."));
     await act(() => {
       const sendButtons = [...container.querySelectorAll("button")].filter(
@@ -755,7 +755,7 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
       "text-part",
     );
     expect(container.querySelector("textarea")?.value).toBe(
-      "Visible board update",
+      "Visible task update",
     );
     expect(container.textContent).toContain("Queued for channel");
     mockChatEndpointsApi.getPublicationBatchStatus.mockResolvedValue({
@@ -793,7 +793,7 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
       "Delivery status could not be refreshed",
     );
     expect(container.querySelector("textarea")?.value).toBe(
-      "Visible board update",
+      "Visible task update",
     );
     expect(container.querySelector("textarea")?.disabled).toBe(true);
     expect(invalidated).toHaveBeenCalledWith({
@@ -853,7 +853,7 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
           "GitHub Apps cannot upload file bytes in comments.",
         );
         expect(container.textContent).toContain(
-          "GitHub receives an authenticated task link when this Board has a public URL, or a private-task notice otherwise.",
+          "GitHub receives an authenticated task link when this instance has a public URL, or a private-task notice otherwise.",
         );
       } else {
         expect(container.textContent).toContain(
@@ -893,7 +893,7 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
       await composeAndSubmit();
 
       const textarea = container.querySelector("textarea");
-      expect(textarea?.value).toBe("Visible board update");
+      expect(textarea?.value).toBe("Visible task update");
       expect(textarea?.disabled).toBe(true);
       expect(container.textContent).toContain(title);
       expect(
@@ -926,7 +926,7 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
     await composeAndSubmit();
 
     const retainedDraft = container.querySelector("textarea");
-    expect(retainedDraft?.value).toBe("Visible board update");
+    expect(retainedDraft?.value).toBe("Visible task update");
     expect(retainedDraft?.disabled).toBe(true);
     expect(container.textContent).toContain("Delivery result not confirmed");
     expect(findButton(container, "Retry safely")).not.toBeNull();
@@ -1165,7 +1165,7 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
     await composeAndSubmit();
 
     const retainedDraft = container.querySelector("textarea");
-    expect(retainedDraft?.value).toBe("Visible board update");
+    expect(retainedDraft?.value).toBe("Visible task update");
     expect(retainedDraft?.disabled).toBe(true);
 
     expect(container.textContent).not.toContain("Start a new send");
