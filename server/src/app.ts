@@ -120,6 +120,11 @@ import { summarySlotRoutes } from "./routes/summary-slots.js";
 import { statusCardRoutes } from "./routes/status-cards.js";
 import { teamsCatalogRoutes } from "./routes/teams-catalog.js";
 import { agentRoutes } from "./routes/agents.js";
+import {
+  computerFileUploadRoutes,
+  computerTransferDownloadRoutes,
+} from "./routes/computer-file-uploads.js";
+import { createComputerFileUploadService } from "./services/computer-file-upload.js";
 import { agentInteractionPermissionRoutes } from "./routes/agent-interaction-permissions.js";
 import { agentPermissionGrantRoutes } from "./routes/agent-permission-grants.js";
 import { resolveAgentRunnerTargetForCompany } from "./services/agent-runner-selection.js";
@@ -593,8 +598,16 @@ export async function createApp(
   const dotPrincipalHttp = createDotPrincipalHttp(() => dotPrincipalOAuth);
   app.use(dotPrincipalHttp.bodyParser);
   const jsonBodyParser = express.json({ limit: DEFAULT_JSON_BODY_LIMIT, verify: captureRawBody });
-  // File tickets authenticate before parsing bytes; JSON attachments must remain bytes too.
-  app.use((req, res, next) => (dotPrincipalHttp.matchesPost(req) || ["/mcp/files/upload", "/mcp/runner/files/upload"].includes(req.path)) ? next() : jsonBodyParser(req, res, next));
+  // File tickets authenticate before parsing bytes; JSON attachments and computer file upload streams must remain raw bytes too.
+  const isRawComputerTransferPut = (req: ExpressRequest) =>
+    req.method === "PUT" && /^\/api\/computer-transfers\/[^/]+\/content$/.test(req.path);
+  app.use((req, res, next) =>
+    (dotPrincipalHttp.matchesPost(req) ||
+      ["/mcp/files/upload", "/mcp/runner/files/upload"].includes(req.path) ||
+      isRawComputerTransferPut(req))
+      ? next()
+      : jsonBodyParser(req, res, next),
+  );
   app.use("/api", apiCompression());
   app.use(httpLogger);
   // Paperclip Cloud only: link server analytics events to the browser session
@@ -656,6 +669,13 @@ export async function createApp(
   // agent API key. Every request revalidates the active heartbeat row.
   app.use(runtimeConnectionIntentRoutes(db));
   app.use(nativeRunMcpRoutes());
+  const computerFileUploadService = createComputerFileUploadService({
+    db,
+    storageService: opts.storageService,
+    environmentRuntime: environmentRuntimeService(db, { pluginWorkerManager: workerManager }),
+    pluginWorkerManager: workerManager,
+  });
+  app.use("/api", computerTransferDownloadRoutes(computerFileUploadService, opts.storageService));
   app.use(runnerAttachmentDownloadRoutes(db, opts.storageService));
   const hostServicesDisposers = new Map<string, () => void>();
   let lifecyclePluginsReady = false;
@@ -903,6 +923,11 @@ export async function createApp(
         // the startup and interval lease cleanup now (SR-4).
         setupTokenLoginService = service;
       },
+    }),
+  );
+  api.use(
+    computerFileUploadRoutes(db, computerFileUploadService, {
+      publicBaseUrl: liveAuthPublicBaseUrl,
     }),
   );
   api.use(agentPermissionGrantRoutes(db));
@@ -1405,6 +1430,21 @@ export async function createApp(
   const unregisterMcpOwners = registerIdleMcpOwners(db, { config: mcpConfig, personal: publicMcpEvents, dot: dotMcpEvents, clientMirrorInstanceId:clientMirror.instanceId });
   startMcpRevocationIndexSync(db, deliveryWork);
   startMcpIngressHandoffExpiry(db, deliveryWork);
+  const computerUploadCleanupWorker = deliveryWork.register(
+    DELIVERY_QUEUES.computerUploadCleanup,
+    {
+      retryMs: 5000,
+      pausePassiveMaintenance: true,
+      async run(signal) {
+        await computerFileUploadService.runMaintenance(signal);
+      },
+      hasPending: async () => computerFileUploadService.hasPendingCleanup(),
+      nextRunAt: () => computerFileUploadService.nextDeadlineAt(),
+    },
+  );
+  const unsubscribeComputerUploadDeadlines = computerFileUploadService.onDeadlineChange(() => {
+    computerUploadCleanupWorker.wake();
+  });
   publicMcpEvents?.start(deliveryWork);
   dotMcpEvents?.start(deliveryWork);
   if (publicMcpOAuth) grokDispatcher.start(deliveryWork);
@@ -1559,7 +1599,9 @@ export async function createApp(
       jobCoordinator.stop();
       await finishServiceShutdown(() => resourceLifecycleDelivery.dispose(), async () => {
         importSpoolCleanup.unsubscribe();
+        unsubscribeComputerUploadDeadlines();
         await deliveryWork.stop();
+        await computerFileUploadService.shutdown();
         devWatcher?.close();
         viteHtmlRenderer?.dispose();
         void viteDevServer?.close().catch(() => undefined);
