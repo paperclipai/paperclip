@@ -114,6 +114,20 @@ function monitorMetadataFromState(state: IssueExecutionMonitorState | null | und
   };
 }
 
+/**
+ * Change-gate fields carried between monitor states. They are only written
+ * when present, so monitors without targets keep their existing shape.
+ */
+function monitorChangeGateFields(
+  changeSnapshot: IssueExecutionMonitorState["changeSnapshot"],
+  scheduledAt?: string | null,
+) {
+  return {
+    ...(changeSnapshot ? { changeSnapshot } : {}),
+    ...(scheduledAt ? { scheduledAt } : {}),
+  };
+}
+
 function blankExecutionState(): IssueExecutionState {
   return {
     status: "idle",
@@ -180,6 +194,10 @@ function derivePersistedMonitorState(input: {
       ...metadata,
       clearedAt: null,
       clearReason: null,
+      ...monitorChangeGateFields(
+        fromState?.changeSnapshot,
+        fromState?.status === "scheduled" ? fromState.scheduledAt : null,
+      ),
     };
   }
 
@@ -205,6 +223,7 @@ function derivePersistedMonitorState(input: {
       ...metadata,
       clearedAt: null,
       clearReason: null,
+      ...monitorChangeGateFields(fromState?.changeSnapshot),
     };
   }
 
@@ -215,6 +234,15 @@ function buildScheduledMonitorState(
   previous: IssueExecutionMonitorState | null,
   monitor: IssueExecutionMonitorPolicy,
 ): IssueExecutionMonitorState {
+  // The gate reuses the agent's chosen interval after a skip, so record when
+  // this check was armed. Re-saving the same check keeps the original anchor.
+  const sameCheck =
+    previous?.status === "scheduled" &&
+    previous.nextCheckAt != null &&
+    Date.parse(previous.nextCheckAt) === Date.parse(monitor.nextCheckAt);
+  const scheduledAt = monitor.targets?.length
+    ? (sameCheck && previous?.scheduledAt) || new Date().toISOString()
+    : null;
   return {
     status: "scheduled",
     nextCheckAt: monitor.nextCheckAt,
@@ -225,12 +253,14 @@ function buildScheduledMonitorState(
     ...monitorMetadataFromPolicy(monitor),
     clearedAt: null,
     clearReason: null,
+    ...monitorChangeGateFields(previous?.changeSnapshot, scheduledAt),
   };
 }
 
 function buildTriggeredMonitorState(input: {
   previous: IssueExecutionMonitorState | null;
   triggeredAt: Date;
+  changeSnapshot?: IssueExecutionMonitorState["changeSnapshot"];
 }): IssueExecutionMonitorState {
   return {
     status: "triggered",
@@ -242,6 +272,7 @@ function buildTriggeredMonitorState(input: {
     ...monitorMetadataFromState(input.previous),
     clearedAt: null,
     clearReason: null,
+    ...monitorChangeGateFields(input.changeSnapshot ?? input.previous?.changeSnapshot),
   };
 }
 
@@ -260,6 +291,7 @@ function buildClearedMonitorState(input: {
     ...monitorMetadataFromState(input.previous),
     clearedAt: input.clearedAt.toISOString(),
     clearReason: input.clearReason,
+    ...monitorChangeGateFields(input.previous?.changeSnapshot),
   };
 }
 
@@ -392,6 +424,14 @@ export function normalizeIssueExecutionPolicy(input: unknown): IssueExecutionPol
       timeoutAt: parsed.data.monitor.timeoutAt ?? null,
       maxAttempts: parsed.data.monitor.maxAttempts ?? null,
       recoveryPolicy: parsed.data.monitor.recoveryPolicy ?? null,
+      ...(parsed.data.monitor.targets?.length
+        ? {
+          targets: parsed.data.monitor.targets.map((target) => ({
+            ...target,
+            ...(target.baseUrl ? { baseUrl: target.baseUrl.replace(/\/+$/, "") } : {}),
+          })),
+        }
+        : {}),
     }
     : null;
 
@@ -1250,6 +1290,8 @@ export function buildIssueMonitorTriggeredPatch(input: {
   issue: IssueLike;
   policy: IssueExecutionPolicy | null;
   triggeredAt: Date;
+  /** Fresh change-gate fingerprints to store for the run this trigger starts. */
+  changeSnapshot?: IssueExecutionMonitorState["changeSnapshot"];
 }) {
   const existingState = parseIssueExecutionState(input.issue.executionState);
   const currentMonitorState = derivePersistedMonitorState({
@@ -1260,6 +1302,7 @@ export function buildIssueMonitorTriggeredPatch(input: {
   const nextMonitorState = buildTriggeredMonitorState({
     previous: currentMonitorState,
     triggeredAt: input.triggeredAt,
+    changeSnapshot: input.changeSnapshot,
   });
 
   return {

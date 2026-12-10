@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
+import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME, type MonitorTargetFingerprint } from "@paperclipai/shared";
 import {
   costEvents,
   activityLog,
@@ -28,6 +28,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
+import { monitorTargetKey } from "../services/heartbeat/issue-monitor-change-gate.ts";
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.ts";
 import { normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.ts";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
@@ -175,6 +176,7 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     issueStatus?: "in_progress" | "in_review";
     monitorAttemptCount?: number;
     monitor?: Record<string, unknown>;
+    monitorState?: Record<string, unknown>;
   }) {
     const companyId = randomUUID();
     const agentId = randomUUID();
@@ -259,6 +261,7 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
           recoveryPolicy: typeof monitor.recoveryPolicy === "string" ? monitor.recoveryPolicy : null,
           clearedAt: null,
           clearReason: null,
+          ...(input?.monitorState ?? {}),
         },
       },
       monitorNextCheckAt: nextCheckAt,
@@ -704,6 +707,108 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(issue).toMatchObject({ status: "blocked", monitorNextCheckAt: nextCheckAt, monitorWakeRequestedAt: null, monitorAttemptCount: 0 });
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(0);
+  });
+
+  describe("change gate", () => {
+    const target = { forge: "github", repo: "acme/app", pr: 7 } as const;
+    const fingerprint: MonitorTargetFingerprint = { head: "h1", state: "open", ci: "pending", reviews: 1, base: "b1" };
+    const tickAt = new Date("2026-04-11T12:31:00.000Z");
+
+    function provider(result: () => Promise<MonitorTargetFingerprint>) {
+      return { fingerprint: vi.fn(result) };
+    }
+
+    async function seedGatedFixture(changeSnapshot: Record<string, unknown> = { [monitorTargetKey(target)]: fingerprint }) {
+      return seedFixture({
+        monitorAttemptCount: 1,
+        monitor: { targets: [target] },
+        // The agent armed this check at 12:00 for 12:30: a 30 minute interval.
+        monitorState: { scheduledAt: "2026-04-11T12:00:00.000Z", lastTriggeredAt: "2026-04-11T11:00:00.000Z", changeSnapshot },
+      });
+    }
+
+    async function monitorActivity(issueId: string) {
+      return db.select().from(activityLog).where(eq(activityLog.entityId, issueId));
+    }
+
+    it("skips an unchanged target without a run or an attempt and reschedules the next check", async () => {
+      const { issueId } = await seedGatedFixture();
+      const heartbeat = heartbeatService(db, { monitorFingerprintProvider: provider(async () => fingerprint) });
+
+      const result = await heartbeat.tickIssueMonitors(tickAt);
+
+      expect(result).toMatchObject({ triggered: 0, skipped: 1 });
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const nextCheckAt = "2026-04-11T13:01:00.000Z";
+      expect(issue).toMatchObject({ monitorAttemptCount: 1, monitorWakeRequestedAt: null });
+      expect(issue.monitorNextCheckAt?.toISOString()).toBe(nextCheckAt);
+      expect(normalizeIssueExecutionPolicy(issue.executionPolicy)?.monitor).toMatchObject({ nextCheckAt, targets: [target] });
+      expect(parseIssueExecutionState(issue.executionState)?.monitor).toMatchObject({
+        status: "scheduled", nextCheckAt, attemptCount: 1,
+        changeSnapshot: { [monitorTargetKey(target)]: fingerprint },
+      });
+      expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
+      expect(await db.select().from(heartbeatRuns)).toHaveLength(0);
+      const activity = await monitorActivity(issueId);
+      expect(activity.map(row => row.action)).toEqual(["issue.monitor_skipped_unchanged"]);
+      expect(activity[0]!.details).toMatchObject({ reason: "unchanged", nextCheckAt: "2026-04-11T12:30:00.000Z",
+        rescheduledAt: nextCheckAt, attemptCount: 1, source: "scheduled" });
+    });
+
+    it("stores the fresh snapshot when a changed target wakes the agent", async () => {
+      const { issueId } = await seedGatedFixture();
+      const changed = { ...fingerprint, head: "h2" };
+      const heartbeat = heartbeatService(db, { monitorFingerprintProvider: provider(async () => changed) });
+
+      expect(await heartbeat.tickIssueMonitors(tickAt)).toMatchObject({ triggered: 1, skipped: 0 });
+
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issue.monitorAttemptCount).toBe(2);
+      expect(parseIssueExecutionState(issue.executionState)?.monitor).toMatchObject({
+        status: "triggered", changeSnapshot: { [monitorTargetKey(target)]: changed },
+      });
+      const activity = await monitorActivity(issueId);
+      expect(activity.find(row => row.action === "issue.monitor_triggered")?.details).toMatchObject({ changeGate: "head_changed" });
+    });
+
+    it("wakes the agent when a forge call fails", async () => {
+      const { issueId, agentId } = await seedGatedFixture();
+      const heartbeat = heartbeatService(db, {
+        monitorFingerprintProvider: provider(async () => { throw new Error("GitHub returned HTTP 502"); }),
+      });
+
+      expect(await heartbeat.tickIssueMonitors(tickAt)).toMatchObject({ triggered: 1, skipped: 0 });
+
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issue.monitorAttemptCount).toBe(2);
+      expect(parseIssueExecutionState(issue.executionState)?.monitor?.changeSnapshot)
+        .toEqual({ [monitorTargetKey(target)]: fingerprint });
+      const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
+      expect(wakes.map(wake => wake.reason)).toEqual(["issue_monitor_due"]);
+      const activity = await monitorActivity(issueId);
+      expect(activity.find(row => row.action === "issue.monitor_triggered")?.details)
+        .toMatchObject({ changeGate: "forge_error: GitHub returned HTTP 502" });
+    });
+
+    it("does not gate a human check-now request", async () => {
+      const { issueId } = await seedGatedFixture();
+      const heartbeat = heartbeatService(db, { monitorFingerprintProvider: provider(async () => fingerprint) });
+
+      expect(await heartbeat.triggerIssueMonitor(issueId, { now: tickAt, actorType: "user", actorId: "local-board" }))
+        .toMatchObject({ outcome: "triggered" });
+    });
+
+    it("dispatches a monitor without targets as before, without reading any forge", async () => {
+      const { issueId } = await seedFixture();
+      const fingerprintProvider = provider(async () => fingerprint);
+      const heartbeat = heartbeatService(db, { monitorFingerprintProvider: fingerprintProvider });
+
+      expect(await heartbeat.tickIssueMonitors(tickAt)).toMatchObject({ triggered: 1, skipped: 0 });
+
+      expect(fingerprintProvider.fingerprint).not.toHaveBeenCalled();
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(parseIssueExecutionState(issue.executionState)?.monitor).not.toHaveProperty("changeSnapshot");
+    });
   });
 
   it("clears due monitors that cannot be dispatched and records a skip", async () => {
