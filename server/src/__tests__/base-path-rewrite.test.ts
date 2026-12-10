@@ -9,8 +9,9 @@ import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { createApp } from "../app.js";
-import { basePathRewrite, stripBasePath, stripBasePathOnUpgrade } from "../middleware/base-path.js";
+import { basePathRewrite, paperclipCallbackUrl, prefixBasePath, stripBasePath, stripBasePathOnUpgrade } from "../middleware/base-path.js";
 import { secretSensitiveRouteFamily } from "../middleware/http-log-policy.js";
+import { cloudConnectorEnrollmentOutcomeHtml, connectionIntentOAuthOutcomeHtml } from "../routes/tool-access.js";
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
@@ -159,6 +160,87 @@ describe("secret-sensitive route policies under a base path", () => {
     const res = await request(classify("")).post("/api/instance/ephemeral-enrollment");
 
     expect(res.body.family).toBe("ephemeral_enrollment");
+  });
+});
+
+describe("prefixBasePath", () => {
+  it.each([
+    ["/PAP/issues/PAP-1", "/_paperclip/PAP/issues/PAP-1"],
+    ["/_paperclip/PAP/issues/PAP-1", "/_paperclip/PAP/issues/PAP-1"],
+    ["/_paperclipx/a", "/_paperclip/_paperclipx/a"],
+    ["https://provider.test/a", "https://provider.test/a"],
+    ["//provider.test/a", "//provider.test/a"],
+    ["#document-plan", "#document-plan"],
+  ])("maps %s to %s", (path, expected) => {
+    expect(prefixBasePath(path, "/_paperclip")).toBe(expected);
+  });
+
+  it("leaves every path alone at the site root", () => {
+    expect(prefixBasePath("/PAP/issues/PAP-1", "")).toBe("/PAP/issues/PAP-1");
+  });
+});
+
+describe("paperclipCallbackUrl", () => {
+  it("puts the base path in a provider callback URL", () => {
+    expect(paperclipCallbackUrl("/api/tools/oauth/callback", "https://paperclip.test", "/_paperclip"))
+      .toBe("https://paperclip.test/_paperclip/api/tools/oauth/callback");
+  });
+
+  it("does not repeat a base path that the public URL already carries", () => {
+    expect(paperclipCallbackUrl("/api/tools/oauth/callback", "https://paperclip.test/_paperclip/", "/_paperclip"))
+      .toBe("https://paperclip.test/_paperclip/api/tools/oauth/callback");
+  });
+
+  it("keeps the callback at the host root when no base path is set", () => {
+    expect(paperclipCallbackUrl("/api/slack/search/callback", "https://paperclip.test", ""))
+      .toBe("https://paperclip.test/api/slack/search/callback");
+  });
+});
+
+describe("redirects under a base path", () => {
+  function redirectApp(target: string) {
+    const a = express();
+    a.use(basePathRewrite("/_paperclip"));
+    a.get("/api/tools/oauth/callback", (_req, res) => { res.redirect(303, target); });
+    return a;
+  }
+
+  it("keeps a root-relative redirect under the base path", async () => {
+    const res = await request(redirectApp("/PAP/settings/permissions?success=1")).get("/_paperclip/api/tools/oauth/callback");
+
+    expect(res.status).toBe(303);
+    expect(res.headers.location).toBe("/_paperclip/PAP/settings/permissions?success=1");
+  });
+
+  it("leaves an absolute redirect to another host alone", async () => {
+    const res = await request(redirectApp("https://provider.test/authorize")).get("/_paperclip/api/tools/oauth/callback");
+
+    expect(res.headers.location).toBe("https://provider.test/authorize");
+  });
+
+  it("does not prefix a redirect for a request that reached the host root", async () => {
+    const res = await request(redirectApp("/PAP/settings/permissions")).get("/api/tools/oauth/callback");
+
+    expect(res.headers.location).toBe("/PAP/settings/permissions");
+  });
+});
+
+describe("OAuth outcome pages under a base path", () => {
+  it("sends the connection-intent fallback to the task under the base path", () => {
+    const html = connectionIntentOAuthOutcomeHtml({ interactionId: "i-1", issueId: "PAP-1", outcome: "connected", basePath: "/_paperclip" });
+
+    expect(html).toContain('"/_paperclip/issues/PAP-1"');
+  });
+
+  it("sends the enrollment fallback to the task under the base path", () => {
+    const html = cloudConnectorEnrollmentOutcomeHtml("PAP", "/apps/connect", "PAP-1", "/_paperclip");
+
+    expect(html).toContain('"/_paperclip/PAP/issues/PAP-1"');
+  });
+
+  it("keeps both fallbacks at the root without a base path", () => {
+    expect(connectionIntentOAuthOutcomeHtml({ interactionId: "i-1", issueId: "PAP-1", outcome: "connected" })).toContain('"/issues/PAP-1"');
+    expect(cloudConnectorEnrollmentOutcomeHtml("PAP", "/apps/connect", "PAP-1")).toContain('"/PAP/issues/PAP-1"');
   });
 });
 

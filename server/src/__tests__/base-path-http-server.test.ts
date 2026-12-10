@@ -24,7 +24,7 @@ async function sendUpgrade(port: number, path: string): Promise<string> {
   socket.write(upgradeRequest(path));
   return new Promise((resolve) => {
     let received = "";
-    const timer = setTimeout(() => { socket.destroy(); resolve(received); }, 2_000);
+    const timer = setTimeout(() => { socket.destroy(); resolve(received); }, 1_000);
     socket.on("data", (chunk) => { received += chunk.toString("utf8"); });
     socket.on("close", () => { clearTimeout(timer); resolve(received); });
     socket.on("error", () => { clearTimeout(timer); resolve(received); });

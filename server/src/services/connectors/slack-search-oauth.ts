@@ -25,6 +25,7 @@ import { secretService } from "../secrets.js";
 import { toolAccessService } from "../tool-access.js";
 import { logActivity } from "../activity-log.js";
 import { object, slackClient } from "./slack-client.js";
+import { paperclipCallbackUrl } from "../../middleware/base-path.js";
 
 export const SLACK_SEARCH_USER_SCOPES = [
   "search:read.public",
@@ -74,7 +75,7 @@ export function slackSearchOAuthService(
     const url = new URL(publicBaseUrl);
     if (url.protocol !== "https:" || url.username || url.password)
       throw badRequest("Slack search requires a public HTTPS URL");
-    return new URL("/api/slack/search/callback", url.origin).toString();
+    return paperclipCallbackUrl("/api/slack/search/callback", url.origin);
   };
   async function endpoint(companyId: string, endpointId: string) {
     const [row] = await db
