@@ -39,7 +39,7 @@ import { cn, formatDateTime, formatShortDate } from "../lib/utils";
 import { InteractionPreparationNotice } from "./InteractionPreparationNotice";
 import { InteractionAudienceLine } from "./InteractionAudienceLine";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody";
-import { PromptText } from "./PromptText";
+import { PromptText, SecondaryMarkdownText } from "./PromptText";
 import { Button } from "./ui/button";
 import { Checkbox } from "./ui/checkbox";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui/collapsible";
@@ -237,8 +237,8 @@ function compactDecisionNote(interaction: IssueThreadInteraction, prompts: Reado
   return prompts.some(text => text?.trim() === note) ? null : note;
 }
 
-function CompactDecisionNote({ note }: { note: string | null }) {
-  return note ? <div data-decision-note className="text-sm text-muted-foreground"><PromptText>{note}</PromptText></div> : null;
+function CompactDecisionNote({ note, externalReferences }: { note: string | null; externalReferences?: MarkdownExternalReferenceMap }) {
+  return note ? <div data-decision-note className="text-sm text-muted-foreground"><SecondaryMarkdownText externalReferences={externalReferences}>{note}</SecondaryMarkdownText></div> : null;
 }
 
 /** The ask on a compact decision: the largest text on the card (UI1). */
@@ -1429,7 +1429,7 @@ function AskUserQuestionsCard({
                 </div>
                 <span aria-hidden className="text-muted-foreground"> · {question.required ? "Required" : "Optional"}</span>
               </div>
-              {question.helpText ? <span className="text-xs leading-4.5 text-muted-foreground">{question.helpText}</span> : null}
+              {question.helpText ? <div className="text-xs leading-4.5 text-muted-foreground"><SecondaryMarkdownText externalReferences={externalReferences}>{question.helpText}</SecondaryMarkdownText></div> : null}
               <span className="sr-only" id={`${interaction.id}-${question.id}-requirements`}>
                 {question.selectionMode === "single" ? "Choose one answer." : "Choose one or more answers."} {question.required ? "Required." : "Optional."}
               </span>
@@ -1501,9 +1501,9 @@ function AskUserQuestionsCard({
                     <PromptText>{question.prompt}</PromptText>
                   </div>
                   {question.helpText ? (
-                    <p className="mt-1 text-sm leading-6 text-muted-foreground">
-                      {question.helpText}
-                    </p>
+                    <div className="mt-1 text-sm leading-6 text-muted-foreground">
+                      <SecondaryMarkdownText externalReferences={externalReferences}>{question.helpText}</SecondaryMarkdownText>
+                    </div>
                   ) : null}
                 </div>
                 <TaskField
@@ -1688,7 +1688,7 @@ function AskUserQuestionsCard({
                 className="rounded-2xl border border-border/70 bg-background/82 p-4"
               >
                 <div className="text-sm font-semibold text-foreground">
-                  {question.prompt}
+                  <MarkdownBody externalReferences={externalReferences} mediaMode="reference">{question.prompt}</MarkdownBody>
                 </div>
                 <div className="mt-2 flex flex-wrap gap-2">
                   {labels.length > 0 ? (
@@ -4569,7 +4569,7 @@ export function IssueThreadInteractionCard({
         {compactDecision ? <>
           {!bodyNamesDecision ? <CompactDecisionAsk><PromptText>{compactTitle}</PromptText></CompactDecisionAsk> : null}
           {/* Questions and confirmations put the note under their ask (UI1). */}
-          {interaction.summary && !summaryIsRepeated && !bodyNamesDecision && !connectionAuthorization && interaction.kind !== "connection_intent" ? <CompactDecisionNote note={interaction.summary} /> : null}
+          {interaction.summary && !summaryIsRepeated && !bodyNamesDecision && !connectionAuthorization && interaction.kind !== "connection_intent" ? <CompactDecisionNote note={interaction.summary} externalReferences={externalReferences} /> : null}
           {interaction.status === "pending" ? <div className={addressedElsewhere && !audienceStated ? undefined : "sr-only"}><InteractionAudienceLine audience={audience} variant="compact" /></div> : null}
         </> : <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0 flex-1 basis-64">
@@ -4629,7 +4629,7 @@ export function IssueThreadInteractionCard({
                 as well would be the second body PAP-17859 removed. */}
             {interaction.summary && !connectionAuthorization && interaction.kind !== "connection_intent" ? (
               <div className="mt-2 max-w-3xl text-sm leading-6 text-muted-foreground">
-                <PromptText>{interaction.summary}</PromptText>
+                <SecondaryMarkdownText externalReferences={externalReferences}>{interaction.summary}</SecondaryMarkdownText>
               </div>
             ) : null}
             {interaction.status === "pending" ? (
