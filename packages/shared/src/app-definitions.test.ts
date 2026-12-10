@@ -975,7 +975,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(98);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(99);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2022,17 +2022,135 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     });
   });
 
+  it("registers Dreamdata with managed Cloud OAuth, own-app fallback, local DCR OAuth, reviewed tools, and agent instructions", () => {
+    const dreamdata = getConnectableAppDefinition("dreamdata");
+    expect(dreamdata).toBeDefined();
+    expect(dreamdata!.name).toBe("Dreamdata");
+    expect(dreamdata!.branding).toEqual({
+      logoUrl: "/brands/apps/dreamdata.png",
+    });
+    expect(dreamdata!.redirectConstraints).toBe("https-or-loopback-http");
+    expect(dreamdata!.docsUrl).toBe("https://developer.dreamdata.io/mcp/mcp-server/");
+    expect(APP_STORE_DEFINITIONS.some((app) => app.slug === "dreamdata")).toBe(true);
+    expect(dreamdata!.agentInstructions).toMatchObject({
+      id: "dreamdata-default-v1",
+      version: 1,
+    });
+    expect(dreamdata!.agentInstructions!.text).toContain("list_my_accounts");
+    expect(dreamdata!.agentInstructions!.text).toContain("get_account_currency");
+    expect(dreamdata!.agentInstructions!.text).toContain("save_audience");
+    expect(dreamdata!.reviewedTools).toMatchObject({
+      sourceUrl: "https://developer.dreamdata.io/mcp/mcp-server/",
+      unlisted: "write",
+      quarantineNewEntries: true,
+    });
+    expect(dreamdata!.reviewedTools?.read).toHaveLength(24);
+    expect(dreamdata!.reviewedTools?.read).toEqual(
+      expect.arrayContaining([
+        "list_saved_reports",
+        "run_saved_report",
+        "run_saved_report_for_date_range",
+        "list_report_metric_drilldown_entities",
+        "get_account_currency",
+        "list_my_accounts",
+        "run_audience_query",
+        "list_audiences",
+        "get_audience_definition",
+        "search_companies",
+        "get_company_journey",
+        "list_company_journey_stages",
+        "report_builder_start",
+        "report_builder_run_config",
+      ]),
+    );
+    expect(dreamdata!.reviewedTools?.write).toEqual([
+      "save_audience",
+      "report_builder_save_report",
+      "create_dashboard",
+    ]);
+    expect(dreamdata!.reviewedTools?.destructive).toEqual([]);
+    expect(getAppDefinitionForUrl("https://mcp.dreamdata.io/mcp")?.slug).toBe("dreamdata");
+    expect(getAppDefinitionForUrl("https://app.dreamdata.io/paperclip_ing/home")?.slug).toBe("dreamdata");
+
+    expect(dreamdata!.methods.map((method) => method.key)).toEqual([
+      "managed",
+      "mcp-own-oauth",
+      "mcp-oauth",
+    ]);
+    expect(getRecommendedConnectionMethod(dreamdata!.methods)?.key).toBe("managed");
+    expect(
+      getRecommendedConnectionMethod(
+        dreamdata!.methods.filter((method) => method.key !== "managed"),
+      )?.key,
+    ).toBe("mcp-own-oauth");
+
+    const managed = dreamdata!.methods.find((method) => method.key === "managed");
+    expect(managed).toMatchObject({
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["platform_shared"],
+      oauthStrategy: "paperclip_cloud_connector",
+      connectorProfile: "dreamdata.mcp",
+      defaults: {
+        serverUrl: "https://mcp.dreamdata.io/mcp",
+        scopesHint: ["read", "reports:write", "audiences:write", "dashboards:write"],
+      },
+      riskTier: "S3",
+    });
+    expect(managed!.defaults?.scopesHint).not.toContain("configuration:write");
+    expect(managed!.defaults?.scopesHint).not.toContain("configuration:delete");
+    expect(managed!.defaults?.scopesHint).not.toContain("activation:write");
+    expect(recommendedDefaultsForApp(dreamdata!, "managed")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: [],
+    });
+
+    const ownOAuth = dreamdata!.methods.find((method) => method.key === "mcp-own-oauth");
+    expect(ownOAuth).toMatchObject({
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["customer"],
+      defaults: {
+        serverUrl: "https://mcp.dreamdata.io/mcp",
+        discoveryUrl: "https://mcp.dreamdata.io/.well-known/oauth-protected-resource/mcp",
+        authorizationEndpoint: "https://authenticate.dreamdata.io/oauth/2.1/authorize",
+        tokenEndpoint: "https://authenticate.dreamdata.io/oauth/2.1/token",
+        scopesHint: ["read", "reports:write", "audiences:write", "dashboards:write"],
+      },
+      riskTier: "S3",
+    });
+
+    const localDcr = dreamdata!.methods.find((method) => method.key === "mcp-oauth");
+    expect(localDcr).toMatchObject({
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr"],
+      oauthClientRegistration: "dcr",
+      defaults: {
+        serverUrl: "https://mcp.dreamdata.io/mcp",
+        discoveryUrl: "https://mcp.dreamdata.io/.well-known/oauth-protected-resource/mcp",
+        scopesHint: ["read", "reports:write", "audiences:write", "dashboards:write"],
+      },
+      riskTier: "S3",
+    });
+  });
+
   it("classifies managed connector methods and resolves availability-filtered fallbacks", () => {
     const buffer = getConnectableAppDefinition("buffer")!;
+    const dreamdata = getConnectableAppDefinition("dreamdata")!;
     const github = getConnectableAppDefinition("github")!;
     const asana = getConnectableAppDefinition("asana")!;
 
     expect(connectionMethodUsesManagedConnector(buffer.methods.find((m) => m.key === "managed"))).toBe(true);
     expect(connectionMethodUsesManagedConnector(buffer.methods.find((m) => m.key === "mcp-oauth"))).toBe(false);
     expect(connectionMethodUsesManagedConnector(buffer.methods.find((m) => m.key === "mcp-api-key"))).toBe(false);
+    expect(connectionMethodUsesManagedConnector(dreamdata.methods.find((m) => m.key === "managed"))).toBe(true);
+    expect(connectionMethodUsesManagedConnector(dreamdata.methods.find((m) => m.key === "mcp-own-oauth"))).toBe(false);
+    expect(connectionMethodUsesManagedConnector(dreamdata.methods.find((m) => m.key === "mcp-oauth"))).toBe(false);
 
     expect(getManagedConnectorFallbackMethod(asana)?.key).toBe("mcp-own-oauth");
     expect(getManagedConnectorFallbackMethod(buffer)?.key).toBe("mcp-api-key");
+    expect(getManagedConnectorFallbackMethod(dreamdata)?.key).toBe("mcp-own-oauth");
     expect(getManagedConnectorFallbackMethod(github)?.key).toBe("mcp-key");
 
     expect(

@@ -2,7 +2,7 @@ import type { ActorInfo } from "../types.js";
 import { oauthConfig, isSmokeLabOAuthFixture } from "./metadata.js";
 import { connectionMethodForConnection } from "../connection-methods.js";
 import { stableHash } from "../../tool-catalog-hash.js";
-import { ASANA_CONNECTOR_SCOPES, BUFFER_CONNECTOR_SCOPES, LINKEDIN_CONNECTOR_SCOPES, isAsanaConnectorProfileId, isBufferConnectorProfileId, isLinkedInConnectorProfileId, type AsanaConnectorProfileId, type BufferConnectorProfileId, type LinkedInConnectorProfileId } from "@paperclipai/shared";
+import { ASANA_CONNECTOR_SCOPES, BUFFER_CONNECTOR_SCOPES, DREAMDATA_CONNECTOR_SCOPES, LINKEDIN_CONNECTOR_SCOPES, isAsanaConnectorProfileId, isBufferConnectorProfileId, isDreamdataConnectorProfileId, isLinkedInConnectorProfileId, type AsanaConnectorProfileId, type BufferConnectorProfileId, type DreamdataConnectorProfileId, type LinkedInConnectorProfileId } from "@paperclipai/shared";
 import { connectionGrants, toolConnections } from "@paperclipai/db";
 import { GITHUB_CONNECTOR_PROFILES, GOOGLE_WORKSPACE_CONNECTOR_PROFILES, getConnectableAppDefinition, isGitHubConnectorProfileId, isGoogleWorkspaceConnectorProfileId, type GitHubConnectorProfileId, type GoogleWorkspaceConnectorProfileId } from "@paperclipai/shared";
 import { unprocessable } from "../../../errors.js";
@@ -187,7 +187,7 @@ export async function oauthGalleryEntryForConnection(
 }
 
 export type ManagedConnectorProfileId =
-  GoogleWorkspaceConnectorProfileId | GitHubConnectorProfileId | AsanaConnectorProfileId | BufferConnectorProfileId | LinkedInConnectorProfileId;
+  GoogleWorkspaceConnectorProfileId | GitHubConnectorProfileId | AsanaConnectorProfileId | BufferConnectorProfileId | DreamdataConnectorProfileId | LinkedInConnectorProfileId;
 
 export function managedConnectorSubject(
   grant: { kind: string; subjectUserId: string | null; subjectAgentId: string | null },
@@ -206,13 +206,14 @@ export function managedConnectorConsentSubject(
   return typeof consentSubject === "string" && consentSubject ? consentSubject : managedConnectorSubject(grant, oauth);
 }
 
-export type ManagedConnectorProvider = "google" | "github" | "asana" | "buffer" | "linkedin";
+export type ManagedConnectorProvider = "google" | "github" | "asana" | "buffer" | "dreamdata" | "linkedin";
 
 const MANAGED_CONNECTOR_ISSUERS: Record<ManagedConnectorProvider, string> = {
   google: "https://accounts.google.com",
   github: "https://github.com",
   asana: "https://app.asana.com",
   buffer: "https://auth.buffer.com",
+  dreamdata: "https://authenticate.dreamdata.io/oauth/2.1",
   linkedin: "https://www.linkedin.com/oauth",
 };
 
@@ -230,6 +231,9 @@ export function managedConnectorProfile(value: string | undefined): {
   }
   if (value && isBufferConnectorProfileId(value)) {
     return { id: value, provider: "buffer", scopes: BUFFER_CONNECTOR_SCOPES };
+  }
+  if (value && isDreamdataConnectorProfileId(value)) {
+    return { id: value, provider: "dreamdata", scopes: DREAMDATA_CONNECTOR_SCOPES };
   }
   if (value && isLinkedInConnectorProfileId(value)) {
     return { id: value, provider: "linkedin", scopes: LINKEDIN_CONNECTOR_SCOPES };

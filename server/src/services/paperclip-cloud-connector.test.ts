@@ -519,6 +519,50 @@ describe("Paperclip Cloud connector", () => {
   });
 
   it.each([
+    ["https://authenticate.dreamdata.io/oauth/2.1/authorize?client_id=client&state=broker-state", true],
+    ["https://mcp.dreamdata.io/oauth/2.1/authorize", false],
+    ["https://authenticate.dreamdata.io/authorize", false],
+  ])("validates Dreamdata's exact OAuth 2.1 authorization endpoint %s", async (authorizationUrl, accepted) => {
+    const keys = config();
+    const connector = createPaperclipCloudConnector({
+      config: keys.config,
+      request: vi.fn(async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        const claims = JSON.parse(Buffer.from(body.request.split(".")[1], "base64url").toString("utf8"));
+        expect(claims).toMatchObject({
+          prv: "dreamdata",
+          prf: "dreamdata.mcp",
+          scp: ["read", "reports:write", "audiences:write", "dashboards:write"],
+        });
+        return Response.json({
+          confirmationUrl: "https://my.example.test/connections/confirm?session=test",
+          authorizationUrl,
+          expiresAt: "2099-01-01T00:00:00Z",
+        });
+      }) as typeof fetch,
+    });
+    const result = connector.startAuthorization({
+      subject,
+      companyId,
+      profile: "dreamdata.mcp",
+      returnUri: "https://paperclip.example.test/api/tools/oauth/cloud-connector/callback",
+      returnState: "state",
+    });
+    if (accepted) await expect(result).resolves.toMatchObject({ authorizationUrl });
+    else await expect(result).rejects.toMatchObject({ code: "CONNECTOR_BAD_RESPONSE" });
+  });
+
+  it("offers Dreamdata managed sign-in only when dreamdata.mcp is advertised and falls back to own OAuth app otherwise", () => {
+    const dreamdata = APP_DEFINITIONS.find((app) => app.slug === "dreamdata")!;
+    const advertised = appWithPaperclipCloudConnectorAvailability(dreamdata, ["dreamdata.mcp"], true);
+    expect(advertised.methods.map((method) => method.key)).toEqual(["managed", "mcp-own-oauth", "mcp-oauth"]);
+    expect(advertised.ownershipAvailability?.platform_shared).toBe(true);
+    const unavailable = appWithPaperclipCloudConnectorAvailability(dreamdata, [], true);
+    expect(unavailable.methods.map((method) => method.key)).toEqual(["mcp-own-oauth", "mcp-oauth"]);
+    expect(unavailable.ownershipAvailability?.platform_shared).toBe(false);
+  });
+
+  it.each([
     ["https://www.linkedin.com/oauth/v2/authorization?client_id=client&state=broker-state", true],
     ["https://api.linkedin.com/oauth/v2/authorization", false],
     ["https://www.linkedin.com/other", false],
