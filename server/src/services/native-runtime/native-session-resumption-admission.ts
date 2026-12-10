@@ -9,6 +9,21 @@ import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { normalizeAgentNameKey } from "../agent-name-key.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
+import { withExternalAdmissionGuard, assertNoExternalOverlap, type ExternalAdmissionTransaction } from "../../modules/external-agents/index.js";
+import { AgentRunSlotsFull, assertAgentRunSlotFree } from "../heartbeat/run-slot-admission.js";
+
+export async function admitNativeSessionResumption(tx: ExternalAdmissionTransaction, run: typeof heartbeatRuns.$inferSelect) {
+  try {
+    await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
+      await assertNoExternalOverlap(tx, run.companyId, run.agentId, run.id);
+      await assertAgentRunSlotFree(tx, run);
+    });
+    return true;
+  } catch (error) {
+    if (error instanceof AgentRunSlotsFull) return false;
+    throw error;
+  }
+}
 
 export async function restoreNativeSessionExecution(db: Db, input: {
   issue: Pick<typeof issues.$inferSelect, "id" | "executionRunId">;
