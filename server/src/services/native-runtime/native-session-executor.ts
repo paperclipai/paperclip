@@ -6722,11 +6722,14 @@ async function readAndSavePluginRunnerCheckpoint(
 }
 
 async function migrateRunnerdStateRootForExecution(
-  input: Omit<Parameters<typeof migrateRunnerdStateRoot>[0], "onPluginCheckpointRetired">,
-): Promise<{ binding?: VerifiedWarmTransitionBinding; pluginCheckpointRetired: boolean }> {
-  let pluginCheckpointRetired = false;
-  const binding = await migrateRunnerdStateRoot({ ...input, onPluginCheckpointRetired: () => { pluginCheckpointRetired = true; } });
-  return { binding, pluginCheckpointRetired };
+  input: Omit<Parameters<typeof migrateRunnerdStateRoot>[0], "onMissingCheckpointOwnerRetired">,
+): Promise<{ binding?: VerifiedWarmTransitionBinding; missingCheckpointOwnerRetired: boolean }> {
+  let missingCheckpointOwnerRetired = false;
+  const binding = await migrateRunnerdStateRoot({
+    ...input,
+    onMissingCheckpointOwnerRetired: () => { missingCheckpointOwnerRetired = true; },
+  });
+  return { binding, missingCheckpointOwnerRetired };
 }
 
 async function migrateRunnerdStateRoot(input: {
@@ -6741,7 +6744,7 @@ async function migrateRunnerdStateRoot(input: {
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   bootstrapRetryLeaseOwner?: string;
   pluginCheckpointUnavailableConfirmed?: boolean;
-  onPluginCheckpointRetired?: () => void;
+  onMissingCheckpointOwnerRetired?: () => void;
 }): Promise<VerifiedWarmTransitionBinding | undefined> {
   const scoped = scopedRunnerdStateRoot(input.execution);
   await restoreWarmRunnerdController(input);
@@ -6925,7 +6928,7 @@ async function migrateRunnerdStateRoot(input: {
         && (!input.restartRecovery || input.restartRecovery.kind === "bootstrap_incomplete")) {
         const retirement = await retireFinishedPerTurnRunnerdOwner({ ...input, root: scoped, identity, pluginCheckpointUnavailableConfirmed });
         if (retirement.retired) {
-          if (pluginCheckpointUnavailableConfirmed) input.onPluginCheckpointRetired?.();
+          input.onMissingCheckpointOwnerRetired?.();
           return;
         }
         retirementRefusedReason = retirement.refused;
@@ -11536,7 +11539,7 @@ async function executePaperclipNativeSessionAttempt(
     } else releasedWarmSource(input, cachedReleasedOwner.pluginTaskId ?? null);
   }
   let pluginCheckpointUnavailableConfirmed = false;
-  let pluginCheckpointRetired = false;
+  let missingCheckpointOwnerRetired = false;
   if (input.useRunnerd && canRecoverWarmOwner && !input.backend &&
       input.runnerExecutionTarget?.kind === "remote" &&
       input.execution.session.lifecyclePolicy.mode === "warm" &&
@@ -11614,7 +11617,7 @@ async function executePaperclipNativeSessionAttempt(
       pluginCheckpointUnavailableConfirmed,
     }));
     retainedTransition = migration.binding;
-    pluginCheckpointRetired = migration.pluginCheckpointRetired;
+    missingCheckpointOwnerRetired = migration.missingCheckpointOwnerRetired;
   }
   const durableRunnerBinding = input.useRunnerd
     ? loadRunnerdDurableBinding(input.execution, retainedTransition)
@@ -13037,7 +13040,7 @@ async function executePaperclipNativeSessionAttempt(
         const providerTurnWait = nativeProviderStartedTurns(input.execution.provider)
           ? await nativeProviderTurnWaitOptions(input.db, input.execution.binding) : undefined;
         const runExecution = async () => {
-          const stateLossCheckpoint = pluginCheckpointRetired && !existingWarmSession
+          const stateLossCheckpoint = missingCheckpointOwnerRetired && !existingWarmSession
             ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
             : null;
           return executeNativeSession({
