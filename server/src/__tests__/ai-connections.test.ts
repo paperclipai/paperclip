@@ -2719,6 +2719,8 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     const payload = { provider: "anthropic", method: "subscription", name: "Local account test", ownership: "personal", agentIds: [agentId], allAgents: false };
     try {
       expect((await request(app).post(url).send(payload)).status).toBe(403);
+      expect((await request(app).post(url).send({ ...payload, agentIds: [] })).status).toBe(403);
+      expect((await request(authPrivateApp).post(url).send(payload)).status).toBe(403);
       expect(reader).not.toHaveBeenCalled();
       expect((await request(app).post(`${url}/check`).send(payload)).status).toBe(403);
       expect(reader).not.toHaveBeenCalled();
@@ -3619,6 +3621,23 @@ describe("AI connection recovery delivery", () => {
     });
     publicApp.use("/api", aiConnectionRoutes(db, { deploymentMode: "authenticated", deploymentExposure: "public", trustedLocalStdioRuntimeHost: "" }));
     publicApp.use((error: { status?: number; message: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+      res.status(error.status ?? 500).json({ error: error.message });
+    });
+
+    const authPrivateApp = express();
+    authPrivateApp.use(express.json());
+    authPrivateApp.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        source: "local_implicit",
+        userId: "alice",
+        companyIds: [companyId],
+        memberships: [{ companyId, status: "active", membershipRole: "member" }],
+      };
+      next();
+    });
+    authPrivateApp.use("/api", aiConnectionRoutes(db, { deploymentMode: "authenticated", deploymentExposure: "private" }));
+    authPrivateApp.use((error: { status?: number; message: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
       res.status(error.status ?? 500).json({ error: error.message });
     });
 

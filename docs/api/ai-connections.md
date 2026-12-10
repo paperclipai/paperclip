@@ -15,7 +15,7 @@ Verifies the host machine's existing Claude Code CLI subscription login using th
 
 ### Access and Platform Requirements
 
-- **Authentication & permissions:** Requires board or authorized company access to `{companyId}`, active company membership, and `connections:configure` permission.
+- **Authentication & host-operator authorization:** Requires a local host board operator (`local_implicit` actor in `local_trusted` deployment mode), company access to `{companyId}`, active company membership, and `connections:configure` permission. Authenticated multi-user deployments (`deploymentMode: "authenticated"`), session users, and agents are rejected with `403`.
 - **Deployment availability:** Requires server-host local login to be enabled (rejected on public deployments that do not configure a trusted local stdio runtime host).
 - **Platform and intent limits:** Supported only on **Windows** (`win32`) for `provider: "anthropic"`, `method: "subscription"`, and `ownership: "personal"`.
 - **Host CLI prerequisite:** A working local Claude Code CLI login must already exist on the server host (`claude_hello_probe_passed`).
@@ -63,6 +63,6 @@ Returns `201 Created` with `Cache-Control: no-store` and the saved connection an
 |------|---------|
 | `400` | Malformed JSON or request body failed validation (for example, unknown fields or invalid UUIDs). |
 | `401` | Unauthenticated request. |
-| `403` | Caller lacks access to `{companyId}`, active company membership, or `connections:configure` permission. |
+| `403` | Caller is not a `local_implicit` host board operator in `local_trusted` mode, or lacks access to `{companyId}`, active company membership, or `connections:configure` permission. |
 | `404` | `connectionId` does not match an existing connection in `{companyId}`. |
 | `422` | Server-host local login is disabled on a public deployment, the server host is not Windows, the request is not a personal Anthropic subscription, or no working local Claude Code login was detected on the machine. |

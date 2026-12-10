@@ -53,7 +53,7 @@ describe("prepareManagedAiRuntime with ambientLocalLogin", () => {
       adapterType: "claude_local",
       binding: { provider: "anthropic", method: "subscription", mode: "responsible_user" },
       config: { env: { ANTHROPIC_API_KEY: "stale-key", CUSTOM_VAR: "keep-me" } },
-      actor: { responsibleUserId: "alice", actorType: "user", actorId: "alice" },
+      responsibleUserId: "alice",
     });
     try {
       const env = prepared.config.env as Record<string, unknown>;
