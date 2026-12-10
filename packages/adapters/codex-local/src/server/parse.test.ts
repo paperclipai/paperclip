@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   classifyCodexAuthRefreshFailure,
   extractCodexRetryNotBefore,
@@ -10,6 +10,19 @@ import {
 } from "./parse.js";
 
 describe("parseCodexJsonl", () => {
+  it.each(["turn.failed", "error", "turn.completed"])("does not invent zero usage for %s without counters", (type) => {
+    expect(parseCodexJsonl(JSON.stringify({ type }))).toMatchObject({
+      sawProtocolTerminalEvent: true, usageReported: false, usageComplete: false,
+    });
+  });
+  it.each([{}, { input_tokens: 0 }, { input_tokens: -1, output_tokens: 0 }, { input_tokens: 1, output_tokens: 0, cached_input_tokens: 2 }])("rejects missing or invalid completion counters: %j", (usage) => {
+    expect(parseCodexJsonl(JSON.stringify({ type: "turn.completed", usage })).usageComplete).toBe(false);
+  });
+  it("distinguishes explicit zero usage from missing usage", () => {
+    expect(parseCodexJsonl(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 0, output_tokens: 0 } }))).toMatchObject({
+      usageReported: true, usageComplete: true, usage: { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 },
+    });
+  });
   it("captures session id, assistant summary, usage, and error message", () => {
     const stdout = [
       JSON.stringify({ type: "thread.started", thread_id: "thread_123" }),
@@ -28,7 +41,7 @@ describe("parseCodexJsonl", () => {
       sessionId: "thread_123",
       summary: "Recovered response",
       usage: {
-        inputTokens: 10,
+        inputTokens: 8,
         cachedInputTokens: 2,
         outputTokens: 4,
       },
@@ -36,6 +49,8 @@ describe("parseCodexJsonl", () => {
       errorMessage: "resume failed",
       sawProtocolEvent: true,
       sawProtocolTerminalEvent: true,
+      usageReported: true,
+      usageComplete: false,
     });
   });
 
@@ -64,7 +79,7 @@ describe("parseCodexJsonl", () => {
       sessionId: "thread_123",
       summary: "Fixed the issue and verified the targeted tests pass.",
       usage: {
-        inputTokens: 10,
+        inputTokens: 8,
         cachedInputTokens: 2,
         outputTokens: 4,
       },
@@ -72,6 +87,8 @@ describe("parseCodexJsonl", () => {
       errorMessage: null,
       sawProtocolEvent: true,
       sawProtocolTerminalEvent: true,
+      usageReported: true,
+      usageComplete: true,
     });
   });
 });
@@ -164,6 +181,65 @@ describe("classifyCodexAuthRefreshFailure", () => {
     expect(classifyCodexAuthRefreshFailure({ errorMessage: "chatgpt wham api returned 401" })).toBeNull();
     expect(classifyCodexAuthRefreshFailure({ errorMessage: "You've hit your usage limit for GPT-5." })).toBeNull();
   });
+
+  it.each([
+    "Invalid or expired refresh token",
+    "refresh_token_reused",
+    "credential refresh returned 401 Unauthorized",
+  ])("does not revoke auth when a failed review quotes %s in tool or agent output", (quotedError) => {
+    const providerError = "This content was flagged for possible cybersecurity risk.";
+    const stdout = [
+      JSON.stringify({ type: "thread.started", thread_id: "review-thread" }),
+      JSON.stringify({
+        type: "item.completed",
+        item: { type: "command_execution", aggregated_output: `throw unauthorized('${quotedError}');` },
+      }),
+      JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: quotedError } }),
+      JSON.stringify({ type: "error", message: providerError }),
+      JSON.stringify({ type: "turn.failed", error: { message: providerError } }),
+    ].join("\n");
+    expect(classifyCodexAuthRefreshFailure({ stdout, errorMessage: parseCodexJsonl(stdout).errorMessage })).toBeNull();
+    expect(parseCodexJsonl(stdout).errorMessage).toBe(providerError);
+  });
+
+  it.each([
+    ["refresh_token_reused", "refresh_token_reused"],
+    ["refresh token has expired", "refresh_token_expired"],
+    ["OAuth failed: invalid_grant", "refresh_token_invalidated"],
+  ])("still classifies a real protocol failure: %s", (message, expected) => {
+    const stdout = [
+      JSON.stringify({ type: "thread.started", thread_id: "auth-thread" }),
+      JSON.stringify({ type: "error", message }),
+      JSON.stringify({ type: "turn.failed", error: { message } }),
+    ].join("\n");
+    expect(classifyCodexAuthRefreshFailure({ stdout })).toBe(expected);
+  });
+
+  it("uses the final protocol failure rather than a recovered earlier error", () => {
+    const stdout = [
+      JSON.stringify({ type: "error", message: "refresh_token_expired" }),
+      JSON.stringify({ type: "turn.failed", error: { message: "Unrelated provider failure" } }),
+    ].join("\n");
+    expect(classifyCodexAuthRefreshFailure({ stdout })).toBeNull();
+  });
+
+  it("ignores quoted auth errors when the protocol stops without a terminal error", () => {
+    const stdout = JSON.stringify({
+      type: "item.completed",
+      item: { type: "command_execution", aggregated_output: "Invalid or expired refresh token" },
+    });
+    expect(classifyCodexAuthRefreshFailure({ stdout, stderr: "Process terminated unexpectedly" })).toBeNull();
+  });
+
+  it("retains a real stderr auth failure after protocol output", () => {
+    const stdout = JSON.stringify({
+      type: "item.completed",
+      item: { type: "agent_message", text: "Application error: refresh_token_reused" },
+    });
+    expect(classifyCodexAuthRefreshFailure({ stdout, stderr: "OAuth failed: refresh token has expired" })).toBe(
+      "refresh_token_expired",
+    );
+  });
 });
 
 describe("isCodexUnknownSessionError", () => {
@@ -188,6 +264,10 @@ describe("isCodexUnknownSessionError", () => {
 });
 
 describe("isCodexTransientUpstreamError", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it("classifies the remote-compaction high-demand failure as transient upstream", () => {
     expect(
       isCodexTransientUpstreamError({
@@ -211,6 +291,44 @@ describe("isCodexTransientUpstreamError", () => {
     expect(extractCodexRetryNotBefore({ errorMessage }, now)?.getTime()).toBe(
       new Date(2026, 3, 22, 23, 31, 0, 0).getTime(),
     );
+  });
+
+  it("extracts the retry time from the subscription usage-limit wording", () => {
+    // ChatGPT Plus wording reported in #15613: no model name, no
+    // "switch to another model" clause, and a zone-less local reset clock.
+    const errorMessage = "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 8:13 PM.";
+    vi.stubEnv("TZ", "America/Chicago");
+    const now = new Date("2026-10-09T00:45:00.000Z");
+
+    expect(isCodexProviderQuotaError({ errorMessage })).toBe(true);
+    expect(extractCodexRetryNotBefore({ errorMessage }, now)?.toISOString()).toBe(
+      "2026-10-09T01:13:00.000Z",
+    );
+  });
+
+  it("rolls a past subscription reset clock to the next local day", () => {
+    const errorMessage = "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 8:13 PM.";
+    vi.stubEnv("TZ", "America/Chicago");
+    const now = new Date("2026-10-09T02:00:00.000Z");
+
+    expect(extractCodexRetryNotBefore({ errorMessage }, now)?.toISOString()).toBe(
+      "2026-10-10T01:13:00.000Z",
+    );
+  });
+
+  it("parses an explicit timezone hint on the subscription wording", () => {
+    const errorMessage = "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 11:31 PM (America/Chicago).";
+    const now = new Date("2026-04-23T03:29:02.000Z");
+
+    expect(extractCodexRetryNotBefore({ errorMessage }, now)?.toISOString()).toBe(
+      "2026-04-23T04:31:00.000Z",
+    );
+  });
+
+  it("returns no retry time for the subscription wording without a clock", () => {
+    const errorMessage = "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) to keep going.";
+
+    expect(extractCodexRetryNotBefore({ errorMessage })).toBeNull();
   });
 
   it("classifies model-capacity messages as provider quota without reset metadata", () => {

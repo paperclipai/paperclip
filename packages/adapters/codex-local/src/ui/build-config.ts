@@ -5,6 +5,10 @@ import {
   resolvePaperclipRunnerModel,
   resolvePaperclipRunnerIdleTimeoutMs,
   resolvePaperclipRunnerPermissionMode,
+  resolvePaperclipRunnerCursorMode,
+  resolvePaperclipRunnerPiThinkingLevel,
+  PAPERCLIP_RUNNER_ACPX_PROFILES,
+  PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL,
   type CreateConfigValues,
 } from "@paperclipai/adapter-utils";
 import { DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX } from "../index.js";
@@ -70,9 +74,15 @@ export function buildCodexLocalConfig(v: CreateConfigValues): Record<string, unk
 }
 
 /** Build a provider profile accepted by the experimental Rust runner. */
-export function buildPaperclipRunnerConfig(v: CreateConfigValues): Record<string, unknown> {
+export function buildPaperclipRunnerConfig(v: CreateConfigValues, context?: {
+  candidateHarnesses?: readonly { agent: "antigravity"; model: string }[];
+  allowIncompleteModel?: boolean;
+}): Record<string, unknown> {
   const config = buildCodexLocalConfig(v);
   const schemaValues = normalizeLegacyRunnerProvider({ ...(v.adapterSchemaValues ?? {}) });
+  const configuredEffort = typeof v.thinkingEffort === "string"
+    ? v.thinkingEffort.trim()
+    : schemaValues.modelReasoningEffort || schemaValues.reasoningEffort || schemaValues.effort;
   for (const unsupportedKey of [
     "engine",
     "agentCommand",
@@ -95,7 +105,36 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues): Record<string
   const provider = isPaperclipRunnerProvider(providerCandidate)
     ? providerCandidate
     : "codex";
-  const acpxAgent = schemaValues.acpxAgent === "grok" ? "grok" : "claude";
+  if (provider === "muse") {
+    return { provider, lifecycleMode: "per_turn", allowUnmeteredProvider: schemaValues.allowUnmeteredProvider === true,
+      ...(typeof schemaValues.museBindingId === "string" ? { museBindingId: schemaValues.museBindingId } : {}) };
+  }
+  if (provider === "openai_dot") {
+    return { provider, lifecycleMode: "per_turn", allowUnmeteredProvider: schemaValues.allowUnmeteredProvider === true, dotWorkspaceAccess: schemaValues.dotWorkspaceAccess === true, dotAttachmentAccess: schemaValues.dotAttachmentAccess === true,
+      ...(typeof schemaValues.dotBindingId === "string" ? { dotBindingId: schemaValues.dotBindingId } : {}) };
+  }
+  if (provider === "cursor_cloud") {
+    const model = typeof config.model === "string" && config.model.trim()
+      ? config.model.trim() : typeof schemaValues.model === "string" ? schemaValues.model.trim() : "";
+    if (!model && !context?.allowIncompleteModel) throw new Error("Cursor Cloud requires an explicit model before saving.");
+    if (v.promptTemplate?.trim() || v.bootstrapPrompt?.trim()) throw new Error("Cursor Cloud with Paperclip Runner uses assigned instructions. Remove custom prompt templates before saving.");
+    const cloudKeys = ["repoUrl", "repoRef", "prUrl", "cloudEnvType", "cloudEnvName", "runtimeEnvType", "runtimeEnvName", "repoStartingRef", "repoPullRequestUrl", "workOnCurrentBranch", "autoCreatePR", "skipReviewerRequest", "cursorCloudTimeoutMs"];
+    return { provider, ...(model ? { model } : {}), lifecycleMode: "per_turn",
+      ...(config.instructionsFilePath ? { instructionsFilePath: config.instructionsFilePath } : {}),
+      ...(config.env ? { env: config.env } : {}),
+      ...Object.fromEntries(cloudKeys.filter(key => schemaValues[key] !== undefined).map(key => [key, schemaValues[key]])),
+    };
+  }
+  const selectedAcpxProfile = PAPERCLIP_RUNNER_ACPX_PROFILES.find(profile => profile.value === schemaValues.acpxAgent);
+  const candidate = context?.candidateHarnesses?.find(candidate => candidate.agent === schemaValues.acpxAgent);
+  const selectedModel = typeof v.model === "string" && v.model ? v.model : schemaValues.model;
+  if (provider === "acpx" && selectedAcpxProfile && !selectedAcpxProfile.qualified
+    && !(candidate && candidate.model === selectedModel)) {
+    throw new Error(`${selectedAcpxProfile.label} is not enabled for production`);
+  }
+  const acpxAgent = selectedAcpxProfile?.value ?? "claude";
+  const cursorMode = resolvePaperclipRunnerCursorMode(provider, acpxAgent, schemaValues.acpxSessionMode);
+  const piThinkingLevel = resolvePaperclipRunnerPiThinkingLevel(provider, acpxAgent, schemaValues.piThinkingLevel);
 
   const schemaModel = typeof schemaValues.model === "string"
     ? schemaValues.model.trim()
@@ -103,6 +142,12 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues): Record<string
   const configuredModel = typeof config.model === "string"
     ? config.model.trim()
     : "";
+  if (provider === "acpx" && acpxAgent === "copilot" && !context?.allowIncompleteModel && (!configuredModel && !schemaModel || ["auto", "default"].includes((configuredModel || schemaModel).toLowerCase()))) {
+    throw new Error("Select an available Copilot model before saving.");
+  }
+  if (provider === "acpx" && ["cursor", "pi", "kimi", "antigravity"].includes(acpxAgent) && !context?.allowIncompleteModel && !configuredModel && !schemaModel) {
+    throw new Error(`${acpxAgent} requires an explicit provider model`);
+  }
   const managedProfileId = typeof schemaValues.managedProfileId === "string"
     ? schemaValues.managedProfileId.trim()
     : "";
@@ -153,7 +198,8 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues): Record<string
     "AWS AgentCore timeoutSeconds",
   );
   const lifecycleCandidate = v.paperclipRunnerLifecycleMode ?? schemaValues.lifecycleMode;
-  const lifecycleMode = lifecycleCandidate === "warm" ? "warm" : "per_turn";
+  // No choice stores no lifecycleMode; the server applies the product default.
+  const lifecycleMode = lifecycleCandidate === "warm" || lifecycleCandidate === "per_turn" ? lifecycleCandidate : undefined;
   const configuredIdleTimeoutMs =
     v.paperclipRunnerIdleTimeoutMs ?? schemaValues.idleTimeoutMs;
   const idleTimeoutMs = resolvePaperclipRunnerIdleTimeoutMs(
@@ -177,6 +223,8 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues): Record<string
     "codexPermissionMode",
     "opencodePermissionMode",
     "acpxPermissionMode",
+    "acpxSessionMode",
+    "piThinkingLevel",
     "managedProfileId",
     "managedAgentsRetentionAcknowledged",
     "maxSessionListCostUsd",
@@ -209,12 +257,20 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues): Record<string
   ]) {
     delete schemaValues[normalizedKey];
   }
+  if (provider === "codex" || (provider === "acpx" && acpxAgent === "claude")) {
+    delete config.reasoningEffort;
+    delete config.effort;
+    delete schemaValues.reasoningEffort;
+    delete schemaValues.effort;
+  }
   return {
     ...config,
     ...schemaValues,
     provider,
     ...(provider === "codex"
-      ? { model: resolvePaperclipRunnerModel("codex", config.model) }
+      ? { model: resolvePaperclipRunnerModel("codex", config.model),
+          ...(v.search === false ? { search: false } : {}),
+          ...(configuredEffort ? { modelReasoningEffort: configuredEffort } : {}) }
       : {}),
     codexPermissionMode: "never",
     opencodePermissionMode: resolvePaperclipRunnerPermissionMode(
@@ -235,7 +291,16 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues): Record<string
     ...(provider === "acpx"
       ? {
           acpxAgent,
-          model: configuredModel || schemaModel || (acpxAgent === "grok" ? "grok-4.7" : resolvePaperclipRunnerModel("acpx", undefined)),
+          ...(acpxAgent === "claude" && configuredEffort ? { modelReasoningEffort: configuredEffort } : {}),
+          ...(cursorMode === undefined ? {} : { acpxSessionMode: cursorMode }),
+          ...(piThinkingLevel === undefined ? {} : { piThinkingLevel }),
+          ...(configuredModel || schemaModel
+            ? { model: configuredModel || schemaModel }
+            : acpxAgent === "grok"
+              ? { model: PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL }
+              : acpxAgent === "claude"
+                ? { model: resolvePaperclipRunnerModel("acpx", undefined) }
+                : {}),
         }
       : {}),
     ...(provider === "claude_managed"
@@ -266,7 +331,7 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues): Record<string
           timeoutSeconds,
         }
       : {}),
-    lifecycleMode,
+    ...(lifecycleMode ? { lifecycleMode } : {}),
     ...(lifecycleMode === "warm" ? { idleTimeoutMs } : {}),
   };
 }

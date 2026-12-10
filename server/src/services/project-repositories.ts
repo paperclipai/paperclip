@@ -1,3 +1,6 @@
+import { connectionGrants, toolConnections } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { ghFetch } from "./github-fetch.js";
 import type { ProjectRepository, ProjectWorkspace } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { isConnectionGrantAudienceAllowed } from "./tool-gateway.js";
@@ -16,7 +19,7 @@ export function canBrowseProjectRepositoryGrant(input: {
 
 export function mergeProjectRepository(
   repositories: Map<string, ProjectRepository>,
-  repo: { id: string; fullName: string; private?: boolean },
+  repo: { id: string; fullName: string; private?: boolean; ownerType?: ProjectRepository["ownerType"] },
   connectionName: string,
   connectionId?: string,
 ) {
@@ -38,7 +41,8 @@ export function resolveProjectRepositorySelection(
     const current = available.find((repo) => repo.id === id);
     if (current) return current;
     const retained = existing.find((workspace) => workspace.metadata?.githubRepositoryId === id && workspace.repoUrl);
-    if (retained) return { id, fullName: retained.name, url: retained.repoUrl!, connections: [] };
+    if (retained) return { id, fullName: retained.name, url: retained.repoUrl!, connections: [],
+      ...(typeof retained.metadata?.githubRepositoryPrivate === "boolean" ? { private: retained.metadata.githubRepositoryPrivate } : {}) };
     throw unprocessable("A selected GitHub repository is no longer available. Refresh repositories and try again.");
   });
 }
@@ -57,4 +61,71 @@ export function normalizeProjectRepositoryUrl(value: string): { fullName: string
     throw unprocessable("Repository URL must identify a GitHub owner and repository");
   }
   return { fullName: path.slice(1), url: `https://github.com${path}` };
+}
+
+/** Use the freshest active catalog visibility (the UI lock), then retained selections. Legacy URL-only
+ * sources need anonymous discovery; unknown visibility must never start a private clone. */
+export async function loadProjectRepositoryVisibility(db: import("@paperclipai/db").Db, companyId: string) {
+  const catalogs = await db.select({
+    github: sql<NonNullable<typeof connectionGrants.$inferSelect.providerTenant>["github"]>`${connectionGrants.providerTenant}->'github'`,
+  })
+    .from(connectionGrants).innerJoin(toolConnections, and(
+      eq(toolConnections.id, connectionGrants.connectionId), eq(toolConnections.companyId, companyId),
+    )).where(and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.status, "active"),
+      eq(toolConnections.status, "active"), eq(toolConnections.enabled, true)));
+  const visibility = new Map<string, { current?: { private: boolean; refreshedAt: number }; legacy: boolean; conflicting: boolean }>();
+  for (const { github } of catalogs) {
+    const refreshedAt = Date.parse(github?.lastAccessRefreshAt ?? "");
+    const catalog = new Map<string, boolean>();
+    for (const repo of github?.repositories ?? []) {
+      if (typeof repo.private === "boolean") {
+        const name = repo.fullName.toLowerCase();
+        catalog.set(name, catalog.get(name) === true || repo.private);
+      }
+    }
+    for (const [name, isPrivate] of catalog) {
+      const entry = visibility.get(name) ?? { legacy: isPrivate, conflicting: false };
+      entry.conflicting ||= entry.legacy !== isPrivate;
+      if (Number.isFinite(refreshedAt) && (!entry.current || refreshedAt > entry.current.refreshedAt)) {
+        entry.current = { private: isPrivate, refreshedAt };
+      }
+      visibility.set(name, entry);
+    }
+  }
+  const discoveries = new Map<string, Promise<boolean>>();
+  return async (workspace: Pick<ProjectWorkspace, "repoUrl" | "metadata">): Promise<boolean> => {
+    const repo = normalizeProjectRepositoryUrl(workspace.repoUrl!);
+    const name = repo.fullName.toLowerCase();
+    const entry = visibility.get(name);
+    if (entry?.current) return entry.current.private;
+    if (workspace.metadata?.githubRepositoryUrl === repo.url && typeof workspace.metadata.githubRepositoryPrivate === "boolean") {
+      return workspace.metadata.githubRepositoryPrivate;
+    }
+    if (entry && !entry.conflicting) return entry.legacy;
+    let discovery = discoveries.get(name);
+    if (!discovery) {
+      discovery = discoverPublicProjectRepository(repo.fullName);
+      discoveries.set(name, discovery);
+    }
+    return discovery;
+  };
+}
+
+export async function projectRepositoryIsPrivate(
+  db: import("@paperclipai/db").Db,
+  companyId: string,
+  workspace: Pick<ProjectWorkspace, "repoUrl" | "metadata">,
+): Promise<boolean> {
+  return (await loadProjectRepositoryVisibility(db, companyId))(workspace);
+}
+
+async function discoverPublicProjectRepository(fullName: string): Promise<boolean> {
+  const response = await ghFetch(`https://api.github.com/repos/${fullName}`, {
+    headers: { Accept: "application/vnd.github+json" }, redirect: "error", signal: AbortSignal.timeout(10_000),
+  });
+  if (response.ok) {
+    const result = await response.json() as { full_name?: string; private?: boolean };
+    if (result.full_name?.toLowerCase() === fullName.toLowerCase() && result.private === false) return false;
+  }
+  throw unprocessable("Repository visibility is unavailable; retry discovery or refresh the GitHub repository selection before provisioning.");
 }

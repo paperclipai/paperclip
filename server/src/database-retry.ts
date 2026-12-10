@@ -1,17 +1,41 @@
-/** postgres.js transient connection codes, including wrapped Drizzle errors. */
+/**
+ * Transient connection codes, including wrapped Drizzle errors: postgres.js's
+ * own codes, plus the Node socket codes it passes through when the TCP connect
+ * or DNS lookup fails. A host with several addresses fails with an
+ * AggregateError that carries the first attempt's code (for example ETIMEDOUT).
+ */
 const transientDbConnectionCodes = new Set([
   "CONNECT_TIMEOUT",
   "CONNECTION_CLOSED",
   "CONNECTION_ENDED",
   "CONNECTION_DESTROYED",
+  "ETIMEDOUT",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "EAI_AGAIN",
 ]);
 
-export function isTransientDbConnectionError(error: unknown): boolean {
+function hasDbConnectionErrorCode(error: unknown, matches: (code: string) => boolean): boolean {
   for (let current: unknown = error; current instanceof Error; current = current.cause) {
     const code = (current as { code?: unknown }).code;
-    if (typeof code === "string" && transientDbConnectionCodes.has(code)) return true;
+    if (typeof code === "string" && matches(code)) return true;
   }
   return false;
+}
+
+export function isTransientDbConnectionError(error: unknown): boolean {
+  return hasDbConnectionErrorCode(error, (code) => transientDbConnectionCodes.has(code));
+}
+
+/**
+ * postgres.js rejects every query issued after this process called
+ * `sql.end()` with `CONNECTION_ENDED`. Unlike a dropped socket, it never comes
+ * from the database or the network: the pool was ended locally.
+ */
+export function isEndedDbPoolError(error: unknown): boolean {
+  return hasDbConnectionErrorCode(error, (code) => code === "CONNECTION_ENDED");
 }
 
 /**

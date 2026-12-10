@@ -1,0 +1,226 @@
+import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { agents, companies, companyMemberships, companySkills, companySkillSources, companySkillVersions, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  projectAccessMembers, projects, projectSkillSources } from "@paperclipai/db";
+import { and, eq, isNotNull } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { PAPERCLIP_FEEDBACK_SKILL_KEYS, PAPERCLIP_OPERATIONAL_SKILL_KEY } from "@paperclipai/adapter-utils/server-utils";
+import { companySkillService, ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
+import { withSkillActor } from "../services/skill-access.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+const describeDatabase = support.supported ? describe : describe.skip;
+
+describeDatabase("concurrent runtime skill preparation", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let home: string;
+  const previousHome = process.env.PAPERCLIP_HOME;
+
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("runtime-skill-concurrency-");
+    db = createDb(database.connectionString);
+    home = await fs.mkdtemp(path.join(os.tmpdir(), "runtime-skill-concurrency-"));
+    process.env.PAPERCLIP_HOME = home;
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  afterAll(async () => {
+    if (previousHome === undefined) delete process.env.PAPERCLIP_HOME;
+    else process.env.PAPERCLIP_HOME = previousHome;
+    await db?.$client.end({ timeout: 0 });
+    await database?.cleanup();
+    if (home) await fs.rm(home, { recursive: true, force: true });
+  });
+
+  function observeTransactionStatements(observe: (query: { sql: string; params: unknown[] }) => void) {
+    const transaction = db.transaction.bind(db);
+    const dialect = new PgDialect();
+    return vi.spyOn(db, "transaction").mockImplementation((action, config) => transaction(async tx => {
+      const execute = tx.execute.bind(tx);
+      const spy = vi.spyOn(tx, "execute").mockImplementation(query => {
+        const result = execute(query);
+        observe(typeof query === "string" ? { sql: query, params: [] } : dialect.sqlToQuery(query.getSQL()));
+        return result;
+      });
+      try { return await action(tx); }
+      finally { spy.mockRestore(); }
+    }, config));
+  }
+
+  it("shares an in-flight inventory refresh across service instances before snapshot locking", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Concurrent skill readers", issuePrefix: `SC${companyId.slice(0, 6)}` });
+    const select = vi.spyOn(db, "select");
+    try {
+      const selections = await Promise.all(Array.from({ length: 6 }, () => companySkillService(db).listRuntimeSkillEntries(companyId, {
+        selectionConfig: { paperclipSkillSync: { desiredSkills: [] } }, includeLegacy: true, snapshotLatest: true,
+      })));
+      for (const entries of selections) {
+        expect(entries.map(entry => entry.key).sort()).toEqual([PAPERCLIP_OPERATIONAL_SKILL_KEY, ...PAPERCLIP_FEEDBACK_SKILL_KEYS].sort());
+        expect(entries.every(entry => entry.sourceStatus === "available" && entry.versionId)).toBe(true);
+      }
+      expect(select.mock.calls.filter(([fields]) => fields && Object.keys(fields).length === 1 && fields.id === companies.id)).toHaveLength(1);
+      await companySkillService(db).listRuntimeSkillEntries(companyId, {
+        selectionConfig: { paperclipSkillSync: { desiredSkills: [] } }, includeLegacy: true, snapshotLatest: true,
+      });
+      expect(select.mock.calls.filter(([fields]) => fields && Object.keys(fields).length === 1 && fields.id === companies.id)).toHaveLength(2);
+    } finally { select.mockRestore(); }
+  }, 30_000);
+
+  it("shares inventory work without sharing actor visibility or retaining revoked project access", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Separate skill readers", issuePrefix: `SV${companyId.slice(0, 6)}` });
+    const readers = await db.insert(agents).values(["Allowed", "Denied"].map(name => ({ companyId, name, adapterType: "codex_local" }))).returning();
+    await db.insert(companyMemberships).values(readers.map(reader => ({ companyId, principalType: "agent", principalId: reader.id, membershipRole: "member" })));
+    const [project] = await db.insert(projects).values({ companyId, name: "Private skill source", visibility: "private" }).returning();
+    const [source] = await db.insert(companySkillSources).values({ companyId, repositoryUrl: "https://github.com/fixture/private-skills",
+      fullName: "fixture/private-skills", trackingRef: "main", accessScope: "projects" }).returning();
+    await db.insert(projectSkillSources).values({ companyId, projectId: project!.id, sourceId: source!.id,
+      repositoryUrl: source!.repositoryUrl, trackingRef: "main", status: "ready" });
+    await db.insert(projectAccessMembers).values({ companyId, projectId: project!.id, subjectType: "agent", subjectId: readers[0]!.id });
+    const skill = await companySkillService(db).createLocalSkill(companyId, { name: "Private local skill" });
+    await db.update(companySkills).set({ accessSourceId: source!.id }).where(eq(companySkills.id, skill.id));
+    const read = (agentId: string) => withSkillActor({ type: "agent", companyId, agentId, source: "agent_jwt" },
+      () => companySkillService(db).listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]), snapshotLatest: true }));
+    const [allowed, denied] = await Promise.all(readers.map(reader => read(reader.id)));
+    expect(allowed!.map(entry => entry.key)).toEqual([skill.key]);
+    expect(allowed![0]!.sourceStatus).toBe("available");
+    expect(denied).toEqual([]);
+    await db.delete(projectAccessMembers).where(and(eq(projectAccessMembers.projectId, project!.id), eq(projectAccessMembers.subjectId, readers[0]!.id)));
+    expect(await read(readers[0]!.id)).toEqual([]);
+  });
+
+  it.each(["commit", "rollback"] as const)("resolves first-agent skills while a competing installer will %s", async outcome => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "First-agent skill race", issuePrefix: `ST${companyId.slice(0, 6)}` });
+    await companySkillService(db).listFull(companyId);
+    await db.delete(companySkills).where(eq(companySkills.companyId, companyId));
+    const previousStorage = process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED;
+    process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED = "false";
+    const operation = new AsyncLocalStorage<"install" | "assign">();
+    const installing = Promise.withResolvers<void>();
+    const continueInstall = Promise.withResolvers<void>();
+    const installerReady = Promise.withResolvers<void>();
+    const publicationAttempt = Promise.withResolvers<void>();
+    const finishTransaction = Promise.withResolvers<void>();
+    const rollback = new Error("Roll back the competing installation");
+    const readFile = fs.readFile.bind(fs);
+    let paused = false;
+    let publicationAttempted = false;
+    const transaction = observeTransactionStatements(query => {
+      if (operation.getStore() === "assign" && query.sql.includes("pg_advisory_xact_lock")
+        && query.params.includes(`${companyId}:agentmail`)) {
+        publicationAttempted = true;
+        publicationAttempt.resolve();
+      }
+    });
+    const read = vi.spyOn(fs, "readFile").mockImplementation(async (file, options) => {
+      if (String(file).endsWith("/first-task/SKILL.md")) {
+        if (operation.getStore() === "assign") await installerReady.promise;
+        if (operation.getStore() === "install" && !paused) {
+          paused = true;
+          installing.resolve();
+          await continueInstall.promise;
+        }
+      }
+      return readFile(file, options);
+    });
+    const installation = operation.run("install", () => db.transaction(async tx => {
+      await companySkillService(tx as unknown as typeof db).listFull(companyId);
+      installerReady.resolve();
+      await finishTransaction.promise;
+      if (outcome === "rollback") throw rollback;
+    })).catch(error => {
+      if (error !== rollback) throw error;
+    });
+    let assignment: Promise<unknown> | undefined;
+    try {
+      await installing.promise;
+      const requested = [...PAPERCLIP_CORE_SKILL_KEYS, ONBOARDING_FIRST_TASK_SKILL_KEY];
+      assignment = operation.run("assign", () => companySkillService(db).resolveRequestedSkillEntries(companyId, requested))
+        .then(value => ({ value }), error => ({ error }));
+      continueInstall.resolve();
+      await Promise.race([assignment, publicationAttempt.promise]);
+      finishTransaction.resolve();
+      await installation;
+      expect(await assignment).toEqual({ value: {
+        resolved: requested.map(key => ({ key, versionId: null })), unresolved: [],
+      } });
+      expect(publicationAttempted).toBe(true);
+      const installed = await db.select({ key: companySkills.key }).from(companySkills).where(eq(companySkills.companyId, companyId));
+      for (const key of requested) expect(installed.filter(skill => skill.key === key)).toHaveLength(1);
+    } finally {
+      continueInstall.resolve();
+      finishTransaction.resolve();
+      await Promise.allSettled([installation, assignment]);
+      read.mockRestore();
+      transaction.mockRestore();
+      if (previousStorage === undefined) delete process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED;
+      else process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED = previousStorage;
+    }
+  }, 30_000);
+
+  it.each([false, true])("rechecks a missing release after its competing installer commits (corrupt=%s)", async corrupt => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Concurrent release setup", issuePrefix: `SR${companyId.slice(0, 6)}` });
+    const initial = await companySkillService(db).listFull(companyId);
+    const skill = initial.find(entry => entry.key === PAPERCLIP_OPERATIONAL_SKILL_KEY)!;
+    const [release] = await db.select().from(companySkillVersions).where(and(
+      eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.companySkillId, skill.id),
+      isNotNull(companySkillVersions.releaseId))).limit(1);
+    expect(release?.releaseId).toBeTruthy();
+    await db.delete(companySkillVersions).where(eq(companySkillVersions.id, release!.id));
+    const installerReady = Promise.withResolvers<void>();
+    const finishTransaction = Promise.withResolvers<void>();
+    const publicationAttempt = Promise.withResolvers<void>();
+    const operation = new AsyncLocalStorage<"install" | "read">();
+    let publicationAttempted = false;
+    const transaction = observeTransactionStatements(query => {
+      if (operation.getStore() === "read" && query.sql.includes("for update") && query.params.includes(skill.id)) {
+        publicationAttempted = true;
+        publicationAttempt.resolve();
+      }
+    });
+    const installation = operation.run("install", () => db.transaction(async tx => {
+      await companySkillService(tx as unknown as typeof db).listFull(companyId);
+      if (corrupt) await tx.update(companySkillVersions).set({ fileInventory: [{
+        path: "SKILL.md", kind: "skill", content: "Corrupted release snapshot",
+      }] }).where(and(eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.releaseId, release!.releaseId!)));
+      installerReady.resolve();
+      await finishTransaction.promise;
+    }));
+    let reading: Promise<{ value?: typeof initial; error?: unknown }> | undefined;
+    try {
+      await installerReady.promise;
+      reading = operation.run("read", () => companySkillService(db).listFull(companyId))
+        .then(value => ({ value }), error => ({ error }));
+      await Promise.race([reading, publicationAttempt.promise]);
+      finishTransaction.resolve();
+      await installation;
+      const result = await reading;
+      if (corrupt) expect(result).toMatchObject({ error: {
+        message: `Bundled skill release ${release!.releaseId} does not match its seeded snapshot.`,
+      } });
+      else {
+        expect(result.error).toBeUndefined();
+        expect(result.value?.map(entry => ({ key: entry.key, currentVersionId: entry.currentVersionId })))
+          .toEqual(initial.map(entry => ({ key: entry.key, currentVersionId: entry.currentVersionId })));
+      }
+      expect(publicationAttempted).toBe(true);
+      const versions = await db.select().from(companySkillVersions).where(and(
+        eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.releaseId, release!.releaseId!)));
+      expect(versions).toHaveLength(1);
+      expect(versions[0]!.fileInventory).toEqual(corrupt
+        ? [{ path: "SKILL.md", kind: "skill", content: "Corrupted release snapshot" }] : release!.fileInventory);
+    } finally {
+      finishTransaction.resolve();
+      await Promise.allSettled([installation, reading]);
+      transaction.mockRestore();
+    }
+  }, 30_000);
+});

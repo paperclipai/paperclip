@@ -248,6 +248,28 @@ describe("decideWakeOutcome", () => {
       expected: { kind: "fail_not_invokable" },
     },
     {
+      name: "defer_agent_pause: a paused recipient keeps its accepted request",
+      facts: { ...baseWakeOutcomeFacts, agent: { agentFound: true, invokable: false, paused: true } },
+      expected: { kind: "defer_agent_pause" },
+    },
+    {
+      name: "fail_not_invokable: a pause cannot authorize a missing recipient",
+      facts: { ...baseWakeOutcomeFacts, agent: { agentFound: false, invokable: false, paused: true } },
+      expected: { kind: "fail_not_invokable" },
+    },
+    {
+      name: "cancel_pause_hold: an explicit task hold still suppresses a paused recipient",
+      facts: { agent: { agentFound: true, invokable: false, paused: true },
+        pauseHold: { activePauseHold: true, treeHoldInteractionWake: false } },
+      expected: { kind: "cancel_pause_hold" },
+    },
+    {
+      name: "defer_agent_pause: a permitted tree interaction cannot invoke a paused agent",
+      facts: { agent: { agentFound: true, invokable: false, paused: true },
+        pauseHold: { activePauseHold: true, treeHoldInteractionWake: true } },
+      expected: { kind: "defer_agent_pause" },
+    },
+    {
       name: "fail_not_invokable: the agent is found but not invokable",
       facts: { ...baseWakeOutcomeFacts, agent: { agentFound: true, invokable: false } },
       expected: { kind: "fail_not_invokable" },
@@ -372,6 +394,45 @@ describe("decideReleaseRecovery", () => {
       expected: { kind: "blocked", notice: "immediate_execution_path" },
     },
     {
+      name: "released: an automatic retry failed before provider work and the stranded sweep owns its bounded budget",
+      facts: {
+        ...baseReleaseRecoveryFacts,
+        immediate: {
+          ...baseReleaseRecoveryFacts.immediate,
+          applies: true,
+          automaticRecoveryAlreadyFailed: true,
+          automaticRecoveryRetryableBeforeProviderWork: true,
+        },
+      },
+      expected: { kind: "released" },
+    },
+    {
+      name: "blocked: an automatic retry failed and provider work may have started",
+      facts: {
+        ...baseReleaseRecoveryFacts,
+        immediate: {
+          ...baseReleaseRecoveryFacts.immediate,
+          applies: true,
+          automaticRecoveryAlreadyFailed: true,
+        },
+      },
+      expected: { kind: "blocked", notice: "immediate_execution_path" },
+    },
+    {
+      name: "blocked: a pre-provider retry failure still blocks when the recovery agent is not invokable",
+      facts: {
+        ...baseReleaseRecoveryFacts,
+        immediate: {
+          ...baseReleaseRecoveryFacts.immediate,
+          applies: true,
+          automaticRecoveryAlreadyFailed: true,
+          automaticRecoveryRetryableBeforeProviderWork: true,
+        },
+        shared: { ...baseReleaseRecoveryFacts.shared, recoveryAgentInvokable: false },
+      },
+      expected: { kind: "blocked", notice: "immediate_execution_path" },
+    },
+    {
       name: "blocked: immediate recovery applies and the run failed workspace validation",
       facts: {
         ...baseReleaseRecoveryFacts,
@@ -453,6 +514,26 @@ describe("decideReleaseRecovery", () => {
       },
       expected: { kind: "queue_review_participant_recovery" },
     },
+    {
+      name: "released: review-participant recovery applies but a pending interaction will wake the assignee",
+      facts: {
+        ...baseReleaseRecoveryFacts,
+        reviewParticipant: { ...baseReleaseRecoveryFacts.reviewParticipant, applies: true, hasPendingWakeInteraction: true },
+      },
+      expected: { kind: "released" },
+    },
+    {
+      name: "released: a review-participant recovery run ends while a pending interaction will wake the assignee",
+      facts: {
+        ...baseReleaseRecoveryFacts,
+        reviewParticipant: {
+          applies: true,
+          isExecutionReviewParticipantRecoveryRun: true,
+          hasPendingWakeInteraction: true,
+        },
+      },
+      expected: { kind: "released" },
+    },
   ];
 
   for (const testCase of cases) {
@@ -521,6 +602,11 @@ describe("decideWakeAdmission", () => {
       name: "coalesce: same execution agent, no defer condition, and a live coalesce target",
       facts: baseWakeAdmissionFacts,
       expected: { kind: "coalesce" },
+    },
+    {
+      name: "defer: a wake that refuses run coalescing, such as a question reaction, waits for its own turn",
+      facts: { ...baseWakeAdmissionFacts, allowRunCoalescing: false },
+      expected: { kind: "defer" },
     },
     {
       name: "defer: same execution agent, but the running agent needs a fresh session",

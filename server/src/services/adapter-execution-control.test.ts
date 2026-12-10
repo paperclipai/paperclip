@@ -1,10 +1,13 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { AdapterStopTimeoutError } from "./adapter-stop-timeout.js";
 import {
+  abortRunPreparation,
   adapterExecutionControls,
   captureAdapterStopOwnership,
   createAdapterExecutionControl,
   registerAdapterExecutionControl,
+  registerPreparationAbortController,
+  reportAdapterStopIfUnsettled,
   waitForAdapterStop,
 } from "./adapter-execution-control.js";
 
@@ -203,4 +206,91 @@ it.each(["replaced", "wrong_run", "wrong_promise", "throwing_reader"])("omits pe
   owner.finish();
   other.finish();
   adapterExecutionControls.delete(runId);
+});
+
+it("reports a Stop once, with its pending phase, only when it stays unsettled", async () => {
+  vi.useFakeTimers();
+  const runId = "11111111-1111-4111-8111-111111111111";
+  const control = createAdapterExecutionControl();
+  await registerAdapterExecutionControl(runId, control);
+  const report = vi.fn();
+  try {
+    control.phases.enter("workspace_restore");
+    reportAdapterStopIfUnsettled(control.settled, report, { runId, adapterType: "codex_local" }, control, { reportAfterMs: 5000 });
+    // A repeated Stop for the same execution must not add another report.
+    reportAdapterStopIfUnsettled(control.settled, report, { runId }, control, { reportAfterMs: 5000 });
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(report).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(report).toHaveBeenCalledOnce();
+    const error = report.mock.calls[0]![0] as AdapterStopTimeoutError;
+    expect(error).toBeInstanceOf(AdapterStopTimeoutError);
+    expect(error.diagnostics).toMatchObject({
+      runId, adapterType: "codex_local", timeoutMs: 5000, phase: "workspace_restore", phaseElapsedMs: expect.any(Number),
+    });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(adapterExecutionControls.get(runId)).toBe(control);
+  } finally {
+    control.finish();
+    adapterExecutionControls.delete(runId);
+  }
+});
+
+it("does not report a Stop that settles before the report bound", async () => {
+  vi.useFakeTimers();
+  const control = createAdapterExecutionControl();
+  const report = vi.fn();
+  reportAdapterStopIfUnsettled(control.settled, report, undefined, control, { reportAfterMs: 5000 });
+  await vi.advanceTimersByTimeAsync(1000);
+  control.finish();
+  await control.settled;
+  expect(vi.getTimerCount()).toBe(0);
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(report).not.toHaveBeenCalled();
+});
+
+it("measures the report bound from the Stop request, including its response wait", async () => {
+  vi.useFakeTimers();
+  const control = createAdapterExecutionControl();
+  const report = vi.fn();
+  const stopRequestedAt = Date.now();
+  // The Stop request's own response wait elapses before the watch starts.
+  const responseWait = stopTimeout(waitForAdapterStop(control.settled, 2000));
+  await vi.advanceTimersByTimeAsync(2000);
+  await responseWait;
+  reportAdapterStopIfUnsettled(control.settled, report, undefined, control, { stopRequestedAt, reportAfterMs: 5000 });
+  await vi.advanceTimersByTimeAsync(2999);
+  expect(report).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(report).toHaveBeenCalledOnce();
+  expect((report.mock.calls[0]![0] as AdapterStopTimeoutError).diagnostics).toMatchObject({ timeoutMs: 5000 });
+  control.finish();
+});
+
+it("keeps a failing reporter from escaping its timer", async () => {
+  vi.useFakeTimers();
+  const control = createAdapterExecutionControl();
+  const report = vi.fn(() => { throw new Error("reporter down"); });
+  reportAdapterStopIfUnsettled(control.settled, report, undefined, undefined, { reportAfterMs: 1000 });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(report).toHaveBeenCalledOnce();
+  control.finish();
+});
+
+it("aborts a registered preparation controller independently of adapter ownership and cleans up on unregister", () => {
+  const runId = "prep-abort-run";
+  const controller = new AbortController();
+  const unregister = registerPreparationAbortController(runId, controller);
+  expect(adapterExecutionControls.has(runId)).toBe(false);
+  expect(abortRunPreparation(runId, "Cancelled by a board operator")).toBe(true);
+  expect(controller.signal.aborted).toBe(true);
+  expect((controller.signal.reason as Error).message).toBe("Cancelled by a board operator");
+  expect(abortRunPreparation(runId, "Cancelled again")).toBe(false);
+  unregister();
+  const next = new AbortController();
+  const unregisterNext = registerPreparationAbortController(runId, next);
+  unregister();
+  expect(abortRunPreparation(runId, "Stop next")).toBe(true);
+  expect(next.signal.aborted).toBe(true);
+  unregisterNext();
 });
