@@ -61,7 +61,8 @@ function privatePaths(env: NodeJS.ProcessEnv) {
 }
 
 /**
- * The installed server package and its dependencies, which a session may run
+ * The installed server and its dependencies (the outermost node_modules tree,
+ * or the directory holding node_modules for an image), which a session may run
  * but not change: the next server start would execute a replaced file outside
  * any session's scope. A source checkout (it has `.git`) is where developers
  * point agents, so it stays writable. Never the home directory or the root.
@@ -71,9 +72,9 @@ export function serverInstallationRoot(moduleFile: string = fileURLToPath(import
   const packages = segments.indexOf("node_modules");
   let root: string | null = null;
   if (packages > 0) {
-    // The package directly beneath the outermost node_modules (a scope counts with its package).
-    const end = packages + (segments[packages + 1]?.startsWith("@") ? 3 : 2);
-    root = segments.slice(0, Math.min(end, segments.length)).join(sep) || null;
+    // The outermost node_modules tree: it holds the server package and its
+    // dependencies, hoisted beside it or nested beneath it.
+    root = segments.slice(0, packages + 1).join(sep) || null;
   } else {
     for (let directory = dirname(resolve(moduleFile)); directory !== parse(directory).root; directory = dirname(directory)) {
       if (existsSync(join(directory, "node_modules"))) { root = directory; break; }

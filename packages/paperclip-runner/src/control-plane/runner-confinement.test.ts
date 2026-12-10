@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -10,6 +10,7 @@ import {
   confineRunnerLaunch,
   ensureRunnerConfinementProbe,
   instanceSessionStatePaths,
+  LANDLOCK_HELPER,
   landlockTemporaryConflict,
   resetRunnerConfinementAvailability,
   runnerConfinementScope,
@@ -134,6 +135,32 @@ describe("runnerConfinementUnavailableReason", () => {
     expect(runnerConfinementUnavailableReason()).toBe(fresh);
     setRunnerConfinementAvailabilityForTest(process.platform, "sandbox-exec is not installed", null);
     expect(runnerConfinementUnavailableReason()).toBe("sandbox-exec is not installed");
+  });
+});
+
+describe("LANDLOCK_HELPER", () => {
+  it.skipIf(!existsSync("/usr/bin/python3"))("is a valid Python program", () => {
+    expect(() => execFileSync("/usr/bin/python3", ["-I", "-S", "-c", "import sys; compile(sys.stdin.read(), 'helper', 'exec')"],
+      { input: LANDLOCK_HELPER, stdio: ["pipe", "pipe", "pipe"] })).not.toThrow();
+  });
+});
+
+describe.skipIf(process.platform !== "linux" || runnerConfinementUnavailableReason() !== null)("the Landlock helper", () => {
+  it("refuses an exposed path that is missing, outside every hidden path or above a hidden path", () => {
+    const hidden = join(root, "hidden");
+    mkdirSync(join(hidden, "own"), { recursive: true });
+    const run = (args: string[]) => {
+      try {
+        execFileSync("/usr/bin/python3", ["-I", "-S", "-c", LANDLOCK_HELPER, ...args, "--", "/bin/true"], { stdio: "pipe" });
+        return 0;
+      } catch (error) {
+        return (error as { status?: number }).status ?? -1;
+      }
+    };
+    expect(run(["--hide", hidden, "--expose", join(hidden, "own")])).toBe(0);
+    expect(run(["--hide", hidden, "--expose", join(hidden, "missing")])).toBe(2);
+    expect(run(["--hide", hidden, "--expose", root])).toBe(2);
+    expect(run(["--hide", join(hidden, "own"), "--expose", hidden])).toBe(2);
   });
 });
 

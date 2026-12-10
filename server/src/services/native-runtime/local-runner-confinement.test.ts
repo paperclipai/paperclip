@@ -55,10 +55,11 @@ describe("localRunnerConfinementPolicy", () => {
 
 describe("serverInstallationRoot", () => {
   it("freezes an installed server package but not a source checkout, the home directory or the root", () => {
+    // The whole outermost node_modules tree, so hoisted dependencies are covered too.
     expect(serverInstallationRoot("/usr/lib/node_modules/paperclipai/node_modules/@paperclipai/server/dist/index.js", "/home/u"))
-      .toBe("/usr/lib/node_modules/paperclipai");
-    expect(serverInstallationRoot("/opt/x/node_modules/@paperclipai/server/dist/index.js", "/home/u")).toBe("/opt/x/node_modules/@paperclipai/server");
-    expect(serverInstallationRoot("/home/u/node_modules/paperclipai/dist/index.js", "/home/u")).toBe("/home/u/node_modules/paperclipai");
+      .toBe("/usr/lib/node_modules");
+    expect(serverInstallationRoot("/opt/x/node_modules/@paperclipai/server/dist/index.js", "/home/u")).toBe("/opt/x/node_modules");
+    expect(serverInstallationRoot("/home/u/node_modules/paperclipai/dist/index.js", "/home/u")).toBe("/home/u/node_modules");
     // Outside any Git checkout, so only the fixtures' own .git counts.
     const base = mkdtempSync(join(tmpdir(), "server-install-test-"));
     try {
@@ -78,7 +79,7 @@ describe("serverInstallationRoot", () => {
       // An install inside another project's checkout is still an install.
       mkdirSync(join(base, "project", ".git"), { recursive: true });
       expect(serverInstallationRoot(join(base, "project", "node_modules", "paperclipai", "dist", "index.js"), "/home/u"))
-        .toBe(join(base, "project", "node_modules", "paperclipai"));
+        .toBe(join(base, "project", "node_modules"));
       // Never the home directory.
       expect(serverInstallationRoot(join(base, "app", "server", "dist-runtime", "index.mjs"), join(base, "app"))).toBeNull();
     } finally {

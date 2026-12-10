@@ -351,6 +351,12 @@ def restrict():
         except OSError: continue
         raise RuntimeError("confinement ineffective: %s is still readable" % path)
 if not command: fail("missing command", 2)
+# The same input invariants as the runner E2E helper: an exposed path exists,
+# lies strictly beneath a hidden root and reveals no hidden path.
+for path in exposed:
+    if not os.path.exists(path): fail("exposed path must exist before the scope starts: %s" % path, 2)
+    if not any(within(path, root) and path != root for root in hidden): fail("exposed path must lie beneath a hidden path: %s" % path, 2)
+    if any(within(root, path) for root in hidden): fail("exposed path would reveal a hidden path: %s" % path, 2)
 if hidden:
     try: restrict()
     except (OSError, RuntimeError) as error:

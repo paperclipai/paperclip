@@ -138,8 +138,10 @@ hidden the same way. On macOS it also cannot connect to the embedded database po
 or run set-user-ID programs such as `ps`; use `pgrep` instead.
 
 When the server runs from an installed package (an npm install or a container
-image, not a Git checkout), its installation is read-only inside the scope, so a
-session cannot change code that the server runs later. A source checkout stays
+image, not a Git checkout), its installation is read-only inside the scope: the
+outermost `node_modules` tree, which holds the server and its dependencies, or the
+image directory that holds `node_modules`. A session therefore cannot change
+code that the server runs later. A source checkout stays
 writable, because developers point agents at it.
 
 The scope protects instance state. It is not a full operating-system user
