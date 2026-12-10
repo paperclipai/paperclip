@@ -253,6 +253,12 @@ export interface IssuePropertiesDocumentDeepLink {
 }
 
 const ISSUE_BLOCKER_SEARCH_LIMIT = 50;
+// Default pool for the parent/blocked-by pickers: the most recently updated
+// tasks. Typing switches to a server `q` search, so a rare old-task match is
+// still reachable; the previous full-list fetch is what made task pages slow.
+const RELATION_PICKER_LIMIT = 200;
+// The parent picker's cycle guard reads the exact subtree of the current task.
+const RELATION_DESCENDANT_FETCH_LIMIT = 1000;
 const ISSUE_PROPERTY_RELATION_PREVIEW_COUNT = 5;
 const STREAMLINED_PANE_TAB_CLASS =
   "task-detail-pane-tab h-7 rounded-md text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
@@ -502,10 +508,31 @@ export function IssueProperties({
     enabled: !!companyId,
   });
 
-  const { data: allIssues, isFetching: isFetchingIssuePickerIssues } = useQuery({
-    queryKey: queryKeys.issues.list(companyId!),
-    queryFn: () => issuesApi.list(companyId!),
-    enabled: !!companyId && (parentOpen || (blockedByOpen && normalizedBlockedBySearch.length === 0)),
+  const relationPickerOpen = parentOpen || (blockedByOpen && normalizedBlockedBySearch.length === 0);
+  const { data: pickerIssues, isFetching: isFetchingIssuePickerIssues } = useQuery({
+    queryKey: [...queryKeys.issues.list(companyId!), "relation-picker", RELATION_PICKER_LIMIT],
+    queryFn: () => issuesApi.listCompact(companyId!, {
+      projection: "index",
+      limit: RELATION_PICKER_LIMIT,
+      sortField: "updated",
+      sortDir: "desc",
+    }),
+    enabled: !!companyId && relationPickerOpen,
+  });
+  // Cycle guard for the parent picker: the exact subtree, read only while a
+  // picker is open. This replaces deriving descendants from the whole company.
+  const { data: descendantIssues } = useQuery({
+    queryKey: issue.id
+      ? queryKeys.issues.listByDescendantRoot(companyId ?? "pending", issue.id)
+      : ["issues", "relation-picker-descendants", "pending"],
+    queryFn: () => issuesApi.listCompact(companyId!, {
+      projection: "index",
+      descendantOf: issue.id,
+      limit: RELATION_DESCENDANT_FETCH_LIMIT,
+      sortField: "id",
+      sortDir: "asc",
+    }),
+    enabled: !!companyId && issue.id.length > 0 && relationPickerOpen,
   });
 
   const { data: searchedBlockedByIssues, isFetching: isFetchingSearchedBlockedByIssues } = useQuery({
@@ -2153,30 +2180,14 @@ export function IssueProperties({
     ? relatedTasks
     : relatedTasks.slice(0, ISSUE_PROPERTY_RELATION_PREVIEW_COUNT);
   const hiddenRelatedTaskCount = relatedTasks.length - visibleRelatedTasks.length;
-  const descendantIssueIds = useMemo(() => {
-    if (!allIssues?.length) return new Set<string>();
-    const childrenByParentId = new Map<string, string[]>();
-    for (const candidate of allIssues) {
-      if (!candidate.parentId) continue;
-      const children = childrenByParentId.get(candidate.parentId) ?? [];
-      children.push(candidate.id);
-      childrenByParentId.set(candidate.parentId, children);
-    }
-
-    const descendants = new Set<string>();
-    const stack = [...(childrenByParentId.get(issue.id) ?? [])];
-    while (stack.length > 0) {
-      const candidateId = stack.pop();
-      if (!candidateId || descendants.has(candidateId)) continue;
-      descendants.add(candidateId);
-      stack.push(...(childrenByParentId.get(candidateId) ?? []));
-    }
-    return descendants;
-  }, [allIssues, issue.id]);
+  const descendantIssueIds = useMemo(
+    () => new Set((descendantIssues ?? []).map((candidate) => candidate.id)),
+    [descendantIssues],
+  );
   const currentParentIssue = useMemo(() => {
     if (!issue.parentId) return null;
-    return allIssues?.find((candidate) => candidate.id === issue.parentId) ?? null;
-  }, [allIssues, issue.parentId]);
+    return pickerIssues?.find((candidate) => candidate.id === issue.parentId) ?? null;
+  }, [pickerIssues, issue.parentId]);
   const parentAncestor = issue.ancestors?.find((ancestor) => ancestor.id === issue.parentId);
   const parentIdentifier = parentAncestor?.identifier ?? currentParentIssue?.identifier;
   const parentTitle = parentAncestor?.title ?? currentParentIssue?.title ?? issue.parentId?.slice(0, 8);
@@ -2195,10 +2206,9 @@ export function IssueProperties({
     <span className="text-sm text-muted-foreground">None</span>
   );
   const parentSearchActive = normalizedParentSearch.length > 0;
-  // When the user types, search on the server. The default list caps at 500 rows
-  // and sorts priority-first, so a medium-priority or low-priority match past that
-  // cap never enters the client list. A server query with `q` still finds it.
-  const parentSourceIssues = parentSearchActive ? searchedParentIssues : allIssues;
+  // Typing searches the server, so a task outside the recent picker pool is
+  // still reachable by identifier or title.
+  const parentSourceIssues = parentSearchActive ? searchedParentIssues : pickerIssues;
   const parentOptions = (parentSourceIssues ?? [])
     .filter((candidate) => candidate.id !== issue.id)
     .filter((candidate) => !descendantIssueIds.has(candidate.id))
@@ -2263,8 +2273,8 @@ export function IssueProperties({
   const blockerSourceIssues = blockerSearchActive
     ? searchedBlockedByIssues
     : streamlinedPropertiesEnabled
-      ? [...(issue.blockedBy ?? []), ...(allIssues ?? [])]
-      : allIssues;
+      ? [...(issue.blockedBy ?? []), ...(pickerIssues ?? [])]
+      : pickerIssues;
   const blockerOptions = streamlinedPropertiesEnabled
     ? Array.from(
         new Map(

@@ -319,6 +319,9 @@ export function runDetailRefetchIntervalMs(status: HeartbeatRun["status"]): 5000
 
 const UNTITLED_AGENT_VIEWS: ReadonlySet<AgentDetailView> = new Set(["overview", "instructions", "budgets"]);
 const OVERVIEW_ACTIVITY_LIMIT = 200;
+// Recent participant tasks for the overview list and charts; one bounded,
+// newest-first page replaces the full company participation read.
+const AGENT_RECENT_TASK_LIMIT = 200;
 
 function agentViewDescription(view: AgentDetailView, name: string): string | null {
   switch (view) {
@@ -520,8 +523,13 @@ export function AgentDetail() {
   });
 
   const { data: allIssues } = useQuery({
-    queryKey: [...queryKeys.issues.list(resolvedCompanyId!), "participant-agent", resolvedAgentId ?? "__none__"],
-    queryFn: () => issuesApi.list(resolvedCompanyId!, { participantAgentId: resolvedAgentId! }),
+    queryKey: [...queryKeys.issues.list(resolvedCompanyId!), "participant-agent", resolvedAgentId ?? "__none__", AGENT_RECENT_TASK_LIMIT],
+    queryFn: () => issuesApi.list(resolvedCompanyId!, {
+      participantAgentId: resolvedAgentId!,
+      limit: AGENT_RECENT_TASK_LIMIT,
+      sortField: "updated",
+      sortDir: "desc",
+    }),
     enabled: !!resolvedCompanyId && !!resolvedAgentId && needsOverviewData,
   });
 

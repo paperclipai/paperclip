@@ -237,6 +237,9 @@ const FEED_ANIMATION_CSS = `
 
 const INITIAL_VISIBLE = 50;
 const LOAD_MORE_COUNT = 30;
+// One bounded task-index page resolves identifiers/titles for the newest
+// activity rows; older references fall back to `details.issueTitle` + id.
+const ACTIVITY_FEED_INDEX_LIMIT = 200;
 
 /* ------------------------------------------------------------------ */
 /*  Collapsed Group Component                                          */
@@ -367,10 +370,18 @@ export function ActivityFeed({ className }: ActivityFeedProps) {
     enabled: !!selectedCompanyId,
   });
 
-  // Fetch issues for name resolution
+  // Fetch a bounded, most-recently-updated slice of the task index for name
+  // resolution. The feed renders the newest activity, which overwhelmingly
+  // references recent tasks; rows outside this window fall back to the
+  // activity event's own `details.issueTitle` and the raw entity id.
   const { data: issues } = useQuery({
-    queryKey: queryKeys.issues.listIndex(selectedCompanyId ?? ""),
-    queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, { projection: "index" }, { signal }),
+    queryKey: queryKeys.issues.listIndexRecent(selectedCompanyId ?? "", ACTIVITY_FEED_INDEX_LIMIT),
+    queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, {
+      projection: "index",
+      limit: ACTIVITY_FEED_INDEX_LIMIT,
+      sortField: "updated",
+      sortDir: "desc",
+    }, { signal }),
     enabled: !!selectedCompanyId,
   });
 

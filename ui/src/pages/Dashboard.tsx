@@ -42,6 +42,9 @@ import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 const DASHBOARD_ACTIVITY_LIMIT = 10;
 const DASHBOARD_RECENT_TASK_LIMIT = 10;
+// The index query only feeds the ten most recently updated tasks, so one
+// bounded page ordered by the server replaces the unbounded company list.
+const DASHBOARD_RECENT_INDEX_LIMIT = 20;
 
 export function recentTaskIndexRows(issues: readonly CompactIssue[]): CompactIssue[] {
   const recent: Array<{ issue: CompactIssue; at: number }> = [];
@@ -184,7 +187,12 @@ export function Dashboard() {
 
   const { data: issues } = useQuery({
     queryKey: queryKeys.issues.listIndex(selectedCompanyId!),
-    queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, { projection: "index" }, { signal }),
+    queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, {
+      projection: "index",
+      limit: DASHBOARD_RECENT_INDEX_LIMIT,
+      sortField: "updated",
+      sortDir: "desc",
+    }, { signal }),
     enabled: !!selectedCompanyId,
   });
   const { userId: accountUserId, settled: accountSettled } = useAccountIdentity();

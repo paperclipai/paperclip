@@ -170,6 +170,10 @@ const sourceLabels: Record<string, string> = {
   automation: "Automation",
 };
 
+// Recent participant tasks for the dashboard list and charts; one bounded,
+// newest-first page replaces the full company participation read.
+const AGENT_RECENT_TASK_LIMIT = 200;
+
 type AgentDetailView = "dashboard" | "instructions" | "configuration" | "secrets" | "skills" | "tools" | "channels" | "runs" | "audit" | "budget";
 
 export const AGENT_DETAIL_TABS: ReadonlyArray<{ value: AgentDetailView; label: string }> = [
@@ -423,8 +427,13 @@ export function AgentDetail() {
   });
 
   const { data: allIssues } = useQuery({
-    queryKey: [...queryKeys.issues.list(resolvedCompanyId!), "participant-agent", resolvedAgentId ?? "__none__"],
-    queryFn: () => issuesApi.list(resolvedCompanyId!, { participantAgentId: resolvedAgentId! }),
+    queryKey: [...queryKeys.issues.list(resolvedCompanyId!), "participant-agent", resolvedAgentId ?? "__none__", AGENT_RECENT_TASK_LIMIT],
+    queryFn: () => issuesApi.list(resolvedCompanyId!, {
+      participantAgentId: resolvedAgentId!,
+      limit: AGENT_RECENT_TASK_LIMIT,
+      sortField: "updated",
+      sortDir: "desc",
+    }),
     enabled: !!resolvedCompanyId && !!resolvedAgentId && needsDashboardData,
   });
 

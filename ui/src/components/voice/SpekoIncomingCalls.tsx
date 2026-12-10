@@ -8,6 +8,9 @@ import { voicePhoneApi } from "@/api/voicePhone";
 import { issuesApi } from "@/api/issues";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+// Approval picks target active tasks only; one bounded page is enough.
+const SPEKO_ACTIVE_TASK_STATUSES = "backlog,todo,in_progress,in_review,blocked";
+const SPEKO_TASK_LIMIT = 100;
 export interface SpekoIncomingCallCardProps { call: VoiceInboundCall; tasks?: {id: string; label: string}[]; busy?: boolean; error?: string; onDecide(input: {approve: boolean; approvalCode: string; issueId?: string}): void }
 export function SpekoIncomingCallCard({call, tasks = [], busy, error, onDecide}: SpekoIncomingCallCardProps) {
   const [code, setCode] = useState(""), [issueId, setIssueId] = useState(""), [invalid, setInvalid] = useState(false);
@@ -48,7 +51,7 @@ export function SpekoIncomingCalls({companyId, endpointId, agentId}: {companyId:
   const query = useQuery({queryKey: ["speko-incoming", companyId, endpointId], queryFn: () => voicePhoneApi.incoming(companyId, endpointId), refetchInterval: 2000});
   const queryView = useQueryView(query);
   const needsTaskSelection = Boolean(query.data?.some(call => ["awaiting_approval", "approving"].includes(call.state)));
-  const tasks = useQuery({queryKey: ["speko-approval-tasks", companyId, agentId], queryFn: () => issuesApi.list(companyId, {assigneeAgentId: agentId}), enabled: needsTaskSelection});
+  const tasks = useQuery({queryKey: ["speko-approval-tasks", companyId, agentId, SPEKO_TASK_LIMIT], queryFn: () => issuesApi.list(companyId, {assigneeAgentId: agentId, status: SPEKO_ACTIVE_TASK_STATUSES, limit: SPEKO_TASK_LIMIT, sortField: "updated", sortDir: "desc"}), enabled: needsTaskSelection});
   const tasksView = useQueryView(tasks);
   useEffect(() => {
     if (restoreTaskFocus.current && !tasks.isFetching && !(tasksView.kind === "error")) {

@@ -37,6 +37,8 @@ import { InvitesSection } from "@/components/access/InvitesSection";
 import { describeError } from "@/api/errors";
 
 const reassignmentIssueStatuses = "backlog,todo,in_progress,in_review,blocked,failed,timed_out";
+// Reassignment is a per-member action; one bounded, newest-first page is enough.
+const MEMBER_REASSIGNMENT_TASK_LIMIT = 200;
 type EditableMemberStatus = "pending" | "active" | "suspended";
 
 export function CompanyAccess() {
@@ -190,11 +192,14 @@ export function CompanyAccess() {
   );
 
   const assignedIssuesQuery = useQuery({
-    queryKey: ["access", "member-assigned-issues", selectedCompanyId ?? "", removingMember?.principalId ?? ""],
+    queryKey: ["access", "member-assigned-issues", selectedCompanyId ?? "", removingMember?.principalId ?? "", MEMBER_REASSIGNMENT_TASK_LIMIT],
     queryFn: () =>
       issuesApi.list(selectedCompanyId!, {
         assigneeUserId: removingMember!.principalId,
         status: reassignmentIssueStatuses,
+        limit: MEMBER_REASSIGNMENT_TASK_LIMIT,
+        sortField: "updated",
+        sortDir: "desc",
       }),
     enabled: !!selectedCompanyId && !!removingMember,
   });

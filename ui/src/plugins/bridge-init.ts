@@ -155,6 +155,9 @@ type PluginMarkdownEditorProps = {
   onSubmit?: () => void;
 };
 
+// Server maximum page; a filterless plugin still gets one bounded, ordered page.
+const PLUGIN_ISSUES_LIST_LIMIT = 1000;
+
 type PluginIssuesListFilters = {
   status?: string;
   projectId?: string;
@@ -299,7 +302,14 @@ function PluginSdkIssuesList({
   usePublishSharedQueryData(sharedLiveRuns, liveRuns, liveRunsUpdatedAt);
   const { data: issues, isLoading, error } = useQuery({
     queryKey: issuesQueryKey,
-    queryFn: () => issuesApi.list(companyId!, issueFilters),
+    queryFn: () => issuesApi.list(companyId!, {
+      ...issueFilters,
+      // Plugins scope their own list; a server-max bound plus recency order
+      // keeps a filterless plugin from falling back to an unbounded default.
+      limit: PLUGIN_ISSUES_LIST_LIMIT,
+      sortField: "updated",
+      sortDir: "desc",
+    }),
     enabled: !!companyId,
   });
   const liveIssueIds = useMemo(() => collectLiveIssueIds(liveRuns, issues), [issues, liveRuns]);

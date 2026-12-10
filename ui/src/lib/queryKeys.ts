@@ -335,6 +335,9 @@ export const queryKeys = {
     allRecoveryActions: (id: string) => ["issues", id, "recovery-actions"] as const,
     list: (companyId: string) => ["issues", companyId] as const,
     listIndex: (companyId: string) => ["issues", companyId, "list-index"] as const,
+    /** Bounded, most-recently-updated index page for activity name resolution. */
+    listIndexRecent: (companyId: string, limit: number) =>
+      ["issues", companyId, "list-index-recent", limit] as const,
     onboardingFirstTask: (companyId: string) =>
       ["issues", companyId, "onboarding-first-task"] as const,
     starPromptDone: (companyId: string) =>
