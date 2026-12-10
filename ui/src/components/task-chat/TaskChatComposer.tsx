@@ -36,6 +36,7 @@ import {
   type ComposerSendRequest,
 } from "@/lib/composer-draft";
 import { classifySendFailure, type SendOutcome } from "@/lib/pending-send";
+import { isWorkModePeriodShortcut } from "@/lib/work-mode-shortcut";
 import { describeError, errorStatus } from "@/api/errors";
 import { useAutoResend } from "@/hooks/useDurableSubmit";
 import { useDraftOwner } from "@/hooks/useDraftOwner";
@@ -1413,12 +1414,11 @@ export function TaskChatComposer({
         // Capture mode shortcuts on the wrapper so they work while the rich
         // editor is focused and win over Lexical/browser bindings. Match the
         if (disabled || queuedEdit) return;
-        const isPeriod = e.key === "." || (e.code === "Period" && [...e.key].length !== 1);
         const isShiftTab = e.key === "Tab" && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey;
         // Let Shift+Tab dedent list items when the caret is inside a list;
         // outside lists it continues to cycle the pending work mode.
         const isModeShortcut =
-          (isPeriod && (e.metaKey || e.ctrlKey)) ||
+          isWorkModePeriodShortcut(e) ||
           (isShiftTab && !isSelectionInsideList(e.target));
         if (isModeShortcut) {
           e.preventDefault();

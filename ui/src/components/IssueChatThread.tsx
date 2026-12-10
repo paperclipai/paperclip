@@ -1,4 +1,5 @@
 import { createUuid } from "@/lib/uuid";
+import { isWorkModePeriodShortcut } from "@/lib/work-mode-shortcut";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useCurrentAccountGuard } from "../hooks/useAccountBoundMutation";
 import { resolveIssueChatHumanAuthor } from "@/lib/issue-chat-human-author";
@@ -5458,13 +5459,7 @@ const IssueChatComposer = forwardRef<
   const pendingWorkModeMeta = workModeMetaFor(pendingWorkMode);
 
   function handleComposerKeyDown(evt: ReactKeyboardEvent<HTMLDivElement>) {
-    // Match the period via both `code` and `key`: iOS Safari with a hardware
-    // keyboard often leaves `code` empty for cmd-period, so relying on it alone
-    // lets the event fall through and triggers Safari's default cancel/dismiss
-    // (which closes the view). Catching `key === "."` keeps the shortcut working
-    // on iOS while preserving desktop behavior.
-    const isPeriod = evt.code === "Period" || evt.key === ".";
-    if (!(evt.metaKey || evt.ctrlKey) || !isPeriod) return;
+    if (!isWorkModePeriodShortcut(evt)) return;
     evt.preventDefault();
     setPendingWorkMode((current) => nextWorkMode(current));
   }
