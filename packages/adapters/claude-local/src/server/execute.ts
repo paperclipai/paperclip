@@ -100,6 +100,18 @@ import {
 import { prepareCompatibleClaudeCommand } from "./sandbox-cli-version.js";
 import { resolveClaudeDesiredSkillNames } from "./skills.js";
 import { isBedrockModelId } from "./models.js";
+import {
+  CLAUDE_OUTPUT_INACTIVITY_MONITOR_SIGTERM_GRACE_MS,
+  createClaudeOutputInactivityMonitor,
+  formatOutputInactivityMonitorErrorMessage,
+  resolveClaudeInactivityTimeout,
+} from "./output-inactivity-monitor.js";
+import {
+  CLAUDE_PROCESS_ACTIVITY_POLL_INTERVAL_MS,
+  createClaudeProcessActivityMonitor,
+  type ClaudeProcessActivityMonitorHandle,
+} from "./process-activity-monitor.js";
+import { resolveClaudeRunTimeoutSec, signalClaudeChild } from "./run-limits.js";
 import { prepareClaudePromptBundle } from "./prompt-cache.js";
 import { buildClaudeExecutionPermissionArgs, claudeSandboxPermissionEnv } from "./permissions.js";
 import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER, resolveClaudeModel, SANDBOX_INSTALL_COMMAND } from "../index.js";
@@ -927,6 +939,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         : `Claude exited with code ${proc.exitCode ?? -1}`;
     };
 
+    const runTimeoutSec = resolveClaudeRunTimeoutSec(timeoutSec);
     const runAttempt = async (resumeSessionId: string | null) => {
       await hydrateFreshSessionHandoff(ctx, { resumedSession: Boolean(resumeSessionId) });
       const renderedBootstrapPrompt =
@@ -1002,16 +1015,77 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           billingType, model: Object.keys(parseObject(parsed.resultJson?.modelUsage)).length > 1 ? "mixed" : parsed.model || model,
             usageByModel: claudeModelReceipts(parsed.resultJson?.modelUsage), complete: parsed.resultJson !== null };
       });
-      const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
+      const monitorResolution = resolveClaudeInactivityTimeout(config.outputInactivityTimeoutMs);
+      if (monitorResolution.mode === "disabled") {
+        await onLog("stdout", `[paperclip] Claude output inactivity monitor is DISABLED via adapterConfig.outputInactivityTimeoutMs=null; only the absolute ${runTimeoutSec}s ceiling applies.\n`);
+      } else if (monitorResolution.mode === "default" && "reason" in monitorResolution) {
+        await onLog("stdout", `[paperclip] Ignoring non-positive adapterConfig.outputInactivityTimeoutMs; falling back to default ${monitorResolution.timeoutMs}ms.\n`);
+      }
+      let monitorFired = false;
+      let monitorTerminationSignal: NodeJS.Signals | null = null;
+      let monitorElapsedMs = 0;
+      let monitorTimeoutMs = 0;
+      let killTarget: { pid: number | null; processGroupId: number | null } | null = null;
+      let sigkillTimer: ReturnType<typeof setTimeout> | null = null;
+      let monitorLogPromise: Promise<unknown> | null = null;
+      const processActivityMonitor: { current: ClaudeProcessActivityMonitorHandle | null } = { current: null };
+      const monitor =
+        monitorResolution.mode === "disabled"
+          ? null
+          : createClaudeOutputInactivityMonitor({
+              timeoutMs: monitorResolution.timeoutMs,
+              onFire: (state) => {
+                monitorFired = true;
+                monitorElapsedMs = (state.firedAt ?? Date.now()) - state.lastEventAt;
+                monitorTimeoutMs = monitorResolution.timeoutMs;
+                const message = formatOutputInactivityMonitorErrorMessage(monitorElapsedMs);
+                monitorLogPromise = Promise.resolve(onLog(
+                  "stderr",
+                  `[paperclip] adapter.invoke ${message}; timeoutMs=${monitorResolution.timeoutMs} ` +
+                    `elapsedSinceLastEventMs=${monitorElapsedMs} outputChunkCount=${state.outputChunkCount} ` +
+                    `outputBytes=${state.outputBytes} processActivityCount=${state.processActivityCount}; ` +
+                    `terminating claude child via SIGTERM (5s grace, then SIGKILL).\n`,
+                )).catch(() => {});
+                const target = killTarget;
+                if (!target || (target.pid == null && target.processGroupId == null)) return;
+                if (signalClaudeChild(target, "SIGTERM")) monitorTerminationSignal = "SIGTERM";
+                sigkillTimer = setTimeout(() => {
+                  sigkillTimer = null;
+                  if (signalClaudeChild(target, "SIGKILL")) monitorTerminationSignal = "SIGKILL";
+                }, CLAUDE_OUTPUT_INACTIVITY_MONITOR_SIGTERM_GRACE_MS);
+                (sigkillTimer as { unref?: () => void }).unref?.();
+              },
+            });
+      const wrappedOnSpawn = async (meta: { pid: number; processGroupId: number | null; startedAt: string }) => {
+        killTarget = { pid: meta.pid ?? null, processGroupId: meta.processGroupId };
+        if (monitor && monitorResolution.mode !== "disabled" && !executionTargetIsRemote) {
+          processActivityMonitor.current = createClaudeProcessActivityMonitor({
+            pid: meta.pid,
+            processGroupId: meta.processGroupId,
+            intervalMs: Math.min(
+              CLAUDE_PROCESS_ACTIVITY_POLL_INTERVAL_MS,
+              Math.max(1_000, Math.floor(monitorResolution.timeoutMs / 4)),
+            ),
+            onActivity: () => monitor.noteProcessActivity(),
+          });
+        }
+        if (onSpawn) await onSpawn(meta);
+      };
+      let proc: RunProcessResult;
+      try {
+      proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
         onProcessStopped: providerStop.beginInvocation(),
         cwd,
         env,
         stdin: prompt,
-        timeoutSec,
+        timeoutSec: runTimeoutSec,
         graceSec,
-        onSpawn,
+        onSpawn: wrappedOnSpawn,
         onRuntimeProgress: ctx.onRuntimeProgress,
-        onLog: accountingLog,
+        onLog: async (stream, chunk) => {
+          monitor?.noteOutputChunk(stream, chunk);
+          await accountingLog(stream, chunk);
+        },
         runLogTail: paperclipBridge?.runLogTail,
         settleRunDisposition: paperclipBridge?.settleRunDisposition,
         terminalResultCleanup: {
@@ -1020,11 +1094,23 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         },
         localProcessSandbox,
       });
+      } finally {
+        processActivityMonitor.current?.stop();
+        monitor?.stop();
+        if (sigkillTimer) {
+          clearTimeout(sigkillTimer);
+          sigkillTimer = null;
+        }
+        if (monitorLogPromise) await monitorLogPromise;
+      }
       await accountingLog.flush();
 
       const parsedStream = parseClaudeStreamJson(proc.stdout);
       const parsed = parsedStream.resultJson ?? parseJson(proc.stdout);
-      return { proc, parsedStream, parsed };
+      const idleMonitor = monitorFired
+        ? { fired: true as const, terminationSignal: monitorTerminationSignal, elapsedMsSinceLastEvent: monitorElapsedMs, timeoutMs: monitorTimeoutMs }
+        : { fired: false as const };
+      return { proc, parsedStream, parsed, idleMonitor };
     };
 
     const toAdapterResult = (
@@ -1032,10 +1118,42 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         proc: RunProcessResult;
         parsedStream: ReturnType<typeof parseClaudeStreamJson>;
         parsed: Record<string, unknown> | null;
+        idleMonitor?:
+          | { fired: false }
+          | { fired: true; terminationSignal: NodeJS.Signals | null; elapsedMsSinceLastEvent: number; timeoutMs: number };
       },
       opts: { fallbackSessionId: string | null; clearSessionOnMissingSession?: boolean },
     ): AdapterExecutionResult => {
       const { proc, parsedStream, parsed } = attempt;
+      if (attempt.idleMonitor?.fired) {
+        return {
+          exitCode: null,
+          signal: attempt.idleMonitor.terminationSignal ?? proc.signal,
+          timedOut: false,
+          usageComplete: parsedStream.resultJson !== null,
+          usage: parsedStream.usage ?? undefined,
+          usageBasis: "per_run",
+          provider: "anthropic",
+          biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+          model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
+          usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
+          billingType,
+          costUsd: parsedStream.costUsd,
+          errorMessage: formatOutputInactivityMonitorErrorMessage(attempt.idleMonitor.elapsedMsSinceLastEvent),
+          errorCode: "claude_output_inactivity_monitor",
+          resultJson: {
+            stdout: proc.stdout,
+            stderr: proc.stderr,
+            outputInactivityMonitor: {
+              kind: "output_inactivity",
+              timeoutMs: attempt.idleMonitor.timeoutMs,
+              elapsedMsSinceLastEvent: attempt.idleMonitor.elapsedMsSinceLastEvent,
+              terminationSignal: attempt.idleMonitor.terminationSignal,
+            },
+          },
+          clearSession: Boolean(opts.clearSessionOnMissingSession),
+        };
+      }
       const loginMeta = detectClaudeLoginRequired({
         parsed,
         stdout: proc.stdout,
@@ -1062,7 +1180,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
           billingType,
           costUsd: parsedStream.costUsd,
-          errorMessage: `Timed out after ${timeoutSec}s`,
+          errorMessage: `Timed out after ${runTimeoutSec}s`,
           errorCode: "timeout",
           errorMeta,
           clearSession: Boolean(opts.clearSessionOnMissingSession),
