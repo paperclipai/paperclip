@@ -20,6 +20,7 @@ import {
   heartbeatRuns,
   workspaceRestoreFailureCodesSql,
   issueComments,
+  issueThreadInteractions,
   issueDocuments,
   issues,
   issueWorkProducts,
@@ -589,6 +590,27 @@ export function activityService(db: Db) {
           wakeCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId'`,
           contextCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'commentId'`,
           contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+          confirmationInteractionId: sql<string | null>`case
+            when ${heartbeatRuns.companyId} = ${companyId}
+             and ${heartbeatRuns.issueId} = ${issueId}
+             and ${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}
+             and ${heartbeatRuns.contextSnapshot} ->> 'source' = 'issue.interaction.accept'
+             and ${heartbeatRuns.contextSnapshot} ->> 'interactionKind' = 'request_confirmation'
+             and ${heartbeatRuns.contextSnapshot} ->> 'interactionStatus' = 'accepted'
+             and exists (select 1 from ${issueThreadInteractions} ci
+               where ci.company_id = ${companyId} and ci.issue_id = ${issueId}
+                 and ci.id::text = ${heartbeatRuns.contextSnapshot} ->> 'interactionId'
+                 and ci.kind = 'request_confirmation' and ci.status = 'accepted'
+                 and ci.continuation_policy = 'wake_assignee')
+             and (${heartbeatRuns.contextSnapshot} ->> 'interactionId') not in (select other.context_snapshot ->> 'interactionId' from ${heartbeatRuns} other
+               where other.company_id = ${companyId} and other.issue_id = ${issueId}
+                 and other.context_snapshot ->> 'issueId' = ${issueId}
+                 and other.context_snapshot ->> 'source' = 'issue.interaction.accept'
+                 and other.context_snapshot ->> 'interactionKind' = 'request_confirmation'
+                 and other.context_snapshot ->> 'interactionStatus' = 'accepted'
+                 and other.context_snapshot ->> 'interactionId' is not null
+               group by other.context_snapshot ->> 'interactionId' having count(*) > 1)
+            then ${heartbeatRuns.contextSnapshot} ->> 'interactionId' else null end`,
           // A person's Task Retry links its saved request here instead of retryOfRunId.
           taskRetryRequestId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'taskRetryRequestId'`,
         })

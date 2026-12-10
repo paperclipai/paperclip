@@ -14,6 +14,7 @@ import { queryKeys } from "@/lib/queryKeys";
 
 export interface RecentIssueRunWindow {
   runs: RunForIssue[];
+  recentRuns?: RunForIssue[];
   hasEarlierRuns: boolean;
   earlierRun?: Pick<RunForIssue, "runId" | "status" | "resultJson"> | null;
 }
@@ -88,9 +89,10 @@ export async function fetchRecentIssueRunWindow(
   const key = recentIssueRunWindowQueryKey(issueRef);
   // A restored (saved) window is replaced by the first read, never merged.
   const previousWindow = isRestoredSavedRead(queryClient, key) ? undefined : queryClient.getQueryData<RecentIssueRunWindow>(key);
-  let recent = previousWindow
+  const recentAnswer = previousWindow
     ? await activityApi.recentRunsForIssue(issueRef)
     : await readFromIssueChatBootstrap(queryClient, key, issueRef, (item) => item.recentRuns, () => activityApi.recentRunsForIssue(issueRef));
+  let recent = recentAnswer;
   let previous = previousWindow?.runs ?? [];
   let reconciledFullHistory = false;
   if (previous.some((run) =>
@@ -105,7 +107,7 @@ export async function fetchRecentIssueRunWindow(
     const existingRunIds = new Set(recent.map((run) => run.runId));
     previous = previous.filter((run) => existingRunIds.has(run.runId));
   }
-  return buildRecentIssueRunWindow(recent, previous, reconciledFullHistory ? false : previousWindow?.hasEarlierRuns === true, reconciledFullHistory ? null : previousWindow?.earlierRun);
+  return buildRecentIssueRunWindow(recent, previous, reconciledFullHistory ? false : previousWindow?.hasEarlierRuns === true, reconciledFullHistory ? null : previousWindow?.earlierRun, recentAnswer);
 }
 
 /**
@@ -117,6 +119,7 @@ export function buildRecentIssueRunWindow(
   previous: RunForIssue[] = [],
   previouslyHadEarlierRuns = false,
   previousEarlierRun?: RecentIssueRunWindow["earlierRun"],
+  recentAnswer: RunForIssue[] | null = recent,
 ): RecentIssueRunWindow {
   // The second row refreshes a just-finished predecessor. Start with only
   // the latest run, then keep every run observed while this task is open.
@@ -125,6 +128,7 @@ export function buildRecentIssueRunWindow(
   const retained = recent.length >= 2 && previouslyHadEarlierRuns;
   const window: RecentIssueRunWindow = {
     runs: [...new Map([...previous, ...recent].filter((run) => visible.has(run.runId)).map((run) => [run.runId, run])).values()],
+    ...(recentAnswer && recentAnswer.length <= 2 ? { recentRuns: recentAnswer } : {}),
     // A first run is already visible. The disclosure needs evidence of an
     // omitted run, and must retain that evidence as later turns arrive.
     hasEarlierRuns: !!omitted || retained,
