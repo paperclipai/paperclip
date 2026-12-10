@@ -162,7 +162,8 @@ open task of the same routine, visible during admission. Admission normally star
 so this startup feedback lasts at most 30 seconds: a turn still queued after that
 with no named hold says `Waiting to start`, without spinner or shimmer.
 A queued turn's hold is named once, in the turn header; the turn body adds no
-second line for it.
+second line for it. This also applies to `Taking longer than usual…` while
+the submitted message is still waiting for a run.
 Once the run is claimed and until its agent's turn starts, the
 current-activity slot names the run's startup stage. The claim continues
 `Getting ready` without a change, then the stage moves on to `Waking up`,
