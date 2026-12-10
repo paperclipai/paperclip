@@ -47,7 +47,7 @@ export function issueRunPresenceService(
 ) {
   const { heartbeat } = deps;
 
-  async function liveRuns(issue: IssueRunPresenceIssue, timing?: IssueLiveRunsReadTiming) {
+  async function liveRunsWithProjections(issue: IssueRunPresenceIssue, timing?: IssueLiveRunsReadTiming) {
     const time = <T>(phase: Parameters<IssueLiveRunsReadTiming["time"]>[0], work: () => Promise<T>) =>
       timing ? timing.time(phase, work) : work();
 
@@ -92,7 +92,17 @@ export function issueRunPresenceService(
       )
       .orderBy(desc(heartbeatRuns.createdAt)));
 
-    if (rawRows.length === 0) return [];
+    if (rawRows.length === 0) {
+      return {
+        runs: [] as Array<ReturnType<typeof heartbeat.decorateActiveRunStatus> & {
+          agentAppearance: ReturnType<typeof resolveAgentAppearance>;
+          avatarUrl: string;
+          execution: Awaited<ReturnType<typeof executionProjectionsForRuns>> extends Map<string, infer V> ? V | null : never;
+          outputSilence: Awaited<ReturnType<typeof heartbeat.buildRunOutputSilence>>;
+        }>,
+        projections: new Map<string, Awaited<ReturnType<typeof executionProjectionsForRuns>> extends Map<string, infer V> ? V : never>(),
+      };
+    }
 
     const rows = rawRows.map((row) => {
       const publicFields = stripLiveRunProjectionInternals(row);
@@ -118,13 +128,23 @@ export function issueRunPresenceService(
         ? heartbeat.buildRunOutputSilences(silenceInputs)
         : Promise.all(silenceInputs.map((run) => heartbeat.buildRunOutputSilence(run)))),
     ]);
-    return rows.map((run, index) => ({
-      ...heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id }),
-      agentAppearance: resolveAgentAppearance(run.agentAppearance, run.agentId),
-      avatarUrl: agentAvatarUrl(resolveAgentAppearance(run.agentAppearance, run.agentId), 512),
-      execution: projections.get(run.id) ?? null,
-      outputSilence: silences[index]!,
-    }));
+    return {
+      runs: rows.map((run, index) => {
+        const appearance = resolveAgentAppearance(run.agentAppearance, run.agentId);
+        return {
+          ...heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id }),
+          agentAppearance: appearance,
+          avatarUrl: agentAvatarUrl(appearance, 512),
+          execution: projections.get(run.id) ?? null,
+          outputSilence: silences[index]!,
+        };
+      }),
+      projections,
+    };
+  }
+
+  async function liveRuns(issue: IssueRunPresenceIssue, timing?: IssueLiveRunsReadTiming) {
+    return (await liveRunsWithProjections(issue, timing)).runs;
   }
 
   async function activeRun(issue: IssueRunPresenceIssue) {
@@ -148,25 +168,77 @@ export function issueRunPresenceService(
     }
     if (!run) return null;
 
-    const agent = await deps.getAgentById(run.agentId);
-    if (!agent) return null;
-
-    const decoratedRun = heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id });
-    const [execution, outputSilence] = await Promise.all([
+    // Fetch only the agent identity fields needed for the active-run badge,
+    // avoiding `agentsSvc.getById`'s monthly `cost_events` spend aggregation.
+    const [agent, execution, outputSilence] = await Promise.all([
+      db
+        .select({
+          id: agentsTable.id,
+          name: agentsTable.name,
+          appearance: agentsTable.appearance,
+          adapterType: agentsTable.adapterType,
+        })
+        .from(agentsTable)
+        .where(eq(agentsTable.id, run.agentId))
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
       executionProjectionForRun(db, issue.companyId, run.id),
       heartbeat.buildRunOutputSilence({ ...run, companyId: issue.companyId }),
     ]);
+    if (!agent) return null;
+
+    const appearance = resolveAgentAppearance(agent.appearance, agent.id);
+    const decoratedRun = heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id });
     return {
       ...decoratedRun,
       execution,
       agentId: agent.id,
       agentName: agent.name,
-      agentAppearance: agent.appearance,
-      avatarUrl: agent.avatarUrl,
+      agentAppearance: appearance,
+      avatarUrl: agentAvatarUrl(appearance, 512),
       adapterType: agent.adapterType,
       outputSilence,
     };
   }
 
-  return { liveRuns, activeRun };
+  /**
+   * Read both liveRuns and activeRun for one issue in a single pass, reusing
+   * the live-run query, execution projection, agent identity, and output
+   * silence when the active run is already among the issue's live runs.
+   */
+  async function presenceForIssue(issue: IssueRunPresenceIssue) {
+    const { runs, projections } = await liveRunsWithProjections(issue);
+    const fromLive = (matched: (typeof runs)[number]) => ({
+      ...matched,
+      issueId: issue.id,
+    });
+    if (issue.executionRunId) {
+      const matched = runs.find((run) => run.id === issue.executionRunId);
+      if (matched) {
+        return { liveRuns: runs, activeRun: fromLive(matched), executionProjections: projections };
+      }
+    }
+    if (!issue.executionRunId && issue.assigneeAgentId && issue.status === "in_progress") {
+      const runningForAssignee = runs.find(
+        (run) => run.agentId === issue.assigneeAgentId && run.status === "running",
+      );
+      if (runningForAssignee) {
+        return { liveRuns: runs, activeRun: fromLive(runningForAssignee), executionProjections: projections };
+      }
+    }
+    // `liveRuns` already read every queued/running run in this company with
+    // `heartbeat_runs.issue_id = issue.id`. Only fall back when the issue has
+    // an executionRunId or is in_progress with an assignee (legacy runs where
+    // `issue_id` may differ or be unset).
+    if (!issue.executionRunId && !(issue.assigneeAgentId && issue.status === "in_progress")) {
+      return { liveRuns: runs, activeRun: null, executionProjections: projections };
+    }
+    return {
+      liveRuns: runs,
+      activeRun: await activeRun(issue),
+      executionProjections: projections,
+    };
+  }
+
+  return { liveRuns, activeRun, presenceForIssue };
 }

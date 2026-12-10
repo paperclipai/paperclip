@@ -6870,26 +6870,59 @@ export function issueService(db: Db) {
 
   const { claimTokenHash: _claimTokenHashColumn, ...publicIssueColumns } = getTableColumns(issues);
 
+  async function resolveSingleIssueExternalConversationState(row: {
+    id: string;
+    companyId: string;
+    assigneeAgentId: string | null;
+  }): Promise<"active" | "waiting" | null> {
+    if (!row.assigneeAgentId) return null;
+    // Fast index probe: `externalConversationStateSql()` carries 12 correlated
+    // subqueries (~10ms PostgreSQL planning time). Skip it unless this issue
+    // actually has an active/waiting external chat conversation.
+    const hasConversation = await db
+      .select({ id: chatConversations.id })
+      .from(chatConversations)
+      .where(and(
+        eq(chatConversations.companyId, row.companyId),
+        eq(chatConversations.issueId, row.id),
+        inArray(chatConversations.state, ["active", "waiting"]),
+      ))
+      .limit(1);
+    if (hasConversation.length === 0) return null;
+    const [stateRow] = await db
+      .select({ externalConversationState: externalConversationStateSql() })
+      .from(issues)
+      .where(eq(issues.id, row.id))
+      .limit(1);
+    return stateRow?.externalConversationState ?? null;
+  }
+
+  async function enrichSingleIssueRow<T extends { id: string; companyId: string; assigneeAgentId: string | null }>(row: T) {
+    const [[enriched], externalConversationState] = await Promise.all([
+      withIssueLabels(db, [row]),
+      resolveSingleIssueExternalConversationState(row),
+    ]);
+    return { ...enriched, externalConversationState };
+  }
+
   async function getIssueByUuid(id: string) {
     const row = await retryIdempotentDatabaseOperation(() => db
-      .select({ ...publicIssueColumns, claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
+      .select({ ...publicIssueColumns, claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql() })
       .from(issues)
       .where(eq(issues.id, id))
       .then((rows) => rows[0] ?? null));
     if (!row) return null;
-    const [enriched] = await withIssueLabels(db, [row]);
-    return enriched;
+    return enrichSingleIssueRow(row);
   }
 
   async function getIssueByIdentifier(identifier: string) {
     const row = await retryIdempotentDatabaseOperation(() => db
-      .select({ ...publicIssueColumns, claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
+      .select({ ...publicIssueColumns, claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql() })
       .from(issues)
       .where(eq(issues.identifier, identifier.toUpperCase()))
       .then((rows) => rows[0] ?? null));
     if (!row) return null;
-    const [enriched] = await withIssueLabels(db, [row]);
-    return enriched;
+    return enrichSingleIssueRow(row);
   }
 
   async function projectHistoricalRunComments<
@@ -13578,8 +13611,10 @@ export function issueService(db: Db) {
         );
 
       const comments = limit ? await query.limit(limit) : await query;
-      const { censorUsernameInLogs } = await instanceSettings.getGeneral();
-      const projectedComments = await projectHistoricalRunComments(comments);
+      const [{ censorUsernameInLogs }, projectedComments] = await Promise.all([
+        instanceSettings.getGeneral(),
+        projectHistoricalRunComments(comments),
+      ]);
       const attributedComments =
         await enrichCommentsWithDerivedAgentAttribution(projectedComments);
       const enrichedComments =
@@ -13587,6 +13622,97 @@ export function issueService(db: Db) {
       return enrichedComments.map((comment) =>
         redactIssueComment(comment, censorUsernameInLogs),
       );
+    },
+
+    /**
+     * Fetch the bounded recent-comment window for `/recent-comments` and
+     * `/chat-bootstrap`, running comment enrichment and redaction once on the
+     * deduplicated set instead of repeating them for each slice.
+     */
+    listRecentCommentWindow: async (issue: {
+      id: string;
+      companyId: string;
+      description?: string | null;
+      conversationAgentId?: string | null;
+    }) => {
+      const enrichOnce = async (rows: Array<typeof issueComments.$inferSelect>) => {
+        if (rows.length === 0) return [];
+        const [{ censorUsernameInLogs }, projectedComments] = await Promise.all([
+          instanceSettings.getGeneral(),
+          projectHistoricalRunComments(rows),
+        ]);
+        const attributedComments =
+          await enrichCommentsWithDerivedAgentAttribution(projectedComments);
+        const enrichedComments =
+          await enrichCommentsWithFastResponseSource(attributedComments);
+        return enrichedComments.map((comment) =>
+          redactIssueComment(comment, censorUsernameInLogs),
+        );
+      };
+
+      const baseCondition = and(
+        eq(issueComments.issueId, issue.id),
+        eq(issueComments.companyId, issue.companyId),
+      );
+      if (issue.conversationAgentId) {
+        const recent = await db
+          .select()
+          .from(issueComments)
+          .where(baseCondition)
+          .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
+          .limit(21);
+        const comments = await enrichOnce(recent.slice(0, 20));
+        return {
+          conversation: true as const,
+          comments,
+          latestCommentId: comments[0]?.id ?? null,
+          oldestCommentId: comments.at(-1)?.id ?? null,
+          hasMore: recent.length > 20,
+        };
+      }
+
+      const humanCondition = and(
+        baseCondition,
+        or(
+          eq(issueComments.authorType, "user"),
+          and(isNull(issueComments.authorType), isNotNull(issueComments.authorUserId)),
+        )!,
+      );
+      const [recent, human, firstInstruction] = await Promise.all([
+        db
+          .select()
+          .from(issueComments)
+          .where(baseCondition)
+          .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
+          .limit(7),
+        db
+          .select()
+          .from(issueComments)
+          .where(humanCondition)
+          .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
+          .limit(1),
+        issue.description?.trim()
+          ? Promise.resolve([] as Array<typeof issueComments.$inferSelect>)
+          : db
+              .select()
+              .from(issueComments)
+              .where(humanCondition)
+              .orderBy(asc(issueComments.createdAt), asc(issueComments.id))
+              .limit(1),
+      ]);
+      const dedupedRaw = [
+        ...new Map(
+          [...firstInstruction, ...human, ...recent.slice(0, 4)].map((comment) => [comment.id, comment]),
+        ).values(),
+      ];
+      const comments = await enrichOnce(dedupedRaw);
+      const included = new Set(comments.map((comment) => comment.id));
+      return {
+        conversation: false as const,
+        comments,
+        latestCommentId: recent[0]?.id ?? null,
+        hasMore: recent.slice(4).some((comment) => !included.has(comment.id)),
+      };
     },
 
     getCommentCursor: async (issueId: string) => {

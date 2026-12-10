@@ -290,7 +290,8 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
       }
       process.stdout.write(`${JSON.stringify([...counts].sort((a, b) => b[1] - a[1]), null, 1)}\n`);
     }
-    expect(statements.length / 10).toBeLessThan(60);
+    expect(statements.length / 10).toBeLessThan(35);
+    expect(statements.some((statement) => /\bcost_events\b/i.test(statement))).toBe(false);
     expect(statements.some((statement) => /^\s*(insert|update|delete)\b/i.test(statement))).toBe(false);
 
     expect(await ctx.db.select({ id: activityLog.id }).from(activityLog).where(eq(activityLog.companyId, f.companyId))).toHaveLength(activityBefore.length);
@@ -321,5 +322,34 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
       const [row] = await ctx.db.select({ livenessState: heartbeatRuns.livenessState }).from(heartbeatRuns).where(eq(heartbeatRuns.id, finishedRunId));
       return row!.livenessState;
     }, { timeout: 5_000 }).not.toBeNull();
+  });
+
+  it("resolves identifier-based GET /issues/:identifier once without re-reading issues", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "IdentifierMemo");
+    const task = await seedTask(f.companyId, { userId: f.userId });
+    const server = app(f.actor);
+
+    const byUuid = await request(server).get(`/api/issues/${task.issueId}`).expect(200);
+
+    const statements: string[] = [];
+    const client = ctx.db.$client as unknown as { options: { debug?: unknown } };
+    const previousDebug = client.options.debug;
+    client.options.debug = (_connection: number, query: string) => { statements.push(query); };
+    let byIdentifier;
+    try {
+      byIdentifier = await request(server).get(`/api/issues/${task.identifier}`).expect(200);
+    } finally {
+      client.options.debug = previousDebug;
+    }
+
+    expect(byIdentifier.body).toEqual(byUuid.body);
+    // `router.param("id")` seeds the per-request issue memo under the resolved
+    // UUID, so the route handler does not query `issues` by id a second time.
+    const primaryIssueLookups = statements.filter((statement) =>
+      /^select\s+"id",\s+"company_id",\s+"conversation_agent_id"/i.test(statement.trim()) &&
+      /from\s+"issues"\s+where\s+"issues"\."(id|identifier)"\s*=/i.test(statement),
+    );
+    expect(primaryIssueLookups).toHaveLength(1);
+    expect(primaryIssueLookups[0]).toMatch(/"issues"\."identifier"\s*=/i);
   });
 });
