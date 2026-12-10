@@ -3958,6 +3958,7 @@ function OnboardingWizardInner({
                             onSubmit={() => handleConnectStepPrimary()}
                             availableAdapterTypes={offeredSourceTypes}
                             onSwitchProvider={(targetAdapterType) => {
+                              setSourceTab(ADVANCED_ONBOARDING_ADAPTER_TYPES.has(targetAdapterType) ? "advanced" : "recommended");
                               setAdapterType(targetAdapterType);
                               setRunner("auto");
                               setModel("");
