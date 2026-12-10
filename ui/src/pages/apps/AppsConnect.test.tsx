@@ -85,7 +85,10 @@ vi.mock("@/api/health", () => ({
 vi.mock("@/api/tools", () => ({
   toolsApi: {
     listGallery: vi.fn().mockResolvedValue({ apps: [] }),
+    listApplications: vi.fn().mockResolvedValue({ applications: [] }),
     listConnections: vi.fn().mockResolvedValue({ connections: [] }),
+    connectApp: vi.fn(),
+    startOAuth: vi.fn(),
     getCloudConnectorEnrollment: vi.fn().mockResolvedValue({
       configured: true,
       status: "active",
@@ -166,14 +169,8 @@ describe("AppsConnect Antigravity routing and branding", () => {
     expect(host.textContent).not.toContain("Connect Google");
   });
 
-  it("defaults Buffer setup to managed Cloud OAuth when buffer.mcp is advertised and omits the agent instructions editor", async () => {
-    const buffer = {
-      ...getConnectableAppDefinition("buffer")!,
-      ownershipAvailability: {
-        ...DEFAULT_OWNERSHIP_AVAILABILITY,
-        platform_shared: true,
-      },
-    };
+  it("defaults Buffer setup directly to Use a Buffer API key, omits agent instructions, and allows switching to local DCR OAuth", async () => {
+    const buffer = getConnectableAppDefinition("buffer")!;
     vi.mocked(toolsApi.listGallery).mockResolvedValue({
       apps: [buffer],
       capabilities: {
@@ -186,56 +183,15 @@ describe("AppsConnect Antigravity routing and branding", () => {
 
     await vi.waitFor(() => {
       expect(host.textContent).toContain("Connect Buffer");
-      expect(host.textContent).toContain("Continue to sign in");
-    });
-    expect(host.querySelector('input[type="password"][aria-label="Your Buffer key"]')).toBeNull();
-    expect(host.querySelector('section[aria-label="Agent instructions"]')).toBeNull();
-    expect(host.textContent).not.toContain("Tell agents to use Buffer");
-  });
-
-  it("offers Use a Buffer API key when managed buffer.mcp is unavailable and omits the agent instructions editor", async () => {
-    const baseBuffer = getConnectableAppDefinition("buffer")!;
-    const bufferWithoutManaged = {
-      ...baseBuffer,
-      methods: baseBuffer.methods.filter((method) => method.key !== "managed"),
-      ownershipAvailability: {
-        ...DEFAULT_OWNERSHIP_AVAILABILITY,
-        platform_shared: false,
-      },
-    };
-    vi.mocked(toolsApi.listGallery).mockResolvedValue({
-      apps: [bufferWithoutManaged],
-      capabilities: {
-        canCreateOrganizationGrant: true,
-        canSetCompanyInstall: true,
-      },
-    } as never);
-    mocks.searchParams = new URLSearchParams({ source: "buffer" });
-    renderAppsConnect();
-
-    let apiKeyButton: HTMLButtonElement | undefined;
-    await vi.waitFor(() => {
-      expect(host.textContent).toContain("Buffer sign-in is unavailable");
-      apiKeyButton = Array.from(host.querySelectorAll("button")).find(
-        (button) => button.textContent?.trim() === "Use a Buffer API key",
-      );
-      expect(apiKeyButton).toBeDefined();
-    });
-
-    flushSync(() => {
-      apiKeyButton!.click();
-    });
-
-    await vi.waitFor(() => {
       expect(host.querySelector('input[type="password"][aria-label="Your Buffer key"]')).not.toBeNull();
     });
+    expect(host.textContent).not.toContain("Buffer sign-in is unavailable");
+    expect(host.textContent).not.toContain("Connect with Paperclip");
     expect(host.querySelector('a[href="https://publish.buffer.com/settings/api"]')).not.toBeNull();
     expect(host.textContent).not.toContain("Continue to sign in");
     expect(host.querySelector('section[aria-label="Agent instructions"]')).toBeNull();
     expect(host.textContent).not.toContain("Tell agents to use Buffer");
 
-    // Switching from the API-key fallback to local DCR OAuth must not bounce
-    // back to the Paperclip Cloud unavailable screen.
     const changeButton = Array.from(host.querySelectorAll("button")).find(
       (button) => button.textContent?.trim() === "Change",
     );
@@ -258,18 +214,86 @@ describe("AppsConnect Antigravity routing and branding", () => {
     expect(host.querySelector('input[type="password"][aria-label="Your Buffer key"]')).toBeNull();
   });
 
-  it("reaches Buffer local DCR OAuth directly via ?method=mcp-oauth when managed buffer.mcp is withheld", async () => {
-    const baseBuffer = getConnectableAppDefinition("buffer")!;
-    const bufferWithoutManaged = {
-      ...baseBuffer,
-      methods: baseBuffer.methods.filter((method) => method.key !== "managed"),
-      ownershipAvailability: {
-        ...DEFAULT_OWNERSHIP_AVAILABILITY,
-        platform_shared: false,
-      },
-    };
+  it("does not reuse a stale managed OAuth draft when connecting Buffer via local DCR OAuth", async () => {
+    const buffer = getConnectableAppDefinition("buffer")!;
     vi.mocked(toolsApi.listGallery).mockResolvedValue({
-      apps: [bufferWithoutManaged],
+      apps: [buffer],
+      capabilities: {
+        canCreateOrganizationGrant: true,
+        canSetCompanyInstall: true,
+      },
+    } as never);
+    vi.mocked(toolsApi.listApplications).mockResolvedValue({
+      applications: [
+        {
+          id: "app-buffer-stale",
+          companyId: "company-1",
+          applicationKey: "app-gallery:buffer:stale",
+          status: "draft",
+          metadata: { sourceTemplateKey: "buffer" },
+        },
+      ],
+    } as never);
+    vi.mocked(toolsApi.listConnections).mockResolvedValue({
+      connections: [
+        {
+          id: "conn-buffer-stale-managed",
+          companyId: "company-1",
+          applicationId: "app-buffer-stale",
+          name: "Buffer for the organization",
+          status: "draft",
+          authKind: "oauth",
+          ownership: "platform_shared",
+          credentialPolicy: "shared",
+          config: {
+            sourceTemplateKey: "buffer",
+            connectionMethodKey: "managed",
+            oauth: { strategy: "paperclip_cloud_connector", connectorProfile: "buffer.mcp" },
+          },
+          transportConfig: {
+            sourceTemplateKey: "buffer",
+            connectionMethodKey: "managed",
+            oauth: { strategy: "paperclip_cloud_connector", connectorProfile: "buffer.mcp" },
+          },
+        },
+      ],
+    } as never);
+    vi.mocked(toolsApi.connectApp).mockResolvedValue({
+      connectionId: "conn-buffer-dcr-new",
+      connection: { id: "conn-buffer-dcr-new", status: "draft" },
+      auth: { kind: "oauth", startUrl: "https://auth.buffer.com/auth?state=new" },
+    } as never);
+    mocks.searchParams = new URLSearchParams({ source: "buffer", method: "mcp-oauth" });
+    renderAppsConnect();
+
+    let continueButton: HTMLButtonElement | undefined;
+    await vi.waitFor(() => {
+      continueButton = Array.from(host.querySelectorAll("button")).find(
+        (button) => button.textContent?.trim() === "Continue to sign in",
+      );
+      expect(continueButton).toBeDefined();
+    });
+
+    flushSync(() => {
+      continueButton!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(toolsApi.connectApp).toHaveBeenCalledWith(
+        "company-1",
+        expect.objectContaining({
+          galleryKey: "buffer",
+          connectionMethodKey: "mcp-oauth",
+        }),
+      );
+    });
+    expect(toolsApi.startOAuth).not.toHaveBeenCalledWith("conn-buffer-stale-managed", expect.anything());
+  });
+
+  it("reaches Buffer local DCR OAuth directly via ?method=mcp-oauth", async () => {
+    const buffer = getConnectableAppDefinition("buffer")!;
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: [buffer],
       capabilities: {
         canCreateOrganizationGrant: true,
         canSetCompanyInstall: true,
