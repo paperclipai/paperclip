@@ -400,19 +400,7 @@ export const issuesApi = {
       options,
     );
   },
-  /**
-   * The true count of a user's open assigned tasks — not capped by a list
-   * page size, and matching the server's own "open" definition exactly
-   * (same condition `archiveMember` reassigns against). For dialogs (e.g.
-   * member removal) that must not understate how many tasks an action
-   * affects. See RAM-3348.
-   */
-  assignedOpenCount: (companyId: string, filters: { assigneeUserId: string }) => {
-    const params = new URLSearchParams({ assigneeUserId: filters.assigneeUserId });
-    return api.get<{ count: number }>(
-      `/companies/${companyId}/issues/assigned-open-count?${params.toString()}`,
-    );
-  },
+
   listLabels: (companyId: string) =>
     api.get<IssueLabel[]>(`/companies/${companyId}/labels`),
   createLabel: (companyId: string, data: { name: string; color: string }) =>

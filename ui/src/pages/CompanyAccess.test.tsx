@@ -40,6 +40,8 @@ vi.mock("@/api/access", () => ({
     listInvites: (companyId: string, options: unknown) => listInvitesMock(companyId, options),
     createCompanyInvite: vi.fn(),
     revokeInvite: vi.fn(),
+    memberAssignedOpenCount: (companyId: string, memberId: string) =>
+      assignedOpenCountMock(companyId, memberId),
   },
 }));
 
@@ -52,7 +54,6 @@ vi.mock("@/api/agents", () => ({
 vi.mock("@/api/issues", () => ({
   issuesApi: {
     list: (companyId: string, filters: unknown) => listIssuesMock(companyId, filters),
-    assignedOpenCount: (companyId: string, filters: unknown) => assignedOpenCountMock(companyId, filters),
   },
 }));
 

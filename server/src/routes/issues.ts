@@ -9648,30 +9648,6 @@ export function issueRoutes(
     res.json(activity);
   });
 
-  // RAM-3348: the true count behind a member-removal dialog's reassignment
-  // preview, which must not understate how many tasks the action affects.
-  // Uses `access.countOpenAssignedIssues`, the exact same condition
-  // `archiveMember` reassigns against, rather than the generic issue-list
-  // service (whose broader filter stack could silently exclude rows
-  // `archiveMember` still reassigns and understate the count the other way).
-  router.get("/companies/:companyId/issues/assigned-open-count", async (req, res) => {
-    const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    if (isTaskBridgeKeyActor(req)) {
-      res.status(403).json({
-        error: "Task bridge keys cannot use company-wide issue count APIs",
-      });
-      return;
-    }
-    const assigneeUserId = req.query.assigneeUserId as string | undefined;
-    if (!assigneeUserId) {
-      res.status(400).json({ error: "assigneeUserId is required" });
-      return;
-    }
-    const count = await access.countOpenAssignedIssues(companyId, assigneeUserId);
-    res.json({ count });
-  });
-
   router.get("/companies/:companyId/issues/count", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);

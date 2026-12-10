@@ -4610,6 +4610,26 @@ export function accessRoutes(
     });
   });
 
+  // RAM-3348: the true count behind a member-removal dialog's reassignment
+  // preview, which must not understate how many tasks the archive affects.
+  // Gated exactly like the archive itself — the same `users:manage_permissions`
+  // permission and the same per-member archive check — so a count of another
+  // person's open tasks can never be read by someone who could not also
+  // archive them. Scoped to a membership id rather than a raw user id so a
+  // caller cannot name an arbitrary principal. Uses
+  // `access.countOpenAssignedIssues`, the exact condition `archiveMember`
+  // reassigns against, so the preview and the action cannot drift.
+  router.get("/companies/:companyId/members/:memberId/assigned-open-count", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    const memberId = req.params.memberId as string;
+    await assertCompanyPermission(req, companyId, "users:manage_permissions");
+    const member = await access.getMemberById(companyId, memberId);
+    if (!member) throw notFound("Member not found");
+    await assertCanManageCompanyMember(req, access, companyId, member, "archive");
+    const count = await access.countOpenAssignedIssues(companyId, member.principalId);
+    res.json({ count });
+  });
+
   router.get("/companies/:companyId/user-directory", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);

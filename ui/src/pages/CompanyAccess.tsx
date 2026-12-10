@@ -206,12 +206,11 @@ export function CompanyAccess() {
   // RAM-3348: the preview page above is capped at MEMBER_REASSIGNMENT_TASK_LIMIT
   // and `archiveMember` reassigns every open assigned task, not just the
   // preview page — the dialog must show the true total, not the page size.
+  // The count is member-scoped and gated like archiving itself, so it is only
+  // readable by whoever could actually remove this member.
   const assignedIssuesCountQuery = useQuery({
-    queryKey: queryKeys.issues.assignedOpenCount(selectedCompanyId ?? "", removingMember?.principalId ?? ""),
-    queryFn: () =>
-      issuesApi.assignedOpenCount(selectedCompanyId!, {
-        assigneeUserId: removingMember!.principalId,
-      }),
+    queryKey: queryKeys.access.memberAssignedOpenCount(selectedCompanyId ?? "", removingMember?.id ?? ""),
+    queryFn: () => accessApi.memberAssignedOpenCount(selectedCompanyId!, removingMember!.id),
     enabled: !!selectedCompanyId && !!removingMember,
   });
   const totalAssignedIssueCount = assignedIssuesCountQuery.data?.count ?? assignedIssuesQuery.data?.length ?? 0;

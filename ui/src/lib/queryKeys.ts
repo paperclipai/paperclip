@@ -416,8 +416,6 @@ export const queryKeys = {
     /** 14-day issue-creation activity for the dashboard/agent charts (RAM-3348). */
     creationActivity: (companyId: string, participantAgentId?: string) =>
       ["issues", companyId, "creation-activity", participantAgentId ?? "__company__"] as const,
-    assignedOpenCount: (companyId: string, assigneeUserId: string) =>
-      ["issues", companyId, "assigned-open-count", assigneeUserId] as const,
     listByExecutionWorkspace: (
       companyId: string,
       executionWorkspaceId: string,
@@ -693,6 +691,9 @@ export const queryKeys = {
       ["access", "join-requests", companyId, status] as const,
     companyMembers: (companyId: string) =>
       ["access", "company-members", companyId] as const,
+    /** A member's true open assigned-task count for the removal dialog (RAM-3348). */
+    memberAssignedOpenCount: (companyId: string, memberId: string) =>
+      ["access", "member-assigned-open-count", companyId, memberId] as const,
     companyUserDirectory: (companyId: string) =>
       ["access", "company-user-directory", companyId] as const,
     adminUsers: (query: string) => ["access", "admin-users", query] as const,
