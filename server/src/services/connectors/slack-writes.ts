@@ -41,11 +41,7 @@ const richText = (text: unknown) => [
   },
 ];
 export function slackListCellValue(args: SlackObject) {
-  const hasText = typeof args.text === "string";
-  const hasCheckbox = typeof args.checkbox === "boolean";
-  if (hasText === hasCheckbox)
-    throw unprocessable("Supply exactly one of text or checkbox");
-  return hasCheckbox
+  return typeof args.checkbox === "boolean"
     ? { checkbox: args.checkbox }
     : { rich_text: richText(args.text) };
 }

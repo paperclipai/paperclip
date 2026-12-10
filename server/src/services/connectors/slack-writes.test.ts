@@ -37,13 +37,14 @@ describe("slack_update_list_item", () => {
     });
   });
 
-  it("rejects a call with both values or with neither", () => {
-    expect(() => slackListCellValue({})).toThrow(
-      "Supply exactly one of text or checkbox",
-    );
-    expect(() => slackListCellValue({ text: "Done", checkbox: true })).toThrow(
-      "Supply exactly one of text or checkbox",
-    );
+  it("rejects a tool input with both values or with neither", () => {
+    for (const input of [target, { ...target, text: "Done", checkbox: true }]) {
+      const result = updateListItem.schema.safeParse(input);
+      expect(result.success).toBe(false);
+      expect(result.error?.issues[0]?.message).toBe(
+        "Supply exactly one of text or checkbox",
+      );
+    }
   });
 
   it("accepts text or checkbox in the tool input", () => {
