@@ -19,7 +19,7 @@ export function shouldUseIsolatedTaskDirectory(input: {
   workspaceStrategies: unknown[];
 }): boolean {
   const supportedEnvironment = input.trustPreset === "low_trust_review"
-    ? input.environmentDriver === "sandbox"
+    ? input.environmentDriver === "sandbox" || input.environmentDriver === "plugin"
     : input.trustPreset === "standard" &&
       !input.hasSelectedExecutionWorkspace &&
       (input.environmentDriver === "local" ||

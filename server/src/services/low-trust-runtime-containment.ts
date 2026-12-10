@@ -41,6 +41,10 @@ async function workspaceIssueWithinLowTrustBoundary(input: {
   return issueIdIsDescendantOf(input.db, input.issue.id, input.boundary.rootIssueId, input.boundary.companyId);
 }
 
+export function isLowTrustIsolatedEnvironmentDriver(driver: string | null | undefined): boolean {
+  return driver === "sandbox" || driver === "plugin";
+}
+
 export async function assertLowTrustWorkspaceIsolation(input: {
   db?: Db;
   resolution: TrustPresetResolution;
@@ -81,8 +85,8 @@ export async function assertLowTrustWorkspaceIsolation(input: {
       code: "low_trust_boundary_mismatch",
     });
   }
-  if (input.selectedEnvironmentDriver !== "sandbox") {
-    throw unprocessable("Low-trust execution requires a sandbox environment driver.", {
+  if (!isLowTrustIsolatedEnvironmentDriver(input.selectedEnvironmentDriver)) {
+    throw unprocessable("Low-trust execution requires a sandbox environment or isolated plugin environment driver.", {
       code: "low_trust_requires_sandbox_environment",
     });
   }

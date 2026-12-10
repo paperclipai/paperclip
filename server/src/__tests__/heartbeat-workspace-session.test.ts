@@ -1226,6 +1226,37 @@ describe("preflightLowTrustWorkspaceIsolation", () => {
     })).resolves.toBe("sandbox");
   });
 
+  it("allows plugin-backed (Paperclip Computer) low-trust runs while rejecting ssh hosts", async () => {
+    await expect(preflightLowTrustWorkspaceIsolation({
+      trustPreset: lowTrustResolution(),
+      isolatedWorkspacesEnabled: true,
+      effectiveExecutionWorkspaceMode: "isolated_workspace",
+      issue: {
+        companyId: "company-1",
+        id: "issue-1",
+        projectId: "project-1",
+      },
+      resolveSelectedEnvironmentDriver: async () => "plugin",
+    })).resolves.toBe("plugin");
+
+    await expect(preflightLowTrustWorkspaceIsolation({
+      trustPreset: lowTrustResolution(),
+      isolatedWorkspacesEnabled: true,
+      effectiveExecutionWorkspaceMode: "isolated_workspace",
+      issue: {
+        companyId: "company-1",
+        id: "issue-1",
+        projectId: "project-1",
+      },
+      resolveSelectedEnvironmentDriver: async () => "ssh",
+    })).rejects.toMatchObject({
+      status: 422,
+      details: expect.objectContaining({
+        code: "low_trust_requires_sandbox_environment",
+      }),
+    });
+  });
+
   it("allows child issues inside a rootIssueId low-trust boundary during workspace preflight", async () => {
     await expect(preflightLowTrustWorkspaceIsolation({
       db: buildIssueAncestryDb([

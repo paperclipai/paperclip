@@ -19,9 +19,11 @@ const policy = {
 };
 
 describe("repository-free workspace selection", () => {
-  it("selects a private directory for low-trust sandbox tasks without a repository", () => {
+  it("selects a private directory for low-trust sandbox and plugin tasks without a repository", () => {
     expect(shouldUseIsolatedTaskDirectory(policy)).toBe(true);
+    expect(shouldUseIsolatedTaskDirectory({ ...policy, environmentDriver: "plugin" })).toBe(true);
     expect(shouldUseIsolatedTaskDirectory({ ...policy, hasSelectedExecutionWorkspace: true })).toBe(true);
+    expect(shouldUseIsolatedTaskDirectory({ ...policy, environmentDriver: "plugin", hasSelectedExecutionWorkspace: true })).toBe(true);
   });
 
   it.each([
@@ -35,7 +37,7 @@ describe("repository-free workspace selection", () => {
 
   it.each([
     { trustPreset: "low_trust_review", environmentDriver: "local" },
-    { trustPreset: "low_trust_review", environmentDriver: "plugin" },
+    { trustPreset: "low_trust_review", environmentDriver: "ssh" },
     { trustPreset: "low_trust_review", environmentDriver: null },
     { trustPreset: "denied", environmentDriver: "sandbox" },
     { environmentDriver: "ssh" },
