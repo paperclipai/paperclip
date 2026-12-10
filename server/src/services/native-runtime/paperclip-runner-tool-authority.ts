@@ -3868,6 +3868,12 @@ export class PaperclipRunnerToolAuthority {
               },
             }
           : suppliedPayload;
+        if (kind === "request_confirmation" && normalizedPayload.toolAction !== undefined) {
+          throw unprocessable("payload.toolAction is server-owned metadata and cannot be supplied when creating an interaction");
+        }
+        if (kind === "request_confirmation" && normalizedPayload.secretProposal !== undefined) {
+          throw unprocessable("payload.secretProposal is server-owned metadata and cannot be supplied when creating an interaction");
+        }
         let replayAcceptedInteractionIds: string[] = [];
         try {
           const execution = parseNativeExecutionInput(record(context.run.runnerProfileJson).nativeExecutionInput);

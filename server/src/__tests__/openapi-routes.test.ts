@@ -54,6 +54,7 @@ const apiPrefixes: Record<string, string> = {
   "companies.ts": "/api/companies",
   "company-skills.ts": "/api",
   "company-skill-policy.ts": "/api",
+  "computer-file-uploads.ts": "/api",
   "connection-intents.ts": "/api",
   "connection-event-wake.ts": "/",
   "ephemeral-enrollment.ts": "/api",

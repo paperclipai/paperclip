@@ -56,6 +56,7 @@ describe("connect command", () => {
     originalStdoutIsTTY = process.stdout.isTTY;
     Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
     Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+    vi.clearAllMocks();
     vi.restoreAllMocks();
     vi.mocked(loginBoardCli).mockResolvedValue({
       token: "board-login-token",
@@ -63,6 +64,7 @@ describe("connect command", () => {
       userId: "user-1",
     });
     vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
   });
 
   afterEach(() => {
@@ -193,5 +195,122 @@ describe("connect command", () => {
         },
       },
     });
+  });
+
+  it("proceeds to browser login and re-checks /api/health when preflight /api/health returns 401", async () => {
+    const contextPath = createTempContextPath();
+    vi.mocked(prompts.text).mockResolvedValue(API_BASE);
+    vi.mocked(prompts.select).mockResolvedValue(COMPANY_ID);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const headers = new Headers(init?.headers);
+      const authHeader = headers.get("authorization");
+      if (url.pathname === "/api/health") {
+        if (authHeader === "Bearer board-login-token") {
+          return jsonResponse({ status: "ok" });
+        }
+        return jsonResponse(
+          { error: "tenant_session_required", message: "Tenant stack session is required" },
+          { status: 401 },
+        );
+      }
+      if (url.pathname === "/api/companies") {
+        return jsonResponse([{ id: COMPANY_ID, name: "Connect Co" }]);
+      }
+      if (url.pathname === "/api/board-api-keys" && init?.method === "POST") {
+        return jsonResponse({
+          id: "board-key-1",
+          name: "connect-board-token",
+          token: "pcp_board_created",
+          createdAt: "2026-05-24T12:00:00.000Z",
+          expiresAt: null,
+        });
+      }
+      return jsonResponse({ error: `Unexpected ${init?.method ?? "GET"} ${url.pathname}` }, { status: 500 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await createProgram().parseAsync([
+      "connect",
+      "--persona",
+      "board",
+      "--profile",
+      "cli-cloud",
+      "--token-name",
+      "connect-board-token",
+      "--context",
+      contextPath,
+      "--api-base",
+      API_BASE,
+      "--json",
+    ], { from: "user" });
+
+    expect(loginBoardCli).toHaveBeenCalledWith(expect.objectContaining({
+      apiBase: API_BASE,
+      requestedAccess: "board",
+      command: "paperclipai connect",
+    }));
+    expect(
+      fetchMock.mock.calls.map((call) => [
+        call[1]?.method ?? "GET",
+        new URL(String(call[0])).pathname,
+        new Headers(call[1]?.headers).get("authorization"),
+      ]),
+    ).toEqual([
+      ["GET", "/api/health", null],
+      ["GET", "/api/health", "Bearer board-login-token"],
+      ["GET", "/api/companies", "Bearer board-login-token"],
+      ["POST", "/api/board-api-keys", "Bearer board-login-token"],
+    ]);
+    expect(readContext(contextPath)).toMatchObject({
+      currentProfile: "cli-cloud",
+      profiles: {
+        "cli-cloud": {
+          apiBase: API_BASE,
+          companyId: COMPANY_ID,
+          persona: "board",
+          tokenId: "board-key-1",
+          tokenName: "connect-board-token",
+        },
+      },
+    });
+  });
+
+  it.each([
+    [403, { error: "forbidden", message: "Forbidden" }],
+    [404, { error: "not_found", message: "Not found" }],
+    [500, { error: "internal_error", message: "Internal server error" }],
+  ])("fails fast without calling loginBoardCli when preflight /api/health returns %i", async (status, body) => {
+    const contextPath = createTempContextPath();
+    vi.mocked(prompts.text).mockResolvedValue(API_BASE);
+    vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+      throw new Error(`process.exit(${code})`);
+    }) as typeof process.exit);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/health") {
+        return jsonResponse(body, { status });
+      }
+      return jsonResponse({ error: `Unexpected ${url.pathname}` }, { status: 500 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      createProgram().parseAsync([
+        "connect",
+        "--persona",
+        "board",
+        "--profile",
+        "cli-fail",
+        "--context",
+        contextPath,
+        "--api-base",
+        API_BASE,
+      ], { from: "user" }),
+    ).rejects.toThrow("process.exit(1)");
+
+    expect(loginBoardCli).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(new URL(String(fetchMock.mock.calls[0]?.[0])).pathname).toBe("/api/health");
   });
 });
