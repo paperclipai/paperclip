@@ -71,6 +71,13 @@ import {
   nextIssueMonitorWhereCondition,
   resolveScheduledMonitorDeferralUpdate,
 } from "./issue-monitor-deferral.js";
+import {
+  createForgeMonitorFingerprintProvider,
+  decideMonitorGate,
+  fingerprintMonitorTargets,
+  type MonitorFingerprintProvider,
+  type MonitorFingerprintSnapshot,
+} from "./issue-monitor-change-gate.js";
 
 type HeartbeatQueue = ReturnType<typeof createHeartbeatQueue>;
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
@@ -82,7 +89,12 @@ export interface HeartbeatSchedulingDependencies
   issuesSvc: Pick<ReturnType<typeof issueService>, "listReviewAttention" | "create">;
   scheduleBoundedRetryForRun: ReturnType<typeof createHeartbeatRetries>["scheduleBoundedRetryForRun"];
   getSchedulingSuppression: (fresh?: boolean) => Promise<{ suppressed: boolean }>;
+  /** Reads monitor targets for the change gate; defaults to the forge APIs. */
+  monitorFingerprintProvider?: MonitorFingerprintProvider;
 }
+
+const DEFAULT_MONITOR_RECHECK_INTERVAL_MS = 15 * 60_000;
+const MIN_MONITOR_RECHECK_INTERVAL_MS = 60_000;
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
@@ -149,6 +161,8 @@ export function createHeartbeatScheduling(
     nextTimerHeartbeatAt,
     claimDueTimerHeartbeat,
   } = dependencies;
+  const monitorFingerprintProvider =
+    dependencies.monitorFingerprintProvider ?? createForgeMonitorFingerprintProvider(process.env);
 
   const issueMonitorDispatchColumns = {
     id: issues.id,
@@ -682,6 +696,56 @@ export function createHeartbeatScheduling(
     }
   }
 
+  /**
+   * Change-gate skip: nothing the agent watches moved, so keep the monitor
+   * scheduled one interval later without a run or an attempt. The interval is
+   * the one the agent chose when it armed this check.
+   */
+  async function rescheduleUnchangedIssueMonitor(
+    claimed: IssueMonitorDispatchRow,
+    input: Pick<Parameters<typeof dispatchClaimedIssueMonitor>[1],
+      "now" | "actorType" | "actorId" | "agentId" | "runId" | "activitySource">,
+    timeoutAt: string | null,
+  ) {
+    const scheduledAtIso = claimed.monitorNextCheckAt!.toISOString();
+    const monitorState = parseIssueExecutionState(claimed.executionState)?.monitor ?? null;
+    const anchor = parseMonitorDate(monitorState?.scheduledAt ?? null) ?? claimed.monitorLastTriggeredAt;
+    const armedInterval = anchor ? claimed.monitorNextCheckAt!.getTime() - anchor.getTime() : 0;
+    const intervalMs = armedInterval > 0
+      ? Math.max(armedInterval, MIN_MONITOR_RECHECK_INTERVAL_MS)
+      : DEFAULT_MONITOR_RECHECK_INTERVAL_MS;
+    let nextCheckAt = new Date(input.now.getTime() + intervalMs);
+    const timeout = parseMonitorDate(timeoutAt);
+    if (timeout && timeout > input.now && timeout < nextCheckAt) nextCheckAt = timeout;
+    const nextIso = nextCheckAt.toISOString();
+    const nextMonitorState = { ...monitorState, nextCheckAt: nextIso, scheduledAt: input.now.toISOString() };
+
+    const publications: ActivityPublication[] = [];
+    await db.transaction(async (tx) => {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+      await notifyStatusCardIssueChange(tx, claimed.companyId);
+      const rescheduled = await tx.update(issues).set({
+        monitorNextCheckAt: nextCheckAt,
+        monitorWakeRequestedAt: null,
+        executionPolicy: sql`jsonb_set(${issues.executionPolicy}, '{monitor,nextCheckAt}', to_jsonb(${nextIso}::text))`,
+        executionState: sql`jsonb_set(coalesce(${issues.executionState}, '{}'::jsonb) - 'monitorDeferral',
+          '{monitor}', ${JSON.stringify(nextMonitorState)}::jsonb)`,
+        updatedAt: new Date(),
+      }).where(issueMonitorClaimCondition(claimed)).returning({ id: issues.id });
+      if (rescheduled.length === 0) return;
+      await logActivity(tx as unknown as Db, {
+        companyId: claimed.companyId, actorType: input.actorType, actorId: input.actorId,
+        agentId: input.agentId, runId: input.runId, action: "issue.monitor_skipped_unchanged",
+        entityType: "issue", entityId: claimed.id,
+        details: {
+          identifier: claimed.identifier, nextCheckAt: scheduledAtIso, rescheduledAt: nextIso,
+          attemptCount: claimed.monitorAttemptCount ?? 0, reason: "unchanged", source: input.activitySource,
+        },
+      }, publications);
+    });
+    for (const publication of publications) publishActivity(publication);
+  }
+
   async function dispatchClaimedIssueMonitor(
     claimed: IssueMonitorDispatchRow,
     input: {
@@ -767,6 +831,36 @@ export function createHeartbeatScheduling(
         runId: input.runId,
         activitySource: input.activitySource,
       });
+    }
+
+    // Change gate: only automatic ticks may skip; a forge read failure wakes.
+    let changeSnapshot: MonitorFingerprintSnapshot | undefined;
+    let changeGate: string | undefined;
+    const targets = monitor?.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME ? [] : monitor?.targets ?? [];
+    if (targets.length > 0) {
+      const read = await fingerprintMonitorTargets(monitorFingerprintProvider, targets);
+      if (!read.ok) {
+        changeGate = `forge_error: ${read.error}`;
+        logger.warn({ issueId: claimed.id, error: read.error }, "issue monitor change gate could not read targets; waking agent");
+      } else {
+        changeSnapshot = read.snapshot;
+        if (input.activitySource === "scheduled") {
+          const decision = decideMonitorGate({
+            targets,
+            current: read.snapshot,
+            previous: parseIssueExecutionState(claimed.executionState)?.monitor?.changeSnapshot,
+            nextAttemptCount,
+            maxAttempts: monitor?.maxAttempts,
+            timeoutAt: monitor?.timeoutAt,
+            now: input.now,
+          });
+          if (decision.action === "skip") {
+            await rescheduleUnchangedIssueMonitor(claimed, input, monitor?.timeoutAt ?? null);
+            return { outcome: "skipped" as const, reason: "monitor_unchanged" };
+          }
+          changeGate = decision.reason;
+        }
+      }
     }
 
     try {
@@ -896,6 +990,7 @@ export function createHeartbeatScheduling(
             issue: claimed,
             policy,
             triggeredAt: input.now,
+            changeSnapshot,
           })),
           updatedAt: new Date(),
         })
@@ -920,6 +1015,7 @@ export function createHeartbeatScheduling(
           attemptCount: nextAttemptCount,
           notes: claimed.monitorNotes ?? null,
           ...monitorMetadata,
+          ...(changeGate ? { changeGate } : {}),
           source: input.activitySource,
         },
       });

@@ -613,6 +613,10 @@ export type IssueMonitorScheduledBy = (typeof ISSUE_MONITOR_SCHEDULED_BY)[number
 export const ISSUE_EXECUTION_MONITOR_KINDS = ["external_service"] as const;
 export type IssueExecutionMonitorKind = (typeof ISSUE_EXECUTION_MONITOR_KINDS)[number];
 
+/** Forges whose pull/merge requests a monitor can watch for changes. */
+export const ISSUE_EXECUTION_MONITOR_FORGES = ["forgejo", "github", "gitlab"] as const;
+export type IssueExecutionMonitorForge = (typeof ISSUE_EXECUTION_MONITOR_FORGES)[number];
+
 export const PROVIDER_QUOTA_MONITOR_SERVICE_NAME = "AI provider quota";
 
 export const ISSUE_EXECUTION_MONITOR_RECOVERY_POLICIES = [
