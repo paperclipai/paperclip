@@ -3143,7 +3143,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
   it("aborts before acquiring an environment when Stop already aborted preparation", async () => {
     const { input, envOrchestrator } = await fixture();
     const controller = new AbortController();
-    const stopped = new Error("Cancelled by a board operator");
+    const stopped = new Error("Cancelled by a user");
     controller.abort(stopped);
     input.signal = controller.signal;
     const acquire = vi.spyOn(envOrchestrator, "acquireForRun");

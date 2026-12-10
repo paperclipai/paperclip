@@ -3483,7 +3483,7 @@ describe("WATCHDOG_DEFAULT_MANDATE", () => {
       "restore a live path inside the watched subtree",
     );
     expect(WATCHDOG_DEFAULT_MANDATE).toContain(
-      "Do not impersonate board-only approvals",
+      "Do not impersonate users granting approvals",
     );
     expect(WATCHDOG_DEFAULT_MANDATE).toContain(
       "bypass execution-policy stages that require a typed reviewer or approver.",

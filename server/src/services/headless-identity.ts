@@ -385,7 +385,7 @@ export function headlessIdentityService(
       } else {
         if (company.requireBoardApprovalForNewAgents) {
           throw conflict(
-            "Direct agent creation requires board approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
+            "Direct agent creation requires approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
             { code: "board_approval_required" },
           );
         }

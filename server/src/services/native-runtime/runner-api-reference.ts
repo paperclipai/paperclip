@@ -6,7 +6,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "GET /api/agents/me/inbox/mine?userId={}": {
     "section": "Agents",
-    "description": "Mine-tab issue list for a specific board user"
+    "description": "Mine-tab issue list for a specific user"
   },
   "GET /api/agents/{}": {
     "section": "Agents",
@@ -423,7 +423,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "POST /api/issues/{}/interactions/{}/withdraw": {
     "section": "Issues (Tasks)",
-    "description": "Withdraw any pending interaction; optional `{ \"reason\": string }`; creator agent, current assignee agent, or board user"
+    "description": "Withdraw any pending interaction; optional `{ \"reason\": string }`; creator agent, current assignee agent, or user"
   },
   "GET /api/issues/{}/documents": {
     "section": "Issues (Tasks)",
@@ -443,7 +443,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "DELETE /api/issues/{}/documents/{}": {
     "section": "Issues (Tasks)",
-    "description": "Delete document (board-only)"
+    "description": "Delete document (user-only)"
   },
   "GET /api/issues/{}/approvals": {
     "section": "Issues (Tasks)",
@@ -593,7 +593,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "POST /api/companies/{}/openclaw/invite-prompt": {
     "section": "Companies, Projects, Goals",
-    "description": "Generate OpenClaw invite prompt (CEO/board only)",
+    "description": "Generate OpenClaw invite prompt (CEO or user only)",
     "examples": [
       {
         "body": {
@@ -846,7 +846,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "POST /api/approvals/{}/request-revision": {
     "section": "Approvals, Costs, Activity, Dashboard",
-    "description": "Board asks for revision"
+    "description": "A user requests a revision"
   },
   "POST /api/approvals/{}/resubmit": {
     "section": "Approvals, Costs, Activity, Dashboard",
@@ -890,7 +890,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "POST /api/agents/me/secret-proposals": {
     "section": "Secrets",
-    "description": "Propose a secret or agent binding for board approval"
+    "description": "Propose a secret or agent binding for approval"
   },
   "GET /api/agents/me/secret-proposals": {
     "section": "Secrets",

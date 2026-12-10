@@ -157,8 +157,8 @@
     {
       "id": "skill:skills/paperclip/SKILL.md:385",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L385:requesting-board-approval",
-      "heading": "Requesting Board Approval",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L385:requesting-approval",
+      "heading": "Requesting Approval",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
@@ -526,8 +526,8 @@
     {
       "id": "skill:skills/paperclip/references/api-reference.md:501",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L501:worked-example-report-a-board-user-s-mine-inbox",
-      "heading": "Worked Example: Report A Board User's Mine Inbox",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L501:worked-example-report-a-user-s-mine-inbox",
+      "heading": "Worked Example: Report a User's Mine Inbox",
       "primaryDisposition": "always_agent_tool",
       "semanticOperation": "report_progress",
       "expectedMockState": "operation_result"
@@ -535,8 +535,8 @@
     {
       "id": "skill:skills/paperclip/references/api-reference.md:506",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L506:board-user-created-the-requesting-issue",
-      "heading": "Board user created the requesting issue.",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L506:the-user-created-the-requesting-issue",
+      "heading": "The user created the requesting issue.",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
@@ -544,8 +544,8 @@
     {
       "id": "skill:skills/paperclip/references/api-reference.md:510",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L510:fetch-the-board-user-s-mine-inbox-issues",
-      "heading": "Fetch the board user's Mine inbox issues.",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L510:fetch-the-requesting-user-s-mine-inbox-issues",
+      "heading": "Fetch the requesting user's Mine inbox issues.",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
@@ -553,8 +553,8 @@
     {
       "id": "skill:skills/paperclip/references/api-reference.md:524",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L524:summarize-it-back-to-the-board-in-a-comment-or-document",
-      "heading": "Summarize it back to the board in a comment or document.",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L524:summarize-it-for-the-requester-in-a-comment-or-document",
+      "heading": "Summarize it for the requester in a comment or document.",
       "primaryDisposition": "always_agent_tool",
       "semanticOperation": "write_document",
       "expectedMockState": "operation_result"
@@ -733,8 +733,8 @@
     {
       "id": "skill:skills/paperclip/references/api-reference.md:705",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L705:company-branding-ceo-board",
-      "heading": "Company Branding (CEO / Board)",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L705:company-branding-ceo-users",
+      "heading": "Company Branding (CEO / Users)",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"

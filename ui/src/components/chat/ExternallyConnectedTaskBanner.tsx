@@ -69,7 +69,7 @@ const publicationFeedback: Record<ChatPublicationState, PublicationFeedback> = {
   },
   published: {
     title: "Sent to channel",
-    body: "The board update was published to the connected conversation.",
+    body: "The update was published to the connected conversation.",
     tone: "success",
   },
   pending: {
@@ -601,7 +601,7 @@ function ConnectedTaskComposer({
             className="text-xs font-medium"
             htmlFor="external-board-update"
           >
-            Board update
+            Task update
           </label>
           <Textarea
             id="external-board-update"
@@ -684,7 +684,7 @@ function ConnectedTaskComposer({
               </legend>
               <p className="text-xs text-muted-foreground">
                 {binding.provider === "github"
-                  ? "GitHub Apps cannot upload file bytes in comments. Checked files stay on the Paperclip task; GitHub receives an authenticated task link when this Board has a public URL, or a private-task notice otherwise."
+                  ? "GitHub Apps cannot upload file bytes in comments. Checked files stay on the Paperclip task; GitHub receives an authenticated task link when this instance has a public URL, or a private-task notice otherwise."
                   : binding.provider === "microsoft-teams" &&
                       !showingRetainedFiles
                     ? "In personal Teams chats, recipients accept each file before upload. Channels and group chats receive supported images directly; other files stay on the task, with a task link or private-task notice."
@@ -921,7 +921,7 @@ function ConnectedTaskComposer({
             <p className="text-xs text-muted-foreground">
               {binding.provider === "slack"
                 ? "Your message is posted to Slack with your name and starts the agent."
-                : "Ordinary board comments remain Paperclip-only."}
+                : "Ordinary task comments remain Paperclip-only."}
             </p>
             <Button
               size="sm"
