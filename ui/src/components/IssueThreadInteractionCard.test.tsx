@@ -8,6 +8,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
 import { ApiError } from "../api/client";
 import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
+import { AttentionInteractionResolver } from "./AttentionInteractionResolver";
+import { TaskChatCompactInteractionCard } from "./task-chat/TaskChatCompactInteractionCard";
+import { questionSetForInteraction } from "./task-chat/InteractionQuestionForm";
 import { ThemeProvider } from "../context/ThemeContext";
 import { TooltipProvider } from "./ui/tooltip";
 import {
@@ -124,6 +127,16 @@ vi.mock("./task-chat/TaskChatRichInput", () => ({
 function renderCard(
   props: Partial<ComponentProps<typeof IssueThreadInteractionCard>> = {},
 ) {
+  return renderInteraction(
+    <IssueThreadInteractionCard
+      currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
+      interaction={pendingAskUserQuestionsInteraction}
+      {...props}
+    />,
+  );
+}
+
+function renderInteraction(card: ReactNode) {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -136,11 +149,7 @@ function renderCard(
       <QueryClientProvider client={queryClient}>
         <TooltipProvider>
           <ThemeProvider>
-            <IssueThreadInteractionCard
-              currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
-              interaction={pendingAskUserQuestionsInteraction}
-              {...props}
-            />
+            {card}
           </ThemeProvider>
         </TooltipProvider>
       </QueryClientProvider>,
@@ -204,6 +213,74 @@ describe("IssueThreadInteractionCard", () => {
       textarea.dispatchEvent(new Event("input", { bubbles: true }));
     });
   }
+
+  it.each(["current", "older"])("restores the %s question card from inbox to task and back, sending only active answers", async (format) => {
+    const base = pendingAskUserQuestionsInteraction;
+    const interaction = format === "older" ? base : {
+      ...base, payload: { ...base.payload, questionSet: questionSetForInteraction(base) },
+    };
+    const viewer = issueThreadInteractionFixtureMeta.currentUserId;
+    const submit = vi.fn();
+    const open = async (view: "inbox" | "task") => {
+      if (root) await act(() => root!.unmount());
+      container?.remove();
+      return renderInteraction(view === "inbox"
+        ? <AttentionInteractionResolver companyId={interaction.companyId} issueId={interaction.issueId}
+            interactionId={interaction.id} initialInteraction={interaction} currentUserId={viewer}
+            presentation="coordinator-decision" />
+        : <TaskChatCompactInteractionCard interaction={interaction} currentUserId={viewer}
+            presentation="takeover" onSubmitInteractionAnswers={submit} />);
+    };
+    let host = await open("inbox");
+    const option = (role: "radio" | "checkbox", label: string) => {
+      const match = [...host.querySelectorAll<HTMLButtonElement>(`[role="${role}"]`)]
+        .find(button => button.textContent?.trim().startsWith(label));
+      expect(match, label).toBeDefined();
+      return match!;
+    };
+    const click = (button: HTMLButtonElement) => act(() => button.click());
+    const page = (direction: "Next" | "Previous") =>
+      click(host.querySelector<HTMLButtonElement>(`button[aria-label="${direction} question"]`)!);
+    const written = () => host.querySelector<HTMLTextAreaElement>("textarea")?.value;
+    await click(option("radio", "Other"));
+    await editCanonical(host, "  Hold for Thursday  ");
+    await click(option("radio", "Only collapse"));
+    if (format === "current") await page("Next");
+    await click(option("checkbox", "Other"));
+    await editCanonical(host, "Unfinished summary");
+
+    host = await open("task");
+    expect(host.textContent).toContain("2 of 2");
+    expect(option("checkbox", "Other").getAttribute("aria-checked")).toBe("true");
+    expect(written()).toBe("Unfinished summary");
+    await click(option("checkbox", "Other"));
+    await click(option("checkbox", "Inline answer pills"));
+    await page("Previous");
+    expect(option("radio", "Only collapse").getAttribute("aria-checked")).toBe("true");
+    await click(option("radio", "Other"));
+    expect(written()).toBe("  Hold for Thursday  ");
+    await editCanonical(host, "Task edit still in progress");
+
+    host = await open("inbox");
+    if (format === "current") expect(host.textContent).toContain("1 of 2");
+    expect(option("radio", "Other").getAttribute("aria-checked")).toBe("true");
+    expect(written()).toBe("Task edit still in progress");
+    await click(option("radio", "Only collapse"));
+    if (format === "current") await page("Next");
+    expect(option("checkbox", "Inline answer pills").getAttribute("aria-checked")).toBe("true");
+    expect(option("checkbox", "Other").getAttribute("aria-checked")).toBe("false");
+    await click(option("checkbox", "Other"));
+    expect(written()).toBe("Unfinished summary");
+    await click(option("checkbox", "Other"));
+
+    host = await open("task");
+    expect(host.textContent).toContain("2 of 2");
+    await click([...host.querySelectorAll("button")].find(button => button.textContent === "Send answers")!);
+    expect(submit).toHaveBeenCalledExactlyOnceWith(interaction, [
+      { questionId: "collapse-depth", optionIds: ["visible-root"] },
+      { questionId: "post-submit-summary", optionIds: ["answers-inline"] },
+    ]);
+  });
 
   it("presents canonical drafts and submits only explicitly edited exact text", async () => {
     const submit = vi.fn();

@@ -62,6 +62,13 @@ export interface QuestionFormProps {
   onCancel?: () => void | Promise<void>;
 }
 
+// Keep unfinished Other text in the draft even while a preset is selected.
+function activeAnswer(answer: Answer, customActive: boolean | undefined): Answer {
+  if (customActive || answer.customText === undefined) return answer;
+  const { customText: _hidden, ...active } = answer;
+  return active;
+}
+
 function answerHasValue(answer: Answer | undefined): boolean {
   return Boolean(
     answer?.text?.trim() ||
@@ -296,10 +303,10 @@ function QuestionFormForRequest({
       Object.fromEntries(
         questionSet.questions.map((candidate) => [
           candidate.id,
-          answerError(candidate, answers[candidate.id]),
+          answerError(candidate, activeAnswer(answers[candidate.id] ?? {}, customActive[candidate.id])),
         ]),
       ),
-    [answers, questionSet.questions],
+    [answers, customActive, questionSet.questions],
   );
   if (!question)
     return (
@@ -328,7 +335,7 @@ function QuestionFormForRequest({
       answers: { ...current.answers, [question.id]: next },
       customActive: { ...current.customActive, [question.id]: active },
     }));
-    if (answerError(question, next) == null) {
+    if (answerError(question, activeAnswer(next, active)) == null) {
       setError((current) => current?.fromMissingAnswer ? null : current);
     }
   }
@@ -343,7 +350,6 @@ function QuestionFormForRequest({
     const nextAnswer = {
       ...answer,
       selectedOptionIds: optionIds,
-      ...(!multiple ? { customText: undefined } : {}),
     };
     updateAnswer(nextAnswer, multiple && isCustomActive);
     if (!multiple) {
@@ -364,14 +370,14 @@ function QuestionFormForRequest({
     updateAnswer({
       ...answer,
       ...(!multiple && active ? { selectedOptionIds: [] } : {}),
-      ...(active
-        ? { customText: answer.customText ?? "" }
-        : { customText: undefined }),
+      ...(active ? { customText: answer.customText ?? "" } : {}),
     }, active);
   }
 
-  async function submit(responseAnswers: Record<string, Answer> = answers) {
+  async function submit(draftAnswers: Record<string, Answer> = answers) {
     if (disabled || working || inputUploading) return;
+    const responseAnswers = Object.fromEntries(Object.entries(draftAnswers)
+      .map(([id, answer]) => [id, activeAnswer(answer, customActive[id])]));
     const invalidIndex = questionSet.questions.findIndex(
       (candidate) =>
         answerError(candidate, responseAnswers[candidate.id]) != null,

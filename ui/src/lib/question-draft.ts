@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { hashKey } from "@tanstack/react-query";
 import type { PaperclipQuestionResponse } from "@paperclipai/adapter-utils";
 import type { AskUserQuestionsInteraction } from "@paperclipai/shared";
 import { captureProductAnalyticsEvent } from "@/lib/analytics/product-analytics";
@@ -29,7 +30,7 @@ export function interactionQuestionDraftKey(interaction: AskUserQuestionsInterac
 export function retireQuestionDraft(key?: string) {
   if (key) {
     unsaved.delete(key);
-    try { sessionStorage.removeItem(key + ":view"); } catch { /* Storage is optional. */ }
+    try { sessionStorage.removeItem(key + ":departure"); } catch { /* Storage is optional. */ }
     clearDraft(key);
     window.dispatchEvent(new CustomEvent(changeEvent, { detail: key }));
   }
@@ -52,25 +53,41 @@ export function useQuestionDraft(key: string | undefined, view: QuestionView | u
   const current = useRef(draft);
   const edited = useRef(false);
 
+  const displayed = useRef(draft);
+  useLayoutEffect(() => {
+    displayed.current = formState(draft, count);
+  }, [draft, count]);
+
   useLayoutEffect(() => {
     if (!key) return;
     const saved = readDraft(key);
     edited.current = !!saved;
     if (!view) return;
+
+    const departureKey = key + ":departure";
+    // hashKey serializes with stable object key order. This exact snapshot of
+    // the rendered form stays in this tab and is consumed on the next arrival.
     try {
-      // This tab's last edited/visited view survives navigation even if the
-      // answer record is lost. Such an arrival still belongs in the denominator.
-      const previous = sessionStorage.getItem(key + ":view");
-      if ((previous === "inbox" || previous === "task") && previous !== view) {
-        const restored = current.current;
-        const match = !!saved && restored.page === saved.page
-          && JSON.stringify(restored.answers) === JSON.stringify(saved.answers)
-          && JSON.stringify(restored.customActive) === JSON.stringify(saved.customActive);
-        captureProductAnalyticsEvent("question_draft_restored", { from: previous, to: view, match: String(match) });
+      const stored = sessionStorage.getItem(departureKey);
+      sessionStorage.removeItem(departureKey);
+      const previous = stored ? JSON.parse(stored) : null;
+      if ((previous?.view === "inbox" || previous?.view === "task") && previous.view !== view) {
+        const match = !!saved && previous.state === hashKey([displayed.current]);
+        captureProductAnalyticsEvent("question_draft_restored", { from: previous.view, to: view, match: String(match) });
       }
-      if (saved) sessionStorage.setItem(key + ":view", view);
-      else sessionStorage.removeItem(key + ":view");
-    } catch { /* A browser can disable analytics storage. */ }
+    } catch { /* A browser can disable tab storage. */ }
+
+    function rememberDeparture() {
+      if (!edited.current) return;
+      try {
+        sessionStorage.setItem(departureKey, JSON.stringify({ view, state: hashKey([displayed.current]) }));
+      } catch { /* Draft persistence is independent of measuring restoration. */ }
+    }
+    window.addEventListener("pagehide", rememberDeparture);
+    return () => {
+      window.removeEventListener("pagehide", rememberDeparture);
+      rememberDeparture();
+    };
   }, [key, view]);
 
   useEffect(() => {
@@ -80,7 +97,8 @@ export function useQuestionDraft(key: string | undefined, view: QuestionView | u
       if (event.type === "storage") unsaved.delete(key);
       const saved = readDraft(key);
       edited.current = !!saved;
-      const next = formState(saved ?? starting, count);
+      // Existing forms share answers, but paging is local until a form opens.
+      const next = formState(saved ? { ...saved, page: current.current.page } : starting, count);
       current.current = next;
       setDraft(next);
     };
@@ -93,15 +111,14 @@ export function useQuestionDraft(key: string | undefined, view: QuestionView | u
   }, [key, count, starting]);
 
   function update(change: (latest: QuestionDraft) => QuestionDraft, isAnswerEdit = true) {
-    const latest = readDraft(key) ?? current.current;
-    const next = formState(change(latest), count);
+    const shared = readDraft(key) ?? current.current;
+    const next = formState(change({ ...shared, page: current.current.page }), count);
     current.current = next;
     setDraft(next);
     edited.current ||= isAnswerEdit;
     if (key && edited.current) {
       if (saveStructuredDraft(key, next)) unsaved.delete(key);
       else unsaved.set(key, next);
-      try { if (view) sessionStorage.setItem(key + ":view", view); } catch { /* Optional. */ }
       window.dispatchEvent(new CustomEvent(changeEvent, { detail: key }));
     }
   }

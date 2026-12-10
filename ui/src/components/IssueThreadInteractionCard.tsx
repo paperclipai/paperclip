@@ -1283,7 +1283,7 @@ function AskUserQuestionsCard({
         ? selected.filter(id => id !== optionId) : [...selected, optionId];
       return {
         page,
-        answers: { ...current.answers, [questionId]: { selectedOptionIds, ...(active ? { customText: answer.customText ?? "" } : {}) } },
+        answers: { ...current.answers, [questionId]: { ...answer, selectedOptionIds, ...(active ? { customText: answer.customText ?? "" } : {}) } },
         customActive: { ...current.customActive, [questionId]: active },
       };
     });

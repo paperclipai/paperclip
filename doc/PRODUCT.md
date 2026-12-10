@@ -627,6 +627,13 @@ second form cannot submit an older answer. Claim, transfer,
 personal archive/snooze, withdrawal, receipts, and personal history retain their
 multiplayer behavior and update open views through live events.
 
+On upgrade, previously submitted answers remain in the decision history. Older
+browser drafts used inbox- or task-specific keys that did not identify the
+reviewer. Paperclip leaves those entries in browser storage and starts a fresh
+reviewer-scoped draft on the next edit. Reviewers with unsent answers from the
+older version need to enter them again. Older inbox cards that kept answers
+only while open have no saved copy to restore.
+
 Tasks defaults to **All tasks**, with a saved view per person and company. Mine uses
 the previous Inbox's personal participation rules, mixed attention items,
 read/unread title weights, keyboard shortcuts, archive and undo, mobile
