@@ -51,13 +51,14 @@ export function normalizeApiKeyInput(raw: string): string {
 }
 
 export interface MismatchedApiKeyProvider {
-  targetAdapterType: "claude_local" | "codex_local";
+  targetAdapterType: "claude_local" | "codex_local" | "grok_local" | "antigravity_runtime";
   detectedLabel: string;
 }
 
 /**
  * Detect obvious provider mismatches before submitting an API key so users
- * pasting an Anthropic key into OpenAI (or vice versa) get a 1-click fix.
+ * pasting an Anthropic, OpenAI, xAI, or Google AI Studio key into the wrong
+ * provider get a 1-click fix.
  */
 export function detectMismatchedApiKeyProvider(
   rawKey: string,
@@ -66,14 +67,20 @@ export function detectMismatchedApiKeyProvider(
   const key = normalizeApiKeyInput(rawKey);
   if (key.length < 10) return null;
 
-  if (key.startsWith("sk-ant-") && currentAdapterType === "codex_local") {
+  if (key.startsWith("xai-") && currentAdapterType !== "grok_local") {
+    return { targetAdapterType: "grok_local", detectedLabel: "xAI" };
+  }
+  if (key.startsWith("sk-ant-") && currentAdapterType !== "claude_local") {
     return { targetAdapterType: "claude_local", detectedLabel: "Anthropic" };
   }
   if (
-    currentAdapterType === "claude_local" &&
+    currentAdapterType !== "codex_local" &&
     (key.startsWith("sk-proj-") || (key.startsWith("sk-") && !key.startsWith("sk-ant-") && !key.startsWith("sk-or-")))
   ) {
     return { targetAdapterType: "codex_local", detectedLabel: "OpenAI" };
+  }
+  if (key.startsWith("AIza") && currentAdapterType !== "antigravity_runtime") {
+    return { targetAdapterType: "antigravity_runtime", detectedLabel: "Antigravity" };
   }
   return null;
 }
@@ -98,7 +105,14 @@ export function providerApiKeysHelp(adapterType: string): ProviderApiKeysHelp | 
         label: "Anthropic API keys",
         hint: "Check that you copied the full sk-ant-… key and that it hasn’t been revoked.",
       };
+    case "grok_local":
+      return {
+        url: "https://console.x.ai",
+        label: "xAI API keys",
+        hint: "Check that you copied the full xai-… key and that it hasn’t been revoked.",
+      };
     case "gemini_local":
+    case "antigravity_runtime":
       return {
         url: "https://aistudio.google.com/apikey",
         label: "Google AI Studio API keys",

@@ -52,6 +52,8 @@ recent choices take precedence over the primary; Chat similarly reopens a valid
 recent conversation before falling back to the primary. Opening Chat does not
 start execution. This preference does not change the org chart or permissions.
 
+In the first agent’s welcome chat, choosing **Interview me about my goals** starts a public professional lookup using the signup name and email. The agent asks the person to confirm or correct a plausible match. It asks about daily apps, a concrete goal, and what would make the result useful. The person can continue from their own description when a match is unavailable. They review the proposed task before Paperclip creates it.
+
 ### Agent Execution
 
 New agents, including the first agent hired during onboarding, default to no
@@ -84,6 +86,11 @@ Paperclip supports several ways to run an agent's heartbeat:
 4. **External adapter plugins** — Paperclip loads adapter packages through the plugin/adapter flow so self-hosted installs can add runtimes without hardcoding them in core.
 
 Agent runs can use project and execution workspaces, managed runtime services such as preview/dev servers, adapter-specific session state, and HTTP/webhook-style execution. We provide sensible defaults, but the adapter is still the boundary: if a runtime can be invoked, observed, and authorized, Paperclip can coordinate it.
+
+When an assignee changes environments within a Runner plugin, an ordinary follow-up
+on a projectless task can start in the new environment's default task directory.
+Files stay in the previous environment. Explicit workspace selections and saved
+recovery attempts keep their workspace binding.
 
 ### Task Management
 

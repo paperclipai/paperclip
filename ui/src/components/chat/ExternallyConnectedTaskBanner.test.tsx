@@ -1,5 +1,8 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AnchorHTMLAttributes, ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
@@ -9,8 +12,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExternallyConnectedTaskBanner } from "./ExternallyConnectedTaskBanner";
 import { boardSendDraftKey, readBoardSendDraft } from "./board-send-draft";
 import { ApiError } from "@/api/client";
+import { resetAppBrandManifestCacheForTests } from "@/lib/app-brand-assets";
 import { queryKeys } from "@/lib/queryKeys";
 import { replayLeaks } from "@/lib/analytics/replay-recording.test-utils";
+
+const uiRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+const brandManifestJson = JSON.parse(
+  readFileSync(path.join(uiRoot, "public", "brands", "apps", "manifest.json"), "utf8"),
+) as unknown;
 const mockSession = vi.hoisted(() => ({ userId: "user-1" }));
 vi.mock("@/api/auth", () => ({
   authApi: { getSession: vi.fn(async () => ({ user: { id: mockSession.userId } })) },
@@ -151,8 +160,15 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    resetAppBrandManifestCacheForTests();
     mockSession.userId = "user-1";
     sessionStorage.clear();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify(brandManifestJson), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
     mockChatEndpointsApi.getPublicationBatchStatus.mockImplementation(
       () => new Promise(() => {}),
     );
@@ -174,8 +190,59 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
   afterEach(() => {
     flushSync(() => root.unmount());
     container.remove();
+    resetAppBrandManifestCacheForTests();
     vi.restoreAllMocks();
     autoResendOverride.stalled = false;
+  });
+
+  it.each([
+    {
+      provider: "github" as const,
+      label: "Connected to GitHub",
+      expectedSrcs: ["/brands/apps/github.svg", "/brands/apps/github-dark.svg"],
+    },
+    {
+      provider: "slack" as const,
+      label: "Connected to Slack",
+      expectedSrcs: ["/brands/apps/slack.svg"],
+    },
+    {
+      provider: "discord" as const,
+      label: "Connected to Discord",
+      expectedSrcs: ["/brands/apps/discord.svg", "/brands/apps/discord-dark.svg"],
+    },
+    {
+      provider: "microsoft-teams" as const,
+      label: "Connected to Microsoft Teams",
+      expectedSrcs: ["/brands/apps/microsoft-teams.svg"],
+    },
+    {
+      provider: "telegram" as const,
+      label: "Connected to Telegram",
+      expectedSrcs: ["/brands/apps/telegram.svg"],
+    },
+    {
+      provider: "imessage-photon" as const,
+      label: "Connected to iMessage Photon",
+      expectedSrcs: ["/brands/apps/imessage-photon.png"],
+    },
+  ])("shows the platform icon instead of the radio icon for $provider", async ({ provider, label, expectedSrcs }) => {
+    mockChatEndpointsApi.getIssueBinding.mockResolvedValue({
+      endpointId: "endpoint-1",
+      provider,
+      botLabel: "Maya",
+      externalLabel: "paperclipai/paperclip",
+      externalUrl: "https://example.test/thread/1",
+      conversationId: "conversation-1",
+      publicationState: null,
+      assignedAgentLocked: true,
+    });
+    const client = await renderBanner();
+    expect(container.textContent).toContain(label);
+    expect(container.querySelector("svg.lucide-radio")).toBeNull();
+    const imgSrcs = [...container.querySelectorAll("img")].map((img) => img.getAttribute("src"));
+    expect(imgSrcs).toEqual(expectedSrcs);
+    client.clear();
   });
 
   it("keeps the connected channel label out of session replay", async () => {

@@ -137,6 +137,9 @@ export function trackCloudPostHogEvent(
     sessionId?: string | null;
     windowId?: string | null;
   },
+  options?: {
+    occurredAt?: string;
+  },
 ): void {
   const transport = directTransport;
   if (!transport) return;
@@ -151,6 +154,7 @@ export function trackCloudPostHogEvent(
   void transport
     .captureCloudEvent({
       event,
+      ...(options?.occurredAt ? { occurredAt: options.occurredAt } : {}),
       properties,
       contextOverride: normalizedContext,
     })
