@@ -2981,6 +2981,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   useLayoutEffect(() => {
     selectedPendingInputKeyRef.current = selectedPendingInput?.key ?? null;
   }, [selectedPendingInput?.key]);
+  const requestHistory = useMemo(() => ({ issueId: issueId ?? "unknown", companyId, userId: currentUserId }), [issueId, companyId, currentUserId]);
   const interactionDraftKey = selectedPendingInput
     ? `paperclip:task-input:${issueId ?? "unknown"}:${selectedPendingInput.key}`
     : undefined;
@@ -3493,7 +3494,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   };
 
   return (
-    <TaskChatRequestHistoryContext.Provider value={issueId ?? "unknown"}>
+    <TaskChatRequestHistoryContext.Provider value={requestHistory}>
     <McpAppIssueProvider issueId={issueId} sendMessage={composerDisabledReason ? null : sendMcpAppMessage}>
     <ProviderToolIconsProvider companyId={companyId}>
     <ToolCallProgressProvider issueId={issueId}>

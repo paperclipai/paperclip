@@ -16,11 +16,7 @@ import { NeedsYouPanel } from "@/components/coordinator/NeedsYouCardKit";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import {
-  clearDraft,
-  loadStructuredDraft,
-  saveStructuredDraft,
-} from "@/lib/composer-draft";
+import { retireQuestionDraft, useQuestionDraft, type QuestionView } from "@/lib/question-draft";
 import { cn } from "@/lib/utils";
 import {
   TaskChatComposerTakeoverControls,
@@ -53,6 +49,7 @@ export interface QuestionFormProps {
   initialResponse?: PaperclipQuestionResponse | null;
   implicitCustomAnswer?: boolean;
   draftKey?: string;
+  draftView?: QuestionView;
   disabled?: boolean;
   imageUploadHandler?: (file: File) => Promise<string>;
   mentions?: MentionOption[];
@@ -252,6 +249,7 @@ function QuestionFormForRequest({
   initialResponse,
   implicitCustomAnswer = false,
   draftKey,
+  draftView,
   disabled = false,
   imageUploadHandler,
   mentions,
@@ -262,40 +260,20 @@ function QuestionFormForRequest({
   // A provider default is an editable draft only. An existing response or
   // saved draft, including an explicitly cleared value, always wins. State
   // initialization runs once so request refreshes cannot replace user edits.
-  const startingAnswers = initialResponse?.answers ?? Object.fromEntries(
-    questionSet.questions
-      .filter((question) => question.answerMode === "text" && question.initialText !== undefined)
-      .map((question) => [question.id, { text: question.initialText! }]),
+  const { draft: { page, answers, customActive }, update } = useQuestionDraft(
+    draftKey, draftView, questionSet.questions.length, () => ({
+      page: 0,
+      answers: initialResponse?.answers ?? Object.fromEntries(questionSet.questions
+        .filter(question => question.answerMode === "text" && question.initialText !== undefined)
+        .map(question => [question.id, { text: question.initialText! }])),
+      customActive: Object.fromEntries(Object.entries(initialResponse?.answers ?? {})
+        .filter(([, answer]) => answer.customText !== undefined)
+        .map(([id]) => [id, true])),
+    }),
   );
-  const initialDraft = draftKey
-    ? loadStructuredDraft<{
-        page: number;
-        answers: Record<string, Answer>;
-        customActive: Record<string, boolean>;
-      }>(draftKey, {
-        page: 0,
-        answers: structuredClone(startingAnswers),
-        customActive: Object.fromEntries(
-          Object.entries(initialResponse?.answers ?? {})
-            .filter(([, answer]) => Boolean(answer.customText))
-            .map(([questionId]) => [questionId, true]),
-        ),
-      })
-    : null;
-  const [page, setPage] = useState(initialDraft?.page ?? 0);
-  const [answers, setAnswers] = useState<Record<string, Answer>>(
-    () =>
-      initialDraft?.answers ?? structuredClone(startingAnswers),
-  );
-  const [customActive, setCustomActive] = useState<Record<string, boolean>>(
-    () =>
-      initialDraft?.customActive ??
-      Object.fromEntries(
-        Object.entries(initialResponse?.answers ?? {})
-          .filter(([, answer]) => Boolean(answer.customText))
-          .map(([questionId]) => [questionId, true]),
-      ),
-  );
+  function setPage(page: number) {
+    update(current => ({ ...current, page }), false);
+  }
   const [working, setWorking] = useState<"submit" | "cancel" | null>(null);
   const [inputUploading, setInputUploading] = useState(false);
   const [error, setError] = useState<FormError | null>(null);
@@ -311,16 +289,6 @@ function QuestionFormForRequest({
   }, [page]);
 
   const [filters, setFilters] = useState<Record<string, string>>({});
-
-  useEffect(() => {
-    setPage((current) =>
-      Math.min(current, Math.max(questionSet.questions.length - 1, 0)),
-    );
-  }, [questionSet.questions.length]);
-  useEffect(() => {
-    if (draftKey)
-      saveStructuredDraft(draftKey, { page, answers, customActive });
-  }, [answers, customActive, draftKey, page]);
 
   const question = questionSet.questions[page];
   const validationErrors = useMemo(
@@ -354,8 +322,12 @@ function QuestionFormForRequest({
       option.description?.toLowerCase().includes(optionFilter),
   );
 
-  function updateAnswer(next: Answer) {
-    setAnswers((current) => ({ ...current, [question.id]: next }));
+  function updateAnswer(next: Answer, active = isCustomActive) {
+    update(current => ({
+      ...current,
+      answers: { ...current.answers, [question.id]: next },
+      customActive: { ...current.customActive, [question.id]: active },
+    }));
     if (answerError(question, next) == null) {
       setError((current) => current?.fromMissingAnswer ? null : current);
     }
@@ -373,9 +345,8 @@ function QuestionFormForRequest({
       selectedOptionIds: optionIds,
       ...(!multiple ? { customText: undefined } : {}),
     };
-    setAnswers({ ...answers, [question.id]: nextAnswer });
+    updateAnswer(nextAnswer, multiple && isCustomActive);
     if (!multiple) {
-      setCustomActive((current) => ({ ...current, [question.id]: false }));
       // Picking an option answers the question; it does not navigate. Moving on
       // stays an explicit act — Next, the pagination arrows, or Submit — so a
       // misclick never costs the reader the page they were still reading.
@@ -390,14 +361,13 @@ function QuestionFormForRequest({
   function toggleCustom() {
     if (disabled || working || inputUploading) return;
     const active = !multiple || !isCustomActive;
-    setCustomActive((current) => ({ ...current, [question.id]: active }));
     updateAnswer({
       ...answer,
       ...(!multiple && active ? { selectedOptionIds: [] } : {}),
       ...(active
         ? { customText: answer.customText ?? "" }
         : { customText: undefined }),
-    });
+    }, active);
   }
 
   async function submit(responseAnswers: Record<string, Answer> = answers) {
@@ -425,7 +395,7 @@ function QuestionFormForRequest({
         schema: "paperclip.question_response.v1",
         answers: structuredClone(responseAnswers),
       });
-      if (draftKey) clearDraft(draftKey);
+      retireQuestionDraft(draftKey);
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === "AbortError") return;
       setError({
@@ -445,7 +415,7 @@ function QuestionFormForRequest({
     setError(null);
     try {
       await onCancel();
-      if (draftKey) clearDraft(draftKey);
+      retireQuestionDraft(draftKey);
     } catch (cause) {
       setError({
         message:
@@ -472,8 +442,7 @@ function QuestionFormForRequest({
   function skipQuestion() {
     if (busy) return;
     const { [question.id]: _skipped, ...rest } = answers;
-    setAnswers(rest);
-    setCustomActive((current) => ({ ...current, [question.id]: false }));
+    update(current => ({ ...current, answers: rest, customActive: { ...current.customActive, [question.id]: false } }));
     if (isLastPage) void submit(rest);
     else setPage(page + 1);
   }
@@ -489,7 +458,7 @@ function QuestionFormForRequest({
           variant="ghost"
           aria-label="Previous question"
           disabled={disabled || working != null || page === 0}
-          onClick={() => setPage((current) => current - 1)}
+          onClick={() => setPage(page - 1)}
         >
           <ChevronLeft aria-hidden />
         </Button>
@@ -504,7 +473,7 @@ function QuestionFormForRequest({
           // The arrows browse; they do not validate. A send that finds an
           // earlier answer missing returns to that question (see submit).
           disabled={disabled || working != null || isLastPage}
-          onClick={() => setPage((current) => current + 1)}
+          onClick={() => setPage(page + 1)}
         >
           <ChevronRight aria-hidden />
         </Button>
@@ -518,9 +487,7 @@ function QuestionFormForRequest({
       return;
     }
     if (!isLastPage) {
-      setPage((current) =>
-        Math.min(current + 1, questionSet.questions.length - 1),
-      );
+      setPage(page + 1);
       return;
     }
     void submit();

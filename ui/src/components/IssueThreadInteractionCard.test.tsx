@@ -137,6 +137,7 @@ function renderCard(
         <TooltipProvider>
           <ThemeProvider>
             <IssueThreadInteractionCard
+              currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
               interaction={pendingAskUserQuestionsInteraction}
               {...props}
             />
