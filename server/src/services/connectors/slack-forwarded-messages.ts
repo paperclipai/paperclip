@@ -4,6 +4,7 @@ const MAX_FORWARDED_DEPTH = 2;
 const MAX_BLOCK_NODES = 512;
 const MAX_BLOCK_DEPTH = 16;
 const MAX_FORWARDED_TEXT = 20_000;
+const MAX_TOTAL_FORWARDED_TEXT = 40_000;
 
 const SLACK_CHANNEL_ID_RE = /^[CGD][A-Z0-9]+$/;
 const SLACK_USER_ID_RE = /^[UW][A-Z0-9]+$/;
@@ -11,6 +12,12 @@ const SLACK_TS_RE = /^\d+\.\d+$/;
 const SLACK_ARCHIVE_PATH_RE = /^\/archives\/([CGD][A-Z0-9]+)\/p(\d{7,19})\/?$/;
 const SLACK_CLIENT_THREAD_PATH_RE =
   /^\/client\/[TE][A-Z0-9]+\/([CGD][A-Z0-9]+)\/thread\/([CGD][A-Z0-9]+)-(\d+(?:\.\d+)?)\/?$/;
+const SLACK_FILE_HOSTS = new Set([
+  "files.slack.com",
+  "files.slack-gov.com",
+  "slack-files.com",
+  "slack-files-gov.com",
+]);
 
 type RecordValue = Record<string, unknown>;
 
@@ -37,6 +44,7 @@ export interface SlackForwardedMessage {
   fromUrl?: string;
   footer?: string;
   isReply?: boolean;
+  truncated?: boolean;
   text: string;
   files: SlackMessageFile[];
 }
@@ -44,6 +52,7 @@ export interface SlackForwardedMessage {
 export interface SlackForwardedExtraction {
   forwardedMessages: SlackForwardedMessage[];
   nonForwardedRawAttachments: unknown[];
+  omittedForwardedMessages: number;
 }
 
 function isRecord(value: unknown): value is RecordValue {
@@ -82,6 +91,59 @@ function httpsUrl(value: unknown): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+export function slackFileUrl(value: unknown): string | undefined {
+  const raw = nonEmptyString(value);
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.username ||
+      parsed.password ||
+      parsed.port ||
+      !SLACK_FILE_HOSTS.has(parsed.hostname.toLowerCase())
+    ) {
+      return undefined;
+    }
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+export function extractSlackFileShareChannels(file: unknown): string[] {
+  if (!isRecord(file)) return [];
+  const shares = isRecord(file.shares) ? file.shares : {};
+  const publicShares = isRecord(shares.public) ? Object.keys(shares.public) : [];
+  const privateShares = isRecord(shares.private) ? Object.keys(shares.private) : [];
+  const imShares = isRecord(shares.ims) ? Object.keys(shares.ims) : [];
+  const channels = Array.isArray(file.channels)
+    ? file.channels.filter((c): c is string => typeof c === "string")
+    : [];
+  const groups = Array.isArray(file.groups)
+    ? file.groups.filter((c): c is string => typeof c === "string")
+    : [];
+  const ims = Array.isArray(file.ims)
+    ? file.ims.filter((c): c is string => typeof c === "string")
+    : [];
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const id of [
+    ...publicShares,
+    ...channels,
+    ...privateShares,
+    ...groups,
+    ...imShares,
+    ...ims,
+  ]) {
+    if (SLACK_CHANNEL_ID_RE.test(id) && !seen.has(id)) {
+      seen.add(id);
+      ordered.push(id);
+    }
+  }
+  return ordered;
 }
 
 function archiveDigitsToSlackTs(digits: string): string | undefined {
@@ -153,13 +215,13 @@ export function isSlackForwardedAttachment(value: unknown): boolean {
   return Boolean(parseSlackMessageUrl(value.from_url ?? value.original_url));
 }
 
-function normalizeSlackFile(value: unknown): SlackMessageFile | null {
+export function normalizeSlackFile(value: unknown): SlackMessageFile | null {
   if (!isRecord(value)) return null;
   const id = nonEmptyString(value.id);
   const name = nonEmptyString(value.name);
   const title = nonEmptyString(value.title);
-  const urlPrivate = httpsUrl(value.url_private);
-  const urlPrivateDownload = httpsUrl(value.url_private_download);
+  const urlPrivate = slackFileUrl(value.url_private);
+  const urlPrivateDownload = slackFileUrl(value.url_private_download);
   if (!id && !name && !title && !urlPrivate && !urlPrivateDownload) {
     return null;
   }
@@ -208,22 +270,37 @@ function appendUniqueFiles(
   }
 }
 
-function extractBlockKitText(blocks: unknown): string {
-  if (!Array.isArray(blocks) || blocks.length === 0) return "";
+function extractBlockKitText(
+  blocks: unknown,
+  maxChars: number,
+): { text: string; truncated: boolean } {
+  if (!Array.isArray(blocks) || blocks.length === 0) {
+    return { text: "", truncated: false };
+  }
   let nodes = 0;
   let chars = 0;
+  let truncated = false;
   const visiting = new WeakSet<object>();
 
   const take = (value: string): string => {
-    if (!value || chars >= MAX_FORWARDED_TEXT) return "";
-    const remaining = MAX_FORWARDED_TEXT - chars;
-    const slice = value.length > remaining ? value.slice(0, remaining) : value;
-    chars += slice.length;
-    return slice;
+    if (!value) return "";
+    if (chars >= maxChars) {
+      truncated = true;
+      return "";
+    }
+    const remaining = maxChars - chars;
+    if (value.length > remaining) {
+      truncated = true;
+      chars += remaining;
+      return value.slice(0, remaining);
+    }
+    chars += value.length;
+    return value;
   };
 
   const renderNode = (node: unknown, depth: number): string => {
-    if (depth > MAX_BLOCK_DEPTH || nodes >= MAX_BLOCK_NODES || chars >= MAX_FORWARDED_TEXT) {
+    if (depth > MAX_BLOCK_DEPTH || nodes >= MAX_BLOCK_NODES) {
+      truncated = true;
       return "";
     }
     if (typeof node === "string") return take(node);
@@ -268,7 +345,10 @@ function extractBlockKitText(blocks: unknown): string {
           const fallback = nonEmptyString(node.fallback);
           if (fallback) return take(fallback);
           if (typeof node.timestamp === "number" && Number.isFinite(node.timestamp)) {
-            return take(new Date(node.timestamp * 1_000).toISOString());
+            const date = new Date(node.timestamp * 1_000);
+            if (Number.isFinite(date.getTime())) {
+              return take(date.toISOString());
+            }
           }
           return "";
         }
@@ -327,11 +407,14 @@ function extractBlockKitText(blocks: unknown): string {
 
   const parts: string[] = [];
   for (const block of blocks) {
-    if (nodes >= MAX_BLOCK_NODES || chars >= MAX_FORWARDED_TEXT) break;
+    if (nodes >= MAX_BLOCK_NODES) {
+      truncated = true;
+      break;
+    }
     const rendered = renderNode(block, 0).trim();
     if (rendered) parts.push(rendered);
   }
-  return parts.join("\n");
+  return { text: parts.join("\n"), truncated };
 }
 
 function parseFooterChannel(footer: string | undefined): {
@@ -359,12 +442,21 @@ function parseFooterChannel(footer: string | undefined): {
   return isReply ? { isReply: true } : {};
 }
 
+interface ForwardedExtractionBudget {
+  remainingChars: number;
+  omittedMessages: number;
+}
+
 function extractForwardedAttachment(
   attachment: RecordValue,
   depth: number,
   out: SlackForwardedMessage[],
+  budget: ForwardedExtractionBudget,
 ): void {
-  if (out.length >= MAX_FORWARDED_MESSAGES) return;
+  if (out.length >= MAX_FORWARDED_MESSAGES) {
+    budget.omittedMessages += 1;
+    return;
+  }
 
   const parsedUrl = parseSlackMessageUrl(
     attachment.from_url ?? attachment.original_url,
@@ -436,6 +528,9 @@ function extractForwardedAttachment(
     footerInfo.isReply === true ||
     Boolean(threadTs && ts && threadTs !== ts);
 
+  const maxForMessage = Math.min(MAX_FORWARDED_TEXT, budget.remainingChars);
+  let blockKitTruncated = false;
+
   const textParts: string[] = [];
   const pretext = nonEmptyString(attachment.pretext);
   if (pretext) textParts.push(pretext);
@@ -460,18 +555,26 @@ function extractForwardedAttachment(
       if (msgText) {
         wrappedTexts.push(msgText);
       } else {
-        const blockText = extractBlockKitText(wrapped.message.blocks);
-        if (blockText) wrappedTexts.push(blockText);
+        const blockResult = extractBlockKitText(
+          wrapped.message.blocks,
+          maxForMessage,
+        );
+        if (blockResult.truncated) blockKitTruncated = true;
+        if (blockResult.text) wrappedTexts.push(blockResult.text);
       }
     }
     if (wrappedTexts.length > 0) {
       textParts.push(wrappedTexts.join("\n"));
     } else {
-      const blockText = extractBlockKitText([
-        ...directBlocks,
-        ...(Array.isArray(attachment.blocks) ? attachment.blocks : []),
-      ]);
-      if (blockText) textParts.push(blockText);
+      const blockResult = extractBlockKitText(
+        [
+          ...directBlocks,
+          ...(Array.isArray(attachment.blocks) ? attachment.blocks : []),
+        ],
+        maxForMessage,
+      );
+      if (blockResult.truncated) blockKitTruncated = true;
+      if (blockResult.text) textParts.push(blockResult.text);
     }
   }
 
@@ -505,7 +608,13 @@ function extractForwardedAttachment(
     );
   }
 
-  const text = textParts.join("\n").slice(0, MAX_FORWARDED_TEXT);
+  const joinedText = textParts.join("\n");
+  const truncated = blockKitTruncated || joinedText.length > maxForMessage;
+  const text =
+    joinedText.length > maxForMessage
+      ? joinedText.slice(0, maxForMessage)
+      : joinedText;
+  budget.remainingChars = Math.max(0, budget.remainingChars - text.length);
 
   out.push({
     ...(authorId ? { authorId } : {}),
@@ -517,6 +626,7 @@ function extractForwardedAttachment(
     ...(fromUrl ? { fromUrl } : {}),
     ...(footer ? { footer } : {}),
     ...(isReply ? { isReply: true } : {}),
+    ...(truncated ? { truncated: true } : {}),
     text,
     files,
   });
@@ -525,9 +635,8 @@ function extractForwardedAttachment(
     for (const wrapped of wrappedMessages) {
       if (!Array.isArray(wrapped.message.attachments)) continue;
       for (const nested of wrapped.message.attachments) {
-        if (out.length >= MAX_FORWARDED_MESSAGES) break;
         if (isSlackForwardedAttachment(nested) && isRecord(nested)) {
-          extractForwardedAttachment(nested, depth + 1, out);
+          extractForwardedAttachment(nested, depth + 1, out, budget);
         }
       }
     }
@@ -538,37 +647,43 @@ export function extractSlackForwardedMessages(
   raw: unknown,
 ): SlackForwardedExtraction {
   if (!isRecord(raw) || !Array.isArray(raw.attachments)) {
-    return { forwardedMessages: [], nonForwardedRawAttachments: [] };
+    return {
+      forwardedMessages: [],
+      nonForwardedRawAttachments: [],
+      omittedForwardedMessages: 0,
+    };
   }
   const forwardedMessages: SlackForwardedMessage[] = [];
   const nonForwardedRawAttachments: unknown[] = [];
+  const budget: ForwardedExtractionBudget = {
+    remainingChars: MAX_TOTAL_FORWARDED_TEXT,
+    omittedMessages: 0,
+  };
 
   for (const attachment of raw.attachments) {
-    if (
-      forwardedMessages.length < MAX_FORWARDED_MESSAGES &&
-      isSlackForwardedAttachment(attachment) &&
-      isRecord(attachment)
-    ) {
-      extractForwardedAttachment(attachment, 0, forwardedMessages);
+    if (isSlackForwardedAttachment(attachment) && isRecord(attachment)) {
+      extractForwardedAttachment(attachment, 0, forwardedMessages, budget);
     } else {
       nonForwardedRawAttachments.push(attachment);
     }
   }
 
-  return { forwardedMessages, nonForwardedRawAttachments };
+  return {
+    forwardedMessages,
+    nonForwardedRawAttachments,
+    omittedForwardedMessages: budget.omittedMessages,
+  };
 }
 
-export function extractSlackMessageFiles(
+export function collectSlackMessageFiles(
   raw: unknown,
-  options: { includeForwarded?: boolean } = {},
+  forwardedMessages?: SlackForwardedMessage[],
 ): SlackMessageFile[] {
   if (!isRecord(raw)) return [];
-  const includeForwarded = options.includeForwarded ?? true;
   const files: SlackMessageFile[] = [];
   const seen = new Set<string>();
   appendUniqueFiles(files, seen, raw.files, MAX_FORWARDED_FILES * 2);
-  if (includeForwarded) {
-    const { forwardedMessages } = extractSlackForwardedMessages(raw);
+  if (forwardedMessages) {
     for (const forwarded of forwardedMessages) {
       appendUniqueFiles(files, seen, forwarded.files, MAX_FORWARDED_FILES * 2);
     }
@@ -576,13 +691,15 @@ export function extractSlackMessageFiles(
   return files;
 }
 
-export function extractSlackForwardedOnlyFiles(raw: unknown): SlackMessageFile[] {
-  if (!isRecord(raw)) return [];
+export function collectSlackForwardedOnlyFiles(
+  raw: unknown,
+  forwardedMessages: SlackForwardedMessage[],
+): SlackMessageFile[] {
+  if (!isRecord(raw) || forwardedMessages.length === 0) return [];
   const seen = new Set<string>();
   const topLevel: SlackMessageFile[] = [];
   appendUniqueFiles(topLevel, seen, raw.files, MAX_FORWARDED_FILES * 2);
   const forwardedOnly: SlackMessageFile[] = [];
-  const { forwardedMessages } = extractSlackForwardedMessages(raw);
   for (const forwarded of forwardedMessages) {
     appendUniqueFiles(
       forwardedOnly,
@@ -594,12 +711,56 @@ export function extractSlackForwardedOnlyFiles(raw: unknown): SlackMessageFile[]
   return forwardedOnly;
 }
 
+export function extractSlackMessageFiles(
+  raw: unknown,
+  options: { includeForwarded?: boolean } = {},
+): SlackMessageFile[] {
+  const includeForwarded = options.includeForwarded ?? true;
+  const forwardedMessages = includeForwarded
+    ? extractSlackForwardedMessages(raw).forwardedMessages
+    : undefined;
+  return collectSlackMessageFiles(raw, forwardedMessages);
+}
+
+export function extractSlackForwardedOnlyFiles(raw: unknown): SlackMessageFile[] {
+  if (!isRecord(raw)) return [];
+  const { forwardedMessages } = extractSlackForwardedMessages(raw);
+  return collectSlackForwardedOnlyFiles(raw, forwardedMessages);
+}
+
+export function toSlackFileView(file: SlackMessageFile) {
+  return {
+    id: file.id,
+    name: file.name,
+    mimetype: file.mimetype,
+    size: file.size,
+  };
+}
+
+export function toSlackForwardedMessageView(forwarded: SlackForwardedMessage) {
+  return {
+    ...(forwarded.authorId ? { authorId: forwarded.authorId } : {}),
+    ...(forwarded.authorName ? { authorName: forwarded.authorName } : {}),
+    ...(forwarded.channelId ? { channelId: forwarded.channelId } : {}),
+    ...(forwarded.channelName ? { channelName: forwarded.channelName } : {}),
+    ...(forwarded.ts ? { ts: forwarded.ts } : {}),
+    ...(forwarded.threadTs ? { threadTs: forwarded.threadTs } : {}),
+    ...(forwarded.fromUrl ? { fromUrl: forwarded.fromUrl } : {}),
+    ...(forwarded.isReply ? { isReply: true } : {}),
+    ...(forwarded.truncated ? { truncated: true } : {}),
+    text: forwarded.text,
+    files: forwarded.files.map(toSlackFileView),
+  };
+}
+
 export function formatSlackForwardedMessage(
   forwarded: SlackForwardedMessage,
   renderedBodyText?: string,
 ): string {
   const authorPart =
-    forwarded.authorName && forwarded.authorId && forwarded.authorName !== forwarded.authorId
+    forwarded.authorName &&
+    forwarded.authorId &&
+    forwarded.authorName !== forwarded.authorId
       ? ` from ${forwarded.authorName} (${forwarded.authorId})`
       : forwarded.authorName
         ? ` from ${forwarded.authorName}`
@@ -644,6 +805,12 @@ export function formatSlackForwardedMessage(
     for (const line of body.split(/\r?\n/)) {
       lines.push(line ? `> ${line}` : ">");
     }
+  }
+
+  if (forwarded.truncated) {
+    lines.push(
+      "[Forwarded text truncated; inspect the source message for the full content.]",
+    );
   }
 
   if (forwarded.files.length > 0) {

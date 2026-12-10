@@ -5000,6 +5000,44 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
 
     const reportText = "Backup failure report #5: snapshot write timeout";
     class TestSlackAdapter extends PaperclipSlackAdapter {
+      constructor(adapterConfig: ConstructorParameters<typeof PaperclipSlackAdapter>[0]) {
+        super(adapterConfig);
+        const client = this._client as unknown as {
+          files: { info: ReturnType<typeof vi.fn> };
+          conversations: { info: ReturnType<typeof vi.fn>; members: ReturnType<typeof vi.fn> };
+          users: { info: ReturnType<typeof vi.fn> };
+        };
+        client.files.info = vi.fn(async () => ({
+          ok: true,
+          file: {
+            id: "F0REPORT5",
+            name: "backup-report.txt",
+            title: "backup-report.txt",
+            mimetype: "text/plain",
+            size: Buffer.byteLength(reportText, "utf8"),
+            url_private:
+              "https://files.slack.com/files-pri/T-PAPERCLIP-F0REPORT5/backup-report.txt",
+            url_private_download:
+              "https://files.slack.com/files-pri/T-PAPERCLIP-F0REPORT5/download/backup-report.txt",
+            shares: {
+              public: { CUSERBUGS: [{ ts: "1796875712.324919" }] },
+            },
+          },
+        }));
+        client.conversations.info = vi.fn(async (args: Record<string, unknown>) => ({
+          ok: true,
+          channel: { id: args.channel, is_member: true, is_private: false },
+        }));
+        client.conversations.members = vi.fn(async () => ({
+          ok: true,
+          members: ["UFORWARDER"],
+          response_metadata: {},
+        }));
+        client.users.info = vi.fn(async (args: Record<string, unknown>) => ({
+          ok: true,
+          user: { id: args.user, team_id: "T-PAPERCLIP" },
+        }));
+      }
       parse(event: Record<string, unknown>, threadId: string) {
         this.chat = {
           getState: () => ({
@@ -5136,6 +5174,9 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
             permalink: "https://example.slack.com/files/U0REPORTER1/F0REPORT5/backup-report.txt",
             url_private_download:
               "https://files.slack.com/files-pri/T-PAPERCLIP-F0REPORT5/download/backup-report.txt",
+            shares: {
+              public: { CUSERBUGS: [{ ts: "1796875712.324919" }] },
+            },
           },
         });
       }
@@ -5205,6 +5246,107 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       content: reportText,
       limitation: null,
     });
+
+    // Verify admission and wake authorization agree for a plain Slack `message`
+    // event with a forwarded attachment under requireAtMention=true:
+    // 1) wrapper text directly mentioning the bot is admitted, processed, and
+    //    persists mentionedBot=true even when trigger is unaddressed_message;
+    // 2) a mention quoted only inside the forwarded body is rejected even when
+    //    the SDK callback reports trigger=mention and isMention=true.
+    await service.update(endpoint.id, { requireAtMention: true }, "owner-user");
+    const verifiedBotId = (await service.get(endpoint.id)).botExternalId;
+    expect(verifiedBotId).toBeTruthy();
+
+    const plainMentionForwardEvent = {
+      ...forwardedSlackEvent,
+      type: "message",
+      ts: "1796875799.000100",
+      text: `<@${verifiedBotId}> check this forwarded message`,
+    };
+    const parsedPlainMention = await slackAdapter.parse(
+      plainMentionForwardEvent,
+      "slack:CUSERBUGS:1796875799.000100",
+    );
+    parsedPlainMention.isMention = false;
+    const plainThread = makeThread({
+      channelId: "slack:CUSERBUGS",
+      id: "slack:CUSERBUGS:1796875799.000100",
+      name: "user-bugs",
+    });
+    await deliverMessage({
+      callbacks,
+      endpointId: endpoint.id,
+      thread: plainThread.thread,
+      message: parsedPlainMention,
+      trigger: "unaddressed_message",
+    });
+    const plainDeliveries = await db
+      .select()
+      .from(chatDeliveries)
+      .where(
+        and(
+          eq(chatDeliveries.endpointId, endpoint.id),
+          eq(
+            chatDeliveries.providerEventId,
+            "slack:CUSERBUGS:1796875799.000100:1796875799.000100",
+          ),
+        ),
+      );
+    expect(plainDeliveries).toHaveLength(1);
+    expect({
+      state: plainDeliveries[0]?.state,
+      error: plainDeliveries[0]?.redactedError,
+    }).toEqual({ state: "processed", error: null });
+    expect(
+      (plainDeliveries[0]?.normalizedEvent as { message?: { mentionedBot?: boolean } })
+        ?.message?.mentionedBot,
+    ).toBe(true);
+
+    const quotedOnlyForwardEvent = {
+      ...forwardedSlackEvent,
+      type: "message",
+      ts: "1796875800.000100",
+      text: "FYI team",
+      attachments: [
+        {
+          ...forwardedSlackEvent.attachments[0],
+          text: `Hey <@${verifiedBotId}> please look at this`,
+          files: [],
+        },
+      ],
+    };
+    const parsedQuotedOnly = await slackAdapter.parse(
+      quotedOnlyForwardEvent,
+      "slack:CUSERBUGS:1796875800.000100",
+    );
+    parsedQuotedOnly.isMention = true;
+    const quotedThread = makeThread({
+      channelId: "slack:CUSERBUGS",
+      id: "slack:CUSERBUGS:1796875800.000100",
+      name: "user-bugs",
+    });
+    await deliverMessage({
+      callbacks,
+      endpointId: endpoint.id,
+      thread: quotedThread.thread,
+      message: parsedQuotedOnly,
+      trigger: "mention",
+    });
+    const quotedDeliveries = await db
+      .select()
+      .from(chatDeliveries)
+      .where(
+        and(
+          eq(chatDeliveries.endpointId, endpoint.id),
+          eq(
+            chatDeliveries.providerEventId,
+            "slack:CUSERBUGS:1796875800.000100:1796875800.000100",
+          ),
+        ),
+      );
+    expect(quotedDeliveries).toHaveLength(1);
+    expect(quotedDeliveries[0]?.state).toBe("filtered");
+    expect(quotedDeliveries[0]?.redactedError).toBe("Message did not @mention the bot");
 
     await retirePublicationFixture(service, endpoint.id);
   });

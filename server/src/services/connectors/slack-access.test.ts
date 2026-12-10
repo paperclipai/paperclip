@@ -261,14 +261,40 @@ describe("Slack contracts and transport", () => {
     };
     const api = vi.fn(async (method: string, args?: Record<string, unknown>) => {
       if (method === "conversations.history") return { messages: [forwardedMessage] };
+      if (method === "users.info") return { user: { id: "U1", team_id: "T1" } };
+      if (method === "conversations.info") {
+        return {
+          channel: {
+            id: args?.channel,
+            is_member: true,
+            is_private: args?.channel === "G0SUPPORT1" || args?.channel === "G0PRIVDENY",
+          },
+        };
+      }
+      if (method === "conversations.members") {
+        return {
+          members: args?.channel === "G0SUPPORT1" ? ["U1"] : ["UOTHER"],
+        };
+      }
       if (method === "files.info") {
+        if (args?.file === "F0REPORT5") {
+          return {
+            file: {
+              id: "F0REPORT5",
+              name: "backup-report.txt",
+              mimetype: "text/plain",
+              size: 1024,
+              shares: { public: { C0PUBLICSRC: [{ ts: "1796875000.123456" }] } },
+            },
+          };
+        }
         return {
           file: {
             id: args?.file,
-            name: "backup-report.txt",
+            name: "secret.txt",
             mimetype: "text/plain",
-            size: 1024,
-            shares: { private: { G0SUPPORT1: [{ ts: "1796875000.123456" }] } },
+            size: 512,
+            shares: { private: { G0PRIVDENY: [{ ts: "1796875000.123456" }] } },
           },
         };
       }
@@ -302,5 +328,101 @@ describe("Slack contracts and transport", () => {
         true,
       ),
     ).rejects.toThrow("Document must be linked from the authorized message");
+
+    // A forwarded file shared only in a private channel the linked user does not belong to must be rejected.
+    const privateForwardedMessage = {
+      ...forwardedMessage,
+      attachments: [
+        {
+          ...forwardedMessage.attachments[0],
+          files: [{ id: "F0SECRET_DENIED", name: "secret.txt", mimetype: "text/plain" }],
+        },
+      ],
+    };
+    api.mockImplementationOnce(async () => ({ messages: [privateForwardedMessage] }));
+    await expect(
+      authorizeSlackDocument(
+        fakeDb([]),
+        authority,
+        api,
+        { channel: "C1", ts: "1796875712.324919", file: "F0SECRET_DENIED" },
+        false,
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    // A forwarded file shared only in a private channel the user DOES belong to must enforce the cross-channel DM boundary.
+    const privateMemberMessage = {
+      ...forwardedMessage,
+      attachments: [
+        {
+          ...forwardedMessage.attachments[0],
+          files: [{ id: "F0PRIVATE_MEMBER", name: "private.txt", mimetype: "text/plain" }],
+        },
+      ],
+    };
+    const memberApi = vi.fn(async (method: string, args?: Record<string, unknown>) => {
+      if (method === "conversations.history") return { messages: [privateMemberMessage] };
+      if (method === "users.info") return { user: { id: "U1", team_id: "T1" } };
+      if (method === "conversations.info") {
+        return { channel: { id: args?.channel, is_member: true, is_private: true } };
+      }
+      if (method === "conversations.members") return { members: ["U1"] };
+      if (method === "files.info") {
+        return {
+          file: {
+            id: "F0PRIVATE_MEMBER",
+            name: "private.txt",
+            mimetype: "text/plain",
+            size: 128,
+            shares: { private: { G0SUPPORT1: [{ ts: "1796875000.123456" }] } },
+          },
+        };
+      }
+      throw new Error(`Unexpected method ${method}`);
+    });
+    // Public origin channel C1 -> rejected by cross-channel private boundary
+    await expect(
+      authorizeSlackDocument(
+        fakeDb([]),
+        authority,
+        memberApi,
+        { channel: "C1", ts: "1796875712.324919", file: "F0PRIVATE_MEMBER" },
+        false,
+      ),
+    ).rejects.toThrow("in a DM");
+
+    // DM origin -> allowed and records slack_private_source boundary
+    const insertedBoundaries: unknown[] = [];
+    const dmDb = {
+      select: () => ({ from: () => ({ where: async () => [] }) }),
+      insert: () => ({
+        values: (value: unknown) => {
+          insertedBoundaries.push(value);
+          return { onConflictDoNothing: async () => [] };
+        },
+      }),
+    } as unknown as Db;
+    const dmAuthority = {
+      ...authority,
+      conversation: {
+        ...authority.conversation!,
+        externalConversationId: "slack:D0DM1",
+        isDirectMessage: true,
+      },
+    } as SlackTaskAuthority;
+    const allowedPrivate = await authorizeSlackDocument(
+      dmDb,
+      dmAuthority,
+      memberApi,
+      { channel: "D0DM1", ts: "1796875712.324919", file: "F0PRIVATE_MEMBER" },
+      false,
+    );
+    expect(allowedPrivate.id).toBe("F0PRIVATE_MEMBER");
+    expect(insertedBoundaries).toMatchObject([
+      {
+        kind: "slack_private_source",
+        payload: { channelId: "G0SUPPORT1", requesterId: "U1", allowedDmChannel: "D0DM1" },
+      },
+    ]);
   });
 });

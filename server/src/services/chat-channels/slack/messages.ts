@@ -153,20 +153,11 @@ function slackRawTextMentionsBot(
   return false;
 }
 
-export function slackMessageMeetsMentionRequirement(
-  endpoint: Pick<EndpointRow, "requireAtMention"> &
-    Partial<Pick<EndpointRow, "botExternalId" | "botUsername">>,
-  thread: Pick<Thread, "id" | "isDM">,
+export function slackMessageMentionedBot(
+  endpoint: Partial<Pick<EndpointRow, "botExternalId" | "botUsername">>,
   trigger: ChatSdkMessageCallbackEvent["trigger"],
-  message: Pick<Message, "id" | "isMention"> & { raw?: unknown },
+  message: Pick<Message, "isMention"> & { raw?: unknown },
 ): boolean {
-  if (
-    !endpoint.requireAtMention ||
-    thread.isDM ||
-    (Boolean(message.id) && slackOrphanFollowUp(thread.id, message.id))
-  ) {
-    return true;
-  }
   const raw =
     message.raw && typeof message.raw === "object" && !Array.isArray(message.raw)
       ? (message.raw as Record<string, unknown>)
@@ -186,4 +177,21 @@ export function slackMessageMeetsMentionRequirement(
     );
   }
   return trigger === "mention" || message.isMention === true;
+}
+
+export function slackMessageMeetsMentionRequirement(
+  endpoint: Pick<EndpointRow, "requireAtMention"> &
+    Partial<Pick<EndpointRow, "botExternalId" | "botUsername">>,
+  thread: Pick<Thread, "id" | "isDM">,
+  trigger: ChatSdkMessageCallbackEvent["trigger"],
+  message: Pick<Message, "id" | "isMention"> & { raw?: unknown },
+): boolean {
+  if (
+    !endpoint.requireAtMention ||
+    thread.isDM ||
+    (Boolean(message.id) && slackOrphanFollowUp(thread.id, message.id))
+  ) {
+    return true;
+  }
+  return slackMessageMentionedBot(endpoint, trigger, message);
 }
