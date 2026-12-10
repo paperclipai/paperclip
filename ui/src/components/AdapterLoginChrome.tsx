@@ -474,6 +474,7 @@ export function ProviderSubscriptionCard({
   providerName,
   authorizationUrl,
   onOpenAuthorization,
+  onReopenAuthorization,
   authorizationOpened = false,
   mode,
   loading,
@@ -486,6 +487,7 @@ export function ProviderSubscriptionCard({
   providerName: string;
   authorizationUrl?: string;
   onOpenAuthorization?: () => void;
+  onReopenAuthorization?: () => void;
   authorizationOpened?: boolean;
   failure?: "expired" | "failed";
   failureMessage?: string;
@@ -560,13 +562,18 @@ export function ProviderSubscriptionCard({
           </div>
           {waiting && authorizationUrl && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-              <button
-                type="button"
-                className="underline underline-offset-2 hover:text-foreground"
-                onClick={openAuthorizationLink}
+              <a
+                href={authorizationUrl}
+                onClick={onReopenAuthorization}
+                onAuxClick={event => {
+                  if (event.button === 1) onReopenAuthorization?.();
+                }}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={cn("underline underline-offset-2 hover:text-foreground", ANALYTICS_NO_CAPTURE_CLASS)}
               >
                 Open sign-in link again
-              </button>
+              </a>
               {waitingLong && refresh && (
                 <span>
                   Taking a while?{" "}
@@ -761,9 +768,9 @@ export function useLocalLoginPrimaryAction({
 }
 
 /** Shared instructions for local subscription setup in every authentication host. */
-export function LocalProviderLoginInstructions({ adapterType, login, hostedRedirect = false, primaryHandlesRetry = false, onSubmittingChange, authorizationOpened, onOpenAuthorization }: {
+export function LocalProviderLoginInstructions({ adapterType, login, hostedRedirect = false, primaryHandlesRetry = false, onSubmittingChange, authorizationOpened, onAuthorizationOpened }: {
   authorizationOpened?: boolean;
-  onOpenAuthorization?: (url: string) => void;
+  onAuthorizationOpened?: () => void;
   adapterType: string;
   hostedRedirect?: boolean | "optional";
   /** Omit the inline retry link when an error/expiry is already surfaced on the primary footer CTA. */
@@ -866,7 +873,11 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
       providerName={connectSourceName(adapterType)}
       authorizationUrl={safeAuthorizationUrl}
       authorizationOpened={authorizationOpened}
-      onOpenAuthorization={onOpenAuthorization && (() => onOpenAuthorization(safeAuthorizationUrl))}
+      onOpenAuthorization={onAuthorizationOpened && (() => {
+        onAuthorizationOpened();
+        window.open(safeAuthorizationUrl, "_blank", "noopener,noreferrer");
+      })}
+      onReopenAuthorization={onAuthorizationOpened}
       onRefresh={login?.retry}
       mode={hostedGoogleRedirect && !optionalHostedGoogleRedirect ? "hosted_redirect" : adapterType === "antigravity_runtime" || (adapterType === "grok_local" && !login?.code) ? "browser_redirect" : adapterType === "claude_local" ? "submitted_code" : "displayed_code"}
     >
