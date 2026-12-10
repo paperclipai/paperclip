@@ -72,3 +72,25 @@ describe("portability company manifest tolerance", () => {
     expect(parsed.name).toBe("Acme");
   });
 });
+
+describe("company issue prefix", () => {
+  it("accepts an explicit prefix on update and normalizes it to upper case", () => {
+    const parsed = updateCompanySchema.parse({ issuePrefix: " robo2 " });
+
+    expect(parsed.issuePrefix).toBe("ROBO2");
+  });
+
+  it.each(["", "2ROBO", "RO-BO", "RO BO", "ABCDEFGHIJK"])("rejects the prefix %j", (issuePrefix) => {
+    expect(updateCompanySchema.safeParse({ issuePrefix }).success).toBe(false);
+  });
+
+  it("does not accept a prefix when creating a company", () => {
+    const parsed = createCompanySchema.parse({ name: "Acme", issuePrefix: "ROBO" });
+
+    expect(parsed).not.toHaveProperty("issuePrefix");
+  });
+
+  it("does not accept a prefix on the branding schema", () => {
+    expect(updateCompanyBrandingSchema.safeParse({ name: "Acme", issuePrefix: "ROBO" }).success).toBe(false);
+  });
+});
