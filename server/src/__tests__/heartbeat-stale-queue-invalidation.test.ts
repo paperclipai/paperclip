@@ -1254,7 +1254,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     });
     expect(wakeup?.payload).toMatchObject({
       heartbeatSkip: {
-        reason: "heartbeat.daily_run_limit",
+        reason: "Per-agent heartbeat daily cap reached before adapter invocation.",
         observed: 1,
         limit: 1,
         resetsAt: expectedResetsAt,
@@ -1354,7 +1354,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
         reason: "heartbeat.daily_run_limit",
         payload: {
           heartbeatSkip: {
-            reason: "heartbeat.daily_run_limit",
+            reason: "Per-agent heartbeat daily cap reached before adapter invocation.",
             observed: 1,
             limit: 1,
             resetsAt: expectedResetsAt,
