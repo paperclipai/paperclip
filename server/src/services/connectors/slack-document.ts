@@ -16,10 +16,15 @@ import {
 } from "./slack-forwarded-messages.js";
 import { slackMessage } from "./slack-message.js";
 import {
+  assertSlackReadBoundaryAllowed,
   authorizeSlackChannel,
   authorizeSlackWrite,
   recordSlackReadBoundary,
 } from "./slack-access.js";
+
+export type SlackBoundaryDb =
+  | Db
+  | Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 export type SlackForwardedAccessAuthority = Pick<
   SlackTaskAuthority,
@@ -69,14 +74,38 @@ function forwardedAttachmentType(mimetype?: string): Attachment["type"] {
   return "file";
 }
 
-/**
- * Single authorization owner for reading a Slack file referenced from a
- * forwarded message attachment. Verifies `files.info`, short-circuits when the
- * file is shared into `destinationChannel`, and otherwise authorizes a shared
- * source channel via `authorizeSlackChannel` + `recordSlackReadBoundary`.
- */
-export async function verifySlackForwardedFileAccess(
-  db: Db,
+function isUnexpectedSlackDownloadContentType(
+  responseHeader: string | null,
+  expectedMimeType?: string,
+): boolean {
+  const responseType = (responseHeader ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (
+    responseType === "text/html" ||
+    responseType === "application/xhtml+xml"
+  ) {
+    return true;
+  }
+  const expectedType =
+    (expectedMimeType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (
+    responseType.startsWith("text/") &&
+    expectedType !== "" &&
+    !expectedType.startsWith("text/") &&
+    expectedType !== "application/octet-stream" &&
+    expectedType !== "application/json" &&
+    expectedType !== "application/xml" &&
+    expectedType !== "application/javascript" &&
+    expectedType !== "application/x-javascript" &&
+    expectedType !== "image/svg+xml" &&
+    !expectedType.endsWith("+xml") &&
+    !expectedType.endsWith("+json")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function resolveVerifiedSlackForwardedFile(
   authority: SlackForwardedAccessAuthority,
   api: ReturnType<typeof slackClient>,
   input: {
@@ -84,7 +113,10 @@ export async function verifySlackForwardedFileAccess(
     destinationChannel: string;
     file?: SlackObject;
   },
-): Promise<SlackObject> {
+): Promise<{
+  file: SlackObject;
+  authorizedSourceChannel: SlackObject | null;
+}> {
   let file = input.file;
   if (!file) {
     try {
@@ -105,9 +137,9 @@ export async function verifySlackForwardedFileAccess(
   }
   const destinations = extractSlackFileShareChannels(file);
   if (destinations.includes(input.destinationChannel)) {
-    return file;
+    return { file, authorizedSourceChannel: null };
   }
-  let authorizedSource: SlackObject | null = null;
+  let authorizedSourceChannel: SlackObject | null = null;
   let dmBoundaryError: HttpError | null = null;
   for (const destChannel of destinations) {
     try {
@@ -116,8 +148,8 @@ export async function verifySlackForwardedFileAccess(
         api,
         destChannel,
       );
-      await recordSlackReadBoundary(db, authority, sourceChannel);
-      authorizedSource = sourceChannel;
+      assertSlackReadBoundaryAllowed(authority, sourceChannel);
+      authorizedSourceChannel = sourceChannel;
       break;
     } catch (error) {
       if (error instanceof HttpError && error.status === 403) {
@@ -129,13 +161,37 @@ export async function verifySlackForwardedFileAccess(
       throw error;
     }
   }
-  if (!authorizedSource) {
+  if (!authorizedSourceChannel) {
     throw (
       dmBoundaryError ??
       forbidden(
         "Forwarded document is not accessible to the linked requester in any shared channel",
       )
     );
+  }
+  return { file, authorizedSourceChannel };
+}
+
+/**
+ * Single authorization owner for reading a Slack file referenced from a
+ * forwarded message attachment. Verifies `files.info`, short-circuits when the
+ * file is shared into `destinationChannel`, and otherwise authorizes a shared
+ * source channel via `authorizeSlackChannel` + `recordSlackReadBoundary`.
+ */
+export async function verifySlackForwardedFileAccess(
+  db: SlackBoundaryDb,
+  authority: SlackForwardedAccessAuthority,
+  api: ReturnType<typeof slackClient>,
+  input: {
+    fileId: string;
+    destinationChannel: string;
+    file?: SlackObject;
+  },
+): Promise<SlackObject> {
+  const { file, authorizedSourceChannel } =
+    await resolveVerifiedSlackForwardedFile(authority, api, input);
+  if (authorizedSourceChannel) {
+    await recordSlackReadBoundary(db, authority, authorizedSourceChannel);
   }
   return file;
 }
@@ -144,6 +200,7 @@ async function downloadVerifiedSlackFile(
   url: string,
   botToken: string,
   fetchImpl: typeof fetch,
+  expectedMimeType?: string,
 ): Promise<Buffer> {
   let response: Response;
   try {
@@ -174,6 +231,17 @@ async function downloadVerifiedSlackFile(
     await response.body?.cancel();
     throw forbidden("Slack file content is unavailable");
   }
+  if (
+    isUnexpectedSlackDownloadContentType(
+      response.headers.get("content-type"),
+      expectedMimeType,
+    )
+  ) {
+    await response.body?.cancel();
+    throw forbidden(
+      "Slack returned an unexpected content type instead of file content",
+    );
+  }
   const reader = response.body?.getReader();
   if (!reader) {
     return Buffer.alloc(0);
@@ -203,7 +271,7 @@ async function downloadVerifiedSlackFile(
 }
 
 export async function prepareSlackForwardedAttachment(input: {
-  db: Db;
+  db: SlackBoundaryDb;
   attachment: Attachment;
   resolveContext: () => Promise<{
     authority: SlackForwardedAccessAuthority;
@@ -212,21 +280,20 @@ export async function prepareSlackForwardedAttachment(input: {
     destinationChannel: string;
   }>;
   fetchImpl: typeof fetch;
-}): Promise<Attachment> {
+}): Promise<{
+  attachment: Attachment;
+  commitBoundary: (db?: SlackBoundaryDb) => Promise<void>;
+}> {
   const fileId = input.attachment.fetchMetadata?.fileId;
   if (!fileId || !/^[A-Za-z0-9]+$/.test(fileId)) {
     throw forbidden("Forwarded Slack file is missing a verifiable file ID");
   }
   const context = await input.resolveContext();
-  const rawVerified = await verifySlackForwardedFileAccess(
-    input.db,
-    context.authority,
-    context.api,
-    {
+  const { file: rawVerified, authorizedSourceChannel } =
+    await resolveVerifiedSlackForwardedFile(context.authority, context.api, {
       fileId,
       destinationChannel: context.destinationChannel,
-    },
-  );
+    });
   const verified = normalizeSlackFile(rawVerified);
   if (!verified || verified.id !== fileId) {
     throw forbidden("Slack did not verify the forwarded file metadata");
@@ -236,15 +303,31 @@ export async function prepareSlackForwardedAttachment(input: {
     throw forbidden("Slack did not provide a verifiable file download URL");
   }
   return {
-    type: forwardedAttachmentType(verified.mimetype),
-    name: verified.name ?? verified.title ?? verified.id,
-    mimeType: verified.mimetype,
-    size: verified.size,
-    width: verified.original_w,
-    height: verified.original_h,
-    fetchMetadata: input.attachment.fetchMetadata,
-    fetchData: () =>
-      downloadVerifiedSlackFile(downloadUrl, context.botToken, input.fetchImpl),
+    attachment: {
+      type: forwardedAttachmentType(verified.mimetype),
+      name: verified.name ?? verified.title ?? verified.id,
+      mimeType: verified.mimetype,
+      size: verified.size,
+      width: verified.original_w,
+      height: verified.original_h,
+      fetchMetadata: input.attachment.fetchMetadata,
+      fetchData: () =>
+        downloadVerifiedSlackFile(
+          downloadUrl,
+          context.botToken,
+          input.fetchImpl,
+          verified.mimetype,
+        ),
+    },
+    commitBoundary: async (targetDb = input.db) => {
+      if (authorizedSourceChannel) {
+        await recordSlackReadBoundary(
+          targetDb,
+          context.authority,
+          authorizedSourceChannel,
+        );
+      }
+    },
   };
 }
 

@@ -4990,6 +4990,12 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
           headers: { "content-type": "text/plain" },
         });
       }
+      if (url === "https://files.slack.com/files-pri/T-PAPERCLIP-F0HTMLDM/download/private-login.txt") {
+        return new Response("<html><body>Sign in to Slack</body></html>", {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
       const method = url.split("/").at(-1);
       const args = Object.fromEntries(new URLSearchParams(String(init?.body ?? "")));
       if (method === "users.info") {
@@ -5025,17 +5031,19 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
         if (args.file === "F0OUTAGE") {
           return new Response("upstream unavailable", { status: 503 });
         }
-        if (args.file === "F0PRIVDM" || args.file === "F0PRIVPUB") {
+        if (args.file === "F0PRIVDM" || args.file === "F0PRIVPUB" || args.file === "F0HTMLDM") {
           return Response.json({
             ok: true,
             file: {
               id: args.file,
-              name: "private-report.txt",
-              title: "private-report.txt",
+              name: args.file === "F0HTMLDM" ? "private-login.txt" : "private-report.txt",
+              title: args.file === "F0HTMLDM" ? "private-login.txt" : "private-report.txt",
               mimetype: "text/plain",
               size: Buffer.byteLength(privateReportText, "utf8"),
               url_private_download:
-                "https://files.slack.com/files-pri/T-PAPERCLIP-F0PRIVDM/download/private-report.txt",
+                args.file === "F0HTMLDM"
+                  ? "https://files.slack.com/files-pri/T-PAPERCLIP-F0HTMLDM/download/private-login.txt"
+                  : "https://files.slack.com/files-pri/T-PAPERCLIP-F0PRIVDM/download/private-report.txt",
               shares: {
                 private: { G0SUPPORT1: [{ ts: "1796875000.123456" }] },
               },
@@ -5228,6 +5236,86 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
         dmConversation!.issueId,
         "D0DM1",
         "UFORWARDER",
+      ),
+    ).toBe(true);
+
+    // If Slack answers a forwarded private-channel file download with a 200 HTML
+    // login page, ingestion must reject it as `download_unavailable`, store no
+    // attachment, and NOT persist a `slack_private_source` boundary for the unretained file.
+    const htmlDmForwardEvent = {
+      ...dmForwardEvent,
+      ts: "1796875755.000100",
+      attachments: [
+        {
+          ...forwardedSlackEvent.attachments[0],
+          files: [
+            {
+              id: "F0HTMLDM",
+              name: "private-login.txt",
+              mimetype: "text/plain",
+            },
+          ],
+        },
+      ],
+    };
+    const parsedHtmlDmForward = await slackAdapter.parse(
+      htmlDmForwardEvent,
+      "slack:D0DM1:1796875755.000100",
+    );
+    await deliverMessage({
+      callbacks,
+      endpointId: endpoint.id,
+      thread: makeThread({
+        channelId: "D0DM1",
+        id: "slack:D0DM1:1796875755.000100",
+        isDM: true,
+        name: "operator-dm-html",
+      }).thread,
+      message: parsedHtmlDmForward,
+      trigger: "direct_message",
+    });
+    const htmlDmConversation = (await readChatConversationsByEndpointId(endpoint.id)).find(
+      (entry) => entry.externalThreadId === "slack:D0DM1:1796875755.000100",
+    );
+    expect(htmlDmConversation).toBeDefined();
+    expect(
+      await db
+        .select({ id: issueAttachments.id })
+        .from(issueAttachments)
+        .where(eq(issueAttachments.issueId, htmlDmConversation!.issueId)),
+    ).toEqual([]);
+    const [htmlDmDelivery] = await db
+      .select()
+      .from(chatDeliveries)
+      .where(
+        and(
+          eq(chatDeliveries.endpointId, endpoint.id),
+          eq(
+            chatDeliveries.providerEventId,
+            "slack:D0DM1:1796875755.000100:1796875755.000100",
+          ),
+        ),
+      );
+    const [htmlDmWakeup] = await db
+      .select()
+      .from(chatActions)
+      .where(
+        and(
+          eq(chatActions.deliveryId, htmlDmDelivery!.id),
+          eq(chatActions.kind, "inbound_wakeup"),
+        ),
+      );
+    expect(htmlDmWakeup?.payload).toMatchObject({
+      attachmentOmissionReasons: { download_unavailable: 1 },
+    });
+    expect(
+      await slackPublicationAllowed(
+        db,
+        fixture.companyId,
+        endpoint.id,
+        htmlDmConversation!.issueId,
+        "CUSERBUGS",
+        null,
       ),
     ).toBe(true);
 

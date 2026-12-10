@@ -8,6 +8,7 @@ import {
 import {
   authorizeSlackDocument,
   isSlackTransientLookupError,
+  prepareSlackForwardedAttachment,
   verifySlackForwardedFileAccess,
 } from "./slack-document.js";
 import { slackClient } from "./slack-client.js";
@@ -490,5 +491,119 @@ describe("Slack contracts and transport", () => {
         }),
       ),
     ).toBe(false);
+  });
+
+  it("rejects HTML login pages and mismatched text responses during forwarded file download and defers boundary writes until retention", async () => {
+    const insertedBoundaries: unknown[] = [];
+    const dmDb = {
+      select: () => ({ from: () => ({ where: async () => [] }) }),
+      insert: () => ({
+        values: (value: unknown) => {
+          insertedBoundaries.push(value);
+          return { onConflictDoNothing: async () => [] };
+        },
+      }),
+    } as unknown as Db;
+    const dmAuthority = {
+      ...authority,
+      conversation: {
+        ...authority.conversation!,
+        externalConversationId: "slack:D0DM1",
+        isDirectMessage: true,
+      },
+    } as SlackTaskAuthority;
+    const api = vi.fn(async (method: string, args?: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      if (method === "files.info") {
+        const mime = args?.file === "F0IMG" ? "image/png" : "text/plain";
+        return {
+          file: {
+            id: String(args?.file),
+            name: args?.file === "F0IMG" ? "chart.png" : "notes.txt",
+            mimetype: mime,
+            size: 64,
+            url_private_download: `https://files.slack.com/files-pri/T1-${String(args?.file)}/download/file`,
+            shares: { private: { G0SUPPORT1: [{ ts: "1796875000.123456" }] } },
+          },
+        };
+      }
+      if (method === "conversations.info") {
+        return { channel: { id: args?.channel, is_member: true, is_private: true } };
+      }
+      if (method === "users.info") {
+        return { user: { id: "U1", team_id: "T1" } };
+      }
+      if (method === "conversations.members") {
+        return { members: ["U1"] };
+      }
+      throw new Error(`Unexpected method ${method}`);
+    });
+
+    const htmlFetch = vi.fn(
+      async () =>
+        new Response("<html><body>Sign in to Slack</body></html>", {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        }),
+    ) as unknown as typeof fetch;
+
+    const preparedHtml = await prepareSlackForwardedAttachment({
+      db: dmDb,
+      attachment: {
+        type: "file",
+        name: "notes.txt",
+        mimeType: "text/plain",
+        fetchMetadata: { kind: "slack_forwarded_file", fileId: "F0HTML" },
+      },
+      resolveContext: async () => ({
+        authority: dmAuthority,
+        api,
+        botToken: "xoxb-test",
+        destinationChannel: "D0DM1",
+      }),
+      fetchImpl: htmlFetch,
+    });
+    // Boundary must not be recorded before the attachment is retained.
+    expect(insertedBoundaries).toEqual([]);
+    await expect(preparedHtml.attachment.fetchData!()).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(insertedBoundaries).toEqual([]);
+
+    // Non-text binary file returning a text/plain error page must also fail closed.
+    const textErrorForImageFetch = vi.fn(
+      async () =>
+        new Response("Access denied", {
+          status: 200,
+          headers: { "content-type": "text/plain" },
+        }),
+    ) as unknown as typeof fetch;
+    const preparedImage = await prepareSlackForwardedAttachment({
+      db: dmDb,
+      attachment: {
+        type: "image",
+        name: "chart.png",
+        mimeType: "image/png",
+        fetchMetadata: { kind: "slack_forwarded_file", fileId: "F0IMG" },
+      },
+      resolveContext: async () => ({
+        authority: dmAuthority,
+        api,
+        botToken: "xoxb-test",
+        destinationChannel: "D0DM1",
+      }),
+      fetchImpl: textErrorForImageFetch,
+    });
+    await expect(preparedImage.attachment.fetchData!()).rejects.toMatchObject({
+      status: 403,
+    });
+
+    // Once retained, commitBoundary records slack_private_source in the provided transaction/db.
+    await preparedHtml.commitBoundary(dmDb);
+    expect(insertedBoundaries).toMatchObject([
+      {
+        kind: "slack_private_source",
+        payload: { channelId: "G0SUPPORT1", requesterId: "U1", allowedDmChannel: "D0DM1" },
+      },
+    ]);
   });
 });

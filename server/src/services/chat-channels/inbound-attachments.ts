@@ -28,7 +28,6 @@ import {
   chatActions,
   chatConversations,
   chatDeliveries,
-  chatExternalPrincipals,
   issueComments,
   issueAttachments,
 } from "@paperclipai/db";
@@ -64,12 +63,11 @@ import {
   GitHubAttachmentUnavailableError,
   prepareGitHubPublicAttachment,
 } from "../chat-github-attachments.js";
-import { slackClient, type SlackObject } from "../connectors/slack-client.js";
 import {
+  createSlackForwardedAttachmentBatch,
   isSlackForwardedAttachment,
   isSlackTransientLookupError,
-  prepareSlackForwardedAttachment,
-} from "../connectors/slack-document.js";
+} from "./slack/forwarded-attachments.js";
 
 import type {
   Attachment,
@@ -406,91 +404,21 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
       input.endpoint.provider === "microsoft-teams"
         ? AbortSignal.timeout(10_000)
         : undefined;
-    let slackBatchClient: {
-      botToken: string;
-      api: ReturnType<typeof slackClient>;
-    } | null = null;
-    const resolveSlackForwardedContext = async () => {
-      const admitted = await withCurrentAttachmentAuthorization(
-        async (tx, current) => {
-          if (!current.action.principalId || !input.endpoint.providerAccountId) {
-            throw forbidden("Slack sender is unavailable for forwarded file access");
-          }
-          const [principal] = await tx
-            .select({
-              id: chatExternalPrincipals.id,
-              externalId: chatExternalPrincipals.externalId,
-            })
-            .from(chatExternalPrincipals)
-            .where(
-              and(
-                eq(chatExternalPrincipals.companyId, input.endpoint.companyId),
-                eq(chatExternalPrincipals.id, current.action.principalId),
-                eq(chatExternalPrincipals.provider, "slack"),
-                eq(
-                  chatExternalPrincipals.providerAccountId,
-                  input.endpoint.providerAccountId,
-                ),
-                eq(chatExternalPrincipals.isBot, false),
-              ),
-            )
-            .limit(1);
-          if (!principal) {
-            throw forbidden("Slack sender is no longer available");
-          }
-          return {
-            conversation: current.conversation,
-            principalId: principal.id,
-            slackUserId: principal.externalId,
-          };
-        },
-      );
-      if (!slackBatchClient) {
-        const credentials = await resolveCredentials(input.endpoint, db, [
-          "botToken",
-        ]);
-        if (!credentials.botToken) {
-          throw forbidden("Slack bot credential is unavailable");
-        }
-        const rawApi = slackClient(credentials.botToken, fetchImpl);
-        const readCache = new Map<string, Promise<SlackObject>>();
-        const cachedApi: ReturnType<typeof slackClient> = (
-          method: string,
-          args: SlackObject = {},
-        ) => {
-          if (
-            method === "users.info" ||
-            method === "conversations.info" ||
-            method === "conversations.members"
-          ) {
-            const key = `${method}:${JSON.stringify(args)}`;
-            const existing = readCache.get(key);
-            if (existing) return existing;
-            const pending = rawApi(method, args).catch((error) => {
-              readCache.delete(key);
-              throw error;
-            });
-            readCache.set(key, pending);
-            return pending;
-          }
-          return rawApi(method, args);
-        };
-        slackBatchClient = { botToken: credentials.botToken, api: cachedApi };
-      }
-      return {
-        authority: {
-          endpoint: input.endpoint,
-          issueId: input.issueId,
-          conversation: admitted.conversation,
-          principalId: admitted.principalId,
-          slackUserId: admitted.slackUserId,
-        },
-        api: slackBatchClient.api,
-        botToken: slackBatchClient.botToken,
-        destinationChannel:
-          admitted.conversation.externalConversationId.replace(/^slack:/, ""),
-      };
-    };
+    const slackForwardedBatch =
+      input.endpoint.provider === "slack"
+        ? createSlackForwardedAttachmentBatch({
+            db,
+            endpoint: input.endpoint,
+            issueId: input.issueId,
+            resolveCredentials,
+            fetchImpl,
+            authorizeBatch: () =>
+              withCurrentAttachmentAuthorization(async (_tx, current) => ({
+                conversation: current.conversation,
+                principalId: current.action.principalId,
+              })),
+          })
+        : null;
     for (let attachment of boundedAttachments) {
       const teamsInlineImage =
         input.endpoint.provider === "microsoft-teams" &&
@@ -510,6 +438,7 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
         input.endpoint.provider === "github" ||
         slackForwardedFile ||
         sourceBoundMedia;
+      let commitAttachmentBoundary: ((tx?: DbOrTransaction) => Promise<void>) | null = null;
       try {
         if (teamsInlineImage && teamsInlineBatchSignal?.aborted) {
           omit("download_unavailable");
@@ -534,13 +463,10 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
             },
           );
         }
-        if (slackForwardedFile) {
-          attachment = await prepareSlackForwardedAttachment({
-            db,
-            attachment,
-            resolveContext: resolveSlackForwardedContext,
-            fetchImpl,
-          });
+        if (slackForwardedFile && slackForwardedBatch) {
+          const prepared = await slackForwardedBatch.prepareAttachment(attachment);
+          attachment = prepared.attachment;
+          commitAttachmentBoundary = prepared.commitBoundary;
         }
         if (
           requireCurrentAttachmentAuthorization &&
@@ -690,6 +616,9 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
             .onConflictDoNothing();
         };
         if (existingId) {
+          if (commitAttachmentBoundary) {
+            await commitAttachmentBoundary(db);
+          }
           storedIds.push(existingId);
           await registerPhotonProvenance(existingId);
           continue;
@@ -716,10 +645,14 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
         try {
           row = requireCurrentAttachmentAuthorization
             ? await withCurrentAttachmentAuthorization(
-                (tx) =>
-                  issueService(tx as unknown as Db).createAttachment(
+                async (tx) => {
+                  if (commitAttachmentBoundary) {
+                    await commitAttachmentBoundary(tx);
+                  }
+                  return issueService(tx as unknown as Db).createAttachment(
                     registration,
-                  ),
+                  );
+                },
                 sourceBoundMedia,
                 telegramMedia ? attachment : undefined,
               )
