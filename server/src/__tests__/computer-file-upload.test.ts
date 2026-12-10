@@ -851,4 +851,137 @@ describe("computer file upload routes", () => {
       .send(body);
     expect(third.status).toBe(429);
   });
+
+  it("reserves quota before awaiting S3 presignPutObject and releases on signing failure", async () => {
+    let presignStarted!: () => void;
+    const presignStartedPromise = new Promise<void>((resolve) => {
+      presignStarted = resolve;
+    });
+    let failFirstPresign!: (err: Error) => void;
+    const firstPresignGate = new Promise<never>((_resolve, reject) => {
+      failFirstPresign = reject;
+    });
+    let calls = 0;
+
+    const s3StorageMock: StorageService = {
+      provider: "s3",
+      putFile: vi.fn(),
+      getObject: vi.fn(),
+      headObject: vi.fn(async () => ({ exists: true, contentLength: 8 })),
+      deleteObject: vi.fn(async () => undefined),
+      presignPutObject: vi.fn(async (_companyId: string, objectKey: string) => {
+        calls += 1;
+        if (calls === 1) {
+          presignStarted();
+          return await firstPresignGate;
+        }
+        return {
+          url: `https://example-bucket.s3.us-east-1.amazonaws.com/${objectKey}?X-Amz-Signature=sig`,
+          method: "PUT" as const,
+          headers: { "content-type": "application/octet-stream", "content-length": "8" },
+          expiresAt: new Date("2099-01-01T00:00:00.000Z"),
+        };
+      }),
+      presignGetObject: vi.fn(),
+    };
+
+    await startTestServer({ storage: s3StorageMock, maxActiveSessionsPerCompany: 1 });
+    const body = {
+      remotePath: "s3/file.bin",
+      sizeBytes: 8,
+      sha256: sha256Hex("12345678"),
+    };
+
+    const firstReq = fetch(`${baseUrl}/api/agents/${AGENT_ID}/computer/files/upload-sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    await presignStartedPromise;
+
+    // While first presign is in flight, a concurrent request must hit the quota (429)
+    const concurrent = await request(baseUrl)
+      .post(`/api/agents/${AGENT_ID}/computer/files/upload-sessions`)
+      .send(body);
+    expect(concurrent.status).toBe(429);
+
+    // When first presign fails, quota is released so a subsequent request succeeds
+    failFirstPresign(new Error("transient_sts_failure"));
+    const firstRes = await firstReq;
+    expect(firstRes.status).toBe(500);
+
+    const retry = await request(baseUrl)
+      .post(`/api/agents/${AGENT_ID}/computer/files/upload-sessions`)
+      .send(body);
+    expect(retry.status).toBe(201);
+  });
+
+  it("deduplicates in-flight staged deletions and retries failed cleanups with backoff via runMaintenance", async () => {
+    let clock = 1_700_000_000_000;
+    let deleteCalls = 0;
+    let releaseFirstDelete!: () => void;
+    const firstDeleteGate = new Promise<void>((resolve) => {
+      releaseFirstDelete = resolve;
+    });
+
+    const baseStorage = storageService;
+    const flakyStorage: StorageService = {
+      ...baseStorage,
+      async deleteObject(companyId, objectKey, options) {
+        deleteCalls += 1;
+        if (deleteCalls === 1) {
+          await firstDeleteGate;
+          throw new Error("transient_s3_delete_error");
+        }
+        return baseStorage.deleteObject(companyId, objectKey, options);
+      },
+    };
+
+    const { uploadService } = await startTestServer({
+      storage: flakyStorage,
+      sessionTtlMs: 60_000,
+      now: () => clock,
+    });
+
+    const payload = Buffer.from("cleanup-backoff-test", "utf8");
+    const createRes = await request(baseUrl)
+      .post(`/api/agents/${AGENT_ID}/computer/files/upload-sessions`)
+      .send({
+        remotePath: "backoff.bin",
+        sizeBytes: payload.length,
+        sha256: sha256Hex(payload),
+      })
+      .expect(201);
+
+    await request(baseUrl)
+      .put(createRes.body.uploadUrl)
+      .set("content-type", "application/octet-stream")
+      .send(payload)
+      .expect(200);
+
+    expect(uploadService.nextDeadlineAt()).toBe(clock + 60_000);
+
+    // Advance past expiry and start maintenance (first delete stays in flight)
+    clock += 61_000;
+    const maintenancePromise = uploadService.runMaintenance();
+    // Overlapping request must NOT trigger a second concurrent delete for the same key
+    await request(baseUrl)
+      .post(`/api/agents/${AGENT_ID}/computer/files/upload-sessions/${createRes.body.transferId}/commit`)
+      .send({});
+    expect(deleteCalls).toBe(1);
+
+    // Fail first delete -> scheduled for backoff retry (not immediate)
+    releaseFirstDelete();
+    await maintenancePromise;
+    expect(uploadService.hasPendingCleanup()).toBe(false);
+    expect(uploadService.nextDeadlineAt()).toBe(clock + 1_000);
+
+    // Advance past backoff -> retry succeeds and clears pending cleanup
+    clock += 1_500;
+    expect(uploadService.hasPendingCleanup()).toBe(true);
+    await uploadService.runMaintenance();
+    expect(deleteCalls).toBe(2);
+    expect(uploadService.nextDeadlineAt()).toBeNull();
+    await uploadService.shutdown();
+  });
 });

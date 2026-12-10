@@ -1428,6 +1428,21 @@ export async function createApp(
   const unregisterMcpOwners = registerIdleMcpOwners(db, { config: mcpConfig, personal: publicMcpEvents, dot: dotMcpEvents, clientMirrorInstanceId:clientMirror.instanceId });
   startMcpRevocationIndexSync(db, deliveryWork);
   startMcpIngressHandoffExpiry(db, deliveryWork);
+  const computerUploadCleanupWorker = deliveryWork.register(
+    DELIVERY_QUEUES.computerUploadCleanup,
+    {
+      retryMs: 5000,
+      pausePassiveMaintenance: true,
+      async run(signal) {
+        await computerFileUploadService.runMaintenance(signal);
+      },
+      hasPending: async () => computerFileUploadService.hasPendingCleanup(),
+      nextRunAt: () => computerFileUploadService.nextDeadlineAt(),
+    },
+  );
+  const unsubscribeComputerUploadDeadlines = computerFileUploadService.onDeadlineChange(() => {
+    computerUploadCleanupWorker.wake();
+  });
   publicMcpEvents?.start(deliveryWork);
   dotMcpEvents?.start(deliveryWork);
   if (publicMcpOAuth) grokDispatcher.start(deliveryWork);
@@ -1582,7 +1597,9 @@ export async function createApp(
       jobCoordinator.stop();
       await finishServiceShutdown(() => resourceLifecycleDelivery.dispose(), async () => {
         importSpoolCleanup.unsubscribe();
+        unsubscribeComputerUploadDeadlines();
         await deliveryWork.stop();
+        await computerFileUploadService.shutdown();
         devWatcher?.close();
         viteHtmlRenderer?.dispose();
         void viteDevServer?.close().catch(() => undefined);

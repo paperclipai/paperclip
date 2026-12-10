@@ -365,7 +365,15 @@ interface TransferSessionRecord {
   expiresAtMs: number;
   status: "pending" | "committing" | "committed" | "failed";
   committedResult: CommitComputerFileUploadResponse | null;
-  expiryTimer?: ReturnType<typeof setTimeout>;
+}
+
+interface PendingCleanupEntry {
+  companyId: string;
+  objectKey: string;
+  transferId?: string;
+  inFlight: Promise<void> | null;
+  attempts: number;
+  nextRetryAtMs: number;
 }
 
 interface DownloadGrantClaims {
@@ -433,7 +441,9 @@ function parseJsonLine(text: string): Record<string, unknown> | null {
 
 export function createComputerFileUploadService(deps: ComputerFileUploadServiceDeps) {
   const sessions = new Map<string, TransferSessionRecord>();
-  const pendingCleanups = new Map<string, { companyId: string; objectKey: string }>();
+  const pendingCleanups = new Map<string, PendingCleanupEntry>();
+  const deadlineListeners = new Set<() => void>();
+  let shuttingDown = false;
   const now = deps.now ?? (() => Date.now());
   const maxBytes = deps.maxBytes ?? resolveComputerUploadMaxBytes();
   const maxActiveSessionsPerCompany =
@@ -487,60 +497,178 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
     }
   }
 
-  async function deleteStagedObject(companyId: string, objectKey: string, transferId?: string): Promise<void> {
-    pendingCleanups.set(objectKey, { companyId, objectKey });
-    try {
-      await deps.storageService.deleteObject(companyId, objectKey, { allVersions: true });
-      pendingCleanups.delete(objectKey);
-    } catch (cleanupErr) {
-      logger.warn(
-        { err: cleanupErr, companyId, transferId, objectKey },
-        "Failed to delete staged computer upload object during cleanup",
-      );
+  function notifyDeadlineChange() {
+    if (shuttingDown) return;
+    for (const listener of deadlineListeners) {
+      try {
+        listener();
+      } catch {
+        // Ignore listener errors so request paths are never disrupted.
+      }
     }
   }
 
-  function clearSessionTimer(session: TransferSessionRecord) {
-    if (session.expiryTimer) {
-      clearTimeout(session.expiryTimer);
-      session.expiryTimer = undefined;
-    }
+  function startCleanupAttempt(entry: PendingCleanupEntry, signal?: AbortSignal): Promise<void> {
+    if (entry.inFlight) return entry.inFlight;
+    if (shuttingDown || signal?.aborted) return Promise.resolve();
+    const attempt = (async () => {
+      try {
+        await deps.storageService.deleteObject(entry.companyId, entry.objectKey, {
+          allVersions: true,
+          ...(signal ? { signal } : {}),
+        });
+        pendingCleanups.delete(entry.objectKey);
+      } catch (cleanupErr) {
+        entry.attempts += 1;
+        const backoffMs = Math.min(60_000, 1_000 * 2 ** Math.min(entry.attempts - 1, 6));
+        entry.nextRetryAtMs = now() + backoffMs;
+        logger.warn(
+          {
+            err: cleanupErr,
+            companyId: entry.companyId,
+            transferId: entry.transferId,
+            objectKey: entry.objectKey,
+            attempts: entry.attempts,
+            nextRetryInMs: backoffMs,
+          },
+          "Failed to delete staged computer upload object during cleanup",
+        );
+      } finally {
+        entry.inFlight = null;
+        notifyDeadlineChange();
+      }
+    })();
+    entry.inFlight = attempt;
+    return attempt;
+  }
+
+  function enqueueStagedObjectDeletion(
+    companyId: string,
+    objectKey: string,
+    transferId?: string,
+  ): PendingCleanupEntry {
+    const existing = pendingCleanups.get(objectKey);
+    if (existing) return existing;
+    const entry: PendingCleanupEntry = {
+      companyId,
+      objectKey,
+      transferId,
+      inFlight: null,
+      attempts: 0,
+      nextRetryAtMs: now(),
+    };
+    pendingCleanups.set(objectKey, entry);
+    notifyDeadlineChange();
+    return entry;
+  }
+
+  async function deleteStagedObject(
+    companyId: string,
+    objectKey: string,
+    transferId?: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const entry = enqueueStagedObjectDeletion(companyId, objectKey, transferId);
+    await startCleanupAttempt(entry, signal);
   }
 
   function expireSession(session: TransferSessionRecord) {
-    clearSessionTimer(session);
     sessions.delete(session.transferId);
     if (session.status !== "committed") {
-      void deleteStagedObject(session.companyId, session.objectKey, session.transferId);
-    }
-  }
-
-  function scheduleSessionExpiry(session: TransferSessionRecord) {
-    clearSessionTimer(session);
-    const delayMs = Math.max(1, session.expiresAtMs - now());
-    const timer = setTimeout(() => {
-      const currentSession = sessions.get(session.transferId);
-      if (!currentSession || currentSession.status === "committing") return;
-      expireSession(currentSession);
-    }, delayMs);
-    timer.unref?.();
-    session.expiryTimer = timer;
-  }
-
-  function flushPendingCleanups() {
-    for (const { companyId, objectKey } of pendingCleanups.values()) {
-      void deleteStagedObject(companyId, objectKey);
+      const entry = enqueueStagedObjectDeletion(
+        session.companyId,
+        session.objectKey,
+        session.transferId,
+      );
+      if (!shuttingDown && !entry.inFlight && now() >= entry.nextRetryAtMs) {
+        void startCleanupAttempt(entry);
+      }
     }
   }
 
   function evictExpiredSessions() {
-    flushPendingCleanups();
     const current = now();
-    for (const session of sessions.values()) {
+    for (const session of Array.from(sessions.values())) {
       // Keep committed sessions for a short idempotency window (until expiresAtMs)
       if (session.status !== "committing" && current > session.expiresAtMs) {
         expireSession(session);
       }
+    }
+    if (!shuttingDown) {
+      for (const entry of pendingCleanups.values()) {
+        if (!entry.inFlight && current >= entry.nextRetryAtMs) {
+          void startCleanupAttempt(entry);
+        }
+      }
+    }
+  }
+
+  function nextDeadlineAt(): number | null {
+    if (shuttingDown) return null;
+    let earliest: number | null = null;
+    for (const session of sessions.values()) {
+      if (session.status === "committing") continue;
+      if (earliest === null || session.expiresAtMs < earliest) {
+        earliest = session.expiresAtMs;
+      }
+    }
+    for (const entry of pendingCleanups.values()) {
+      if (entry.inFlight) continue;
+      if (earliest === null || entry.nextRetryAtMs < earliest) {
+        earliest = entry.nextRetryAtMs;
+      }
+    }
+    return earliest;
+  }
+
+  function hasPendingCleanup(): boolean {
+    if (shuttingDown) return false;
+    const current = now();
+    for (const session of sessions.values()) {
+      if (session.status !== "committing" && current >= session.expiresAtMs) {
+        return true;
+      }
+    }
+    for (const entry of pendingCleanups.values()) {
+      if (!entry.inFlight && current >= entry.nextRetryAtMs) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function runMaintenance(signal?: AbortSignal): Promise<void> {
+    if (shuttingDown || signal?.aborted) return;
+    const current = now();
+    for (const session of Array.from(sessions.values())) {
+      if (signal?.aborted || shuttingDown) return;
+      if (session.status !== "committing" && current >= session.expiresAtMs) {
+        sessions.delete(session.transferId);
+        if (session.status !== "committed") {
+          enqueueStagedObjectDeletion(session.companyId, session.objectKey, session.transferId);
+        }
+      }
+    }
+    const due: Promise<void>[] = [];
+    for (const entry of Array.from(pendingCleanups.values())) {
+      if (signal?.aborted || shuttingDown) break;
+      if (!entry.inFlight && current >= entry.nextRetryAtMs) {
+        due.push(startCleanupAttempt(entry, signal));
+      }
+    }
+    if (due.length > 0) {
+      await Promise.allSettled(due);
+    }
+  }
+
+  async function shutdown(): Promise<void> {
+    shuttingDown = true;
+    deadlineListeners.clear();
+    const inFlight = Array.from(pendingCleanups.values())
+      .map((entry) => entry.inFlight)
+      .filter((p): p is Promise<void> => p !== null);
+    if (inFlight.length > 0) {
+      await Promise.allSettled(inFlight);
     }
   }
 
@@ -694,6 +822,18 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
       return sessions.get(transferId) ?? null;
     },
 
+    onDeadlineChange(listener: () => void): () => void {
+      deadlineListeners.add(listener);
+      return () => {
+        deadlineListeners.delete(listener);
+      };
+    },
+
+    nextDeadlineAt,
+    hasPendingCleanup,
+    runMaintenance,
+    shutdown,
+
     verifyLocalDownloadGrant,
 
     async createSession(input: {
@@ -754,28 +894,12 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
       const expiresAtMs = now() + sessionTtlMs;
       const expiresInSeconds = Math.max(1, Math.ceil(sessionTtlMs / 1000));
 
-      let uploadTarget: ComputerFileUploadTarget;
-      let uploadUrl: string;
-      let uploadHeaders: Record<string, string>;
-      let expiresAtIso: string;
+      const uploadTarget: ComputerFileUploadTarget = deps.storageService.presignPutObject
+        ? "s3_presigned"
+        : "local_stream";
 
-      if (deps.storageService.presignPutObject) {
-        const presigned = await deps.storageService.presignPutObject(input.companyId, objectKey, {
-          expiresInSeconds,
-          contentType: "application/octet-stream",
-          contentLength: transferSizeBytes,
-        });
-        uploadTarget = "s3_presigned";
-        uploadUrl = presigned.url;
-        uploadHeaders = presigned.headers;
-        expiresAtIso = presigned.expiresAt.toISOString();
-      } else {
-        uploadTarget = "local_stream";
-        uploadUrl = `/api/computer-transfers/${encodeURIComponent(transferId)}/content`;
-        uploadHeaders = { "content-type": "application/octet-stream" };
-        expiresAtIso = new Date(expiresAtMs).toISOString();
-      }
-
+      // Reserve the company's session and byte quota synchronously before awaiting
+      // S3 credential/presign work so concurrent requests cannot exceed the quota.
       const record: TransferSessionRecord = {
         transferId,
         companyId: input.companyId,
@@ -795,7 +919,33 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
         committedResult: null,
       };
       sessions.set(transferId, record);
-      scheduleSessionExpiry(record);
+
+      let uploadUrl: string;
+      let uploadHeaders: Record<string, string>;
+      let expiresAtIso: string;
+
+      if (deps.storageService.presignPutObject) {
+        try {
+          const presigned = await deps.storageService.presignPutObject(input.companyId, objectKey, {
+            expiresInSeconds,
+            contentType: "application/octet-stream",
+            contentLength: transferSizeBytes,
+          });
+          uploadUrl = presigned.url;
+          uploadHeaders = presigned.headers;
+          expiresAtIso = presigned.expiresAt.toISOString();
+          record.expiresAtMs = presigned.expiresAt.getTime();
+        } catch (err) {
+          sessions.delete(transferId);
+          throw err;
+        }
+      } else {
+        uploadUrl = `/api/computer-transfers/${encodeURIComponent(transferId)}/content`;
+        uploadHeaders = { "content-type": "application/octet-stream" };
+        expiresAtIso = new Date(expiresAtMs).toISOString();
+      }
+
+      notifyDeadlineChange();
 
       return {
         transferId,
@@ -911,7 +1061,6 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
         });
       }
       if (now() > session.expiresAtMs) {
-        clearSessionTimer(session);
         sessions.delete(input.transferId);
         await deleteStagedObject(session.companyId, session.objectKey, session.transferId);
         throw new HttpError(410, "Upload session has expired", { code: "transfer_expired" });
