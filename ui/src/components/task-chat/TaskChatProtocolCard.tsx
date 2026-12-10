@@ -57,6 +57,7 @@ import { TaskChatDiffCounts, TaskChatDiffView } from "./TaskChatDiffView";
 import { parseUnifiedDiffLines } from "./diff-lines";
 import { useArtifactsV1Enabled } from "@/hooks/useArtifactsV1Enabled";
 import { ArtifactFileRow, ArtifactRow, fileRowSourceFromAttachment, fileRowSourceFromWorkProduct, subjectFromAttachment, subjectFromDocumentSummary, subjectFromWorkProduct, workProductStateBadge } from "@/components/artifacts/v1";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 
 export interface TaskChatProtocolCardProps {
   item: TaskChatProtocolItem;
@@ -284,7 +285,7 @@ function PlanProposalCard({ item }: { item: TaskChatProviderActivityItem }) {
       </summary>
       {item.output ? (
         <div className="mt-1 rounded-md border border-border bg-muted/25 px-4 py-3 text-sm" data-testid="task-chat-plan-proposal-body">
-          <MarkdownBody mediaMode="reference">{item.output}</MarkdownBody>
+          <MarkdownBody mediaMode="reference" replayContent={chatReplayContent({ partial: item.outputTruncated })}>{item.output}</MarkdownBody>
         </div>
       ) : null}
     </details>
@@ -400,7 +401,7 @@ function ProviderActivityCard({
             </dl>
           ) : null}
           {item.output ? (
-            <pre className="mt-2 max-h-(--sz-64) overflow-auto whitespace-pre-wrap rounded-sm bg-muted/50 p-2 font-mono text-xs text-foreground">
+            <pre className={cn("mt-2 max-h-(--sz-64) overflow-auto whitespace-pre-wrap rounded-sm bg-muted/50 p-2 font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>
               {item.output}
             </pre>
           ) : null}
@@ -612,7 +613,7 @@ function WorkspaceFileCard({ item }: { item: TaskChatWorkspaceFileItem }) {
             </p>
           ) : item.presentation === "document" ? (
             <div className="max-h-(--sz-70vh) overflow-auto rounded-sm bg-muted/30 p-3">
-              <MarkdownBody>{item.preview}</MarkdownBody>
+              <MarkdownBody replayContent={chatReplayContent({ partial: item.previewTruncated })}>{item.preview}</MarkdownBody>
             </div>
           ) : item.presentation === "image" &&
             item.mediaType?.startsWith("image/") &&
@@ -623,7 +624,7 @@ function WorkspaceFileCard({ item }: { item: TaskChatWorkspaceFileItem }) {
               src={item.preview}
             />
           ) : (
-            <pre className="max-h-(--sz-70vh) overflow-auto whitespace-pre-wrap rounded-sm bg-muted/50 p-3 font-mono text-xs">
+            <pre className={cn("max-h-(--sz-70vh) overflow-auto whitespace-pre-wrap rounded-sm bg-muted/50 p-3 font-mono text-xs", item.previewTruncated ? ANALYTICS_MASK_CLASS : ANALYTICS_WORK_CONTENT_CLASS)}>
               {item.preview}
             </pre>
           )}

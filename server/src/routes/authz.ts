@@ -3,6 +3,7 @@ import type { SecretBindingTargetType } from "@paperclipai/shared";
 import { forbidden, HttpError, unauthorized } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { responsibleUserAuthzShadowMode } from "../services/authorization.js";
+import { dashboardConversationReadable, type DashboardConversationFields } from "../services/responsibility-privacy.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 
 function throwOrShadowResponsibleUserCompanyAccessDeny(
@@ -238,6 +239,25 @@ export function assertCompanyAccess(req: Request, companyId: string) {
     }
   }
   if (req.actor.type === "board" && req.actor.source !== "local_implicit") {
+    if (req.actor.source === "board_key") {
+      if (req.actor.keyCompanyId && req.actor.keyCompanyId !== companyId) {
+        throw forbidden("Board API key is scoped to another company", {
+          code: "company_scope_denied",
+        });
+      }
+      if (req.actor.keyScopes) {
+        const hasChannelRestriction = Array.isArray(req.actor.keyScopes.channels);
+        const actionsList = req.actor.keyScopes.actions;
+        const allowsWildcardAction =
+          Array.isArray(actionsList) &&
+          actionsList.some((action) => action.trim() === "*");
+        if (hasChannelRestriction || (Array.isArray(actionsList) && !allowsWildcardAction)) {
+          throw forbidden("Scoped board API key cannot access unrestricted company routes", {
+            code: "scope_denied",
+          });
+        }
+      }
+    }
     const allowedCompanies = req.actor.companyIds ?? [];
     if (!allowedCompanies.includes(companyId)) {
       throw forbidden("User does not have access to this company");
@@ -315,7 +335,7 @@ export function hasCompanyAccess(req: Request, companyId: string): boolean {
  * Routes with bespoke not-found behavior (legacy `200 []` contracts,
  * audit-logged denials) should still compose `hasCompanyAccess` directly.
  */
-export async function getAccessibleResource<T extends { companyId: string }>(
+export async function getAccessibleResource<T extends { companyId: string } & DashboardConversationFields>(
   req: Request,
   res: Response,
   resource: T | null | undefined | Promise<T | null | undefined>,
@@ -323,7 +343,7 @@ export async function getAccessibleResource<T extends { companyId: string }>(
   notFoundBody: Record<string, unknown> = { error: notFoundMessage },
 ): Promise<T | null> {
   const resolved = await resource;
-  if (!resolved || !hasCompanyAccess(req, resolved.companyId)) {
+  if (!resolved || !hasCompanyAccess(req, resolved.companyId) || !dashboardConversationReadable(req.actor, resolved)) {
     res.status(404).json(notFoundBody);
     return null;
   }

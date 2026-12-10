@@ -4,7 +4,7 @@ import pc from "picocolors";
 import type { Agent, Company } from "@paperclipai/shared";
 import { createAgentKeySchema, createBoardApiKeySchema } from "@paperclipai/shared";
 import { loginBoardCli } from "../../client/board-auth.js";
-import { PaperclipApiClient } from "../../client/http.js";
+import { ApiRequestError, PaperclipApiClient } from "../../client/http.js";
 import { resolveProfile, readContext, setCurrentProfile, upsertProfile } from "../../client/context.js";
 import {
   addCommonClientOptions,
@@ -71,7 +71,10 @@ async function connectWizard(opts: ConnectOptions) {
   assertNotCancelled(apiBaseInput);
   const apiBase = normalizeApiBase(String(apiBaseInput || initialApiBase));
   console.log(pc.dim(`Checking ${apiBase}/api/health ...`));
-  await verifyHealth(apiBase);
+  const health = await verifyHealth(apiBase);
+  if (health.authRequired) {
+    console.log(pc.dim("Authentication required; proceeding to browser login ..."));
+  }
 
   const boardLogin = await loginBoardCli({
     apiBase,
@@ -80,6 +83,9 @@ async function connectWizard(opts: ConnectOptions) {
     command: "paperclipai connect",
   });
   const boardApi = new PaperclipApiClient({ apiBase, apiKey: boardLogin.token });
+  if (health.authRequired) {
+    await boardApi.get("/api/health");
+  }
   const companies = (await boardApi.get<Company[]>("/api/companies")) ?? [];
 
   const persona = await choosePersona(opts.persona);
@@ -156,9 +162,17 @@ async function connectWizard(opts: ConnectOptions) {
   };
 }
 
-async function verifyHealth(apiBase: string): Promise<void> {
+async function verifyHealth(apiBase: string): Promise<{ authRequired: boolean }> {
   const api = new PaperclipApiClient({ apiBase });
-  await api.get("/api/health");
+  try {
+    await api.get("/api/health");
+    return { authRequired: false };
+  } catch (err) {
+    if (err instanceof ApiRequestError && err.status === 401) {
+      return { authRequired: true };
+    }
+    throw err;
+  }
 }
 
 async function choosePersona(input: string | undefined): Promise<"board" | "agent"> {

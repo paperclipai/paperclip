@@ -1,12 +1,11 @@
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { notifyNativeResponsePresentation } from "./native-response-presentation-notifications.js";
-import { nativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
+import { readNativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
   heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { extractIssueReferenceMatches } from "@paperclipai/shared";
-import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
-import { instanceSettingsService } from "./instance-settings.js";
+import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 
 export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
@@ -23,6 +22,14 @@ const activeRuns = ["queued", "scheduled_retry", "running"];
 function ids(run: Run): string[] {
   const value = run.contextSnapshot?.chatCompletionDeliveryIds;
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
+}
+
+export class ChatCompletionSupersededError extends Error {
+  readonly code = "chat_completion_superseded";
+  constructor() {
+    super("chat_completion_superseded");
+    this.name = "ChatCompletionSupersededError";
+  }
 }
 
 /** Human-confirmed suggestions use the same durable audience as native create_task.
@@ -149,13 +156,24 @@ export async function recordCompletedHandoffRead(db: Db, input: {
   companyId: string; agentId: string; runId: string;
   task: { id: string; status: string; statusVersion?: number | null };
 }) {
-  if (input.task.status !== "done" || typeof input.task.statusVersion !== "number") return;
-  const [handoff] = await db.select({ agentId: handoffs.agentId }).from(handoffs)
-    .where(and(eq(handoffs.taskId, input.task.id), eq(handoffs.companyId, input.companyId)));
-  if (handoff?.agentId !== input.agentId) return;
-  await appendHeartbeatRunEvent(db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId,
+  await recordCompletedHandoffReads(db, { ...input, tasks: [input.task] });
+}
+
+/** One lookup and one event append statement for a batch; payloads stay compatible with single reads. */
+export async function recordCompletedHandoffReads(db: Db, input: {
+  companyId: string; agentId: string; runId: string;
+  tasks: ReadonlyArray<{ id: string; status: string; statusVersion?: number | null }>;
+}) {
+  const completed = input.tasks.filter(task => task.status === "done" && typeof task.statusVersion === "number");
+  if (!completed.length) return;
+  const rows = await db.select({ taskId: handoffs.taskId }).from(handoffs)
+    .where(and(inArray(handoffs.taskId, completed.map(task => task.id)), eq(handoffs.companyId, input.companyId), eq(handoffs.agentId, input.agentId)));
+  const matching = new Set(rows.map(row => row.taskId));
+  await appendHeartbeatRunEventBatch(db, completed.filter(task => matching.has(task.id)).map(task => ({
+    companyId: input.companyId, runId: input.runId, agentId: input.agentId,
     eventType: COMPLETED_HANDOFF_READ_EVENT, stream: "system", level: "info",
-    payload: { taskId: input.task.id, statusVersion: input.task.statusVersion } });
+    payload: { taskId: task.id, statusVersion: task.statusVersion },
+  })));
 }
 
 /** A reply in this conversation already reported this completion when a turn of the same
@@ -232,7 +250,7 @@ export async function prepareChatCompletionTurn(db: Db, run: Run): Promise<Run> 
     const initialIds = ids(run);
     // Only completion wakes absorb pending events; ordinary user turns retain their existing input.
     if (initialIds.length === 0 && run.contextSnapshot?.wakeReason !== CHAT_COMPLETION_WAKE_REASON) return run;
-    if (run.contextSnapshot?.conversationSessionGeneration !== source.conversationSessionGeneration) throw new Error("chat_completion_superseded");
+    if (run.contextSnapshot?.conversationSessionGeneration !== source.conversationSessionGeneration) throw new ChatCompletionSupersededError();
     const rows = await tx.select({ delivery: deliveries }).from(deliveries).innerJoin(handoffs, eq(handoffs.taskId, deliveries.taskId))
       .where(and(eq(deliveries.companyId, run.companyId), eq(handoffs.conversationId, issueId),
         eq(handoffs.agentId, run.agentId), eq(handoffs.sessionGeneration, source.conversationSessionGeneration),
@@ -260,7 +278,7 @@ export async function prepareChatCompletionTurn(db: Db, run: Run): Promise<Run> 
       await tx.update(heartbeatRuns).set({ contextSnapshot }).where(eq(heartbeatRuns.id, run.id));
       return { ...run, contextSnapshot };
     }
-    if (accepted.length === 0) throw new Error("chat_completion_superseded");
+    if (accepted.length === 0) throw new ChatCompletionSupersededError();
     const contextSnapshot = { ...run.contextSnapshot, chatCompletionDeliveryIds: accepted, chatCompletionUpdates: updates };
     await tx.update(heartbeatRuns).set({ contextSnapshot }).where(eq(heartbeatRuns.id, run.id));
     return { ...run, contextSnapshot };
@@ -318,7 +336,6 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
       if (!row || !current(row)) {
         await db.update(deliveries).set({ status: "superseded" }).where(eq(deliveries.id, id)); return;
       }
-      if (!(await instanceSettingsService(db).getExperimental()).enableAgentChat) return;
       const [agent] = await db.select().from(agents).where(and(eq(agents.id, row.handoff.agentId), eq(agents.companyId, claimed.companyId)));
       if (!agent || ["paused", "terminated"].includes(agent.status)) return;
       const key = `chat-completion:${id}:${claimed.attempts}`;
@@ -336,8 +353,7 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
           const deferred = await db.transaction(async tx => {
 
 
-            const candidates = nativeResponsePresentationCandidates(scope).as("pending_native_completion_reply");
-            const [response] = await tx.select().from(candidates);
+            const [response] = await readNativeResponsePresentationCandidates(tx, scope);
             if (!response || Date.now() >= presentationDeadline) return false;
             await notifyNativeResponsePresentation(tx, scope);
             const updated = await tx.update(deliveries).set({ nextAttemptAt: new Date(Math.min(presentationDeadline, Math.max(

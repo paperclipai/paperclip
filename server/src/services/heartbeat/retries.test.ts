@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns, issues, projects, projectWorkspaces } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, projects, projectWorkspaces } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
@@ -12,6 +12,7 @@ import * as legacy from "../heartbeat.js";
 import { createHeartbeatRunState } from "./run-state.js";
 import { pendingCaseHandoffForRun } from "./case-handoff-lifecycle.js";
 import * as extracted from "./retries.js";
+import { REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../remote-workspace-writer-hold.js";
 import type { HeartbeatRetryDependencies } from "./retries.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -86,6 +87,18 @@ describe("heartbeat retry module callbacks", () => {
     for (const callback of Object.values(deps.runDispatch)) expect(callback).not.toHaveBeenCalled();
   });
 
+  it("does not schedule provider work for a quota that needs account repair", async () => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    const run = { ...unitRun(), errorCode: "provider_quota", resultJson: { errorFamily: "provider_quota",
+      providerFailure: { schema: "paperclip.provider-failure.v1", provider: "openai", phase: "turn",
+        category: "quota_exhausted", message: "Check billing", retryability: "requires_action" } } } as Run;
+    const result = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(run, {} as Agent);
+    expect(result).toMatchObject({ outcome: "not_scheduled", issueId: "issue" });
+    expect(database.access).not.toHaveBeenCalled();
+    expect(deps.appendRunEvent).not.toHaveBeenCalled();
+  });
+
   it.each(["missing_run", "missing_agent"] as const)("keeps %s lookup behavior and requests the full source result", async (outcome) => {
     const database = guardedDatabase();
     const deps = callbacks();
@@ -128,6 +141,25 @@ describe("heartbeat retry module callbacks", () => {
     expect(database.access).not.toHaveBeenCalled();
   });
 
+  it("gives every caller the updating-runtime wait budget and reports its exhaustion", async () => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    const run = { ...unitRun(), status: "failed", errorCode: "workspace_runtime_updating", scheduledRetryReason: "runtime_update_wait", scheduledRetryAttempt: 30,
+      contextSnapshot: { issueId: "issue", executionRetryAccounting: { version: 1, failureRetries: 0, maxTurnContinuations: 0 } } } as Run;
+    const retry = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(run, { adapterType: "codex_local" } as Agent);
+    expect(retry).toMatchObject({ outcome: "retry_exhausted", attempt: 31, maxAttempts: 30 });
+    expect(deps.appendRunEvent).toHaveBeenCalledWith(run, expect.objectContaining({
+      retryExhaustion: { retryReason: "runtime_update_wait", scheduledRetryAttempt: 30, maxAttempts: 30 },
+    }));
+    expect(extracted.failedRunRetryBudgetSpent(run)).toBe(true);
+    // Two transient failures before the update began do not shorten the wait.
+    expect(extracted.failedRunRetryBudgetSpent({ ...run, scheduledRetryAttempt: 29, contextSnapshot: { issueId: "issue",
+      executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 } } })).toBe(false);
+    expect(extracted.failedRunRetryBudgetSpent({ ...run, scheduledRetryReason: "transient_failure", scheduledRetryAttempt: 2,
+      contextSnapshot: { issueId: "issue", executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 } } })).toBe(false);
+    expect(database.access).not.toHaveBeenCalled();
+  });
+
   it("ends an answered interaction's storage wait at its limit and escalates it", async () => {
     const database = guardedDatabase();
     const deps = callbacks();
@@ -138,6 +170,18 @@ describe("heartbeat retry module callbacks", () => {
     const retry = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(run, { adapterType: "codex_local" } as Agent);
     expect(retry).toMatchObject({ outcome: "retry_exhausted", maxAttempts: 10 });
     expect(deps.escalatePlanApprovalResumeFailureNeedsAttention).toHaveBeenCalledWith(expect.objectContaining({ run, maxAttempts: 10 }));
+  });
+
+  it("ends an answered interaction's runtime update wait at its limit and escalates it", async () => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    const run = { ...unitRun(), status: "failed", errorCode: "workspace_runtime_updating", scheduledRetryReason: "runtime_update_wait", scheduledRetryAttempt: 30,
+      contextSnapshot: { issueId: "issue", interactionId: "interaction-1", interactionStatus: "accepted", interactionKind: "request_confirmation",
+        mutation: "interaction", retryReason: "runtime_update_wait",
+        executionRetryAccounting: { version: 1, failureRetries: 0, maxTurnContinuations: 0 } } } as Run;
+    const retry = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(run, { adapterType: "codex_local" } as Agent);
+    expect(retry).toMatchObject({ outcome: "retry_exhausted", maxAttempts: 30 });
+    expect(deps.escalatePlanApprovalResumeFailureNeedsAttention).toHaveBeenCalledWith(expect.objectContaining({ run, maxAttempts: 30 }));
   });
 
   it("leaves successor work to the committed case handoff without retry escalation", async () => {
@@ -153,6 +197,28 @@ describe("heartbeat retry module callbacks", () => {
     expect(deps.hasCaseHandoffForRun).toHaveBeenCalledWith(run);
     expect(deps.appendRunEvent).not.toHaveBeenCalled();
     expect(deps.escalatePlanApprovalResumeFailureNeedsAttention).not.toHaveBeenCalled();
+    expect(database.access).not.toHaveBeenCalled();
+  });
+
+  it("does not schedule a transient retry for a run cancelled by issue reassignment", async () => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    const run = {
+      ...unitRun(),
+      status: "cancelled",
+      errorCode: "issue_reassigned",
+      error: "Cancelled before issue reassignment",
+    } as Run;
+    const retry = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(
+      run,
+      { adapterType: "codex_local" } as Agent,
+    );
+    expect(retry).toMatchObject({
+      outcome: "not_scheduled",
+      errorCode: "issue_reassigned",
+      issueId: "issue",
+    });
+    expect(deps.appendRunEvent).not.toHaveBeenCalled();
     expect(database.access).not.toHaveBeenCalled();
   });
 
@@ -328,6 +394,34 @@ describePostgres("heartbeat retry module database wiring", () => {
       await db.delete(issues).where(eq(issues.companyId, companyId));
       await db.delete(projectWorkspaces).where(eq(projectWorkspaces.companyId, companyId));
       await db.delete(projects).where(eq(projects.companyId, companyId));
+    }
+  });
+
+  it("does not retry a setup failure while its workspace's writer hold refuses a start, and retries once it is free", async () => {
+    const { run, agent, issue, companyId } = await fixture();
+    const [writer] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, scopeKind: "issue", issueId: issue.id,
+      status: "failed", errorCode: "native_finalization_superseded", finishedAt: new Date(now.getTime() - 9 * 3_600_000),
+      contextSnapshot: { issueId: issue.id } }).returning();
+    const remoteWorkspace = { schema: "paperclip.remote-workspace.v1", epoch: 3, snapshotId: randomUUID(), source: { kind: "empty" },
+      writerRunId: writer!.id, dirty: true, location: null };
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId, sourceIssueId: issue.id, name: "Task workspace",
+      mode: "isolated_workspace", strategyType: "project_primary", status: "active", providerType: "cloud_sandbox",
+      metadata: { remoteWorkspace } }).returning();
+    try {
+      await db.update(issues).set({ executionWorkspaceId: workspace!.id }).where(eq(issues.id, issue.id));
+      const [failed] = await db.update(heartbeatRuns).set({ errorCode: "setup_failed", error: REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE })
+        .where(eq(heartbeatRuns.id, run.id)).returning();
+      const { retries } = boundRetries();
+      expect(await retries.scheduleBoundedRetryForRun(failed!, agent, { now }))
+        .toMatchObject({ outcome: "not_scheduled", errorCode: "remote_workspace_writer_pending", issueId: issue.id });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id))).toEqual([]);
+
+      await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: { ...remoteWorkspace, epoch: 4, writerRunId: null, dirty: false } } })
+        .where(eq(executionWorkspaces.id, workspace!.id));
+      expect(await retries.scheduleBoundedRetryForRun(failed!, agent, { now })).toMatchObject({ outcome: "scheduled" });
+    } finally {
+      await db.update(issues).set({ executionWorkspaceId: null }).where(eq(issues.id, issue.id));
+      await db.delete(executionWorkspaces).where(eq(executionWorkspaces.companyId, companyId));
     }
   });
 
