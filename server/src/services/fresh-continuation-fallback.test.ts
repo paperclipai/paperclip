@@ -1,10 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import {
   activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions,
   heartbeatRunEvents, issueComments, issues, nativeRunFinalizations, toolInvocations, companyMemberships,
 } from "@paperclipai/db";
+import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
 import { PENDING_CONTINUATION_BOUND_MS } from "./recovery-continuation-pacing.js";
@@ -43,6 +48,8 @@ type Seed = {
   /** How today's code leaves the run: an active hold (before disposition) or a settled-but-blocked hold (older releases). */
   hold?: "active" | "settled_blocked" | "none";
   coordinatorState?: string;
+  /** The hold's cause, when the run's own failure code blocked the task directly. */
+  holdCause?: string;
 };
 
 suite("fresh-continuation fallback", () => {
@@ -90,7 +97,7 @@ suite("fresh-continuation fallback", () => {
         : { runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } } }) });
     if (seed.runtime === "native") {
       await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "terminal_failure",
-        recoveryState: seed.coordinatorState ?? "blocked", failureCode: "native_continuation_requires_reconciliation", leaseOwner: null });
+        recoveryState: seed.coordinatorState ?? "blocked", failureCode: seed.holdCause ?? "native_continuation_requires_reconciliation", leaseOwner: null });
     }
     let actionId: string | null = null;
     if ((seed.hold ?? "active") !== "none") {
@@ -99,7 +106,7 @@ suite("fresh-continuation fallback", () => {
       const [action] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
         status: settled ? "resolved" : "active", outcome: settled ? "blocked" : null, resolvedAt: settled ? finishedAt : null,
         ownerType: "board", returnOwnerAgentId: agentId,
-        cause: native ? "native_continuation_requires_reconciliation" : "legacy_execution_requires_reconciliation",
+        cause: seed.holdCause ?? (native ? "native_continuation_requires_reconciliation" : "legacy_execution_requires_reconciliation"),
         fingerprint: native ? `native-continuation:${runId}` : `legacy-execution:${runId}`,
         nextAction: "Inspect the original failure and reconcile the previous execution before continuing. Automatic recovery cannot start another incident.",
         maxAttempts: 3, createdAt: finishedAt,
@@ -122,6 +129,15 @@ suite("fresh-continuation fallback", () => {
     const heartbeat = heartbeatService(db);
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     await deliverReconciledExecutions(db, heartbeat.wakeup);
+  }
+
+  async function deliverOneSuccessor(f: { issueId: string; runId: string }) {
+    expect(await getExecutionBlocker(db, companyId, f.issueId)).toBeNull();
+    await occupySlot();
+    await deliver();
+    const next = await successors(f.runId);
+    expect(next).toHaveLength(1);
+    return next[0]!;
   }
 
   async function expectOneFreshSuccessor(f: { issueId: string; runId: string }) {
@@ -175,6 +191,41 @@ suite("fresh-continuation fallback", () => {
     const f = await unfinishedRun({ runtime: "native", ...seed });
     await settleUnrecoverableExecutions(db);
     await expectOneFreshSuccessor(f);
+  }, 60_000);
+
+  // paperclip.staging, 2026-11-25: a replaced OpenCode session was built
+  // without its launch inputs, and the run failed as an incompatible provider
+  // pack. The pack was fine; a fresh run prepares those inputs again, so the
+  // task held by an older release continues without a Retry.
+  it.each([
+    "runner_remote_provider_artifact_incompatible: OpenCode executable is missing from the provider pack",
+    // As a wrapping layer records it, with a prefix and trailing detail.
+    "runner_ingress_unavailable: runnerd process failed: runner_remote_provider_artifact_incompatible: "
+      + "OpenCode executable is missing from the provider pack (attempt=2)",
+  ])("continues a task blocked because the controller left out the OpenCode launch inputs (%s)", async error => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "runner_remote_provider_artifact_incompatible",
+      error, holdCause: "runner_remote_provider_artifact_incompatible" });
+    await settleUnrecoverableExecutions(db);
+    // The continuation settles the hold it started from, so a second pass
+    // neither selects it again nor starts another run.
+    expect(await evidenceOf(f.actionId!)).toMatchObject({ status: "resolved" });
+    await settleUnrecoverableExecutions(db);
+    const next = await deliverOneSuccessor(f);
+    expect(next.contextSnapshot).toMatchObject({ issueId: f.issueId, previousRunId: f.runId, forceFreshSession: true });
+    await settleUnrecoverableExecutions(db);
+    await deliver();
+    expect(await successors(f.runId)).toHaveLength(1);
+    expect(await evidenceOf(f.actionId!)).toMatchObject({ status: "resolved" });
+  }, 60_000);
+
+  it("leaves a task blocked by a genuinely incompatible provider pack for a person", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "runner_remote_provider_artifact_incompatible",
+      error: "runner_remote_provider_artifact_incompatible: provider pack manifest digest mismatch",
+      holdCause: "runner_remote_provider_artifact_incompatible" });
+    await settleUnrecoverableExecutions(db);
+    await deliver();
+    expect(await successors(f.runId)).toHaveLength(0);
+    expect(await issue(f.issueId)).toMatchObject({ status: "blocked" });
   }, 60_000);
 
   // Staging: the person had already pressed Retry, and the automatic successor
@@ -1604,5 +1655,200 @@ suite("fresh-continuation fallback", () => {
     const decided = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
     expect(decided).toMatchObject({ kind: "continued", isolation: "writer_ended", delivery: "recorded" });
     expect(await issue(f.issueId)).toMatchObject({ executionWorkspaceId: workspace!.id, workspaceBindingRevision: 1 });
+  }, 60_000);
+
+  it("bounds accumulated recoveryOutcomes so long-lived tasks stay within the durable PRP command limit", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", hold: "none" });
+    const baseTimeMs = Date.parse("2026-12-04T00:00:00.000Z");
+    const totalRows = 240;
+    const sourceRowIndex = 5;
+    const seededIds: string[] = [];
+    const rows = Array.from({ length: totalRows }, (_, index) => {
+      const id = randomUUID();
+      seededIds.push(id);
+      const runId = index === sourceRowIndex ? f.runId : randomUUID();
+      const recordedAt = new Date(baseTimeMs + index * 60_000);
+      return {
+        id,
+        companyId,
+        sourceIssueId: f.issueId,
+        kind: "active_run_watchdog",
+        status: "resolved",
+        ownerType: "board",
+        cause: "native_continuation_requires_reconciliation",
+        fingerprint: `fresh-continuation-bound-${index}`,
+        nextAction: "continue",
+        outcome: "restored",
+        resolvedAt: recordedAt,
+        createdAt: recordedAt,
+        updatedAt: recordedAt,
+        evidence: {
+          runId,
+          executionReconciliation: {
+            runId,
+            actorId: "fresh-continuation",
+            recordedAt: recordedAt.toISOString(),
+            actionOutcome: "mixed",
+            providerStopped: true,
+            providerStopProof: "writer_ended",
+            outcomeEvidence: `${freshContinuationNote({ runId, unverified: [], workspace: "restored_last_save" })} ${"Additional prior run context details. ".repeat(16)}`,
+            workspaceRepairEvidence: `The continuation of run ${runId} starts from the task's last saved workspace; no unverified files are applied.`,
+          },
+        },
+      };
+    });
+    await db.insert(issueRecoveryActions).values(rows);
+
+    const continuation = await buildExecutionContinuation({
+      db,
+      companyId,
+      issueId: f.issueId,
+      agentId,
+      context: { previousRunId: f.runId },
+      summary: null,
+      exposeLowTrustRaw: false,
+    });
+    const prompt = renderPaperclipWakePrompt({ executionContinuation: continuation });
+
+    const root = mkdtempSync(join(tmpdir(), "continuation-recovery-outcomes-prp-"));
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity: {
+        runnerInstanceId: "fixture-runner",
+        environmentLeaseId: "fixture-lease",
+        runId: f.runId,
+        normalizedSessionId: "fixture-session",
+        turnId: "fixture-turn",
+        itemId: "fixture-item",
+      },
+      expectedRunnerVersion: "0.3.0",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    try {
+      expect(() => core.queueCommand("turn.start", { prompt, launchData: "x".repeat(160 * 1024) })).not.toThrow();
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+
+    const outcomes = continuation.recoveryOutcomes ?? [];
+    expect(outcomes.length).toBeLessThanOrEqual(8);
+    expect(outcomes.length).toBeGreaterThanOrEqual(2);
+    expect(Buffer.byteLength(JSON.stringify(outcomes), "utf8")).toBeLessThanOrEqual(32 * 1024);
+    const outcomeIds = outcomes.map((entry) => entry.recoveryActionId);
+    expect(outcomeIds[0]).toBe(seededIds[sourceRowIndex]);
+    expect(outcomeIds.at(-1)).toBe(seededIds[totalRows - 1]);
+    expect(outcomeIds).toEqual([
+      seededIds[sourceRowIndex],
+      ...seededIds.slice(totalRows - (outcomes.length - 1)),
+    ]);
+    const stored = await db.select({ id: issueRecoveryActions.id })
+      .from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, f.issueId)));
+    expect(stored).toHaveLength(totalRows);
+  }, 60_000);
+
+  it("enforces the recoveryOutcomes byte budget and compacts an oversized single decision", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", hold: "none" });
+    const baseTimeMs = Date.parse("2026-12-05T00:00:00.000Z");
+    const ids: string[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      const id = randomUUID();
+      ids.push(id);
+      const runId = randomUUID();
+      const recordedAt = new Date(baseTimeMs + index * 60_000);
+      await db.insert(issueRecoveryActions).values({
+        id,
+        companyId,
+        sourceIssueId: f.issueId,
+        kind: "active_run_watchdog",
+        status: "resolved",
+        ownerType: "board",
+        cause: "native_continuation_requires_reconciliation",
+        fingerprint: `large-reconciliation-${index}`,
+        nextAction: "continue",
+        outcome: "restored",
+        resolvedAt: recordedAt,
+        createdAt: recordedAt,
+        updatedAt: recordedAt,
+        evidence: {
+          runId,
+          executionReconciliation: {
+            runId,
+            actorId: "board",
+            recordedAt: recordedAt.toISOString(),
+            actionOutcome: "mixed",
+            providerStopped: true,
+            outcomeEvidence: "E".repeat(11_000),
+            workspaceRepairEvidence: "W".repeat(11_000),
+          },
+        },
+      });
+    }
+
+    const bounded = await buildExecutionContinuation({
+      db,
+      companyId,
+      issueId: f.issueId,
+      agentId,
+      context: { previousRunId: f.runId },
+      summary: null,
+      exposeLowTrustRaw: false,
+    });
+    expect(bounded.recoveryOutcomes).toHaveLength(1);
+    expect(bounded.recoveryOutcomes![0]!.recoveryActionId).toBe(ids[4]);
+    expect(Buffer.byteLength(JSON.stringify(bounded.recoveryOutcomes), "utf8")).toBeLessThanOrEqual(32 * 1024);
+
+    const hugeId = randomUUID();
+    const hugeAt = new Date(baseTimeMs + 10 * 60_000);
+    await db.insert(issueRecoveryActions).values({
+      id: hugeId,
+      companyId,
+      sourceIssueId: f.issueId,
+      kind: "active_run_watchdog",
+      status: "resolved",
+      ownerType: "board",
+      cause: "native_continuation_requires_reconciliation",
+      fingerprint: "oversized-single-reconciliation",
+      nextAction: "continue",
+      outcome: "restored",
+      resolvedAt: hugeAt,
+      createdAt: hugeAt,
+      updatedAt: hugeAt,
+      evidence: {
+        runId: f.runId,
+        executionReconciliation: {
+          runId: f.runId,
+          actorId: "fresh-continuation",
+          recordedAt: hugeAt.toISOString(),
+          actionOutcome: "mixed",
+          providerStopped: true,
+          providerStopProof: "writer_ended",
+          outcomeEvidence: "X".repeat(60_000),
+        },
+      },
+    });
+
+    const compacted = await buildExecutionContinuation({
+      db,
+      companyId,
+      issueId: f.issueId,
+      agentId,
+      context: { previousRunId: f.runId },
+      summary: null,
+      exposeLowTrustRaw: false,
+    });
+    expect(compacted.recoveryOutcomes?.at(-1)).toMatchObject({
+      recoveryActionId: hugeId,
+      decision: {
+        runId: f.runId,
+        actorId: "fresh-continuation",
+        actionOutcome: "mixed",
+        providerStopped: true,
+        providerStopProof: "writer_ended",
+        outcomeEvidenceOmitted: true,
+      },
+    });
+    expect(Buffer.byteLength(JSON.stringify(compacted.recoveryOutcomes), "utf8")).toBeLessThanOrEqual(32 * 1024);
   }, 60_000);
 });

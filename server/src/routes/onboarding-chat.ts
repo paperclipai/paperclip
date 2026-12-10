@@ -2,13 +2,12 @@ import { Router, type RequestHandler } from "express";
 import type { Db } from "@paperclipai/db";
 import { forbidden, notFound } from "../errors.js";
 import { agentService } from "../services/agents.js";
-import type { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
-import { ensureOnboardingChat, startOnboardingGreeting } from "../services/onboarding-chat.js";
+import { ensureOnboardingChat, prepareOnboardingGreeting } from "../services/onboarding-chat.js";
 import { assertCompanyAccess } from "./authz.js";
 
-export function onboardingChatRoutes(db: Db, heartbeat: Pick<ReturnType<typeof heartbeatService>, "wakeup">) {
+export function onboardingChatRoutes(db: Db) {
   const router = Router();
   const handle = (greeting: boolean): RequestHandler => async (req, res) => {
     const companyId = req.params.companyId as string;
@@ -25,7 +24,7 @@ export function onboardingChatRoutes(db: Db, heartbeat: Pick<ReturnType<typeof h
     }
     const issue = await issueService(db).getConversation(companyId, agent.id, userId);
     if (!issue) throw notFound("Conversation not found");
-    res.json({ started: await startOnboardingGreeting(db, issue, userId, heartbeat.wakeup) });
+    res.json(await prepareOnboardingGreeting(db, issue.id, agent.name));
   };
   router.post("/companies/:companyId/chats/:agentRef/onboarding", handle(false));
   router.post("/companies/:companyId/chats/:agentRef/onboarding/greeting", handle(true));

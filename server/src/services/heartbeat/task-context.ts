@@ -1,8 +1,9 @@
+import { readOnboardingWelcomeAnswer } from "../onboarding-interview.js";
 import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { companies } from "@paperclipai/db";
 import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";
-import { AUTOMATION_CONVERSATION_ORIGIN_KIND, FAST_RESPONSE_AGENT_GUIDANCE, ONBOARDING_FIRST_TASK_ORIGIN_KIND, RESPONSIBILITY_BAR_ORIGIN_KIND, RESPONSIBILITY_DASHBOARD_ORIGIN_KIND, RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND, fastResponseHistoryBody, isValidIanaTimeZone } from "@paperclipai/shared";
+import { AUTOMATION_CONVERSATION_ORIGIN_KIND, FAST_RESPONSE_AGENT_GUIDANCE, ONBOARDING_CHAT_ORIGIN_KIND, ONBOARDING_FIRST_TASK_ORIGIN_KIND, RESPONSIBILITY_BAR_ORIGIN_KIND, RESPONSIBILITY_DASHBOARD_ORIGIN_KIND, RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND, fastResponseHistoryBody, isValidIanaTimeZone } from "@paperclipai/shared";
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
 import { parseObject } from "../../adapters/utils.js";
 import { isConversation } from "../agent-conversations.js";
@@ -12,7 +13,7 @@ import { buildExecutionContinuation } from "../execution-continuation.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
-import { redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
+import { isLowTrustQuarantined, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
 import { loadAutomationConversationGuidance } from "../automation-conversation-guidance.js";
@@ -262,6 +263,12 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const [chatCompany] = issueRef?.conversationAgentId && !issueRef.identifier
     ? await db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, agent.companyId))
     : [];
+  const onboardingChat = issueContext?.originKind === ONBOARDING_CHAT_ORIGIN_KIND;
+  const interactionId = readNonEmptyString(context.interactionId);
+  const welcome = onboardingChat && issueRef && interactionId
+    && context.interactionKind === "ask_user_questions" && context.interactionStatus === "answered"
+    ? await readOnboardingWelcomeAnswer(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, interactionId })
+    : null;
   const taskMarkdownInput = {
     companyPrefix: chatCompany?.issuePrefix,
     coordinatorWorkspace: Boolean(coordinatorWorkspace),
@@ -353,7 +360,9 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     conversationConfirmations: issueRef && isConversation(issueContext)
       ? await getConversationConfirmationContext({ db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id })
       : null,
-    onboardingChat: issueContext?.originKind === "onboarding_chat",
+    onboardingChat,
+    onboardingStartingPoint: welcome?.startingPoint,
+    interviewLookup: welcome?.workLookup,
     onboardingGreeting: context.wakeReason === "onboarding_chat_greeting",
     issue: issueRef
       ? {
@@ -371,6 +380,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     wakeComment: safeWakeCommentContext,
     wakeComments: safeWakeComments,
     attachmentOmissions: paperclipWakePayload?.attachmentOmissions,
+    addressedInteraction: paperclipWakePayload?.addressedInteraction ?? null,
     externalChatProvider: paperclipWakePayload?.externalChatProvider,
     slackCommand: issueContext?.chatAssignedAgentId === agent.id
       ? issueContext.chatSlackCommand
@@ -434,14 +444,15 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     ? await loadStandingCheckGuidance(db, { companyId: agent.companyId, agentId: agent.id })
     : null;
   // A wake with no task builds no task markdown; never let that read as "null".
-  const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean }) =>
+  const compactPlanBody = !exposeLowTrustRaw && isLowTrustQuarantined(taskPlan?.sourceTrust);
+  const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean }) =>
     assignmentPrefix
       + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, ...options }), standingChecks].filter(Boolean).join("\n\n")
       + chatCompletionInstruction(context);
   let taskMarkdown = markdown({});
   let taskMarkdownAssignment = markdown({ includeWakeComments: false });
-  const taskMarkdownCompact = markdown({ includeDescription: false });
-  const taskMarkdownAssignmentCompact = markdown({ includeDescription: false, includeWakeComments: false });
+  const taskMarkdownCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody });
+  const taskMarkdownAssignmentCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody, includeWakeComments: false });
   if (issueRef) {
     context.paperclipIssue = {
       id: issueRef.id,

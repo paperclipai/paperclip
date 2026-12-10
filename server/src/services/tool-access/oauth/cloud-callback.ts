@@ -12,6 +12,7 @@ import { googleWorkspaceEffectiveScopes, googleWorkspaceSubmittedScopesIn, isGoo
 import { emitConnectionUpdated } from "../../connector-telemetry.js";
 import { and, eq, gte, ne } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { reauthorizeAgentGrant } from "../connections/agent-grant.js";
 import { connectionGrants, companyMemberships, principalPermissionGrants, issueThreadInteractions, toolApplications, toolConnections, toolOauthStates } from "@paperclipai/db";
 import type { ConnectionGrantKind, ConnectToolAppResult } from "@paperclipai/shared";
 import { getConnectableAppDefinition, recommendedDefaultsForApp } from "@paperclipai/shared";
@@ -137,7 +138,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
       if (!isGoogleWorkspaceScopeGrant(credentials.scopes)) throw unprocessable("Google did not grant any selected service permissions", { code: "oauth_scope_grant_invalid" });
     }
     const refreshToken = credentials.refreshToken;
-    if ((profile.provider === "google" || profile.provider === "asana") && !refreshToken) {
+    if ((profile.provider === "google" || profile.provider === "asana" || profile.provider === "buffer") && !refreshToken) {
       throw unprocessable(
         `${providerName} did not return offline access. Reconnect and grant the requested permissions.`,
         {
@@ -339,9 +340,10 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         updatedAt: now(),
       };
       if (existingCredentialGrant) {
+        const authorizer = await reauthorizeAgentGrant(tx, existingCredentialGrant, { authorizingUserId, externalId: credentials.subject });
         await tx
           .update(connectionGrants)
-          .set(grantValues)
+          .set({ ...grantValues, ...authorizer })
           .where(eq(connectionGrants.id, existingCredentialGrant.id));
       } else {
         await tx.insert(connectionGrants).values({
@@ -366,6 +368,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
           connectorSubjectAgentId: subjectAgentId,
           resource: method.defaults?.serverUrl,
           scopes: [...profile.scopes],
+          connectedAt: now().toISOString(),
         },
       };
       [connection] = await tx

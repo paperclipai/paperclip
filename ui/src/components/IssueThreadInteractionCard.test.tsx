@@ -161,6 +161,29 @@ afterEach(() => {
 });
 
 describe("IssueThreadInteractionCard", () => {
+  it("renders a GitHub account chooser instead of a generic approval for project access", async () => {
+    const { projectsApi } = await import("@/api/projects");
+    const options = vi.spyOn(projectsApi, "gitAuthorization").mockResolvedValue({ grantId: null, authorizedByUserId: null,
+      options: [{ grantId: "grant", connectionName: "GitHub", login: "test-octo" }] });
+    const interaction = { ...pendingRequestConfirmationInteraction,
+      payload: { ...pendingRequestConfirmationInteraction.payload,
+        projectGitAuthorization: { version: 1 as const, projectId: "project" } } };
+    const accept = vi.fn();
+    try {
+      const host = renderCard({ interaction, onAcceptInteraction: accept });
+      await vi.waitFor(async () => {
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+        expect(host.querySelector('option[value="grant"]')).not.toBeNull();
+      });
+      const select = host.querySelector<HTMLSelectElement>('select[aria-label="GitHub account for project"]')!;
+      expect(select).not.toBeNull();
+      await act(async () => { select.value = "grant"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+      const button = [...host.querySelectorAll("button")].find(button => button.textContent === "Authorize and continue")!;
+      await act(async () => button.click());
+      expect(accept).toHaveBeenCalledWith(interaction, undefined, ["grant"]);
+    } finally { options.mockRestore(); }
+  });
+
   const canonicalDraftInteraction = {
     ...pendingAskUserQuestionsInteraction,
     payload: {
@@ -293,6 +316,26 @@ describe("IssueThreadInteractionCard", () => {
     expect(label.querySelector("strong")?.textContent).toBe("Which option?");
     expect(label.querySelectorAll("li")).toHaveLength(2);
     expect(label.querySelector("div")?.closest("p")).toBeNull();
+  });
+
+  it.each([
+    { presentationVariant: "coordinator-decision", fixture: pendingAskUserQuestionsInteraction },
+    { presentationVariant: "coordinator-decision", fixture: pendingRequestCheckboxConfirmationInteraction },
+    { presentationVariant: "default", fixture: pendingAskUserQuestionsInteraction },
+  ] as const)("renders Markdown in the $presentationVariant $fixture.kind summary", ({ presentationVariant, fixture }) => {
+    const setupUrl = "https://example.com/setup?open=true";
+    const summary = `Open [the setup page](${setupUrl}).\n\n- Add the **OAuth configuration**.\n- Select \`Save\`.`;
+    const host = renderCard({
+      presentationVariant,
+      interaction: { ...fixture, summary },
+    });
+
+    const link = host.querySelector(`a[href="${setupUrl}"]`);
+    expect(link?.textContent).toBe("the setup page");
+    const note = link?.closest(".paperclip-markdown");
+    expect(note?.querySelectorAll("li")).toHaveLength(2);
+    expect(note?.querySelector("strong")?.textContent).toBe("OAuth configuration");
+    expect(note?.querySelector("code")?.textContent).toBe("Save");
   });
 
   it.each(["default", "coordinator-decision"] as const)("treats Other as a radio choice that reveals its text field (%s)", async (presentationVariant) => {

@@ -28,19 +28,20 @@ import { createNativeExternalBroker } from "./native-broker.js";
 import { consumeMuseHistoryReceipt } from "../../services/muse-assignment-follow-up.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
 import { buildMuseSetupInstruction, musePublicOrigin } from "../../services/muse-setup.js";
+import type { LiveOrigin } from "../../services/live-origin.js";
 
 type Heartbeat = Pick<ReturnType<typeof heartbeatService>,"wakeup"|"cancelRun">;
 type Execution = {binding:{companyId:string;agentId:string;runId:string};provider:{binding:MuseBindingSnapshot}};
 const iso=(value:Date|null)=>value?.toISOString()??null;
 const instances=new WeakMap<Db,ReturnType<typeof createMuseBroker>>();
 const heartbeatContexts=new WeakMap<Db,Heartbeat>();
-export function museExternalAgents(db:Db, options?:{heartbeat?:Heartbeat;publicOrigin?:string}) {
+export function museExternalAgents(db:Db, options?:{heartbeat?:Heartbeat;publicOrigin?: LiveOrigin<string | undefined>}) {
   if(options?.heartbeat) heartbeatContexts.set(db,options.heartbeat);
   let broker=instances.get(db);
   if(!broker) { broker=createMuseBroker(db,options?.publicOrigin); instances.set(db,broker); }
   return broker;
 }
-function createMuseBroker(db:Db, publicOrigin?:string) {
+function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) {
   const identity=museIdentity(db);
   const connectionResource=()=>{try{return musePublicOrigin(publicOrigin)+MUSE_RESOURCE_PATH;}catch{return "";}};
   async function heartbeat() { const configured=heartbeatContexts.get(db); if(configured)return configured; return (await import("../../services/heartbeat.js")).heartbeatService(db); }

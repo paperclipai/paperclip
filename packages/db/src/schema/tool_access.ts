@@ -771,6 +771,7 @@ export const toolInvocations = pgTable(
     agentId: uuid("agent_id").references(() => agents.id, { onDelete: "set null" }),
     issueId: uuid("issue_id").references(() => issues.id, { onDelete: "set null" }),
     runId: uuid("run_id").references(() => heartbeatRuns.id, { onDelete: "set null" }),
+    executionRunId: uuid("execution_run_id"),
     gatewayId: uuid("gateway_id").references(() => toolMcpGateways.id, { onDelete: "set null" }),
     gatewayTokenId: uuid("gateway_token_id").references(() => toolMcpGatewayTokens.id, { onDelete: "set null" }),
     gatewayPublicId: text("gateway_public_id"),

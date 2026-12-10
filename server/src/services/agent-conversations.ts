@@ -4,7 +4,7 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
-import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody } from "@paperclipai/shared";
+import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody, ONBOARDING_CHAT_ORIGIN_KIND } from "@paperclipai/shared";
 import {
   persistActivity,
   publishActivity,
@@ -31,6 +31,8 @@ import { createHeartbeatTimerPolicy, parseHeartbeatPolicy } from "./heartbeat/ti
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { HttpError } from "../errors.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
+import { ensureOnboardingWelcomeChoice } from "./onboarding-chat.js";
+import { logger } from "../middleware/logger.js";
 
 import { isConversation, isWaitingConversation, type ConversationIdentity } from "../lib/conversation-wake-policy.js";
 export { isConversation, isWaitingConversation, isConversationExecutionWake, type ConversationIdentity } from "../lib/conversation-wake-policy.js";
@@ -338,10 +340,11 @@ export async function settleConversationTurn(
   const issueId = typeof context.issueId === "string" ? context.issueId : null;
   if (!issueId) return false;
   let publication: ActivityPublication | null = null;
+  let onboardingWelcomeCommentId: string | undefined;
   const settled = await db.transaction(async (tx) => {
     const [issue] = await tx
       .select({
-        id: issues.id, companyId: issues.companyId, status: issues.status,
+        id: issues.id, companyId: issues.companyId, status: issues.status, originKind: issues.originKind,
         conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
         conversationState: issues.conversationState, conversationSessionGeneration: issues.conversationSessionGeneration,
         executionRunId: issues.executionRunId,
@@ -418,6 +421,10 @@ export async function settleConversationTurn(
           )
           .limit(1)
       : [];
+    if (!pending && response && issue.originKind === ONBOARDING_CHAT_ORIGIN_KIND
+      && issue.conversationSessionGeneration === 0 && context.wakeReason === ONBOARDING_CHAT_GREETING_REASON) {
+      onboardingWelcomeCommentId = response.id;
+    }
     const status = pending ? "in_progress" : "in_review";
     const conversationState = pending ? "active" : "waiting";
     if (
@@ -464,6 +471,13 @@ export async function settleConversationTurn(
     return true;
   });
   if (publication) publishActivity(publication);
+  if (onboardingWelcomeCommentId) {
+    try {
+      await ensureOnboardingWelcomeChoice(db, { id: issueId, companyId: run.companyId }, onboardingWelcomeCommentId);
+    } catch (err) {
+      logger.warn({ err, issueId, runId: run.id }, "Could not publish onboarding welcome choices");
+    }
+  }
   return settled;
 }
 
@@ -481,6 +495,7 @@ export async function settleConversationTurnForRun(
         'conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration',
         'conversationReplyBoundaryCommentId', ${heartbeatRuns.contextSnapshot}->'conversationReplyBoundaryCommentId',
         'wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId',
+        'wakeReason', ${heartbeatRuns.contextSnapshot}->'wakeReason',
         'commentId', ${heartbeatRuns.contextSnapshot}->'commentId'
       ) else null end`,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));

@@ -6,13 +6,15 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, writeFile, rm, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { decideCodexAuthMerge, readSubscriptionAccountId, withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
-import { decideGrokAuthMerge, parseGrokAuthPayload, hasUsableGrokAuthValue } from "@paperclipai/adapter-grok-local/server";
+import { copyBackCodexAuth, decideCodexAuthMerge, readSubscriptionAccountId, withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
+import { copyBackGrokAuth, decideGrokAuthMerge, parseGrokAuthPayload, hasUsableGrokAuthValue } from "@paperclipai/adapter-grok-local/server";
 import { WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { aiConnectionService } from "./ai-connections.js";
 import { secretService } from "./secrets.js";
 import { logActivity } from "./activity-log.js";
 import { sanitizeAntigravityCredential } from "../vendor/paperclip-runner/index.js";
+import { readLocalAiCredentialFile } from "./local-ai-credential-file.js";
+import { reconcileRetainedGoogleCleanup, retainGoogleCredentialCleanup } from "./retained-google-credential-cleanup.js";
 import { AntigravityAccountMismatchError, prepareAntigravityCredentialWriteback } from "./native-runtime/antigravity-runner-credentials.js";
 
 export const managedAiCredentialWritebackBindingSchema = z.object({
@@ -22,15 +24,44 @@ export const managedAiCredentialWritebackBindingSchema = z.object({
 }).strict();
 export type ManagedAiCredentialWritebackBinding = z.infer<typeof managedAiCredentialWritebackBindingSchema>;
 
+type ReadAuth = () => Promise<Buffer>;
+
+const authFileStrategies = {
+  codex: {
+    provider: "codex", connectionProvider: "openai", decideMerge: decideCodexAuthMerge,
+    usable: (content: string) => readSubscriptionAccountId(Buffer.from(content)) !== null,
+    copyBack: async (home: string, readSandboxAuth: ReadAuth) => {
+      await copyBackCodexAuth({ hostAuthPath: join(home, "auth.json"), readSandboxAuth, log: () => {} });
+    },
+  },
+  grok: {
+    provider: "grok", connectionProvider: "xai", decideMerge: decideGrokAuthMerge,
+    usable: (content: string) => {
+      try {
+        const parsed = parseGrokAuthPayload(JSON.parse(content));
+        return parsed !== null && hasUsableGrokAuthValue(parsed.value);
+      } catch { return false; }
+    },
+    copyBack: async (home: string, readSandboxAuth: ReadAuth) => {
+      await copyBackGrokAuth({ hostHomeDir: home, readSandboxAuth, log: () => {} });
+    },
+  },
+} as const;
+
+export function managedAuthFileStrategy(harness: string) {
+  return Object.hasOwn(authFileStrategies, harness) ? authFileStrategies[harness as keyof typeof authFileStrategies] : undefined;
+}
+
 /** Credential ownership survives the invocation home; reconnects and revocations win. */
 export async function syncManagedAiCredentials(
   db: Db,
   companyId: string,
   binding: ManagedAiCredentialWritebackBinding,
-  provider: "codex" | "grok",
+  provider: keyof typeof authFileStrategies,
   fetchCredential: () => Promise<string | null>,
 ) {
   managedAiCredentialWritebackBindingSchema.parse(binding);
+  const strategy = authFileStrategies[provider];
   const home = await mkdtemp(join(await realpath(tmpdir()), "paperclip-ai-credential-"));
   try {
     // Revocation or an explicit account replacement intentionally discards an old refresh.
@@ -50,7 +81,7 @@ export async function syncManagedAiCredentials(
         eq(toolConnections.companyId, companyId), eq(toolConnections.id, grant.connectionId),
       ));
       const ai = aiConnectionMetadataSchema.safeParse(connection?.config.ai);
-      if (!connection || !ai.success || ai.data.provider !== (provider === "codex" ? "openai" : "xai") || ai.data.method !== "subscription") return null;
+      if (!connection || !ai.success || ai.data.provider !== strategy.connectionProvider || ai.data.method !== "subscription") return null;
       return { connection, grant };
     };
     const mutate = <T>(operation: (database: Db) => Promise<T>) => withAccountHomeSecretMutationLock(
@@ -62,15 +93,7 @@ export async function syncManagedAiCredentials(
     const credential = await fetchCredential();
     if (credential === null) return "no_credentials" as const;
     // A partial provider write must replay, not be acknowledged as unchanged.
-    let usable = false;
-    if (provider === "codex") usable = readSubscriptionAccountId(Buffer.from(credential)) !== null;
-    else {
-      try {
-        const parsed = parseGrokAuthPayload(JSON.parse(credential));
-        usable = parsed !== null && hasUsableGrokAuthValue(parsed.value);
-      } catch { /* Do not expose credential bytes through JSON parser errors. */ }
-    }
-    if (!usable) throw new Error("Managed credential snapshot invalid");
+    if (!strategy.usable(credential)) throw new Error("Managed credential snapshot invalid");
     const incoming = join(home, "incoming.json"), destination = join(home, "current.json");
     await writeFile(incoming, credential, { mode: 0o600 });
     const writeBack = () => mutate(async database => {
@@ -78,7 +101,7 @@ export async function syncManagedAiCredentials(
       if (!selected) return "binding_changed" as const;
       const value = await aiConnectionService(database).credential(selected);
       await writeFile(destination, value, { mode: 0o600 });
-      if (await (provider === "codex" ? decideCodexAuthMerge : decideGrokAuthMerge)(incoming, destination, { errorLabel: "AI account refresh" }) !== 10) return "unchanged" as const;
+      if (await strategy.decideMerge(incoming, destination, { errorLabel: "AI account refresh" }) !== 10) return "unchanged" as const;
       await secretService(database).rotate(binding.secretId, {
         value: credential, preserveAiSessionEpoch: true,
       }, { userId: selected.grant.subjectUserId });
@@ -106,9 +129,14 @@ export async function syncManagedAntigravityCredential(
   companyId: string,
   binding: ManagedAiCredentialWritebackBinding,
   fetchCredential: () => Promise<string | null>,
+  seeded?: {
+    expectedHash: string;
+    advance: (database: Db, nextHash: string) => Promise<void>;
+  },
 ) {
   const base = managedAiCredentialWritebackBindingSchema.parse(binding).google?.credentialSha256;
   if (!base) throw new Error("Managed credential binding is not a Google sign-in");
+  await reconcileRetainedGoogleCleanup({ companyId, accountKey: binding.grantId });
   const account = async (database: Db) => {
     const [grant] = await database.select().from(connectionGrants).where(and(
       eq(connectionGrants.companyId, companyId), eq(connectionGrants.id, binding.grantId),
@@ -129,7 +157,7 @@ export async function syncManagedAntigravityCredential(
     let stored: string;
     try { stored = sanitizeAntigravityCredential(saved); }
     catch { return null; }
-    if (createHash("sha256").update(stored, "utf8").digest("hex") !== base) return null;
+    if (createHash("sha256").update(stored, "utf8").digest("hex") !== (seeded?.expectedHash ?? base)) return null;
     return { connection, grant, stored };
   };
   const mutate = <T>(operation: (database: Db) => Promise<T>) => withAccountHomeSecretMutationLock(
@@ -143,6 +171,23 @@ export async function syncManagedAntigravityCredential(
   try { incoming = sanitizeAntigravityCredential(credential); }
   catch { throw new Error("Managed credential snapshot invalid"); }
   if (incoming === current.stored) return "unchanged" as const;
+  if (seeded) {
+    const previous = JSON.parse(current.stored);
+    const token = JSON.parse(incoming).refresh_token;
+    if (token === previous.refresh_token) return "unchanged" as const;
+    const rotated = sanitizeAntigravityCredential(JSON.stringify({ ...previous, refresh_token: token }));
+    return mutate(async database => {
+      const selected = await account(database);
+      if (!selected) return "binding_changed" as const;
+      await secretService(database).rotate(binding.secretId, { value: rotated, preserveAiSessionEpoch: true },
+        { userId: selected.grant.subjectUserId });
+      await seeded.advance(database, antigravityCredentialSha256(rotated));
+      await logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
+        action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: selected.connection.id,
+        details: { provider: "google", grantId: selected.grant.id } });
+      return "rotated" as const;
+    });
+  }
   const accountEmail = current.grant.providerTenant?.name;
   const refuse = async (reason: string) => {
     await mutate(database => logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
@@ -152,32 +197,76 @@ export async function syncManagedAntigravityCredential(
   };
   if (!accountEmail) return refuse("This Google connection has no saved account to compare the refreshed sign-in with, so it was not saved. Reconnect the Google account.");
   const home = await realpath(await mkdtemp(join(tmpdir(), "paperclip-google-writeback-")));
-  let verified: string;
+  const tokenPath = join(home, "antigravity-acp", "acp_token.json");
   try {
     await mkdir(join(home, "antigravity-acp"), { mode: 0o700 });
-    await writeFile(join(home, "antigravity-acp", "acp_token.json"), incoming, { flag: "wx", mode: 0o600 });
-    verified = await prepareAntigravityCredentialWriteback({ originalCredential: current.stored, refreshedCredential: incoming, managedHome: home, accountEmail });
+    await writeFile(tokenPath, incoming, { flag: "wx", mode: 0o600 });
   } catch (error) {
-    if (!(error instanceof AntigravityAccountMismatchError)) throw error;
-    return refuse("The refreshed Google sign-in belongs to a different Google account than this connection, so it was not saved.");
-  } finally {
     await rm(home, { recursive: true, force: true });
+    throw error;
   }
-  const writeBack = () => mutate(async database => {
-    const selected = await account(database);
-    if (!selected || selected.grant.providerTenant?.name?.toLowerCase() !== accountEmail.toLowerCase()) return "binding_changed" as const;
-    if (verified === selected.stored) return "unchanged" as const;
-    await secretService(database).rotate(binding.secretId, { value: verified, preserveAiSessionEpoch: true }, { userId: selected.grant.subjectUserId });
-    await logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
-      action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: selected.connection.id,
-      details: { provider: "google", grantId: selected.grant.id } });
-    return "rotated" as const;
-  });
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await writeBack();
-    } catch (error) {
-      if (attempt >= 2 || (error as NodeJS.ErrnoException)?.code !== WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE) throw error;
+  const persistVerified = async (verified: string) => {
+    const writeBack = () => mutate(async database => {
+      const selected = await account(database);
+      if (!selected || selected.grant.providerTenant?.name?.toLowerCase() !== accountEmail.toLowerCase()) return "binding_changed" as const;
+      if (verified === selected.stored) return "unchanged" as const;
+      await secretService(database).rotate(binding.secretId, { value: verified, preserveAiSessionEpoch: true }, { userId: selected.grant.subjectUserId });
+      await logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
+        action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: selected.connection.id,
+        details: { provider: "google", grantId: selected.grant.id } });
+      return "rotated" as const;
+    });
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await writeBack();
+      } catch (error) {
+        if (attempt >= 2 || (error as NodeJS.ErrnoException)?.code !== WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE) throw error;
+      }
     }
+  };
+  let settledOutcome: "rotated" | "unchanged" | "binding_changed" | "account_refused" | undefined;
+  let accountMismatched = false;
+  const verifyAndPersist = async (): Promise<"rotated" | "unchanged" | "binding_changed" | "account_refused"> => {
+    if (settledOutcome === undefined) {
+      if (accountMismatched) {
+        settledOutcome = await refuse("The refreshed Google sign-in belongs to a different Google account than this connection, so it was not saved.");
+      } else {
+        // Re-read the private home's current credential on every retry: a failed
+        // verification may have rotated the refresh token inside `home` before
+        // throwing (e.g., transient userinfo failure).
+        const latest = await readLocalAiCredentialFile(tokenPath);
+        let verified: string | undefined;
+        try {
+          verified = await prepareAntigravityCredentialWriteback({
+            originalCredential: current.stored,
+            refreshedCredential: latest,
+            managedHome: home,
+            accountEmail,
+          });
+        } catch (error) {
+          if (error instanceof AntigravityAccountMismatchError) {
+            accountMismatched = true;
+            settledOutcome = await refuse("The refreshed Google sign-in belongs to a different Google account than this connection, so it was not saved.");
+          } else {
+            throw error;
+          }
+        }
+        if (settledOutcome === undefined) {
+          settledOutcome = await persistVerified(verified!);
+        }
+      }
+    }
+    await rm(home, { recursive: true, force: true });
+    return settledOutcome;
+  };
+  try {
+    return await verifyAndPersist();
+  } catch (error) {
+    retainGoogleCredentialCleanup({
+      scope: { companyId, accountKey: current.grant.id },
+      home,
+      cleanup: async () => { await verifyAndPersist(); },
+    });
+    throw error;
   }
 }
