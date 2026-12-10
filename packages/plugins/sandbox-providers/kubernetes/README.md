@@ -60,7 +60,7 @@ Common optional fields:
 
 | Field | Default | Purpose |
 |---|---|---|
-| `backend` | `"sandbox-cr"` | `sandbox-cr` (requires the Agent Sandbox v1beta1 controller) or `job` (stable, one-shot entrypoint). |
+| `backend` | `"sandbox-cr"` | `sandbox-cr` (requires the Agent Sandbox controller that serves the selected API version) or `job` (stable, one-shot entrypoint). |
 | `sandboxApiVersion` | Plugin default, then `v1alpha1` | Select `v1alpha1` or `v1beta1` for the Sandbox CR backend. Ignored by the Job backend. |
 | `adapterType` | `"claude_local"` | One of the supported adapter types (claude_local, codex_local, gemini_local, cursor_local, opencode_local, pi_local). Determines runtime image + env keys + egress allow-list. |
 | `namespacePrefix` | `"paperclip-"` | Prefix for the per-company tenant namespace. |
@@ -185,5 +185,8 @@ pnpm build
 To run the kind-cluster integration test (requires `kubectl --context kind-paperclip` and a pre-loaded alpine image; see `test/integration/end-to-end-run.test.ts`):
 
 ```bash
-RUN_K8S_INTEGRATION_TESTS=1 pnpm test test/integration/end-to-end-run.test.ts
+RUN_K8S_INTEGRATION_TESTS=1 K8S_SANDBOX_API_VERSION=v1beta1 pnpm test test/integration/end-to-end-run.test.ts
 ```
+
+Set `K8S_SANDBOX_API_VERSION` to the version that the test cluster serves.
+The test uses `v1alpha1` when the variable is unset.
