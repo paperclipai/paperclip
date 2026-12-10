@@ -332,20 +332,69 @@ function parseLocalClockTime(clockText: string, now: Date): Date | null {
   return retryAt;
 }
 
+function buildCodexStdoutErrorHaystack(stdout: string | null | undefined): string {
+  const lines: string[] = [];
+  for (const rawLine of (stdout ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const event = parseJson(line);
+    if (!event) {
+      lines.push(line);
+      continue;
+    }
+    const type = asString(event.type, "");
+    if (type === "error") {
+      const message = asString(event.message, "").trim();
+      if (message) lines.push(message);
+      continue;
+    }
+    if (type === "turn.failed") {
+      const error = parseObject(event.error);
+      const message = asString(error.message, "").trim();
+      if (message) lines.push(message);
+      continue;
+    }
+    // Other JSONL records are protocol bookkeeping. Item text is tool or
+    // agent output, which may quote a quota message from elsewhere; it must
+    // not choose the retry time.
+  }
+  return lines.join("\n");
+}
+
+function extractCodexRetryFromText(text: string, now: Date): Date | null {
+  const normalized = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join("\n");
+  if (!normalized) return null;
+  const datedMatch = normalized.match(CODEX_USAGE_LIMIT_DATED_RE);
+  if (datedMatch) return parseLocalDateTime(datedMatch, now);
+  const usageLimitMatch =
+    normalized.match(CODEX_USAGE_LIMIT_RE) ??
+    normalized.match(CODEX_USAGE_LIMIT_SUBSCRIPTION_RE);
+  if (!usageLimitMatch) return null;
+  return parseLocalClockTime(usageLimitMatch[1] ?? "", now);
+}
+
 export function extractCodexRetryNotBefore(input: {
   stdout?: string | null;
   stderr?: string | null;
   errorMessage?: string | null;
 }, now = new Date()): Date | null {
-  const haystack = buildCodexErrorHaystack(input);
-  const datedMatch = haystack.match(CODEX_USAGE_LIMIT_DATED_RE);
-  if (datedMatch) return parseLocalDateTime(datedMatch, now);
-
-  const usageLimitMatch =
-    haystack.match(CODEX_USAGE_LIMIT_RE) ??
-    haystack.match(CODEX_USAGE_LIMIT_SUBSCRIPTION_RE);
-  if (!usageLimitMatch) return null;
-  return parseLocalClockTime(usageLimitMatch[1] ?? "", now);
+  // The current provider error wins over anything quoted in the stream: a
+  // tool or agent can repeat an older dated quota message, which must not
+  // postpone the real clock-only reset. Protocol stdout is only a fallback,
+  // and item text (tool/agent output) is excluded from it.
+  for (const text of [
+    input.errorMessage,
+    input.stderr,
+    buildCodexStdoutErrorHaystack(input.stdout),
+  ]) {
+    const retryAt = extractCodexRetryFromText(text ?? "", now);
+    if (retryAt) return retryAt;
+  }
+  return null;
 }
 
 function parseLocalDateTime(match: RegExpMatchArray, now: Date): Date | null {

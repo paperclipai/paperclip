@@ -303,6 +303,47 @@ describe("isCodexTransientUpstreamError", () => {
     }
   });
 
+  it("prefers the current provider error over a quoted dated reset in tool output", () => {
+    const now = new Date(2026, 10, 4, 22, 0);
+    const quoted =
+      "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at Nov 5th, 2026 2:04 AM.";
+    const stdout = [
+      JSON.stringify({ type: "item.completed", item: { type: "command_execution", aggregated_output: quoted } }),
+      JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: quoted } }),
+    ].join("\n");
+    const errorMessage =
+      "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at 11:31 PM.";
+
+    expect(extractCodexRetryNotBefore({ stdout, errorMessage }, now)?.getTime()).toBe(
+      new Date(2026, 10, 4, 23, 31).getTime(),
+    );
+  });
+
+  it("ignores a dated reset quoted only in tool or agent output", () => {
+    const now = new Date(2026, 10, 4, 12, 0);
+    const quoted =
+      "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at Nov 5th, 2026 2:04 AM.";
+    const stdout = [
+      JSON.stringify({ type: "item.completed", item: { type: "command_execution", aggregated_output: quoted } }),
+      JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: quoted } }),
+    ].join("\n");
+
+    expect(extractCodexRetryNotBefore({ stdout }, now)).toBeNull();
+  });
+
+  it("reads a dated reset from a protocol error event on stdout", () => {
+    const now = new Date(2026, 10, 4, 12, 0);
+    const stdout = JSON.stringify({
+      type: "error",
+      message:
+        "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at Nov 5th, 2026 2:04 AM.",
+    });
+
+    expect(extractCodexRetryNotBefore({ stdout }, now)?.getTime()).toBe(
+      new Date(2026, 10, 5, 2, 4).getTime(),
+    );
+  });
+
   it.each([
     {
       description: "generic usage-limit message",
