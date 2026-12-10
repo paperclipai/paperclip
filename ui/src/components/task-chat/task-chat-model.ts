@@ -653,6 +653,10 @@ export interface TaskChatTurnItem {
   standaloneHeader?: boolean;
   /** This segment resumes the same native run after a steering input. */
   continuedAfterSteering?: boolean;
+  /** The posted reply owns this segment’s final text. */
+  hasSavedReply?: boolean;
+  /** Inspect the full activity of a compact, saved reply on demand. */
+  workHistory?: { label?: string; inspect: () => void; message?: string };
   /** Durable response shown after the ordered Paperclip Runner timeline. */
   finalResponse?: TaskChatMessageItem;
   /** MCP servers the harness could not start for this run (run-health banner). */

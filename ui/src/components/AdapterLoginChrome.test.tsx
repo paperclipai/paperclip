@@ -379,9 +379,17 @@ describe("session replay", () => {
     expect(isBlockedFromReplay("MNPL-48WQD", document.body)).toBe(true);
   });
 
-  it("blocks the terminal sign-in command", async () => {
-    await render(<LocalProviderLoginInstructions adapterType="grok_local" login={{ ...login, command: "grok login --token-hint vexmoor-9182" }} />);
-    expect(isBlockedFromReplay("grok login --token-hint vexmoor-9182", document.body)).toBe(true);
+  it("shows Grok's Cursor-hosted sign-in as a browser link with no terminal command", async () => {
+    const url = "https://cursor.com/api/auth/login?redirect_uri=%2FloginDeepControl";
+    const container = await render(<LocalProviderLoginInstructions adapterType="grok_local" login={{ ...login, authorizationUrl: url }} />);
+    expect(container.querySelector(`a[href="${url}"]`)?.textContent).toBe("Sign in to Grok");
+    expect(container.textContent).toContain("Finish signing in in the browser window, then return here.");
+    expect(container.textContent).not.toMatch(/terminal|grok login/);
+  });
+
+  it("blocks Grok's displayed device code", async () => {
+    await render(<LocalProviderLoginInstructions adapterType="grok_local" login={{ ...login, authorizationUrl: "https://accounts.x.ai/oauth2/device?user_code=VXMR-9182", code: "VXMR-9182" }} />);
+    expect(isBlockedFromReplay("VXMR-9182", document.body)).toBe(true);
   });
 
   it("masks the signed-in account label", async () => {

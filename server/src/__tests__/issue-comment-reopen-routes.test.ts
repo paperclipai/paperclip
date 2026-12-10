@@ -8,6 +8,11 @@ import { normalizeIssueExecutionPolicy } from "../services/issue-execution-polic
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
 
+vi.mock("../services/claude-code-version-failure.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/claude-code-version-failure.js")>(),
+  readTaskClaudeCodeRetryBlock: vi.fn(async () => undefined),
+}));
+
 vi.mock("../services/fast-responses.js", () => ({
   enqueueFastResponse: vi.fn(async () => undefined),
 }));

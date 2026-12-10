@@ -62,9 +62,10 @@ Core's native OpenCode proxy forwards its built-in `skill` loader without an
 operation. Core records that receipt as `unknown` with a false read-only hint.
 This closed loader path requires the actual OpenCode run, runner, native session,
 turn, item and paired call. Both assignment records and the admitted version map
-must bind the exact immutable skill and materialized directory. Its complete
-`skill_content` wrapper and heading must name that skill. The saved procedure
-body must match exactly. The local base-directory path must be absolute and name
+must bind the exact immutable skill and materialized directory. The
+`skill_content` wrapper and heading must agree on the saved slug or the exact
+admitted runtime name from the staged frontmatter. The saved procedure body
+must match exactly. The local base-directory path must be absolute and name
 that bound runtime directory without traversal or URI encodings, and `skill_files`
 must be empty. The receipt must be successful, untruncated and byte-complete.
 Other unknown operations, raw dynamic calls and unbound loaders still fail.

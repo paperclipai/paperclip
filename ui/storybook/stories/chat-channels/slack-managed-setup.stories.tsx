@@ -17,7 +17,7 @@ const meta = {
       "boundary": "fixtures"
     },
   },
-  render: args => <SlackSetupFixture key={`${args.scenario}-${args.workspaceCount}-${args.managedAvailable}-${args.optionsDelayMs}-${args.optionsError}`} {...args} />,
+  render: args => <SlackSetupFixture key={`${args.scenario}-${args.workspaceCount}-${args.managedAvailable}-${args.optionsDelayMs}-${args.optionsError}-${args.provisionPending}`} {...args} />,
 } satisfies Meta<typeof SlackSetupFixture>;
 export default meta;
 type Story = StoryObj<typeof meta>;
@@ -25,11 +25,11 @@ type Story = StoryObj<typeof meta>;
 export const DefaultJourney: Story = {
   name: "00 · Start here · Managed by default",
   args: { scenario: "choose" },
-  parameters: { initialEntries: ["/PAP/apps/chat/connect?provider=slack"] },
+  parameters: { initialEntries: [start] },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
+    await expect(canvas.queryByRole("heading", { name: "Choose how to connect" })).not.toBeInTheDocument();
     await expect(canvas.queryByText("App configuration access token")).not.toBeInTheDocument();
-    await userEvent.click(await canvas.findByRole("button", { name: /^Chat with an agent/ }));
     await userEvent.click(await canvas.findByRole("button", { name: "Choose an active agent" }));
     await userEvent.click(await within(document.body).findByRole("button", { name: "Select Maya" }));
     await waitFor(() => expect(canvas.getByRole("button", { name: "Continue" })).toBeEnabled());
@@ -60,6 +60,18 @@ export const AddToSlack: Story = { name: "02 · Connect · Returning workspace",
   await expect(await canvas.findByRole("heading", { name: "Send a message to your agent" })).toBeVisible();
 } };
 export const MultipleWorkspaces: Story = { name: "02 · Connect · Choose workspace", args: { scenario: "create", workspaceCount: 2 } };
+export const Connecting: Story = {
+  name: "02 · Connect · Connecting",
+  args: { scenario: "create", provisionPending: true },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await waitFor(() => expect(canvas.getByRole("button", { name: "Continue" })).toBeEnabled());
+    await userEvent.click(canvas.getByRole("button", { name: "Continue" }));
+    const status = await canvas.findByRole("status");
+    await expect(status).toHaveTextContent("Connecting");
+    await expect(status).toHaveTextContent("Please don't close this window");
+  },
+};
 export const Connect: Story = { name: "02 · Connect · Waiting for a message", args: { scenario: "verify" } };
 export const Success: Story = { name: "02 · Connect · Success", args: { scenario: "success" }, play: async ({ canvasElement }) => {
   const canvas = within(canvasElement);
@@ -122,7 +134,6 @@ export const BrokerUnavailable: Story = {
   args: { scenario: "choose", managedAvailable: false },
   play: async context => {
     const entry = within(context.canvasElement);
-    await userEvent.click(await entry.findByRole("button", { name: /^Chat with an agent/ }));
     await userEvent.click(await entry.findByRole("button", { name: "Choose an active agent" }));
     await userEvent.click(await within(document.body).findByRole("button", { name: "Select Maya" }));
     await userEvent.click(await entry.findByRole("button", { name: "Continue" }));
