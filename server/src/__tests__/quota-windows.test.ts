@@ -715,6 +715,17 @@ describe("fetchCodexQuota", () => {
     expect(windows[1]!.label).toBe("Weekly limit");
   });
 
+  it("labels a weekly-only primary_window as the weekly limit", async () => {
+    mockFetch({
+      rate_limit: {
+        primary_window: { used_percent: 40, limit_window_seconds: 604800 },
+      },
+    });
+    const windows = await fetchCodexQuota("token", null);
+    expect(windows).toHaveLength(1);
+    expect(windows[0]!.label).toBe("Weekly limit");
+  });
+
   it("includes Credits window when credits present and not unlimited", async () => {
     mockFetch({
       credits: { balance: 420, unlimited: false },
@@ -742,6 +753,17 @@ describe("fetchCodexQuota", () => {
 });
 
 describe("mapCodexRpcQuota", () => {
+  it("labels a weekly-only primary window as the weekly limit", () => {
+    const snapshot = mapCodexRpcQuota({
+      rateLimits: {
+        limitId: "codex",
+        primary: { usedPercent: 40, windowDurationMins: 10_080 },
+        secondary: null,
+      },
+    });
+    expect(snapshot.windows.map((window) => window.label)).toEqual(["Weekly limit"]);
+  });
+
   it("maps account and model-specific Codex limits into quota windows", () => {
     const snapshot = mapCodexRpcQuota(
       {
