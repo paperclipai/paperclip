@@ -239,7 +239,7 @@ export function createPostHogDirectTransport(
           : DEFAULT_ONBOARDING_VARIANT),
     );
     const resolved = activeConfig.onboardingVariantResolved === true;
-    const stackUrl = identity.stackUrl ?? normalizeCloudStackUrl(identity.primaryHost) ?? activeConfig.stackUrl ?? null;
+    const stackUrl = identity.stackUrl ?? activeConfig.stackUrl ?? normalizeCloudStackUrl(identity.primaryHost) ?? null;
     captureWorkspaceGroupIdentify(
       client,
       activeConfig.stackId,
@@ -355,7 +355,7 @@ export function createPostHogDirectTransport(
     const identity = latestIdentity ?? {
       stackSlug: startup.stackSlug,
       primaryHost: startup.primaryHost,
-      stackUrl: normalizeCloudStackUrl(startup.primaryHost) ?? config.stackUrl ?? null,
+      stackUrl: config.stackUrl ?? normalizeCloudStackUrl(startup.primaryHost) ?? null,
     };
     announcedStackUrl = identity.stackUrl;
     const activeConfig = currentConfig();
