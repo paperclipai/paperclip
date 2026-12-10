@@ -228,7 +228,7 @@ import { pluginUiStaticRoutes } from "./routes/plugin-ui-static.js";
 import { readBrandedStaticIndexHtml } from "./static-index-html.js";
 import { resolveConfiguredBasePath } from "./base-path.js";
 import { basePathRewrite } from "./middleware/base-path.js";
-import { applyBasePathToHtml, applyBasePathToManifest } from "./ui-base-path.js";
+import { applyBasePathToHtml, siteManifestHandler } from "./ui-base-path.js";
 import { staticUiCacheControl } from "./static-ui-cache.js";
 import { staticUiCompression } from "./middleware/static-ui-compression.js";
 import { applyUiBranding } from "./ui-branding.js";
@@ -538,6 +538,7 @@ export async function createApp(
     managedPluginAutoInstall?: readonly string[] | null;
     /** Test override for the bundled plugin catalog root. */
     bundledPluginCatalogRoot?: string;
+    uiDistRoot?: string;
     serverMetricsEnabled?: boolean;
   },
 ) {
@@ -1218,7 +1219,7 @@ export async function createApp(
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   if (opts.uiMode === "static") {
     // Try published location first (server/ui-dist/), then monorepo dev location (../../ui/dist)
-    const candidates = [
+    const candidates = opts.uiDistRoot ? [opts.uiDistRoot] : [
       path.resolve(__dirname, "../ui-dist"),
       path.resolve(__dirname, "../../ui/dist"),
     ];
@@ -1250,15 +1251,7 @@ export async function createApp(
       staticUi.get(["/", "/index.html"], (_req, res) => {
         res.type("html").set("Cache-Control", "no-cache").send(readBrandedStaticIndexHtml(uiDist, basePath));
       });
-      staticUi.get("/site.webmanifest", (_req, res, next) => {
-        try {
-          const manifest = fs.readFileSync(path.join(uiDist, "site.webmanifest"), "utf-8");
-          res.type("application/manifest+json").set("Cache-Control", "no-cache")
-            .send(applyBasePathToManifest(manifest, basePath));
-        } catch (err) {
-          next(err);
-        }
-      });
+      staticUi.get("/site.webmanifest", siteManifestHandler(uiDist, basePath));
       // Non-hashed static files (favicon.ico, manifest, robots.txt, etc.):
       // short cache so operators who swap them out see the new version
       // reasonably fast, with must-revalidate overrides for index.html and
@@ -1371,15 +1364,7 @@ export async function createApp(
     });
     const renderViteHtml = viteHtmlRenderer;
 
-    staticUi.get("/site.webmanifest", (_req, res, next) => {
-      try {
-        const manifest = fs.readFileSync(path.join(publicUiRoot, "site.webmanifest"), "utf-8");
-        res.type("application/manifest+json").set("Cache-Control", "no-cache")
-          .send(applyBasePathToManifest(manifest, basePath));
-      } catch (err) {
-        next(err);
-      }
-    });
+    staticUi.get("/site.webmanifest", siteManifestHandler(publicUiRoot, basePath));
     if (fs.existsSync(publicUiRoot)) {
       staticUi.use(staticUiFiles(publicUiRoot, { index: false }));
     }

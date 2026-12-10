@@ -1,3 +1,7 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { RequestHandler } from "express";
+
 const BASE_PATH_BLOCK_START = "<!-- PAPERCLIP_BASE_PATH_START -->";
 const BASE_PATH_BLOCK_END = "<!-- PAPERCLIP_BASE_PATH_END -->";
 const ROOT_ABSOLUTE_ATTRIBUTE = /(\s(?:src|href)=")(\/[^"]*)"/g;
@@ -80,4 +84,16 @@ export function applyBasePathToManifest(manifest: string, basePath: string): str
     });
   }
   return JSON.stringify(parsed, null, 2);
+}
+
+export function siteManifestHandler(directory: string, basePath: string): RequestHandler {
+  return (_req, res, next) => {
+    try {
+      const manifest = fs.readFileSync(path.join(directory, "site.webmanifest"), "utf-8");
+      res.type("application/manifest+json").set("Cache-Control", "no-cache")
+        .send(applyBasePathToManifest(manifest, basePath));
+    } catch (err) {
+      next(err);
+    }
+  };
 }

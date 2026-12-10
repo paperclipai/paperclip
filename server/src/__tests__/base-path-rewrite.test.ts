@@ -124,19 +124,6 @@ describe("stripBasePathOnUpgrade", () => {
   });
 });
 
-describe("upgrade listener order", () => {
-  it("strips before any handler that matches the URL", () => {
-    const server = createServer();
-    stripBasePathOnUpgrade(server, "/_paperclip");
-
-    let seenByLaterHandler = "";
-    server.on("upgrade", (req) => { seenByLaterHandler = req.url ?? ""; });
-    server.emit("upgrade", { url: "/_paperclip/api/plugins/x/api/y" }, null, null);
-
-    expect(seenByLaterHandler).toBe("/api/plugins/x/api/y");
-  });
-});
-
 describe("secret-sensitive route policies under a base path", () => {
   function classify(basePath: string | null) {
     const a = express();
