@@ -21854,26 +21854,14 @@ describeEmbeddedPostgres("tool access service", () => {
     expect(adminGrants).toEqual([]);
   });
 
-  it("keeps agent installs self-serve for members with connection access and audits changes", async () => {
+  it("lets only owners and admins choose agent installs and audits their changes", async () => {
     const company = await createCompany(db);
-    const creator = boardSessionActor(
-      company.id,
-      "member",
-      `creator-${randomUUID()}`,
-    );
-    const member = boardSessionActor(
-      company.id,
-      "member",
-      `member-${randomUUID()}`,
-    );
+    const creator = boardSessionActor(company.id, "member", `creator-${randomUUID()}`);
+    const member = boardSessionActor(company.id, "member", `member-${randomUUID()}`);
+    const admin = boardSessionActor(company.id, "admin", `admin-${randomUUID()}`);
     await grantBoardUser(db, company.id, creator.userId!, [], "member");
-    await grantBoardUser(
-      db,
-      company.id,
-      member.userId!,
-      ["agents:configure"],
-      "member",
-    );
+    await grantBoardUser(db, company.id, member.userId!, ["agents:configure"], "member");
+    await grantBoardUser(db, company.id, admin.userId!, ["agents:configure"], "admin");
     const agent = await createAgent(db, company.id);
     const connection = await createTestToolAccessService(db).createConnection(
       company.id,
@@ -21884,13 +21872,18 @@ describeEmbeddedPostgres("tool access service", () => {
       }),
       { actorType: "user", actorId: creator.userId! },
     );
-    const app = createRouteApp(db, member);
 
-    await request(app)
+    await request(createRouteApp(db, member))
+      .put(`/api/tool-connections/${connection.id}/installs`)
+      .send({ installs: [{ targetType: "agent", targetId: agent.id }] })
+      .expect(403);
+
+    const adminApp = createRouteApp(db, admin);
+    await request(adminApp)
       .put(`/api/tool-connections/${connection.id}/installs`)
       .send({ installs: [{ targetType: "agent", targetId: agent.id }] })
       .expect(200);
-    await request(app)
+    await request(adminApp)
       .put(`/api/tool-connections/${connection.id}/installs`)
       .send({ installs: [] })
       .expect(200);
@@ -21900,12 +21893,7 @@ describeEmbeddedPostgres("tool access service", () => {
       .from(toolAccessAuditEvents)
       .where(eq(toolAccessAuditEvents.action, "connection_installs.changed"));
     expect(audits).toHaveLength(2);
-    expect(
-      audits.every(
-        (audit) =>
-          audit.actorType === "user" && audit.actorId === member.userId,
-      ),
-    ).toBe(true);
+    expect(audits.every((audit) => audit.actorType === "user" && audit.actorId === admin.userId)).toBe(true);
   });
 });
 

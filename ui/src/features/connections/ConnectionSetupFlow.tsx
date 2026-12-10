@@ -2338,7 +2338,7 @@ function StandardConnectionSetupFlow({
       // apart behind two separate wizard screens.
       const selection: AppAccessSelection = installChoice === "all" && effectiveGrantKind !== "agent"
         ? "all_agents"
-        : { agentIds: installChoice === "groups" && effectiveGrantKind !== "agent" ? [] : Array.from(installAgentIds) };
+        : { agentIds: (installChoice === "groups" && effectiveGrantKind !== "agent") || (connectionIntentId && !canChooseAgents) ? [] : Array.from(installAgentIds) };
       const preservingSavedAccess = Boolean(
         connected.connection.config?.mcpPreserveAccess === true
         || (

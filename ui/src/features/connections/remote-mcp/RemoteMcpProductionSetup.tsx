@@ -292,7 +292,7 @@ export function RemoteMcpProductionSetup({ providerId, connection, host = "page"
           // gateway connectors were the one place the armed write gate did not
           // apply. The policy now comes from the same helper as the catalog flow.
           askFirstCatalogEntryIds: askFirstCatalogEntryIdsFor(result, (id) => enabled.has(id)),
-          access: requestedAgentId ? { agentIds: [requestedAgentId] } : state.byGroups ? { agentIds: [] } : state.allAgents ? "all_agents" : { agentIds: state.agentIds },
+          access: requestedAgentId ? { agentIds: companyAdminAccess.isAdmin ? [requestedAgentId] : [] } : state.byGroups ? { agentIds: [] } : state.allAgents ? "all_agents" : { agentIds: state.agentIds },
           ...(requestedAgentId ? { preserveExistingAccess: true } : {}),
         });
       }

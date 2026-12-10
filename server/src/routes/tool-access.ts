@@ -773,7 +773,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     connection: { id: string; companyId: string; connectionPurpose: string },
     input: { access: "all_agents" | { agentIds: string[] }; preserveExistingAccess?: boolean },
   ) {
-    if (connection.connectionPurpose !== "tool" || input.preserveExistingAccess) return;
+    if (connection.connectionPurpose !== "tool") return;
     if (req.actor.type !== "board" || isBoardCompanyAdmin(req, connection.companyId)) return;
     const installs = await db
       .select({ id: toolConnectionInstalls.id, targetType: toolConnectionInstalls.targetType, targetId: toolConnectionInstalls.targetId })
@@ -790,7 +790,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       : input.access.agentIds.map((agentId) => targetKey({ targetType: "agent", targetId: agentId })));
     const installedKeys = new Set(installs.map(targetKey));
     const addsReach = [...requestedKeys].some((key) => !installedKeys.has(key));
-    const removesReach = installs.some((install) => !groupInstallIds.has(install.id) && !requestedKeys.has(targetKey(install)));
+    const removesReach = !input.preserveExistingAccess && installs.some((install) => !groupInstallIds.has(install.id) && !requestedKeys.has(targetKey(install)));
     if (addsReach || removesReach) assertCanChooseAgents(req, connection.companyId);
   }
 

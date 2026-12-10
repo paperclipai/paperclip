@@ -537,7 +537,7 @@ describe("connection management with production default agents", () => {
     } finally { unregisterServerAdapter("codex_local"); }
   });
 
-  it.each(["add", "remove"] as const)("keeps a member who created a connection from editing agent targets when finish will %s installations", async (change) => {
+  it.each(["add", "add while preserving access", "remove"] as const)("keeps a member who created a connection from editing agent targets when finish will %s installations", async (change) => {
     const f = await server.fixture({ connectionScenario: "fresh" });
     const userId = f.responsibleUserId!;
     const cookie = await server.humanSession(userId);
@@ -548,7 +548,7 @@ describe("connection management with production default agents", () => {
     const before = await server.db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connection.id));
     const finish = async () => fetch(`${server.apiUrl}/api/companies/${f.companyId}/tools/apps/${connection.id}/finish`, {
       method: "POST", headers: { cookie, origin: server.apiUrl, "Content-Type": "application/json" },
-      body: JSON.stringify({ enabledCatalogEntryIds: [], askFirstCatalogEntryIds: [], access: { agentIds: change === "add" ? [f.agentId] : [] } }),
+      body: JSON.stringify({ enabledCatalogEntryIds: [], askFirstCatalogEntryIds: [], access: { agentIds: change === "remove" ? [] : [f.agentId] }, ...(change === "add while preserving access" ? { preserveExistingAccess: true } : {}) }),
     });
     const denied = await finish();
     expect(denied.status).toBe(403);
