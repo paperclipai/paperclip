@@ -73,6 +73,15 @@ use the existing audited bypass path for that repair. Record the reason on the
 repair PR. Do not disable the gate or widen bypass access to clear the backlog.
 Ordinary merges resume only after the repaired master qualifies.
 
+### Image visibility after publication
+
+The master Docker workflow pulls each freshly published platform digest before
+it runs the orphan-reaping probe. GHCR can briefly return `manifest unknown`
+after a successful push. That pull retries at most six times, with five seconds
+between attempts. Other pull failures stop immediately. The container probe runs
+once against the pulled digest with `--pull never`; a failed probe still blocks
+image publication.
+
 ## Dependency Lockfile Policy
 
 GitHub Actions owns every managed pnpm lockfile:
