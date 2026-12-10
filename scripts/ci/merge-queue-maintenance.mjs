@@ -77,16 +77,30 @@ export async function admitQueuedMaster({ api, rerun }) {
   }
 }
 
+export function createQueueCanceller(token, fetchImpl = fetch) {
+  return async path => {
+    assert.match(path, /^\/repos\/paperclipai\/paperclip\/actions\/runs\/[1-9]\d*\/cancel$/);
+    const response = await fetchImpl(`https://api.github.com${path}`, { method: "POST", redirect: "error",
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(30_000) });
+    if (!response.ok) throw new Error(`Queue run cancellation failed: HTTP ${response.status}`);
+  };
+}
+
+export async function maintainQueue({ api, token, fetchImpl = fetch }) {
+  const cancelled = await cancelObsoleteQueueRuns({ api, cancel: createQueueCanceller(token, fetchImpl) });
+  const source = await admitQueuedMaster({ api, rerun: createReleaseRerunner(token, fetchImpl) });
+  return { cancelled, source };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     assert.equal(process.env.GITHUB_REPOSITORY, repository);
     assert.equal(process.env.GITHUB_REF, "refs/heads/master");
     assert.ok(process.env.GITHUB_TOKEN, "Actions write access is required");
     const api = createActionsReader({ token: process.env.GITHUB_TOKEN, tokenSource: "github.token" });
-    const write = createReleaseRerunner(process.env.GITHUB_TOKEN);
-    const cancelled = await cancelObsoleteQueueRuns({ api, cancel: write });
+    const { cancelled, source } = await maintainQueue({ api, token: process.env.GITHUB_TOKEN });
     console.log(`Cancelled ${cancelled.length} obsolete queue runs: ${cancelled.join(", ") || "none"}.`);
-    console.log(`Queued master source verification: ${await admitQueuedMaster({ api, rerun: write })}.`);
+    console.log(`Queued master source verification: ${source}.`);
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

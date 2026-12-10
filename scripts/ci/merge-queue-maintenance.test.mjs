@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { admitQueuedMaster, cancelObsoleteQueueRuns } from "./merge-queue-maintenance.mjs";
+import { admitQueuedMaster, cancelObsoleteQueueRuns, createQueueCanceller, maintainQueue } from "./merge-queue-maintenance.mjs";
 
 const head = "a".repeat(40), base = "b".repeat(40);
 function fixture({ refs = [], change = {}, freshChange = {}, unreadable = false } = {}) {
@@ -61,6 +61,21 @@ test("unreadable ref evidence fails closed without cancelling work", async () =>
 
 test("an empty queue does not admit release work", async () => {
   assert.equal(await admitQueuedMaster({ api: async () => [], rerun: () => assert.fail("unexpected rerun") }), "idle");
+});
+
+test("the production maintenance wiring sends cancellation through the cancellation writer", async () => {
+  const f = fixture(), requests = [];
+  const fetchImpl = async (url, options) => {
+    requests.push({ url, method: options.method, redirect: options.redirect });
+    return new Response(null, { status: 202 });
+  };
+  assert.deepEqual(await maintainQueue({ api: f.api, token: "synthetic", fetchImpl }), { cancelled: [20], source: "idle" });
+  assert.deepEqual(requests, [{ url: "https://api.github.com/repos/paperclipai/paperclip/actions/runs/20/cancel", method: "POST", redirect: "error" }]);
+  const cancel = createQueueCanceller("synthetic", fetchImpl);
+  for (const path of ["/repos/other/repo/actions/runs/20/cancel", "/repos/paperclipai/paperclip/actions/runs/20/rerun", "https://example.com/cancel"]) {
+    await assert.rejects(cancel(path));
+  }
+  assert.equal(requests.length, 1);
 });
 
 test("a live queue admits only deferred canonical master source work", async () => {

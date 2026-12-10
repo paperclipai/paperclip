@@ -2,11 +2,11 @@
 import fcntl
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 
 LIMIT = 16 * 1024
@@ -48,6 +48,51 @@ def emit(value):
     sys.stdout.flush()
 
 
+def collect_failure(child):
+    done_read, done_write = os.pipe()
+    result = []
+
+    def wait():
+        result.append(child.wait())
+        os.write(done_write, b"x")
+
+    threading.Thread(target=wait, daemon=True).start()
+    descriptor = child.stdout.fileno()
+    os.set_blocking(descriptor, False)
+    readers = {descriptor, done_read}
+    marker = b"runner_ingress_bind_conflict"
+    tail, found = b"", False
+
+    def consume():
+        nonlocal tail, found
+        try:
+            chunk = os.read(descriptor, 4096)
+        except BlockingIOError:
+            return False
+        if not chunk:
+            readers.discard(descriptor)
+            return False
+        combined = tail + chunk
+        found = found or marker in combined
+        tail = combined[-(len(marker) - 1):]
+        return True
+
+    try:
+        while True:
+            ready, _, _ = select.select(readers, [], [])
+            if descriptor in ready:
+                consume()
+            if done_read in ready:
+                for _ in range(16):
+                    if not consume():
+                        break
+                return result[0], found
+    finally:
+        child.stdout.close()
+        os.close(done_read)
+        os.close(done_write)
+
+
 def main():
     left, right = socket.socketpair()
     # Duplicate above fd4 before closing originals: either original may be fd4.
@@ -58,11 +103,10 @@ def main():
     parent = socket.socket(fileno=parent_fd)
     os.dup2(child_fd, 4, inheritable=True)
     os.close(child_fd)
-    diagnostics = tempfile.TemporaryFile()
     try:
         child = subprocess.Popen(
             sys.argv[1:] + ["--host-control-fd", "4"],
-            pass_fds=(4,), stdin=subprocess.DEVNULL, stdout=diagnostics, stderr=diagnostics,
+            pass_fds=(4,), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
     finally:
         os.close(4)
@@ -112,12 +156,8 @@ def main():
 
     threading.Thread(target=forward, daemon=True).start()
     # Never report completion based on the wrapper's own lifetime.
-    code = child.wait()
-    diagnostics.seek(0, os.SEEK_END)
-    diagnostics.seek(max(0, diagnostics.tell() - 4096))
-    failure = ("runner_ingress_bind_conflict" if code != 0 and
-               b"runner_ingress_bind_conflict" in diagnostics.read(4096) else None)
-    diagnostics.close()
+    code, bind_conflict = collect_failure(child)
+    failure = "runner_ingress_bind_conflict" if code != 0 and bind_conflict else None
     with output:
         emit({"fixture": "exited", "code": code if code >= 0 else None,
               "signal": signal.Signals(-code).name if code < 0 else None,
