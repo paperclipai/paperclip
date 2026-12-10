@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { FileText } from "lucide-react";
 import {
+  caseAttachmentPath,
   caseAttachmentUrl,
   isImageAttachment,
   type CaseAttachmentRef,
@@ -28,7 +29,7 @@ export function CaseAttachmentsGallery({ attachments }: { attachments: CaseAttac
     () =>
       attachments.filter(isImageAttachment).map((a) => ({
         id: a.id,
-        contentPath: caseAttachmentUrl(a),
+        contentPath: caseAttachmentPath(a),
         contentType: a.asset.contentType,
         originalFilename: a.asset.originalFilename,
       })),

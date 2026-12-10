@@ -129,9 +129,13 @@ export interface CaseParentRef {
   status: CaseStatus;
 }
 
-/** Content URL for an attachment's asset (served by the assets route). */
+/** Application path for an attachment's asset. */
+export function caseAttachmentPath(attachment: CaseAttachmentRef): string {
+  return `/api/assets/${attachment.asset.id}/content`;
+}
+
 export function caseAttachmentUrl(attachment: CaseAttachmentRef): string {
-  return appPath(`/api/assets/${attachment.asset.id}/content`);
+  return appPath(caseAttachmentPath(attachment));
 }
 
 export function isImageAttachment(attachment: CaseAttachmentRef): boolean {
