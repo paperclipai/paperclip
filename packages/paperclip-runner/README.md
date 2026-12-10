@@ -457,7 +457,7 @@ recorded. Run Docker and native qualification on hosted CI rather than a local
 developer machine.
 
 Pi, Claude, and Antigravity cold provider admission have an absolute 60-second budget, and
-the runner's ACPX sidecar and the sidecar's provider session handshake bound their `session.open` at 60 seconds too. Cold
+the runner's ACPX sidecar bounds their `session.open` at 60 seconds too (matching Pi and Claude's 60-second provider session handshake and Antigravity's 60-second runtime request timeout). Cold
 Claude and Antigravity `session.open` handshakes timed out at the earlier 30-second bound on loaded hosts. Warm run attachment
 checkpoints the old ACPX sidecar and starts a new one, so it uses that same budget
 while retaining the existing Runner authority. Live adoption and ordinary
