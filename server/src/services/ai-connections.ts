@@ -632,14 +632,14 @@ export function aiConnectionService(db: Db) {
   async function save(
     companyId: string,
     userId: string,
-    input: CreateAiConnection | AiConnectionLoginIntent,
+    input: (CreateAiConnection | AiConnectionLoginIntent) & { ambientLocalLogin?: boolean },
     verifiedCredential: string,
     loginSession?: { id: string; complete?: (tx: Db) => Promise<void> },
     attemptStartedAt = new Date(),
     managementContext?: ConnectionManagementContext,
     verifiedAccountLabel?: string,
-    ambientLocalLogin?: boolean,
   ) {
+    const ambientLocalLogin = input.ambientLocalLogin === true;
     await managementContext?.reauthorize();
     const routing = "routing" in input ? input.routing : undefined;
     if (!(await membership(companyId, userId)))

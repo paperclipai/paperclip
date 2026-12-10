@@ -337,12 +337,12 @@ export async function prepareManagedAiRuntime(
     const providerHome = path.join(home, "provider");
     await mkdir(providerHome, { mode: 0o700 });
     if (retainedCleanupScope) releaseCredentialHome = bindRetainedAiCredentialHome(providerHome, retainedCleanupScope);
-    const blankedAuthKeys = ambientLocalLogin
-      ? AI_AUTH_ENV_KEYS.filter((key) => key !== "CLAUDE_CONFIG_DIR" && key !== "CLAUDE_CODE_OAUTH_TOKEN")
-      : AI_AUTH_ENV_KEYS;
+    const blankedAuthEnv = ambientLocalLogin
+      ? ambientClaudeLocalBlankedEnv()
+      : Object.fromEntries(AI_AUTH_ENV_KEYS.map((key) => [key, ""]));
     const env: Record<string, unknown> = {
       ...stripAiAuthBindings(input.config.env),
-      ...Object.fromEntries(blankedAuthKeys.map((key) => [key, ""])),
+      ...blankedAuthEnv,
       ...(ambientLocalLogin ? {} : managedAiHomeEnvironment(home)),
       ...(input.binding.provider === "github" ? { GH_TOKEN: "", GITHUB_TOKEN: "" } : {}),
     };

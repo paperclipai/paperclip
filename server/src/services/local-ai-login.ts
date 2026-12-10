@@ -482,17 +482,7 @@ export function localAiLoginService(db: Db) {
     if (!passed) {
       throw unprocessable("No working local Claude Code login was detected on this machine. Run `claude` in your terminal to sign in, then try again.");
     }
-    return aiConnectionService(db).save(
-      companyId,
-      userId,
-      intent,
-      "",
-      undefined,
-      undefined,
-      managementContext,
-      undefined,
-      true,
-    );
+    return aiConnectionService(db).save(companyId, userId, { ...intent, ambientLocalLogin: true }, "", undefined, undefined, managementContext);
   }
   return { start, check, submitCode, complete, useExistingLogin, cancel, reapExpired, nextCleanupAt, subscribeCleanupReady };
 }
