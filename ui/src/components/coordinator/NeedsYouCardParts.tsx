@@ -17,6 +17,7 @@ import { cn } from "@/lib/utils";
 import { timeAgo } from "@/lib/timeAgo";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { NeedsYouPanel, NeedsYouPanelRow, needsYouCardLabel } from "./NeedsYouCardKit";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 /**
  * Who is asking (PAP-775, UI2): the requester's avatar and name, agent or
@@ -135,16 +136,16 @@ export function NeedsYouReceiptCard({ receipt, userLabelMap, onDismiss, onOpen, 
   const href = receipt.href ?? receipt.issue?.href ?? null;
   const negative = receipt.outcome === "rejected" || receipt.outcome === "withdrawn";
   return <article className="coordinator-decision-card space-y-3" data-attention-receipt={receipt.outcome} aria-label={attentionReceiptLine(receipt, userLabelMap)}>
-    <div className="flex items-center justify-between gap-4">
+    <div className="flex flex-wrap items-center justify-between gap-4">
       <span className="text-xs leading-4.5 text-muted-foreground">View a request update</span>
-      <div className="flex shrink-0 items-center gap-3 text-xs leading-4.5 text-muted-foreground">
-        <span className="inline-flex items-center gap-1"><Avatar size="xs" aria-hidden="true"><AvatarFallback>{deriveInitials(actor)}</AvatarFallback></Avatar>from {actor}</span>
+      <div className="flex min-w-0 flex-wrap items-center gap-3 text-xs leading-4.5 text-muted-foreground">
+        <span className="inline-flex min-w-0 items-center gap-1"><Avatar size="xs" aria-hidden="true"><AvatarFallback>{deriveInitials(actor)}</AvatarFallback></Avatar><span>from {actor}</span></span>
         <time dateTime={receipt.createdAt} title={new Date(receipt.createdAt).toLocaleString()}>{timeAgo(receipt.createdAt)}</time>
       </div>
     </div>
     <div className="space-y-1.5">
-      <h2>{receipt.title ?? "Your request"}</h2>
-      {receipt.reason ? <p className="text-sm text-muted-foreground">{receipt.reason}</p> : null}
+      <h2 className={ANALYTICS_MASK_CLASS}>{receipt.title ?? "Your request"}</h2>
+      {receipt.reason ? <p className={cn("text-sm text-muted-foreground", ANALYTICS_MASK_CLASS)}>{receipt.reason}</p> : null}
     </div>
     <NeedsYouPanel>
       <NeedsYouPanelRow icon={negative ? <StatusIcon status="cancelled" /> : <Check className="text-(--status-task-icon-done)" />}

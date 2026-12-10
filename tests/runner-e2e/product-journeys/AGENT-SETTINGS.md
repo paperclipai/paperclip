@@ -60,5 +60,9 @@ The first contains closed IDs, hashes, the synthetic reference, checks, and both
 matched board-save receipts. Each receipt includes its audit ID, actor, agent
 entity, entry path, content hash, and save source. It
 does not contain raw instruction files, account bindings, or provider payloads.
+The last task observation retains the created task ID, requested run IDs and
+observed run status/native phase before checking for a failed run. It survives
+a failed run or detail read without satisfying any result check. Missing run
+details remain absent; the diagnostic does not invent a completed run or output.
 Discovery and local controls do not qualify a staging run. The daily plan may
 admit this case only after a genuine staging pass and reviewed source merge.
