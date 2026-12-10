@@ -367,7 +367,7 @@ export type ReopenClosedIsolatedExecutionWorkspaceResult =
   // at. It owns the reopen-pending flag. A later clear must present this same
   // generation, so a stale actor never clears a newer reopen's fence.
   | { ok: true; workspace: ExecutionWorkspace; reopened: true; generation: number; warning?: string }
-  | { ok: true; workspace: ExecutionWorkspace; reopened: false; generation: number }
+  | { ok: true; workspace: ExecutionWorkspace; reopened: false; detached?: true; generation: number }
   | { ok: false; code: "not_reopenable" | "rebuild_failed"; message: string; diagnostic?: WorkspaceReopenDiagnostic };
 
 export type WorkspaceReopenFailureStep = GitCacheRestorationStep | "managed_base" | "copy_identity" | "expiration_locks"
@@ -4752,15 +4752,34 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           const generation = readExecutionWorkspaceLifecycleGeneration(row.metadata);
           if (!isClosedExecutionWorkspaceStatus(row.status)) return { ok: true, reopened: false, workspace: toExecutionWorkspace(row), generation };
           try {
-            const metadata = await restorePluginWorkspace(db, opts.pluginWorkerManager, row);
+            const restored = await restorePluginWorkspace(db, opts.pluginWorkerManager, row);
+            if (restored.kind === "detached") {
+              await tx.update(issues).set({
+                executionWorkspaceId: null,
+                workspaceBindingRevision: sql`${issues.workspaceBindingRevision} + 1`,
+                updatedAt: now(),
+              }).where(and(
+                eq(issues.id, issue.id),
+                eq(issues.companyId, issue.companyId),
+                eq(issues.executionWorkspaceId, row.id),
+              ));
+              await notifyStatusCardIssueChange(tx, issue.companyId);
+              const [currentRow] = await tx.select().from(executionWorkspaces).where(and(
+                eq(executionWorkspaces.id, row.id), eq(executionWorkspaces.companyId, issue.companyId)));
+              return { ok: true, reopened: false, detached: true, workspace: toExecutionWorkspace(currentRow ?? row), generation };
+            }
+            const nextMetadata = restored.metadata;
             const [active] = await tx.update(executionWorkspaces).set({ status: "active", closedAt: null,
-              providerRef: metadata.workspaceProvider.workspaceRef,
+              ...(restored.kind === "restored" ? { providerRef: restored.metadata.workspaceProvider.workspaceRef } : {}),
               cleanupReason: null, cleanupEligibleAt: null, lastUsedAt: now(), updatedAt: now(),
-              metadata: setMetadataReopenPendingConsumption(bumpExecutionWorkspaceLifecycleGeneration(metadata), now()),
+              metadata: setMetadataReopenPendingConsumption(bumpExecutionWorkspaceLifecycleGeneration(nextMetadata), now()),
             }).where(eq(executionWorkspaces.id, row.id)).returning();
             await notifyTerminalWorkspaceWork(tx, `workspace:${row.id}`);
             return { ok: true, reopened: true, workspace: toExecutionWorkspace(active!), generation: generation + 1 };
-          } catch {
+          } catch (error) {
+            logger.warn({ event: "execution_workspace.reopen", outcome: "rebuild_failed", executionWorkspaceId: row.id,
+              issueId: issue.id, companyId: issue.companyId, error: error instanceof Error ? error.message : String(error) },
+              "plugin execution workspace reopen failed");
             return { ok: false, code: "rebuild_failed", message: "Workspace storage restoration is incomplete; retry reopening" };
           }
         });
