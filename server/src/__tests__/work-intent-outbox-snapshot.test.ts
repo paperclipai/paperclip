@@ -4,14 +4,17 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, companies, createDb } from "@paperclipai/db";
 import { promoteDeferredWorkIntents } from "../services/work-intent-outbox.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
-describe("deferred promotion after a concurrent refusal commits", () => {
+const external = resolveExternalTestDatabaseUrl("PAPERCLIP_WORK_INTENT_TEST_DATABASE_URL");
+const embeddedPostgresSupport = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+
+describeEmbeddedPostgres("deferred promotion after a concurrent refusal commits", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   let db: ReturnType<typeof createDb>;
 
   beforeAll(async () => {
-    const external = resolveExternalTestDatabaseUrl("PAPERCLIP_WORK_INTENT_TEST_DATABASE_URL");
     if (!external) temporary = await startEmbeddedPostgresTestDatabase("work-intent-snapshot-");
     db = createDb(external ?? temporary!.connectionString);
   }, 60_000);
