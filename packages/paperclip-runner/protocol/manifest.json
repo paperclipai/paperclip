@@ -256,7 +256,7 @@
     },
     {
       "path": "fixtures/questions/codex.json",
-      "sha256": "a02a862b008d8327b4665bbde8ae3b73ad1f8dca7891072b0839b0e84b5920fa",
+      "sha256": "cc622f72e53c4c197407a46f98320893b35029330275fb71acd314f96d7fb683",
       "expectation": "accept",
       "compatibilityCase": "codex-structured-input"
     },

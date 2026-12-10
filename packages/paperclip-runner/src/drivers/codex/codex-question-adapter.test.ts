@@ -84,7 +84,8 @@ describe("Codex structured question adapter", () => {
     const form = normalizeCodexQuestionSet("item/tool/requestUserInput", {
       questions: [{ id: "environment", question: "Where?", ...flags, options: [{ label: "Staging" }, { label: "Production" }] }],
     });
-    expect(form.questions[0]?.customAnswer).toBeUndefined();
+    expect(form?.questions).toHaveLength(1);
+    expect(form?.questions[0]?.customAnswer).toBeUndefined();
   });
 
   it("fails closed on a malformed native question form", () => {

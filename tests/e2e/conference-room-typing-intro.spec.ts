@@ -196,7 +196,8 @@ async function expectWelcomeCardAboveComposer(page: Page) {
   const card = page.getByTestId("task-chat-composer-takeover");
   const composer = page.locator(".paperclip-task-chat-composer");
   await expect(page.getByTestId("task-chat-composer-dock").getByTestId("task-chat-composer-takeover")).toHaveCount(1);
-  await expect(card.getByTestId("task-chat-composer-takeover-body").getByRole("radio")).toHaveCount(4);
+  const options = card.getByTestId("task-chat-composer-takeover-body").getByRole("radio").and(card.locator(".tc-question-option"));
+  await expect(options).toHaveCount(4);
   await expect.poll(async () => {
     const [message, choices, input] = await Promise.all([greeting.boundingBox(), card.boundingBox(), composer.boundingBox()]);
     if (!message || !choices || !input) return false;

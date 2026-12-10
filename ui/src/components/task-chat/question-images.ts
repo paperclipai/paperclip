@@ -1,6 +1,6 @@
 import { issuesApi } from "@/api/issues";
 import { errorStatus } from "@/api/errors";
-import { readStagedIssueFiles, writeStagedIssueFiles } from "@/lib/staged-issue-files";
+import { clearStagedIssueFiles, readStagedIssueFiles, writeStagedIssueFiles } from "@/lib/staged-issue-files";
 import { createUuid } from "@/lib/uuid";
 
 const localImage = /paperclip-question-image:([0-9a-f-]{36})/g;
@@ -65,9 +65,8 @@ export function questionImages(requestId: string) {
       throw error;
     }
   }
-  async function discardRemoved(before: string, after: string) {
-    const removed = Array.from(before.matchAll(localImage)).filter(([token]) => !after.includes(token)).map(match => match[1]!);
-    if (removed.length) await writeStagedIssueFiles(key, [], removed);
+  function clear() {
+    return clearStagedIssueFiles(key);
   }
-  return { stage, preview, prepare, send, discardRemoved };
+  return { stage, preview, prepare, send, clear };
 }

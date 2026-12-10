@@ -1278,15 +1278,6 @@ function AskUserQuestionsCard({
   const uploadImage = onSubmitInteractionAnswers ? onUploadImage ?? (async (file: File) =>
     (await issuesApi.uploadAttachment(interaction.companyId, interaction.issueId, file, null)).contentPath
   ) : undefined;
-  const previousWritten = useRef(draftOtherAnswers);
-  useEffect(() => {
-    const before = previousWritten.current;
-    previousWritten.current = draftOtherAnswers;
-    if (before !== draftOtherAnswers) {
-      void images.discardRemoved(JSON.stringify(before), JSON.stringify(draftOtherAnswers))
-        .catch(() => setActionError("The discarded screenshot could not be removed from browser storage."));
-    }
-  }, [images, draftOtherAnswers]);
   function writtenField(question: typeof questions[number]) {
     return <TaskChatRichInput
       questionAnswer
@@ -1367,7 +1358,7 @@ function AskUserQuestionsCard({
         }
         return answers;
       }, answers => onSubmitInteractionAnswers(interaction, answers));
-      await images.discardRemoved(JSON.stringify(draftOtherAnswers), "");
+      await images.clear();
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
       setActionError(resolutionErrorMessage(error));
@@ -1382,7 +1373,7 @@ function AskUserQuestionsCard({
     setActionError(null);
     try {
       await onCancelInteraction(interaction);
-      await images.discardRemoved(JSON.stringify(draftOtherAnswers), "");
+      await images.clear();
     } catch (error) {
       setActionError(resolutionErrorMessage(error));
     } finally {

@@ -295,16 +295,6 @@ function QuestionFormForRequest({
       saveStructuredDraft(draftKey, { page, answers, customActive });
   }, [answers, customActive, draftKey, page]);
 
-  const previousAnswers = useRef(answers);
-  useEffect(() => {
-    const previous = previousAnswers.current;
-    previousAnswers.current = answers;
-    if (previous !== answers) {
-      void images.discardRemoved(JSON.stringify(previous), JSON.stringify(answers)).catch(() =>
-        setError({ message: "The discarded screenshot could not be removed from browser storage." }));
-    }
-  }, [answers, images]);
-
   const question = questionSet.questions[page];
   const validationErrors = useMemo(
     () =>
@@ -418,7 +408,7 @@ function QuestionFormForRequest({
         return { schema: "paperclip.question_response.v1" as const, answers: prepared };
       }, onSubmit);
       if (draftKey) clearDraft(draftKey);
-      await images.discardRemoved(JSON.stringify(answers), "");
+      await images.clear();
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === "AbortError") return;
       setError({
@@ -439,7 +429,7 @@ function QuestionFormForRequest({
     try {
       await onCancel();
       if (draftKey) clearDraft(draftKey);
-      await images.discardRemoved(JSON.stringify(answers), "");
+      await images.clear();
     } catch (cause) {
       setError({
         message:
