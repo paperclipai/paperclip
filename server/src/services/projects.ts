@@ -6,6 +6,8 @@ import { retireRemovedPluginWorkspaceDependents } from "./plugin-workspaces.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { enqueueProjectSkillSource, detachProjectSkillSource } from "./project-skill-source-bindings.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { constants as fsConstants } from "node:fs";
+import { lstat, open, readdir, realpath, rmdir, stat, unlink, type FileHandle } from "node:fs/promises";
 import type { Db } from "@paperclipai/db";
 import {
   projects,
@@ -14,19 +16,20 @@ import {
   projectGoals,
   goals,
   issues,
+  costEvents,
+  financeEvents,
   budgetPolicies,
   pluginManagedResources,
   plugins,
   projectWorkspaces,
   workspaceRuntimeServices,
-  costEvents,
-  financeEvents,
 } from "@paperclipai/db";
 import {
   deriveProjectUrlKey,
   hasNonAsciiContent,
   isUuidLike,
   normalizeProjectUrlKey,
+  PROJECT_STATUSES,
   type BudgetWindowKind,
   type ProjectBudgetSummary,
   type ProjectDiscoverySummary,
@@ -34,6 +37,7 @@ import {
   type ProjectExecutionWorkspacePolicy,
   type ProjectGoalRef,
   type ProjectManagedByPlugin,
+  type ProjectStatus,
   type ProjectWorkspaceRuntimeConfig,
   type ProjectWorkspace,
   type WorkspaceRuntimeService,
@@ -44,7 +48,6 @@ import { conflict, unprocessable } from "../errors.js";
 import { listCurrentRuntimeServicesForProjectWorkspaces } from "./workspace-runtime-read-model.js";
 import { parseProjectExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
 import { mergeProjectWorkspaceRuntimeConfig, readProjectWorkspaceRuntimeConfig } from "./project-workspace-runtime-config.js";
-import { resolveManagedProjectWorkspaceDir } from "../home-paths.js";
 import { recordProjectLifecycleEvent, recordResourceCreationEvent } from "./resource-lifecycle-events.js";
 import { hasUnsettledProjectCharges } from "../modules/execution-admission/index.js";
 
@@ -54,7 +57,133 @@ export async function lockProjectRootMutation(tx: ProjectTransaction, projectId:
   return tx.select().from(projects).where(eq(projects.id, projectId)).for("update").then(rows => rows[0] ?? null);
 }
 
+async function assertProjectDeletionAllowed(db: Db | ProjectTransaction, project: { id: string; companyId: string }) {
+  if (await hasUnsettledProjectCharges(db as Db, { companyId: project.companyId, projectId: project.id })) {
+    throw conflict("Task executions admitted to this project have not finished saving. Wait for them to settle before deleting the project.", {
+      code: "project_execution_admission_pending",
+    });
+  }
+  const [retained] = await db.select({ id: executionWorkspaces.id }).from(executionWorkspaces)
+    .where(and(eq(executionWorkspaces.companyId, project.companyId), eq(executionWorkspaces.projectId, project.id))).limit(1);
+  if (retained) throw conflict("This project still supplies access policy for retained task workspaces. Archive the project or explicitly clean up its workspaces before deleting it.");
+  const [retainedTask] = await db.select({ id: issues.id }).from(issues)
+    .where(eq(issues.projectId, project.id)).limit(1);
+  if (retainedTask) throw conflict("This project still has tasks. Move or delete its tasks before deleting the project.", {
+    code: "project_tasks_pending",
+  });
+}
+
+import { resolveManagedProjectWorkspaceDir, resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { logger } from "../middleware/logger.js";
+
+export type FileCleanupStatus = "not_requested" | "succeeded" | "failed";
+
+const SAFE_PATH_SEGMENT = /^[a-zA-Z0-9_-]+$/;
+
+const OPEN_CLEANUP_DIRECTORY = fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW;
+
+function cleanupDirectoryPath(directory: FileHandle): string {
+  return `/proc/self/fd/${directory.fd}`;
+}
+
+async function removeCleanupDirectory(directory: FileHandle, entryPath: string, device: number): Promise<void> {
+  const opened = await directory.stat();
+  if (opened.dev !== device) throw new Error("Refusing managed-file cleanup across filesystem boundaries");
+
+  // Keep every parent pinned. Even if an entry is replaced after readdir,
+  // opening a child cannot follow a symlink and unlink cannot recurse.
+  const directoryPath = cleanupDirectoryPath(directory);
+  for (const name of await readdir(directoryPath)) {
+    const childPath = `${directoryPath}/${name}`;
+    const child = await open(childPath, OPEN_CLEANUP_DIRECTORY).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOTDIR" || err.code === "ELOOP") return null;
+      throw err;
+    });
+    if (child) {
+      try {
+        await removeCleanupDirectory(child, childPath, device);
+      } finally {
+        await child.close();
+      }
+    } else {
+      await unlink(childPath);
+    }
+  }
+
+  const current = await lstat(entryPath);
+  if (current.dev !== opened.dev || current.ino !== opened.ino) {
+    throw new Error("Managed-file cleanup directory changed during removal");
+  }
+  await rmdir(entryPath);
+}
+
+export async function removeProjectManagedFiles(input: {
+  companyId: string;
+  projectId: string;
+}): Promise<void> {
+  if (!SAFE_PATH_SEGMENT.test(input.companyId) || !SAFE_PATH_SEGMENT.test(input.projectId)) {
+    throw new Error("Invalid company or project id for managed-file cleanup");
+  }
+  if (process.platform !== "linux") {
+    throw new Error("Managed-file cleanup requires Linux directory descriptors");
+  }
+
+  const instanceRoot = await realpath(resolvePaperclipInstanceRoot()).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  });
+  if (instanceRoot === null) return;
+
+  // Open even the canonical root's ancestors one component at a time. A
+  // no-follow open on the full path would still follow intermediate symlinks.
+  let parent = await open("/", OPEN_CLEANUP_DIRECTORY);
+  try {
+    await stat(cleanupDirectoryPath(parent));
+    const parents = [...instanceRoot.split("/").filter(Boolean), "projects", input.companyId];
+    for (const segment of parents) {
+      const next = await openCleanupPath(`${cleanupDirectoryPath(parent)}/${segment}`);
+      if (!next) return;
+      const previous = parent;
+      parent = next;
+      await previous.close();
+    }
+    const entryPath = `${cleanupDirectoryPath(parent)}/${input.projectId}`;
+    const directory = await openCleanupPath(entryPath);
+    if (!directory) return;
+    try {
+      await removeCleanupDirectory(directory, entryPath, (await parent.stat()).dev);
+    } finally {
+      await directory.close();
+    }
+  } finally {
+    await parent.close();
+  }
+}
+
+async function openCleanupPath(entryPath: string): Promise<FileHandle | null> {
+  try {
+    return await open(entryPath, OPEN_CLEANUP_DIRECTORY);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return null;
+    if (code === "ENOTDIR" || code === "ELOOP") {
+      throw new Error("Refusing managed-file cleanup through a redirected directory", { cause: err });
+    }
+    throw err;
+  }
+}
+
 type ProjectRow = typeof projects.$inferSelect;
+
+function toPublicProjectRow(row: ProjectRow) {
+  const {
+    legacyEnvironmentId: _legacyEnvironmentId,
+    deletionClaimToken: _deletionClaimToken,
+    deletionClaimExpiresAt: _deletionClaimExpiresAt,
+    ...project
+  } = row;
+  return project;
+}
 
 function legacyProjectEnvironmentId(policy: Record<string, unknown> | null | undefined) {
   const id = policy?.environmentId;
@@ -151,7 +280,7 @@ export async function ensurePersonalPrivateProject(dbOrTx: any, companyId: strin
   return project;
 }
 
-interface ProjectWithGoals extends Omit<ProjectRow, "executionWorkspacePolicy" | "legacyEnvironmentId"> {
+interface ProjectWithGoals extends Omit<ReturnType<typeof toPublicProjectRow>, "executionWorkspacePolicy"> {
   urlKey: string;
   goalIds: string[];
   goals: ProjectGoalRef[];
@@ -203,9 +332,8 @@ async function attachGoals(db: Db, rows: ProjectRow[]): Promise<ProjectWithGoals
 
   return rows.map((r) => {
     const g = map.get(r.id) ?? [];
-    const { legacyEnvironmentId: _legacyEnvironmentId, ...project } = r;
     return {
-      ...project,
+      ...toPublicProjectRow(r),
       urlKey: deriveProjectUrlKey(r.name, r.id),
       goalIds: g.map((x) => x.id),
       goals: g,
@@ -698,7 +826,16 @@ async function ensureSinglePrimaryWorkspace(
     );
 }
 
-export function projectService(db: Db, options: { captureWorkspaceUpdates?: boolean } = {}) {
+export function projectService(
+  db: Db,
+  options: {
+    captureWorkspaceUpdates?: boolean;
+    removeManagedFiles?: (input: {
+      companyId: string;
+      projectId: string;
+    }) => Promise<void>;
+  } = {},
+) {
   const createProject = async (
     companyId: string,
     data: Omit<typeof projects.$inferInsert, "companyId"> & { goalIds?: string[] },
@@ -1045,12 +1182,21 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       const db = tx as unknown as Db;
       const { goalIds: inputGoalIds, ...projectData } = data;
       const ids = resolveGoalIds({ goalIds: inputGoalIds, goalId: projectData.goalId });
+      if (projectData.visibility !== undefined) {
+        const [scope] = await db.select({ companyId: projects.companyId }).from(projects).where(eq(projects.id, id));
+        if (!scope) return null;
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${scope.companyId}`}, 0))`);
+      }
       const existingProject = await db
-        .select({ id: projects.id, companyId: projects.companyId, name: projects.name, archivedAt: projects.archivedAt, executionWorkspacePolicy: projects.executionWorkspacePolicy })
+        .select({ id: projects.id, companyId: projects.companyId, name: projects.name, status: projects.status, deletionClaimToken: projects.deletionClaimToken, archivedAt: projects.archivedAt, executionWorkspacePolicy: projects.executionWorkspacePolicy })
         .from(projects)
         .where(eq(projects.id, id)).for("update")
         .then((rows) => rows[0] ?? null);
       if (!existingProject) return null;
+      if (projectData.status !== undefined && projectData.status !== existingProject.status &&
+          (existingProject.status === "deleting" || existingProject.deletionClaimToken)) {
+        throw conflict("Project deletion is in progress. Retry the deletion before changing its status.");
+      }
       projectData.executionWorkspacePolicy = withoutLegacyProjectEnvironment(projectData.executionWorkspacePolicy);
       const currentStorage = parseProjectExecutionWorkspacePolicy(existingProject.executionWorkspacePolicy)?.storageProviderPluginId;
       if (projectData.executionWorkspacePolicy !== undefined) {
@@ -1155,35 +1301,104 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       return cleared;
     },
 
-    remove: async (id: string) => db.transaction(async tx => {
-      const project = await lockProjectRootMutation(tx, id);
-      if (!project) return null;
-      const [retained] = await tx.select({ id: executionWorkspaces.id }).from(executionWorkspaces)
-        .where(eq(executionWorkspaces.projectId, id)).limit(1);
-      if (retained) throw conflict("This project still supplies access policy for retained task workspaces. Archive the project or explicitly clean up its workspaces before deleting it.");
-      if (await hasUnsettledProjectCharges(tx as unknown as Db, { companyId: project.companyId, projectId: id })) {
-        throw conflict("Task executions admitted to this project have not finished saving. Wait for them to settle before deleting the project.", {
-          code: "project_execution_admission_pending",
-        });
-      }
-      const [retainedTask] = await tx.select({ id: issues.id }).from(issues)
-        .where(eq(issues.projectId, id)).limit(1);
-      if (retainedTask) throw conflict("This project still has tasks. Move or delete its tasks before deleting the project.", {
-        code: "project_tasks_pending",
+    assertDeletionAllowed: (project: { id: string; companyId: string }, executor: Db | ProjectTransaction = db) => assertProjectDeletionAllowed(executor, project),
+
+    reopenAfterDeletionDrain: async (
+      { id, companyId }: { id: string; companyId: string },
+      status: ProjectStatus,
+      claimToken: string,
+    ) => {
+      if (!PROJECT_STATUSES.includes(status)) throw conflict("Choose a valid project status to reopen the project.");
+      await db.transaction(async (tx) => {
+        const [updated] = await tx.update(projects)
+          .set({ status, deletionClaimToken: null, deletionClaimExpiresAt: null, updatedAt: new Date() })
+          .where(and(
+            eq(projects.id, id),
+            eq(projects.companyId, companyId),
+            eq(projects.status, "deleting"),
+            eq(projects.deletionClaimToken, claimToken),
+            gt(projects.deletionClaimExpiresAt, new Date()),
+          ))
+          .returning({ companyId: projects.companyId });
+        if (!updated) throw conflict("Project recovery claim expired. Retry changing the project status.");
+        await recordProjectLifecycleEvent(tx as unknown as Db, updated.companyId, id);
       });
-      await tx.update(costEvents).set({ projectId: null })
-        .where(and(eq(costEvents.companyId, project.companyId), eq(costEvents.projectId, id)));
-      await tx.update(financeEvents).set({ projectId: null })
-        .where(and(eq(financeEvents.companyId, project.companyId), eq(financeEvents.projectId, id)));
-      await tx.select({ id: projectWorkspaces.id }).from(projectWorkspaces).where(eq(projectWorkspaces.projectId, id)).for("update");
-      await recordProjectLifecycleEvent(tx as unknown as Db, project.companyId, id, "delete");
-      await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillSourceSync);
-      await notifyStatusCardIssueChange(tx, project.companyId);
-      const [row] = await tx.delete(projects).where(eq(projects.id, id)).returning();
-      if (!row) return null;
-      const { legacyEnvironmentId: _legacyEnvironmentId, ...publicProject } = row;
-      return { ...publicProject, urlKey: deriveProjectUrlKey(row.name, row.id) };
-    }),
+      return getProjectById(id);
+    },
+
+    remove: async (
+      id: string,
+      removeOptions: { deleteFiles?: boolean; deletionClaimToken?: string | null } = {},
+    ) => {
+      const result = await db.transaction(async (tx) => {
+        const project = await lockProjectRootMutation(tx, id);
+        if (!project) return { row: null };
+        await assertProjectDeletionAllowed(tx, project);
+        await tx.select({ id: projectWorkspaces.id }).from(projectWorkspaces).where(eq(projectWorkspaces.projectId, id)).for("update");
+        await recordProjectLifecycleEvent(tx as unknown as Db, project.companyId, id, "delete");
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillSourceSync);
+        await notifyStatusCardIssueChange(tx, project.companyId);
+        if (project.deletionClaimToken && !removeOptions.deletionClaimToken) {
+          throw conflict("Project deletion is already in progress. Retry the requested deletion.");
+        }
+        if (removeOptions.deletionClaimToken) {
+          if (
+            project.status !== "deleting" ||
+            project.deletionClaimToken !== removeOptions.deletionClaimToken ||
+            !project.deletionClaimExpiresAt ||
+            project.deletionClaimExpiresAt.getTime() <= Date.now()
+          ) {
+            throw conflict("Project deletion claim expired. Retry the deletion.");
+          }
+        }
+        await tx.update(costEvents).set({ projectId: null })
+          .where(and(eq(costEvents.companyId, project.companyId), eq(costEvents.projectId, id)));
+        await tx.update(financeEvents).set({ projectId: null })
+          .where(and(eq(financeEvents.companyId, project.companyId), eq(financeEvents.projectId, id)));
+        const rows = await tx
+          .delete(projects)
+          .where(
+            removeOptions.deletionClaimToken
+              ? and(
+                  eq(projects.id, id),
+                  eq(projects.deletionClaimToken, removeOptions.deletionClaimToken),
+                  gt(projects.deletionClaimExpiresAt, new Date()),
+                )
+              : eq(projects.id, id),
+          )
+          .returning();
+        if (rows.length === 0 && removeOptions.deletionClaimToken) {
+          throw conflict("Project deletion claim expired. Retry the deletion.");
+        }
+        return {
+          row: rows[0] ?? null,
+        };
+      });
+      if (!result.row) return null;
+
+      let fileCleanup: FileCleanupStatus = "not_requested";
+      if (removeOptions.deleteFiles) {
+        try {
+          await (options.removeManagedFiles ?? removeProjectManagedFiles)({
+            companyId: result.row.companyId,
+            projectId: result.row.id,
+          });
+          fileCleanup = "succeeded";
+        } catch (err) {
+          fileCleanup = "failed";
+          logger.warn(
+            { err, companyId: result.row.companyId, projectId: result.row.id },
+            "project deleted but managed-file cleanup failed",
+          );
+        }
+      }
+
+      return {
+        ...toPublicProjectRow(result.row),
+        urlKey: deriveProjectUrlKey(result.row.name, result.row.id),
+        fileCleanup,
+      };
+    },
 
     listWorkspaces: async (projectId: string): Promise<ProjectWorkspace[]> => {
       const rows = await db

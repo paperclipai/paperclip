@@ -25,7 +25,8 @@ import {
   workspaceOperations,
   workspaceRuntimeServices,
 } from "@paperclipai/db";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import { managedProjectSourceLockKey } from "../services/workspace-source-lock.js";
 import {
   buildExecutionWorkspaceAdapterConfig,
   parseIssueExecutionWorkspaceSettings,
@@ -7397,17 +7398,19 @@ describeRuntimeControl("workspace runtime service control persistence", () => {
     const config = fixedPortRuntimeConfig(basePort, command);
     config.workspaceRuntime.services[0]!.readiness.timeoutSec = 70;
     let startPromise: ReturnType<typeof startRuntimeServicesForWorkspaceControl> | null = null;
+    const startInput = {
+      db: readinessDb,
+      actor: fixture.actor,
+      issue: null,
+      workspace: fixture.realizedWorkspace(workspace),
+      executionWorkspaceId: workspace.id,
+      config,
+      adapterEnv: {},
+    };
+    const projectLockKey = managedProjectSourceLockKey(fixture.companyId, fixture.projectId);
 
     try {
-      startPromise = startRuntimeServicesForWorkspaceControl({
-        db: readinessDb,
-        actor: fixture.actor,
-        issue: null,
-        workspace: fixture.realizedWorkspace(workspace),
-        executionWorkspaceId: workspace.id,
-        config,
-        adapterEnv: {},
-      });
+      startPromise = startRuntimeServicesForWorkspaceControl(startInput);
       startPromise.catch(() => undefined);
 
       const markerDeadline = Date.now() + 5_000;
@@ -7415,6 +7418,8 @@ describeRuntimeControl("workspace runtime service control persistence", () => {
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
       expect(existsSync(spawnedMarkerPath)).toBe(true);
+      const [duringStartup] = await db.execute(sql`select pg_try_advisory_xact_lock(hashtextextended(${projectLockKey}, 0)) as acquired`);
+      expect(duringStartup?.acquired).toBe(false);
 
       const parentWrite = (async () => await db
         .update(executionWorkspaces)
@@ -7451,6 +7456,15 @@ describeRuntimeControl("workspace runtime service control persistence", () => {
         port: basePort,
         url: `http://127.0.0.1:${basePort}`,
         status: "running",
+      });
+      await db.transaction(async (tx) => {
+        const [afterStartup] = await tx.execute(sql`select pg_try_advisory_xact_lock(hashtextextended(${projectLockKey}, 0)) as acquired`);
+        expect(afterStartup?.acquired).toBe(true);
+        await tx.update(projects).set({ status: "deleting" }).where(eq(projects.id, fixture.projectId));
+      });
+      await expect(startRuntimeServicesForWorkspaceControl(startInput)).rejects.toMatchObject({
+        status: 409,
+        details: { code: "project_deleting" },
       });
     } finally {
       await fs.writeFile(releaseMarkerPath, "release").catch(() => undefined);
