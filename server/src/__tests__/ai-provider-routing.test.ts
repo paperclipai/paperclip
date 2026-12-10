@@ -1,4 +1,7 @@
 import { describe, it, expect } from "vitest";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import {
   aiProviderRoutingSchema,
   aiProviderSetupPreset,
@@ -7,10 +10,10 @@ import {
   createAiConnectionSchema,
   isAiConnectionCompatible,
 } from "@paperclipai/shared";
-import { managedProviderRouting } from "../services/ai-provider-routing.js";
+import { managedProviderRouting, writeManagedProviderConfig } from "../services/ai-provider-routing.js";
 
 describe("provider routing", () => {
-  it.each(["spark-x2.6", "spark-x2.6-4b"])("projects the SparkMaaS preset for %s without a separate Hermes plugin", (model) => {
+  it.each(["spark-x2.6", "spark-x2.6-4b"])("projects the SparkMaaS preset for %s with a managed Hermes provider", async (model) => {
     const preset = aiProviderSetupPreset("sparkmaas")!;
     const route = aiProviderRoutingSchema.parse({ kind: preset.provider, protocol: preset.protocol, baseUrl: preset.baseUrl, models: preset.models });
     const options = { thinking: { type: "disabled" }, temperature: 1, top_p: 0.95, max_completion_tokens: 8192 };
@@ -27,16 +30,62 @@ describe("provider routing", () => {
       expect(projected.config.model).toBe(`paperclip/${model}`);
     }
     const hermes = managedProviderRouting(route, "hermes_local", "test-credential", model);
+    expect(hermes.env.CUSTOM_BASE_URL).toBe(route.baseUrl);
+    expect(Object.entries(hermes.env).filter(([, value]) => value === "test-credential").map(([name]) => name)).toEqual(["OPENAI_API_KEY"]);
     expect(hermes.hermesConfig).toContain('provider: "paperclip-sparkmaas"');
-    expect(hermes.hermesConfig).toContain('key_env: "OPENAI_API_KEY"');
-    expect(JSON.parse(hermes.hermesConfig.split("extra_body: ")[1].trim())).toEqual(options);
+    expect(hermes.hermesConfig).not.toContain("max_completion_tokens");
+    expect(hermes.hermesProviderPlugin).toContain('env_vars=("OPENAI_API_KEY",)');
+    expect(hermes.hermesProviderPlugin).toContain("forwards_max_tokens=True");
+    expect(hermes.hermesProviderPlugin).toContain('return "max_completion_tokens"');
     expect(hermes.hermesConfig).not.toContain("test-credential");
+    const home = await mkdtemp(path.join(os.tmpdir(), "paperclip-sparkmaas-"));
+    try {
+      await writeManagedProviderConfig(home, hermes);
+      expect(await readFile(path.join(home, "config.yaml"), "utf8")).toBe(hermes.hermesConfig);
+      const pluginHome = path.join(home, "plugins", "model-providers", "paperclip-sparkmaas");
+      expect((await readdir(pluginHome)).sort()).toEqual(["__init__.py", "plugin.yaml"]);
+      expect(await readFile(path.join(pluginHome, "__init__.py"), "utf8")).toBe(hermes.hermesProviderPlugin);
+      expect(hermes.hermesProviderPlugin).not.toContain("test-credential");
+      expect(await readFile(path.join(pluginHome, "plugin.yaml"), "utf8")).toContain("kind: model-provider");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
     for (const changed of [{ ...route, baseUrl: "https://other.example/v2" }, { ...route, baseUrl: `${route.baseUrl}/other` }]) {
       const other = managedProviderRouting(changed, "opencode_local", "test-credential", model);
       expect(JSON.parse(other.env.OPENCODE_CONFIG_CONTENT).provider.paperclip.models[model]).toEqual({ name: model });
+      expect(managedProviderRouting(changed, "hermes_local", "test-credential", model).hermesProviderPlugin).toBe("");
+      expect(managedProviderRouting(changed, "hermes_local", "test-credential", model).env.CUSTOM_BASE_URL).toBeUndefined();
     }
     const unknown = managedProviderRouting(route, "opencode_local", "test-credential", "future-model");
     expect(JSON.parse(unknown.env.OPENCODE_CONFIG_CONTENT).provider.paperclip.models["future-model"]).toEqual({ name: "future-model" });
+    expect(managedProviderRouting(route, "hermes_local", "test-credential", "future-model").hermesProviderPlugin).toBe("");
+    expect(managedProviderRouting(route, "hermes_local", "test-credential", "future-model").env.CUSTOM_BASE_URL).toBeUndefined();
+  });
+  it.each(["codex_local", "hermes_local"])("keeps generic %s config materialization unchanged", async harness => {
+    const route = aiProviderRoutingSchema.parse({ kind: "gateway", protocol: harness === "codex_local" ? "responses" : "chat", baseUrl: "https://gateway.example/v1" });
+    const projected = managedProviderRouting(route, harness, "fixture-secret", "model");
+    const home = await mkdtemp(path.join(os.tmpdir(), "paperclip-provider-config-"));
+    try {
+      await writeManagedProviderConfig(home, projected);
+      const filename = harness === "codex_local" ? "config.toml" : "config.yaml";
+      expect(await readdir(home)).toEqual([filename]);
+      expect(await readFile(path.join(home, filename), "utf8")).toBe(harness === "codex_local"
+        ? 'cli_auth_credentials_store = "file"\n' + projected.codexConfig : projected.hermesConfig);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+  it("propagates provider-file write errors before publishing the Hermes config", async () => {
+    const preset = aiProviderSetupPreset("sparkmaas")!;
+    const route = aiProviderRoutingSchema.parse({ kind: preset.provider, protocol: preset.protocol, baseUrl: preset.baseUrl });
+    const home = await mkdtemp(path.join(os.tmpdir(), "paperclip-provider-error-"));
+    try {
+      await writeFile(path.join(home, "plugins"), "occupied");
+      await expect(writeManagedProviderConfig(home, managedProviderRouting(route, "hermes_local", "fixture-secret", "spark-x2.6"))).rejects.toThrow();
+      expect(await readdir(home)).toEqual(["plugins"]);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
   });
   it("routes managed OpenRouter accounts to direct and native Pi without OpenCode configuration", () => {
     const routing = aiProviderRoutingSchema.parse({ kind: "openrouter", protocol: "chat" });
