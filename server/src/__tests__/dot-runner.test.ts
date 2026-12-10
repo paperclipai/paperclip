@@ -1310,6 +1310,14 @@ describe("durable Dot Runner integration", () => {
         expect((work.tools as Array<{ operationId: string }>).some(tool => tool.operationId === "register_deliverable")).toBe(provider === "openai_dot");
         expect(await f.broker.operation(f.principal, assignment!.id, randomUUID(), "tool", { name: "write_document", arguments: {} })).toMatchObject({ status: "rejected" });
         await f.broker.operation(f.principal, assignment!.id, randomUUID(), "accept", {});
+        if (provider === "openai_dot") {
+          const readId = randomUUID();
+          await f.broker.operation(f.principal, assignment!.id, readId, "tool", { name: "read_current_wake_comments", arguments: {} });
+          await vi.waitFor(async () => {
+            expect(await f.broker.operationStatus(f.principal, assignment!.id, readId))
+              .toMatchObject({ status: "completed", isError: true, result: { code: "paperclip_runner_tool_not_advertised" } });
+          }, { timeout: 5000 });
+        }
         expect(JSON.stringify(work)).not.toContain("fixture-gateway-secret");
         let uploadedDeliverableId: string | undefined;
         if (provider === "grok_bot") {
@@ -1504,7 +1512,10 @@ describe("durable Dot Runner integration", () => {
           phase: "workspace_finalize", status: "succeeded", exitCode: 0, cwd: root, finishedAt: new Date() });
         await finalizeNativeRun({ db, runId: run!.id, workspaceFinalizeStatus: "succeeded" });
         await finalizeNativeRun({ db, runId: run!.id, workspaceFinalizeStatus: "succeeded" });
-        expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, run!.id))).toHaveLength(1);
+        expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, run!.id)))
+          .toMatchObject([{ resultJson: {
+            result: { summary: result.summary }, terminal: { runTerminalState: "succeeded" },
+          } }]);
         expect((await db.select().from(issues).where(eq(issues.id, issue!.id)))[0]?.status).toBe("done");
         expect(await db.select().from(dotRunnerOperations).where(eq(dotRunnerOperations.requestId, writeId))).toHaveLength(1);
         expect(startupOutcome).toMatchObject({ exitCode: 0, model: null, nativeFinalization: { providerSessionId: null, driverKind: provider === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp" } });
