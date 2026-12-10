@@ -741,6 +741,11 @@ async function gitHubReadGrantAccess(db: Db, companyId: string, connectionId: st
   return { connection, allowed, legacyShared };
 }
 
+function defaultGrantKindForMethod(method: ConnectionMethodDef | null): ConnectionGrantKind {
+  if (!method?.grantKinds || method.grantKinds.includes("organization")) return "organization";
+  return method.grantKinds.includes("user") ? "user" : method.grantKinds[0]!;
+}
+
 export function toolAccessService(
   db: Db,
   options: ToolAccessServiceOptions = {},
@@ -2121,7 +2126,7 @@ export function toolAccessService(
       }
     }
     const requestedGrantKind =
-      retainedGrantKind ?? input.grantKind ?? (method?.grantKinds?.length === 1 ? method.grantKinds[0]! : "organization");
+      retainedGrantKind ?? input.grantKind ?? defaultGrantKindForMethod(method);
     if (method?.grantKinds && !method.grantKinds.includes(requestedGrantKind)) {
       throw badRequest(
         `${galleryEntry?.name ?? "This app"} supports only ${method.grantKinds.join(" or ")} credentials`,

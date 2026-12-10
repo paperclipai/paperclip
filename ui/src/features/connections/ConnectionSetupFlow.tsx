@@ -421,6 +421,15 @@ function defaultGrantKindFor(method: ConnectionMethodDef | null, preferPersonal 
   return "organization";
 }
 
+function permittedGrantKindFor(
+  method: ConnectionMethodDef | null,
+  grantKind: ConnectionGrantKind,
+  preferPersonal = false,
+): ConnectionGrantKind {
+  if (!method?.grantKinds || method.grantKinds.includes(grantKind)) return grantKind;
+  return defaultGrantKindFor(method, preferPersonal);
+}
+
 function defaultInstallChoiceFor(method: ConnectionMethodDef | null, requestedAgentId?: string): InstallChoice {
   // A dedicated agent identity belongs to exactly one chosen agent.
   return requestedAgentId || method?.ai?.provider === "github" || defaultGrantKindFor(method) === "agent" ? "specific" : "all";
@@ -1726,10 +1735,14 @@ function StandardConnectionSetupFlow({
       const connectEntry = entryOverride ?? entry;
       let result: ConnectToolAppResult;
       if (connectEntry) {
-        const requestedGrantKind = fixedGrantKind ?? grantKind;
         const selectedMethod = availableToolConnectionMethod(
           connectEntry,
           connectionMethodKey || null,
+        );
+        const requestedGrantKind = permittedGrantKindFor(
+          selectedMethod,
+          fixedGrantKind ?? grantKind,
+          Boolean(requestedAgentId),
         );
         const sheetIds = isGoogleSheetsRobotMethod(connectEntry, selectedMethod)
           ? parseGoogleSheetIds(googleSheetsLinks).ids
