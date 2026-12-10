@@ -691,6 +691,13 @@ export const queryKeys = {
       ["access", "join-requests", companyId, status] as const,
     companyMembers: (companyId: string) =>
       ["access", "company-members", companyId] as const,
+    /**
+     * Prefix over every member's assigned-open count for one company. It
+     * lives under `access`, not `issues`, so it needs its own invalidation on
+     * task events — see `invalidateActivityQueries` in LiveUpdatesProvider.
+     */
+    memberAssignedOpenCountRoot: (companyId: string) =>
+      ["access", "member-assigned-open-count", companyId] as const,
     /** A member's true open assigned-task count for the removal dialog (RAM-3348). */
     memberAssignedOpenCount: (companyId: string, memberId: string) =>
       ["access", "member-assigned-open-count", companyId, memberId] as const,

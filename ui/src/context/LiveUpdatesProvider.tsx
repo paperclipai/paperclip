@@ -1847,6 +1847,13 @@ function invalidateActivityQueries(
       queryKey: queryKeys.issues.list(companyId),
       predicate: excludingQueryKeys(...issueListBroadcastExclusions(companyId)),
     });
+    // RAM-3348: the member-removal dialog's open-task count lives under
+    // `access`, not `issues`, so the sweep above never reaches it. Any issue
+    // activity (reassignment, a status leaving/entering "open") can move the
+    // count; the dialog only runs this query while open, so invalidating it
+    // on every issue event for the company is cheap and keeps the dialog
+    // from showing a stale total while it stays open.
+    queryClient.invalidateQueries({ queryKey: queryKeys.access.memberAssignedOpenCountRoot(companyId) });
     if (shouldRefreshOnboardingFirstTask(queryClient, companyId, action)) {
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.onboardingFirstTask(companyId) });
     }

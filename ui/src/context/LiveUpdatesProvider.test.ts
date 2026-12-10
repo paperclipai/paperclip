@@ -3406,4 +3406,31 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
       vi.useRealTimers();
     }
   });
+
+  // RAM-3348: the member-removal dialog's open-task count lives under
+  // `access`, not `issues`, so it falls outside the broad issue-list sweep
+  // above. Any issue activity for the company must still invalidate it, or
+  // the dialog can show a stale total while it stays open (Greptile finding
+  // on PR #24399).
+  it("invalidates every member's open-task count on issue activity for the company", () => {
+    const client = new QueryClient();
+    const memberOneKey = queryKeys.access.memberAssignedOpenCount(companyId, "member-1");
+    const memberTwoKey = queryKeys.access.memberAssignedOpenCount(companyId, "member-2");
+    const otherCompanyKey = queryKeys.access.memberAssignedOpenCount("other-company", "member-1");
+    client.setQueryData(memberOneKey, { count: 3 });
+    client.setQueryData(memberTwoKey, { count: 5 });
+    client.setQueryData(otherCompanyKey, { count: 9 });
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      companyId,
+      { entityType: "issue", entityId: "task-1", action: "issue.updated", actorType: "agent", actorId: "agent-1" },
+      actor,
+    );
+
+    expect(client.getQueryState(memberOneKey)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(memberTwoKey)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(otherCompanyKey)?.isInvalidated).toBe(false);
+    client.clear();
+  });
 });
