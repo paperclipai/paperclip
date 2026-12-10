@@ -590,4 +590,22 @@ describe("session replay", () => {
     );
     expect(container.querySelector("a")).toBeNull();
   });
+
+  it("renders the Use existing login button when canUseExistingLogin is true", async () => {
+    const useExistingLogin = vi.fn().mockResolvedValue(undefined);
+    const container = await render(
+      <LocalProviderLoginInstructions
+        adapterType="claude_local"
+        login={{
+          ...login,
+          canUseExistingLogin: true,
+          useExistingLogin,
+        }}
+      />,
+    );
+    const button = Array.from(container.querySelectorAll("button")).find((b) => b.textContent === "Use existing login");
+    expect(button).not.toBeUndefined();
+    button!.click();
+    expect(useExistingLogin).toHaveBeenCalledTimes(1);
+  });
 });

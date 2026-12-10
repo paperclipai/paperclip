@@ -15,6 +15,9 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
   const [code, setCode] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [accountLabel, setAccountLabel] = useState<string | null>(null);
+  const [canUseExistingLogin, setCanUseExistingLogin] = useState(false);
+  const [usingExistingLogin, setUsingExistingLogin] = useState(false);
+  const existingLoginResult = useRef<{ connectionId: string; grantId: string } | null>(null);
   const [generation, setGeneration] = useState(0);
   const latestIntent = useRef(intent);
   const restartRequested = useRef(false);
@@ -37,6 +40,9 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
     setAttempt(null);
     setError(null);
     setAccountLabel(null);
+    setCanUseExistingLogin(false);
+    setUsingExistingLogin(false);
+    existingLoginResult.current = null;
     setStatus(null);
     setAuthorizationUrl(null);
     setCode(null);
@@ -73,6 +79,7 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
         setAuthorizationUrl(next.authorizationUrl ?? null);
         setCode(next.code ?? null);
         setAccountLabel(next.accountLabel ?? null);
+        setCanUseExistingLogin(Boolean(next.canUseExistingLogin));
         setError(next.error ?? (next.status === "expired" ? "This sign-in attempt expired. Start sign-in again." : null));
         // Stop polling a verified account. Focus rechecks after the provider
         // browser visit; sign-in never requires repeated Connect clicks.
@@ -137,7 +144,26 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
         throw cause;
       }
     },
+    canUseExistingLogin,
+    usingExistingLogin,
+    useExistingLogin: async () => {
+      if (!companyId) throw new Error("Choose a company before connecting.");
+      setUsingExistingLogin(true);
+      setError(null);
+      try {
+        const saved = await aiConnectionsApi.useExistingLocalLogin(companyId, latestIntent.current);
+        existingLoginResult.current = saved;
+        cancelCurrent();
+        setStatus("ready");
+        setAccountLabel("Existing Claude Code login");
+      } catch (cause) {
+        setError(describeError(cause).body);
+      } finally {
+        setUsingExistingLogin(false);
+      }
+    },
     connect: (input = intent) => {
+      if (existingLoginResult.current) return Promise.resolve(existingLoginResult.current);
       if (!companyId) throw new Error("Choose a company before connecting.");
       if (isolated && !attempt) throw new Error("Prepare local sign-in before connecting.");
       return aiConnectionsApi.connectLocal(companyId, { ...input, ...(attempt ? { localSessionId: attempt.sessionId } : {}) });

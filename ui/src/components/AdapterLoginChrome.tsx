@@ -769,7 +769,7 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
   /** Omit the inline retry link when an error/expiry is already surfaced on the primary footer CTA. */
   primaryHandlesRetry?: boolean;
   onSubmittingChange?: (submitting: boolean) => void;
-  login?: { isolated?: boolean; authorizationUrl?: string | null; code?: string | null; accountLabel?: string | null; submitCode?: (code: string) => Promise<void>; preparing: boolean; status?: "ready" | "sign_in_required" | "expired" | null; error: string | null; retry: () => void };
+  login?: { isolated?: boolean; authorizationUrl?: string | null; code?: string | null; accountLabel?: string | null; canUseExistingLogin?: boolean; usingExistingLogin?: boolean; useExistingLogin?: () => Promise<void>; submitCode?: (code: string) => Promise<void>; preparing: boolean; status?: "ready" | "sign_in_required" | "expired" | null; error: string | null; retry: () => void };
 }) {
   const onboardingSignIn = useContext(OnboardingSignInMark);
   const [browserCode, setBrowserCode] = useState("");
@@ -843,11 +843,20 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
   const awaitingBrowserSignIn = browserLogin && !ready && !login?.authorizationUrl && !needsRetry;
   const showInlineRetry = Boolean(login && !login.preparing && !ready && !awaitingBrowserSignIn && (isolated || login.error) && !(primaryHandlesRetry && needsRetry));
   if (onboardingSignIn && login && needsRetry && !ready) {
-    return <ProviderSubscriptionCard providerName={connectSourceName(adapterType)}
-      mode={adapterType === "claude_local" ? "submitted_code" : "displayed_code"}
-      failure={login.status === "expired" ? "expired" : "failed"}
-      failureMessage={login.status === "expired" ? undefined : login.error ?? undefined}
-      onRetry={login.retry}>{null}</ProviderSubscriptionCard>;
+    return <div className="space-y-3">
+      <ProviderSubscriptionCard providerName={connectSourceName(adapterType)}
+        mode={adapterType === "claude_local" ? "submitted_code" : "displayed_code"}
+        failure={login.status === "expired" ? "expired" : "failed"}
+        failureMessage={login.status === "expired" ? undefined : login.error ?? undefined}
+        onRetry={login.retry}>{null}</ProviderSubscriptionCard>
+      {login.canUseExistingLogin && login.useExistingLogin && (
+        <div className="flex justify-center">
+          <Button type="button" variant="outline" disabled={login.usingExistingLogin} onClick={() => void login.useExistingLogin?.()}>
+            {login.usingExistingLogin ? "Checking existing login?" : "Use existing login"}
+          </Button>
+        </div>
+      )}
+    </div>;
   }
   return <div className="min-w-0 max-w-full space-y-3 text-sm text-muted-foreground">
     {ready ? <>
@@ -915,6 +924,13 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
         : <OnboardingLoginCodeRow code={login?.code ?? ""} />}
     </ProviderSubscriptionCard>}
     {login?.error && <p role="alert">{login.error}</p>}
-    {showInlineRetry && <button type="button" className="underline underline-offset-4" onClick={login!.retry}>{isolated ? "Restart sign-in" : "Check again"}</button>}
+    <div className="flex flex-wrap items-center gap-3">
+      {showInlineRetry && <button type="button" className="underline underline-offset-4" onClick={login!.retry}>{isolated ? "Restart sign-in" : "Check again"}</button>}
+      {login?.canUseExistingLogin && login?.useExistingLogin && !ready && (
+        <Button type="button" variant="outline" size="sm" disabled={login.usingExistingLogin} onClick={() => void login.useExistingLogin?.()}>
+          {login.usingExistingLogin ? "Checking existing login?" : "Use existing login"}
+        </Button>
+      )}
+    </div>
   </div>;
 }

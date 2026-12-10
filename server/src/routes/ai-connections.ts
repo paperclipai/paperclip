@@ -207,6 +207,14 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     res.setHeader("Cache-Control", "no-store");
     res.json(await localLogin.check(companyId, userId, intent, localSessionId));
   });
+  router.post("/companies/:companyId/ai-connections/local/existing", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/local/existing", { personal: true }), validate(localAiConnectionSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    const { localSessionId: _ignored, ...intent } = localAiConnectionSchema.parse(req.body);
+    assertLocalLoginAvailable(intent.provider);
+    const userId = await assertAiConnectionCreateAccess(db, req, companyId, intent);
+    res.setHeader("Cache-Control", "no-store");
+    res.status(201).json(await localLogin.useExistingLogin(companyId, userId, intent, connectionRequestContext(req)));
+  });
   router.delete("/companies/:companyId/ai-connections/local/attempts/:sessionId", managementGuard("connections:configure", "DELETE /companies/:companyId/ai-connections/local/attempts/:sessionId", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
     assertCompanyAccess(req, req.params.companyId as string);

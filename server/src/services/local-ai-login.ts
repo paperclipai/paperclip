@@ -10,6 +10,7 @@ import { browserCodeSchema, type AiConnectionLoginIntent, type LocalAiLoginAttem
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { notFound, unprocessable } from "../errors.js";
 import { aiConnectionService } from "./ai-connections.js";
+import { requireServerAdapter } from "../adapters/index.js";
 import { environmentService } from "./environments.js";
 import { readVerifiedLocalAiCredentialDetails } from "./local-ai-credentials.js";
 import { logActivity } from "./activity-log.js";
@@ -311,6 +312,7 @@ export function localAiLoginService(db: Db) {
     } catch {
       const login = id ? browserLogins.get(id) : undefined;
       return { status: "sign_in_required", authorizationUrl: login?.authorizationUrl, code: login?.code,
+        ...(process.platform === "win32" && intent.provider === "anthropic" ? { canUseExistingLogin: true } : {}),
         ...(!login
           ? { error: "The server restarted during sign-in. Start sign-in again." }
           : login?.outcome
@@ -457,5 +459,36 @@ export function localAiLoginService(db: Db) {
     });
     deferredRetirements.delete(id);
   }
-  return { start, check, submitCode, complete, cancel, reapExpired, nextCleanupAt, subscribeCleanupReady };
+  async function useExistingLogin(
+    companyId: string,
+    userId: string,
+    intent: AiConnectionLoginIntent,
+    managementContext?: ConnectionManagementContext,
+  ) {
+    if (process.platform !== "win32" || intent.provider !== "anthropic" || intent.method !== "subscription") {
+      throw unprocessable("Using an existing local login is only supported for Claude Code subscriptions on Windows.");
+    }
+    await managementContext?.reauthorize();
+    const probe = await requireServerAdapter("claude_local").testEnvironment({
+      companyId,
+      adapterType: "claude_local",
+      config: {},
+    });
+    const passed = probe.checks.some((check) => check.code === "claude_hello_probe_passed" && check.level === "info");
+    if (!passed) {
+      throw unprocessable("No working local Claude Code login was detected on this machine. Run `claude` in your terminal to sign in, then try again.");
+    }
+    return aiConnectionService(db).save(
+      companyId,
+      userId,
+      intent,
+      "",
+      undefined,
+      undefined,
+      managementContext,
+      undefined,
+      true,
+    );
+  }
+  return { start, check, submitCode, complete, useExistingLogin, cancel, reapExpired, nextCleanupAt, subscribeCleanupReady };
 }
