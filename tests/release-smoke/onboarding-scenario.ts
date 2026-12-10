@@ -10,21 +10,18 @@ async function getJson<T>(page: Page, url: string): Promise<T> {
 }
 const ONBOARDING_DRAFT_STORAGE_KEY = "paperclip-onboarding-state";
 
-async function openOnboarding(page: Page, hasExistingCompanies: boolean) {
+async function openOnboarding(page: Page, existingCompanyRoute: string | null) {
   await page.evaluate((key) => {
     window.localStorage.removeItem(key);
   }, ONBOARDING_DRAFT_STORAGE_KEY);
 
-  if (hasExistingCompanies) {
-    // The onboarding route resumes the selected company's first-agent flow.
-    // Start a new organization from the company switcher so this smoke test
-    // remains isolated even when the E2E account already owns companies.
-    await page.goto("/");
+  if (existingCompanyRoute) {
+    // The dashboard auto-opens onboarding for an agentless company. Use the
+    // company's organization list instead, where the explicit New Organization
+    // action opens a fresh wizard without racing the auto-open overlay.
+    await page.goto(existingCompanyRoute);
     await page.getByRole("button", {
-      name: /^Open .+ (?:organization|workspace|company) switcher$/i,
-    }).click();
-    await page.getByRole("menuitem", {
-      name: "Create organization",
+      name: "New Organization",
       exact: true,
     }).click();
   } else {
@@ -47,14 +44,27 @@ export async function completeOnboarding(page: Page, {
   anthropicApiKey: string;
 }) {
   const baseUrl = new URL(page.url()).origin;
-  const companiesBefore = await getJson<Array<{ id: string }>>(
+  const companiesBefore = await getJson<Array<{
+    id: string;
+    issuePrefix: string;
+    status?: string;
+  }>>(
     page,
     `${baseUrl}/api/companies`,
   );
   const existingCompanyIds = new Set(companiesBefore.map((entry) => entry.id));
+  const selectedCompanyId = await page.evaluate(
+    () => window.localStorage.getItem("paperclip.selectedCompanyId"),
+  );
+  const entryCompany = companiesBefore.find(
+    (entry) => entry.id === selectedCompanyId && entry.status !== "archived",
+  ) ?? companiesBefore.find((entry) => entry.status !== "archived");
+  const existingCompanyRoute = entryCompany
+    ? `/${entryCompany.issuePrefix}/companies`
+    : null;
   const { companyNameField, agentNameField } = await openOnboarding(
     page,
-    companiesBefore.length > 0,
+    existingCompanyRoute,
   );
   await companyNameField.fill(companyName);
   await page.getByRole("button", { name: "Continue", exact: true }).click();
