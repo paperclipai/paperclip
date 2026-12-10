@@ -107,7 +107,7 @@ import {
   // Issue
   createIssueSchema,
   setIssueTitleSchema,
-  updateIssueSchema,
+  updateIssueRequestSchema,
   stalledReviewDecisionSchema,
   createIssueLabelSchema,
   addIssueCommentSchema,
@@ -1567,6 +1567,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
 
   "GET /api/companies/{companyId}/project-repositories",
   "PUT /api/projects/{id}/repositories",
+  "GET /api/companies/{companyId}/project-git-authorizations",
   "GET /api/projects/{id}/git-authorization",
   "PUT /api/projects/{id}/git-authorization",
   "DELETE /api/issues/{id}/documents/{key}",
@@ -4649,6 +4650,16 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/companies/by-prefix/{companyPrefix}/inbox/mine",
+  tags: ["issues"],
+  summary: "Get the board user's initial Mine inbox by company issue prefix",
+  description: "Board-only presentation read equivalent to GET /api/companies/{companyId}/inbox/mine, resolving the company by its URL issuePrefix so cold browser loads can start the Mine snapshot in parallel with JS and session bootstrap. Returns 404 when the prefix does not match an accessible company.",
+  request: { params: z.object({ companyPrefix: z.string() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 429: r.tooManyRequests },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/companies/{companyId}/inbox/mine",
   tags: ["issues"],
   summary: "Get the board user's initial Mine inbox and required task context",
@@ -4769,10 +4780,10 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Update an issue",
   description:
-    "When posting a comment, attachmentIds selects up to 20 unique uploaded attachments from this exact task and company. The comment, attachment binding, and issue update commit atomically. attachmentIds without a comment is rejected; Markdown links alone do not bind uploads. For a prepared backlog task, send exactly status=todo and expectedStatusVersion from the task response. The locked promotion returns 409 if the status or assignment changed. Other mutation fields with this guard return 422.",
+    "Use the dedicated completion tool for your active task when available. For other authorized updates to status=done, omit expectedStatusVersion. For a prepared backlog task, send exactly status=todo and expectedStatusVersion from the task response. The locked promotion returns 409 if the status or assignment changed. Other mutation fields with this guard return 422. When posting a comment, attachmentIds selects up to 20 unique uploaded attachments from this exact task and company. The comment, attachment binding, and issue update commit atomically. attachmentIds without a comment is rejected; Markdown links alone do not bind uploads.",
   request: {
     params: z.object({ id: z.string() }),
-    body: jsonBody(updateIssueSchema.partial()),
+    body: jsonBody(updateIssueRequestSchema),
   },
   responses: {
     200: r.ok(),
@@ -5465,6 +5476,7 @@ registry.registerPath({
     200: r.ok(z.object({
       groups: z.array(z.object({
         storageProviderPluginId: z.string().uuid().nullable(),
+        requiresGitAuthorization: z.boolean().optional(),
         environments: z.array(z.object({ id: z.string().uuid(), name: z.string() })),
       })),
       defaultEnvironmentId: z.string().uuid().nullable(),
@@ -5506,7 +5518,14 @@ registry.registerPath({
 const projectGitAuthorizationResponse = z.object({
   grantId: z.string().uuid().nullable(),
   authorizedByUserId: z.string().nullable(),
-  options: z.array(z.object({ grantId: z.string().uuid(), connectionName: z.string(), login: z.string() })),
+  authorizedRepositoryIds: z.array(z.string()).optional(),
+  options: z.array(z.object({ grantId: z.string().uuid(), connectionName: z.string(), login: z.string(), repositoryIds: z.array(z.string()).optional() })),
+});
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/project-git-authorizations", tags: ["projects"],
+  summary: "Choose from the viewer's GitHub connections before creating a project",
+  request: { params: z.object({ companyId: z.string().uuid() }) },
+  responses: { 200: r.ok(projectGitAuthorizationResponse.shape.options), 401: r.unauthorized, 403: r.forbidden },
 });
 registry.registerPath({
   method: "get", path: "/api/projects/{id}/git-authorization", tags: ["projects"],
@@ -5532,7 +5551,7 @@ registry.registerPath({
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(
-      createProjectSchema.pick({ repositoryIds: true }).required(),
+      createProjectSchema.pick({ repositoryIds: true }).required().extend({ gitAuthorizationGrantId: z.string().uuid().optional() }),
     ),
   },
   responses: {

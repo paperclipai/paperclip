@@ -63,7 +63,7 @@ import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { canRetryStoppedRun } from "../services/cancelled-native-startup.js";
 import { rejectedModelRetryRefusal } from "../services/native-runtime/model-rejected-retry.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "../services/native-runtime/native-review-participant.js";
-import { paperclipRunnerTransitionConfig, normalizeLegacyRunnerProvider, isPaperclipRunnerProvider, PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
+import { paperclipRunnerTransitionConfig, normalizeLegacyRunnerProvider, isPaperclipRunnerProvider, PAPERCLIP_RUNNER_ACPX_PROFILES, PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL } from "@paperclipai/adapter-utils";
 import { applyMcpReasoningEffort } from "../services/public-mcp/agent-config.js";
 import { executionProjectionForRun, executionProjectionsForRuns } from "../services/execution-projection.js";
 import { listCompanyLiveRuns } from "../services/company-live-runs.js";
@@ -2057,9 +2057,11 @@ export function agentRoutes(
       throw unprocessable("Select a Paperclip Runner provider before converting this agent.");
     }
     const next = { ...defaults, ...input.nextAdapterConfig };
-    if (next.provider === "acpx" && (next.acpxAgent === "pi" || next.acpxAgent === "kimi" || next.acpxAgent === "antigravity")) {
+    if (next.provider === "acpx" && ["pi", "kimi", "antigravity", "copilot", "cursor"].includes(String(next.acpxAgent))) {
       next.model = input.nextAdapterConfig.model
         ?? (input.previousAdapterType === `${next.acpxAgent}_local` ? input.previousAdapterConfig.model : "");
+    } else if (next.provider === "acpx" && next.acpxAgent === "grok") {
+      if (!asNonEmptyString(next.model)) next.model = PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL;
     } else if (!asNonEmptyString(next.model)) next.model = defaults.model;
     return normalizeLegacyRunnerProvider(next);
   }
@@ -2294,7 +2296,7 @@ export function agentRoutes(
     const incompleteModelSetup = input.setupOnly && input.adapterType === "paperclip_runner"
       && (normalizedAdapterConfig.provider === "opencode"
         || normalizedAdapterConfig.provider === "cursor_cloud"
-        || (normalizedAdapterConfig.provider === "acpx" && ["pi", "kimi", "antigravity"].includes(String(normalizedAdapterConfig.acpxAgent))))
+        || (normalizedAdapterConfig.provider === "acpx" && ["pi", "kimi", "antigravity", "copilot", "cursor"].includes(String(normalizedAdapterConfig.acpxAgent))))
       && (normalizedAdapterConfig.model === undefined || normalizedAdapterConfig.model === "");
     // Inactive drafts can precede model selection. Test/hire always validate the complete profile.
     if (!incompleteModelSetup) await assertAdapterConfigConstraints(

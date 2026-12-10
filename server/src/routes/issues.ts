@@ -102,6 +102,7 @@ import {
   chatEndpoints,
   chatPublications,
   channels,
+  companies,
   companyMemberships,
   documents,
   executionWorkspaces,
@@ -336,10 +337,12 @@ import {
 import { privateJsonEtag } from "../middleware/private-json-etag.js";
 import { createRequestPromiseMemo } from "../lib/request-promise-memo.js";
 import {
+  assertAuthenticated,
   assertBoard,
   assertCompanyAccess,
   getAccessibleResource,
   getActorInfo,
+  hasCompanyAccess,
   issueNotFoundBody,
 } from "./authz.js";
 import {
@@ -425,6 +428,7 @@ import {
 } from "../services/company-search-rate-limit.js";
 import {
   applyIssueExecutionPolicyTransition,
+  assertExpectedExecutionStageMatch,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
   redactIssueMonitorExternalRef,
@@ -6510,6 +6514,7 @@ export function issueRoutes(
         ? (interaction.payload as {
             toolAction?: unknown;
             secretProposal?: unknown;
+            projectGitAuthorization?: unknown;
           })
         : null;
     const actor = getActorInfo(req);
@@ -6529,7 +6534,7 @@ export function issueRoutes(
         governedAction:
           interaction.kind === "request_confirmation" &&
           (payload?.toolAction !== undefined ||
-            payload?.secretProposal !== undefined),
+            payload?.secretProposal !== undefined || payload?.projectGitAuthorization !== undefined),
       });
     if (!decision.allowed) {
       const addresseeUserId = decision.code === "interaction_human_only" && typeof decision.details?.addresseeUserId === "string"
@@ -8846,6 +8851,7 @@ export function issueRoutes(
       listOptions?: IssueListOptions;
       canReadCompanyScope?: boolean;
       timing?: ReturnType<typeof createIssueListTiming>;
+      skipEtag?: boolean;
     } = {},
   ): Promise<IssueListPreparedResponse> {
     const timing = options.timing;
@@ -8999,7 +9005,7 @@ export function issueRoutes(
       return {
         kind: "compact",
         body,
-        etag: compactIssueListEtag(body),
+        etag: options.skipEtag ? "" : compactIssueListEtag(body),
         cacheControl: "private, must-revalidate",
         pagination,
         serverTimingPhases: timing?.phases(),
@@ -9043,7 +9049,7 @@ export function issueRoutes(
       return {
         kind: "compact",
         body: compactResult,
-        etag: compactIssueListEtag(compactResult),
+        etag: options.skipEtag ? "" : compactIssueListEtag(compactResult),
         cacheControl: "private, must-revalidate",
         pagination,
         serverTimingPhases: timing?.phases(),
@@ -9064,10 +9070,9 @@ export function issueRoutes(
     };
   }
 
-  router.get("/companies/:companyId/inbox/mine", async (req, res) => {
+  async function handleInboxMineSnapshot(req: Request, res: Response, companyId: string) {
     const startedAt = Date.now();
     const timing = createInboxMineTiming();
-    const companyId = req.params.companyId as string;
     assertBoard(req);
     assertCompanyAccess(req, companyId);
     if (Object.keys(req.query).length > 0) {
@@ -9087,7 +9092,11 @@ export function issueRoutes(
       includeRoutineExecutions: true, includeLiveDescendantSummary: true,
     };
     const readCompact = async (filters: IssueFilters, projection: "index" | "rows", listOptions?: IssueListOptions) => {
-      const prepared = await prepareIssueListForActor(req, companyId, filters, projection, { listOptions, canReadCompanyScope });
+      const prepared = await prepareIssueListForActor(req, companyId, filters, projection, {
+        listOptions,
+        canReadCompanyScope,
+        skipEtag: true,
+      });
       if (prepared.kind !== "compact") throw new Error("Expected compact inbox rows");
       return prepared.body;
     };
@@ -9095,8 +9104,13 @@ export function issueRoutes(
     const coordinated = await coordinateIssueListGet({
       req, companyId, requestKey, allowTtlCache: false, retireOnCompanyChange: true, diagnostics: opts.issueListDiagnostics,
       compute: async () => {
-        const body = { userId, ...await readInboxMine({
-          loadIssues: () => timing.time("issues", () => readCompact(listFilters, "index", { timePhase: timing.listPhases })),
+        const body = { companyId, userId, ...await readInboxMine({
+          loadIssues: (issueOpts) => timing.time("issues", () => readCompact(listFilters, "index", {
+            timePhase: timing.listPhases,
+            ...(canReadCompanyScope && issueOpts?.onPageRows
+              ? { onPageRowRefs: issueOpts.onPageRows }
+              : {}),
+          })),
           loadFailures: () => timing.time("failures", async () => {
             if (!canReadCompanyScope) throw new HttpError(403, "Run telemetry is outside this actor's authorization boundary");
             const runs = latestFailedRunsByAgent(await heartbeat.list(companyId, undefined, 200, { summary: true, latestFailuresOnly: true }));
@@ -9133,9 +9147,39 @@ export function issueRoutes(
       res.status(429).json({ error: "Too many concurrent issue-list requests for this actor/client", retryAfterSeconds: coordinated.retryAfterSeconds ?? 1 });
       return;
     }
+    const serializedBody = JSON.stringify(coordinated.response.body);
     logIssueListRequest({ req, res, companyId, requestKey, startedAt, cacheStatus: coordinated.cacheStatus,
-      bodyBytes: estimatedJsonBytes(coordinated.response.body), etagOutcome: "none", identicalInFlightCount: coordinated.identicalInFlightCount });
-    res.json(coordinated.response.body);
+      bodyBytes: Buffer.byteLength(serializedBody, "utf8"), etagOutcome: "none", identicalInFlightCount: coordinated.identicalInFlightCount });
+    res.type("application/json").send(serializedBody);
+  }
+
+  router.get("/companies/by-prefix/:companyPrefix/inbox/mine", async (req, res) => {
+    assertAuthenticated(req);
+    assertBoard(req);
+    if (!req.actor.userId) throw new HttpError(401, "A signed-in board user is required");
+    if (Object.keys(req.query).length > 0) {
+      res.status(400).json({ error: "The Mine snapshot does not accept query parameters" });
+      return;
+    }
+    const normalizedPrefix = String(req.params.companyPrefix ?? "").trim().toUpperCase();
+    if (!normalizedPrefix || normalizedPrefix.length > 32) {
+      res.status(404).json({ error: "Company not found" });
+      return;
+    }
+    const [company] = await db
+      .select({ id: companies.id })
+      .from(companies)
+      .where(eq(companies.issuePrefix, normalizedPrefix))
+      .limit(1);
+    if (!company || !hasCompanyAccess(req, company.id)) {
+      res.status(404).json({ error: "Company not found" });
+      return;
+    }
+    await handleInboxMineSnapshot(req, res, company.id);
+  });
+
+  router.get("/companies/:companyId/inbox/mine", async (req, res) => {
+    await handleInboxMineSnapshot(req, res, req.params.companyId as string);
   });
 
   router.get("/companies/:companyId/issues", async (req, res) => {
@@ -15457,10 +15501,26 @@ export function issueRoutes(
         deferWakeForGoal,
         hiddenAt: hiddenAtRaw,
         expectedExecutionPolicy,
+        expectedExecutionStageId,
+        expectedExecutionStageAttemptId,
         expectedStatusVersion,
         onBehalfOfUserId: _requestedOnBehalfOfUserId,
         ...updateFields
       } = req.body;
+      if (expectedExecutionStageAttemptId !== undefined && expectedExecutionStageId === undefined) {
+        throw unprocessable("expectedExecutionStageAttemptId requires expectedExecutionStageId");
+      }
+      if (expectedExecutionStageId !== undefined) {
+        assertExpectedExecutionStageMatch({
+          executionState: existing.executionState,
+          expectedStageId: expectedExecutionStageId,
+          expectedStageAttemptId: expectedExecutionStageAttemptId,
+          actor: {
+            agentId: actor.agentId ?? null,
+            userId: actor.actorType === "user" ? actor.actorId : null,
+          },
+        });
+      }
       if (
         (rawCommentKvLabels !== undefined || rawCommentSchemaBlocks !== undefined) &&
         !commentBody
@@ -16558,6 +16618,8 @@ export function issueRoutes(
           expectedExecutionPolicy === undefined && req.body.executionPolicy !== undefined && req.actor.type !== "board"
             ? existing.executionPolicy ?? null
             : expectedExecutionPolicy,
+        expectedExecutionStageId,
+        expectedExecutionStageAttemptId,
         expectedStatusVersion,
         ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
         actorAgentId: actor.agentId ?? null,
@@ -16727,6 +16789,7 @@ export function issueRoutes(
         commentWithAdapterOverrides ||
         commentWithStructuredPayload ||
         Boolean(decision) ||
+        Boolean(expectedExecutionStageId) ||
         shouldRelayStop ||
         persistReviewActivityTransactionally ||
         reviewPolicySensitiveMutationRequested;
@@ -18921,6 +18984,7 @@ export function issueRoutes(
               : (req.body.sourceRunId ?? null),
         },
         {
+          authorizationActor: req.actor,
           identityContextId: req.actor.identityContextId,
           agentId: actor.agentId,
           userId: actor.actorType === "user" ? actor.actorId : null,
@@ -19112,6 +19176,7 @@ export function issueRoutes(
       );
       const { interaction, createdIssues, continuationIssue } =
         await interactionSvc.acceptInteraction(issue, interactionId, req.body, {
+          authorizationActor: req.actor,
           agentId: actor.agentId,
           runId: actor.runId,
           userId: actor.actorType === "user" ? actor.actorId : null,

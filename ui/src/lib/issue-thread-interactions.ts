@@ -245,6 +245,11 @@ export function buildIssueThreadInteractionSummary(
   }
 
   if (interaction.kind === "request_confirmation") {
+    if (interaction.payload.projectGitAuthorization) {
+      if (interaction.status === "accepted") return "Authorized project GitHub access";
+      if (interaction.status === "rejected") return "Declined project GitHub access";
+      if (interaction.status === "pending") return "Choose GitHub access";
+    }
     if (interaction.status === "accepted") return "Confirmed request";
     if (interaction.status === "rejected") {
       const rejectLabel = interaction.payload.rejectLabel?.trim();

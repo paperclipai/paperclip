@@ -1154,6 +1154,12 @@ file that keeps changing, fails the command or turn that observed it: a rotated
 refresh token must never be lost quietly. When the consumer opted in to credential observation, the
 `auth.credentials.updated` event follows the write-back as before.
 
+For Antigravity, Runner reads either native Google token format and updates
+the refresh token in the bound host file. If a second rotation arrives while
+an update event is pending, Runner saves the token immediately and leaves that
+event available for replay. After acknowledgment, Runner sends one follow-up
+event for the latest rotation. This also applies to the final poll at shutdown.
+
 The host directory must allow the Runner user to create and rename files.
 
 Both providers rotate the refresh token when they refresh, and a rotated token

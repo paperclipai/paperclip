@@ -136,7 +136,8 @@ function TypewrittenWelcome({ item, historyVisible, onComplete }: {
     className={playing ? "tc-onboarding-welcome" : "invisible"}
     onAnimationStart={event => { if (event.target === event.currentTarget) setEntranceStarted(true); }}
     onAnimationEnd={event => { if (event.target === event.currentTarget) setEntranceFinished(true); }}>
-    <TaskChatBubble item={{ ...item, text, timestamp: undefined, createdAtIso: undefined }} animateEntry={false} />
+    <TaskChatBubble item={{ ...item, text, timestamp: undefined, createdAtIso: undefined }} animateEntry={false}
+      replayPartial={!reducedMotion && !finished} />
   </div>;
 }
 
@@ -179,6 +180,7 @@ function renderItem(
       const attachedTurnItem = item.attachedTurn?.standaloneHeader
         ? {
             ...item.attachedTurn,
+            hasSavedReply: true,
             agentName: item.attachedTurn.agentName ?? item.authorName,
             agentIcon: item.attachedTurn.agentIcon ?? item.agentIcon,
             agent: item.attachedTurn.agent ?? item.agent,

@@ -1138,6 +1138,20 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         pluginTaskError: { operation: "read_state", rpcErrorCode: "timeout", errorCode: "runner_revision_mismatch" },
       });
     });
+
+    it("persists safe closed-enum pluginTaskError metadata on setup failures without leaking worker text", async () => {
+      const f = await fixture();
+      const err = Object.assign(
+        new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+        { pluginTaskError: { operation: "submit", rpcErrorCode: "worker_error", errorCode: "runner_revision_mismatch", rawDetail: "secret" } },
+      );
+      await f.completion.failRunSetup(f.setup(err));
+      const failed = await read(f.run.id);
+      expect(failed.resultJson).toMatchObject({
+        pluginTaskError: { operation: "submit", rpcErrorCode: "worker_error", errorCode: "runner_revision_mismatch" },
+      });
+      expect(JSON.stringify(failed.resultJson)).not.toContain("secret");
+    });
   });
 
   it("persists a project denial without provider work or an automatic retry", async () => {
@@ -1677,6 +1691,156 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "runner_revision_mismatch" });
     expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent, RUNNER_REVISION_MISMATCH_RETRY);
     expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+  });
+
+  it("waits for the Runner update when a native run fails pre-turn with runner_revision_mismatch", async () => {
+    const f = await fixture({
+      runtimeMode: "native",
+      contextSnapshot: {
+        interactionId: "interaction-1",
+        interactionStatus: "answered",
+        interactionKind: "ask_user_questions",
+        mutation: "interaction",
+        wakeReason: "issue_commented",
+      },
+    });
+    const mismatch = Object.assign(
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+      {
+        data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+        pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "scheduled",
+      run: f.run,
+      dueAt: new Date("2099-01-01T00:00:00.000Z"),
+      attempt: 1,
+      maxAttempts: 10,
+      reusedExisting: false,
+    });
+    await f.completion.failRun(f.failure(mismatch));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "runner_revision_mismatch",
+      resultJson: expect.objectContaining({
+        pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+      }),
+    });
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id, errorCode: "runner_revision_mismatch" }),
+      f.agent,
+      RUNNER_REVISION_MISMATCH_RETRY,
+    );
+    expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id }),
+      expect.objectContaining({ suppressImmediateRecovery: true }),
+    );
+  });
+
+  it.each(["scheduled", "retry_exhausted", "not_scheduled", "scheduler_failed"] as const)(
+    "reports a native Runner mismatch only after its Runner update wait decision: %s", async scenario => {
+      const f = await fixture({ runtimeMode: "native" });
+      vi.mocked(reportRunFailure).mockClear();
+      const mismatch = Object.assign(
+        new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+        { data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+          pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" } },
+      );
+      if (scenario === "scheduler_failed") f.deps.scheduleBoundedRetryForRun.mockRejectedValueOnce(new Error("fixture scheduler failure"));
+      else f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce(scenario === "scheduled"
+        ? { outcome: "scheduled", run: f.run, dueAt: new Date("2099-01-01T00:00:00.000Z"), attempt: 1, maxAttempts: 10, reusedExisting: false }
+        : { outcome: scenario, reason: "Fixture scheduler boundary", issueId: null } as never);
+      await f.completion.failRun(f.failure(mismatch));
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "runner_revision_mismatch" });
+      const write = f.deps.setRunStatusIfRunning.mock.calls.find(call => call[1] === "failed");
+      expect(write?.[3]).toMatchObject({ phase: "execute", runnerRevisionRetry: "pending" });
+      expect(reportRunFailure).toHaveBeenCalledOnce();
+      expect(reportRunFailure).toHaveBeenCalledWith(db,
+        expect.objectContaining({ id: f.run.id, status: "failed", errorCode: "runner_revision_mismatch" }),
+        expect.objectContaining({ phase: "execute", error: mismatch,
+          runnerRevisionRetry: scenario === "scheduled" ? "scheduled" : "not_scheduled" }));
+    });
+
+  // The native executor settles a pre-turn Runner mismatch as its coordinator's
+  // terminal failure. The native projection can write the run's failed status
+  // before this boundary does; the report still waits for the wait decision.
+  it.each(["scheduled", "not_scheduled"] as const)(
+    "reports a native Runner mismatch that the native projection ended first only after its wait decision: %s", async scenario => {
+      const f = await fixture({ runtimeMode: "native" });
+      const [issue] = await db.insert(issues).values({ companyId: f.run.companyId, title: "Runner update",
+        assigneeAgentId: f.agent.id, status: "in_progress" }).returning();
+      await db.update(heartbeatRuns).set({ nativeIssueId: issue!.id, contextSnapshot: { issueId: issue!.id } })
+        .where(eq(heartbeatRuns.id, f.run.id));
+      await db.insert(nativeRunFinalizations).values({ companyId: f.run.companyId, issueId: issue!.id, runId: f.run.id,
+        phase: "terminal_failure", failureCode: "runner_revision_mismatch" });
+      const mismatch = Object.assign(
+        new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+        { data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+          pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" } },
+      );
+      // The native projection committed the terminal status first.
+      await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), error: mismatch.message,
+        errorCode: "runner_revision_mismatch" }).where(eq(heartbeatRuns.id, f.run.id));
+      vi.mocked(reportRunFailure).mockClear();
+      f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce(scenario === "scheduled"
+        ? { outcome: "scheduled", run: f.run, dueAt: new Date("2099-01-01T00:00:00.000Z"), attempt: 1, maxAttempts: 10, reusedExisting: false }
+        : { outcome: scenario, reason: "Fixture scheduler boundary", issueId: null } as never);
+      await f.completion.failRun({ ...f.failure(mismatch), issueId: issue!.id, requiredWorkspaceRestoreEvidence: {},
+        legacyAdapterEntered: false });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
+        expect.objectContaining({ id: f.run.id, errorCode: "runner_revision_mismatch" }), f.agent, RUNNER_REVISION_MISMATCH_RETRY);
+      expect(reportRunFailure).toHaveBeenCalledOnce();
+      expect(reportRunFailure).toHaveBeenCalledWith(db,
+        expect.objectContaining({ id: f.run.id, status: "failed", errorCode: "runner_revision_mismatch" }),
+        expect.objectContaining({ phase: "execute", error: mismatch, runnerRevisionRetry: scenario }));
+    });
+
+  it("still reports a native Runner mismatch when completion fails before its Runner update wait", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    vi.mocked(reportRunFailure).mockClear();
+    f.deps.classifyAndPersistRunLiveness.mockRejectedValueOnce(new Error("fixture liveness failure"));
+    const mismatch = Object.assign(new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+      { data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")) });
+    await expect(f.completion.failRun(f.failure(mismatch))).rejects.toThrow("fixture liveness failure");
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    expect(reportRunFailure).toHaveBeenCalledOnce();
+    expect(reportRunFailure).toHaveBeenCalledWith(db, expect.objectContaining({ id: f.run.id, errorCode: "runner_revision_mismatch" }),
+      expect.objectContaining({ phase: "execute", runnerRevisionRetry: "not_scheduled" }));
+  });
+
+  it("does not defer the report of a native failure that is not a Runner mismatch", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    await f.completion.failRun(f.failure(new Error("runner_revision_mismatch")));
+    const write = f.deps.setRunStatusIfRunning.mock.calls.find(call => call[1] === "failed");
+    expect(write?.[3]).not.toHaveProperty("runnerRevisionRetry");
+  });
+
+  it.each(["scheduled", "not_scheduled", "scheduler_failed"] as const)(
+    "reports a setup Runner mismatch only after its Runner update wait decision: %s", async scenario => {
+      const f = await fixture();
+      vi.mocked(reportRunFailure).mockClear();
+      if (scenario === "scheduler_failed") f.deps.scheduleBoundedRetryForRun.mockRejectedValueOnce(new Error("fixture scheduler failure"));
+      else f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce(scenario === "not_scheduled"
+        ? { outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null } : { outcome: "scheduled" } as never);
+      const error = runnerMismatch();
+      await f.completion.failRunSetup(f.setup(error));
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "runner_revision_mismatch" });
+      const write = f.deps.setRunStatusIfRunning.mock.calls.find(call => call[1] === "failed");
+      expect(write?.[3]).toMatchObject({ phase: "setup", runnerRevisionRetry: "pending" });
+      expect(reportRunFailure).toHaveBeenCalledOnce();
+      expect(reportRunFailure).toHaveBeenCalledWith(db,
+        expect.objectContaining({ id: f.run.id, status: "failed", errorCode: "runner_revision_mismatch" }),
+        expect.objectContaining({ phase: "setup", error, runnerRevisionRetry: scenario === "scheduled" ? "scheduled" : "not_scheduled" }));
+    });
+
+  it("does not classify an untrusted plain runner_revision_mismatch message on a native run", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    await f.completion.failRun(f.failure(new Error("runner_revision_mismatch")));
+    expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "adapter_failed" });
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 
   it("saves a bounded cause and keeps the retryable generic code when accounting retries are exhausted", async () => {

@@ -1802,4 +1802,33 @@ describe("Codex app-server Codex driver", () => {
     await recovery.session?.close({ reason: "test done" });
   });
 
+  it("preserves the original typed cause when session recovery fails", async () => {
+    const first = new FakeCodexTransport();
+    const second = new FakeCodexTransport();
+    const mismatchError = Object.assign(
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+      {
+        data: { schema: "paperclip/environment-task-error-code/v1", errorCode: "runner_revision_mismatch" },
+        pluginTaskError: { operation: "prepare", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    (second as CodexAppServerTransport).prepareConversationResume = async () => {
+      throw mismatchError;
+    };
+    const original = await makeDriver([first]).openSession({
+      runId: "run-recovery-cause",
+      normalizedSessionId: "normalized-recovery-cause",
+      workingDirectory: WORKSPACE,
+    });
+    const snapshot = await original.snapshot();
+    await original.close({ reason: "interrupt before resume" });
+
+    const recovery = await makeDriver([second]).recoverSession!(snapshot);
+    expect(recovery).toEqual({
+      recovered: false,
+      reason: expect.stringContaining("Plugin-provided Runner execution operation unavailable"),
+    });
+    expect(recovery.cause).toBe(mismatchError);
+  });
+
 });
