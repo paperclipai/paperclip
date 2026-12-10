@@ -284,6 +284,19 @@ describe("Google local sign-in service admission", () => {
     await expect(access(f.home)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("signals the browser sign-in again on the next cancel after a stop that was refused", async () => {
+    const f = await fixture();
+    vi.mocked(f.browser.abort).mockRejectedValueOnce(new Error("kill EPERM"));
+    f.db.selections.push([f.db.session], [f.db.session]);
+    await expect(f.service.cancel("company", "user", f.attempt.sessionId)).rejects.toMatchObject({ status: 422, details: { code: "ai_connection_busy" } });
+    await expect(access(f.home)).resolves.toBeUndefined();
+    f.release(); f.db.selections.push([f.db.session], [f.db.session]);
+    await f.service.cancel("company", "user", f.attempt.sessionId);
+    expect(f.browser.abort).toHaveBeenCalledTimes(2);
+    expect(f.db.session.status).toBe("cancelled");
+    await expect(access(f.home)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("runs Google submitRedirect outside any database transaction and logs only the provider", async () => {
     const f = await fixture();
     let releaseRelay!: () => void;

@@ -1,6 +1,7 @@
 import {beforeEach,describe,it,expect,vi} from "vitest";
 import type {Db} from "@paperclipai/db";
-const current=vi.hoisted(()=>({identity:null as null|{stackId:string;canonicalOrigin:string}}));
+const current=vi.hoisted(()=>({identity:null as null|{stackId:string;canonicalOrigin:string},connectorInstanceId: undefined as string | undefined}));
+vi.mock("../paperclip-cloud-connector.js",()=>({paperclipCloudConnectorConfigFromEnv:()=>current.connectorInstanceId ? { instanceId: current.connectorInstanceId } : undefined}));
 vi.mock("../cloud-runtime-identity.js",()=>({getCloudRuntimeIdentity:()=>current.identity}));
 vi.mock("../delivery-work-notifications.js",async importOriginal=>({...await importOriginal<typeof import("../delivery-work-notifications.js")>(),notifyDeliveryWork:vi.fn(async()=>{})}));
 import {mcpClientMirrorGeneration} from "./client-mirror-contract.js";
@@ -11,7 +12,7 @@ const identity={version:1 as const,instanceId:"instance",origin:"https://tenant.
 const receipt={...identity,enabled:true,frontDoor:"tenant-personal-v1" as const,deviceStatus:{keyId:"a".repeat(64),generation:"b".repeat(64),count:0},generation:""};receipt.generation=mcpClientMirrorGeneration(receipt);
 function fixture(row:unknown){let reads=0;const tx={select:()=>{reads++;return{from:()=>({where:async()=>row?[row]:[]})};}} as unknown as Pick<Db,"select">;return{tx,reads:()=>reads};}
 describe("one-time managed device cutover",()=>{
-  beforeEach(()=>{current.identity=null;});
+  beforeEach(()=>{current.identity=null;current.connectorInstanceId=undefined;});
   it("persisted managed cutover is inert after legitimate selfhost/no-Cloud startup",async()=>{
     const f=fixture({stackId:"old-stack",at:new Date(1)});
     expect(await requiresMcpDeviceBroker(f.tx,resource)).toBe(false);expect(f.reads()).toBe(0);
@@ -60,6 +61,15 @@ describe("one-time managed device cutover",()=>{
     await installMcpDeviceCutover(tx,receipt);expect(updates).toEqual([{deviceCutoverStackId:"replacement",deviceCutoverAt:at}]);
     updates.length=0;await installMcpDeviceCutover(tx,{...receipt,generation:"0".repeat(64)});expect(updates).toEqual([]);
     await installMcpDeviceCutover(tx,{...receipt,origin:"https://foreign.example.test"});expect(updates).toEqual([]);
+  });
+
+  it("requires Cloud to mint Dot device tokens after this stack takes hosted responsibility", async () => {
+    current.identity = { stackId: "stack", canonicalOrigin: identity.origin };
+    current.connectorInstanceId = identity.instanceId;
+    const cutover = { version: 1, profile: "hosted-dot-v1", stackId: "stack", instanceId: identity.instanceId, origin: identity.origin };
+    const dotResource = `${identity.origin}/mcp/runner`;
+    expect(await requiresMcpDeviceBroker(fixture({ latch: cutover }).tx, dotResource)).toBe(true);
+    expect(await requiresMcpDeviceBroker(fixture({ latch: { ...cutover, stackId: "foreign" } }).tx, dotResource)).toBe(false);
   });
 
 });

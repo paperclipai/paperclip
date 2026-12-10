@@ -1,7 +1,7 @@
 import { TaskVoiceLauncher } from "@/components/voice/TaskVoiceLauncher";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ExternalLink, Paperclip, Radio } from "lucide-react";
+import { ExternalLink, Paperclip } from "lucide-react";
 import type {
   ChatPublicationState,
   ChatFileTransferPhase,
@@ -41,6 +41,7 @@ import {
 } from "./board-send-draft";
 
 import { LegacyBoardSendNotice } from "./LegacyBoardSendNotice";
+import { AppLogo } from "@/pages/apps/AppLogo";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 const providerNames: Record<ChatProvider, string> = {
@@ -554,7 +555,13 @@ function ConnectedTaskComposer({
     >
       <div className="flex flex-wrap items-center gap-3">
         <div className="flex min-w-0 flex-1 basis-64 items-center gap-3">
-          <Radio className="h-4 w-4 shrink-0 text-muted-foreground" />
+          <AppLogo
+            name={providerNames[binding.provider]}
+            brandKey={binding.provider}
+            size={24}
+            compact
+            className="rounded-md"
+          />
           <div className="min-w-0 flex-1">
             <p className="font-medium">
               Connected to {providerNames[binding.provider]}
