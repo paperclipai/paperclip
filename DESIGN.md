@@ -198,7 +198,9 @@ the draft without discarding files added for the next message.
 Stream the provider's final reply as the conversational answer. Completion-tool
 reports remain inspectable run data while work continues. Use their summary as
 an answer fallback only after the run ends and its final transcript fetch
-completes without a provider reply. Preserve the reply through persistence.
+completes without a provider reply. Once the reader sees a final reply, keep one
+copy visible as the active run clears and the saved comment and run history
+arrive. Either read can finish first.
 
 Task chat shows execution errors and waits only while they remain relevant.
 Exhausted attempts use a padded, rounded notice with a destructive-tinted background,
