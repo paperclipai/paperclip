@@ -167,7 +167,7 @@ describe("AppsConnect Antigravity routing and branding", () => {
     expect(host.textContent).not.toContain("Connect Google");
   });
 
-  it("defaults Buffer setup directly to Use a Buffer API key, omits agent instructions, and allows switching to local DCR OAuth", async () => {
+  it("shows only Use a Buffer API key on Buffer setup with no sign-in unavailable message or OAuth option", async () => {
     const buffer = getConnectableAppDefinition("buffer")!;
     vi.mocked(toolsApi.listGallery).mockResolvedValue({
       apps: [buffer],
@@ -187,6 +187,7 @@ describe("AppsConnect Antigravity routing and branding", () => {
     expect(host.textContent).not.toContain("Connect with Paperclip");
     expect(host.querySelector('a[href="https://publish.buffer.com/settings/api"]')).not.toBeNull();
     expect(host.textContent).not.toContain("Continue to sign in");
+    expect(host.textContent).not.toContain("Sign in with Buffer");
     expect(host.querySelector('section[aria-label="Agent instructions"]')).toBeNull();
     expect(host.textContent).not.toContain("Tell agents to use Buffer");
 
@@ -197,22 +198,11 @@ describe("AppsConnect Antigravity routing and branding", () => {
     flushSync(() => {
       changeButton!.click();
     });
-    const localOAuthOption = Array.from(host.querySelectorAll("button, label, [role='radio']")).find(
-      (el) => el.textContent?.includes("Sign in with Buffer (local OAuth)"),
-    ) as HTMLElement | undefined;
-    expect(localOAuthOption).toBeDefined();
-    flushSync(() => {
-      localOAuthOption!.click();
-    });
-
-    await vi.waitFor(() => {
-      expect(host.textContent).toContain("Continue to sign in");
-    });
+    expect(host.textContent).not.toContain("Sign in with Buffer");
     expect(host.textContent).not.toContain("Buffer sign-in is unavailable");
-    expect(host.querySelector('input[type="password"][aria-label="Your Buffer key"]')).toBeNull();
   });
 
-  it("does not reuse a stale managed OAuth draft when connecting Buffer via local DCR OAuth", async () => {
+  it.each(["managed", "mcp-oauth"])("falls back directly to Buffer API key when a legacy ?method=%s param is requested", async (legacyMethod) => {
     const buffer = getConnectableAppDefinition("buffer")!;
     vi.mocked(toolsApi.listGallery).mockResolvedValue({
       apps: [buffer],
@@ -221,91 +211,16 @@ describe("AppsConnect Antigravity routing and branding", () => {
         canSetCompanyInstall: true,
       },
     } as never);
-    vi.mocked(toolsApi.listApplications).mockResolvedValue({
-      applications: [
-        {
-          id: "app-buffer-stale",
-          companyId: "company-1",
-          applicationKey: "app-gallery:buffer:stale",
-          status: "draft",
-          metadata: { sourceTemplateKey: "buffer" },
-        },
-      ],
-    } as never);
-    vi.mocked(toolsApi.listConnections).mockResolvedValue({
-      connections: [
-        {
-          id: "conn-buffer-stale-managed",
-          companyId: "company-1",
-          applicationId: "app-buffer-stale",
-          name: "Buffer for the organization",
-          status: "draft",
-          authKind: "oauth",
-          ownership: "platform_shared",
-          credentialPolicy: "shared",
-          config: {
-            sourceTemplateKey: "buffer",
-            connectionMethodKey: "managed",
-            oauth: { strategy: "paperclip_cloud_connector", connectorProfile: "buffer.mcp" },
-          },
-          transportConfig: {
-            sourceTemplateKey: "buffer",
-            connectionMethodKey: "managed",
-            oauth: { strategy: "paperclip_cloud_connector", connectorProfile: "buffer.mcp" },
-          },
-        },
-      ],
-    } as never);
-    vi.mocked(toolsApi.connectApp).mockResolvedValue({
-      connectionId: "conn-buffer-dcr-new",
-      connection: { id: "conn-buffer-dcr-new", status: "draft" },
-      auth: { kind: "oauth", startUrl: "https://auth.buffer.com/auth?state=new" },
-    } as never);
-    mocks.searchParams = new URLSearchParams({ source: "buffer", method: "mcp-oauth" });
-    renderAppsConnect();
-
-    let continueButton: HTMLButtonElement | undefined;
-    await vi.waitFor(() => {
-      continueButton = Array.from(host.querySelectorAll("button")).find(
-        (button) => button.textContent?.trim() === "Continue to sign in",
-      );
-      expect(continueButton).toBeDefined();
-    });
-
-    flushSync(() => {
-      continueButton!.click();
-    });
-
-    await vi.waitFor(() => {
-      expect(toolsApi.connectApp).toHaveBeenCalledWith(
-        "company-1",
-        expect.objectContaining({
-          galleryKey: "buffer",
-          connectionMethodKey: "mcp-oauth",
-        }),
-      );
-    });
-    expect(toolsApi.startOAuth).not.toHaveBeenCalledWith("conn-buffer-stale-managed", expect.anything());
-  });
-
-  it("reaches Buffer local DCR OAuth directly via ?method=mcp-oauth", async () => {
-    const buffer = getConnectableAppDefinition("buffer")!;
-    vi.mocked(toolsApi.listGallery).mockResolvedValue({
-      apps: [buffer],
-      capabilities: {
-        canCreateOrganizationGrant: true,
-        canSetCompanyInstall: true,
-      },
-    } as never);
-    mocks.searchParams = new URLSearchParams({ source: "buffer", method: "mcp-oauth" });
+    mocks.searchParams = new URLSearchParams({ source: "buffer", method: legacyMethod });
     renderAppsConnect();
 
     await vi.waitFor(() => {
       expect(host.textContent).toContain("Connect Buffer");
-      expect(host.textContent).toContain("Continue to sign in");
+      expect(host.querySelector('input[type="password"][aria-label="Your Buffer key"]')).not.toBeNull();
     });
     expect(host.textContent).not.toContain("Buffer sign-in is unavailable");
     expect(host.textContent).not.toContain("Connect with Paperclip");
+    expect(host.textContent).not.toContain("Continue to sign in");
   });
 
   it("offers GitHub personal access token fallback when managed GitHub is withheld", async () => {

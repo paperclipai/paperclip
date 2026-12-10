@@ -18,6 +18,7 @@ import {
   getAppStoreDefinition,
   getManagedConnectorFallbackMethod,
   getRecommendedConnectionMethod,
+  isRetiredReconnectableConnectionMethod,
   recommendedDefaultsForApp,
   resolveConnectionMethodServerUrl,
 } from "./app-definitions.js";
@@ -1864,7 +1865,7 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     });
   });
 
-  it("registers Buffer with OAuth + API key methods, light/dark branding, reviewed tools, agent instructions, and Allowed read/write defaults", () => {
+  it("registers Buffer with API-key-only method, light/dark branding, reviewed tools, agent instructions, and Allowed read/write defaults", () => {
     const buffer = getConnectableAppDefinition("buffer");
     expect(buffer).toBeDefined();
     expect(buffer!.name).toBe("Buffer");
@@ -1872,8 +1873,8 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       logoUrl: "/brands/apps/buffer.svg",
       darkLogoUrl: "/brands/apps/buffer-dark.svg",
     });
-    expect(buffer!.redirectConstraints).toBe("https-or-loopback-http");
     expect(buffer!.docsUrl).toBe("https://developers.buffer.com/guides/integrations/mcp.html");
+    expect(buffer!.redirectConstraints).toBe("https-or-loopback-http");
     expect(APP_STORE_DEFINITIONS.some((app) => app.slug === "buffer")).toBe(true);
     expect(buffer!.agentInstructions).toMatchObject({
       id: "buffer-default-v1",
@@ -1922,40 +1923,8 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     expect(getAppDefinitionForUrl("https://publish.buffer.com/settings/api")?.slug).toBe("buffer");
     expect(buffer!.methods.map((method) => method.key)).toEqual([
       "mcp-api-key",
-      "mcp-oauth",
     ]);
     expect(getRecommendedConnectionMethod(buffer!.methods)?.key).toBe("mcp-api-key");
-
-    const oauth = buffer!.methods.find((method) => method.key === "mcp-oauth");
-    expect(oauth).toMatchObject({
-      transport: "mcp_remote",
-      auth: "oauth",
-      ownershipModes: ["dcr"],
-      capabilityProfile: {
-        key: "write",
-        label: "Read, draft, and schedule",
-      },
-      defaults: {
-        serverUrl: "https://mcp.buffer.com/mcp",
-        scopesHint: [
-          "account:read",
-          "posts:read",
-          "posts:write",
-          "ideas:read",
-          "ideas:write",
-          "insights:read",
-          "offline_access",
-        ],
-        oauthAuthorizationParams: { prompt: "consent" },
-      },
-      riskTier: "S4",
-    });
-    expect(oauth!.defaults?.scopesHint).not.toContain("account:write");
-    expect(oauth!.defaults?.scopesHint).not.toContain("channels:write");
-    expect(recommendedDefaultsForApp(buffer!, "mcp-oauth")).toEqual({
-      access: "all_agents",
-      askFirstRiskLevels: [],
-    });
 
     const apiKey = buffer!.methods.find((method) => method.key === "mcp-api-key");
     expect(apiKey).toMatchObject({
@@ -1981,6 +1950,9 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       access: "all_agents",
       askFirstRiskLevels: [],
     });
+    expect(isRetiredReconnectableConnectionMethod("buffer", "mcp-oauth")).toBe(true);
+    expect(isRetiredReconnectableConnectionMethod("buffer", "managed")).toBe(false);
+    expect(isRetiredReconnectableConnectionMethod("buffer", "mcp-api-key")).toBe(false);
   });
 
   it("classifies managed connector methods and resolves availability-filtered fallbacks", () => {
@@ -1989,7 +1961,7 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     const asana = getConnectableAppDefinition("asana")!;
 
     expect(connectionMethodUsesManagedConnector(github.methods.find((m) => m.key === "managed"))).toBe(true);
-    expect(connectionMethodUsesManagedConnector(buffer.methods.find((m) => m.key === "mcp-oauth"))).toBe(false);
+    expect(connectionMethodUsesManagedConnector(asana.methods.find((m) => m.key === "mcp-own-oauth"))).toBe(false);
     expect(connectionMethodUsesManagedConnector(buffer.methods.find((m) => m.key === "mcp-api-key"))).toBe(false);
 
     expect(getManagedConnectorFallbackMethod(asana)?.key).toBe("mcp-own-oauth");
