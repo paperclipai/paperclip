@@ -569,6 +569,13 @@ describeEmbeddedPostgres("chat channels: telegram parity and Q01-Q11 interaction
       ],
     });
     expect(ctx.wakeup).toHaveBeenCalledTimes(1);
+
+    // Retrying the exact same reply message (e.g. Telegram webhook retry) must
+    // be recognized as already consumed and never trigger ordinary message intake
+    // or a second wakeup.
+    await ctx.replyToCard(pub!.providerMessageId!, "v2.4.0", 21);
+    await ctx.service.processPendingPublications();
+    expect(ctx.wakeup).toHaveBeenCalledTimes(1);
   });
 
   it("handles Q03 paginated long single-select (>8 options) and Q04 multi-select toggles with validation", async () => {
@@ -731,9 +738,11 @@ describeEmbeddedPostgres("chat channels: telegram parity and Q01-Q11 interaction
     expect(q04StillPending?.status).toBe("pending");
     expect(ctx.wakeup).not.toHaveBeenCalled();
 
-    // Toggle Web + iOS, then submit.
-    await ctx.sendAction(webToggle!.providerActionId, q04Pub!.providerMessageId!);
-    await ctx.sendAction(iosToggle!.providerActionId, q04Pub!.providerMessageId!);
+    // Concurrent overlapping toggles of Web + iOS must preserve both choices via CAS, then submit.
+    await Promise.all([
+      ctx.sendAction(webToggle!.providerActionId, q04Pub!.providerMessageId!),
+      ctx.sendAction(iosToggle!.providerActionId, q04Pub!.providerMessageId!),
+    ]);
     await ctx.sendAction(submitAction!.providerActionId, q04Pub!.providerMessageId!);
     await ctx.service.processPendingPublications();
 
@@ -742,9 +751,10 @@ describeEmbeddedPostgres("chat channels: telegram parity and Q01-Q11 interaction
       .from(issueThreadInteractions)
       .where(eq(issueThreadInteractions.id, q04.id));
     expect(q04Resolved?.status).toBe("answered");
-    expect(q04Resolved?.result).toMatchObject({
-      answers: [{ questionId: "platforms", optionIds: ["web", "ios"] }],
-    });
+    expect(
+      (q04Resolved?.result as { answers: Array<{ questionId: string; optionIds: string[] }> })
+        .answers[0]?.optionIds.slice().sort(),
+    ).toEqual(["ios", "web"]);
     expect(ctx.wakeup).toHaveBeenCalledTimes(1);
   });
 

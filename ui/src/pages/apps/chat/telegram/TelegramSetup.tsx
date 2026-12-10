@@ -36,7 +36,9 @@ import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useToast } from "@/context/ToastContext";
 import { agentAvatarUrl } from "@/lib/agent-avatar-url";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { copyTextToClipboard } from "@/lib/clipboard";
+import { cn } from "@/lib/utils";
 import { queryKeys } from "@/lib/queryKeys";
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { sanitizedSetupErrorMessage } from "../chat-setup-error";
@@ -466,13 +468,13 @@ export function TelegramSetup() {
                 <TooltipTrigger asChild>
                   <button
                     type="button"
-                    aria-label="Where to find the Telegram bot token"
+                    aria-label="BotFather API token instructions"
                     className="inline-flex text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
                   >
                     <CircleHelp className="size-4" />
                   </button>
                 </TooltipTrigger>
-                <TooltipContent className="max-w-xs text-xs">
+                <TooltipContent className={cn("max-w-xs text-xs", ANALYTICS_MASK_CLASS)}>
                   In @BotFather, run /newbot (or /mybots → API Token) and copy
                   the token in the format 123456789:ABCdef...
                 </TooltipContent>

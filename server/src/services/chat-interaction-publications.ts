@@ -2,6 +2,7 @@ import { notifyChatContinuationWork } from "./chat-continuation-notifications.js
 import { chatInteractionForm } from "./chat-interaction-forms.js";
 import { slackInteractionRequiresBoard } from "./chat-channels/slack/cards.js";
 import {
+  buildTelegramInteractionActionRows,
   nativeTelegramTextQuestion,
   telegramTextQuestionInstructions,
   TELEGRAM_UNPAGINATED_MAX_OPTIONS,
@@ -634,59 +635,6 @@ export async function enqueueIssueInteractionChatPublications(
         const expiresAt = new Date(
           publication.createdAt.getTime() + CHAT_QUESTION_ACTION_TOKEN_TTL_MS,
         ).toISOString();
-        const telegramControlRows: Array<typeof chatActions.$inferInsert> = [];
-        if (telegramPaginationTokens) {
-          telegramControlRows.push(
-            {
-              companyId: interaction.companyId,
-              endpointId: endpoint.id,
-              conversationId: conversation.id,
-              kind: "telegram_card_control",
-              providerActionId: telegramPaginationTokens.prevActionId,
-              payload: {
-                version: 1,
-                control: "page_prev",
-                publicationId: publication.id,
-                interactionId: interaction.id,
-                expiresAt,
-              },
-              status: "issued",
-            },
-            {
-              companyId: interaction.companyId,
-              endpointId: endpoint.id,
-              conversationId: conversation.id,
-              kind: "telegram_card_control",
-              providerActionId: telegramPaginationTokens.nextActionId,
-              payload: {
-                version: 1,
-                control: "page_next",
-                publicationId: publication.id,
-                interactionId: interaction.id,
-                expiresAt,
-              },
-              status: "issued",
-            },
-          );
-        }
-        if (telegramCustomAnswerActionId && customQuestion) {
-          telegramControlRows.push({
-            companyId: interaction.companyId,
-            endpointId: endpoint.id,
-            conversationId: conversation.id,
-            kind: "telegram_card_control",
-            providerActionId: telegramCustomAnswerActionId,
-            payload: {
-              version: 1,
-              control: "custom_answer",
-              publicationId: publication.id,
-              interactionId: interaction.id,
-              questionId: customQuestion.id,
-              expiresAt,
-            },
-            status: "issued",
-          });
-        }
         const multiToggleTokens = multipleQuestion
           ? questionActionTokens.map((item) => item.actionId)
           : checklist
@@ -694,44 +642,23 @@ export async function enqueueIssueInteractionChatPublications(
             : suggestions && suggestedOptions.length > 1
               ? suggestedOptions.map((item) => item.actionId)
               : [];
-        for (const toggleToken of multiToggleTokens) {
-          telegramControlRows.push({
-            companyId: interaction.companyId,
-            endpointId: endpoint.id,
-            conversationId: conversation.id,
-            kind: "telegram_card_control",
-            providerActionId: toggleToken,
-            payload: {
-              version: 1,
-              control: "toggle",
-              publicationId: publication.id,
-              interactionId: interaction.id,
-              optionToken: toggleToken,
-              expiresAt,
-            },
-            status: "issued",
-          });
-        }
-        if (telegramControlRows.length) {
-          await tx.insert(chatActions).values(telegramControlRows);
-        }
-        if (telegramTextQuestion) {
-          await tx.insert(chatActions).values({
-            companyId: interaction.companyId,
-            endpointId: endpoint.id,
-            conversationId: conversation.id,
-            kind: "telegram_reply_question",
-            providerActionId: `telegram_reply:${publication.id}`,
-            payload: {
-              version: 1,
-              publicationId: publication.id,
-              interactionId: interaction.id,
-              questionId: telegramTextQuestion.id,
-              mode: "text",
-              expiresAt,
-            },
-            status: "issued",
-          });
+        const telegramRows = buildTelegramInteractionActionRows({
+          companyId: interaction.companyId,
+          endpointId: endpoint.id,
+          conversationId: conversation.id,
+          publicationId: publication.id,
+          interactionId: interaction.id,
+          expiresAt,
+          paginationTokens: telegramPaginationTokens,
+          customAnswer:
+            telegramCustomAnswerActionId && customQuestion
+              ? { actionId: telegramCustomAnswerActionId, questionId: customQuestion.id }
+              : null,
+          multiToggleTokens,
+          textQuestionId: telegramTextQuestion?.id ?? null,
+        });
+        if (telegramRows.length) {
+          await tx.insert(chatActions).values(telegramRows);
         }
       }
       return rows;

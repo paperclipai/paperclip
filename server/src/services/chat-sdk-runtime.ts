@@ -481,6 +481,7 @@ export interface ChatSdkRuntimeCallbacks {
   onMessage(event: ChatSdkMessageCallbackEvent): Promise<void> | void;
   onTelegramPolledUpdate?(update: TelegramPolledUpdate): Promise<boolean>;
   onTelegramAssertOwned?(): Promise<boolean>;
+  onTelegramFatalError?(status: number, description: string): Promise<void> | void;
   onTelegramGenerationStopped?(
     event: ChatSdkCallbackEvent<TelegramGenerationStoppedProof>,
   ): Promise<void> | void;
@@ -2328,7 +2329,8 @@ export class ChatSdkEndpointRuntime {
     ) {
       const config = this.runtimeOptions.providerConfig;
       const assertOwned = this.runtimeOptions.callbacks.onTelegramAssertOwned;
-      this.telegramPollingLoop = new TelegramPollingLoop({
+      const onFatalError = this.runtimeOptions.callbacks.onTelegramFatalError;
+      const pollingLoop = new TelegramPollingLoop({
         apiBaseUrl: config.credentials.apiUrl,
         botToken: config.credentials.botToken,
         companyId: this.companyId,
@@ -2339,8 +2341,15 @@ export class ChatSdkEndpointRuntime {
           return assertOwned ? await assertOwned() : true;
         },
         onUpdate: this.runtimeOptions.callbacks.onTelegramPolledUpdate,
+        onFatalError: async (status, description) => {
+          if (this.telegramPollingLoop === pollingLoop) {
+            this.telegramPollingLoop = undefined;
+          }
+          await onFatalError?.(status, description);
+        },
       });
-      this.telegramPollingLoop.start();
+      this.telegramPollingLoop = pollingLoop;
+      pollingLoop.start();
     }
   }
 

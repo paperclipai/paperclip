@@ -1,4 +1,5 @@
 import { Actions, Button, Card, CardText, LinkButton, type CardElement } from "chat";
+import type { chatActions } from "@paperclipai/db";
 import type {
   AskUserQuestionsInteraction,
   AskUserQuestionsQuestion,
@@ -139,11 +140,117 @@ export function validateTelegramQuestionTextAnswer(
   return { ok: true, value };
 }
 
-export function telegramCardStateKey(
-  publicationId: string,
-  principalId: string,
-): string {
-  return `telegram:card-state:${publicationId}:${principalId}`;
+/**
+ * Telegram groups and DMs render one shared inline-keyboard message per
+ * publication, so pagination and toggle selections belong to the publication
+ * itself (matching what is visibly checked on the shared card).
+ */
+export function telegramCardStateKey(publicationId: string): string {
+  return `telegram:card-state:${publicationId}`;
+}
+
+export function buildTelegramInteractionActionRows(input: {
+  companyId: string;
+  endpointId: string;
+  conversationId: string;
+  publicationId: string;
+  interactionId: string;
+  expiresAt: string;
+  paginationTokens: { prevActionId: string; nextActionId: string } | null;
+  customAnswer: { actionId: string; questionId: string } | null;
+  multiToggleTokens: string[];
+  textQuestionId: string | null;
+}): Array<typeof chatActions.$inferInsert> {
+  const rows: Array<typeof chatActions.$inferInsert> = [];
+  if (input.paginationTokens) {
+    rows.push(
+      {
+        companyId: input.companyId,
+        endpointId: input.endpointId,
+        conversationId: input.conversationId,
+        kind: "telegram_card_control",
+        providerActionId: input.paginationTokens.prevActionId,
+        payload: {
+          version: 1,
+          control: "page_prev",
+          publicationId: input.publicationId,
+          interactionId: input.interactionId,
+          expiresAt: input.expiresAt,
+        },
+        status: "issued",
+      },
+      {
+        companyId: input.companyId,
+        endpointId: input.endpointId,
+        conversationId: input.conversationId,
+        kind: "telegram_card_control",
+        providerActionId: input.paginationTokens.nextActionId,
+        payload: {
+          version: 1,
+          control: "page_next",
+          publicationId: input.publicationId,
+          interactionId: input.interactionId,
+          expiresAt: input.expiresAt,
+        },
+        status: "issued",
+      },
+    );
+  }
+  if (input.customAnswer) {
+    rows.push({
+      companyId: input.companyId,
+      endpointId: input.endpointId,
+      conversationId: input.conversationId,
+      kind: "telegram_card_control",
+      providerActionId: input.customAnswer.actionId,
+      payload: {
+        version: 1,
+        control: "custom_answer",
+        publicationId: input.publicationId,
+        interactionId: input.interactionId,
+        questionId: input.customAnswer.questionId,
+        expiresAt: input.expiresAt,
+      },
+      status: "issued",
+    });
+  }
+  for (const toggleToken of input.multiToggleTokens) {
+    rows.push({
+      companyId: input.companyId,
+      endpointId: input.endpointId,
+      conversationId: input.conversationId,
+      kind: "telegram_card_control",
+      providerActionId: toggleToken,
+      payload: {
+        version: 1,
+        control: "toggle",
+        publicationId: input.publicationId,
+        interactionId: input.interactionId,
+        optionToken: toggleToken,
+        expiresAt: input.expiresAt,
+      },
+      status: "issued",
+    });
+  }
+  if (input.textQuestionId) {
+    rows.push({
+      companyId: input.companyId,
+      endpointId: input.endpointId,
+      conversationId: input.conversationId,
+      kind: "telegram_reply_question",
+      providerActionId: `telegram_reply:${input.publicationId}`,
+      payload: {
+        version: 1,
+        publicationId: input.publicationId,
+        interactionId: input.interactionId,
+        questionId: input.textQuestionId,
+        mode: "text",
+        expiresAt: input.expiresAt,
+      },
+      status: "issued",
+    });
+  }
+  return rows;
 }
 
 export function defaultSelectionTokens(

@@ -100,6 +100,10 @@ import { createChatActivity } from "./chat-channels/activity.js";
 import { createProviderEffects, type ProviderEffectTarget } from "./chat-channels/provider-effects.js";
 import { createTelegramCallbackNoticeAuthority } from "./chat-channels/telegram/callback-notices.js";
 import { createTelegramInteractions } from "./chat-channels/telegram/interactions.js";
+import {
+  createTelegramPolledUpdateHandler,
+  handleTelegramPollingFatalError,
+} from "./chat-channels/telegram/polling.js";
 import { createOutboundAttachments } from "./chat-channels/outbound-attachments.js";
 export { hydrateOutboundAttachment } from "./chat-channels/outbound-attachments.js";
 
@@ -1123,49 +1127,35 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               onTelegramPolledUpdate:
                 record.endpoint.provider === "telegram" &&
                 record.endpoint.setup.telegramTransport === "long_polling"
-                  ? async (update) => {
-                      const currentRuntime = runtime.get(record.endpoint.id);
-                      if (!currentRuntime || currentRuntime !== context.endpointRuntime) return false;
-                      if (!(await ensureDiscordGatewayRuntimeIsCurrent(record.endpoint.id, context))) return false;
-                      const request = new Request(
-                        `https://telegram-polling.local/api/chat-webhooks/${encodeURIComponent(record.endpoint.publicId)}/telegram`,
-                        {
-                          method: "POST",
-                          headers: {
-                            "content-type": "application/json",
-                            "x-telegram-bot-api-secret-token": credentials.webhookSecret,
-                          },
-                          body: JSON.stringify(update),
-                        },
-                      );
-                      const response = await currentRuntime.handleWebhook(
-                        request,
-                        undefined,
-                        undefined,
-                        Date.now(),
-                      );
-                      if (!response.ok) return false;
-                      if (currentRuntime.acceptsProviderScope(update)) {
-                        const effects = parseChatProviderLifecycle({
-                          provider: "telegram",
-                          headers: request.headers,
-                          payload: update,
-                          botExternalId: record.endpoint.botExternalId,
-                        });
-                        await applyProviderLifecycleEffects(record.endpoint, effects, context);
-                      }
-                      const lifecycle = telegramLifecycleEventFromPayload(update);
-                      if (lifecycle) {
-                        await recordLifecycleDelivery(
-                          {
-                            endpointId: record.endpoint.id,
-                            ...lifecycle,
-                          },
-                          context,
-                        );
-                      }
-                      return true;
-                    }
+                  ? createTelegramPolledUpdateHandler({
+                      endpoint: record.endpoint,
+                      webhookSecret: credentials.webhookSecret,
+                      assertOwned: () =>
+                        ensureDiscordGatewayRuntimeIsCurrent(record.endpoint.id, context),
+                      getCurrentRuntime: () => {
+                        const currentRuntime = runtime.get(record.endpoint.id);
+                        return currentRuntime && currentRuntime === context.endpointRuntime
+                          ? currentRuntime
+                          : null;
+                      },
+                      applyProviderLifecycleEffects: (ep, effects) =>
+                        applyProviderLifecycleEffects(ep, effects, context),
+                      recordLifecycleDelivery: (input) =>
+                        recordLifecycleDelivery(input, context),
+                    })
+                  : undefined,
+              onTelegramFatalError:
+                record.endpoint.provider === "telegram" &&
+                record.endpoint.setup.telegramTransport === "long_polling"
+                  ? (status, description) =>
+                      handleTelegramPollingFatalError(db, {
+                        endpointId: record.endpoint.id,
+                        status,
+                        description,
+                        context,
+                        runtimeCallbackEndpoint,
+                        invalidateRuntime,
+                      })
                   : undefined,
               onReaction:
                 record.endpoint.capabilities.reactions === true

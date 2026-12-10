@@ -1,45 +1,61 @@
 import { describe, expect, it, vi } from "vitest";
-import type { ChatSdkStatePersistence } from "../../chat-sdk-state.js";
 import {
+  createPaperclipChatSdkState,
+  type ChatSdkStatePersistence,
+  type ChatSdkStateRecord,
+} from "../../chat-sdk-state.js";
+import {
+  createTelegramPolledUpdateHandler,
   TELEGRAM_ALLOWED_UPDATES,
   TELEGRAM_POLLING_OFFSET_KEY,
   TelegramPollingLoop,
 } from "./polling.js";
 
 function createMemoryPersistence(): ChatSdkStatePersistence {
-  const store = new Map<string, unknown>();
+  const store = new Map<string, ChatSdkStateRecord>();
   const keyOf = (companyId: string, endpointId: string, key: string) =>
     `${companyId}:${endpointId}:${key}`;
   return {
-    async get(companyId, endpointId, key) {
-      return store.get(keyOf(companyId, endpointId, key)) ?? null;
+    async read(scope, key) {
+      return store.get(keyOf(scope.companyId, scope.endpointId, key)) ?? null;
     },
-    async set(companyId, endpointId, key, value) {
-      store.set(keyOf(companyId, endpointId, key), value);
-    },
-    async setIfNotExists(companyId, endpointId, key, value) {
-      const fullKey = keyOf(companyId, endpointId, key);
-      if (store.has(fullKey)) return false;
-      store.set(fullKey, value);
+    async compareAndSet(input) {
+      const fullKey = keyOf(input.companyId, input.endpointId, input.key);
+      const current = store.get(fullKey) ?? null;
+      if (input.expectedVersion === null) {
+        if (current !== null) return false;
+      } else if (!current || current.version !== input.expectedVersion) {
+        return false;
+      }
+      store.set(fullKey, {
+        value: input.value,
+        expiresAt: input.expiresAt,
+        version: (current?.version ?? 0) + 1,
+      });
       return true;
     },
-    async delete(companyId, endpointId, key) {
-      store.delete(keyOf(companyId, endpointId, key));
-    },
-    async deleteByPrefix() {},
-    async acquireLock() {
-      return null;
-    },
-    async extendLock() {
-      return false;
-    },
-    async releaseLock() {},
-    async subscribe() {},
-    async unsubscribe() {},
-    async isSubscribed() {
-      return false;
+    async deleteIfVersion(input) {
+      const fullKey = keyOf(input.companyId, input.endpointId, input.key);
+      const current = store.get(fullKey) ?? null;
+      if (!current || current.version !== input.expectedVersion) return false;
+      store.delete(fullKey);
+      return true;
     },
   };
+}
+
+async function readStoredOffset(
+  persistence: ChatSdkStatePersistence,
+  companyId: string,
+  endpointId: string,
+): Promise<number | null> {
+  const state = createPaperclipChatSdkState({
+    companyId,
+    endpointId,
+    persistence,
+  });
+  await state.connect();
+  return state.get<number>(TELEGRAM_POLLING_OFFSET_KEY);
 }
 
 describe("TelegramPollingLoop", () => {
@@ -98,7 +114,7 @@ describe("TelegramPollingLoop", () => {
     expect(receivedBodies[0]).not.toHaveProperty("offset");
     expect(receivedBodies[1]).toMatchObject({ offset: 103 });
     expect(
-      await persistence.get("company-1", "endpoint-1", TELEGRAM_POLLING_OFFSET_KEY),
+      await readStoredOffset(persistence, "company-1", "endpoint-1"),
     ).toBe(103);
   });
 
@@ -137,7 +153,7 @@ describe("TelegramPollingLoop", () => {
     await loop.stop();
 
     expect(
-      await persistence.get("company-1", "endpoint-1", TELEGRAM_POLLING_OFFSET_KEY),
+      await readStoredOffset(persistence, "company-1", "endpoint-1"),
     ).toBeNull();
   });
 
@@ -168,5 +184,40 @@ describe("TelegramPollingLoop", () => {
     await vi.waitFor(() => expect(onFatalError).toHaveBeenCalledWith(401, "Unauthorized"));
     await loop.stop();
     expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("wraps polled updates with Telegram secret header and lifecycle dispatch", async () => {
+    const handleWebhook = vi.fn(async (request: Request) => {
+      expect(request.headers.get("x-telegram-bot-api-secret-token")).toBe(
+        "secret-123",
+      );
+      return new Response("ok", { status: 200 });
+    });
+    const applyProviderLifecycleEffects = vi.fn(async () => undefined);
+    const recordLifecycleDelivery = vi.fn(async () => undefined);
+
+    const handler = createTelegramPolledUpdateHandler({
+      endpoint: {
+        id: "ep-1",
+        publicId: "pub-1",
+        botExternalId: "999",
+      } as never,
+      webhookSecret: "secret-123",
+      assertOwned: async () => true,
+      getCurrentRuntime: () => ({
+        handleWebhook,
+        acceptsProviderScope: () => true,
+      }),
+      applyProviderLifecycleEffects,
+      recordLifecycleDelivery,
+    });
+
+    const accepted = await handler({
+      update_id: 77,
+      message: { message_id: 1, text: "hi" },
+    });
+    expect(accepted).toBe(true);
+    expect(handleWebhook).toHaveBeenCalledTimes(1);
+    expect(applyProviderLifecycleEffects).toHaveBeenCalledTimes(1);
   });
 });

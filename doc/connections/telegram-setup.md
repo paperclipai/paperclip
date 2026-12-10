@@ -55,7 +55,8 @@ All Telegram inline-keyboard callback payloads use compact opaque `pcq:` tokens 
 
 ## Code locations
 
-- Backend Telegram modules: `server/src/services/chat-channels/telegram/` (`polling.ts`, `setup.ts`, `commands.ts`, `identity-links.ts`, `interactions.ts`, `maintenance.ts`, `credentials.ts`, `resources.ts`)
+- Backend Telegram modules: `server/src/services/chat-channels/telegram/` (`polling.ts`, `setup.ts`, `commands.ts`, `identity-links.ts`, `interactions.ts`, `interaction-cards.ts`, `maintenance.ts`, `credentials.ts`, `resources.ts`)
 - Communication guidance: `server/src/services/chat-communication-guidance.ts`
 - Frontend wizard & settings: `ui/src/pages/apps/chat/telegram/` (`TelegramSetup.tsx`, `TelegramIdentityStep.tsx`, `TelegramAvatarStep.tsx`, `setup-state.ts`) and `ui/src/pages/apps/chat/ChatEndpointDetail.tsx`
 - Integration tests: `server/src/__tests__/chat-channels/telegram-*.integration.test.ts`
+- Live Desktop Q01–Q11 qualification baseline: [`CHAT-QUESTION-COVERAGE.md`](./CHAT-QUESTION-COVERAGE.md#telegram-december-10-2026)

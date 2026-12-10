@@ -1,4 +1,22 @@
-import type { ChatSdkStatePersistence } from "../../chat-sdk-state.js";
+import { eq } from "drizzle-orm";
+import type { Db } from "@paperclipai/db";
+import { chatEndpoints, toolConnections } from "@paperclipai/db";
+import {
+  createPaperclipChatSdkState,
+  type ChatSdkStatePersistence,
+  type PaperclipChatSdkStateAdapter,
+} from "../../chat-sdk-state.js";
+import {
+  parseChatProviderLifecycle,
+  type ChatProviderLifecycleEffect,
+} from "../../chat-provider-lifecycle.js";
+import { notifyChatReceiver } from "../runtime/receiver-work-notifications.js";
+import type {
+  DbTransaction,
+  EndpointRow,
+  RuntimeContext,
+} from "../runtime-types.js";
+import { telegramLifecycleEventFromPayload } from "./messages.js";
 
 export const TELEGRAM_ALLOWED_UPDATES = [
   "message",
@@ -30,7 +48,7 @@ export interface TelegramPollingLoopOptions {
   pollTimeoutSeconds?: number;
   assertOwned: () => Promise<boolean>;
   onUpdate: (update: TelegramPolledUpdate) => Promise<boolean>;
-  onFatalError?: (status: number, description: string) => void;
+  onFatalError?: (status: number, description: string) => void | Promise<void>;
 }
 
 function isPositiveSafeUpdateId(value: unknown): value is number {
@@ -53,16 +71,18 @@ function isPositiveSafeUpdateId(value: unknown): value is number {
 export class TelegramPollingLoop {
   private readonly apiBaseUrl: string;
   private readonly botToken: string;
-  private readonly companyId: string;
-  private readonly endpointId: string;
-  private readonly persistence: ChatSdkStatePersistence;
+  private readonly stateAdapter: PaperclipChatSdkStateAdapter;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly pollTimeoutSeconds: number;
   private readonly assertOwned: () => Promise<boolean>;
   private readonly onUpdate: (update: TelegramPolledUpdate) => Promise<boolean>;
-  private readonly onFatalError?: (status: number, description: string) => void;
+  private readonly onFatalError?: (
+    status: number,
+    description: string,
+  ) => void | Promise<void>;
   private abortController: AbortController | null = null;
   private task: Promise<void> | null = null;
+  private stateConnected = false;
 
   constructor(options: TelegramPollingLoopOptions) {
     this.apiBaseUrl = (options.apiBaseUrl ?? "https://api.telegram.org").replace(
@@ -70,9 +90,11 @@ export class TelegramPollingLoop {
       "",
     );
     this.botToken = options.botToken;
-    this.companyId = options.companyId;
-    this.endpointId = options.endpointId;
-    this.persistence = options.persistence;
+    this.stateAdapter = createPaperclipChatSdkState({
+      companyId: options.companyId,
+      endpointId: options.endpointId,
+      persistence: options.persistence,
+    });
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.pollTimeoutSeconds =
       options.pollTimeoutSeconds ?? TELEGRAM_POLLING_LONG_POLL_TIMEOUT_SECONDS;
@@ -101,22 +123,23 @@ export class TelegramPollingLoop {
     }
   }
 
+  private async ensureStateConnected(): Promise<void> {
+    if (this.stateConnected) return;
+    await this.stateAdapter.connect();
+    this.stateConnected = true;
+  }
+
   private async loadOffset(): Promise<number | undefined> {
-    const saved = await this.persistence.get(
-      this.companyId,
-      this.endpointId,
+    await this.ensureStateConnected();
+    const saved = await this.stateAdapter.get<number>(
       TELEGRAM_POLLING_OFFSET_KEY,
     );
     return isPositiveSafeUpdateId(saved) ? saved : undefined;
   }
 
   private async saveOffset(nextOffset: number): Promise<void> {
-    await this.persistence.set(
-      this.companyId,
-      this.endpointId,
-      TELEGRAM_POLLING_OFFSET_KEY,
-      nextOffset,
-    );
+    await this.ensureStateConnected();
+    await this.stateAdapter.set(TELEGRAM_POLLING_OFFSET_KEY, nextOffset);
   }
 
   private async waitBackoff(ms: number, signal: AbortSignal): Promise<void> {
@@ -176,7 +199,7 @@ export class TelegramPollingLoop {
 
         if (!response.ok || !body.ok) {
           if (response.status === 401 || response.status === 404) {
-            this.onFatalError?.(
+            await this.onFatalError?.(
               response.status,
               body.description ?? `Telegram getUpdates failed (${response.status})`,
             );
@@ -245,4 +268,131 @@ export class TelegramPollingLoop {
       }
     }
   }
+}
+
+export type TelegramLifecycleDeliveryInput = {
+  endpointId: string;
+} & NonNullable<ReturnType<typeof telegramLifecycleEventFromPayload>>;
+
+export interface TelegramPolledUpdateHandlerOptions {
+  endpoint: EndpointRow;
+  webhookSecret: string;
+  assertOwned: () => Promise<boolean>;
+  getCurrentRuntime: () => {
+    handleWebhook: (
+      request: Request,
+      options?: undefined,
+      responseDeadlineAt?: number,
+      serviceReceivedAtMs?: number,
+    ) => Promise<Response>;
+    acceptsProviderScope: (payload: unknown) => boolean;
+  } | null;
+  applyProviderLifecycleEffects: (
+    endpoint: EndpointRow,
+    effects: ChatProviderLifecycleEffect[],
+  ) => Promise<void>;
+  recordLifecycleDelivery: (
+    input: TelegramLifecycleDeliveryInput,
+  ) => Promise<unknown>;
+}
+
+/**
+ * Feeds a Telegram getUpdates payload through the exact same webhook
+ * verification, adapter normalization, and provider-lifecycle pipeline as
+ * HTTPS webhook ingress, keeping Telegram protocol details inside `telegram/`.
+ */
+export function createTelegramPolledUpdateHandler(
+  options: TelegramPolledUpdateHandlerOptions,
+): (update: TelegramPolledUpdate) => Promise<boolean> {
+  return async (update) => {
+    const currentRuntime = options.getCurrentRuntime();
+    if (!currentRuntime) return false;
+    if (!(await options.assertOwned())) return false;
+    const request = new Request(
+      `https://telegram-polling.local/api/chat-webhooks/${encodeURIComponent(options.endpoint.publicId)}/telegram`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-telegram-bot-api-secret-token": options.webhookSecret,
+        },
+        body: JSON.stringify(update),
+      },
+    );
+    const response = await currentRuntime.handleWebhook(
+      request,
+      undefined,
+      undefined,
+      Date.now(),
+    );
+    if (!response.ok) return false;
+    if (currentRuntime.acceptsProviderScope(update)) {
+      const effects = parseChatProviderLifecycle({
+        provider: "telegram",
+        headers: request.headers,
+        payload: update,
+        botExternalId: options.endpoint.botExternalId,
+      });
+      await options.applyProviderLifecycleEffects(options.endpoint, effects);
+    }
+    const lifecycle = telegramLifecycleEventFromPayload(update);
+    if (lifecycle) {
+      await options.recordLifecycleDelivery({
+        endpointId: options.endpoint.id,
+        ...lifecycle,
+      });
+    }
+    return true;
+  };
+}
+
+export async function handleTelegramPollingFatalError(
+  db: Db,
+  input: {
+    endpointId: string;
+    status: number;
+    description: string;
+    context: RuntimeContext;
+    runtimeCallbackEndpoint: (
+      tx: DbTransaction,
+      endpointId: string,
+      context: RuntimeContext,
+      allowedStatuses: Array<EndpointRow["status"]>,
+    ) => Promise<EndpointRow | null>;
+    invalidateRuntime: (endpointId: string) => Promise<boolean>;
+  },
+): Promise<void> {
+  const message =
+    input.status === 401
+      ? "Telegram rejected the bot token during long-polling. Reconnect this bot with a valid BotFather token."
+      : `Telegram long-polling failed (${input.status}): ${input.description}. Reconnect this bot in Settings.`;
+  await db.transaction(async (tx) => {
+    const endpoint = await input.runtimeCallbackEndpoint(
+      tx,
+      input.endpointId,
+      input.context,
+      ["verifying", "active", "attention"],
+    );
+    if (!endpoint) return;
+    await notifyChatReceiver(tx, endpoint);
+    await tx
+      .update(chatEndpoints)
+      .set({
+        status: "attention",
+        healthMessage: message,
+        lastError: message,
+        updatedAt: new Date(),
+      })
+      .where(eq(chatEndpoints.id, endpoint.id));
+    await tx
+      .update(toolConnections)
+      .set({
+        enabled: false,
+        healthStatus: "error",
+        healthMessage: message,
+      })
+      .where(eq(toolConnections.id, endpoint.connectionId));
+  });
+  // Retire outside the polling callback to avoid self-joining stop().
+  void input.invalidateRuntime(input.endpointId).catch(() => undefined);
 }
