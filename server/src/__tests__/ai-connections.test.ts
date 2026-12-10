@@ -2719,8 +2719,6 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     const payload = { provider: "anthropic", method: "subscription", name: "Local account test", ownership: "personal", agentIds: [agentId], allAgents: false };
     try {
       expect((await request(app).post(url).send(payload)).status).toBe(403);
-      expect((await request(app).post(url).send({ ...payload, agentIds: [] })).status).toBe(403);
-      expect((await request(authPrivateApp).post(url).send(payload)).status).toBe(403);
       expect(reader).not.toHaveBeenCalled();
       expect((await request(app).post(`${url}/check`).send(payload)).status).toBe(403);
       expect(reader).not.toHaveBeenCalled();
@@ -3652,6 +3650,8 @@ describe("AI connection recovery delivery", () => {
     };
     try {
       expect((await request(app).post(url).send(payload)).status).toBe(403);
+      expect((await request(app).post(url).send({ ...payload, agentIds: [] })).status).toBe(403);
+      expect((await request(authPrivateApp).post(url).send(payload)).status).toBe(403);
       expect((await request(publicApp).post(url).send(payload)).status).toBe(422);
       const created = await request(app).post(url).set("x-local", "yes").send(payload);
       expect(created.status).toBe(201);
