@@ -233,7 +233,10 @@ describe("OnboardingWizard model sources", () => {
     expect(codex!.tabIndex).toBe(0);
 
     act(() => codex!.click());
-    await flushQueries(40);
+    await vi.waitFor(
+      () => expect(sourceTiles()).toHaveLength(1),
+      { timeout: 2_000, interval: 20 },
+    );
     expect(sourceTiles()).toHaveLength(1);
     expect(sourceTiles()[0]!.textContent).toContain("OpenAI");
   });
@@ -246,13 +249,15 @@ describe("OnboardingWizard model sources", () => {
     expect(advancedTab).toBeTruthy();
     act(() => advancedTab!.click());
 
-    const labels = sourceTiles().map((tile) => tile.textContent);
-    expect(labels).toEqual(expect.arrayContaining([
-      expect.stringContaining("GeminiAPI key"),
-      expect.stringContaining("OpenCodeAPI key"),
-      expect.stringContaining("CursorAPI key"),
-    ]));
-    expect(labels.some((label) => label?.includes("Grok"))).toBe(false);
+    await vi.waitFor(() => {
+      const labels = sourceTiles().map((tile) => tile.textContent);
+      expect(labels).toEqual(expect.arrayContaining([
+        expect.stringContaining("GeminiAPI key"),
+        expect.stringContaining("OpenCodeAPI key"),
+        expect.stringContaining("CursorAPI key"),
+      ]));
+      expect(labels.some((label) => label?.includes("Grok"))).toBe(false);
+    }, { timeout: 2_000, interval: 20 });
   });
 
   it("offers Grok as a model source next to Claude and Codex", async () => {
