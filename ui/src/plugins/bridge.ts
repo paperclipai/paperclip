@@ -1,7 +1,8 @@
 /**
  * Plugin UI bridge runtime — concrete implementations of the bridge hooks.
  *
- * Plugin UI bundles import `usePluginData`, `usePluginAction`, and
+ * Plugin UI bundles import { appPath, appPathname } from "@/lib/deployment-base-path";
+import `usePluginData`, `usePluginAction`, and
  * `useHostContext` from `@paperclipai/plugin-sdk/ui`.  Those are type-only
  * declarations in the SDK package. The host provides the real implementations
  * by injecting this bridge runtime into the plugin's module scope.
@@ -274,7 +275,7 @@ function sameOriginPathFromHref(href: string): string | null {
   try {
     const url = new URL(href, window.location.origin);
     if (url.origin !== window.location.origin) return null;
-    return `${url.pathname}${url.search}${url.hash}`;
+    return `${appPathname(url.pathname)}${url.search}${url.hash}`;
   } catch {
     return null;
   }
@@ -529,7 +530,7 @@ export function useHostNavigation(): HostNavigation {
       const sameOriginPath = sameOriginPathFromHref(href);
       if (sameOriginPath === null) {
         const safeHref = safeExternalHttpUrl(href);
-        if (safeHref) window.location.assign(safeHref);
+        if (safeHref) window.location.assign(appPath(safeHref));
         return;
       }
       routerNavigate(sameOriginPath, options as NavigateOptions | undefined);
@@ -641,7 +642,7 @@ export function usePluginStream<T = unknown>(
 
     const params = new URLSearchParams({ companyId: effectiveCompanyId });
     const source = new EventSource(
-      `/api/plugins/${encodeURIComponent(pluginId)}/bridge/stream/${encodeURIComponent(channel)}?${params.toString()}`,
+      appPath(`/api/plugins/${encodeURIComponent(pluginId)}/bridge/stream/${encodeURIComponent(channel)}?${params.toString()}`),
       { withCredentials: true },
     );
     sourceRef.current = source;

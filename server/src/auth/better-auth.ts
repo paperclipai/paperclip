@@ -2,6 +2,7 @@ import type { Request, RequestHandler } from "express";
 import type { IncomingHttpHeaders } from "node:http";
 import { betterAuth, type Auth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
+import { normalizeDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 import { toNodeHandler } from "better-auth/node";
 import type { Db } from "@paperclipai/db";
 import {
@@ -262,8 +263,10 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
     publicUrl,
   });
 
+  const deploymentPrefix = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH);
   const authConfig = {
-    baseURL: baseUrl,
+    baseURL: deploymentPrefix && baseUrl ? new URL(baseUrl).origin : baseUrl,
+    ...(deploymentPrefix ? { basePath: `${deploymentPrefix}/api/auth` } : {}),
     secret,
     trustedOrigins,
     database: drizzleAdapter(db, {
@@ -374,7 +377,9 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
 
 export function createBetterAuthHandler(auth: BetterAuthHandlerTarget): RequestHandler {
   const handler = toNodeHandler(auth);
+  const deploymentPrefix = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH);
   return (req, res, next) => {
+    if (deploymentPrefix) req.url = deploymentPrefix + req.url;
     void Promise.resolve(handler(req, res)).catch(next);
   };
 }

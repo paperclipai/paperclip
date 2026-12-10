@@ -1,10 +1,11 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { useEffect, useState } from "react";
 import { ANNOUNCEMENT_ANIMATION_CSP, type Announcement } from "@paperclipai/shared";
 import { usePrefersReducedMotion } from "./usePrefersReducedMotion";
 
 export function useAnnouncementAnimation(announcement: Announcement, previewSrc?: string) {
   const reducedMotion = usePrefersReducedMotion();
-  const src = previewSrc ?? `/api/announcements/${encodeURIComponent(announcement.id)}/animation`;
+  const src = appPath(previewSrc ?? `/api/announcements/${encodeURIComponent(announcement.id)}/animation`);
   const key = `${src}:${announcement.animation?.path ?? ""}`;
   const [loaded, setLoaded] = useState<{ key: string; document: string } | null>(null);
   const enabled = Boolean(announcement.animation) && !reducedMotion;

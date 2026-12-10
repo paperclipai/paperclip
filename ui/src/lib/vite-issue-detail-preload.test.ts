@@ -14,8 +14,13 @@ function bootstrap(
   responseOk = true,
   cacheControl = "public, max-age=31536000, immutable",
   search = "",
+  base = "/",
 ) {
-  const hook = preloadIssueDetail().transformIndexHtml;
+  const plugin = preloadIssueDetail();
+  const config = plugin.configResolved;
+  if (typeof config !== "function") throw new Error("Missing Vite config hook");
+  config.call({} as never, { base } as never);
+  const hook = plugin.transformIndexHtml;
   if (typeof hook !== "function") throw new Error("Missing HTML transform");
   const tags = hook.call({} as never, "", { bundle: { detail: {
     type: "chunk", fileName: "assets/issue-detail-fixture.js", moduleIds: ["/app/src/pages/IssueDetail.tsx"],
@@ -205,4 +210,15 @@ it("preloads the Issues and Inbox collection chunks on hard loads without preloa
   expect(run("/PAP/tasks")).toEqual(["/assets/issues-fixture.js", "/assets/inbox-fixture.js", "/assets/shared.js"]);
   expect(run("/PAP/inbox/mine")).toEqual(["/assets/inbox-fixture.js", "/assets/shared.js"]);
   expect(run("/PAP/issues/PAP-1")).toEqual(["/assets/issue-detail-fixture.js", "/assets/shared.js"]);
+});
+
+it("includes the deployment path in task assets and early API requests", () => {
+  const page = bootstrap("/tools/paperclip/PAP/issues/PAP-1", {}, true, undefined, "", "/tools/paperclip/");
+  expect(page.links.map(link => link.href)).toEqual(["/tools/paperclip/assets/issue-detail-fixture.js"]);
+  expect(page.fetches[0]?.[0]).toBe("/tools/paperclip/api/issues/PAP-1/chat-bootstrap");
+});
+
+it("includes the deployment path in an early Mine snapshot request", () => {
+  const page = bootstrap("/tools/paperclip/PAP/inbox/mine", {}, true, undefined, "", "/tools/paperclip/");
+  expect(page.fetches[0]?.[0]).toBe("/tools/paperclip/api/companies/by-prefix/PAP/inbox/mine");
 });

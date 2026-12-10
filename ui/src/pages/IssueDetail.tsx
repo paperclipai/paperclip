@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { createUuid } from "@/lib/uuid";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
@@ -4525,7 +4526,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       window.history.replaceState(
         null,
         "",
-        `${location.pathname}${location.search}`,
+        appPath(`${location.pathname}${location.search}`),
       );
     },
     [location.pathname, location.search],

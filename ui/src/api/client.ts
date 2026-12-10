@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { intentionalAbortReason } from "@/lib/intentional-abort";
 import { getPageVisibility, getVisibilityHeaderValue } from "@/lib/page-visibility";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
@@ -96,7 +97,7 @@ export async function apiFetch(input: string, init?: RequestInit): Promise<Respo
     if (outage.kind === "network") throw new TypeError("Failed to fetch");
     return simulatedOutageResponse(outage);
   }
-  return fetch(input, init);
+  return fetch(appPath(input), init);
 }
 
 export interface RequestOptions {

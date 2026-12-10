@@ -1,3 +1,4 @@
+import { normalizeDeploymentBasePath, withDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
 import { normalizeOAuthProviderError } from "../services/tool-access/oauth/provider-errors.js";
 import { aiConnectionRouterPluginKey, isSamePaperclipInstance, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
@@ -530,7 +531,8 @@ export function toolAccessRoutes(
         { code: "oauth_redirect_origin_unsupported" },
       );
     }
-    return new URL("/api/tools/oauth/callback", baseUrl).toString();
+    const prefix = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH);
+    return new URL(withDeploymentBasePath("/api/tools/oauth/callback", prefix), baseUrl).toString();
   }
 
   function oauthBrowserOrigin(req: Request) {

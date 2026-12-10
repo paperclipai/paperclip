@@ -41,6 +41,82 @@ This avoids transpiling them through the tsx loader on every boot. To check a
 build boots, run `scripts/server-boot-smoke.sh node server/dist-runtime/index.mjs`;
 PR CI runs the same check after `pnpm build`.
 
+## Control-plane image
+
+```sh
+docker buildx build --load -f Dockerfile.control-plane -t paperclip-control-plane .
+docker run --rm -p 3100:3100 -v paperclip-data:/paperclip \
+  -e DATABASE_URL \
+  paperclip-control-plane
+```
+
+Set `DATABASE_URL` in your shell to a PostgreSQL connection string reachable
+from the container before running it. The server uses the external database
+for Paperclip state and runs its normal schema migration checks. The Dockerfile
+requires BuildKit.
+
+The target ships the Paperclip API and Web UI. Embedded PostgreSQL, agent
+executables, the local Runner daemon and provider packs are left out of the
+runtime image. For an externally hosted agent, select the `http` adapter and
+set its `url` to the agent endpoint, along with any required request headers.
+The external service handles execution. For a private-network HTTP agent,
+set `PAPERCLIP_HTTP_ADAPTER_PRIVATE_ENDPOINT_ALLOWLIST` to the endpoint's
+exact origin, such as `http://agent:8080`.
+
+The HTTP adapter needs no Runner provider pack. For other configurations
+that require a controller-owned pack, mount a compatible pack read-only and
+set `PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH` to its container path.
+The control plane retains a production-only pnpm install, including the
+adapter and protocol libraries loaded by the server. Build-time dependencies
+such as TypeScript and the test runner stay in the build stage. The workspace
+uses pnpm links between package-local `node_modules`
+directories and the root virtual store, so mounting just one of these paths
+does not provide a portable runtime dependency tree.
+
+### Subpath deployment and bundled plugins
+
+Build the standalone control-plane image from the repository root:
+
+```sh
+docker buildx build --load -f Dockerfile.control-plane \
+  --build-arg PAPERCLIP_BASE_PATH=/tools/paperclip \
+  --build-arg 'PAPERCLIP_BUNDLED_PLUGINS=kubernetes' \
+  -t paperclip-control-plane .
+```
+
+The base path is embedded in the browser bundle and becomes the server's
+default at runtime. Rebuild to change it. Route the prefix and WebSocket
+upgrades to Paperclip, preserving the request path. The root remains the
+default for builds without a prefix. For public authenticated deployments,
+configure the public auth origin and trusted proxy headers as usual.
+
+The Kubernetes plugin is rebuilt and bundled by default. This build argument
+accepts space-separated sandbox provider directory names, or an empty value
+to omit sandbox plugins. Each selected plugin is built from the checkout and
+shipped with its standalone production dependencies. The Kubernetes Sandbox
+backend requires the Agent Sandbox controller serving the selected
+`agents.x-k8s.io` API version (`v1alpha1` or `v1beta1`). Configure it per
+environment or set the company default in the plugin settings.
+
+### Remote lead and worker pool
+
+Configure the lead Agent with the `http` adapter and an endpoint on its
+external service. Give that service a Paperclip API identity authorized to
+create tasks, and have it enqueue unassigned tasks in a shared Channel.
+Run each Worker outside the control plane as a headless Agent with its own
+credentials and execution command:
+
+```sh
+pc tasks run --ready ops/work --as worker-1 -- /path/to/worker-command
+```
+
+Run the same command under each Worker's identity to process tasks in parallel.
+Paperclip grants a single active claim per task, and the CLI renews the claim
+during execution. Run the command repeatedly to keep draining the queue.
+Install the CLI and the execution command on the Worker hosts. See
+[Headless tutorials](HEADLESS-TUTORIALS.md) for agent setup and
+[Channels and queues](CHANNELS-AND-QUEUES.md) for claim expiry and retry behavior.
+
 ## Standard images and downstream composition
 
 The Docker workflow publishes the standard `production` target for Linux AMD64

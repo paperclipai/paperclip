@@ -8,9 +8,13 @@ import { serviceWorkerBuildIdPlugin } from "./src/lib/vite-sw-build-id";
 import { readBrowserBuildCommit } from "./src/lib/vite-build-commit";
 import { preloadIssueDetail } from "./src/lib/vite-issue-detail-preload";
 
-const apiProxy = createApiProxy();
+import { normalizeDeploymentBasePath } from "../packages/shared/src/deployment-base-path";
+
+const base = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH) + "/";
+const apiProxy = createApiProxy(undefined, base.slice(0, -1));
 
 export default defineConfig(({ mode }) => ({
+  base,
   define: {
     __PAPERCLIP_BUILD_COMMIT__: JSON.stringify(
       readBrowserBuildCommit(__dirname),

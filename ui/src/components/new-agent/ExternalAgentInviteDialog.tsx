@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { MuseInvitation } from "@paperclipai/shared";
@@ -63,7 +64,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
       void cache.invalidateQueries({ queryKey: queryKeys.access.invites(companyId, "all", 5) });
       const path = invite.onboardingTextUrl ?? invite.onboardingTextPath ?? `/api/invites/${invite.token}/onboarding.txt`;
       const manifest = await accessApi.getInviteOnboarding(invite.token).catch(() => null);
-      setGenericPrompt(buildAgentOnboardingPrompt({ onboardingTextUrl: new URL(path, window.location.origin).href,
+      setGenericPrompt(buildAgentOnboardingPrompt({ onboardingTextUrl: new URL(appPath(path), window.location.origin).href,
         connectionCandidates: manifest?.onboarding.connectivity?.connectionCandidates ?? null,
         testResolutionUrl: manifest?.onboarding.connectivity?.testResolutionEndpoint?.url ?? null }));
     },

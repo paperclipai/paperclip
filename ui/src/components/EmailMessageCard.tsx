@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { createContext, useContext, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Mail, Paperclip } from "lucide-react";
@@ -101,7 +102,7 @@ export function EmailMessageCard({
             return (
               <a
                 key={id}
-                href={`/api/attachments/${id}/content`}
+                href={appPath(`/api/attachments/${id}/content`)}
                 target="_blank"
                 rel="noreferrer"
                 className="flex items-center gap-2 rounded-md border border-border px-3 py-2 text-xs"
