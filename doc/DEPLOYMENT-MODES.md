@@ -163,6 +163,46 @@ the same phase. A shared owner synchronization can start in another request;
 to the request that started them. Background owner repairs can outlive health
 completion; their phases can still be running in the final snapshot.
 
+The same flag also enables `event=cloud.bootstrap.database.v1` while a verified
+collector is active. Match its `diagnosticId` to the phase records. Disconnect
+and completion checkpoints contain pages of at most 16 query records, with at
+most 128 queries per collector. The phase record reports captured and dropped
+query counts. A query's `sequence` is stable across checkpoints. A `pool` number
+identifies the same driver pool within that collector, without exposing its
+database address or credentials.
+Other work can occupy at most 64 slots, leaving space for bootstrap queries.
+
+Each query separates `poolWaitMs` (consumption until a connection starts or a
+ready connection accepts it), `connectionSetupMs` (new connection assignment
+until statement dispatch), and `roundTripMs` (dispatch until driver settlement).
+Connection setup includes connection backoff, DNS, TCP, TLS, authentication and
+driver type discovery. Round-trip time includes statement construction,
+protocol preparation, pipelining, database execution, network, decoding and
+process scheduling; it is not PostgreSQL execution time alone. Pending queries
+include elapsed time in their current state. `dispatches` counts dispatches of
+the same query, including any driver-controlled prepared-statement recovery.
+
+`source` distinguishes the collector's `bootstrap` work, `other_bootstrap`,
+known `background` delivery workers, `other_http`, and `unattributed` work.
+Background worker labels come from the fixed delivery-queue registry. Other
+labels and SQL text are never logged. Only the statement verb, an allowed phase
+name, timings and process-local sequence/pool numbers are included. Company
+insertion, name repair and defaults repair have separate phase names. Compare
+overlapping worker and bootstrap query intervals on the same pool to test for
+contention; overlap alone does not establish causation or per-worker CPU use.
+With the flag enabled, server startup retains operation labels before workers
+begin. A running worker keeps its label when a collector later activates, without
+recording queries or emitting logs before validation. Identity BEGIN and its
+COMMIT or ROLLBACK use separate query scopes; already recorded labels stay fixed.
+
+The driver publishes lifecycle hints only while a diagnostics-channel subscriber
+exists. Collection ends with the verified request, even after client disconnect.
+Queries consumed before activation, reserved-connection acquisition itself and
+streaming/cursor results are not measured. Work outside labeled delivery workers
+is `unattributed`; these logs cannot prove that all background work was absent.
+The collector issues no additional SQL and changes no pool limits, worker
+admission, query retries, or provisioning deadlines.
+
 `processWindow` reports process-wide CPU time, page fault and event-loop deltas
 since validation, plus current RSS. Other concurrent requests contribute to
 these values. They are clues to process pressure, not per-request CPU, swap
