@@ -65,6 +65,8 @@ sequenceDiagram
 
 The catalog has up to 148 tools for OAuth connections. The 14 client approval tools show only in workspaces that have client approvals on. Every tool declares `readOnlyHint` or `destructiveHint`. The table lists the main ones; the full list with hints is at https://postsyncer.com/docs/mcp/tools-reference.
 
+The definition's `reviewedTools` classifies all 150 tools from those published hints: 58 read, 57 write and 35 destructive (reviewed 2026-12-10). A new connection starts read tools on Allowed and every write and destructive tool on Ask first (`recommendedDefaultsForApp`), because the OAuth grant carries the signed-in user's full role and its writes publish from the business's own social accounts. A tool PostSyncer adds later counts as a write and is quarantined until someone reviews it (`unlisted: "write"`, `quarantineNewEntries: true`). An admin can move a tool to Allowed afterwards.
+
 | Tool | Risk | Recommended status | Notes |
 | --- | --- | --- | --- |
 | `list-workspaces` | read | Allowed | Workspaces the user owns or joined. |
@@ -74,11 +76,11 @@ The catalog has up to 148 tools for OAuth connections. The 14 client approval to
 | `list-comments`, `list-reviews` | read | Allowed | Comments and Google reviews PostSyncer collects. |
 | `list-media` | read | Allowed | The workspace's media library. |
 | `create-post` | write, external send | Ask first | Saves a draft, schedules a post, or publishes it now on the chosen networks. |
-| `update-post` | write | Ask first | Changes a draft or a scheduled post. |
+| `update-post` | destructive | Ask first | Changes a draft or a scheduled post; it overwrites what was there. |
 | `create-comment` | write, external send | Ask first | A reply is posted publicly on the network. |
-| `reply-to-review` | write, external send | Ask first | The reply is public on Google. |
-| `hide-comment` | write | Ask first | Hides a comment on its network. |
-| `upload-media-from-url` | write | Allowed or Ask first | Adds a file to the media library. |
+| `reply-to-review` | destructive, external send | Ask first | The reply is public on Google and replaces an earlier reply. |
+| `hide-comment` | destructive | Ask first | Hides a comment on its network. |
+| `upload-media-from-url` | write | Ask first | Adds a file to the media library. Safe to move to Allowed. |
 | `delete-post` and the other `delete-*` tools | destructive | Ask first | Permanent. |
 | `delete-account` | destructive | Ask first | Disconnects a social account from PostSyncer. |
 
@@ -87,7 +89,7 @@ When a tool can't do what was asked (a missing permission, a wrong field, a plan
 ## Maintenance
 
 - Owner of the provider server and its documentation: PostSyncer (support@postsyncer.com, https://postsyncer.com/docs/mcp/overview).
-- Changes that affect clients are listed in https://postsyncer.com/docs/changelog. Changes to tools should be reflected in `tool-method-permission-reviews.json`.
+- Changes that affect clients are listed in https://postsyncer.com/docs/changelog. Changes to tools should be reflected in `reviewedTools` in `scripts/app-definition-overrides/postsyncer.json` and in `tool-method-permission-reviews.json`.
 
 ## Live proof status
 

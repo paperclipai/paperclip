@@ -350,7 +350,10 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
   // all accessible projects, and Kitful's write_article spends account credits
   // while publish_article puts a post live. Start write and destructive actions
   // on Ask first on new connections while keeping read actions immediately usable.
-  if (app.slug === "spreadjam" || app.slug === "okara" || app.slug === "kitful") {
+  // PostSyncer's OAuth grant has the signed-in user's full role in every
+  // workspace they belong to: its writes publish posts and public replies from
+  // the business's social accounts, and its deletes are permanent.
+  if (app.slug === "spreadjam" || app.slug === "okara" || app.slug === "kitful" || app.slug === "postsyncer") {
     return {
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],
