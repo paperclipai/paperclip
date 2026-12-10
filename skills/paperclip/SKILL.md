@@ -433,6 +433,75 @@ Key shared semantics:
 - **Idempotency.** Use a deterministic `idempotencyKey` such as `confirmation:${issueId}:plan:${revisionId}` or `checkbox:${issueId}:${decisionKey}:${revisionId}` so retries do not stack duplicate cards.
 - **Source issue posture.** After creating a pending interaction, move the source issue to `in_review` with a comment that names the response you are waiting for and who can give it (anyone by default, or the restriction you asked for). When a `request_confirmation` or `request_checkbox_confirmation` is the issue review request, include its returned id as `reviewInteractionId` in that PATCH. This explicit binding lets policy-eligible agents submit the review verdict without granting the same authority to unrelated pending confirmations. The pending interaction is the explicit waiting path.
 
+Create a `request_checkbox_confirmation` (the responder selects any subset, then confirms):
+
+```json
+POST /api/issues/{issueId}/interactions
+{
+  "kind": "request_checkbox_confirmation",
+  "idempotencyKey": "checkbox:{issueId}:cleanup-files:{planRevisionId}",
+  "title": "Confirm files to delete",
+  "summary": "Pick the files you want removed before I run the cleanup.",
+  "continuationPolicy": "wake_assignee",
+  "payload": {
+    "version": 1,
+    "prompt": "Check the files you want deleted.",
+    "detailsMarkdown": "I will run the deletion against everything you check, then report back here.",
+    "options": [
+      { "id": "draft-report-march", "label": "Old draft report", "description": "QA test pass, March." },
+      { "id": "tmp-export-2025", "label": "tmp/export-2025.csv" }
+    ],
+    "defaultSelectedOptionIds": ["draft-report-march"],
+    "minSelected": 0,
+    "maxSelected": null,
+    "acceptLabel": "Delete selected",
+    "rejectLabel": "Request changes",
+    "rejectRequiresReason": true,
+    "rejectReasonLabel": "What should change?",
+    "supersedeOnUserComment": true,
+    "target": {
+      "type": "issue_document",
+      "issueId": "{issueId}",
+      "key": "plan",
+      "revisionId": "{latestPlanRevisionId}"
+    }
+  }
+}
+```
+
+When it is accepted, your wake delivers `result.selectedOptionIds` — the option ids they picked (which may be empty if `minSelected: 0`). Rejection delivers `result.reason` and a `commentId`.
+
+For full payload schemas, validation limits (option count, label lengths, min/max rules), accept/reject route bodies, and result fields, see `references/api-reference.md` -> **Checkbox confirmations**.
+
+Create `request_item_verdicts` when each known item needs its own verdict:
+
+```json
+POST /api/issues/{issueId}/interactions
+{
+  "kind": "request_item_verdicts",
+  "idempotencyKey": "verdicts:{issueId}:generated-artifacts:{planRevisionId}",
+  "continuationPolicy": "wake_assignee",
+  "payload": {
+    "version": 1,
+    "prompt": "Review each generated artifact.",
+    "items": [
+      { "id": "api", "label": "API route", "description": "Partial submit endpoint." },
+      { "id": "docs", "label": "Docs update" }
+    ],
+    "verdicts": ["approve", "reject", "defer"],
+    "requireReasonOn": ["reject"],
+    "target": {
+      "type": "issue_document",
+      "issueId": "{issueId}",
+      "key": "plan",
+      "revisionId": "{latestPlanRevisionId}"
+    }
+  }
+}
+```
+
+The responder submits verdicts with `POST /api/issues/{issueId}/interactions/{interactionId}/verdicts`. Partial submissions keep the interaction `pending` and wake the assignee once with `newlyResolvedItemIds`; when every item has a verdict, the interaction becomes `answered`.
+
 ### Standalone Decisions
 
 Create a decision from an issue-scoped agent run with `POST /api/companies/{companyId}/decisions`:
@@ -497,46 +566,6 @@ Bundle related cross-issue decisions with `POST /api/companies/{companyId}/decis
 
 Bundles accept 1–50 decisions and are created atomically. The nested decision payload uses the same fields and limits as the single-create endpoint.
 
-Create a `request_checkbox_confirmation` (the responder selects any subset, then confirms):
-
-```json
-POST /api/issues/{issueId}/interactions
-{
-  "kind": "request_checkbox_confirmation",
-  "idempotencyKey": "checkbox:{issueId}:cleanup-files:{planRevisionId}",
-  "title": "Confirm files to delete",
-  "summary": "Pick the files you want removed before I run the cleanup.",
-  "continuationPolicy": "wake_assignee",
-  "payload": {
-    "version": 1,
-    "prompt": "Check the files you want deleted.",
-    "detailsMarkdown": "I will run the deletion against everything you check, then report back here.",
-    "options": [
-      { "id": "draft-report-march", "label": "Old draft report", "description": "QA test pass, March." },
-      { "id": "tmp-export-2025", "label": "tmp/export-2025.csv" }
-    ],
-    "defaultSelectedOptionIds": ["draft-report-march"],
-    "minSelected": 0,
-    "maxSelected": null,
-    "acceptLabel": "Delete selected",
-    "rejectLabel": "Request changes",
-    "rejectRequiresReason": true,
-    "rejectReasonLabel": "What should change?",
-    "supersedeOnUserComment": true,
-    "target": {
-      "type": "issue_document",
-      "issueId": "{issueId}",
-      "key": "plan",
-      "revisionId": "{latestPlanRevisionId}"
-    }
-  }
-}
-```
-
-When it is accepted, your wake delivers `result.selectedOptionIds` — the option ids they picked (which may be empty if `minSelected: 0`). Rejection delivers `result.reason` and a `commentId`.
-
-For full payload schemas, validation limits (option count, label lengths, min/max rules), accept/reject route bodies, and result fields, see `references/api-reference.md` -> **Checkbox confirmations**.
-
 ## MCP Tool Approval Gates
 
 Some MCP tools are configured as **ask first**. Their `tools/list` description says that human approval is required. When you call one:
@@ -549,35 +578,6 @@ Some MCP tools are configured as **ask first**. Their `tools/list` description s
 Approval requests expire after 60 minutes. After expiry, call the tool again to request a fresh approval. Re-calling a tool with identical arguments is idempotent and never stacks approval cards: a pending request is reused, an already executed request returns its stored outcome, and an expired request opens one fresh card.
 
 If the gateway returns `approval_path_missing`, the MCP session is not attached to a checked-out task, so Paperclip has nowhere to post the card. Re-run the action from a run that has the task checked out.
-
-Create `request_item_verdicts` when each known item needs its own verdict:
-
-```json
-POST /api/issues/{issueId}/interactions
-{
-  "kind": "request_item_verdicts",
-  "idempotencyKey": "verdicts:{issueId}:generated-artifacts:{planRevisionId}",
-  "continuationPolicy": "wake_assignee",
-  "payload": {
-    "version": 1,
-    "prompt": "Review each generated artifact.",
-    "items": [
-      { "id": "api", "label": "API route", "description": "Partial submit endpoint." },
-      { "id": "docs", "label": "Docs update" }
-    ],
-    "verdicts": ["approve", "reject", "defer"],
-    "requireReasonOn": ["reject"],
-    "target": {
-      "type": "issue_document",
-      "issueId": "{issueId}",
-      "key": "plan",
-      "revisionId": "{latestPlanRevisionId}"
-    }
-  }
-}
-```
-
-The responder submits verdicts with `POST /api/issues/{issueId}/interactions/{interactionId}/verdicts`. Partial submissions keep the interaction `pending` and wake the assignee once with `newlyResolvedItemIds`; when every item has a verdict, the interaction becomes `answered`.
 
 ## Niche Workflow Pointers
 
