@@ -489,7 +489,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         },
         activeRuns: ownedRuns,
         latestRun: latest ? {
-          id: latest.id, status: latest.status, errorCode: latest.errorCode, finishedAt: latestFinishedAt,
+          id: latest.id, status: latest.status, runtimeMode: latest.runtimeMode, errorCode: latest.errorCode, finishedAt: latestFinishedAt,
           settlingUntil: latest.runtimeMode === "legacy" && latest.controllerBootId && leaseUntil
             && !NON_TERMINAL_RUN_STATUSES.includes(latest.status) ? leaseUntil : null,
           operatorStopped: latest.agentId === issue.assigneeAgentId && (
@@ -703,6 +703,13 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // A stalled native run is ended by native recovery, not here: the sweep
     // builds no second ender. It stays a counted violation in the report.
     if (leftToWorkspaceWriterHold(issue.status, facts, verdict)) return { verdict, outcome: "left_to_hold_owner", retryAt: null };
+    // A succeeded native run on an in_progress task is owned by the stranded
+    // sweep's idle-window and bounded-attempt continuation path, so the
+    // invariant sweep does not race its backoff or bypass its attempt limit.
+    if (issue.status === "in_progress" && facts.latestRun?.status === "succeeded"
+      && facts.latestRun.runtimeMode === "native" && verdict.reason === "no_pending_path") {
+      return { verdict, outcome: "left_to_hold_owner", retryAt: null };
+    }
     if (verdict.reason === "native_run_stalled") return { verdict, outcome: "left_to_native_recovery", retryAt: null };
     if (verdict.reason === "run_owner_gone") {
       // Hand the run to heartbeat's lost-process settle path; its own failure

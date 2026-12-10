@@ -2649,6 +2649,12 @@ describe("issue thread interaction routes", () => {
         sourceRunId: RUN_1,
       }),
       {
+        authorizationActor: {
+          type: "agent",
+          agentId: CREATED_AGENT_ID,
+          companyId: "company-1",
+          runId: RUN_1,
+        },
         agentId: CREATED_AGENT_ID,
         userId: null,
       },
@@ -2739,6 +2745,12 @@ describe("issue thread interaction routes", () => {
       "interaction-agent-review",
       {},
       {
+        authorizationActor: {
+          type: "agent",
+          agentId: ASSIGNEE_AGENT_ID,
+          companyId: "company-1",
+          runId: RUN_2,
+        },
         agentId: ASSIGNEE_AGENT_ID,
         runId: RUN_2,
         userId: null,
