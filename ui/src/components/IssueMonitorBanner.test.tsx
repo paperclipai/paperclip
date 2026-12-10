@@ -9,6 +9,10 @@ import {
   IssueMonitorBanner,
   IssueMonitorComposerStrip,
 } from "./IssueMonitorBanner";
+import { ExecutionBlockerNotice } from "./ExecutionBlockerNotice";
+import { IssueScheduledRetryCard } from "./IssueScheduledRetryCard";
+import { ToastProvider } from "../context/ToastContext";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 const mounted: Array<{ root: Root; container: HTMLDivElement }> = [];
 
@@ -244,3 +248,53 @@ it.each(["workspace_busy", "ai_connection_pool_wait"])("keeps the %s retry wait 
   expect(container.querySelector('[role="note"]')).not.toBeNull();
   expect(container.textContent).toContain(reason === "workspace_busy" ? "Waiting for workspace" : "Pool exhausted");
 });
+
+it.each(["runtime_update_wait", "runner_revision_wait"] as const)(
+  "renders calm composer strip and suppresses pinned banner and retry card for %s",
+  (reason) => {
+    const issue = waitingIssue(reason);
+    const bannerContainer = render(<IssueMonitorBanner issue={issue} onCheckNow={() => {}} />);
+    expect(bannerContainer.innerHTML).toBe("");
+
+    const stripContainer = render(<IssueMonitorComposerStrip issue={issue} onCheckNow={() => {}} />);
+    expect(stripContainer.textContent).toContain("Computer is updating");
+    expect(stripContainer.textContent).toContain("Work will start automatically when the update finishes.");
+    expect(stripContainer.textContent).toContain("You can keep sending instructions while the computer updates.");
+    expect(findCheckNowButton(stripContainer)).toBeUndefined();
+
+    const queryClient = new QueryClient();
+    const retryCardContainer = render(
+      <QueryClientProvider client={queryClient}>
+        <ToastProvider>
+          <IssueScheduledRetryCard issueId={issue.id} scheduledRetry={issue.scheduledRetry} />
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+    expect(retryCardContainer.innerHTML).toBe("");
+
+    const noticeContainer = render(
+      <ExecutionBlockerNotice
+        presentation={{
+          intentId: null,
+          responsibility: "system",
+          state: "working",
+          nextRetryAt: null,
+          canRetry: false,
+          userAction: null,
+          sourceRunIds: ["run-1"],
+          observedRunId: "run-1",
+          retryWait: {
+            reason,
+            message: "Computer is updating — this task will start automatically when the update finishes.",
+          },
+        }}
+        canRetry={false}
+        onRetry={() => {}}
+      />,
+    );
+    expect(noticeContainer.querySelector('[role="status"]')?.textContent).toContain(
+      "Computer is updating — this task will start automatically when the update finishes.",
+    );
+    expect(noticeContainer.querySelector('[data-testid="task-execution-retry"]')).toBeNull();
+  },
+);

@@ -27,7 +27,7 @@ import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnos
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-error.js";
 import { WORKSPACE_STORAGE_RETRY_CODES } from "./workspace-provider-failure.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "./repository-catalog-unavailable-error.js";
-import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
+import { COMPUTER_UPDATING_CODE, RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { readProviderFailure } from "@paperclipai/shared";
 import {
   emitAgentTaskRun,
@@ -401,7 +401,7 @@ function isScheduledRepositoryCatalogRetry(run: HeartbeatRun, options: RunFailur
  * unscheduled wait stays reportable.
  */
 function isScheduledRunnerRevisionRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
-  return run.status === "failed" && run.errorCode === RUNNER_REVISION_MISMATCH_CODE &&
+  return run.status === "failed" && (run.errorCode === RUNNER_REVISION_MISMATCH_CODE || run.errorCode === COMPUTER_UPDATING_CODE) &&
     options.runnerRevisionRetry === "scheduled";
 }
 
@@ -413,7 +413,8 @@ function isScheduledRunnerRevisionRetry(run: HeartbeatRun, options: RunFailureRe
  * first; its undecided report stays local.
  */
 function isUndecidedNativeRunnerRevisionMismatch(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
-  return run.status === "failed" && run.runtimeMode === "native" && run.errorCode === RUNNER_REVISION_MISMATCH_CODE
+  return run.status === "failed" && run.runtimeMode === "native"
+    && (run.errorCode === RUNNER_REVISION_MISMATCH_CODE || run.errorCode === COMPUTER_UPDATING_CODE)
     && options.runnerRevisionRetry === undefined;
 }
 

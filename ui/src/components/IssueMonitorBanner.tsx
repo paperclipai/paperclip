@@ -17,6 +17,7 @@ import { InlineBanner } from "@/components/InlineBanner";
 import { IssuePullRequestLinks } from "@/components/IssuePullRequestLinks";
 import { getIssuePullRequests, pullRequestNeedsReview } from "@/lib/issue-pull-requests";
 import { cn } from "@/lib/utils";
+import { isUpgradeWaitRetryReason } from "@/lib/runRetryState";
 import {
   areAutomaticMonitorChecksPaused,
   canCheckIssueMonitorNow,
@@ -125,6 +126,18 @@ export function buildMonitorSurfaceCopy(
       bannerMeta: ["Another task is using this workspace. Work starts automatically when it is available."],
       stripMeta: ["Work starts automatically when the workspace is available."],
       stripHint: "You can keep sending instructions while the agent waits.",
+      tone: "info",
+      workspaceWait: true,
+    };
+  }
+
+  if (derived.source === "scheduled-retry" && isUpgradeWaitRetryReason(scheduledRetryReason)) {
+    return {
+      bannerTitle: "Computer is updating",
+      stripTitle: "Computer is updating",
+      bannerMeta: ["Work will start automatically when the update finishes."],
+      stripMeta: ["Work will start automatically when the update finishes."],
+      stripHint: "You can keep sending instructions while the computer updates.",
       tone: "info",
       workspaceWait: true,
     };

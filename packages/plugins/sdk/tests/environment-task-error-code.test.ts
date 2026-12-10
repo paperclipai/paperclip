@@ -44,6 +44,17 @@ describe("environment task error codes", () => {
       .toBe("runner_revision_mismatch");
   });
 
+  it("carries computer_updating across the real environmentTask RPC", async () => {
+    const response = await invoke("environmentTask", new PluginEnvironmentTaskError("computer_updating"));
+    if (!("error" in response) || !response.error) throw new Error("Expected RPC error");
+    expect(response.error.data).toEqual({ schema: "paperclip/environment-task-error-code/v1", errorCode: "computer_updating" });
+    const callError = new JsonRpcCallError(response.error);
+    expect(callError.message).toBe("The agent computer is currently updating");
+    expect(readEnvironmentTaskErrorCode(callError)).toBe("computer_updating");
+    expect(readEnvironmentTaskErrorCode(new Error("wrapped", { cause: new Error("again", { cause: callError }) })))
+      .toBe("computer_updating");
+  });
+
   it("never derives a code from message text", async () => {
     const response = await invoke("environmentTask", new Error("The installed Runner does not match the expected revision"));
     expect("error" in response && response.error).not.toHaveProperty("data");

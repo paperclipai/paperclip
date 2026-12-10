@@ -5,6 +5,7 @@ import { createLiveQueryRecovery } from "../lib/live-query-recovery";
 import { invalidateCommentInputFacts } from "../lib/issue-chat-history-queries";
 import { isLiveReconciledQuery } from "../lib/live-reconcile";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
+import { isExpectedControlPlaneCancellation } from "../lib/runRetryState";
 import {
   applyAgentStatusToList,
   classifyInboxMineActivityRefresh,
@@ -1394,7 +1395,18 @@ function buildRunStatusToast(
   // feedback; the terminal event must not announce a cancelled/failed run.
   if (errorCode === "operator_interrupted") return null;
   if (status === "cancelled" && errorCode === "provider_limit_wait") return null;
-  // Workspace contention is ordinary scheduling, not a failed user action.
+  // Expected control-plane deferrals (such as blocking computer updates or
+  // workspace contention) are calm waits, not failed user actions. Exhausted
+  // retries that transition to `status === "failed"` still surface their toast.
+  if (
+    status === "cancelled" &&
+    (isExpectedControlPlaneCancellation(payload) ||
+      errorCode === "runner_revision_mismatch" ||
+      errorCode === "computer_updating" ||
+      errorCode === "workspace_runtime_updating")
+  ) {
+    return null;
+  }
   if (errorCode === "workspace_busy" || errorCode === "agent_directory_busy") return null;
   const contextSource = readString(payload.contextSource);
   const triggerDetail = readString(payload.triggerDetail);

@@ -21,6 +21,7 @@ import {
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
+import { isExpectedControlPlaneCancellation } from "@/lib/runRetryState";
 import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from "@paperclipai/shared";
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
 import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
@@ -1738,9 +1739,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         agentName: meta.agentName || agentMap?.get(meta.agentId)?.name,
       } : undefined, currentUserId, userLabelMap);
       const historical = statusRelevance.isHistoricalRun(source.id);
-      // A workspace admission attempt never started provider work. Its live
-      // successor owns the waiting indicator; retain this attempt in the run log.
-      if (source.status === "cancelled" && (meta?.errorCode === "workspace_busy" || meta?.errorCode === "agent_directory_busy")) {
+      // A workspace contention or expected control-plane pre-turn deferral never
+      // started provider work. Its live successor owns the waiting indicator;
+      // retain this attempt in the run log.
+      const isExpectedControlPlaneDeferral =
+        source.status === "cancelled" &&
+        isExpectedControlPlaneCancellation(meta?.resultJson) &&
+        entries.length === 0;
+      if (
+        source.status === "cancelled" &&
+        (meta?.errorCode === "workspace_busy" ||
+          meta?.errorCode === "agent_directory_busy" ||
+          isExpectedControlPlaneDeferral)
+      ) {
         settledRunIds.add(source.id);
         continue;
       }

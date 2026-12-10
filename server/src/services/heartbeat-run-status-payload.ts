@@ -17,6 +17,19 @@ export function buildHeartbeatRunStatusLiveEventPayload(
   > &
     Partial<Pick<typeof heartbeatRuns.$inferSelect, "contextSnapshot">>,
 ) {
+  const cancellation =
+    run.status === "cancelled" &&
+    run.resultJson &&
+    typeof run.resultJson === "object" &&
+    !Array.isArray(run.resultJson)
+      ? (run.resultJson as Record<string, unknown>).cancellation
+      : null;
+  const expectedControlPlaneCancellation =
+    cancellation &&
+    typeof cancellation === "object" &&
+    !Array.isArray(cancellation) &&
+    (cancellation as Record<string, unknown>).source === "control_plane" &&
+    (cancellation as Record<string, unknown>).expected === true;
   return {
     runId: run.id,
     agentId: run.agentId,
@@ -28,6 +41,9 @@ export function buildHeartbeatRunStatusLiveEventPayload(
     triggerDetail: run.triggerDetail,
     error: run.error ?? null,
     errorCode: run.errorCode ?? null,
+    ...(expectedControlPlaneCancellation
+      ? { cancellation: { source: "control_plane" as const, expected: true as const } }
+      : {}),
     contextSource:
       typeof run.contextSnapshot?.source === "string" &&
       run.contextSnapshot.source.trim()

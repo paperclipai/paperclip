@@ -346,7 +346,8 @@ error data.
 
 | Code | When to use it | Core behavior |
 | --- | --- | --- |
-| `runner_revision_mismatch` | The installed Runner does not match the revision that the plugin launches. Throw it from `describe` or `submit` before you prepare or start a task. | A run that has not started provider work is retried for up to 10 minutes. Agent verification checks again every minute. The task is not blocked during this wait. |
+| `runner_revision_mismatch` | The installed Runner does not match the revision that the plugin launches. Throw it from `describe` or `submit` before you prepare or start a task. | A run that has not started provider work is calmly deferred (marked `cancelled` with an expected control-plane deferral) and retried in the `runner_revision_wait` lane for up to 10 minutes without putting the agent in `error`. Agent verification checks again every minute. If retries are exhausted, the run fails and surfaces a stranded notice. |
+| `computer_updating` | The agent computer is applying an update or draining before restart and cannot accept new tasks yet. Throw it from `describe`, `prepare`, or `submit` before starting provider work. | A run that has not started provider work is calmly deferred (marked `cancelled` with an expected control-plane deferral) and retried in the `runtime_update_wait` lane for up to an hour without putting the agent in `error`. Agent verification checks again automatically. If retries are exhausted, the run fails and surfaces a stranded notice. |
 
 ```ts
 import { PluginEnvironmentTaskError } from "@paperclipai/plugin-sdk";

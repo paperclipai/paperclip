@@ -3021,6 +3021,29 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.textContent).not.toContain("before returning an answer");
   });
 
+  it("keeps expected control-plane upgrade deferrals out of conversation failure markers", () => {
+    renderThread({
+      comments: [],
+      onAdd: async () => {},
+      linkedRuns: [{
+        runId: "upgrade-wait", runtimeMode: "native", status: "cancelled", errorCode: "computer_updating",
+        agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
+        startedAt: "2026-09-12T18:00:00.000Z",
+        createdAt: "2026-09-12T18:00:00.000Z", finishedAt: "2026-09-12T18:00:01.000Z",
+        resultJson: {
+          cancellation: {
+            source: "control_plane",
+            expected: true,
+            initiator: { type: "system" },
+            reason: "Computer is updating — waiting to start",
+          },
+        },
+      }],
+    });
+    expect(container.textContent).not.toContain("Run cancelled");
+    expect(container.textContent).not.toContain("Run failed");
+  });
+
   it("does not render an empty response notice for a conversation reset", () => {
     renderThread({
       comments: [],

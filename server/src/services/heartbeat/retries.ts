@@ -39,7 +39,7 @@ import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-err
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "../repository-catalog-unavailable-error.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "../reviewed-chat-binding-diagnostics.js";
-import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY, RUNNER_REVISION_WAIT_RETRY_REASON } from "../runner-revision-mismatch.js";
+import { upgradeWaitRetryForErrorCode } from "../runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } from "../workspace-provider-failure.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
@@ -198,14 +198,14 @@ export function failedRunRetryBudgetSpent(run: Parameters<typeof executionFailur
   // A restart or replacement is not a failure: only its own bound applies
   // (the same lane choice as scheduleBoundedRetryForRun).
   if (usesServerRestartLane(run)) return serverRestartBudgetSpent(run, now);
-  return run.errorCode === RUNNER_REVISION_MISMATCH_CODE
-    ? executionRetryAttemptCount(run, RUNNER_REVISION_WAIT_RETRY_REASON) >= RUNNER_REVISION_MISMATCH_RETRY.maxAttempts
-    : run.errorCode === STORAGE_UNAVAILABLE_CODE
-      ? executionRetryAttemptCount(run, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON) >= STORAGE_UNAVAILABLE_RETRY.maxAttempts
-      : run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
-        ? executionRetryAttemptCount(run, WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason) >= WORKSPACE_RUNTIME_UPDATING_RETRY.maxAttempts
-        : executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
-        || executionRetryAttemptCount(run, INTERRUPTED_PREPARATION_RETRY_REASON) >= INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS;
+  const upgradeWaitRetry = upgradeWaitRetryForErrorCode(run.errorCode);
+  if (upgradeWaitRetry) {
+    return executionRetryAttemptCount(run, upgradeWaitRetry.retryReason) >= upgradeWaitRetry.maxAttempts;
+  }
+  return run.errorCode === STORAGE_UNAVAILABLE_CODE
+    ? executionRetryAttemptCount(run, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON) >= STORAGE_UNAVAILABLE_RETRY.maxAttempts
+    : executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
+      || executionRetryAttemptCount(run, INTERRUPTED_PREPARATION_RETRY_REASON) >= INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS;
 }
 
 const INTERACTION_CONTINUATION_INFRA_MAX_ATTEMPTS = 2;
@@ -410,7 +410,7 @@ function isRetryableInteractionContinuationInfrastructureFailure(
     run.errorCode === "process_lost" ||
     run.errorCode === CONTROLLER_LEASE_LOST_FAILURE_CODE ||
     isInteractionOwnedTransientSetupCode(run.errorCode) ||
-    run.errorCode === RUNNER_REVISION_MISMATCH_CODE ||
+    upgradeWaitRetryForErrorCode(run.errorCode) !== null ||
     run.errorCode === STORAGE_UNAVAILABLE_CODE
   ) {
     return true;
@@ -531,9 +531,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         opts = { ...opts, retryReason: opts?.retryReason ?? "interrupted_preparation" };
       }
     }
-    if (!opts?.retryReason && run.errorCode === RUNNER_REVISION_MISMATCH_CODE) opts = { ...RUNNER_REVISION_MISMATCH_RETRY, ...opts };
+    const upgradeWaitRetry = !opts?.retryReason ? upgradeWaitRetryForErrorCode(run.errorCode) : null;
+    if (upgradeWaitRetry) opts = { ...upgradeWaitRetry, ...opts };
     if (!opts?.retryReason && run.errorCode === STORAGE_UNAVAILABLE_CODE) opts = { ...STORAGE_UNAVAILABLE_RETRY, ...opts };
-    if (!opts?.retryReason && run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE) opts = { ...WORKSPACE_RUNTIME_UPDATING_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
         && (run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
           || executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS)) {

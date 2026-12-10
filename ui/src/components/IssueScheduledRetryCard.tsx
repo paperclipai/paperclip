@@ -3,7 +3,7 @@ import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { cn, formatDateTime } from "@/lib/utils";
 import { formatMonitorOffset } from "@/lib/issue-monitor";
-import { formatRetryReason } from "@/lib/runRetryState";
+import { formatRetryReason, isUpgradeWaitRetryReason } from "@/lib/runRetryState";
 import type { IssueScheduledRetry } from "@paperclipai/shared";
 import { useRetryNowMutation, type RetryNowError } from "../hooks/useRetryNowMutation";
 import { Badge } from "@/components/ui/badge";
@@ -33,10 +33,16 @@ export function IssueScheduledRetryCard({
   if (!scheduledRetry || !issueId) return null;
   if (scheduledRetry.status !== "scheduled_retry") return null;
 
-  // Workspace contention is a transient wait with nothing for the user to do.
-  // The composer strip and properties row carry the quiet status instead.
-  if (scheduledRetry.scheduledRetryReason === "workspace_busy"
-    || scheduledRetry.scheduledRetryReason === "environment_provider_wait") return null;
+  // Workspace contention and computer updates are transient waits with nothing
+  // for the user to do. The composer strip and properties row carry the quiet
+  // status instead.
+  if (
+    scheduledRetry.scheduledRetryReason === "workspace_busy" ||
+    scheduledRetry.scheduledRetryReason === "environment_provider_wait" ||
+    isUpgradeWaitRetryReason(scheduledRetry.scheduledRetryReason)
+  ) {
+    return null;
+  }
 
   const continuation = isContinuationReason(scheduledRetry.scheduledRetryReason);
   const dueAtIso = scheduledRetry.scheduledRetryAt

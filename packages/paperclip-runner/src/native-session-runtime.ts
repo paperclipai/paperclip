@@ -24,7 +24,7 @@ import {
   PROVIDER_ATTACH_REFUSED,
   PROVIDER_SIDE_EFFECT_PENDING,
   PROVIDER_STATE_INCOMPATIBLE,
-  isEnvironmentTaskRunnerRevisionMismatch,
+  isEnvironmentTaskUpgradeWait,
   type HarnessThreadGoal,
 } from "./contracts/harness-driver.js";
 import {
@@ -2772,7 +2772,7 @@ export async function executeNativeSession(
     if (!recovery.recovered || !recovery.session) {
       const recoveryErrorOptions =
         recovery.cause !== undefined ? { cause: recovery.cause } : undefined;
-      if (isEnvironmentTaskRunnerRevisionMismatch(recovery.cause)) {
+      if (isEnvironmentTaskUpgradeWait(recovery.cause)) {
         const failure = new Error(
           `native_session_recovery_failed: ${recovery.reason ?? "unknown"}`,
           recoveryErrorOptions,

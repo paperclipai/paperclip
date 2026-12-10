@@ -621,21 +621,40 @@ function ownDescriptorValue(value: unknown, key: string): unknown {
   }
 }
 
-export function isEnvironmentTaskRunnerRevisionMismatch(error: unknown): boolean {
+const RUNNER_REVISION_MISMATCH_CODES: ReadonlySet<string> = new Set([
+  "runner_revision_mismatch",
+]);
+
+const UPGRADE_WAIT_ERROR_CODES: ReadonlySet<string> = new Set([
+  "runner_revision_mismatch",
+  "computer_updating",
+]);
+
+function hasEnvironmentTaskErrorCode(error: unknown, codes: ReadonlySet<string>): boolean {
   for (
     let current = error, depth = 0;
     current && depth < 5;
     current = ownDescriptorValue(current, "cause"), depth += 1
   ) {
     const data = ownDescriptorValue(current, "data");
+    const code = ownDescriptorValue(data, "errorCode");
     if (
       ownDescriptorValue(data, "schema") === "paperclip/environment-task-error-code/v1" &&
-      ownDescriptorValue(data, "errorCode") === "runner_revision_mismatch"
+      typeof code === "string" &&
+      codes.has(code)
     ) {
       return true;
     }
   }
   return false;
+}
+
+export function isEnvironmentTaskRunnerRevisionMismatch(error: unknown): boolean {
+  return hasEnvironmentTaskErrorCode(error, RUNNER_REVISION_MISMATCH_CODES);
+}
+
+export function isEnvironmentTaskUpgradeWait(error: unknown): boolean {
+  return hasEnvironmentTaskErrorCode(error, UPGRADE_WAIT_ERROR_CODES);
 }
 
 /** Reads the closed class of an authenticated runner command failure, or of a
