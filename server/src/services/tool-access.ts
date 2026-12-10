@@ -3786,8 +3786,9 @@ export function toolAccessService(
       for (const bindingInput of bindingInputs) {
         const key = `${bindingInput.targetType}:${bindingInput.targetId}`;
         const existing = existingBindingsByTarget.get(key);
-        if (existing && existing.priority === (bindingInput.priority ?? 100)
-          && stableHash(existing.metadata) === stableHash(bindingInput.metadata ?? {})) {
+        const groupBinding = existing?.targetType === "agent" && groupInstalledAgentIds.has(existing.targetId);
+        if (existing && (groupBinding || (existing.priority === (bindingInput.priority ?? 100)
+          && stableHash(existing.metadata) === stableHash(bindingInput.metadata ?? {})))) {
           retainedBindings.set(key, existing);
           continue;
         }
@@ -3802,12 +3803,8 @@ export function toolAccessService(
           createdByUserId: connectionActorUserId(actor),
         });
       }
-      const replacedBindingTargets = new Set(addedBindings.map(binding => `${binding.targetType}:${binding.targetId}`));
-      const removedBindings = existingBindings.filter(binding => {
-        const key = `${binding.targetType}:${binding.targetId}`;
-        if (retainedBindings.has(key)) return false;
-        return replacedBindingTargets.has(key) || !(binding.targetType === "agent" && groupInstalledAgentIds.has(binding.targetId));
-      });
+      const removedBindings = existingBindings.filter(binding => !(binding.targetType === "agent" && groupInstalledAgentIds.has(binding.targetId))
+        && !retainedBindings.has(`${binding.targetType}:${binding.targetId}`));
       if (removedBindings.length) await tx.delete(toolProfileBindings).where(and(
         eq(toolProfileBindings.companyId, companyId), inArray(toolProfileBindings.id, removedBindings.map(binding => binding.id)),
       ));

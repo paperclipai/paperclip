@@ -381,6 +381,8 @@ const support = await getEmbeddedPostgresTestSupport();
 
     await f.save([owner.id]);
     await f.save([owner.id, groupAgent.id]);
+    const [groupBinding] = await db.select().from(toolProfileBindings).where(eq(toolProfileBindings.targetId, groupAgent.id));
+    expect(groupBinding.metadata).toMatchObject({ source: "tool_connection_install" });
     await f.save([owner.id]);
 
     const installs = await db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, f.connection.id));
