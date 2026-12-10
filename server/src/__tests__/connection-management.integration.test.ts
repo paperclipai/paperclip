@@ -311,6 +311,8 @@ describe("connection management with production default agents", () => {
   it("saves a large connection's agent access without repeating authorization reads for every target and action", async () => {
     const f = await server.fixture({ connectionScenario: "fresh" });
     const userId = f.responsibleUserId!;
+    await server.db.update(companyMemberships).set({ membershipRole: "admin" })
+      .where(and(eq(companyMemberships.companyId, f.companyId), eq(companyMemberships.principalId, userId)));
     const cookie = await server.humanSession(userId);
     await server.db.insert(principalPermissionGrants).values(["tools:manage_connections", "agents:configure"].map(permissionKey => ({
       companyId: f.companyId, principalType: "user" as const, principalId: userId, permissionKey,
