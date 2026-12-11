@@ -107,7 +107,7 @@ function commentsFor(ids: string[], bodyFor: (id: string) => string) {
   );
 }
 
-async function wake(ids: string[], rows: WakeComment[]) {
+async function wake(ids: string[], rows: WakeComment[], context: Record<string, unknown> = {}) {
   countQueries = 0;
   return buildPaperclipWakePayload({
     db: createDb(),
@@ -126,6 +126,7 @@ async function wake(ids: string[], rows: WakeComment[]) {
       issueId: ISSUE,
       wakeReason: "issue_commented",
       wakeCommentIds: ids,
+      ...context,
     },
   });
 }
@@ -244,6 +245,23 @@ describe("wake comment window", () => {
     expect(prompt).toContain("1. comment c3");
     expect(prompt).toContain("3. comment c5");
     expect(prompt).not.toContain("[comment body truncated]");
+  });
+
+  it("keeps the whole newest Paperclip chat message within the existing wake budget", async () => {
+    attachments = [];
+    const ids = ["older", "latest"];
+    const latest = "Synthetic history. ".repeat(350) + "\nCurrent request: use the final marker.";
+    const rows = commentsFor(ids, (id) => id === "latest" ? latest : "y".repeat(8_000));
+    const payload = await wake(ids, rows, { source: "issue.comment", conversationMode: true });
+
+    expect(payload?.comments?.find((entry) => entry.id === "latest")).toMatchObject({
+      bodyTruncated: false,
+    });
+    expect(payload?.comments?.find((entry) => entry.id === "latest")?.body === latest).toBe(true);
+    expect(payload?.comments?.find((entry) => entry.id === "older")).toMatchObject({ bodyTruncated: true });
+    const total = (payload?.comments ?? []).reduce((count, entry) => count + String(entry.body).length, 0);
+    expect(total).toBeLessThanOrEqual(12_000);
+    expect(renderPaperclipWakePrompt(payload)).toContain("Current request: use the final marker.");
   });
 
   it("truncates one long comment body without calling that comment a cut", async () => {
