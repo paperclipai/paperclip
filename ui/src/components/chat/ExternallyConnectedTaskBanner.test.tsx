@@ -251,6 +251,42 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
     client.clear();
   });
 
+  it("renders matching action buttons and a settings icon link instead of bare Connection text", async () => {
+    mockChatEndpointsApi.getIssueBinding.mockResolvedValue({
+      endpointId: "endpoint-1",
+      provider: "github",
+      botLabel: "Paperclip",
+      externalLabel: "paperclipai/paperclip",
+      externalUrl: "https://github.com/paperclipai/paperclip/pull/24464",
+      conversationId: "conversation-1",
+      publicationState: null,
+      assignedAgentLocked: true,
+    });
+    const client = await renderBanner();
+    const openLink = container.querySelector<HTMLAnchorElement>('a[href="https://github.com/paperclipai/paperclip/pull/24464"]');
+    const sendButton = findButton(container, "Send to channel");
+    const settingsLink = container.querySelector<HTMLAnchorElement>('a[aria-label="Connection settings"]');
+
+    expect(openLink).not.toBeNull();
+    expect(openLink?.getAttribute("data-slot")).toBe("button");
+    expect(openLink?.getAttribute("data-size")).toBe(sendButton.getAttribute("data-size"));
+    expect(openLink?.getAttribute("data-variant")).toBe(sendButton.getAttribute("data-variant"));
+
+    expect(settingsLink).not.toBeNull();
+    expect(settingsLink?.getAttribute("href")).toBe("/apps/chat/endpoint-1/conversations");
+    expect(settingsLink?.getAttribute("data-size")).toBe("icon-sm");
+    expect(settingsLink?.textContent?.trim()).toBe("");
+
+    // Keep DOM/keyboard focus order aligned with desktop visual order while
+    // pushing the action row below the title + settings row on mobile.
+    const focusables = [...container.querySelectorAll<HTMLElement>("a[href], button")];
+    expect(focusables).toEqual([openLink, sendButton, settingsLink]);
+    expect(settingsLink?.className).not.toMatch(/(^|[\s:])order-/);
+    expect(openLink?.parentElement?.className).toContain("order-1");
+    expect(openLink?.parentElement?.className).toContain("md:order-none");
+    client.clear();
+  });
+
   it("cancels an automatic resend and hides its draft after an account change", async () => {
     mockChatEndpointsApi.publishBoardMessage.mockRejectedValue(new ApiError("Bad gateway", 502, {}));
     const client = await renderBanner();

@@ -281,7 +281,10 @@ import {
   statusRequiresExecutionStageDecision,
 } from "../lib/issue-execution-policy";
 import { IssueScheduledRetryCard } from "../components/IssueScheduledRetryCard";
-import { ExternallyConnectedTaskBanner } from "../components/chat/ExternallyConnectedTaskBanner";
+import {
+  ExternallyConnectedTaskBanner,
+  type ExternalComposerDraft,
+} from "../components/chat/ExternallyConnectedTaskBanner";
 import {
   IssueProperties,
   type IssuePropertiesDocumentDeepLink,
@@ -4745,6 +4748,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   );
   const executionStageDecisionNoteRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingFocusDecisionOnSheetCloseRef = useRef(false);
+  const externalComposerDraftRef = useRef<ExternalComposerDraft | null>(null);
   const focusExecutionStageDecision = useCallback(() => {
     pendingFocusDecisionOnSheetCloseRef.current = true;
     setMobilePropsOpen(false);
@@ -8521,8 +8525,22 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     </>
   );
 
+  const externallyConnectedBanner = (
+    <ExternallyConnectedTaskBanner
+      className={cn(shellSectionClass, !(taskChatShellEnabled && isMobile) && "mt-3")}
+      key={issue.id}
+      assigneeAgentId={issue.assigneeAgentId}
+      attachments={attachments ?? []}
+      companyId={issue.companyId}
+      composerDraftRef={externalComposerDraftRef}
+      issueId={issue.id}
+      issueCacheRefs={issueCacheRefs}
+    />
+  );
+
   const taskChatThreadHeader = taskChatShellEnabled ? (
     <>
+      {isMobile ? externallyConnectedBanner : null}
       {ancestorsNav}
       {createdFromNote}
       {issueHeaderBlock}
@@ -8559,15 +8577,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           {taskChatShellEnabled ? null : ancestorsNav}
           {taskChatShellEnabled ? null : createdFromNote}
 
-          <ExternallyConnectedTaskBanner
-            className={cn(shellSectionClass, "mt-3")}
-            key={issue.id}
-            assigneeAgentId={issue.assigneeAgentId}
-            attachments={attachments ?? []}
-            companyId={issue.companyId}
-            issueId={issue.id}
-            issueCacheRefs={issueCacheRefs}
-          />
+          {taskChatShellEnabled && isMobile ? null : externallyConnectedBanner}
 
           {resolvedDetailTab === "chat" && (
             <WorkspaceExportRecovery key={`workspace-export:${issue.activeRecoveryAction?.id ?? issue.id}`}
