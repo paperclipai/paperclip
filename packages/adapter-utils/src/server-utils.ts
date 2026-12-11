@@ -166,6 +166,22 @@ export const runningProcesses: Map<string, RunningProcess> =
 export const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
 export const MAX_EXCERPT_BYTES = 32 * 1024;
 const TERMINAL_RESULT_SCAN_OVERLAP_CHARS = 64 * 1024;
+
+/**
+ * Where the next terminal-result scan of a growing output buffer starts. Adapters read the output as lines (JSONL), so the only
+ * text from earlier chunks that can still matter is the unfinished last line: start right after the last newline already scanned.
+ * An unfinished line longer than TERMINAL_RESULT_SCAN_OVERLAP_CHARS (or output with no newline at all) is looked back over by at most that
+ * many characters, as before. This replaces "always re-scan the last 64 KiB", which made every chunk cost up to 64 KiB of parsing per live run.
+ * Nothing new since the last scan (the same call is made again after the log write) is an empty window. A buffer shorter than the scanned
+ * length (the capture cap dropped its head) keeps the old window.
+ */
+export function terminalResultScanStart(buffer: string, scannedLength: number): number {
+  const lookBack = Math.max(0, scannedLength - TERMINAL_RESULT_SCAN_OVERLAP_CHARS);
+  if (scannedLength === buffer.length) return buffer.length;
+  if (scannedLength > buffer.length) return lookBack;
+  const lastNewline = buffer.lastIndexOf("\n", scannedLength - 1);
+  return lastNewline >= lookBack ? lastNewline + 1 : lookBack;
+}
 const DEFAULT_PAPERCLIP_INSTANCE_ID = "default";
 const PATH_SEGMENT_RE = /^[a-zA-Z0-9_-]+$/;
 const SENSITIVE_ENV_KEY =
@@ -5123,15 +5139,13 @@ export async function runChildProcess(
           const terminalCleanup = opts.terminalResultCleanup;
           if (!terminalCleanup || terminalCleanupStarted || timedOut) return;
           if (!terminalResultSeen) {
-            const stdoutStart = Math.max(
-              0,
-              terminalResultStdoutScanOffset -
-                TERMINAL_RESULT_SCAN_OVERLAP_CHARS,
+            const stdoutStart = terminalResultScanStart(
+              stdout,
+              terminalResultStdoutScanOffset,
             );
-            const stderrStart = Math.max(
-              0,
-              terminalResultStderrScanOffset -
-                TERMINAL_RESULT_SCAN_OVERLAP_CHARS,
+            const stderrStart = terminalResultScanStart(
+              stderr,
+              terminalResultStderrScanOffset,
             );
             const scanOutput = {
               stdout: stdout.slice(stdoutStart),

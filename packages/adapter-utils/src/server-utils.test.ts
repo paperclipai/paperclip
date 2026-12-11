@@ -27,6 +27,7 @@ import {
   PAPERCLIP_OPERATIONAL_SKILL_KEY,
   PAPERCLIP_FEEDBACK_SKILL_KEYS,
   refreshPaperclipWorkspaceEnvForExecution,
+  terminalResultScanStart,
   renderPaperclipWakePrompt,
   resolveLegacyPaperclipDesiredSkillNames,
   resolvePaperclipDesiredSkillNames,
@@ -4569,4 +4570,65 @@ describe("wake continuation comment ownership", () => {
     expect(prompt).toContain("An omitted action or result is still completed: do not repeat it.");
     expect(prompt).not.toContain("History is complete through the coverage cursor.");
   });
+});
+
+describe("terminal result scan window", () => {
+  it("starts at the unfinished last line, not 64 KiB back", () => {
+    const done = `${"x".repeat(200_000)}\n{"type":"assistant"}\n`;
+    const buffer = `${done}{"type":"res`;
+    expect(terminalResultScanStart(buffer, done.length)).toBe(done.length);
+    // the unfinished line is scanned again together with the next chunk
+    const withPartial = `${done}{"type":"res`;
+    expect(terminalResultScanStart(`${withPartial}ult"}\n`, withPartial.length)).toBe(done.length);
+  });
+
+  it("looks back at most 64 KiB over a line with no newline, and keeps the old window once the capture cap trimmed the head", () => {
+    const longLine = "y".repeat(300_000);
+    expect(terminalResultScanStart(`${longLine}z`, longLine.length)).toBe(longLine.length - 64 * 1024);
+    expect(terminalResultScanStart("short", 0)).toBe(0);
+    expect(terminalResultScanStart("a\nb", 5)).toBe(0);                       // buffer shorter than what was scanned: old window
+    expect(terminalResultScanStart("a\nb", 3)).toBe(3);                       // nothing new: empty window
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "still finds a result line split across chunks while scanning only the new chunk",
+    async () => {
+      const scanned: number[] = [];
+      const result = await runChildProcess(
+        randomUUID(),
+        process.execPath,
+        [
+          "-e",
+          [
+            "const w = (t) => new Promise((r) => process.stdout.write(t, r));",
+            "const wait = (ms) => new Promise((r) => setTimeout(r, ms));",
+            "(async () => {",
+            "  for (let i = 0; i < 40; i++) { await w(JSON.stringify({ type: 'assistant', n: i, pad: 'p'.repeat(8000) }) + '\\n'); await wait(5); }",
+            "  await w('{\"type\":\"res'); await wait(50); await w('ult\",\"result\":\"done\"}\\n');",
+            "  setInterval(() => {}, 1000);",
+            "})();",
+          ].join(" "),
+        ],
+        {
+          cwd: process.cwd(),
+          env: {},
+          timeoutSec: 0,
+          graceSec: 1,
+          onLog: async () => {},
+          terminalResultCleanup: {
+            graceMs: 50,
+            hasTerminalResult: ({ stdout }) => {
+              scanned.push(stdout.length);
+              return stdout.includes('"type":"result"');
+            },
+          },
+        },
+      );
+      expect(result.terminalResultCleanup).toMatchObject({ terminalResultSeen: true });
+      // 40 lines of ~8 KB are ~320 KB in total. Scanning the new chunk plus an unfinished line reads each byte about once;
+      // re-reading a 64 KiB overlap on every chunk read several times the output.
+      const total = 40 * 8_000;
+      expect(scanned.reduce((a, b) => a + b, 0)).toBeLessThan(total * 1.5);
+    },
+  );
 });
