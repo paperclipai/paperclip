@@ -1,3 +1,4 @@
+import { inputHistoryDirection, isAtInputHistoryEdge, type InputHistoryDirection } from "./markdown-input-history";
 import { FILE_DROP_TARGET_ATTRIBUTE } from "../lib/file-drop-target";
 import { AgentAvatar } from "./AgentAvatar";
 import {
@@ -39,6 +40,9 @@ import {
   defaultSvgIcons,
   type IconKey,
   type RealmPlugin,
+  activeEditor$,
+  insertMarkdown$,
+  rootEditor$,
 } from "@mdxeditor/editor";
 import {
   buildAgentMentionHref,
@@ -47,6 +51,7 @@ import {
   buildRoutineMentionHref,
   buildUserMentionHref,
 } from "@paperclipai/shared";
+import { $createParagraphNode, $getRoot, HISTORY_MERGE_TAG, HISTORY_PUSH_TAG, SKIP_DOM_SELECTION_TAG } from "lexical";
 import { Boxes, CalendarClock, Flag, Hash, User, X } from "lucide-react";
 import { applyMentionChipDecoration, clearMentionChipDecoration, parseMentionChipHref } from "../lib/mention-chips";
 import { MentionAwareLinkNode, mentionAwareLinkNodeReplacement } from "../lib/mention-aware-link-node";
@@ -107,6 +112,7 @@ interface MarkdownEditorProps {
   actionCommands?: SlashCommandOption[];
   /** Called on the configured submit shortcut. */
   onSubmit?: () => void;
+  onInputHistory?: (direction: InputHistoryDirection, atEdge: () => boolean) => boolean;
   /** Task composers use Enter; document editors retain Cmd/Ctrl+Enter by default. */
   submitKey?: "enter" | "mod-enter";
   /** Render the rich editor without allowing edits. */
@@ -116,6 +122,7 @@ interface MarkdownEditorProps {
 export interface MarkdownEditorRef {
   focus: () => void;
   insertMarkdown: (markdown: string) => void;
+  appendDraftMarkdown?: (markdown: string) => void;
   clear: () => void;
 }
 
@@ -776,6 +783,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   mentions,
   actionCommands = [],
   onSubmit,
+  onInputHistory,
   submitKey = "mod-enter",
   readOnly = false,
 }: MarkdownEditorProps, forwardedRef) {
@@ -799,6 +807,33 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   const containerRef = useRef<HTMLDivElement>(null);
   const ref = useRef<MDXEditorMethods>(null);
   const fallbackTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const appendRichMarkdown = useRef<((markdown: string, hasDraft: boolean) => void) | null>(null);
+  const draftInsertionPlugin = useMemo<RealmPlugin>(() => ({
+    init(realm) {
+      appendRichMarkdown.current = (markdown, hasDraft) => {
+        const editor = realm.getValue(rootEditor$);
+        if (!editor?.getRootElement()?.isConnected || editor.isComposing()) return;
+        realm.pub(activeEditor$, editor);
+        editor.update(() => { $getRoot().selectEnd(); }, {
+          discrete: true, tag: [HISTORY_MERGE_TAG, SKIP_DOM_SELECTION_TAG],
+        });
+        editor.update(() => {
+          const root = $getRoot();
+          if (hasDraft) {
+            const paragraph = $createParagraphNode();
+            root.append(paragraph);
+            paragraph.select();
+          } else {
+            root.selectEnd();
+          }
+          realm.pub(insertMarkdown$, markdown);
+          root.selectEnd();
+        }, { tag: HISTORY_PUSH_TAG });
+        editor.focus(undefined, { defaultSelection: "rootEnd" });
+      };
+    },
+  }), []);
+
   const valueRef = useRef(editorValue);
   valueRef.current = editorValue;
   const latestValueRef = useRef(editorValue);
@@ -914,13 +949,28 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       ref.current?.focus(undefined, { defaultSelection: "rootEnd" });
     },
     insertMarkdown,
+    appendDraftMarkdown: (markdown) => {
+      if (readOnly || !markdown.trim()) return;
+      if (!richEditorError) {
+        initialChildOnChangeRef.current = false;
+        appendRichMarkdown.current?.(prepareMarkdownForEditor(markdown), value.length > 0);
+        return;
+      }
+      const textarea = fallbackTextareaRef.current;
+      if (!textarea || textarea.readOnly) return;
+      const existing = textarea.value;
+      const separator = existing ? "\n".repeat(Math.max(0, 2 - (existing.match(/\n*$/)?.[0].length ?? 0))) : "";
+      textarea.focus({ preventScroll: true });
+      textarea.setSelectionRange(existing.length, existing.length);
+      textarea.ownerDocument.execCommand("insertText", false, separator + markdown);
+    },
     clear: () => {
       latestValueRef.current = "";
       echoIgnoreMarkdownRef.current = "";
       ref.current?.setMarkdown("");
       if (fallbackTextareaRef.current) fallbackTextareaRef.current.value = "";
     },
-  }), [insertMarkdown, richEditorError]);
+  }), [insertMarkdown, readOnly, richEditorError, value]);
 
   const autoSizeFallbackTextarea = useCallback((element: HTMLTextAreaElement | null) => {
     if (!element) return;
@@ -1038,6 +1088,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       linkPlugin({ validateUrl: isSafeMarkdownLinkUrl }),
       linkDialogPlugin(),
       mentionDeletionPlugin(),
+      draftInsertionPlugin,
       listEditingPlugin({ submitKeyRef }),
       pasteNormalizationPlugin(),
       thematicBreakPlugin(),
@@ -1050,7 +1101,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     ];
     all.push(imagePlugin({ imageUploadHandler: imageHandler, disableImageSettingsButton: true }));
     return all;
-  }, [hasImageUpload]);
+  }, [draftInsertionPlugin, hasImageUpload]);
 
   useEffect(() => {
     if (editorValue !== latestValueRef.current) {
@@ -1416,7 +1467,17 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             autoSizeFallbackTextarea(event.target);
           }}
           onBlur={() => onBlur?.()}
+          onCompositionStart={() => onInputHistory?.("compose", () => true)}
           onKeyDown={(event) => {
+            const direction = inputHistoryDirection(event);
+            const { selectionStart, selectionEnd } = event.currentTarget;
+            if (!readOnly && direction && selectionStart === selectionEnd &&
+              onInputHistory?.(direction, () =>
+                direction === "older" ? selectionStart === 0 : selectionEnd === value.length)) {
+              event.preventDefault();
+              event.stopPropagation();
+              return;
+            }
             if (onSubmit && isSubmitShortcut(event)) {
               event.preventDefault();
               event.stopPropagation();
@@ -1483,6 +1544,10 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
           // must not be mistaken for its programmatic empty mount reset.
           initialChildOnChangeRef.current = false;
         }
+      }}
+      onCompositionStartCapture={(event) => {
+        if (event.target instanceof HTMLElement && event.target.closest('[contenteditable="true"]'))
+          onInputHistory?.("compose", () => true);
       }}
       onKeyDownCapture={(e) => {
         if (readOnly || e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -1556,6 +1621,19 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
               selectMention(filteredMentions[mentionIndex]);
               return;
             }
+          }
+        }
+
+        if (onInputHistory && !mentionActive && e.target instanceof HTMLElement) {
+          const direction = inputHistoryDirection(e);
+          const editor = e.target.closest<HTMLElement>('[contenteditable="true"]');
+          const selection = editor?.ownerDocument.getSelection();
+          if (direction && editor && selection?.isCollapsed && selection.rangeCount &&
+            editor.contains(selection.anchorNode) &&
+            onInputHistory(direction, () => isAtInputHistoryEdge(editor, selection, direction))) {
+            e.preventDefault();
+            e.stopPropagation();
+            return;
           }
         }
 

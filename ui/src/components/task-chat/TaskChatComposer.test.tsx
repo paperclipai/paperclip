@@ -14,7 +14,7 @@ import { parseSwarmCommand, planSubmission, swarmRunSettingsRefusal } from "./co
 import { ComposerAddMenu } from "./ComposerAddMenu";
 import { QuestionForm } from "./QuestionForm";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { Agent, HeartbeatRun, IssueAssigneeAdapterOverrides, IssueWorkMode } from "@paperclipai/shared";
+import type { ActivityEvent, Agent, HeartbeatRun, IssueAssigneeAdapterOverrides, IssueComment, IssueWorkMode } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
@@ -34,6 +34,9 @@ import { useAccountBoundMutation } from "../../hooks/useAccountBoundMutation";
 import { waitForStoppedRuns } from "../../lib/wait-for-stopped-runs";
 import { getLastComposerEffort } from "../../lib/recent-composer-effort";
 import type { ComposerRunSettings } from "./composer-run-settings";
+import { issuesApi } from "@/api/issues";
+import { activityApi } from "@/api/activity";
+import { recallableInput, sentTaskCommentIds, useTaskChatInputHistory } from "./useTaskChatInputHistory";
 
 // The session lookup never answers on its own; tests set the account directly.
 vi.mock("../../api/auth", async (importOriginal) => {
@@ -189,6 +192,7 @@ vi.mock("../../context/EditorAutocompleteContext", () => ({
 let container: HTMLDivElement;
 let root: Root | null = null;
 let originalRangeRect: typeof Range.prototype.getBoundingClientRect;
+let originalRangeRects: typeof Range.prototype.getClientRects;
 
 beforeEach(() => {
   localStorage.clear();
@@ -198,6 +202,8 @@ beforeEach(() => {
   mdxEditorMockState.imagePluginOptions = null;
   // jsdom ranges have zero-size rects; the mention menu measures the caret.
   originalRangeRect = Range.prototype.getBoundingClientRect;
+  originalRangeRects = Range.prototype.getClientRects;
+  Range.prototype.getClientRects = () => Object.assign([], { item: () => null });
   Range.prototype.getBoundingClientRect = () => ({
     x: 32,
     y: 24,
@@ -216,6 +222,7 @@ afterEach(() => {
   root = null;
   container.remove();
   Range.prototype.getBoundingClientRect = originalRangeRect;
+  Range.prototype.getClientRects = originalRangeRects;
   window.getSelection()?.removeAllRanges();
 });
 
@@ -4349,5 +4356,293 @@ describe("composer Stop", () => {
     await flushAsync();
     expect(stopButton()?.title).toBe("Stop response");
     expect(sendButton().disabled).toBe(failed);
+  });
+});
+
+describe("task input history", () => {
+  const scope = { companyId: "company", issueId: "task", userId: "board-user" };
+
+  function comment(id: string, overrides: Partial<IssueComment> = {}): IssueComment {
+    return {
+      ...scope, id, body: id, origin: "comment", clientRequestId: `request-${id}`,
+      authorType: "user", authorUserId: scope.userId, authorAgentId: null,
+      presentation: null, metadata: null, createdAt: new Date(0), updatedAt: new Date(0),
+      ...overrides,
+    };
+  }
+
+  it("sends a recalled comment with the primary button while a run can be stopped", async () => {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.auth.session, { user: { id: scope.userId } });
+    const onAdd = vi.fn(async () => {});
+    const onStop = vi.fn(async () => {});
+    const recalled = "Continue with the earlier request.";
+    render(
+      <QueryClientProvider client={client}>
+        <TaskChatComposer workMode="standard" onAdd={onAdd} onStop={onStop}
+          inputHistorySource={{ scope, queuedIds: new Set(), comments: [comment("sent", { body: recalled })], activity: [] }} />
+      </QueryClientProvider>,
+    );
+    const stop = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    const move = (key: string) => {
+      const editor = editable();
+      window.getSelection()!.collapse(editor, key === "ArrowDown" ? editor.childNodes.length : 0);
+      pressKey(key);
+    };
+
+    expect(stop()?.disabled).toBe(false);
+    for (const key of ["Escape", "ArrowDown"]) {
+      move("ArrowUp");
+      expect(editable().textContent).toBe(recalled);
+      move(key);
+      expect(editable().textContent).toBe("");
+      expect(stop()?.disabled).toBe(false);
+    }
+
+    move("ArrowUp");
+    expect(editable().textContent).toBe(recalled);
+    flushSync(() => sendButton().click());
+    await flushAsync();
+    expect(onStop).not.toHaveBeenCalled();
+    expect(onAdd).toHaveBeenCalledExactlyOnceWith(recalled, undefined, undefined, undefined, expect.any(String));
+    expect(stop()?.disabled).toBe(false);
+  });
+
+  it("uses only attributed task input and removes original file attachments", () => {
+    const body = "Keep this text.\n\n[report](/api/attachments/file/content)\n![photo](/api/attachments/image/content)";
+    expect(recallableInput(comment("sent", { body }), scope)).toEqual({ id: "sent", body: "Keep this text." });
+    for (const override of [
+      { companyId: "other-company" },
+      { issueId: "other-task" },
+      { authorUserId: "different-user" },
+      { authorType: "agent" },
+      { authorType: "system" },
+      { createdByRunId: "run" },
+      { derivedAuthorAgentId: "agent" },
+      { onBehalfOfUserId: scope.userId },
+      { metadata: { version: 1, sourceChannel: "slack", sections: [] } },
+      { origin: "fast_response" },
+      { clientRequestId: null },
+      { deletedAt: new Date(0) },
+      { presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false } },
+    ] satisfies Partial<IssueComment>[]) {
+      expect(recallableInput(comment("ignored", override), scope)).toBeNull();
+    }
+  });
+
+  it("uses an original board activity receipt for a comment without a request ID", () => {
+    const old = comment("historic", { clientRequestId: null });
+    const activity: ActivityEvent = {
+      id: "activity", companyId: scope.companyId, entityId: scope.issueId, entityType: "issue",
+      action: "issue.comment_added", actorType: "user", actorId: scope.userId,
+      agentId: null, runId: null, createdAt: new Date(0), details: { commentId: old.id },
+    };
+    expect(recallableInput(old, scope, sentTaskCommentIds([activity], scope).has(old.id))?.id).toBe(old.id);
+    for (const override of [
+      { actorId: "different-user" },
+      { companyId: "other-company" },
+      { entityId: "other-task" },
+      { runId: "run" },
+      { actorType: "plugin", action: "issue.comment.created" },
+    ] satisfies Partial<ActivityEvent>[]) {
+      expect(recallableInput(old, scope, sentTaskCommentIds([{ ...activity, ...override }], scope).has(old.id))).toBeNull();
+    }
+  });
+
+  it("keeps cached comments behind the live queue until delivery and honors deletion", async () => {
+    const queued = comment("second", { createdAt: new Date(2) });
+    const sent = comment("first", { createdAt: new Date(1) });
+    const list = vi.spyOn(issuesApi, "listComments").mockResolvedValue([queued, sent]);
+    let history!: ReturnType<typeof useTaskChatInputHistory>;
+    function Probe({ queue, live }: { queue: ReadonlySet<string>; live: IssueComment[] }) {
+      history = useTaskChatInputHistory(scope, true, queue, live, null);
+      return null;
+    }
+    const move = (direction: "older" | "newer" | "cancel") => flushSync(() => history.move(direction, () => true));
+    try {
+      render(<Probe queue={new Set([queued.id])} live={[]} />);
+      move("older");
+      await vi.waitFor(() => expect(history.active?.id).toBe(sent.id));
+      move("cancel");
+      render(<Probe queue={new Set()} live={[]} />);
+      move("older");
+      expect(history.active?.id).toBe(queued.id);
+      move("cancel");
+      render(<Probe queue={new Set()} live={[{ ...queued, deletedAt: new Date(3) }]} />);
+      move("older");
+      expect(history.active?.id).toBe(sent.id);
+      expect(list).toHaveBeenCalledTimes(1);
+    } finally {
+      list.mockRestore();
+    }
+  });
+
+  function recall(props: Partial<ComponentProps<typeof TaskChatComposer>>, recalled: string) {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.auth.session, { user: { id: scope.userId } });
+    render(
+      <QueryClientProvider client={client}>
+        <TaskChatComposer workMode="standard" onAdd={vi.fn()} {...props}
+          inputHistorySource={{ scope, queuedIds: new Set(), comments: [comment("sent", { body: recalled })], activity: [] }} />
+      </QueryClientProvider>,
+    );
+    window.getSelection()!.collapse(editable(), 0);
+    pressKey("ArrowUp");
+    expect(editable().textContent).toBe(recalled);
+  }
+
+  it.each(["paste", "pick", "drop"] as const)("keeps recalled text as the draft when a file is added (%s)", async (how) => {
+    const recalled = "Attach the report to this.";
+    const onAdd = vi.fn<NonNullable<ComponentProps<typeof TaskChatComposer>["onAdd"]>>(async () => {});
+    const onAttachImage = vi.fn(async () => ({ id: "attachment", contentPath: "/notes.txt", originalFilename: "notes.txt" }) as never);
+    recall({ onAdd, onAttachImage }, recalled);
+    const file = new File(["notes"], "notes.txt", { type: "text/plain" });
+    if (how === "paste") pasteFiles([file]);
+    else if (how === "pick") {
+      const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+      Object.defineProperty(input, "files", { value: [file], configurable: true });
+      flushSync(() => input.dispatchEvent(new Event("change", { bubbles: true })));
+    } else {
+      const drop = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(drop, "dataTransfer", { value: { files: [file], types: ["Files"] } });
+      flushSync(() => editable().dispatchEvent(drop));
+    }
+    await flushAsync();
+    expect(onAttachImage).toHaveBeenCalledTimes(1);
+    expect(editable().textContent).toBe(recalled);
+    pressKey("Escape");
+    expect(editable().textContent).toBe(recalled);
+    flushSync(() => sendButton().click());
+    await flushAsync();
+    expect(onAdd.mock.calls[0]?.[0]).toBe(`${recalled}\n\n[notes.txt](/notes.txt)`);
+  });
+
+  it("keeps a recalled command as the draft when the agent cannot run it", async () => {
+    const recalled = "/goal Ship the feature";
+    const onAdd = vi.fn(async () => {});
+    recall({
+      onAdd,
+      runnerGoalCapability: {
+        availability: "unsupported", verified: true, actions: [], autonomousUpdates: false,
+        persistentAcrossResume: false, maxObjectiveChars: 4_000, tokenBudgetControl: false,
+        usageReporting: false, reason: "Unsupported by OpenCode.",
+      },
+      onRunnerGoalCommand: vi.fn(),
+    }, recalled);
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Unsupported by OpenCode");
+    expect(onAdd).not.toHaveBeenCalled();
+    expect(editable().textContent).toBe(recalled);
+    pressKey("Escape");
+    expect(editable().textContent).toBe(recalled);
+  });
+
+  it("keeps recalled text when Goal prepares the command", async () => {
+    const recalled = "Ship the feature";
+    recall({
+      onWorkModeChange: vi.fn(),
+      runnerGoalCapability: {
+        availability: "available", verified: true, actions: ["set", "pause", "resume", "clear"],
+        autonomousUpdates: true, persistentAcrossResume: true, maxObjectiveChars: 4_000,
+        tokenBudgetControl: true, usageReporting: true,
+      },
+      onRunnerGoalCommand: vi.fn(),
+    }, recalled);
+    openComposerAddMenu();
+    const goal = document.querySelector<HTMLElement>('[data-testid="composer-add-goal"]');
+    expect(goal).not.toBeNull();
+    flushSync(() => goal!.click());
+    await flushAsync();
+    expect(editable().textContent).toBe(`/goal ${recalled}`);
+  });
+
+  it("bounds history work for hundreds of comments and activity records", async () => {
+    const total = 600;
+    const pageSize = 50;
+    const live = 200;
+    const work = { stamps: 0, events: 0 };
+    const limits = { stamps: Infinity, events: Infinity };
+    const spend = (kind: "stamps" | "events") => {
+      if (++work[kind] > limits[kind]) throw new Error(`history ${kind} exceeded ${limits[kind]}`);
+    };
+    const measure = (stamps: number, events: number) => {
+      Object.assign(work, { stamps: 0, events: 0 });
+      Object.assign(limits, { stamps, events });
+    };
+    const rows = Array.from({ length: total }, (_, index) => {
+      const legacy = index % 3 === 0;
+      const agent = index % 5 === 0;
+      const row = comment(`comment-${String(index).padStart(4, "0")}`, {
+        body: `Message ${index}`,
+        createdAt: new Date(Date.UTC(2026, 0, 1) - index * 60_000),
+        clientRequestId: legacy ? null : `request-${index}`,
+        ...(agent ? { authorType: "agent" as const, authorUserId: null, authorAgentId: "agent" } : {}),
+      });
+      return new Proxy(row, {
+        get(target, property, receiver) {
+          if (property === "createdAt") spend("stamps");
+          return Reflect.get(target, property, receiver);
+        },
+      });
+    });
+    const receipts = rows.filter((_, index) => index % 3 === 0).map((row, index) => ({
+      id: `receipt-${index}`, companyId: scope.companyId, entityType: "issue", entityId: scope.issueId,
+      action: "issue.comment_added", actorType: "user", actorId: scope.userId, agentId: null, runId: null,
+      createdAt: new Date(0), details: { commentId: row.id },
+    }) as ActivityEvent);
+    const noise = Array.from({ length: 400 }, (_, index) => ({
+      ...receipts[0]!, id: `noise-${index}`, action: "issue.updated", details: { commentId: `other-${index}` },
+    }) as ActivityEvent);
+    const activity = [...receipts, ...noise].map(event => new Proxy(event, {
+      get(target, property, receiver) {
+        spend("events");
+        return Reflect.get(target, property, receiver);
+      },
+    }));
+    const older = rows.slice(live);
+    const list = vi.spyOn(issuesApi, "listComments").mockImplementation(async (_issueId, options) => {
+      const start = options?.after ? older.findIndex(row => row.id === options.after) + 1 : 0;
+      return older.slice(start, start + pageSize);
+    });
+    const facts = vi.spyOn(activityApi, "inputFactsForIssue").mockImplementation(async (_issueId, ids) =>
+      receipts.filter(event => ids.includes(event.details!.commentId as string)));
+    let history!: ReturnType<typeof useTaskChatInputHistory>;
+    function Probe({ comments, events }: { comments: IssueComment[]; events: ActivityEvent[] }) {
+      history = useTaskChatInputHistory(scope, true, queued, comments, null, events, true);
+      return null;
+    }
+    const queued = new Set<string>();
+    const recent = rows.slice(0, live);
+    const expected = rows.filter((_, index) => index % 5 !== 0).length;
+    try {
+      render(<Probe comments={recent} events={activity} />);
+      for (let page = 0; history.list.length < expected; page++) {
+        expect(page).toBeLessThan(total / pageSize);
+        const before = history.list.length;
+        flushSync(() => history.loadListPage());
+        await vi.waitFor(() => expect(history.list.length).toBeGreaterThan(before));
+      }
+      expect(history.list).toHaveLength(expected);
+      expect(history.list[0]?.id).toBe(rows[1]!.id);
+      expect(history.list.at(-1)?.id).toBe(rows[total - 1]!.id);
+      expect(list.mock.calls.length).toBeGreaterThanOrEqual(older.length / pageSize);
+
+      measure(0, 0);
+      for (let pass = 0; pass < 5; pass++) render(<Probe comments={recent} events={activity} />);
+      expect(work).toEqual({ stamps: 0, events: 0 });
+      expect(history.list).toHaveLength(expected);
+
+      for (const next of [{ comments: [...recent], events: activity }, { comments: recent, events: [...activity] }]) {
+        measure(total + 2, 12 * activity.length);
+        render(<Probe {...next} />);
+        expect(work.stamps).toBeGreaterThanOrEqual(total);
+        expect(work.events).toBeGreaterThanOrEqual(activity.length);
+        expect(history.list).toHaveLength(expected);
+      }
+    } finally {
+      list.mockRestore();
+      facts.mockRestore();
+    }
   });
 });

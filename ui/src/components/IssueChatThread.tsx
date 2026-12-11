@@ -10,6 +10,8 @@ import { TaskChatRunnerTurn } from "./task-chat/TaskChatRunnerTurn";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
 import type { ComposerRunSettings } from "./task-chat/composer-run-settings";
 import { ComposerRunSettingsPicker } from "./task-chat/ComposerRunSettingsPicker";
+import { ComposerTouchHistoryMenu, useTouchHistoryPanel } from "./task-chat/ComposerTouchHistoryMenu";
+import { useTaskChatInputHistory, type TaskChatHistorySource } from "./task-chat/useTaskChatInputHistory";
 import { ComposerStopButton } from "./task-chat/ComposerStopButton";
 import { ComposerAddMenu, ComposerModeChip } from "./task-chat/ComposerAddMenu";
 import { TaskChatPausedTakeover, type TaskComposerPause } from "./task-chat/TaskChatPausedTakeover";
@@ -539,6 +541,7 @@ export interface IssueChatComposerHandle {
 }
 
 interface IssueChatComposerProps {
+  classicInputHistory?: TaskChatHistorySource;
   onSend: IssueChatThreadProps["onAdd"];
   confirmedSubmissionIds: ReadonlySet<string>;
   onStop?: () => Promise<void>;
@@ -568,6 +571,7 @@ interface IssueChatComposerProps {
 }
 
 interface IssueChatThreadProps {
+  classicInputHistory?: TaskChatHistorySource;
   executionBlocked?: boolean;
   interruption?: import("@paperclipai/shared").TaskInterruptionPresentation | null;
   retryPreparing?: boolean;
@@ -4674,12 +4678,25 @@ function areIssueChatMessageRowPropsEqual(
   return true;
 }
 
+function ClassicTouchHistory({ source, historyKey, editorRef }: {
+  source: TaskChatHistorySource;
+  historyKey: string;
+  editorRef: React.RefObject<MarkdownEditorRef | null>;
+}) {
+  const panel = useTouchHistoryPanel(historyKey);
+  const inputHistory = useTaskChatInputHistory(source.scope, false, source.queuedIds,
+    source.comments, source.liveBoundary, source.activity, panel.listEnabled);
+  return <ComposerTouchHistoryMenu historyKey={historyKey} panel={panel}
+    inputHistory={inputHistory} editorRef={editorRef} />;
+}
+
 const IssueChatComposer = forwardRef<
   IssueChatComposerHandle,
   IssueChatComposerProps
 >(function IssueChatComposer(
   {
     onSend,
+    classicInputHistory,
     confirmedSubmissionIds,
     onStop,
     stopPending,
@@ -4745,6 +4762,9 @@ const IssueChatComposer = forwardRef<
   // Only the account that made a request may replay it.
   const draftOwner = useDraftOwner();
   const isCurrentAccount = useCurrentAccountGuard();
+  const historyKey = classicInputHistory && draftOwner === classicInputHistory.scope.userId &&
+    !submitting && !uncertainSubmission && !composerPause
+    ? JSON.stringify([classicInputHistory.scope, draftKey]) : null;
   const pendingDraftRef = useRef<{
     draftKey: string;
     attemptId: string;
@@ -5688,6 +5708,8 @@ const IssueChatComposer = forwardRef<
             attachDisabled={attaching}
             disabled={!!uncertainSubmission}
             triggerTestId="issue-chat-composer-add" menuTestId="issue-chat-composer-add-menu" />
+          {historyKey && classicInputHistory ? <ClassicTouchHistory key={historyKey} historyKey={historyKey}
+            source={classicInputHistory} editorRef={editorRef} /> : null}
           <ComposerModeChip mode={pendingWorkMode}
             onRemove={canToggleWorkMode ? () => setPendingWorkMode("standard") : undefined}
             disabled={!!uncertainSubmission}
@@ -5838,6 +5860,7 @@ const IssueChatComposer = forwardRef<
 });
 
 export function IssueChatThread({
+  classicInputHistory,
   comments,
   interactions = [],
   feedbackVotes = [],
@@ -6883,6 +6906,7 @@ export function IssueChatThread({
               <IssueChatComposer
                 ref={composerRef}
                 onSend={sendComposerComment}
+                classicInputHistory={classicInputHistory}
                 onImageUpload={imageUploadHandler}
                 onAttachImage={onAttachImage}
                 draftKey={draftKey}
