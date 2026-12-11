@@ -314,7 +314,7 @@ test.describe("native chat adapter UI catalog and management", () => {
         page.getByRole("heading", { name: "Maya", exact: true }),
       ).toBeVisible();
       await expect(
-        page.getByText(provider.accountLabel, { exact: true }),
+        page.getByText(provider.accountLabel, { exact: true }).first(),
       ).toBeVisible();
       await expect(
         page.getByRole("button", { name: "Continue setup" }),

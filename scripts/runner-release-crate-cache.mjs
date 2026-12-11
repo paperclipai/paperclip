@@ -65,6 +65,7 @@ export const HASHED_INPUTS = [
   `${RUNNER_PACKAGE}/runner/Cargo.lock`,
   `${RUNNER_PACKAGE}/runner/crates/**`,
   `${RUNNER_PACKAGE}/protocol/**`,
+  `${RUNNER_PACKAGE}/generated/capability/semantic-tool-contracts.json`,
   `${RUNNER_PACKAGE}/test-fixtures/**`,
   `${RUNNER_PACKAGE}/test/fixtures/**`,
   "tests/runner-e2e/fixtures/**",
