@@ -1471,9 +1471,14 @@ export function bridgedAcpxPermissionParams(
   return acpxPermissionRequestParams(request, threadId, turnId);
 }
 
+export function isOpenCodePermissionOrigin(origin: Record<string, unknown>): boolean {
+  return origin.adapter === "opencode-server" && origin.provider === "opencode";
+}
+
 function acpxPermissionRequestParams(request: Record<string, unknown>, threadId: string, turnId: string): Record<string, unknown> | null {
   if (request.type !== "permission" || request.requestKind !== "permission_approval"
-    || !["session/request_permission", "mcpServer/elicitation/request"].includes(String(record(request.origin).method))) return null;
+    || !(isOpenCodePermissionOrigin(record(request.origin))
+      || ["session/request_permission", "mcpServer/elicitation/request"].includes(String(record(request.origin).method)))) return null;
   if (record(request.origin).method === "mcpServer/elicitation/request") {
     const details = record(request.details);
     return { threadId, turnId, message: request.prompt, choices: request.choices,
@@ -8747,8 +8752,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             : "";
         const origin = record(normalizedRequest.origin);
         const method = typeof origin.method === "string" ? origin.method : "";
-        const permission = normalizedRequest.type === "permission" && normalizedRequest.requestKind === "permission_approval"
-          && ["session/request_permission", "mcpServer/elicitation/request"].includes(method);
+        const openCodePermission = normalizedRequest.type === "permission" && normalizedRequest.requestKind === "permission_approval"
+          && isOpenCodePermissionOrigin(origin);
+        const permission = openCodePermission || (normalizedRequest.type === "permission" && normalizedRequest.requestKind === "permission_approval"
+          && ["session/request_permission", "mcpServer/elicitation/request"].includes(method));
         const params = permission ? bridgedAcpxPermissionParams(
           event,
           this.#threadId,
@@ -8778,7 +8785,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#bridgedRuntimeInputs.set(requestId, binding);
           const request: CodexRpcServerRequest = {
             id: requestId,
-            method,
+            method: openCodePermission ? "session/request_permission" : method,
             params,
             paperclipTrace: {
               sourceEventId: event.sourceEventId,
