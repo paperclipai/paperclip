@@ -20,9 +20,7 @@ this contract before they enter master. It runs the candidate runtime, routing,
 task-planning, and merge-queue contract suites on GitHub-hosted runners with
 read-only tokens before merge.
 
-Once `pr-trusted.yml` and `ci-routing.yml` include `merge_group` support on
-`master` (two-step rollout so a queued PR never calls an older PR-only
-`pr-trusted.yml@master`), `merge-queue-checks.yml` delegates its `ci` job to
+`merge-queue-checks.yml` delegates its `ci` job to
 `paperclipai/paperclip/.github/workflows/pr-trusted.yml@master`, reporting the
 required `ci / verify` and `ci / e2e` checks while preventing queued changes
 from weakening the gate that judges them. Because `pr-trusted.yml@refs/heads/master`
@@ -34,17 +32,25 @@ action, live `refs/heads/gh-readonly-queue/master/pr-*` ref and SHA, ancestry
 from `master` (including speculative predecessors), and live workflow-run identity
 before granting AWS placement, falling back to `ubuntu-latest` if any check fails.
 
-For `merge_group` runs, `ci-routing.yml` resolves current `master` and fetches
-the exact `master` and `head_sha` trees into a bare repository, computing the
-complete cumulative multi-PR tree diff (`queueDiff`) with no 300-file API cap
-even when speculative or batched entries stack on an unmerged predecessor. It
-selects affected build, test, and E2E suites with `ci-plan.mjs`, restores
-`master`'s incremental TypeScript, materialized dependency, prebuilt UI, and
-Runner release-crate caches read-only, and checks cross-PR migration ordering in
-`policy`. `scripts/ci/merge-queue-health.mjs` likewise accepts speculative
-candidates stacked on unmerged predecessors (`master -> base_sha -> head_sha`)
-as well as candidates whose predecessors already merged, while rejecting any
-diverged `master`. `pr-trusted.yml` isolates
+For `merge_group` runs, `ci-routing.yml` walks first-parent `master` history
+through `scripts/ci/merge-queue-health.mjs` to locate the latest commit with a
+passing `Cloud source verified v1` receipt (without blocking 15 minutes on an
+in-progress or deferred `Cloud readiness` run), fetches that verified `master`
+anchor and `head_sha` into a bare repository, and computes the complete
+cumulative multi-PR tree diff (`queueDiff`) covering every unverified commit on
+`master` plus the queued batch with no 300-file API cap. If no recent `master`
+ancestor has a completed receipt yet, `ci-routing.yml` falls back to an empty
+task plan so 100% of suites run; if any `master` commit after the latest
+verified ancestor failed `Cloud readiness`, `policy` in `pr-trusted.yml`
+executes protected `origin/master` admission code (`--verify-master-anchor`)
+and fails closed immediately so queue runs never skip a failing suite on
+`master`. It selects affected build, test, and E2E suites with `ci-plan.mjs`,
+restores `master`'s incremental TypeScript, materialized dependency, prebuilt UI,
+and Runner release-crate caches read-only, and checks cross-PR migration
+ordering against `origin/master` in `policy`. `scripts/ci/merge-queue-health.mjs`
+likewise accepts speculative candidates stacked on unmerged predecessors
+(`master -> base_sha -> head_sha`) as well as candidates whose predecessors
+already merged, while rejecting any diverged `master`. `pr-trusted.yml` isolates
 `merge_group` concurrency per queue ref so parallel speculative groups do not
 cancel each other. `Merge queue checks` shares `PR`'s single default Vitest
 contention retry (surfaced by `scripts/ci/retry-reporter.mjs`), while post-merge

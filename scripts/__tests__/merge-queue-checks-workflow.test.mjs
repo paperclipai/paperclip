@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -10,28 +9,35 @@ import { workflowJobBlocks } from "../application-node-policy.mjs";
 const directory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", ".github", "workflows");
 const load = name => readFileSync(path.join(directory, name), "utf8");
 const workflow = load("merge-queue-checks.yml");
-const jobs = Object.fromEntries(workflowJobBlocks(workflow));
-const needs = job => [...job.matchAll(/^      - ([\w_]+)$/gm)].map(match => match[1]);
 
-test("stage-1 queue checks remain self-contained until pr-trusted merge_group support is on master", () => {
-  for (const trigger of ["merge_group", "workflow_call", "workflow_dispatch"]) assert.ok(workflow.includes(`  ${trigger}: null`));
-  const permissions = "permissions:\n  contents: read\n  actions: read\n";
-  assert.ok(workflow.includes(permissions));
-  assert.doesNotMatch(workflow, /^ +permissions:|secrets:|environment:|id-token:/m);
-  assert.deepEqual(needs(jobs.source), ["policy"]);
-  assert.doesNotMatch(jobs.policy, /pnpm\/action-setup|setup-ci-dependencies|pnpm install/);
-  assert.match(jobs.policy, /if: github.event_name == 'merge_group'[\s\S]*merge-queue-health.mjs --candidate-only/);
-  for (const [name, suite] of [["verify", "source"], ["e2e", "e2e_shards"]]) {
-    const job = jobs[name];
-    assert.ok(job.includes(`    name: ci / ${name}\n`));
-    assert.ok(job.includes("    if: ${{ always() }}\n"));
-    assert.deepEqual(needs(job), [suite, "master_health"]);
-    const code = job.split("<<'NODE'\n")[1].split("\n          NODE")[0].replace(/^          /gm, "");
-    const run = (event, result, master) => spawnSync(process.execPath, ["--input-type=module", "-e", code], {
-      env: { ...process.env, GITHUB_EVENT_NAME: event, SUITE_RESULT: result, MASTER_RESULT: master }, encoding: "utf8",
-    }).status;
-    assert.equal(run("merge_group", "success", "success"), 0);
-    assert.notEqual(run("merge_group", "failure", "success"), 0);
+function assertValidQueueCallerWorkflow(source) {
+  assert.match(source, /^on:\n  merge_group: null\n$/m);
+  assert.ok(source.includes("permissions:\n  actions: read\n  contents: read\n  pull-requests: read\n"));
+  assert.doesNotMatch(source, /^ +permissions:|secrets:|environment:|id-token:|workflow_dispatch:|workflow_call:/m);
+  const parsedJobs = Object.fromEntries(workflowJobBlocks(source));
+  assert.deepEqual(Object.keys(parsedJobs), ["ci"]);
+  const activeJobLines = parsedJobs.ci
+    .split("\n")
+    .filter(line => line.trim() !== "" && !/^\s*#/.test(line));
+  assert.deepEqual(activeJobLines, [
+    "    uses: paperclipai/paperclip/.github/workflows/pr-trusted.yml@master",
+  ]);
+}
+
+test("merge-queue-checks delegates ci to protected pr-trusted.yml@master without job overrides", () => {
+  assertValidQueueCallerWorkflow(workflow);
+  for (const override of [
+    "    if: false\n",
+    "    continue-on-error: true\n",
+    "    with:\n      profile: true\n",
+    "    secrets: inherit\n",
+    "    permissions:\n      contents: write\n",
+  ]) {
+    assert.throws(
+      () => assertValidQueueCallerWorkflow(`${workflow}${override}`),
+      /AssertionError/,
+      `must reject job override: ${override.trim()}`,
+    );
   }
 });
 
@@ -57,7 +63,7 @@ test("pr-trusted isolates parallel speculative merge groups and guards PR/queue 
 
   const trustedJobs = Object.fromEntries(workflowJobBlocks(trusted));
   assert.match(trustedJobs.policy, /name: Block untrusted lockfile edits\n        id: lockfile_writer\n        if: github\.event_name == 'pull_request'/);
-  assert.match(trustedJobs.policy, /if: github\.event_name == 'merge_group'[\s\S]*merge-queue-health\.mjs --candidate-only/);
+  assert.match(trustedJobs.policy, /if: github\.event_name == 'merge_group'[\s\S]*git archive origin\/master scripts \.github\/scripts[\s\S]*merge-queue-health\.mjs" --verify-master-anchor/);
   assert.match(trustedJobs.policy, /name: Validate migration ordering against target branch\n        if: github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group'/);
   assert.match(trustedJobs.policy, /name: Verify release package bootstrap for changed manifests\n        if: github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group'/);
   assert.match(trustedJobs.typecheck_release_registry, /typecheck-incremental-v1-.*github\.event\.merge_group\.base_sha/);
