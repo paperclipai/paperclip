@@ -65,6 +65,7 @@ const API_ROUTE_RULES: ReadonlyArray<{ readonly pattern: string; readonly route:
   { pattern: "/companies/import", route: "/companies/import" },
   { pattern: "/companies/import/preview", route: "/companies/import/preview" },
   { pattern: "/companies/:id", route: "/companies/:id" },
+  { pattern: "/companies/by-prefix/:prefix/inbox/mine", route: "/companies/by-prefix/:prefix/inbox/mine" },
   { pattern: "/companies/:id/inbox/mine", route: "/companies/:id/inbox/mine" },
   { pattern: "/companies/:id/inbox-dismissals", route: "/companies/:id/inbox-dismissals" },
   { pattern: "/companies/:id/inbox-dismissals/:id", route: "/companies/:id/inbox-dismissals/:id" },

@@ -397,10 +397,11 @@ async function createCompany(db: ReturnType<typeof createDb>) {
 function createRouteApp(
   db: ReturnType<typeof createDb>,
   deployment?: {
-    deploymentMode: "authenticated" | "local_trusted";
-    deploymentExposure: "public" | "private";
+    deploymentMode?: "authenticated" | "local_trusted";
+    deploymentExposure?: "public" | "private";
     remoteHttpEndpointLookup?: NonNullable<Parameters<typeof toolAccessService>[1]>["remoteHttpEndpointLookup"];
     remoteHttpRequest?: NonNullable<Parameters<typeof toolAccessService>[1]>["remoteHttpRequest"];
+    paperclipCloudConnector?: NonNullable<Parameters<typeof toolAccessRoutes>[1]>["paperclipCloudConnector"];
   },
   requestLogger?: express.RequestHandler,
 ) {
@@ -4065,6 +4066,351 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
         expect.objectContaining({ targetType: "agent", targetId: agent!.id }),
       ]);
       expect(finished.policies.length).toBeGreaterThanOrEqual(1);
+    });
+  });
+
+  describe("Paperclip Cloud MCP OAuth callback relay", () => {
+    const RELAY_CALLBACK_URL = "https://my.paperclip.example/v1/connector/oauth/mcp/callback";
+    const RELAY_METADATA_URL = "https://my.paperclip.example/v1/connector/oauth/mcp/client-metadata";
+
+    function createMockRelayConnector(options: {
+      claimPayload?: (input: { subject: string; companyId: string; claimId: string; redemptionId: string }) => {
+        redirectUri?: string;
+        code?: string;
+        error?: string;
+        iss?: string;
+      };
+    } = {}) {
+      const sessions = new Map<string, { subject: string; companyId: string; returnUri: string; returnState: string }>();
+      let seq = 0;
+      const startMcpOAuthRelaySession = vi.fn(async (input: {
+        subject: string;
+        companyId: string;
+        returnUri: string;
+        returnState: string;
+      }) => {
+        seq += 1;
+        const brokerState = `broker_relay_state_${String(seq).padStart(8, "0")}`;
+        sessions.set(brokerState, input);
+        return {
+          state: brokerState,
+          callbackUrl: RELAY_CALLBACK_URL,
+          expiresAt: "2099-01-01T00:10:00.000Z",
+        };
+      });
+      const claimMcpOAuthRelayCallback = vi.fn(async (input: {
+        subject: string;
+        companyId: string;
+        claimId: string;
+        redemptionId: string;
+      }) => {
+        const extra = options.claimPayload?.(input) ?? { code: "relayed-auth-code", iss: ISSUER };
+        return {
+          v: 1 as const,
+          kind: "mcp_oauth_callback" as const,
+          redirectUri: extra.redirectUri ?? RELAY_CALLBACK_URL,
+          ...(extra.code !== undefined ? { code: extra.code } : {}),
+          ...(extra.error !== undefined ? { error: extra.error } : {}),
+          ...(extra.iss !== undefined ? { iss: extra.iss } : {}),
+          subject: input.subject,
+          companyId: input.companyId,
+          instanceId: "stack-acme",
+          environment: "production" as const,
+          provider: "mcp" as const,
+          profile: "mcp.oauth_relay" as const,
+          scopes: [],
+        };
+      });
+      const connector = {
+        getCapabilities: vi.fn(async () => []),
+        mcpOAuthRelay: {
+          getConfig: vi.fn(async () => ({
+            version: 1 as const,
+            callbackUrl: RELAY_CALLBACK_URL,
+            clientMetadataUrl: RELAY_METADATA_URL,
+          })),
+          startSession: startMcpOAuthRelaySession,
+          claim: claimMcpOAuthRelayCallback,
+        },
+      } as unknown as NonNullable<Parameters<typeof toolAccessRoutes>[1]>["paperclipCloudConnector"];
+      return { connector, sessions, startMcpOAuthRelaySession, claimMcpOAuthRelayCallback };
+    }
+
+    it("advertises mcpOAuthCallbackUrl in gallery and probe, registers DCR with the relay callback, and completes relayed PKCE + iss exchange", async () => {
+      const company = await createCompany(db);
+      vi.stubEnv("PAPERCLIP_PUBLIC_URL", PUBLIC_BASE_URL);
+      const fixture = installMcpOAuthFixture({ auth: "oauth", dcr: true, cimd: false, issParameterSupported: true });
+      const relay = createMockRelayConnector();
+      const app = createRouteApp(db, { paperclipCloudConnector: relay.connector });
+
+      const gallery = await request(app)
+        .get(`/api/companies/${company.id}/tools/gallery`)
+        .expect(200);
+      expect(gallery.body.oauthCallbackUrl).toBe(REDIRECT_URI);
+      expect(gallery.body.mcpOAuthCallbackUrl).toBe(RELAY_CALLBACK_URL);
+
+      const probed = await request(app)
+        .post(`/api/companies/${company.id}/tools/apps/probe-mcp`)
+        .send({ link: MCP_URL })
+        .expect(200);
+      expect(probed.body).toMatchObject({
+        detectedAuth: "oauth_auto",
+        registrationMethod: "dcr",
+        oauthCallbackUrl: RELAY_CALLBACK_URL,
+      });
+
+      const connected = await request(app)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({ link: MCP_URL, name: "Dreamdata" })
+        .expect(201);
+
+      expect(connected.body.auth?.kind).toBe("oauth");
+      const startUrl = new URL(connected.body.auth.startUrl as string);
+      expect(startUrl.searchParams.get("redirect_uri")).toBe(RELAY_CALLBACK_URL);
+      const brokerState = startUrl.searchParams.get("state")!;
+      expect(relay.sessions.has(brokerState)).toBe(true);
+      const savedSession = relay.sessions.get(brokerState)!;
+      expect(savedSession.returnUri).toBe(REDIRECT_URI);
+      expect(savedSession.returnState).not.toBe(brokerState);
+
+      const dcrRequests = fixture.requestsTo("/register");
+      expect(dcrRequests).toHaveLength(1);
+      expect(dcrRequests[0]!.body).toMatchObject({
+        redirect_uris: [RELAY_CALLBACK_URL],
+        token_endpoint_auth_method: "none",
+      });
+
+      const issuedCode = fixture.issueAuthorizationCode(startUrl.toString());
+      relay.claimMcpOAuthRelayCallback.mockImplementationOnce(async (input) => ({
+        v: 1 as const,
+        kind: "mcp_oauth_callback" as const,
+        redirectUri: RELAY_CALLBACK_URL,
+        code: issuedCode,
+        iss: ISSUER,
+        subject: input.subject,
+        companyId: input.companyId,
+        instanceId: "stack-acme",
+        environment: "production" as const,
+        provider: "mcp" as const,
+        profile: "mcp.oauth_relay" as const,
+        scopes: [],
+      }));
+
+      // Attempting direct code callback without relay_claim_id must be rejected without consuming state.
+      const missingClaim = await request(app)
+        .get("/api/tools/oauth/callback")
+        .query({ state: savedSession.returnState, code: "forged-direct-code" })
+        .expect(400);
+      expect(missingClaim.body).toMatchObject({ details: { code: "oauth_relay_claim_missing" } });
+
+      // Completing via relay_claim_id redeems the sealed claim and exchanges code with the relay redirect_uri.
+      const completed = await request(app)
+        .get("/api/tools/oauth/callback")
+        .query({ state: savedSession.returnState, relay_claim_id: "relay-claim-001" })
+        .expect(200);
+      expect(completed.body.connection.status).toBe("active");
+      expect(relay.claimMcpOAuthRelayCallback).toHaveBeenCalledWith({
+        subject: "board-user",
+        companyId: company.id,
+        claimId: "relay-claim-001",
+        redemptionId: savedSession.returnState,
+      });
+
+      const tokenRequests = fixture.requestsTo("/token");
+      expect(tokenRequests).toHaveLength(1);
+      const tokenParams = tokenRequests[0]!.body as URLSearchParams;
+      expect(tokenParams.get("redirect_uri")).toBe(RELAY_CALLBACK_URL);
+      expect(tokenParams.get("code")).toBe(issuedCode);
+      expect(tokenParams.get("code_verifier")).toBeTruthy();
+      expect(tokenParams.get("code_verifier")).not.toContain("paperclip-cloud-oauth-relay:");
+    });
+
+    it("uses the relay CIMD metadata URL as client_id when a custom MCP server supports CIMD", async () => {
+      const company = await createCompany(db);
+      vi.stubEnv("PAPERCLIP_PUBLIC_URL", PUBLIC_BASE_URL);
+      const fixture = installMcpOAuthFixture({ auth: "oauth", dcr: true, cimd: true });
+      const relay = createMockRelayConnector();
+      const app = createRouteApp(db, {
+        paperclipCloudConnector: relay.connector,
+        remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }],
+      });
+
+      const probed = await request(app)
+        .post(`/api/companies/${company.id}/tools/apps/probe-mcp`)
+        .send({ link: MCP_URL })
+        .expect(200);
+      expect(probed.body).toMatchObject({
+        detectedAuth: "oauth_auto",
+        registrationMethod: "cimd",
+        oauthCallbackUrl: RELAY_CALLBACK_URL,
+      });
+
+      const connected = await request(app)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({ link: MCP_URL, name: "CIMD Server" })
+        .expect(201);
+      const startUrl = new URL(connected.body.auth.startUrl as string);
+      expect(startUrl.searchParams.get("client_id")).toBe(RELAY_METADATA_URL);
+      expect(startUrl.searchParams.get("redirect_uri")).toBe(RELAY_CALLBACK_URL);
+      expect(fixture.requestsTo("/register")).toHaveLength(0);
+    });
+
+    it("enforces RFC 9207 issuer validation on relayed callbacks and rejects relay_claim_id on direct flows", async () => {
+      const company = await createCompany(db);
+      vi.stubEnv("PAPERCLIP_PUBLIC_URL", PUBLIC_BASE_URL);
+      installMcpOAuthFixture({ auth: "oauth", dcr: true, cimd: false, issParameterSupported: true });
+
+      // 1. Relayed callback with mismatched issuer is refused.
+      const badIssRelay = createMockRelayConnector({
+        claimPayload: () => ({ code: "relayed-auth-code", iss: "https://wrong-issuer.example" }),
+      });
+      const relayApp = createRouteApp(db, { paperclipCloudConnector: badIssRelay.connector });
+      const started = await request(relayApp)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({ link: MCP_URL, name: "Issuer Check" })
+        .expect(201);
+      const brokerState = new URL(started.body.auth.startUrl as string).searchParams.get("state")!;
+      const localState = badIssRelay.sessions.get(brokerState)!.returnState;
+
+      const mismatch = await request(relayApp)
+        .get("/api/tools/oauth/callback")
+        .query({ state: localState, relay_claim_id: "relay-claim-bad-iss" })
+        .expect(400);
+      expect(mismatch.body).toMatchObject({ details: { code: "oauth_issuer_mismatch" } });
+
+      // 2. Direct flow (no relay) rejects relay_claim_id.
+      const directApp = createRouteApp(db, { paperclipCloudConnector: null });
+      const directStarted = await request(directApp)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({ link: MCP_URL, name: "Direct Server" })
+        .expect(201);
+      const directState = new URL(directStarted.body.auth.startUrl as string).searchParams.get("state")!;
+      const modeMismatch = await request(directApp)
+        .get("/api/tools/oauth/callback")
+        .query({ state: directState, relay_claim_id: "unexpected-claim" })
+        .expect(400);
+      expect(modeMismatch.body).toMatchObject({ details: { code: "oauth_relay_mode_mismatch" } });
+    });
+
+    it("preserves direct callback on reconnect for an existing manual client already bound to the tenant callback URL", async () => {
+      const company = await createCompany(db);
+      vi.stubEnv("PAPERCLIP_PUBLIC_URL", PUBLIC_BASE_URL);
+      installMcpOAuthFixture({ auth: "oauth", dcr: false, cimd: false });
+
+      // Connect initially without relay using a manual client bound to REDIRECT_URI.
+      const directApp = createRouteApp(db, { paperclipCloudConnector: null });
+      const initial = await request(directApp)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({
+          link: MCP_URL,
+          name: "Legacy Manual MCP",
+          authMode: "oauth",
+          oauthClient: { clientId: "manual-client-123" },
+        })
+        .expect(201);
+      const initialStart = new URL(initial.body.auth.startUrl as string);
+      expect(initialStart.searchParams.get("redirect_uri")).toBe(REDIRECT_URI);
+
+      // Reconnecting later with relay enabled must keep REDIRECT_URI for that manual client.
+      const relay = createMockRelayConnector();
+      const relayApp = createRouteApp(db, { paperclipCloudConnector: relay.connector });
+      const reconnected = await request(relayApp)
+        .post(`/api/tools/oauth/${initial.body.connectionId}/start`)
+        .send({})
+        .expect(200);
+      expect(new URL(reconnected.body.authorizationUrl as string).searchParams.get("redirect_uri")).toBe(REDIRECT_URI);
+      expect(relay.startMcpOAuthRelaySession).not.toHaveBeenCalled();
+
+      // Legacy manual clients whose clientRedirectUri was never recorded also stay on REDIRECT_URI.
+      const [existingRow] = await db
+        .select()
+        .from(toolConnections)
+        .where(eq(toolConnections.id, initial.body.connectionId as string));
+      const legacyOAuth = { ...((existingRow!.config as Record<string, unknown>).oauth as Record<string, unknown>) };
+      delete legacyOAuth.clientRedirectUri;
+      const legacyConfig = { ...(existingRow!.config as Record<string, unknown>), oauth: legacyOAuth };
+      await db
+        .update(toolConnections)
+        .set({ config: legacyConfig, transportConfig: legacyConfig })
+        .where(eq(toolConnections.id, initial.body.connectionId as string));
+
+      const legacyStarted = await request(relayApp)
+        .post(`/api/tools/oauth/${initial.body.connectionId}/start`)
+        .send({})
+        .expect(200);
+      expect(new URL(legacyStarted.body.authorizationUrl as string).searchParams.get("redirect_uri")).toBe(REDIRECT_URI);
+      expect(relay.startMcpOAuthRelaySession).not.toHaveBeenCalled();
+
+      // A brand-new manual client submitted while relay is active binds to and uses RELAY_CALLBACK_URL.
+      const newManual = await request(relayApp)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({
+          link: MCP_URL,
+          name: "Relay Manual MCP",
+          authMode: "oauth",
+          oauthClient: { clientId: "manual-relay-client-456" },
+        })
+        .expect(201);
+      expect(new URL(newManual.body.auth.startUrl as string).searchParams.get("redirect_uri")).toBe(RELAY_CALLBACK_URL);
+      expect(relay.startMcpOAuthRelaySession).toHaveBeenCalledTimes(1);
+    });
+
+    it("handles broker-sealed provider denials, rejects redirect binding mismatches, and does not block direct sign-in on incomplete Cloud config", async () => {
+      const company = await createCompany(db);
+      vi.stubEnv("PAPERCLIP_PUBLIC_URL", PUBLIC_BASE_URL);
+      installMcpOAuthFixture({ auth: "oauth", dcr: true, cimd: false, issParameterSupported: true });
+
+      // 1. Sealed provider denial normalizes the error and rejects pending OAuth state.
+      const deniedRelay = createMockRelayConnector({
+        claimPayload: () => ({ error: "access_denied", iss: ISSUER }),
+      });
+      const deniedApp = createRouteApp(db, { paperclipCloudConnector: deniedRelay.connector });
+      const deniedStart = await request(deniedApp)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({ link: MCP_URL, name: "Denied Server" })
+        .expect(201);
+      const deniedBrokerState = new URL(deniedStart.body.auth.startUrl as string).searchParams.get("state")!;
+      const deniedLocalState = deniedRelay.sessions.get(deniedBrokerState)!.returnState;
+      const deniedCallback = await request(deniedApp)
+        .get("/api/tools/oauth/callback")
+        .query({ state: deniedLocalState, relay_claim_id: "relay-claim-denied" })
+        .expect(400);
+      expect(deniedCallback.body).toMatchObject({
+        details: { code: "oauth_authorization_denied", providerError: "access_denied" },
+      });
+
+      // 2. Sealed redirectUri mismatch fails closed without consuming tokens or calling /token.
+      const mismatchRelay = createMockRelayConnector({
+        claimPayload: () => ({
+          code: "relayed-auth-code",
+          iss: ISSUER,
+          redirectUri: "https://other.paperclip.example/v1/connector/oauth/mcp/callback",
+        }),
+      });
+      const mismatchApp = createRouteApp(db, { paperclipCloudConnector: mismatchRelay.connector });
+      const mismatchStart = await request(mismatchApp)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({ link: MCP_URL, name: "Mismatch Server" })
+        .expect(201);
+      const mismatchBrokerState = new URL(mismatchStart.body.auth.startUrl as string).searchParams.get("state")!;
+      const mismatchLocalState = mismatchRelay.sessions.get(mismatchBrokerState)!.returnState;
+      const mismatchCallback = await request(mismatchApp)
+        .get("/api/tools/oauth/callback")
+        .query({ state: mismatchLocalState, relay_claim_id: "relay-claim-mismatch" })
+        .expect(400);
+      expect(mismatchCallback.body).toMatchObject({
+        details: { code: "oauth_relay_binding_mismatch" },
+      });
+
+      // 3. Incomplete Cloud connector env settings must not block direct custom MCP sign-in.
+      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_BASE_URL", "https://my.paperclip.example");
+      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID", "inst-incomplete");
+      const envApp = createRouteApp(db);
+      const directConnected = await request(envApp)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({ link: MCP_URL, name: "Direct Despite Partial Cloud Config" })
+        .expect(201);
+      expect(new URL(directConnected.body.auth.startUrl as string).searchParams.get("redirect_uri")).toBe(REDIRECT_URI);
     });
   });
 });

@@ -56,7 +56,7 @@ export function folderRoutes(db: Db) {
       const companyId = req.params.companyId as string;
       assertCompanyAccess(req, companyId);
       if (req.actor.type !== "board" || !req.actor.userId) {
-        throw forbidden("A signed-in board user is required to create a personal skill folder");
+        throw forbidden("A signed-in user is required to create a personal skill folder");
       }
       const folder = await svc.ensureMyFolder(companyId, req.actor.userId, req.actor.userName ?? null, req.body.slug);
       const actor = getActorInfo(req);

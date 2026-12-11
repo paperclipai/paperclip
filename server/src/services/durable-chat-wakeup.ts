@@ -1,10 +1,11 @@
 import { slackDeliveryMeetsMentionRequirement } from "./chat-channels/slack/wake-authority.js";
 import { createHash } from "node:crypto";
-import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, issues, type Db } from "@paperclipai/db";
 import { and, eq, exists, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import { HttpError } from "../errors.js";
 import { safeChatWakeAuthorityReason } from "./chat-channels/inbound/wakeup-authorization-error.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
+import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 
 export interface CommittedChatResponseAuthorizationInput {
   companyId: string;
@@ -282,6 +283,9 @@ export async function recordDeferredChatWakeDecline(db: Db,
     const now = new Date();
     if ("retry" in decline && attempts <= DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS.length) {
       const nextAttemptAt = now.getTime() + DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS[attempts - 1]!;
+      // A company notification reloads the deadline. A request notification
+      // would force an immediate attempt and bypass the backoff.
+      await notifyDeferredExecutionWork(tx, { companyId: scope.companyId });
       await tx.update(agentWakeupRequests).set({ error: decline.retry, updatedAt: now,
         payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({ [DEFERRED_CHAT_WAKE_RETRY_KEY]: {
           attempts, reason: decline.retry, nextAttemptAt: new Date(nextAttemptAt).toISOString() } })}::jsonb`,
@@ -328,6 +332,47 @@ export function deferredChatInputPredicate(db: Db) {
       sql`${chatActions.payload}->>'issueId' = ${agentWakeupRequests.payload}->>'issueId'`,
       sql`${chatActions.payload}->>'agentId' = ${agentWakeupRequests.agentId}::text`)));
 }
+/** Select an inbound wake that can outlive the current task execution.
+ * The inbound owner still checks current authority when it resumes the wake. */
+export async function findIndependentInboundChatWake(db: Db, scope: {
+  companyId: string;
+  agentId: string;
+  issueId: string;
+  runId: string;
+  endpointId: string;
+  conversationId: string;
+  sessionGeneration: number;
+}, deliveryIds: string[]): Promise<string | null> {
+  if (!deliveryIds.length) return null;
+  const [wake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+    .innerJoin(chatActions, and(
+      eq(chatActions.id, agentWakeupRequests.id),
+      eq(chatActions.companyId, agentWakeupRequests.companyId),
+      eq(chatActions.endpointId, scope.endpointId),
+      eq(chatActions.conversationId, scope.conversationId),
+      eq(chatActions.kind, "inbound_wakeup"),
+      eq(chatActions.status, "processed"),
+      inArray(chatActions.deliveryId, deliveryIds),
+      sql`${chatActions.payload}->>'sessionGeneration' = ${String(scope.sessionGeneration)}`,
+      sql`${chatActions.payload}->>'commentId' = ${agentWakeupRequests.payload}->>'wakeCommentId'`,
+    ))
+    .innerJoin(issues, and(
+      eq(issues.id, scope.issueId),
+      eq(issues.companyId, agentWakeupRequests.companyId),
+      eq(issues.assigneeAgentId, agentWakeupRequests.agentId),
+      eq(issues.executionRunId, scope.runId),
+    ))
+    .where(and(
+      eq(agentWakeupRequests.companyId, scope.companyId),
+      eq(agentWakeupRequests.agentId, scope.agentId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
+      inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
+      sql`${agentWakeupRequests.runId} is distinct from ${scope.runId}::uuid`,
+      sql`not (coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) ? 'githubSteering')`,
+    )).limit(1);
+  return wake?.id ?? null;
+}
+
 type DeferredChatWakeOwner = (input: DeferredChatWakeScope) => Promise<DeferredChatWakeDecline | void>;
 const deferredChatWakeOwners = new WeakMap<Db, DeferredChatWakeOwner>();
 

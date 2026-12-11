@@ -1,4 +1,10 @@
 export {
+  computerFileUploadContentEncodingSchema,
+  createComputerFileUploadSessionSchema,
+  type CreateComputerFileUploadSessionInput,
+} from "./computer-file-upload.js";
+
+export {
   connectionsSearchInputSchema,
   connectionRequestInputSchema,
   completeConnectionIntentSchema,
@@ -447,6 +453,7 @@ export {
   issueBlockedInboxSeveritySchema,
   issueBlockedInboxStateSchema,
   updateIssueSchema,
+  updateIssueRequestSchema,
   stalledReviewDecisionSchema,
   issueExecutionPolicySchema,
   requiredQualityReviewSchema,
@@ -718,6 +725,7 @@ export {
 
 export {
   ENV_VAR_NAME_RE,
+  secretRuntimeBindingPath,
   looksLikeCredentialToken,
   SECRET_SHAPED_ENV_NAME_ERROR,
   SECRET_SHAPED_ACCESS_ALIAS_ERROR,

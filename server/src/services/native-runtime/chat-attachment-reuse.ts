@@ -480,11 +480,11 @@ async function principalAuthorized(
 ): Promise<boolean> {
   if (lockMode === "blocking") {
     await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtextextended(${`chat-identity:${endpoint.companyId}:${principalId}`}, 0))`,
+      sql`select pg_advisory_xact_lock_shared(hashtextextended(${`chat-identity:${endpoint.companyId}:${principalId}`}, 0))`,
     );
   } else if (lockMode === "nonblocking") {
     const [lock] = (await tx.execute(
-      sql`select pg_try_advisory_xact_lock(hashtextextended(${`chat-identity:${endpoint.companyId}:${principalId}`}, 0)) as acquired`,
+      sql`select pg_try_advisory_xact_lock_shared(hashtextextended(${`chat-identity:${endpoint.companyId}:${principalId}`}, 0)) as acquired`,
     )) as unknown as Array<{ acquired: boolean }>;
     if (!lock?.acquired) {
       throw new ExternalChatWaitAuthorizationContentionError();
@@ -506,8 +506,8 @@ async function principalAuthorized(
       const [principal] = await (lockMode === "read"
         ? principalQuery.limit(1)
         : lockMode === "nonblocking"
-          ? principalQuery.for("update", { noWait: true }).limit(1)
-          : principalQuery.for("update").limit(1));
+          ? principalQuery.for("share", { noWait: true }).limit(1)
+          : principalQuery.for("share").limit(1));
       return principal ?? null;
     },
     authorizeSpeko: (ep, externalId) =>
@@ -529,8 +529,8 @@ async function principalAuthorized(
       const [link] = await (lockMode === "read"
         ? linkQuery.limit(1)
         : lockMode === "nonblocking"
-          ? linkQuery.for("update", { noWait: true }).limit(1)
-          : linkQuery.for("update").limit(1));
+          ? linkQuery.for("share", { noWait: true }).limit(1)
+          : linkQuery.for("share").limit(1));
       return link ?? null;
     },
     isActiveMember: async (userId) => {
@@ -550,8 +550,8 @@ async function principalAuthorized(
       const [membership] = await (lockMode === "read"
         ? membershipQuery.limit(1)
         : lockMode === "nonblocking"
-          ? membershipQuery.for("update", { noWait: true }).limit(1)
-          : membershipQuery.for("update").limit(1));
+          ? membershipQuery.for("share", { noWait: true }).limit(1)
+          : membershipQuery.for("share").limit(1));
       return isActiveChatMembership(membership);
     },
   });
@@ -648,8 +648,8 @@ function prepareBoundRunLinks(tx: Db, lockMode: AuthorizationLockMode) {
   return (lockMode === "read"
     ? linksQuery
     : lockMode === "nonblocking"
-      ? linksQuery.for("update", { noWait: true })
-      : linksQuery.for("update")).prepare("chat_bound_run_links");
+      ? linksQuery.for("share", { noWait: true })
+      : linksQuery.for("share")).prepare("chat_bound_run_links");
 }
 
 type BoundRunLink = Awaited<ReturnType<ReturnType<typeof prepareBoundRunLinks>["execute"]>>[number];
@@ -737,9 +737,9 @@ function boundRunPolicyReads(
         ? query.then((rows) => rows[0] ?? null)
         : lockMode === "nonblocking"
           ? query
-              .for("update", { noWait: true })
+              .for("share", { noWait: true })
               .then((rows) => rows[0] ?? null)
-          : query.for("update").then((rows) => rows[0] ?? null);
+          : query.for("share").then((rows) => rows[0] ?? null);
     },
     principal: (endpoint, principalId) =>
       principalAuthorized(tx, endpoint, principalId, lockMode),
@@ -1198,8 +1198,8 @@ export async function resolveExternalChatResponseWaitAuthorizationInTransaction(
   const [issue] = await (lockMode === "read"
     ? issueQuery.limit(1)
     : lockMode === "nonblocking"
-      ? issueQuery.for("update", { noWait: true }).limit(1)
-      : issueQuery.for("update").limit(1));
+      ? issueQuery.for("share", { noWait: true }).limit(1)
+      : issueQuery.for("share").limit(1));
 
   const runQuery = tx
     .select(responseWaitRun)
@@ -1216,8 +1216,8 @@ export async function resolveExternalChatResponseWaitAuthorizationInTransaction(
   const [run] = await (lockMode === "read"
     ? runQuery.limit(1)
     : lockMode === "nonblocking"
-      ? runQuery.for("update", { noWait: true }).limit(1)
-      : runQuery.for("update").limit(1));
+      ? runQuery.for("share", { noWait: true }).limit(1)
+      : runQuery.for("share").limit(1));
   const answerContext =
     run && record(run.contextSnapshot).source === "issue.interaction.respond"
       ? await resolveExternalChatQuestionResponse(
@@ -1254,8 +1254,8 @@ export async function resolveExternalChatResponseWaitAuthorizationInTransaction(
   const [actor] = await (lockMode === "read"
     ? actorQuery.limit(1)
     : lockMode === "nonblocking"
-      ? actorQuery.for("update", { noWait: true }).limit(1)
-      : actorQuery.for("update").limit(1));
+      ? actorQuery.for("share", { noWait: true }).limit(1)
+      : actorQuery.for("share").limit(1));
   const preserved = run && run.status !== "running"
     ? await readPreservedNativeResultFinalization(tx, binding) : null;
   const liveOwner = run.status === "running" && issue?.executionRunId === binding.runId;

@@ -486,6 +486,8 @@ export { ENVIRONMENT_TASK_ERROR_CODES, PluginEnvironmentTaskError, environmentTa
 export type { PluginEnvironmentTaskErrorCode } from "./environment-task-error.js";
 export { WORKSPACE_OPERATION_FAILURE_REASONS, PluginWorkspaceOperationError, workspaceOperationErrorData, readWorkspaceOperationFailureReason } from "./workspace-operation-error.js";
 export type { PluginWorkspaceOperationFailureReason } from "./workspace-operation-error.js";
+export { HOST_CALL_REFUSAL_REASONS, hostCallRefusalErrorData, readHostCallRefusalReason } from "./host-call-refusal.js";
+export type { PluginHostCallRefusalReason } from "./host-call-refusal.js";
 export { PluginEnvironmentStopError, environmentStopErrorData, readEnvironmentStopFailure } from "./environment-stop-error.js";
 export type { PluginEnvironmentStopFailure, PluginEnvironmentStopFailureReason } from "./environment-stop-error.js";
 export { environmentResumeErrorData, isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, readEnvironmentResumeErrorDiagnostic } from "./environment-resume-error.js";

@@ -59,6 +59,7 @@ import {
   type AppGalleryDisplayEntry,
 } from "./app-definition-display";
 import { APP_TABS, appTabHref, isAppTabKey, type AppTabKey } from "./app-tabs";
+import { appGalleryPluginKey, appPluginHref } from "./app-plugin-routes";
 import { ConnectionProvenanceChip } from "./ConnectionProvenanceChip";
 import { IdentitiesSection } from "./app-detail/IdentitiesSection";
 import { PermissionsPanel } from "./app-detail/PermissionsPanel";
@@ -314,7 +315,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     ? connectionDisplayNameForOwner(connection, baseAppName, owner)
     : "App";
   // A connection made from the catalog belongs to a plugin page; anything else goes back to the marketplace.
-  const pluginHref = logoEntry ? `/apps/plugin/${encodeURIComponent(appDefinitionSlug(logoEntry))}` : null;
+  const pluginHref = logoEntry ? appPluginHref(appGalleryPluginKey(appDefinitionSlug(logoEntry))) : null;
   const successNoticeShownFor = useRef<string | null>(null);
 
   useEffect(() => {
