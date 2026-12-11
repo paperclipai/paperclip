@@ -95,13 +95,18 @@ describe("native status authority", () => {
     expect(arbitrate({ assessment: monitor, publishedExternalReview: true }))
       .toMatchObject({ statusAction: "preserve", reasonCode: "monitor_wait_authority_lost" });
   });
-  it("preserves an open task and records a permanent cutover error when finalizing a retired case_handoff continuation", () => {
+  it("blocks an owned task permanently without retrying when finalizing a retired case_handoff continuation", () => {
     expect(arbitrate({ retiredCaseHandoffContinuation: true })).toMatchObject({
-      statusAction: "preserve", toStatus: "in_progress", reasonCode: "retired_case_handoff_continuation",
+      statusAction: "blocked", toStatus: "blocked", reasonCode: "retired_case_handoff_continuation",
+      unblockDescriptor: { owner: "board", action: expect.stringContaining("Cases and case handoffs were retired") },
       effects: [
         { kind: "release_checkout" },
-        { kind: "record_finalization_error", cause: "retired_case_handoff_continuation" },
+        { kind: "bind_blocker", owner: "board", action: expect.stringContaining("Cases and case handoffs were retired") },
       ],
+    });
+    expect(arbitrate({ retiredCaseHandoffSuperseded: true })).toMatchObject({
+      statusAction: "preserve", toStatus: "in_progress", reasonCode: "retired_case_handoff_continuation_superseded",
+      unblockDescriptor: null, effects: [],
     });
   });
 
