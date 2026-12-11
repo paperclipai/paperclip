@@ -60,6 +60,7 @@ import { prepareCursorSandboxCommand } from "./remote-command.js";
 import { normalizeCursorStreamLine } from "../shared/stream.js";
 import { hasCursorTrustBypassArg } from "../shared/trust.js";
 import { resolveCursorSkillsHome } from "./skills.js";
+import { prepareCursorNativeMcp } from "./mcp-config.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -346,6 +347,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     return asStringArray(config.args);
   })();
   const autoTrustEnabled = !hasCursorTrustBypassArg(extraArgs);
+  const nativeMcp = await prepareCursorNativeMcp({
+    enabled: config.nativeMcp !== false,
+    executionTargetIsRemote,
+    homeDir: env.HOME || process.env.HOME || os.homedir(),
+    runId,
+    servers: ctx.runtimeMcp?.getServers() ?? [],
+    onLog,
+  });
+  Object.assign(env, nativeMcp.env);
   let restoreRemoteWorkspace: (() => Promise<void>) | null = null;
   let localSkillsDir: string | null = null;
   let remoteRuntimeRootDir: string | null = null;
@@ -527,6 +537,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       if (autoTrustEnabled) {
         notes.push("Auto-added --yolo to bypass interactive prompts.");
       }
+      notes.push(...nativeMcp.notes);
       notes.push("Prompt is piped to Cursor via stdin.");
       const sandboxCommand = finalSandboxCommand ?? initialSandboxCommand;
       if (sandboxCommand?.addedPathEntry) {
@@ -828,6 +839,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         if (localSkillsDir) {
           await fs.rm(localSkillsDir, { recursive: true, force: true }).catch(() => undefined);
         }
+        await nativeMcp.cleanup();
       }
     }
   }

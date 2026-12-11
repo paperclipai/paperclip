@@ -834,7 +834,7 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
 
 const cursorLocalAdapter: ServerAdapterModule = {
   type: "cursor",
-  runtimeToolDelivery: "environment",
+  runtimeToolDelivery: "native_mcp",
   execute: cursorExecute,
   testEnvironment: cursorTestEnvironment,
   listSkills: listCursorSkills,
