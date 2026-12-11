@@ -508,7 +508,7 @@
     "packages/shared/src/types/workspace-readiness.ts": "c979f99c3dccb684028f8a6ab07660a018a4a3ea",
     "packages/shared/src/types/workspace-runtime.ts": "00ab237577d3ea3a1fa946ce6ab6ef8b389b1739",
     "packages/shared/src/types/workspace-source-verification.ts": "647f5c8817590629439813df5dc63750b316206d",
-    "packages/shared/src/unified-labels.ts": "f4486e6d2d5d7edd909b1f426de01cc98889114e",
+    "packages/shared/src/unified-labels.ts": "c44801a75dc6e3d2bb426c8029bcd7b30225118f",
     "packages/shared/src/upstream-failure-codes.test.ts": "b4a12899b8daa13b4a015945f21ead45a1f36a2a",
     "packages/shared/src/upstream-failure-codes.ts": "da13407180aa18d5bb20c8dfc1d3b48538bd71d0",
     "packages/shared/src/validators/access.test.ts": "121d9f1e0bd1715ba3c5d1ff1016d38898d06afa",
