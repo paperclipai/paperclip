@@ -9339,6 +9339,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           {/* Mobile properties drawer */}
           <Sheet open={mobilePropsOpen} onOpenChange={setMobilePropsOpen}>
             <SheetContent
+              onEscapeKeyDown={(event) => {
+                if (event.target instanceof Element && event.target.closest("[data-document-edit-surface]")) {
+                  event.preventDefault();
+                }
+              }}
               side={
                 taskChatShellEnabled
                   ? "bottom"

@@ -21,6 +21,10 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
+  BlockTypeSelect,
+  BoldItalicUnderlineToggles,
+  CreateLink,
+  ListsToggle,
   CodeMirrorEditor,
   MDXEditor,
   codeBlockPlugin,
@@ -36,6 +40,7 @@ import {
   quotePlugin,
   tablePlugin,
   thematicBreakPlugin,
+  toolbarPlugin,
   defaultSvgIcons,
   type IconKey,
   type RealmPlugin,
@@ -95,6 +100,7 @@ interface MarkdownEditorProps {
   className?: string;
   contentClassName?: string;
   onBlur?: () => void;
+  onEscape?: () => void;
   imageUploadHandler?: (file: File) => Promise<string>;
   /** Called when a non-image file is dropped onto the editor (e.g. .zip). */
   onDropFile?: (file: File) => Promise<void>;
@@ -111,6 +117,7 @@ interface MarkdownEditorProps {
   submitKey?: "enter" | "mod-enter";
   /** Render the rich editor without allowing edits. */
   readOnly?: boolean;
+  showFormattingToolbar?: boolean;
 }
 
 export interface MarkdownEditorRef {
@@ -769,6 +776,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   className,
   contentClassName,
   onBlur,
+  onEscape,
   imageUploadHandler,
   onDropFile,
   fileDropTarget = "editor",
@@ -778,6 +786,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   onSubmit,
   submitKey = "mod-enter",
   readOnly = false,
+  showFormattingToolbar = false,
 }: MarkdownEditorProps, forwardedRef) {
   const editorValue = useMemo(() => prepareMarkdownForEditor(value), [value]);
   const submitKeyRef = useRef(submitKey);
@@ -790,6 +799,13 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       && !event.shiftKey
       && !event.altKey
       && (submitKey === "enter" || event.metaKey || event.ctrlKey);
+  }
+  function handleEscape(event: KeyboardEvent<HTMLElement>) {
+    if (!onEscape || readOnly || event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) onEscape();
+    return true;
   }
   const { slashCommands: sharedSlashCommands } = useEditorAutocomplete();
   const slashCommands = useMemo(
@@ -1048,9 +1064,22 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       codeMirrorPlugin({ codeBlockLanguages: CODE_BLOCK_LANGUAGES }),
       markdownShortcutPlugin(),
     ];
+    if (showFormattingToolbar) {
+      all.push(toolbarPlugin({
+        toolbarClassName: "static! flex-wrap",
+        toolbarContents: () => (
+          <>
+            <BlockTypeSelect />
+            <BoldItalicUnderlineToggles options={["Bold", "Italic"]} />
+            <CreateLink />
+            <ListsToggle options={["bullet", "number"]} />
+          </>
+        ),
+      }));
+    }
     all.push(imagePlugin({ imageUploadHandler: imageHandler, disableImageSettingsButton: true }));
     return all;
-  }, [hasImageUpload]);
+  }, [hasImageUpload, showFormattingToolbar]);
 
   useEffect(() => {
     if (editorValue !== latestValueRef.current) {
@@ -1417,6 +1446,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
           }}
           onBlur={() => onBlur?.()}
           onKeyDown={(event) => {
+            if (handleEscape(event)) return;
             if (onSubmit && isSubmitShortcut(event)) {
               event.preventDefault();
               event.stopPropagation();
@@ -1558,6 +1588,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             }
           }
         }
+
+        if (targetInsideEditable && handleEscape(e)) return;
 
         // Leave an unselected slash menu's Enter with the editor.
         if (

@@ -41,7 +41,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Check, Copy, Diff, Download, FilePenLine, FileText, Lock, MoreHorizontal, Plus, Trash2, Unlock, X } from "lucide-react";
+import { Check, Copy, Diff, Download, FilePenLine, FileText, Lock, MoreHorizontal, Plus, Trash2, Unlock } from "lucide-react";
 import { DocumentDiffModal } from "./DocumentDiffModal";
 import { DocumentFrameHeader, type DocumentFrameHeaderRevisionActor } from "./DocumentFrameHeader";
 import { SourceTrustBadge } from "./SourceTrustBadge";
@@ -384,9 +384,22 @@ function AccountIssueDocumentsSection({
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState<DraftState | null>(null);
+  const currentDraftRef = useRef(draft);
+  currentDraftRef.current = draft;
+  const editSession = useRef(0);
+  const saveFlight = useRef<{ key: string | undefined; result: Promise<IssueDocument | true | false> } | null>(null);
+  const activePut = useRef<Promise<IssueDocument> | null>(null);
+  const requestedSaveRef = useRef<number | null>(null);
+  const [requestedSave, setRequestedSave] = useState<number | null>(null);
+
+  const endEditSession = useCallback(() => {
+    editSession.current += 1;
+  }, []);
   const [documentConflict, setDocumentConflict] = useState<DocumentConflictState | null>(null);
   const draftOwner = useDraftOwner();
   const draftScope = draftOwner !== undefined ? `${draftOwner}:${documentSubject.id}` : null;
+  const draftScopeRef = useRef(draftScope);
+  draftScopeRef.current = draftScope;
   const newDraftScope = draftScope ? `${draftScope}:${generalDocumentsOnly ? "general" : "all"}` : null;
   const [foldedDocumentKeys, setFoldedDocumentKeys] = useState<string[]>(() => loadFoldedDocumentKeys(documentSubject.id));
   const [annotationPanelOpenKeys, setAnnotationPanelOpenKeys] = useState<string[]>(
@@ -570,6 +583,7 @@ function AccountIssueDocumentsSection({
   }, [markDirty]);
 
   const beginNewDocument = () => {
+    endEditSession();
     resetAutosaveState();
     setDocumentConflict(null);
     setDraft(loadStoredNewDocumentDraft(newDraftScope) ?? {
@@ -585,6 +599,7 @@ function AccountIssueDocumentsSection({
   const beginEdit = (key: string) => {
     const doc = sortedDocuments.find((entry) => entry.key === key);
     if (!doc) return;
+    endEditSession();
     const storedDraft = loadStoredDocumentDraft(draftScope, key);
     const conflictedDraft = documentConflict?.key === key
       ? documentConflict.localDraft
@@ -616,6 +631,7 @@ function AccountIssueDocumentsSection({
   }, [forceEditDocumentKey, documents]);
 
   const cancelDraft = () => {
+    endEditSession();
     if (autosaveDebounceRef.current) {
       clearTimeout(autosaveDebounceRef.current);
     }
@@ -630,11 +646,13 @@ function AccountIssueDocumentsSection({
     setError(null);
   };
 
-  const commitDraft = useCallback(async (
+  const performDraftSave = useCallback(async (
     currentDraft: DraftState | null,
     options?: { clearAfterSave?: boolean; trackAutosave?: boolean; overrideConflict?: boolean },
-  ) => {
-    if (!currentDraft || upsertDocument.isPending) return false;
+  ): Promise<IssueDocument | true | false> => {
+    if (!currentDraft || activePut.current) return false;
+    const session = editSession.current;
+    const isCurrent = () => editSession.current === session;
     const normalizedKey = currentDraft.key.trim().toLowerCase();
     const normalizedBody = currentDraft.body.trim();
     const normalizedTitle = currentDraft.title.trim();
@@ -673,7 +691,8 @@ function AccountIssueDocumentsSection({
       return false;
     }
 
-    const existing = sortedDocuments.find((doc) => doc.key === normalizedKey);
+    const cachedDocuments = queryClient.getQueryData<IssueDocument[]>(documentSubject.documentsQueryKey);
+    const existing = (cachedDocuments ?? sortedDocuments).find((doc) => doc.key === normalizedKey);
     if (
       !currentDraft.isNew &&
       existing &&
@@ -698,8 +717,20 @@ function AccountIssueDocumentsSection({
         ? activeConflict?.serverDocument.latestRevisionId ?? currentDraft.baseRevisionId
         : currentDraft.baseRevisionId,
     };
+    let confirmedDocument: IssueDocument | null = null;
     const applySaved = (saved: IssueDocument) => {
-      clearStoredDocumentDraft(draftScope, normalizedKey);
+      confirmedDocument = saved;
+      const stored = loadStoredDocumentDraft(draftScope, normalizedKey);
+      if (stored && stored.baseRevisionId === attempted.baseRevisionId) {
+        if (stored.body === saved.body && stored.title.trim() === (saved.title ?? "")) {
+          clearStoredDocumentDraft(draftScope, normalizedKey);
+        } else if (draftScope && saved.latestRevisionId) {
+          saveStructuredDraft(documentDraftStorageKey(draftScope, normalizedKey), {
+            ...stored,
+            baseRevisionId: saved.latestRevisionId,
+          });
+        }
+      }
       clearStoredNewDocumentDraft(newDraftScope, currentDraft);
       const retained = currentDraft.isNew ? loadStoredNewDocumentDraft(newDraftScope) : null;
       if (newDraftScope && retained?.isNew && retained.key.trim().toLowerCase() === normalizedKey && saved.latestRevisionId) {
@@ -711,6 +742,17 @@ function AccountIssueDocumentsSection({
           baseRevisionId: saved.latestRevisionId,
           isNew: false,
         });
+      }
+      syncDocumentCaches(saved);
+      invalidateIssueDocuments();
+      if (!isCurrent()) {
+        if (!draftScope || currentDraft.isNew || !attempted.baseRevisionId) return;
+        setDraft((value) => {
+          if (draftScopeRef.current !== draftScope || !value || value.isNew ||
+            value.key !== normalizedKey || value.baseRevisionId !== attempted.baseRevisionId) return value;
+          return { ...value, baseRevisionId: saved.latestRevisionId };
+        });
+        return;
       }
       setError(null);
       setDocumentConflict((current) => current?.key === normalizedKey ? null : current);
@@ -726,11 +768,15 @@ function AccountIssueDocumentsSection({
           isNew: false,
         };
       });
-      syncDocumentCaches(saved);
-      invalidateIssueDocuments();
     };
     const save = async () => {
-      applySaved(await upsertDocument.mutateAsync(attempted));
+      const write = upsertDocument.mutateAsync(attempted);
+      activePut.current = write;
+      try {
+        applySaved(await write);
+      } finally {
+        if (activePut.current === write) activePut.current = null;
+      }
     };
     // A retry after a lost response finds its own earlier save: the base
     // revision is stale (or, for a new document, the key now exists), but the
@@ -745,6 +791,7 @@ function AccountIssueDocumentsSection({
     };
 
     const handleSaveFailure = async (err: unknown): Promise<false> => {
+      if (!isCurrent()) return false;
       if (isLockedDocumentError(err)) {
         setError("Document is locked. Unlock it before editing.");
         resetAutosaveState();
@@ -754,10 +801,12 @@ function AccountIssueDocumentsSection({
       if (isDocumentConflictError(err)) {
         try {
           const latestDocument = await documentSubject.getDocument(normalizedKey);
+          if (!isCurrent()) return false;
+          const latestDraft = currentDraftRef.current;
           setDocumentConflict({
             key: normalizedKey,
             serverDocument: latestDocument,
-            localDraft: {
+            localDraft: latestDraft?.key === normalizedKey ? latestDraft : {
               key: normalizedKey,
               title: isPlanKey(normalizedKey) ? "" : normalizedTitle,
               body: currentDraft.body,
@@ -771,7 +820,7 @@ function AccountIssueDocumentsSection({
           resetAutosaveState();
           return false;
         } catch {
-          setError("Document changed remotely and the latest version could not be loaded");
+          if (isCurrent()) setError("Document changed remotely and the latest version could not be loaded");
           return false;
         }
       }
@@ -786,11 +835,22 @@ function AccountIssueDocumentsSection({
       // A retry after an outage reports a lock or a conflict the same way.
       onRetryFailed: (err) => void handleSaveFailure(err),
     });
-    if (result.kind === "saved") return true;
+    if (result.kind === "saved") return confirmedDocument ?? true;
     // Kept on this device; it saves when the connection allows.
     if (result.kind === "waiting") return false;
     return handleSaveFailure(result.error);
-  }, [documentConflict, documentSubject, draftScope, generalDocumentsOnly, invalidateIssueDocuments, newDraftScope, resetAutosaveState, runAutosave, sortedDocuments, syncDocumentCaches, upsertDocument]);
+  }, [documentConflict, documentSubject, draftScope, generalDocumentsOnly, invalidateIssueDocuments, newDraftScope, queryClient, resetAutosaveState, runAutosave, sortedDocuments, syncDocumentCaches, upsertDocument]);
+
+  const commitDraft = useCallback((
+    ...args: Parameters<typeof performDraftSave>
+  ): Promise<IssueDocument | true | false> => {
+    if (saveFlight.current) return Promise.resolve(false);
+    const flight = performDraftSave(...args).finally(() => {
+      if (saveFlight.current?.result === flight) saveFlight.current = null;
+    });
+    saveFlight.current = { key: args[0]?.key, result: flight };
+    return flight;
+  }, [performDraftSave]);
 
   const reloadDocumentFromServer = useCallback((key: string) => {
     if (documentConflict?.key !== key) return;
@@ -877,6 +937,7 @@ function AccountIssueDocumentsSection({
       returnToLatestRevision(doc.key);
       return true;
     }
+    if (draft?.key === doc.key) endEditSession();
     resetAutosaveState();
     setDraft((current) => current?.key === doc.key ? null : current);
     setDocumentConflict((current) => current?.key === doc.key ? null : current);
@@ -884,7 +945,7 @@ function AccountIssueDocumentsSection({
     setSelectedRevisionIds((current) => ({ ...current, [doc.key]: selectedRevision.id }));
     setError(null);
     return true;
-  }, [documentConflict, draft, getDocumentRevisions, resetAutosaveState, returnToLatestRevision]);
+  }, [documentConflict, draft, endEditSession, getDocumentRevisions, resetAutosaveState, returnToLatestRevision]);
 
   const toggleDocumentLock = useCallback((doc: IssueDocument, locked: boolean) => {
     if (!canManageDocumentLocks || setDocumentLock.isPending) return;
@@ -897,25 +958,119 @@ function AccountIssueDocumentsSection({
 
   const handleDraftBlur = async (event: React.FocusEvent<HTMLDivElement>) => {
     if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+    if (!event.relatedTarget && event.target.closest("[data-document-edit-actions]")) return;
     if (autosaveDebounceRef.current) {
       clearTimeout(autosaveDebounceRef.current);
     }
     await commitDraft(draft, { clearAfterSave: true, trackAutosave: true });
   };
 
-  const handleDraftKeyDown = async (event: React.KeyboardEvent) => {
+  const requestCancelDraft = () => {
+    if (!draft || upsertDocument.isPending || autosaveState === "saving") return;
+    const existing = sortedDocuments.find((document) => document.key === draft.key);
+    const dirty = draft.isNew
+      ? Boolean(draft.key || draft.title || draft.body)
+      : !existing || documentHasUnsavedChanges(existing, draft) || documentConflict?.key === draft.key;
+    if (dirty && !window.confirm("Discard unsaved changes?")) return;
+    cancelDraft();
+  };
+
+  const returnToPreview = () => {
+    if (!draft || draft.isNew) return;
+    const existing = sortedDocuments.find(document => document.key === draft.key);
+    const dirty = !existing || documentHasUnsavedChanges(existing, draft) || documentConflict?.key === draft.key;
+    if (dirty && !window.confirm("Return to preview and keep your unsaved draft on this device?")) return;
+    if (autosaveDebounceRef.current) clearTimeout(autosaveDebounceRef.current);
+    if (dirty && draftScope) saveStructuredDraft(documentDraftStorageKey(draftScope, draft.key), draft);
+    endEditSession();
+    resetAutosaveState();
+    setDocumentConflict(null);
+    setDraft(null);
+    setError(null);
+  };
+
+  const saveFromEditor = async () => {
+    const session = editSession.current;
+    if (!draft || (activePut.current && !saveFlight.current) || requestedSaveRef.current === session || documentConflict?.key === draft.key) return;
+    if (autosaveDebounceRef.current) clearTimeout(autosaveDebounceRef.current);
+    requestedSaveRef.current = session;
+    setRequestedSave(session);
+    try {
+      const pending = saveFlight.current;
+      const confirmed = pending ? await pending.result : null;
+      const latest = currentDraftRef.current;
+      if (editSession.current !== session || !latest || latest.key !== draft.key) return;
+      if (confirmed === false && pending?.key === latest.key) return;
+      const saved = typeof confirmed === "object" && confirmed?.key === latest.key ? confirmed : null;
+      if (saved && saved.body === latest.body && (saved.title ?? "") === latest.title) return;
+      const next = saved ? { ...latest, baseRevisionId: saved.latestRevisionId } : latest;
+      await commitDraft(next, { clearAfterSave: false, trackAutosave: true });
+    } finally {
+      if (requestedSaveRef.current === session) requestedSaveRef.current = null;
+      setRequestedSave(current => current === session ? null : current);
+    }
+  };
+
+  const handleDraftKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!event.currentTarget.contains(event.target as Node) || event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault();
-      cancelDraft();
+      event.stopPropagation();
+      if (!event.repeat) requestCancelDraft();
       return;
     }
-    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey
+      && (event.key === "Enter" || event.key.toLowerCase() === "s")) {
       event.preventDefault();
-      if (autosaveDebounceRef.current) {
-        clearTimeout(autosaveDebounceRef.current);
-      }
-      await commitDraft(draft, { clearAfterSave: false, trackAutosave: true });
+      if (!event.repeat) void saveFromEditor();
     }
+  };
+
+  const renderDraftActions = (current: DraftState, conflicted: boolean) => {
+    const saving = upsertDocument.isPending || autosaveState === "saving" || requestedSave === editSession.current;
+    const tracksDraft = autosaveDocumentKey === current.key.trim().toLowerCase();
+    const stalled = tracksDraft && autosaveState === "stalled";
+    const status = saving ? "Saving…" : conflicted ? "Out of date" : error
+      ?? (tracksDraft ? autosave.label : null);
+    return (
+      <div
+        aria-label="Document editing actions"
+        data-document-edit-actions
+        className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b border-border bg-background py-2"
+        role="group"
+      >
+        <span
+          className={cn(
+            "min-w-0 flex-1 basis-32 text-xs text-muted-foreground",
+            conflicted && "text-amber-700 dark:text-amber-300",
+            !conflicted && !saving && (error || (tracksDraft && autosaveState === "error")) && "text-destructive",
+          )}
+          role="status"
+        >
+          {status}
+        </span>
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+          {stalled && !saving ? (
+            <Button type="button" size="sm" variant="ghost" onClick={autosave.resendNow}>Retry saving</Button>
+          ) : null}
+          {current.isNew ? (
+            <Button type="button" variant="outline" size="sm" onClick={requestCancelDraft} disabled={saving} aria-keyshortcuts="Escape">
+              Cancel
+            </Button>
+          ) : (
+            <>
+              <Button type="button" size="sm" variant="ghost" onClick={returnToPreview}>Return to preview</Button>
+              <Button type="button" size="sm" variant="ghost" aria-label="Download document" title="Download document" onClick={() => downloadDocumentFile(current.key, current.body)}>
+                <Download className="h-3.5 w-3.5" />
+              </Button>
+            </>
+          )}
+          <Button type="button" size="sm" onClick={() => void saveFromEditor()} disabled={requestedSave === editSession.current || conflicted || (saving && (current.isNew || !saveFlight.current))} aria-keyshortcuts="Control+S Meta+S">
+            {current.isNew ? "Create document" : "Save"}
+          </Button>
+        </div>
+      </div>
+    );
   };
 
   useEffect(() => {
@@ -993,6 +1148,7 @@ function AccountIssueDocumentsSection({
 
   useEffect(() => {
     return () => {
+      endEditSession();
       if (autosaveDebounceRef.current) {
         clearTimeout(autosaveDebounceRef.current);
       }
@@ -1000,7 +1156,7 @@ function AccountIssueDocumentsSection({
         clearTimeout(copiedDocumentTimerRef.current);
       }
     };
-  }, []);
+  }, [endEditSession]);
 
   // Persist every unsaved edit so a reload or an outage cannot lose it.
   useEffect(() => {
@@ -1080,7 +1236,9 @@ function AccountIssueDocumentsSection({
       clearTimeout(autosaveDebounceRef.current);
     }
     autosaveDebounceRef.current = setTimeout(() => {
-      void commitDraft(draft, { clearAfterSave: false, trackAutosave: true });
+      if (requestedSaveRef.current !== editSession.current) {
+        void commitDraft(draft, { clearAfterSave: false, trackAutosave: true });
+      }
     }, DOCUMENT_AUTOSAVE_DEBOUNCE_MS);
 
     return () => {
@@ -1119,6 +1277,8 @@ function AccountIssueDocumentsSection({
     });
   }, []);
 
+  const draftDocumentLocked = draft && !draft.isNew && sortedDocuments.some(doc => doc.key === draft.key && doc.lockedAt);
+
   return (
     <div className="space-y-3">
       {isEmpty && !draft?.isNew ? (
@@ -1144,14 +1304,16 @@ function AccountIssueDocumentsSection({
         </div>
       )}
 
-      {error && <p className="text-xs text-destructive">{error}</p>}
+      {error && (!draft || draftDocumentLocked) && <p role="alert" className="text-xs text-destructive">{error}</p>}
 
       {draft?.isNew && (
         <div
-          className="space-y-3 rounded-lg border border-border bg-accent/10 p-3"
+          className="flex flex-col gap-3 rounded-lg border border-border bg-accent/10 p-3"
+          data-document-edit-surface
           onBlurCapture={handleDraftBlur}
           onKeyDown={handleDraftKeyDown}
         >
+          {renderDraftActions(draft, false)}
           <Input
             autoFocus
             value={draft.key}
@@ -1183,21 +1345,10 @@ function AccountIssueDocumentsSection({
             contentClassName="min-h-(--sz-220px) text-sm leading-7"
             mentions={mentions}
             imageUploadHandler={imageUploadHandler}
-            onSubmit={() => void commitDraft(draft, { clearAfterSave: false, trackAutosave: false })}
+            showFormattingToolbar
+            onSubmit={saveFromEditor}
+            onEscape={requestCancelDraft}
           />
-          <div className="flex items-center justify-end gap-2">
-            <Button variant="outline" size="sm" onClick={cancelDraft}>
-              <X className="mr-1.5 h-3.5 w-3.5" />
-              Cancel
-            </Button>
-            <Button
-              size="sm"
-              onClick={() => void commitDraft(draft, { clearAfterSave: false, trackAutosave: false })}
-              disabled={upsertDocument.isPending}
-            >
-              {upsertDocument.isPending ? "Saving..." : "Create document"}
-            </Button>
-          </div>
         </div>
       )}
 
@@ -1316,22 +1467,17 @@ function AccountIssueDocumentsSection({
                         <Lock className="h-3.5 w-3.5" />
                       </span>
                     ) : null}
-                    <Button
-                      variant="ghost"
-                      size="icon-xs"
-                      className={cn(
-                        "text-muted-foreground transition-colors",
-                        copiedDocumentKey === doc.key && "text-foreground",
-                      )}
-                      title={copiedDocumentKey === doc.key ? "Copied" : "Copy document"}
-                      onClick={() => void copyDocumentBody(doc.key, displayedBody)}
-                    >
-                      {copiedDocumentKey === doc.key ? (
-                        <Check className="h-3.5 w-3.5" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                    </Button>
+                    {!activeDraft && (
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label="Download document"
+                        title="Download document"
+                        onClick={() => downloadDocumentFile(doc.key, displayedBody)}
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                      </Button>
+                    )}
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
                         <Button
@@ -1352,10 +1498,10 @@ function AccountIssueDocumentsSection({
                         ) : null}
                         {!isHistoricalPreview && !isLocked ? <DropdownMenuSeparator /> : null}
                         <DropdownMenuItem
-                          onClick={() => downloadDocumentFile(doc.key, displayedBody)}
+                          onClick={() => void copyDocumentBody(doc.key, displayedBody)}
                         >
-                          <Download className="h-3.5 w-3.5" />
-                          Download document
+                          {copiedDocumentKey === doc.key ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                          {copiedDocumentKey === doc.key ? "Copied" : "Copy document"}
                         </DropdownMenuItem>
                         {doc.latestRevisionNumber > 1 ? (
                           <DropdownMenuItem onClick={() => setDiffViewKey(doc.key)}>
@@ -1381,7 +1527,8 @@ function AccountIssueDocumentsSection({
 
               {!isFolded ? (
                 <div
-                  className="mt-3 space-y-3"
+                  className={activeDraft && !isHistoricalPreview ? "mt-3 flex flex-col gap-3" : "mt-3 space-y-3"}
+                  data-document-edit-surface={activeDraft && !isHistoricalPreview ? "" : undefined}
                   onBlurCapture={!isHistoricalPreview
                     ? async (event) => {
                         if (activeDraft) {
@@ -1397,6 +1544,7 @@ function AccountIssueDocumentsSection({
                       }
                     : undefined}
                 >
+                  {activeDraft && !isHistoricalPreview ? renderDraftActions(activeDraft, Boolean(activeConflict)) : null}
                   {waitingForLinkedRevision ? (
                     <p role="status" className="text-sm text-muted-foreground">
                       {error ?? "Loading reviewed revision…"}
@@ -1511,9 +1659,7 @@ function AccountIssueDocumentsSection({
                     />
                   )}
                   <div
-                    className={`${documentBodyShellClassName} ${
-                      activeDraft || isHistoricalPreview ? "" : "rounded-md hover:bg-accent/10"
-                    }`}
+                    className={cn(!activeDraft && documentBodyShellClassName, !activeDraft && !isHistoricalPreview && "rounded-md hover:bg-accent/10")}
                   >
                     {(() => {
                       // Loading and error copy must never become editor input
@@ -1538,7 +1684,9 @@ function AccountIssueDocumentsSection({
                           contentClassName={documentBodyContentClassName}
                           mentions={mentions}
                           imageUploadHandler={imageUploadHandler}
-                          onSubmit={() => void commitDraft(activeDraft ?? draft, { clearAfterSave: false, trackAutosave: true })}
+                          showFormattingToolbar
+                          onSubmit={saveFromEditor}
+                          onEscape={requestCancelDraft}
                         />
                       ) : (
                         renderFoldableBody(displayedBody, documentBodyContentClassName, externalReferences, { documentKey: doc.key, revisionId: galleryRevisionId, currentIssueId: issue?.id })
@@ -1568,30 +1716,11 @@ function AccountIssueDocumentsSection({
                       ) : renderedDocumentBody;
                     })()}
                   </div>
-                  <div className="flex min-h-4 items-center justify-end px-1">
-                    <span
-                      className={`text-(length:--text-micro) transition-opacity duration-150 ${
-                        isHistoricalPreview
-                          ? "text-amber-700 dark:text-amber-300"
-                          : activeConflict
-                          ? "text-amber-700 dark:text-amber-300"
-                          : autosaveState === "error"
-                            ? "text-destructive"
-                            : "text-muted-foreground"
-                      } ${activeDraft || isHistoricalPreview ? "opacity-100" : "opacity-0"}`}
-                    >
-                      {isHistoricalPreview
-                        ? "Viewing historical revision"
-                        : activeDraft
-                          ? activeConflict
-                          ? "Out of date"
-                          : autosaveDocumentKey === doc.key
-                            ? autosave.label ?? ""
-                            : ""
-                          : ""}
-                    </span>
-                    {activeDraft && autosaveDocumentKey === doc.key && autosaveState === "stalled" ? <Button type="button" size="sm" variant="ghost" onClick={autosave.resendNow}>Retry saving</Button> : null}
-                  </div>
+                  {isHistoricalPreview ? (
+                    <p className="flex min-h-4 items-center justify-end px-1 text-(length:--text-micro) text-amber-700 dark:text-amber-300">
+                      Viewing historical revision
+                    </p>
+                  ) : null}
                   {canVoteOnDocument && doc.latestRevisionId ? (
                     <OutputFeedbackButtons
                       activeVote={feedbackVoteByTargetId.get(doc.latestRevisionId) ?? null}
