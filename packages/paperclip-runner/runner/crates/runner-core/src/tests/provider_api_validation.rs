@@ -93,8 +93,7 @@ fn api_window_rejection_explains_limits_and_allows_corrected_call() {
 fn api_search_reports_page_size_bounds_and_accepts_a_corrected_page_request() {
     let contract_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../generated/capability/semantic-tool-contracts.json");
-    let tools: Value =
-        serde_json::from_str(&fs::read_to_string(contract_path).unwrap()).unwrap();
+    let tools: Value = serde_json::from_str(&fs::read_to_string(contract_path).unwrap()).unwrap();
     let tool = tools
         .as_array()
         .unwrap()
