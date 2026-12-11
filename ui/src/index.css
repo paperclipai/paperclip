@@ -810,6 +810,11 @@
 }
 
 @layer base {
+  button:not(:disabled):not([aria-disabled="true"]):not([role="option"]):not([role="menuitem"]):not([role="menuitemcheckbox"]):not([role="menuitemradio"]),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
   /*
     Autofill, in the app's own colours.
 
