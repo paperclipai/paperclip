@@ -13,7 +13,6 @@ import {
 import { guardedRemoteHttpFetch } from "./remote-http-fetch.js";
 import { resolveApprovedRemoteHttpAddresses } from "./remote-http-endpoint-guard.js";
 
-/** Which resize step failed. It is the only failure detail kept for logs and Sentry. */
 export type BrowserUseViewportFailureStage =
   | "address_rejected"
   | "discovery_failed"
@@ -24,11 +23,6 @@ export type BrowserUseViewportFailureStage =
   | "cdp_error"
   | "no_pages"
   | "internal";
-/**
- * The cause of a 502 resize failure. Sentry records it as a linked error.
- * It holds fixed-shape fields only: never a URL, a token, or a provider message
- * other than Chromium's own protocol error text.
- */
 export class BrowserUseViewportFailure extends Error {
   constructor(
     readonly stage: BrowserUseViewportFailureStage,
@@ -47,7 +41,6 @@ const safeCode = (value: unknown) =>
   typeof value === "string" && /^[A-Za-z][\w.-]{0,63}$/.test(value)
     ? value
     : undefined;
-/** Chromium protocol errors are fixed strings; strip anything URL-like anyway. */
 const protocolMessage = (value: unknown) =>
   String(value ?? "")
     .replace(/\S*:\/\/\S*/g, "[url]")
@@ -155,19 +148,21 @@ export function createBrowserUseViewportManager(
         guardedRemoteHttpFetch(url, init, {
           error: (_message, code) => unavailable("discovery_failed", { code }),
         }));
-    const response = await request(origin.href, {
-      redirect: "error",
-      signal: AbortSignal.timeout(10000),
-    }).catch((error: unknown) => {
+    const text = await (async () => {
+      const response = await request(origin.href, {
+        redirect: "error",
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw unavailable("discovery_failed", { status: response.status });
+      }
+      return response.text();
+    })().catch((error: unknown) => {
       throw isUnavailable(error)
         ? error
         : unavailable("discovery_failed", errorDetail(error));
     });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw unavailable("discovery_failed", { status: response.status });
-    }
-    const text = await response.text();
     if (text.length > 100_000)
       throw unavailable("discovery_invalid", { reason: "too_large" });
     let discovered: unknown;
@@ -265,11 +260,6 @@ export function createBrowserUseViewportManager(
       )
         throw unsupported();
     };
-    /**
-     * A tab can close between listing and a command. A protocol error for a
-     * target that is no longer listed drops that tab instead of failing every
-     * resize; anything else (timeouts, socket loss, live targets) still fails.
-     */
     const closedTab = async (targetId: string, error: unknown) => {
       if (
         !(
@@ -350,7 +340,6 @@ export function createBrowserUseViewportManager(
         } else if (message.method === "Target.targetDestroyed") {
           pages.delete(message.params.targetId);
         } else if (message.method === "Target.detachedFromTarget") {
-          // The session is unusable even if the target still exists.
           for (const [targetId, sessionId] of pages)
             if (sessionId === message.params.sessionId) pages.delete(targetId);
         }

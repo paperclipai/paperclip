@@ -194,6 +194,20 @@ describe("Browser Use fixed viewport", () => {
     await expect(status.resize(f.id, f.address, "phone")).rejects.toMatchObject(
       { status: 502, cause: { stage: "discovery_failed", detail: { status: 503 } } },
     );
+    const body = createBrowserUseViewportManager({
+      request: async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(new TypeError("terminated"));
+            },
+          }),
+        ),
+    });
+    await expect(body.resize(f.id, f.address, "phone")).rejects.toMatchObject({
+      status: 502,
+      cause: { stage: "discovery_failed", detail: { error: "TypeError" } },
+    });
     const address = createBrowserUseViewportManager({
       request: async () =>
         Response.json({ webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools" }),
