@@ -52,7 +52,7 @@ import {
 import { DEFAULT_GROK_LOCAL_MODEL } from "../index.js";
 import { copyBackGrokAuth } from "./grok-auth-copyback.js";
 import { grokHomeHasSession, grokHomeHasUsableAuth, resolveManagedGrokHomeDir, stageGrokHomeForSync } from "./grok-home.js";
-import { isGrokUnknownSessionError, parseGrokJsonl } from "./parse.js";
+import { isGrokProviderQuotaError, isGrokUnknownSessionError, parseGrokJsonl } from "./parse.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -671,6 +671,16 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       const failed = attempt.proc.timedOut || (attempt.proc.exitCode ?? 0) !== 0;
       const parsedError = typeof attempt.parsed.errorMessage === "string" ? attempt.parsed.errorMessage.trim() : "";
       const stderrLine = firstNonEmptyLine(attempt.proc.stderr);
+      const providerQuota =
+        !attempt.proc.timedOut &&
+        (attempt.proc.exitCode ?? 0) !== 0 &&
+        isGrokProviderQuotaError({
+          stdout: attempt.proc.stdout,
+          stderr: attempt.proc.stderr,
+          errorMessage: parsedError || stderrLine,
+        });
+      const errorCode = providerQuota ? "provider_quota" : null;
+      const errorFamily = providerQuota ? "provider_quota" : null;
       const fallbackErrorMessage =
         parsedError ||
         stderrLine ||
@@ -699,6 +709,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         signal: attempt.proc.signal,
         timedOut: attempt.proc.timedOut,
         errorMessage: attempt.proc.timedOut ? `Timed out after ${timeoutSec}s` : failed ? fallbackErrorMessage : null,
+        errorCode,
+        errorFamily,
         usage: {
           inputTokens: attempt.parsed.inputTokens,
           outputTokens: attempt.parsed.outputTokens,
@@ -722,6 +734,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
           stopReason: attempt.parsed.stopReason,
           finalResponseRecorded: attempt.parsed.stopReason === "EndTurn" && Boolean(attempt.parsed.summary?.trim()),
           requestId: attempt.parsed.requestId,
+          ...(errorFamily ? { errorFamily } : {}),
           ...(failed ? { stderr: attempt.proc.stderr } : {}),
         },
         summary: attempt.parsed.summary,
