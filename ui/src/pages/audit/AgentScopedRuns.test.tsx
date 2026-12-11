@@ -70,10 +70,11 @@ it("links task, run, and routine destinations independently and hides private ta
   const routineTaskId = "fa340c7e-fb91-4fa6-a9e7-508510904950";
   const privateId = "c5a3949d-ba60-4039-ad35-75f41ed3e6cf";
   const runs = [
-    run("dce9239b-assignment", { issueId: ordinaryId }),
-    run("ece9239b-routine", { issueId: routineTaskId, triggeredByRoutine: true }),
-    run("fce9239b-reassignment", { issueId: routineTaskId }),
+    run("dce9239b-assignment", { issueId: ordinaryId, contextSnapshot: { issueId: privateId } }),
+    run("ece9239b-routine", { contextSnapshot: { issueId: routineTaskId, taskId: privateId }, triggeredByRoutine: true }),
+    run("fce9239b-reassignment", { contextSnapshot: { taskId: routineTaskId } }),
     run("bce9239b-private", { issueId: privateId, redacted: true }),
+    run("ace9239b-on-demand", { invocationSource: "on_demand", contextSnapshot: { taskId: [ordinaryId] } }),
   ];
   vi.mocked(issuesApi.listCompact).mockResolvedValue([
     { id: ordinaryId, companyId, title: "Update the checklist", identifier: "PAP-1" },
@@ -83,7 +84,7 @@ it("links task, run, and routine destinations independently and hides private ta
   const { container } = await renderRuns(runs);
   await waitForRow(container, 0, "Update the checklist");
 
-  const [assignment, automation, reassignment, privateRun] = [...container.querySelectorAll("li")];
+  const [assignment, automation, reassignment, privateRun, onDemand] = [...container.querySelectorAll("li")];
   const links = (row: HTMLElement) => [...row.querySelectorAll("a")].map(link => [link.textContent, link.getAttribute("href")]);
   expect(assignment.textContent).toContain("4m 12s");
   expect(assignment.querySelector("time")?.dateTime).toBe(startedAt.toISOString());
@@ -95,6 +96,10 @@ it("links task, run, and routine destinations independently and hides private ta
   expect(links(automation)).toContainEqual(["Automation", "/routines/routine"]);
   expect(links(reassignment)).toContainEqual(["Assignment", "/issues/PAP-2"]);
   expect(links(privateRun)).toEqual([]);
+  expect(onDemand.textContent).toContain("On-demand");
+  expect(links(onDemand)).toEqual([
+    ["Run ace9239b", "/agents/agent/runs/ace9239b-on-demand"],
+  ]);
   expect(issuesApi.listCompact).toHaveBeenCalledTimes(1);
   expect(issuesApi.listCompact).toHaveBeenCalledWith(companyId, expect.objectContaining({ ids: [ordinaryId, routineTaskId] }), expect.anything());
 });

@@ -6,10 +6,10 @@ import { QueryErrorState, queryViewKind } from "@/components/QueryView";
 import { StatusBadge } from "@/components/StatusBadge";
 import { routinePath } from "@/components/routine-page/routine-routes";
 import { useConnectivity, useConnectivityStore } from "@/lib/connectivity";
+import { formatRunDuration, getRunSnapshotIssueReference, invocationSourceLabel, runInvocationSource } from "@/lib/heartbeat-runs";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { formatDateTime, issueOriginRoutineId, issueUrl, relativeTime } from "@/lib/utils";
-import { formatRunDuration, readableSource } from "./runPresentation";
 
 const TASK_BATCH_SIZE = 100;
 const linkClass = "text-foreground underline decoration-border underline-offset-4 hover:decoration-current";
@@ -17,7 +17,7 @@ const columnsClass = "grid grid-cols-3 gap-3 @2xl:w-72 @2xl:shrink-0";
 
 function runTaskId(run: HeartbeatRun) {
   if (run.redacted) return null;
-  const id = run.issueId ?? run.contextSnapshot?.issueId ?? run.contextSnapshot?.taskId;
+  const id = run.issueId ?? getRunSnapshotIssueReference(run);
   return typeof id === "string" && isUuidLike(id) ? id.trim().toLowerCase() : null;
 }
 
@@ -47,12 +47,11 @@ function AgentRunRow({ run, task, taskId, loadingTask }: {
   taskId: string | null;
   loadingTask: boolean;
 }) {
-  const isAutomation = run.triggeredByRoutine || run.invocationSource === "automation";
-  const isAssignment = !isAutomation && run.invocationSource === "assignment";
-  const sourceLabel = isAutomation ? "Automation" : isAssignment ? "Assignment" : readableSource(run.invocationSource);
+  const source = runInvocationSource(run);
+  const sourceLabel = invocationSourceLabel(source);
   const taskHref = task ? issueUrl(task) : null;
   const routineId = issueOriginRoutineId(task);
-  const sourceHref = isAutomation && routineId ? routinePath(routineId) : isAssignment ? taskHref : null;
+  const sourceHref = source === "automation" && routineId ? routinePath(routineId) : source === "assignment" ? taskHref : null;
   const runLabel = `Run ${run.id.slice(0, 8)}`;
   const when = run.startedAt ?? run.createdAt;
   const duration = formatRunDuration(run);

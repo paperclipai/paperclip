@@ -9,6 +9,7 @@ import { EmptyState } from "@/components/EmptyState";
 import { QueryErrorState, useQueryView, type QueryViewState } from "@/components/QueryView";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Button } from "@/components/ui/button";
+import { formatRunDuration, invocationSourceLabel, readableSource, runInvocationSource } from "@/lib/heartbeat-runs";
 import {
   Select,
   SelectContent,
@@ -20,7 +21,6 @@ import { queryKeys } from "@/lib/queryKeys";
 import { Link, useSearchParams } from "@/lib/router";
 import { issueUrl, relativeTime } from "@/lib/utils";
 import { AgentScopedRuns } from "./AgentScopedRuns";
-import { formatRunDuration, readableSource } from "./runPresentation";
 
 const ALL = "__all";
 const RUN_LIMIT = 200;
@@ -273,6 +273,7 @@ export function AuditRuns({
           {visibleRuns.map((run) => {
             const agent = agentById.get(run.agentId);
             const summary = runSummary(run);
+            const sourceLabel = invocationSourceLabel(runInvocationSource(run));
             const duration = formatRunDuration(run);
             return (
               <li key={run.id}>
@@ -291,11 +292,11 @@ export function AuditRuns({
                       <StatusBadge status={run.status} />
                     </div>
                     <p className="mt-1 truncate text-sm text-muted-foreground">
-                      {summary ?? `${readableSource(run.invocationSource)} run`}
+                      {summary ?? `${sourceLabel} run`}
                     </p>
                   </div>
                   <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground sm:justify-end">
-                    <span className="capitalize">{readableSource(run.invocationSource)}</span>
+                    <span>{sourceLabel}</span>
                     {duration ? <span>{duration}</span> : null}
                     <time dateTime={new Date(run.createdAt).toISOString()}>
                       {relativeTime(run.createdAt)}
