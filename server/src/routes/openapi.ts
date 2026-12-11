@@ -8120,6 +8120,16 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/members/{memberId}/assigned-open-count",
+  tags: ["access"],
+  summary: "Count a member's open assigned tasks before removal",
+  description: "The true total, not capped by a list page size — it uses exactly the condition the member archive reassigns against, so a removal confirmation cannot understate how many tasks it affects. Gated like the archive itself: users:manage_permissions plus the same per-member archive check.",
+  request: { params: z.object({ companyId: z.string(), memberId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+
+registry.registerPath({
   method: "patch",
   path: "/api/companies/{companyId}/members/{memberId}",
   tags: ["access"],
@@ -11640,6 +11650,15 @@ for (const route of [
     summary: route[2],
   });
 }
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/companies/{companyId}/issues/activity",
+  tags: ["companies"],
+  summary: "Get the 14-day issue-creation activity for a company, by status and priority",
+  description: "Bounded by createdAt rather than row count, so it stays complete for the window regardless of how many issues it holds. Optionally scoped to one participant agent.",
+  query: z.object({ participantAgentId: z.string().uuid().optional() }),
+});
 
 registerCurrentRoute({
   method: "get",

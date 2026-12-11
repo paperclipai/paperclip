@@ -37,6 +37,8 @@ import { InvitesSection } from "@/components/access/InvitesSection";
 import { describeError } from "@/api/errors";
 
 const reassignmentIssueStatuses = "backlog,todo,in_progress,in_review,blocked,failed,timed_out";
+// Reassignment is a per-member action; one bounded, newest-first page is enough.
+const MEMBER_REASSIGNMENT_TASK_LIMIT = 200;
 type EditableMemberStatus = "pending" | "active" | "suspended";
 
 export function CompanyAccess() {
@@ -190,14 +192,28 @@ export function CompanyAccess() {
   );
 
   const assignedIssuesQuery = useQuery({
-    queryKey: ["access", "member-assigned-issues", selectedCompanyId ?? "", removingMember?.principalId ?? ""],
+    queryKey: ["access", "member-assigned-issues", selectedCompanyId ?? "", removingMember?.principalId ?? "", MEMBER_REASSIGNMENT_TASK_LIMIT],
     queryFn: () =>
       issuesApi.list(selectedCompanyId!, {
         assigneeUserId: removingMember!.principalId,
         status: reassignmentIssueStatuses,
+        limit: MEMBER_REASSIGNMENT_TASK_LIMIT,
+        sortField: "updated",
+        sortDir: "desc",
       }),
     enabled: !!selectedCompanyId && !!removingMember,
   });
+  // RAM-3348: the preview page above is capped at MEMBER_REASSIGNMENT_TASK_LIMIT
+  // and `archiveMember` reassigns every open assigned task, not just the
+  // preview page — the dialog must show the true total, not the page size.
+  // The count is member-scoped and gated like archiving itself, so it is only
+  // readable by whoever could actually remove this member.
+  const assignedIssuesCountQuery = useQuery({
+    queryKey: queryKeys.access.memberAssignedOpenCount(selectedCompanyId ?? "", removingMember?.id ?? ""),
+    queryFn: () => accessApi.memberAssignedOpenCount(selectedCompanyId!, removingMember!.id),
+    enabled: !!selectedCompanyId && !!removingMember,
+  });
+  const totalAssignedIssueCount = assignedIssuesCountQuery.data?.count ?? assignedIssuesQuery.data?.length ?? 0;
 
   const archiveMemberMutation = useMutation({
     mutationFn: async (input: { memberId: string; target: string }) => {
@@ -520,13 +536,13 @@ export function CompanyAccess() {
                 <div className="text-sm font-medium">{memberDisplayName(removingMember)}</div>
                 <div className="text-sm text-muted-foreground">{removingMember.user?.email || removingMember.principalId}</div>
                 <div className="mt-2 text-sm text-muted-foreground">
-                  {assignedIssuesQuery.isLoading
+                  {assignedIssuesQuery.isLoading || assignedIssuesCountQuery.isLoading
                     ? "Checking assigned tasks..."
-                    : `${assignedIssues.length} open assigned task${assignedIssues.length === 1 ? "" : "s"}`}
+                    : `${totalAssignedIssueCount} open assigned task${totalAssignedIssueCount === 1 ? "" : "s"}`}
                 </div>
               </div>
 
-              {assignedIssues.length > 0 ? (
+              {totalAssignedIssueCount > 0 ? (
                 <div className="space-y-2">
                   <div className="text-sm font-medium">Task reassignment</div>
                   <select
@@ -561,9 +577,9 @@ export function CompanyAccess() {
                         <div className="truncate text-muted-foreground">{issue.title}</div>
                       </div>
                     ))}
-                    {assignedIssues.length > 6 ? (
+                    {totalAssignedIssueCount > 6 ? (
                       <div className="px-3 py-2 text-sm text-muted-foreground">
-                        {assignedIssues.length - 6} more task{assignedIssues.length - 6 === 1 ? "" : "s"}
+                        {totalAssignedIssueCount - 6} more task{totalAssignedIssueCount - 6 === 1 ? "" : "s"}
                       </div>
                     ) : null}
                   </div>

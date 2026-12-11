@@ -63,6 +63,9 @@ const MAX_MATCHED_PROJECTS = 5;
 /** Task cap when projects are also promoted, so Tasks can't crowd them out. */
 const TASK_LIMIT_WITH_PROJECTS = 6;
 const TASK_LIMIT = 10;
+// The quick-access list renders at most TASK_LIMIT rows; one bounded,
+// most-recently-updated page backs it instead of the whole company list.
+const PALETTE_RECENT_ISSUE_LIMIT = 20;
 
 /** True when every char of `needle` appears in `haystack` in order (fuzzy). */
 function isSubsequence(needle: string, haystack: string): boolean {
@@ -163,8 +166,12 @@ export function CommandPalette() {
   const quickSearchQuery = parsedQuery.query.trim();
 
   const { data: issues = [] } = useQuery({
-    queryKey: queryKeys.issues.list(selectedCompanyId!),
-    queryFn: () => issuesApi.list(selectedCompanyId!),
+    queryKey: [...queryKeys.issues.list(selectedCompanyId!), "palette-recent", PALETTE_RECENT_ISSUE_LIMIT],
+    queryFn: () => issuesApi.list(selectedCompanyId!, {
+      limit: PALETTE_RECENT_ISSUE_LIMIT,
+      sortField: "updated",
+      sortDir: "desc",
+    }),
     enabled: !!selectedCompanyId && open && searchQuery.length === 0,
   });
 

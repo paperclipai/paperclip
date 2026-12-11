@@ -104,6 +104,7 @@ import {
   type BudgetPolicySummary,
   type HeartbeatRun,
   type AgentRuntimeState,
+  type IssueActivityDay,
   type LiveEvent,
   isResponsibleUserDenialCode,
   responsibleUserLabel,
@@ -169,6 +170,10 @@ const sourceLabels: Record<string, string> = {
   on_demand: "On-demand",
   automation: "Automation",
 };
+
+// Recent participant tasks for the dashboard list and charts; one bounded,
+// newest-first page replaces the full company participation read.
+const AGENT_RECENT_TASK_LIMIT = 200;
 
 type AgentDetailView = "dashboard" | "instructions" | "configuration" | "secrets" | "skills" | "tools" | "channels" | "runs" | "audit" | "budget";
 
@@ -423,8 +428,24 @@ export function AgentDetail() {
   });
 
   const { data: allIssues } = useQuery({
-    queryKey: [...queryKeys.issues.list(resolvedCompanyId!), "participant-agent", resolvedAgentId ?? "__none__"],
-    queryFn: () => issuesApi.list(resolvedCompanyId!, { participantAgentId: resolvedAgentId! }),
+    queryKey: [...queryKeys.issues.list(resolvedCompanyId!), "participant-agent", resolvedAgentId ?? "__none__", AGENT_RECENT_TASK_LIMIT],
+    queryFn: () => issuesApi.list(resolvedCompanyId!, {
+      participantAgentId: resolvedAgentId!,
+      limit: AGENT_RECENT_TASK_LIMIT,
+      sortField: "updated",
+      sortDir: "desc",
+    }),
+    enabled: !!resolvedCompanyId && !!resolvedAgentId && needsDashboardData,
+  });
+
+  // RAM-3348: the charts are labelled "Last 14 days" and need a complete
+  // count for that window — the recent-tasks page above is ordered by
+  // `updated` and capped at AGENT_RECENT_TASK_LIMIT, so it silently drops
+  // older-updated tasks created in the window once an agent has more than
+  // that many participated tasks.
+  const { data: issueActivity } = useQuery({
+    queryKey: queryKeys.issues.creationActivity(resolvedCompanyId!, resolvedAgentId ?? undefined),
+    queryFn: ({ signal }) => issuesApi.activity(resolvedCompanyId!, { participantAgentId: resolvedAgentId! }, { signal }),
     enabled: !!resolvedCompanyId && !!resolvedAgentId && needsDashboardData,
   });
 
@@ -442,8 +463,13 @@ export function AgentDetail() {
     staleTime: 5_000,
   });
 
-  const assignedIssues = (allIssues ?? [])
-    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+  // RAM-3348: `allIssues` is already fetched with `sortField: "updated"`,
+  // which the server orders by canonical last activity, not the raw
+  // `updatedAt` column (see `issue-updated-candidates.ts`). Re-sorting here
+  // by `updatedAt` could reorder entries the server's bounded page already
+  // chose by a different criterion, and can never recover one the page
+  // excluded — trust the server's order instead of re-deriving a different one.
+  const assignedIssues = allIssues ?? [];
   const reportsToAgent = (allAgents ?? []).find((a) => a.id === agent?.reportsTo);
   const directReports = (allAgents ?? []).filter((a) => a.reportsTo === agent?.id && a.status !== "terminated");
   const agentBudgetSummary = useMemo(() => {
@@ -1015,6 +1041,7 @@ export function AgentDetail() {
           agent={agent}
           runs={heartbeats ?? []}
           assignedIssues={assignedIssues}
+          issueActivity={issueActivity ?? []}
           runtimeState={runtimeState}
           agentId={agent.id}
           agentRouteId={canonicalAgentRef}
@@ -1301,6 +1328,7 @@ function AgentOverview({
   agent,
   runs,
   assignedIssues,
+  issueActivity,
   runtimeState,
   agentId,
   agentRouteId,
@@ -1308,6 +1336,7 @@ function AgentOverview({
   agent: AgentDetailRecord;
   runs: HeartbeatRun[];
   assignedIssues: { id: string; title: string; status: string; priority: string; identifier?: string | null; createdAt: Date }[];
+  issueActivity: IssueActivityDay[];
   runtimeState?: AgentRuntimeState;
   agentId: string;
   agentRouteId: string;
@@ -1331,11 +1360,11 @@ function AgentOverview({
         {/* PAP-411: "Tasks by Priority" chart hidden behind SHOW_TASK_PRIORITY_UI. */}
         {SHOW_TASK_PRIORITY_UI && (
           <ChartCard title="Tasks by Priority" subtitle="Last 14 days">
-            <PriorityChart issues={assignedIssues} />
+            <PriorityChart activity={issueActivity} />
           </ChartCard>
         )}
         <ChartCard title="Tasks by Status" subtitle="Last 14 days">
-          <IssueStatusChart issues={assignedIssues} />
+          <IssueStatusChart activity={issueActivity} />
         </ChartCard>
         <ChartCard title="Success Rate" subtitle="Last 14 days">
           <SuccessRateChart runs={runs} />

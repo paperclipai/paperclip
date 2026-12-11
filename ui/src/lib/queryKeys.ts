@@ -335,6 +335,9 @@ export const queryKeys = {
     allRecoveryActions: (id: string) => ["issues", id, "recovery-actions"] as const,
     list: (companyId: string) => ["issues", companyId] as const,
     listIndex: (companyId: string) => ["issues", companyId, "list-index"] as const,
+    /** Bounded, most-recently-updated index page for activity name resolution. */
+    listIndexRecent: (companyId: string, limit: number) =>
+      ["issues", companyId, "list-index-recent", limit] as const,
     onboardingFirstTask: (companyId: string) =>
       ["issues", companyId, "onboarding-first-task"] as const,
     starPromptDone: (companyId: string) =>
@@ -402,6 +405,17 @@ export const queryKeys = {
       ["issues", companyId, "created-from", issueId] as const,
     listByDescendantRoot: (companyId: string, rootIssueId: string) =>
       ["issues", companyId, "descendants", rootIssueId] as const,
+    /**
+     * The relation picker's own cycle-guard read, deliberately distinct from
+     * `listByDescendantRoot`: that key also holds the complete subtree (with
+     * blocked-by relations) rendered in the Tasks panel, and a picker's
+     * compact, capped page must never overwrite it (RAM-3348).
+     */
+    relationPickerDescendants: (companyId: string, rootIssueId: string) =>
+      ["issues", companyId, "descendants", rootIssueId, "relation-picker"] as const,
+    /** 14-day issue-creation activity for the dashboard/agent charts (RAM-3348). */
+    creationActivity: (companyId: string, participantAgentId?: string) =>
+      ["issues", companyId, "creation-activity", participantAgentId ?? "__company__"] as const,
     listByExecutionWorkspace: (
       companyId: string,
       executionWorkspaceId: string,
@@ -677,6 +691,16 @@ export const queryKeys = {
       ["access", "join-requests", companyId, status] as const,
     companyMembers: (companyId: string) =>
       ["access", "company-members", companyId] as const,
+    /**
+     * Prefix over every member's assigned-open count for one company. It
+     * lives under `access`, not `issues`, so it needs its own invalidation on
+     * task events — see `invalidateActivityQueries` in LiveUpdatesProvider.
+     */
+    memberAssignedOpenCountRoot: (companyId: string) =>
+      ["access", "member-assigned-open-count", companyId] as const,
+    /** A member's true open assigned-task count for the removal dialog (RAM-3348). */
+    memberAssignedOpenCount: (companyId: string, memberId: string) =>
+      ["access", "member-assigned-open-count", companyId, memberId] as const,
     companyUserDirectory: (companyId: string) =>
       ["access", "company-user-directory", companyId] as const,
     adminUsers: (query: string) => ["access", "admin-users", query] as const,

@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery } from "@tanstack/react-query";
 import { issuesApi } from "../api/issues";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -7,6 +7,7 @@ import { queryKeys } from "../lib/queryKeys";
 import { StatusIcon } from "../components/StatusIcon";
 
 import { EntityRow } from "../components/EntityRow";
+import { TaskListPagination } from "../components/TaskListPagination";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
@@ -14,6 +15,18 @@ import { formatDate } from "../lib/utils";
 import { ListTodo } from "lucide-react";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
+import { getNextIssuesPageOffset, mergeIssuePagesStable } from "./Issues";
+
+// Unassigned, not done/cancelled — the same rows the old full-list filter kept.
+const MY_ISSUES_ASSIGNEE_FILTER = "backlog,todo,in_progress,in_review,blocked";
+const MY_ISSUES_PAGE_SIZE = 100;
+
+export const MY_ISSUES_QUERY_FILTERS = {
+  assigneeAgentId: "null",
+  status: MY_ISSUES_ASSIGNEE_FILTER,
+  sortField: "updated",
+  sortDir: "desc",
+} as const;
 
 export function MyIssues() {
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
@@ -24,13 +37,32 @@ export function MyIssues() {
     setBreadcrumbs([{ label: "My Tasks" }]);
   }, [setBreadcrumbs]);
 
-  const issuesQuery = useQuery({
-    queryKey: queryKeys.issues.list(selectedCompanyId!),
-    queryFn: () => issuesApi.list(selectedCompanyId!),
+  const issuesQuery = useInfiniteQuery({
+    queryKey: [...queryKeys.issues.list(selectedCompanyId!), "my-issues", MY_ISSUES_ASSIGNEE_FILTER],
+    queryFn: ({ pageParam, signal }) => issuesApi.list(selectedCompanyId!, {
+      ...MY_ISSUES_QUERY_FILTERS,
+      limit: MY_ISSUES_PAGE_SIZE,
+      offset: pageParam,
+    }, { signal }),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage, _allPages, lastPageParam) =>
+      getNextIssuesPageOffset(lastPage.length, lastPageParam, MY_ISSUES_PAGE_SIZE),
     enabled: !!selectedCompanyId,
   });
-  const { data: issues, isLoading } = issuesQuery;
-  const issuesView = useQueryView(issuesQuery);
+  const myIssues = issuesQuery.data
+    ? mergeIssuePagesStable(issuesQuery.data.pages)
+    : [];
+  const isLoading = issuesQuery.isLoading;
+  const issuesView = useQueryView({
+    ...issuesQuery,
+    ...(issuesQuery.isFetchNextPageError ? { error: null, status: "success" as const } : {}),
+  });
+  const hasMore = issuesQuery.hasNextPage === true;
+  const loadingMore = issuesQuery.isFetchingNextPage;
+  const loadMore = () => {
+    if (!hasMore || loadingMore) return;
+    void issuesQuery.fetchNextPage({ cancelRefetch: false });
+  };
 
   if (!selectedCompanyId) {
     return (
@@ -60,11 +92,6 @@ export function MyIssues() {
     );
   }
 
-  // Show issues that are not assigned (user-created or unassigned)
-  const myIssues = (issues ?? []).filter(
-    (i) => !i.assigneeAgentId && !["done", "cancelled"].includes(i.status)
-  );
-
   return (
     <div className="space-y-4">
       {myIssues.length === 0 && (
@@ -91,6 +118,13 @@ export function MyIssues() {
           ))}
         </div>
       )}
+
+      <TaskListPagination
+        hasMore={hasMore}
+        isLoadingMore={loadingMore}
+        error={issuesQuery.isFetchNextPageError ? issuesQuery.failureReason : null}
+        loadMore={loadMore}
+      />
     </div>
   );
 }

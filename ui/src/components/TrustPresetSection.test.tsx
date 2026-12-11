@@ -124,4 +124,78 @@ describe("TrustPresetSection", () => {
 
     expect(typeSelect.value).toBe("root_issue");
   });
+
+  // RAM-3348 finding 3: `issueCandidates` is only ever one bounded page, so
+  // a boundary issue outside that page could never be chosen. The search
+  // box is opt-in (a caller must pass `onIssueSearchChange`) so existing
+  // callers keep today's behavior exactly.
+  it("omits the issue search box when the caller does not wire it up", () => {
+    const el = renderSection({
+      layout: "cards",
+      companyId: "company-1",
+      permissions: { trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review" } },
+      projectCandidates: [],
+      issueCandidates: [{ id: "issue-1", label: "SOC-1 · First task" }],
+      onChange: vi.fn(),
+    });
+
+    expect(el.textContent).not.toContain("Search issues by title");
+  });
+
+  it("shows an issue search box that reports typed text back to the caller", () => {
+    const onChange = vi.fn();
+    const onIssueSearchChange = vi.fn();
+    const el = renderSection({
+      layout: "cards",
+      companyId: "company-1",
+      permissions: { trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review" } },
+      projectCandidates: [],
+      issueCandidates: [{ id: "issue-1", label: "SOC-1 · First task" }],
+      onChange,
+      issueSearch: "",
+      onIssueSearchChange,
+    });
+
+    expect(el.textContent).toContain("Search issues by title");
+    const searchInput = el.querySelector<HTMLInputElement>('input[placeholder="Search by title…"]');
+    expect(searchInput).toBeTruthy();
+
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "older task");
+      searchInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    expect(onIssueSearchChange).toHaveBeenCalledWith("older task");
+  });
+
+  // Greptile, rebased-head review: searching swaps the candidate page, which
+  // can leave the saved boundary outside the options. The select must keep
+  // showing what will be saved instead of silently holding the hidden id.
+  it("keeps the selected boundary visible when search removes it from the candidates", () => {
+    const el = renderSection({
+      layout: "cards",
+      companyId: "company-1",
+      permissions: {
+        trustPreset: "low_trust_review",
+        authorizationPolicy: {
+          trustPreset: "low_trust_review",
+          trustBoundary: {
+            mode: "low_trust_review",
+            companyId: "company-1",
+            rootIssueId: "issue-outside-page-1234",
+          },
+        },
+      },
+      projectCandidates: [],
+      issueCandidates: [{ id: "issue-1", label: "SOC-1 · First task" }],
+      onChange: vi.fn(),
+      issueSearch: "older task",
+      onIssueSearchChange: vi.fn(),
+    });
+
+    const boundarySelect = el.querySelectorAll<HTMLSelectElement>("select")[1]!;
+    const options = Array.from(boundarySelect.options);
+    expect(options.some((option) => option.value === "issue-outside-page-1234")).toBe(true);
+    expect(boundarySelect.value).toBe("issue-outside-page-1234");
+  });
 });

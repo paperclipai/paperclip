@@ -3007,7 +3007,7 @@ async function getWorkspaceInheritanceIssue(
   return issue;
 }
 
-function participatedByAgentCondition(companyId: string, agentId: string) {
+export function participatedByAgentCondition(companyId: string, agentId: string) {
   return sql<boolean>`
     (
       ${issues.createdByAgentId} = ${agentId}
@@ -3515,7 +3515,7 @@ const BLOCKER_ATTENTION_PENDING_APPROVAL_STATUSES = [
 const BLOCKER_ATTENTION_OPEN_RECOVERY_ORIGIN_KIND =
   "harness_liveness_escalation";
 const BLOCKER_ATTENTION_CHILD_TERMINAL_STATUSES = ["done", "cancelled"];
-function lowTrustBoundaryIssueCondition(
+export function lowTrustBoundaryIssueCondition(
   companyId: string,
   boundary: (LowTrustBoundary & { companyId: string }) | null | undefined,
 ) {

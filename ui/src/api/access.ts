@@ -368,6 +368,16 @@ export const accessApi = {
     } = {},
   ) => api.post<ArchiveCompanyMemberResponse>(`/companies/${companyId}/members/${memberId}/archive`, input),
 
+  /**
+   * The true count of a member's open assigned tasks, matching what
+   * `archiveMember` reassigns. Gated like archiving itself, so a caller that
+   * cannot remove the member cannot read their task totals either (RAM-3348).
+   */
+  memberAssignedOpenCount: (companyId: string, memberId: string) =>
+    api.get<{ count: number }>(
+      `/companies/${companyId}/members/${memberId}/assigned-open-count`,
+    ),
+
   approveJoinRequest: (companyId: string, requestId: string) =>
     api.post<JoinRequest>(`/companies/${companyId}/join-requests/${requestId}/approve`, {}),
 

@@ -1,4 +1,4 @@
-import type { DashboardRunActivityDay, HeartbeatRun } from "@paperclipai/shared";
+import type { DashboardRunActivityDay, HeartbeatRun, IssueActivityDay } from "@paperclipai/shared";
 
 /* ---- Utilities ---- */
 
@@ -174,15 +174,30 @@ const priorityColors: Record<string, string> = {
 
 const priorityOrder = ["critical", "high", "medium", "low"] as const;
 
-export function PriorityChart({ issues }: { issues: { priority: string; createdAt: Date }[] }) {
+type PriorityChartProps =
+  | { activity: IssueActivityDay[]; issues?: never }
+  | { issues: { priority: string; createdAt: Date }[]; activity?: never };
+
+// RAM-3348: `activity` is a complete, time-bounded 14-day aggregate — use it
+// over `issues` wherever one is available. `issues` stays only for callers
+// (e.g. Storybook) that still hand this a plain issue list.
+export function PriorityChart(props: PriorityChartProps) {
   const days = getLast14Days();
   const grouped = new Map<string, Record<string, number>>();
   for (const day of days) grouped.set(day, { critical: 0, high: 0, medium: 0, low: 0 });
-  for (const issue of issues) {
-    const day = new Date(issue.createdAt).toISOString().slice(0, 10);
-    const entry = grouped.get(day);
-    if (!entry) continue;
-    if (issue.priority in entry) entry[issue.priority]++;
+  if (props.activity) {
+    for (const row of props.activity) {
+      const entry = grouped.get(row.date);
+      if (!entry) continue;
+      if (row.priority in entry) entry[row.priority] += row.count;
+    }
+  } else {
+    for (const issue of props.issues) {
+      const day = new Date(issue.createdAt).toISOString().slice(0, 10);
+      const entry = grouped.get(day);
+      if (!entry) continue;
+      if (issue.priority in entry) entry[issue.priority]++;
+    }
   }
 
   const maxValue = Math.max(...Array.from(grouped.values()).map(v => Object.values(v).reduce((a, b) => a + b, 0)), 1);
@@ -246,17 +261,31 @@ const statusLabels: Record<string, string> = {
   backlog: "Backlog",
 };
 
-export function IssueStatusChart({ issues }: { issues: { status: string; createdAt: Date }[] }) {
+type IssueStatusChartProps =
+  | { activity: IssueActivityDay[]; issues?: never }
+  | { issues: { status: string; createdAt: Date }[]; activity?: never };
+
+// RAM-3348: see PriorityChart above — prefer the complete `activity` aggregate.
+export function IssueStatusChart(props: IssueStatusChartProps) {
   const days = getLast14Days();
   const allStatuses = new Set<string>();
   const grouped = new Map<string, Record<string, number>>();
   for (const day of days) grouped.set(day, {});
-  for (const issue of issues) {
-    const day = new Date(issue.createdAt).toISOString().slice(0, 10);
-    const entry = grouped.get(day);
-    if (!entry) continue;
-    entry[issue.status] = (entry[issue.status] ?? 0) + 1;
-    allStatuses.add(issue.status);
+  if (props.activity) {
+    for (const row of props.activity) {
+      const entry = grouped.get(row.date);
+      if (!entry) continue;
+      entry[row.status] = (entry[row.status] ?? 0) + row.count;
+      allStatuses.add(row.status);
+    }
+  } else {
+    for (const issue of props.issues) {
+      const day = new Date(issue.createdAt).toISOString().slice(0, 10);
+      const entry = grouped.get(day);
+      if (!entry) continue;
+      entry[issue.status] = (entry[issue.status] ?? 0) + 1;
+      allStatuses.add(issue.status);
+    }
   }
 
   const statusOrder = ["todo", "in_progress", "in_review", "done", "blocked", "cancelled", "backlog"].filter(s => allStatuses.has(s));

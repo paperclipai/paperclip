@@ -70,6 +70,8 @@ type RoutineGroup = {
 };
 
 const builtInRoutineGroupKey = "__built_in_routines";
+// Recent routine executions shown on the Runs tab; newest-first bounded page.
+const RECENT_RUNS_LIMIT = 100;
 
 
 type RoutineFolderGroupMeta = { name: string; position?: number | null };
@@ -264,7 +266,12 @@ export function Routines() {
   const companyMembersView = useQueryView(companyMembersQuery);
   const recentRunsQuery = useQuery({
     queryKey: [...queryKeys.issues.list(selectedCompanyId!), "routine-executions"],
-    queryFn: () => issuesApi.list(selectedCompanyId!, { originKind: "routine_execution" }),
+    queryFn: () => issuesApi.list(selectedCompanyId!, {
+      originKind: "routine_execution",
+      limit: RECENT_RUNS_LIMIT,
+      sortField: "updated",
+      sortDir: "desc",
+    }),
     enabled: !!selectedCompanyId && !streamlinedUiEnabled && activeTab === "runs",
   });
   const { data: routineExecutionIssues, isLoading: recentRunsLoading } = recentRunsQuery;

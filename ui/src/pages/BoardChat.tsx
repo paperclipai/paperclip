@@ -45,6 +45,10 @@ const SPLIT_MIN_PANE_PX = 280;
 /** Chat pane share of width below the divider (agent feed gets the rest). */
 const DEFAULT_CHAT_FRACTION = 2 / 3;
 
+// The standing "Board Operations" task anchor; a small bounded search finds it.
+const BOARD_OPERATIONS_QUERY = "Board Operations";
+const BOARD_OPERATIONS_SEARCH_LIMIT = 20;
+
 
 /** Wrapped markdown in bubbles; pre/table scroll horizontally when needed. */
 const BOARD_CHAT_MARKDOWN_CLASS =
@@ -284,10 +288,18 @@ export function BoardChat() {
     return active?.title ?? null;
   }, [goals]);
 
-  // Find or detect the board operations issue
+  // Find or detect the board operations issue. Only the standing "Board
+  // Operations" task is needed, so a server-side search with a small bound
+  // replaces the unbounded company index.
   const { data: issues } = useQuery({
-    queryKey: queryKeys.issues.listIndex(selectedCompanyId!),
-    queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, { projection: "index" }, { signal }),
+    queryKey: [...queryKeys.issues.search(selectedCompanyId!, BOARD_OPERATIONS_QUERY, undefined, BOARD_OPERATIONS_SEARCH_LIMIT), "board-chat-issue"],
+    queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, {
+      projection: "index",
+      q: BOARD_OPERATIONS_QUERY,
+      limit: BOARD_OPERATIONS_SEARCH_LIMIT,
+      sortField: "updated",
+      sortDir: "desc",
+    }, { signal }),
     enabled: !!selectedCompanyId,
   });
 

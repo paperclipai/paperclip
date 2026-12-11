@@ -45,6 +45,23 @@ type MemberArchiveInput = {
   } | null;
 };
 
+/**
+ * The single definition of "open" for a user's assigned issues, shared by
+ * `archiveMember`'s reassignment and `countOpenAssignedIssues`'s preview
+ * count (RAM-3348). Keeping one shared condition means the count a removal
+ * dialog shows can never drift from the set `archiveMember` actually
+ * reassigns — unlike routing the count through the generic issue-list
+ * service, whose broader filter stack (visibility, idle-Slack, etc.) can
+ * exclude rows `archiveMember`'s plain SQL still reassigns.
+ */
+export function openAssignedIssueCondition(companyId: string, userId: string) {
+  return and(
+    eq(issues.companyId, companyId),
+    eq(issues.assigneeUserId, userId),
+    sql`${issues.status} not in ('done', 'cancelled')`,
+  )!;
+}
+
 export function accessService(db: Db) {
   const authorization = authorizationService(db);
 
@@ -755,11 +772,7 @@ export function accessService(db: Db) {
         assigneeUserId: input.reassignment?.assigneeUserId ?? null,
         updatedAt: now,
       };
-      const assignedOpenIssueWhere = and(
-        eq(issues.companyId, companyId),
-        eq(issues.assigneeUserId, existing.principalId),
-        sql`${issues.status} not in ('done', 'cancelled')`,
-      );
+      const assignedOpenIssueWhere = openAssignedIssueCondition(companyId, existing.principalId);
       await notifyNativeStatusReassessment(tx, { companyId });
       await notifyDeferredExecutionEligibility(tx, { companyId });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
@@ -809,6 +822,19 @@ export function accessService(db: Db) {
         reassignedIssueCount: resetInProgress.length + reassigned.length,
       };
     });
+  }
+
+  /**
+   * The true count behind `archiveMember`'s reassignment, for a removal
+   * dialog that must not understate how many tasks the action affects
+   * (RAM-3348). Uses the exact same condition as the reassignment itself.
+   */
+  async function countOpenAssignedIssues(companyId: string, userId: string) {
+    const [row] = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(issues)
+      .where(openAssignedIssueCondition(companyId, userId));
+    return Number(row?.count ?? 0);
   }
 
   async function promoteInstanceAdmin(userId: string) {
@@ -1246,6 +1272,7 @@ export function accessService(db: Db) {
     copyActiveUserMemberships,
     ensureRoleDefaultGrants,
     archiveMember,
+    countOpenAssignedIssues,
     setMemberPermissions,
     updateMemberAndPermissions,
     promoteInstanceAdmin,

@@ -1,4 +1,4 @@
-import type { IssueInboxArchiveFilter, SetIssueTitle } from "@paperclipai/shared";
+import type { IssueActivityDay, IssueInboxArchiveFilter, SetIssueTitle } from "@paperclipai/shared";
 import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS, type IssueChatBootstrap } from "@paperclipai/shared";
 import type { RunForIssue } from "./activity";
 import type { ActiveRunForIssue, LiveRunForIssue } from "./heartbeats";
@@ -385,6 +385,22 @@ export const issuesApi = {
       `/companies/${companyId}/issues/count?${params.toString()}`,
     );
   },
+  /**
+   * The 14-day issue-creation activity for the charts, grouped by day,
+   * status, and priority. Bounded by `createdAt`, not by row count — safe
+   * to feed straight into a chart without truncating the window. See
+   * RAM-3348.
+   */
+  activity: (companyId: string, filters: { participantAgentId?: string } = {}, options?: RequestOptions) => {
+    const params = new URLSearchParams();
+    if (filters.participantAgentId) params.set("participantAgentId", filters.participantAgentId);
+    const query = params.toString();
+    return api.get<IssueActivityDay[]>(
+      `/companies/${companyId}/issues/activity${query ? `?${query}` : ""}`,
+      options,
+    );
+  },
+
   listLabels: (companyId: string) =>
     api.get<IssueLabel[]>(`/companies/${companyId}/labels`),
   createLabel: (companyId: string, data: { name: string; color: string }) =>

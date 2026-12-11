@@ -319,6 +319,9 @@ export function runDetailRefetchIntervalMs(status: HeartbeatRun["status"]): 5000
 
 const UNTITLED_AGENT_VIEWS: ReadonlySet<AgentDetailView> = new Set(["overview", "instructions", "budgets"]);
 const OVERVIEW_ACTIVITY_LIMIT = 200;
+// Recent participant tasks for the overview list and charts; one bounded,
+// newest-first page replaces the full company participation read.
+const AGENT_RECENT_TASK_LIMIT = 200;
 
 function agentViewDescription(view: AgentDetailView, name: string): string | null {
   switch (view) {
@@ -520,8 +523,13 @@ export function AgentDetail() {
   });
 
   const { data: allIssues } = useQuery({
-    queryKey: [...queryKeys.issues.list(resolvedCompanyId!), "participant-agent", resolvedAgentId ?? "__none__"],
-    queryFn: () => issuesApi.list(resolvedCompanyId!, { participantAgentId: resolvedAgentId! }),
+    queryKey: [...queryKeys.issues.list(resolvedCompanyId!), "participant-agent", resolvedAgentId ?? "__none__", AGENT_RECENT_TASK_LIMIT],
+    queryFn: () => issuesApi.list(resolvedCompanyId!, {
+      participantAgentId: resolvedAgentId!,
+      limit: AGENT_RECENT_TASK_LIMIT,
+      sortField: "updated",
+      sortDir: "desc",
+    }),
     enabled: !!resolvedCompanyId && !!resolvedAgentId && needsOverviewData,
   });
 
@@ -543,10 +551,12 @@ export function AgentDetail() {
     enabled: Boolean(resolvedCompanyId && needsOverviewData),
   });
 
-  const assignedIssues = useMemo(
-    () => [...(allIssues ?? [])].sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()),
-    [allIssues],
-  );
+  // RAM-3348: `allIssues` is already fetched with `sortField: "updated"`,
+  // which the server orders by canonical last activity, not the raw
+  // `updatedAt` column. Re-sorting by `updatedAt` here could reorder entries
+  // the server's bounded page already chose by a different criterion, and
+  // can never recover one the page excluded — trust the server's order.
+  const assignedIssues = allIssues ?? [];
   const reportsToAgent = (allAgents ?? []).find((a) => a.id === agent?.reportsTo);
   const [historyOpen, setHistoryOpen] = useState(false);
   const headerUpdate = useMutation({

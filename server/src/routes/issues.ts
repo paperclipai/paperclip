@@ -23,6 +23,7 @@ import { registerIssueDocumentBatchRoute } from "./issue-document-batch.js";
 import { pullRequestWorkProductsQueryError, pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { activityService } from "../services/activity.js";
+import { issueActivityService } from "../services/issue-activity.js";
 import { listIssueNavigationState, listIssueReadAuthzRows, listIssueSummaries } from "../services/issue-summaries.js";
 import { listIssueStatusBlockerAttention } from "../services/issue-status-presentation.js";
 import { assertNoCaseHandoffMutation } from "../services/heartbeat/case-handoff-lifecycle.js";
@@ -3803,6 +3804,7 @@ export function issueRoutes(
   subscribeIssueListInvalidation();
   const router = Router();
   const svc = issueService(db);
+  const issueActivity = issueActivityService(db);
   const runRedactions = createRunSecretRedactionRegistry(db);
   const access = accessService(db);
   const secretProposals = createSecretProposalsService(db);
@@ -9638,6 +9640,50 @@ export function issueRoutes(
       identicalInFlightCount: coordinated.identicalInFlightCount,
     });
     res.json(coordinated.response.body);
+  });
+
+  // RAM-3348: a dedicated, time-bounded aggregate for the 14-day "created
+  // issues" charts. Grouped and bounded by createdAt in SQL so it is complete
+  // for the window, unlike re-bucketing a capped recent-issues page.
+  router.get("/companies/:companyId/issues/activity", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    if (isTaskBridgeKeyActor(req)) {
+      res.status(403).json({
+        error: "Task bridge keys cannot use company-wide issue activity APIs",
+      });
+      return;
+    }
+    const participantAgentId = req.query.participantAgentId as string | undefined;
+    const readCondition = await issueReadSqlCondition(db, req.actor);
+    if (await actorCanReadCompanyScope(req, companyId)) {
+      res.json(await issueActivity.last14Days(companyId, { participantAgentId, readCondition }));
+      return;
+    }
+    // Mirror the sibling company-wide list/count reads: an actor without
+    // company-scope access is either denied outright or, as a low-trust
+    // agent, confined to its containment boundary. Returning the
+    // company-wide aggregate unconfined here would leak day/status/priority
+    // counts for tasks outside that boundary — more granular than the
+    // dashboard's coarse totals, so it cannot be treated as public.
+    const trustResolution =
+      req.actor.type === "agent"
+        ? await resolveAgentTrustForIssue(
+            { agentId: req.actor.agentId, runId: req.actor.runId },
+            companyId,
+            null,
+          )
+        : null;
+    if (trustResolution?.kind === "denied") throw forbidden(trustResolution.detail);
+    if (trustResolution?.kind === "low_trust_review") {
+      res.json(await issueActivity.last14Days(companyId, {
+        participantAgentId,
+        readCondition,
+        lowTrustBoundary: trustResolution.boundary,
+      }));
+      return;
+    }
+    res.status(403).json({ error: "Issue activity is outside this actor's authorization boundary" });
   });
 
   router.get("/companies/:companyId/issues/count", async (req, res) => {

@@ -14,6 +14,7 @@ const updateMemberMock = vi.hoisted(() => vi.fn());
 const archiveMemberMock = vi.hoisted(() => vi.fn());
 const listAgentsMock = vi.hoisted(() => vi.fn());
 const listIssuesMock = vi.hoisted(() => vi.fn());
+const assignedOpenCountMock = vi.hoisted(() => vi.fn());
 const mockUsePluginSlots = vi.hoisted(() => vi.fn());
 const mockNavigate = vi.hoisted(() => vi.fn());
 const listInvitesMock = vi.hoisted(() => vi.fn());
@@ -39,6 +40,8 @@ vi.mock("@/api/access", () => ({
     listInvites: (companyId: string, options: unknown) => listInvitesMock(companyId, options),
     createCompanyInvite: vi.fn(),
     revokeInvite: vi.fn(),
+    memberAssignedOpenCount: (companyId: string, memberId: string) =>
+      assignedOpenCountMock(companyId, memberId),
   },
 }));
 
@@ -211,6 +214,7 @@ describe("CompanyAccess", () => {
         status: "todo",
       },
     ]);
+    assignedOpenCountMock.mockResolvedValue({ count: 1 });
     mockUsePluginSlots.mockReturnValue({
       slots: [],
       isLoading: false,
@@ -373,6 +377,55 @@ describe("CompanyAccess", () => {
     expect(archiveMemberMock).toHaveBeenCalledWith("company-1", "member-1", {
       reassignment: { assigneeAgentId: null, assigneeUserId: "user-2" },
     });
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  // RAM-3348 finding 4: MEMBER_REASSIGNMENT_TASK_LIMIT caps the preview page
+  // at 200, but `archiveMember` reassigns every open assigned task. The
+  // dialog must show the true total from the dedicated count endpoint, not
+  // the preview page's length, so it never understates the action's blast
+  // radius.
+  it("shows the true assigned-task total, not the capped preview page's length", async () => {
+    listIssuesMock.mockResolvedValue(
+      Array.from({ length: 6 }, (_, index) => ({
+        id: `issue-${index}`,
+        identifier: `PAP-${index}`,
+        title: `Preview task ${index}`,
+        status: "todo",
+      })),
+    );
+    assignedOpenCountMock.mockResolvedValue({ count: 250 });
+
+    const root = createRoot(container);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <CompanyAccess />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    await flushReact();
+
+    const removeButtons = Array.from(container.querySelectorAll("button")).filter(
+      (button) => button.textContent?.includes("Remove"),
+    );
+    await act(async () => {
+      removeButtons[0]?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flushReact();
+    await flushReact();
+
+    expect(document.body.textContent).toContain("250 open assigned tasks");
+    expect(document.body.textContent).not.toContain("6 open assigned tasks");
+    expect(document.body.textContent).toContain("244 more tasks");
 
     await act(async () => {
       root.unmount();
