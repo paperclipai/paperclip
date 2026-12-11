@@ -750,6 +750,56 @@ describe("issue comment reopen routes", () => {
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
   });
 
+  describe("agent clientRequestId", () => {
+    const agentId = "33333333-3333-4333-8333-333333333333";
+    const requestId = "88888888-8888-4888-8888-888888888888";
+    const agentActor = () => ({
+      type: "agent", agentId, companyId: "company-1", source: "agent_key",
+      runId: "77777777-7777-4777-8777-777777777777",
+    });
+
+    it("returns the stored comment for a replayed agent key without reopening or waking", async () => {
+      const issue = makeIssue("done");
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.addComment.mockResolvedValue({
+        id: "comment-1", issueId: issue.id, companyId: "company-1", body: "hello",
+        createdAt: new Date(), updatedAt: new Date(), authorAgentId: agentId, authorUserId: null,
+        createdByRunId: "66666666-6666-4666-8666-666666666666",
+      });
+      const selectFrom = mockDbSelectFrom.getMockImplementation()!;
+      mockDbSelectFrom.mockImplementation((table) => getTableName(table as Parameters<typeof getTableName>[0]) === "issue_comments"
+        ? { where: vi.fn(() => Object.assign(Promise.resolve([{ id: "comment-1" }]), { for: async () => [{ id: "comment-1" }] })) } as any : selectFrom(table));
+      const response = await request(await installActor(createApp(), agentActor())).post(`/api/issues/${issue.id}/comments`)
+        .send({ body: "hello", clientRequestId: requestId });
+      expect(response.status).toBe(201);
+      expect(response.body.id).toBe("comment-1");
+      expect(mockIssueService.addComment).toHaveBeenCalledWith(
+        issue.id, "hello", { agentId, runId: agentActor().runId },
+        expect.objectContaining({ clientRequestId: requestId, authorType: "agent" }),
+      );
+      expect(mockLogActivity).toHaveBeenCalledTimes(1);
+      expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+        actorType: "agent", actorId: agentId, agentId, runId: "66666666-6666-4666-8666-666666666666",
+        action: "issue.comment_added",
+        details: expect.objectContaining({ commentId: "comment-1", source: "comment_receipt_recovery" }),
+      }), expect.anything());
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+    });
+
+    it("passes the key to addComment on the first agent write", async () => {
+      const issue = makeIssue("todo");
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
+        allowed: true, action: input.action, reason: "allow_visible_issue_write", explanation: "Allowed.",
+      }));
+      const response = await request(await installActor(createApp(), agentActor())).post(`/api/issues/${issue.id}/comments`)
+        .send({ body: "hello", clientRequestId: requestId });
+      expect(response.status).toBe(201);
+      expect(mockIssueService.addComment.mock.calls[0]?.[3]).toMatchObject({ clientRequestId: requestId, authorType: "agent" });
+    });
+  });
+
   it("treats reopen=true as a no-op when the issue is already open", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("todo"));
     mockIssueService.update.mockImplementation(
