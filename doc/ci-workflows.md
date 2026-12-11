@@ -55,7 +55,12 @@ already merged, while rejecting any diverged `master`. `pr-trusted.yml` isolates
 cancel each other. `Merge queue checks` shares `PR`'s single default Vitest
 contention retry (surfaced by `scripts/ci/retry-reporter.mjs`), while post-merge
 `Cloud readiness` and `Release Verify` keep zero retries and full exact-source
-coverage on `master` before npm canary or Docker image publication. When
+coverage on `master` before npm canary or Docker image publication. When an AWS
+Spot worker is reclaimed mid-run during `Merge queue checks` and every failed
+job ended from runner loss, `ci-runner-loss-rerun.yml` automatically re-enables
+squash auto-merge for the evicted PR's unchanged head commit (capped at two
+automatic re-enqueues per head commit) so Spot reclamations do not require
+manual re-queuing. When
 `CORE_RELEASE_AWS_ENABLED=true`, `docker-merge-group.yml` skips hosted prebuilds
 because `docker.yml` builds directly on the dedicated 32-vCPU AWS image builders
 without waiting for queue artifacts.
