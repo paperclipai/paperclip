@@ -49,7 +49,7 @@ import {
   GOOGLE_WORKSPACE_CONNECTOR_PROFILES,
   CONNECTABLE_APP_DEFINITIONS,
   normalizeConnectionQuery,
-  nativeConnectorRequiresCustomerOAuthApp,
+  nativeConnectorYieldsToAggregators,
 } from "@paperclipai/shared";
 import { useLocation, useNavigate, useParams } from "@/lib/router";
 import { PLUGIN_CATEGORIES, PLUGIN_CATEGORY_ORDER, PLUGIN_GRID, PluginCategories, PluginShelf, PluginTile, isPluginCategoryId, pluginCategoryId, pluginCategorySectionId, type PluginCategoryId, type PluginTileState } from "./PluginMarketplace";
@@ -239,21 +239,12 @@ function chatProviderForSlug(slug: string): ChatProvider | null {
 
 function chatConnectHref(
   slug: string,
-  toolHref: string | null,
   agentId?: string | null,
 ): string | null {
   const definition = getAppStoreDefinition(slug);
   const provider = chatProviderForSlug(slug);
   if (!definition || !provider) return null;
-  const params = new URLSearchParams({ provider });
-  const hasToolMethod = definition.methods.some(
-    (method) => method.purpose === "tool" && method.transport !== "chat_sdk",
-  );
-  const effectiveToolHref = hasToolMethod
-    ? (toolHref ?? `/apps/connect?source=${slug}`)
-    : null;
-  if (effectiveToolHref) params.set("toolHref", effectiveToolHref);
-  else params.set("purpose", "chat");
+  const params = new URLSearchParams({ provider, purpose: "chat" });
   if (agentId) params.set("agentId", agentId);
   return `/apps/chat/connect?${params.toString()}`;
 }
@@ -399,11 +390,7 @@ function connectorAction(
   if (row.aggregatorApp && isInstalled(row)) return { label: "Manage", href: null };
   const applicationId = row.applications[0]?.id ?? null;
   const chatHref = (row.slug === "agentmail" || chatConnectorsEnabled)
-    ? chatConnectHref(
-        row.slug,
-        row.entry ? connectHrefFor(row.entry) : null,
-        agentId,
-      )
+    ? chatConnectHref(row.slug, agentId)
     : null;
   if (row.connections.length > 0 || row.chatEndpoints.length > 0) {
     if (chatHref) return { label: "Add connection", href: chatHref };
@@ -487,7 +474,9 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const { enabled: memoryConnectorsEnabled } = useMemoryConnectorsEnabled();
   const connectorAvailability = useConnectorAvailability();
   const googleWorkspaceConnectorEnabled = connectorAvailability.enabled(getConnectableAppDefinition("google-workspace"));
-  const cloudManaged = useCloudInstance()?.managed === true;
+  const cloudInstance = useCloudInstance();
+  const cloudManaged = cloudInstance?.managed === true;
+  const nativeConnectorYieldOverrides = cloudInstance?.nativeConnectorYieldOverrides;
   const { setBreadcrumbs } = useBreadcrumbs();
   const { status: connectivityStatus } = useConnectivity();
   const [query, setQuery] = useState("");
@@ -845,9 +834,10 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
 
     // Native definitions take precedence even when temporarily hidden or unavailable.
     // Public metadata never creates an application, account, or installed status.
-    // On Cloud, a native connector whose every setup path needs a customer-created
-    // OAuth app (such as Slack without Chat connectors) yields new setup to the
-    // aggregators' managed sign-in. Saved native accounts keep their native row.
+    // On Cloud, eligible native connectors whose every setup path needs a
+    // customer-created OAuth app yield new setup to MCP aggregators unless the
+    // connector declares `preferNativeSetup` or the deployment overrides yield
+    // policy. Saved native accounts always keep their native row.
     // Rows hold their final connections and chat endpoints from here on, so each slug's
     // answer is fixed for this pass. Cache it: the checks below ask once per catalog app.
     const yieldDecisions = new Map<string, boolean>();
@@ -859,14 +849,25 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       if (row?.connections.length || row?.chatEndpoints.length) yields = false;
       else if (!googleWorkspaceConnectorEnabled && BUILT_IN_GOOGLE_CONNECTOR_SLUGS.has(slug)) yields = true;
       else {
-        // Decide from the declared methods: the gallery drops a Cloud managed method
+        // Decide from the declared definition: the gallery drops a Cloud managed method
         // whose broker profile is unavailable, and that must not change setup routes.
-        const declaredMethods = getAppStoreDefinition(slug)?.methods ?? row?.entry?.methods;
+        const declared = getAppStoreDefinition(slug);
+        const declaredMethods = declared?.methods ?? row?.entry?.methods;
         yields = cloudManaged && Boolean(row?.entry)
           && (managedCatalogIdentities.has(aggregatorAppIdentity(row!.slug)) || managedCatalogIdentities.has(aggregatorAppIdentity(row!.name)))
-          && nativeConnectorRequiresCustomerOAuthApp({ ...row!.entry!, methods: declaredMethods ?? [] }, {
-            enableChatConnectors: chatConnectorsEnabled,
-          });
+          && nativeConnectorYieldsToAggregators(
+            {
+              ...row!.entry!,
+              ...(declared?.preferNativeSetup !== undefined ? { preferNativeSetup: declared.preferNativeSetup } : {}),
+              methods: declaredMethods ?? [],
+            },
+            {
+              enableChatConnectors: chatConnectorsEnabled,
+            },
+            {
+              overrides: nativeConnectorYieldOverrides,
+            },
+          );
       }
       yieldDecisions.set(slug, yields);
       return yields;
@@ -938,6 +939,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     galleryQuery.data,
     googleWorkspaceConnectorEnabled,
     cloudManaged,
+    nativeConnectorYieldOverrides,
     managedCatalog,
     managedCatalogIdentities,
     upstreamAppsBySlug,

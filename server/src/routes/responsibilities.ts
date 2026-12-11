@@ -121,7 +121,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
 
   async function assertCompanyRead(req: Request, companyId: string) {
     assertCompanyAccess(req, companyId);
-    if (req.actor.type !== "board" && req.actor.type !== "agent") throw forbidden("Board or agent access required");
+    if (req.actor.type !== "board" && req.actor.type !== "agent") throw forbidden("User or agent access required");
     await assertAgentCompanyScope(req, companyId);
   }
 

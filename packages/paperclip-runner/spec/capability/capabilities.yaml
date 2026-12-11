@@ -270,11 +270,11 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:requesting-board-approval:385",
+      "id": "skill:skills/paperclip/SKILL.md:requesting-approval:385",
       "sourceKind": "skill_heading",
       "sourceAnchor": "skills/paperclip/SKILL.md:385",
-      "title": "Requesting Board Approval",
-      "expectedSemantics": "Skill guidance headed “Requesting Board Approval”.",
+      "title": "Requesting Approval",
+      "expectedSemantics": "Skill guidance headed “Requesting Approval”.",
       "primaryDisposition": "optional_agent_tool",
       "requiredGrants": [],
       "assertionClasses": [
@@ -885,11 +885,11 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:worked-example-report-a-board-user-s-mine-inbox:501",
+      "id": "skill:skills/paperclip/references/api-reference.md:worked-example-report-a-user-s-mine-inbox:501",
       "sourceKind": "skill_heading",
       "sourceAnchor": "skills/paperclip/references/api-reference.md:501",
-      "title": "Worked Example: Report A Board User's Mine Inbox",
-      "expectedSemantics": "Skill guidance headed “Worked Example: Report A Board User's Mine Inbox”.",
+      "title": "Worked Example: Report a User's Mine Inbox",
+      "expectedSemantics": "Skill guidance headed “Worked Example: Report a User's Mine Inbox”.",
       "primaryDisposition": "control_plane_owned",
       "requiredGrants": [],
       "assertionClasses": [
@@ -900,11 +900,11 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:board-user-created-the-requesting-issue:506",
+      "id": "skill:skills/paperclip/references/api-reference.md:the-user-created-the-requesting-issue:506",
       "sourceKind": "skill_heading",
       "sourceAnchor": "skills/paperclip/references/api-reference.md:506",
-      "title": "Board user created the requesting issue.",
-      "expectedSemantics": "Skill guidance headed “Board user created the requesting issue.”.",
+      "title": "The user created the requesting issue.",
+      "expectedSemantics": "Skill guidance headed “The user created the requesting issue.”.",
       "primaryDisposition": "optional_agent_tool",
       "requiredGrants": [],
       "assertionClasses": [
@@ -915,11 +915,11 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:fetch-the-board-user-s-mine-inbox-issues:510",
+      "id": "skill:skills/paperclip/references/api-reference.md:fetch-the-requesting-user-s-mine-inbox-issues:510",
       "sourceKind": "skill_heading",
       "sourceAnchor": "skills/paperclip/references/api-reference.md:510",
-      "title": "Fetch the board user's Mine inbox issues.",
-      "expectedSemantics": "Skill guidance headed “Fetch the board user's Mine inbox issues.”.",
+      "title": "Fetch the requesting user's Mine inbox issues.",
+      "expectedSemantics": "Skill guidance headed “Fetch the requesting user's Mine inbox issues.”.",
       "primaryDisposition": "control_plane_owned",
       "requiredGrants": [],
       "assertionClasses": [
@@ -930,11 +930,11 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:summarize-it-back-to-the-board-in-a-comment-or-document:524",
+      "id": "skill:skills/paperclip/references/api-reference.md:summarize-it-for-the-requester-in-a-comment-or-document:524",
       "sourceKind": "skill_heading",
       "sourceAnchor": "skills/paperclip/references/api-reference.md:524",
-      "title": "Summarize it back to the board in a comment or document.",
-      "expectedSemantics": "Skill guidance headed “Summarize it back to the board in a comment or document.”.",
+      "title": "Summarize it for the requester in a comment or document.",
+      "expectedSemantics": "Skill guidance headed “Summarize it for the requester in a comment or document.”.",
       "primaryDisposition": "always_agent_tool",
       "requiredGrants": [],
       "assertionClasses": [
@@ -1230,11 +1230,11 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:company-branding-ceo-board:705",
+      "id": "skill:skills/paperclip/references/api-reference.md:company-branding-ceo-users:705",
       "sourceKind": "skill_heading",
       "sourceAnchor": "skills/paperclip/references/api-reference.md:705",
-      "title": "Company Branding (CEO / Board)",
-      "expectedSemantics": "Skill guidance headed “Company Branding (CEO / Board)”.",
+      "title": "Company Branding (CEO / Users)",
+      "expectedSemantics": "Skill guidance headed “Company Branding (CEO / Users)”.",
       "primaryDisposition": "optional_agent_tool",
       "requiredGrants": [],
       "assertionClasses": [

@@ -1,4 +1,5 @@
 import { slackPublicationCard } from "../slack/cards.js";
+import { telegramPublicationCard } from "../telegram/interactions.js";
 import type { PublicationTransportInput } from "./types.js";
 import { createPhotonPublicationDelivery } from "../imessage-photon/publications.js";
 import { createOutboundAttachments } from "../outbound-attachments.js";
@@ -121,6 +122,7 @@ function safeCardForPublication(
   provider: ChatProvider,
 ) {
   if (provider === "slack") return slackPublicationCard(payload);
+  if (provider === "telegram") return telegramPublicationCard(payload);
   if (!payload.card) return null;
   const children = [];
   if (payload.card.body) children.push(CardText(payload.card.body));
@@ -130,12 +132,7 @@ function safeCardForPublication(
           id: action.actionId,
           label: action.label,
           style: action.style ?? "default",
-          // Telegram encodes both id and value into callback_data, whose hard
-          // limit is 64 bytes. Its opaque action id resolves through the
-          // durable token ledger, so repeating the interaction UUID is both
-          // unnecessary and too large. Other adapters retain the value as a
-          // defense-in-depth binding supported by their larger envelopes.
-          value: provider === "telegram" ? undefined : payload.interactionId,
+          value: payload.interactionId,
           actionType: isChatQuestionFormOpenActionId(action.actionId)
             ? "modal"
             : undefined,

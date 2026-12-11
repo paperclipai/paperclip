@@ -6,6 +6,8 @@ export const MAX_ENVIRONMENT_TASK_FILE_BYTES = 10 * 1024 * 1024;
 const taskFilePath = z.string().min(1).max(2000).refine(value =>
   !/[\\\u0000-\u001f\u007f]/u.test(value) && !/^[a-z][a-z0-9+.-]*:/iu.test(value) &&
   value.replace(/^\//u, "").split("/").every(part => part !== "" && part !== "." && part !== ".."), "Expected a canonical task file path");
+// write_file targets only the task's prepared workspace, so absolute paths are never valid.
+const workspaceFilePath = taskFilePath.refine(value => !value.startsWith("/"), "Expected a workspace-relative path");
 // Provider IDs are opaque; providers validate their own addressing constraints.
 const providerId = z.string().min(1);
 // PRP identity.schema.json stableId.
@@ -177,6 +179,20 @@ export const environmentTaskOperationSchema = z.discriminatedUnion("kind", [
     path: taskFilePath, maxBytes: z.number().int().positive().max(MAX_ENVIRONMENT_TASK_FILE_BYTES),
     projectIds: z.array(z.string().uuid()).max(64).refine(ids => new Set(ids).size === ids.length, "Duplicate project IDs"),
   }).strict(),
+  /**
+   * Create one verified file in the active task's workspace. `create` never replaces an
+   * existing file: identical bytes answer `identical`, anything else `conflict`. `verify`
+   * only compares an existing file, for a retry whose earlier outcome is unknown. A provider
+   * answers `verify` only after every earlier `create` for the same task and path has
+   * published or can no longer publish, so `missing` is final.
+   */
+  z.object({ kind: z.literal("write_file"), identity: durableIdentity,
+    path: workspaceFilePath, mode: z.enum(["create", "verify"]),
+    base64: z.string().min(1).max(4 * Math.ceil(MAX_ENVIRONMENT_TASK_FILE_BYTES / 3)),
+    byteSize: z.number().int().positive().max(MAX_ENVIRONMENT_TASK_FILE_BYTES),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    projectIds: z.array(z.string().uuid()).max(64).refine(ids => new Set(ids).size === ids.length, "Duplicate project IDs"),
+  }).strict(),
   z.object({ kind: z.literal("read_state"), identity: durableIdentity, resumeFrom: providerId.optional() }).strict(),
   z.object({ kind: z.literal("archive_state"), priorIdentity: durableIdentity,
     archiveKey: z.string().regex(/^[a-f0-9]{24}$/), resumeFrom: providerId }).strict(),
@@ -229,6 +245,12 @@ export const environmentTaskResultSchema = z.discriminatedUnion("kind", [
     byteSize: z.number().int().nonnegative().max(MAX_ENVIRONMENT_TASK_FILE_BYTES),
     sha256: z.string().regex(/^[a-f0-9]{64}$/),
   }).strict(),
+  /** `created` and `identical` describe the file now at the path; the others leave it untouched. */
+  z.object({ kind: z.literal("file_write"), taskId: providerId,
+    outcome: z.enum(["created", "identical", "conflict", "missing"]),
+    byteSize: z.number().int().nonnegative().max(MAX_ENVIRONMENT_TASK_FILE_BYTES).optional(),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  }).strict(),
   z.object({ kind: z.literal("state"), taskId: providerId, state: z.record(z.string(), z.unknown()) }).strict(),
   z.object({ kind: z.literal("prepared"), taskId: providerId, launch: preparedLaunch, projectAuthCheckAtSubmit: z.literal(true).optional(),
     projectAuthChecked: z.literal(true).optional() }).strict(),
@@ -247,6 +269,7 @@ export const environmentTaskResultSchema = z.discriminatedUnion("kind", [
     freshWorkspaceVersion: z.literal(1).optional(),
     projectAuthCheckVersion: z.literal(1).optional(),
     workspaceFileReadVersion: z.literal(1).optional(),
+    workspaceFileWriteVersion: z.literal(1).optional(),
     githubCredentialBrokerVersion: z.literal(1).optional(),
     configuredEnvironmentVersion: z.literal(1).optional(),
     resumeLaunchInputsVersion: z.literal(1).optional(),
@@ -320,7 +343,7 @@ export function parseEnvironmentTaskResult(operation: PluginEnvironmentTaskOpera
     }
     return result;
   }
-  const expected = operation.kind === "release" ? "released" : operation.kind === "resume" ? "resume" : operation.kind === "read_file" ? "file" : operation.kind === "describe" ? "description" : operation.kind === "prepare" ? "prepared" : operation.kind === "check_project_auth" ? "project_auth" : ["read_state", "archive_state"].includes(operation.kind) ? "state" : ["status", "connection", "credentials", "copilot_metadata"].includes(operation.kind) ? operation.kind : "accepted";
+  const expected = operation.kind === "release" ? "released" : operation.kind === "resume" ? "resume" : operation.kind === "read_file" ? "file" : operation.kind === "write_file" ? "file_write" : operation.kind === "describe" ? "description" : operation.kind === "prepare" ? "prepared" : operation.kind === "check_project_auth" ? "project_auth" : ["read_state", "archive_state"].includes(operation.kind) ? "state" : ["status", "connection", "credentials", "copilot_metadata"].includes(operation.kind) ? operation.kind : "accepted";
   const rejectedSubmit = operation.kind === "submit" && result.kind === "admission_rejected";
   if (result.taskId !== taskId || (result.kind !== expected && !rejectedSubmit)) throw new Error("Invalid plugin-provided Runner execution response");
   if (operation.kind === "resume" && result.kind === "resume" && operation.runner && result.outcome === "resumed" && !result.runner) {

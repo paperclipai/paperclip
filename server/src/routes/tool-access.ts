@@ -90,6 +90,7 @@ import {
   invalidatePaperclipCloudConnectorCapabilities,
   type PaperclipCloudConnector,
   paperclipCloudConnectorCapabilitiesFromEnv,
+  paperclipCloudMcpOAuthRelayFromEnv,
 } from "../services/paperclip-cloud-connector.js";
 import { paperclipGoogleSignInAvailable } from "../services/google-sign-in-availability.js";
 import { runtimeCanonicalOrigin } from "../services/cloud-runtime-identity.js";
@@ -295,6 +296,28 @@ export function cloudConnectorEnrollmentOutcomeHtml(issuePrefix: string, returnT
   // This document is served only after server-verified enrollment. The parent
   // independently re-reads enrollment status; browser messages grant no access.
   return `<!doctype html><html><head><meta charset="utf-8"><title>Paperclip connected</title></head><body><p>Paperclip is connected. Return to your task to finish connecting the app.</p><script>if(window.opener&&window.opener!==window){window.close();}else{const link=document.createElement("a");link.href=${fallback};link.textContent=${JSON.stringify(issueId ? "Return to task" : "Continue setup")};document.body.append(link);}</script></body></html>`;
+}
+
+/**
+ * The provider may ask to show its own completion page after enrollment. Only
+ * an http(s) URL on the provider's own origin is followed; anything else is
+ * ignored and the usual return applies.
+ */
+export function cloudConnectorEnrollmentContinueUrl(continueUrl: unknown, brokerBaseUrl?: string | null): string | null {
+  if (typeof continueUrl !== "string" || !continueUrl || continueUrl.length > 2_048 || !brokerBaseUrl) return null;
+  try {
+    const parsed = new URL(continueUrl);
+    const broker = new URL(brokerBaseUrl);
+    if (
+      parsed.origin !== broker.origin
+      || (parsed.protocol !== "https:" && parsed.protocol !== "http:")
+      || parsed.username
+      || parsed.password
+    ) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 export function cloudConnectorEnrollmentReturnPath(issuePrefix: string, returnTo?: string | null): string {
@@ -953,6 +976,15 @@ function connectorEnrollmentPrincipal(req: Request): string {
     activeToolMembership(req, companyId);
   }
 
+  function currentMcpOAuthRelay() {
+    if (options.paperclipCloudConnector === undefined) {
+      return paperclipCloudMcpOAuthRelayFromEnv();
+    }
+    return options.paperclipCloudConnector?.mcpOAuthRelay
+      ? options.paperclipCloudConnector.mcpOAuthRelay.getConfig()
+      : Promise.resolve(null);
+  }
+
   router.get("/companies/:companyId/tools/gallery", managementGuard("connections:read", "GET /companies/:companyId/tools/gallery", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
@@ -962,6 +994,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       : options.paperclipCloudConnector
         ? await options.paperclipCloudConnector.getCapabilities()
         : [];
+    const mcpOAuthRelay = await currentMcpOAuthRelay();
     const vercelConnect = vercelConnectIntegrationStatus();
     const settings = await instanceSettingsService(db).getExperimental();
     let oauthCallbackUrl: string | undefined;
@@ -982,6 +1015,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const cloudHosted = paperclipGoogleSignInAvailable();
     res.json({
       ...(oauthCallbackUrl ? { oauthCallbackUrl } : {}),
+      ...(mcpOAuthRelay ? { mcpOAuthCallbackUrl: mcpOAuthRelay.callbackUrl } : {}),
       // Full definitions of plugin-provided connectors. Like the built-in
       // definitions the board bundles, they keep methods the gallery entry
       // hides until (for example) Cloud connector enrollment is active.
@@ -1145,15 +1179,19 @@ function connectorEnrollmentPrincipal(req: Request): string {
       const companyId = req.params.companyId as string;
       assertToolAppMutationAccess(req, companyId);
       assertNotThisPaperclip(req, req.body.link);
-      let redirectUri: string | null = null;
-      try {
-        redirectUri = oauthRedirectUri(req, true);
-      } catch {
-        redirectUri = null;
+      const mcpOAuthRelay = await currentMcpOAuthRelay();
+      let redirectUri: string | null = mcpOAuthRelay?.callbackUrl ?? null;
+      if (!redirectUri) {
+        try {
+          redirectUri = oauthRedirectUri(req, true);
+        } catch {
+          redirectUri = null;
+        }
       }
       const result = await svc.probeGenericMcpEndpoint(companyId, {
         link: req.body.link,
         redirectUri,
+        ...(mcpOAuthRelay ? { clientIdMetadataDocumentUrl: mcpOAuthRelay.clientMetadataUrl } : {}),
       });
       res.json(result);
     },
@@ -1256,7 +1294,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       const companyId = req.params.companyId as string;
       activeToolMembership(req, companyId);
       if (!connectionRequestUserId(req) || connectionRequestUserId(req) !== req.body.subjectUserId) {
-        throw forbidden("Board users may only authorize their own connection subject");
+        throw forbidden("Users may only authorize their own connection subject");
       }
       const existing = await svc.getConnection(req.params.connectionId as string, companyId);
       await assertToolConnectionAccess(req, existing);
@@ -1353,7 +1391,8 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const approvalCode = typeof req.query.approval_code === "string" ? req.query.approval_code : "";
     const state = typeof req.query.state === "string" ? req.query.state : "";
     if (!enrollmentId || !approvalCode || !state) throw badRequest("Invalid Paperclip Cloud enrollment callback");
-    const pending = loadPaperclipCloudConnectorIdentity()?.pending;
+    const identity = loadPaperclipCloudConnectorIdentity();
+    const pending = identity?.pending;
     if (pending?.companyId && !hasCompanyAccess(req, pending.companyId)) {
       throw notFound("Paperclip Cloud enrollment not found");
     }
@@ -1385,6 +1424,12 @@ function connectorEnrollmentPrincipal(req: Request): string {
         entityId: status.instanceId ?? enrollmentId,
         details: { environment: status.environment, status: status.status },
       });
+    }
+    const continueUrl = cloudConnectorEnrollmentContinueUrl(req.query.continue_url, identity?.brokerBaseUrl);
+    if (continueUrl) {
+      res.set("Cache-Control", "no-store");
+      res.redirect(303, continueUrl);
+      return;
     }
     const returnTo = normalizeCloudConnectorEnrollmentReturnTo(pending?.returnTo);
     if (returnTo && new URL(returnTo, "http://paperclip.local").searchParams.get("enrollment_host") === "dialog") {
@@ -1673,6 +1718,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     // provider's body: they are provider-authored prose, and Paperclip maps the
     // `error` code to its own copy instead of reflecting them (PAP-17108).
     const iss = typeof req.query.iss === "string" ? req.query.iss : null;
+    const relayClaimId = typeof req.query.relay_claim_id === "string" ? req.query.relay_claim_id : null;
     const pendingState = state ? await svc.peekOAuthState(state) : null;
     if (!pendingState && req.get("accept")?.includes("text/html") === true) {
       res.type("html").send(connectionIntentOAuthOutcomeHtml({
@@ -1712,10 +1758,11 @@ function connectorEnrollmentPrincipal(req: Request): string {
         code,
         error,
         iss,
-        // A provider denial is bound and consumed by state alone. Avoid
-        // requiring this deployment's callback origin just to record that the
-        // user declined; successful code exchange still validates the origin.
-        redirectUri: error ? "" : oauthRedirectUri(req),
+        relayClaimId,
+        // A provider denial is bound and consumed by state alone, and a relayed
+        // callback carries its authoritative redirect URI inside the local state
+        // and sealed broker claim.
+        redirectUri: error || relayClaimId ? "" : oauthRedirectUri(req),
         actor: getActorInfo(req),
       });
     } catch (callbackError) {

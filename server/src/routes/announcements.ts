@@ -15,7 +15,7 @@ export function announcementRoutes(db: Db, options: AnnouncementFeedOptions) {
   router.use("/announcements", (req, res, next) => {
     assertAuthenticated(req);
     assertBoard(req);
-    if (!req.actor.userId) throw forbidden("Board user context required");
+    if (!req.actor.userId) throw forbidden("User context required");
     res.setHeader("Cache-Control", "private, no-store");
     next();
   });

@@ -326,6 +326,8 @@ function projectCard(
 
   const selection = input.card.selection;
   if (selection && (typeof selection.actionId !== "string" || !SAFE_IDENTIFIER_RE.test(selection.actionId) ||
+    (selection.prevActionId !== undefined && (typeof selection.prevActionId !== "string" || !SAFE_IDENTIFIER_RE.test(selection.prevActionId))) ||
+    (selection.nextActionId !== undefined && (typeof selection.nextActionId !== "string" || !SAFE_IDENTIFIER_RE.test(selection.nextActionId))) ||
     !Array.isArray(selection.options) || selection.options.length < 1 || selection.options.length > 100 ||
     selection.options.some(option => !option || typeof option.actionId !== "string" || !SAFE_IDENTIFIER_RE.test(option.actionId)) ||
     new Set(selection.options.map(option => option.actionId)).size !== selection.options.length)) {
@@ -334,6 +336,8 @@ function projectCard(
   const safeSelection = selection ? {
     actionId: selection.actionId,
     ...(selection.multiple ? { multiple: true, submitLabel: truncateByCodePoint(projectSafeChatPublicationText(selection.submitLabel ?? "Submit"), 75) } : {}),
+    ...(selection.prevActionId ? { prevActionId: selection.prevActionId } : {}),
+    ...(selection.nextActionId ? { nextActionId: selection.nextActionId } : {}),
     label: truncateByCodePoint(projectSafeChatPublicationText(selection.label), 150),
     options: selection.options.map(option => ({
       ...(option.selected === true ? { selected: true } : {}),

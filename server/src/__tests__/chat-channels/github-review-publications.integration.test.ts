@@ -2,10 +2,13 @@ import { randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
+  agents,
+  agentWakeupRequests,
   chatActions,
   chatDeliveries,
   chatEndpoints,
   companySkills,
+  companies,
   heartbeatRuns,
   issueComments,
   issues,
@@ -22,6 +25,9 @@ import { githubAutomaticReviewEvent } from "../../services/chat-github-events.js
 import { githubResponseCommentService } from "../../services/chat-github-response-comments.js";
 import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
 import { resolveRunScopedMentionedSkillKeys } from "../../services/heartbeat/run-preparation.js";
+import { heartbeatService } from "../../services/heartbeat.js";
+import { conflict } from "../../errors.js";
+import { registerServerAdapter, unregisterServerAdapter } from "../../adapters/index.js";
 import { type TestDb, describeEmbeddedPostgres, makeThread, makeMessage } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
@@ -55,7 +61,7 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       ["closed", "e", "already merged or closed, so no review is needed", "finish the task as done"],
       ["closed", "f", "already merged or closed, so no review is needed", "finish the task as done"],
       ["open", "e", "this review is no longer needed", "finish the task as done"],
-      ["queued", "e", "a newer automatic review for that commit is already queued", "leave the task open for the queued review"],
+      ["received", "e", "a newer automatic review request for that commit was received", "leave the task open while Paperclip processes that request"],
     ] as const)("tells a superseded automatic review to stop without waiting on a person: %s, requested head %s",
       async (state, requestedHead, reason, ending) => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418");
@@ -66,24 +72,121 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       randomUUID())!;
       await db.update(chatDeliveries).set({ normalizedEvent: { ...delivery.normalizedEvent, githubAutomatic: { context } } })
         .where(eq(chatDeliveries.id, delivery.id));
-      if (state === "queued") await db.insert(chatDeliveries).values({ companyId: delivery.companyId, endpointId: delivery.endpointId,
+      if (state === "received") await db.insert(chatDeliveries).values({ companyId: delivery.companyId, endpointId: delivery.endpointId,
         conversationId: delivery.conversationId, providerEventId: `newer-${randomUUID()}`, deduplicationKey: `newer-${randomUUID()}`,
         eventKind: delivery.eventKind, state: "received", createdAt: new Date(delivery.createdAt.getTime() + 60_000),
         normalizedEvent: { ...delivery.normalizedEvent, githubAutomatic: { context: { ...context, headSha: "f".repeat(40) } } } });
       f.setSupplementalProviderFetch(async input => String(input).endsWith("/pulls/418")
-        ? Response.json({ number: 418, title: "Fix", body: null, state: state === "queued" ? "open" : state, draft: false, head: { sha: "f".repeat(40) },
+        ? Response.json({ number: 418, title: "Fix", body: null, state: state === "received" ? "open" : state, draft: false, head: { sha: "f".repeat(40) },
           base: { sha: "a".repeat(40), ref: "master" }, user: { id: 42, login: "octocat", type: "User" }, labels: [] })
         : undefined);
-      const error = await githubChatReviewService(db, f.providerFetch).execute(f.session, "read_pull_request", { section: "metadata" })
+      const stop = vi.fn();
+      const error = await githubChatReviewService(db, f.providerFetch, stop).execute(f.session, "read_pull_request", { section: "metadata" })
         .then(() => null, (caught: unknown) => caught as { message: string; details?: Record<string, unknown> });
       expect(error?.message).toContain(reason);
       expect(error?.message).toContain(ending);
-      if (state === "queued") expect(error?.message).not.toContain("finish the task as done");
+      if (state === "received") expect(error?.message).not.toContain("finish the task as done");
       if (requestedHead === "f") expect(error?.message).not.toContain("older pull request head");
       expect(error?.message).not.toContain("An authorized person can request");
       expect(error?.details).toMatchObject({ reasonCode: "github_review_superseded", pullRequestClosed: state === "closed",
-        newerReviewQueued: state === "queued" });
+        newerReviewQueued: false });
+      expect(stop).not.toHaveBeenCalled();
     });
+
+    it.each(["dispatch", "retry"] as const)("stops the stale run and preserves the replacement wake (%s)", async outcome => {
+      const f = await toolReplyFixture("github:paperclipai/paperclip:418");
+      const [delivery] = await db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id));
+      const currentHead = "f".repeat(40);
+      const context = githubAutomaticReviewEvent({ action: "opened", repository: { id: 97531, full_name: "paperclipai/paperclip" },
+        sender: { id: 42, login: "octocat" }, pull_request: { number: 418, title: "Review", body: "", draft: false,
+          base: { sha: "a".repeat(40), ref: "master" }, head: { sha: "e".repeat(40) }, user: { id: 42, login: "octocat" }, labels: [] } },
+      randomUUID())!;
+      await db.update(chatDeliveries).set({ normalizedEvent: { ...delivery.normalizedEvent, githubAutomatic: { context } } })
+        .where(eq(chatDeliveries.id, delivery.id));
+      const heartbeat = heartbeatService(db);
+      const adapterType = `github-review-stop-test-${randomUUID()}`;
+      const execute = vi.fn(async (_input: { runId: string }) => ({
+        exitCode: 0, signal: null, timedOut: false, errorMessage: null, summary: "Checked the replacement head",
+      }));
+      registerServerAdapter({ type: adapterType, supportsLocalAgentJwt: false, execute,
+        testEnvironment: async () => ({ adapterType, status: "pass", checks: [], testedAt: new Date().toISOString() }) });
+      vi.stubEnv("PAPERCLIP_API_URL", "https://paperclip.example.test");
+      onTestFinished(async () => {
+        await heartbeat.drainActiveRunExecutions();
+        unregisterServerAdapter(adapterType);
+        vi.unstubAllEnvs();
+      });
+      await db.update(companies).set({ defaultResponsibleUserId: "owner-user" }).where(eq(companies.id, f.companyId));
+      await db.update(agents).set({ adapterType, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } })
+        .where(eq(agents.id, f.assignedAgentId));
+      await db.update(heartbeatRuns).set({ runtimeMode: "legacy", startedAt: new Date(),
+        // With no retained stop proof, the release path must leave the
+        // replacement for the inbound owner to reconsider.
+        resultJson: outcome === "dispatch" ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } : null })
+        .where(eq(heartbeatRuns.id, f.run.id));
+      await db.update(issues).set({ status: "in_progress", executionRunId: f.run.id,
+        executionAgentNameKey: "maya", executionLockedAt: new Date() }).where(eq(issues.id, f.session.issueId));
+      // Select the independent wake path used when an automatic replacement
+      // queues behind a native turn. The fixture uses a local fake adapter.
+      f.wakeup.mockImplementation((agentId, options) => heartbeat.wakeup(agentId, { ...options, allowRunCoalescing: false }));
+      const pull = { number: 418, title: "Review", body: "", state: "open", draft: false,
+        base: { sha: "a".repeat(40), ref: "master" }, head: { sha: currentHead }, user: { id: 42, login: "octocat" }, labels: [] };
+      f.setSupplementalProviderFetch(async input => String(input).endsWith("/pulls/418")
+        ? Response.json(pull)
+        : undefined);
+      const request = gh.signedGitHubWebhookRequest({ event: "pull_request", delivery: randomUUID(), webhookSecret: f.webhookSecret,
+        payload: { action: "synchronize", installation: { id: 2468 },
+          repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } },
+          sender: { id: 42, login: "octocat" }, pull_request: pull } });
+      expect((await f.service.handleWebhook(f.endpoint.publicId, "github", request)).status).toBe(202);
+      const readWake = async () => (await db.select().from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.agentId, f.assignedAgentId))).find(row => row.status === "deferred_issue_execution");
+      await expect.poll(readWake, { timeout: 10_000 }).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      const wake = (await readWake())!;
+      for (const stop of [
+        vi.fn(async () => { throw conflict("Provider Stop is pending", { code: "native_stop_pending" }); }),
+        vi.fn(async () => null),
+      ]) {
+        const review = githubChatReviewService(db, f.providerFetch, stop);
+        await expect(review.execute(f.session, "read_pull_request", { section: "metadata" }))
+          .rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", newerReviewQueued: true } });
+        expect(stop).toHaveBeenCalledExactlyOnceWith(f.run.id);
+        expect(await readWake()).toMatchObject({ id: wake.id, status: "deferred_issue_execution", runId: null });
+      }
+      const requestAnotherModelStep = vi.fn();
+      if (outcome === "retry") {
+        f.wakeup.mockImplementation(async () => { throw conflict("Wake owner busy", { code: "wake_owner_busy" }); });
+      }
+      const stopSupersededRun = vi.fn((runId: string) => heartbeat.cancelRun(runId, "Replacement review queued", {
+        expectedStatus: "running", errorCode: "github_review_superseded", suppressImmediateRecovery: true,
+      }));
+      const service = githubChatReviewService(db, f.providerFetch, stopSupersededRun);
+      const readReview = () => service.execute(f.session, "read_pull_request", { section: "metadata" });
+      await expect(readReview().catch(async error => {
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
+        if (run.status === "running") requestAnotherModelStep();
+        throw error;
+      })).rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", newerReviewQueued: true } });
+      expect(requestAnotherModelStep).not.toHaveBeenCalled();
+      expect(stopSupersededRun).toHaveBeenCalledExactlyOnceWith(f.run.id);
+      await expect(readReview()).rejects.toThrow("no longer authorized");
+      expect(stopSupersededRun).toHaveBeenCalledTimes(1);
+      const replacementRuns = async () => (await db.select().from(heartbeatRuns)
+        .where(eq(heartbeatRuns.wakeupRequestId, wake.id))).map(run => run.status);
+      if (outcome === "retry") {
+        const saved = await readWake();
+        expect(saved).toMatchObject({ id: wake.id, status: "deferred_issue_execution", runId: null, error: "wake_owner_busy",
+          payload: { chatResume: { attempts: 1, reason: "wake_owner_busy" } } });
+        expect(Date.parse(String((saved?.payload?.chatResume as { nextAttemptAt: string }).nextAttemptAt))).toBeGreaterThan(Date.now());
+        expect(await replacementRuns()).toEqual([]);
+        expect(execute).not.toHaveBeenCalled();
+      } else {
+        await expect.poll(replacementRuns, { timeout: 30_000 }).toEqual(["succeeded"]);
+        expect(execute).toHaveBeenCalledTimes(1);
+      }
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.session.issueId));
+      expect(["done", "cancelled"]).not.toContain(issue.status);
+    }, 60_000);
 
     it("loads only the current configured instruction skills, never provider links or another company", async () => {
       const f = await reviewBotFixture();
@@ -224,6 +327,35 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       expect(f.responseComments.size).toBe(1);
       const [review] = await readChatGitHubReviewsByEndpointId(f.endpoint.id);
       expect(review.assessment?.summary).toBe(assessment.summary);
+    });
+
+    it("rejects an oversized coverage note and publishes one at the advertised limit", async () => {
+      const f = await publicationRetryFixture();
+      vi.stubGlobal("fetch", f.providerFetch);
+      onTestFinished(() => { vi.unstubAllGlobals(); });
+      const { createToolGatewayService } = await import("../../services/tool-gateway.js");
+      const gateway = createToolGatewayService(db);
+      const session = await gateway.createSession({ companyId: f.companyId, agentId: f.assignedAgentId, runId: f.run.id });
+      const tool = (await githubBotToolsForSession(db, f.session)).find(tool => tool.upstreamToolName === "submit_review")!;
+      expect(tool.parametersSchema).toMatchObject({ properties: {
+        coverage: { properties: { limitations: { items: { maxLength: 256 } } } },
+      } });
+
+      const limitation = "Runtime verification was limited to the affected module. ".repeat(5).slice(0, 256);
+      const submit = (note: string, idempotencyKey: string) => gateway.executeTool({
+        sessionToken: session.token, tool: tool.name, idempotencyKey,
+        parameters: { ...f.assessment, coverage: { ...f.assessment.coverage, limitations: [note] } },
+      });
+      await expect(submit(`${limitation}x`, "oversized-coverage")).rejects.toThrow(/coverage\.limitations\.0:.*256/);
+      expect(await f.action()).toBeUndefined();
+
+      await expect(submit(limitation, "valid-coverage")).resolves.toMatchObject({
+        status: "completed", result: { data: { status: "processed", score: 3 } },
+      });
+      const [review] = await readChatGitHubReviewsByEndpointId(f.endpoint.id);
+      expect(review.assessment?.coverage.limitations).toEqual([limitation]);
+      expect((await f.action()).status).toBe("processed");
+      expect([...f.responseComments.values()][0].body).toContain(limitation);
     });
 
     it.each(["same_head", "new_head"] as const)("reuses one main GitHub PR comment across review requests: %s", async headCase => {

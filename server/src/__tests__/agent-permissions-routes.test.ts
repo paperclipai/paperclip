@@ -1294,7 +1294,7 @@ describe("agent permission routes", () => {
     expect(res.status, JSON.stringify(res.body)).toBe(403);
     expect(res.body.error).toContain("Missing permission: agents:create.");
     expect(res.body.error).toContain("no other route overrides this denial");
-    expect(res.body.error).toContain("A board user can hire the agent directly");
+    expect(res.body.error).toContain("A user can hire the agent directly");
     expect(mockAgentService.create).not.toHaveBeenCalled();
     expect(mockApprovalService.create).not.toHaveBeenCalled();
   });
@@ -1764,7 +1764,7 @@ describe("agent permission routes", () => {
     const res = await requestApp(app, send);
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("only a board user can terminate an agent");
+    expect(res.body.error).toContain("only a user can terminate an agent");
     expect(res.body.error).toContain(`[the agent's profile](/PAP/agents/${agentId})`);
     expect(mockAgentService.terminate).not.toHaveBeenCalled();
     expect(mockAgentService.update).not.toHaveBeenCalled();
@@ -1808,7 +1808,7 @@ describe("agent permission routes", () => {
     const res = await requestApp(app, send);
 
     expect(res.status, JSON.stringify(res.body)).toBe(403);
-    expect(res.body.error).toBe("Board access required");
+    expect(res.body.error).toBe("User access required");
     expect(res.body.code).toBe("board_access_required");
     expect(res.body.remediation).toContain("this denial is final");
     expect(res.body.remediation).toContain(`[Open the agent's profile](/<prefix>/agents/${agentId})`);
@@ -2727,7 +2727,7 @@ describe("agent permission routes", () => {
     expect(mockApprovalService.create).toHaveBeenCalledWith(companyId, expect.objectContaining({ payload: expect.objectContaining({ budgetMonthlyCents: 5000 }) }));
     expect(mockBudgetService.upsertPolicy).not.toHaveBeenCalled();
   });
-  it("budget authority: forwards the actual board identity on legacy updates", async () => {
+  it("budget authority: forwards the Paperclip instance identity on legacy updates", async () => {
     const app = createApp({ type: "board", userId: "operator-user", source: "session", companyIds: [companyId] });
     const response = await requestApp(app, url => request(url).patch(`/api/agents/${agentId}`).send({ budgetMonthlyCents: 5000 }));
     expect(response.status).toBe(200);

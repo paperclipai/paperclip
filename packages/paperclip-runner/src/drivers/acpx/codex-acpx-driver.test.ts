@@ -3114,6 +3114,38 @@ describe("Codex ACPX harness driver", () => {
     expect(fixture.openHost).toHaveBeenCalledOnce();
     await session.close({ reason: "bounded recovery rejected" });
   });
+
+  it("preserves the original typed cause when ACPX recovery fails", async () => {
+    const mismatchError = Object.assign(
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+      {
+        data: { schema: "paperclip/environment-task-error-code/v1", errorCode: "runner_revision_mismatch" },
+        pluginTaskError: { operation: "prepare", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    const fixture = driverFixture(
+      {},
+      {
+        readRecoveryWorkspace: async () => {
+          throw mismatchError;
+        },
+      },
+    );
+    const session = await fixture.driver.openSession({
+      runId: "run-acpx-recovery-cause",
+      normalizedSessionId: "session-1",
+      workingDirectory: "/workspace",
+    });
+    const snapshot = await session.snapshot();
+    await session.close({ reason: "prepare acpx recovery cause" });
+
+    const recovery = await fixture.driver.recoverSession!(snapshot);
+    expect(recovery).toEqual({
+      recovered: false,
+      reason: mismatchError.message,
+    });
+    expect(recovery.cause).toBe(mismatchError);
+  });
 });
 
 function driverFixture(

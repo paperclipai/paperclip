@@ -487,7 +487,7 @@ describeEmbeddedPostgres(
     });
 
     it("delivers native checkbox reviews in Slack", async () => {
-      const fixture = await seedBoundIssue();
+      const fixture = await seedBoundIssue(["slack", "microsoft-teams"]);
       const interaction = await issueThreadInteractionService(db).create(
         { id: fixture.issueId, companyId: fixture.companyId },
         {
@@ -522,7 +522,7 @@ describeEmbeddedPostgres(
       { kind: "suggest_tasks" as const, payload: { version: 1 as const, tasks: [{ clientKey: "docs", title: "Review the migration", description: "Verify preserved configuration" }] }, expected: "Review the migration" },
       { kind: "request_item_verdicts" as const, payload: { version: 1 as const, prompt: "Review each change", items: [{ id: "docs", label: "Migration notes", description: "Verify preserved configuration" }] }, expected: "Migration notes" },
     ])("delivers and settles $kind reviews in Slack", async ({ kind, payload, expected }) => {
-      const fixture = await seedBoundIssue();
+      const fixture = await seedBoundIssue(["slack", "microsoft-teams"]);
       const service = issueThreadInteractionService(db);
       const issue = { id: fixture.issueId, companyId: fixture.companyId };
       const interaction = await service.create(issue, { kind, payload } as Parameters<typeof service.create>[1], { agentId: fixture.agentId });
@@ -559,7 +559,7 @@ describeEmbeddedPostgres(
     });
 
     it.each(["decline", "reassign"] as const)("delivers, deduplicates and settles an addressed connection request on %s without a second wake owner", async outcome => {
-      const fixture = await seedBoundIssue();
+      const fixture = await seedBoundIssue(["slack", "microsoft-teams"]);
       const sourceRunId = randomUUID();
       await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId: fixture.companyId, agentId: fixture.agentId, status: "running", responsibleUserId: "board-user", contextSnapshot: { issueId: fixture.issueId } });
       const service = issueThreadInteractionService(db);

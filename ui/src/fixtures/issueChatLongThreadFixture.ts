@@ -76,7 +76,7 @@ function markdownBody(index: number) {
 }
 
 function plainUserBody(index: number) {
-  return `Board checkpoint ${index}: keep the issue-detail page responsive while the thread is full of historical comments.`;
+  return `User checkpoint ${index}: keep the issue-detail page responsive while the thread is full of historical comments.`;
 }
 
 function plainAssistantBody(index: number) {
