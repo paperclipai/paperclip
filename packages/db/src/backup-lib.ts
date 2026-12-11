@@ -73,6 +73,7 @@ type ExtensionDefinition = {
 
 const DEFAULT_BACKUP_WRITE_BUFFER_BYTES = 1024 * 1024;
 const BACKUP_DATA_CURSOR_ROWS = 100;
+const BACKUP_DATA_CURSOR_BATCH_BYTES = 4 * 1024 * 1024;
 const BACKUP_CLI_STDERR_BYTES = 64 * 1024;
 const BACKUP_BREAKPOINT_DETECT_BYTES = 64 * 1024;
 
@@ -194,6 +195,23 @@ function formatBackupSize(sizeBytes: number): string {
   if (sizeBytes < 1024) return `${sizeBytes}B`;
   if (sizeBytes < 1024 * 1024) return `${(sizeBytes / 1024).toFixed(1)}K`;
   return `${(sizeBytes / (1024 * 1024)).toFixed(1)}M`;
+}
+
+export async function backupDataCursorRows(
+  sql: postgres.Sql,
+  qualifiedTableName: string,
+  columnNames: string[],
+): Promise<number> {
+  if (columnNames.length === 0) return BACKUP_DATA_CURSOR_ROWS;
+  const rowWidth = columnNames
+    .map((name) => `coalesce(pg_column_size(${quoteIdentifier(name)}), 0)::bigint`)
+    .join(" + ");
+  const [widest] = await sql.unsafe<{ bytes: string | null }[]>(
+    `SELECT max(${rowWidth})::text AS bytes FROM ${qualifiedTableName}`,
+  );
+  const maxRowBytes = Number(widest?.bytes ?? 0);
+  if (!Number.isFinite(maxRowBytes) || maxRowBytes <= 0) return BACKUP_DATA_CURSOR_ROWS;
+  return Math.max(1, Math.min(BACKUP_DATA_CURSOR_ROWS, Math.floor(BACKUP_DATA_CURSOR_BATCH_BYTES / maxRowBytes)));
 }
 
 function formatSqlLiteral(value: string): string {
@@ -1002,10 +1020,11 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       const projection = cols.some(binaryArray) ? cols.map(column => binaryArray(column)
         ? `${quoteIdentifier(column.column_name)}::text AS ${quoteIdentifier(column.column_name)}`
         : quoteIdentifier(column.column_name)).join(", ") : "*";
+      const cursorRows = await backupDataCursorRows(sql, qualifiedTableName, cols.map((column) => column.column_name));
       const rowCursor = sql
         .unsafe(`SELECT ${projection} FROM ${qualifiedTableName}`)
         .values()
-        .cursor(BACKUP_DATA_CURSOR_ROWS) as AsyncIterable<unknown[][]>;
+        .cursor(cursorRows) as AsyncIterable<unknown[][]>;
       for await (const rows of rowCursor) {
         for (const row of rows) {
           const values = row.map((rawValue, index) =>

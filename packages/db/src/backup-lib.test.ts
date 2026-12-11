@@ -5,7 +5,7 @@ import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import postgres from "postgres";
-import { createBufferedTextFileWriter, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
+import { backupDataCursorRows, createBufferedTextFileWriter, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
 import { closeRegisteredClients, createDb, ensurePostgresDatabase, getPostgresDataDirectory } from "./client.js";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
@@ -134,6 +134,35 @@ describe("runDatabaseBackup", () => {
       await targetSql.end();
     }
   }, 30_000);
+
+  it("bounds JavaScript backup batches by the widest stored row", async () => {
+    const source = await createTempDatabase();
+    const target = await createSiblingDatabase(source, "wide_rows_restore_target");
+    const sourceSql = postgres(source, { max: 1, onnotice: () => {} });
+    const targetSql = postgres(target, { max: 1, onnotice: () => {} });
+    try {
+      await sourceSql.unsafe(`
+        CREATE SCHEMA wide_fixture;
+        CREATE TABLE wide_fixture.narrow (id integer PRIMARY KEY, value text NOT NULL);
+        INSERT INTO wide_fixture.narrow SELECT n, 'row ' || n FROM generate_series(1, 250) AS n;
+        CREATE TABLE wide_fixture.wide (id integer PRIMARY KEY, body text NOT NULL, doc jsonb NOT NULL);
+        ALTER TABLE wide_fixture.wide ALTER COLUMN body SET STORAGE EXTERNAL;
+        INSERT INTO wide_fixture.wide
+        SELECT n, (SELECT string_agg(md5(n::text || ':' || i::text), '') FROM generate_series(1, 200000) AS i), jsonb_build_object('n', n)
+        FROM generate_series(1, 3) AS n;
+      `);
+      expect(await backupDataCursorRows(sourceSql, "wide_fixture.narrow", ["id", "value"])).toBe(100);
+      expect(await backupDataCursorRows(sourceSql, "wide_fixture.wide", ["id", "body", "doc"])).toBe(1);
+      const backup = await runDatabaseBackup({ connectionString: source, backupDir: createTempDir("wide-rows-backup-"), backupEngine: "javascript", retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 } });
+      await runDatabaseRestore({ connectionString: target, backupFile: backup.backupFile });
+      expect(await targetSql`SELECT count(*)::int AS n FROM wide_fixture.narrow`).toEqual([{ n: 250 }]);
+      expect(await targetSql`SELECT id, md5(body) AS hash, doc FROM wide_fixture.wide ORDER BY id`)
+        .toEqual(await sourceSql`SELECT id, md5(body) AS hash, doc FROM wide_fixture.wide ORDER BY id`);
+    } finally {
+      await sourceSql.end();
+      await targetSql.end();
+    }
+  }, 60_000);
 
   it(
     "keeps the newest backup for each retained calendar month",
