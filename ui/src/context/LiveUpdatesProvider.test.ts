@@ -2272,6 +2272,23 @@ describe("LiveUpdatesProvider run lifecycle toasts", () => {
       action: { label: "View run" },
     });
   });
+
+  it("suppresses error toasts for routine computer and Runner update waits", () => {
+    for (const errorCode of ["workspace_runtime_updating", "runner_revision_mismatch"]) {
+      expect(
+        __liveUpdatesTestUtils.buildRunStatusToast(
+          {
+            runId: `run-${errorCode}`,
+            agentId: "agent-1",
+            status: "failed",
+            error: "The selected runtime is updating",
+            errorCode,
+          },
+          () => "Antigravity",
+        ),
+      ).toBeNull();
+    }
+  });
 });
 
 describe("applyRunLifecycleToCompanyLiveRuns", () => {
