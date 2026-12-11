@@ -284,7 +284,10 @@ import {
   statusRequiresExecutionStageDecision,
 } from "../lib/issue-execution-policy";
 import { IssueScheduledRetryCard } from "../components/IssueScheduledRetryCard";
-import { ExternallyConnectedTaskBanner } from "../components/chat/ExternallyConnectedTaskBanner";
+import {
+  ExternallyConnectedTaskBanner,
+  type ExternalComposerDraft,
+} from "../components/chat/ExternallyConnectedTaskBanner";
 import {
   IssueProperties,
   type IssuePropertiesDocumentDeepLink,
@@ -4721,6 +4724,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   );
   const executionStageDecisionNoteRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingFocusDecisionOnSheetCloseRef = useRef(false);
+  const externalComposerDraftRef = useRef<ExternalComposerDraft | null>(null);
   const focusExecutionStageDecision = useCallback(() => {
     pendingFocusDecisionOnSheetCloseRef.current = true;
     setMobilePropsOpen(false);
@@ -8502,6 +8506,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       assigneeAgentId={issue.assigneeAgentId}
       attachments={attachments ?? []}
       companyId={issue.companyId}
+      composerDraftRef={externalComposerDraftRef}
       issueId={issue.id}
       issueCacheRefs={issueCacheRefs}
     />

@@ -103,12 +103,36 @@ const CHAT_ISSUE: Issue = {
 };
 
 const testState = vi.hoisted(() => ({
+  isMobile: true,
   issue: null as Issue | null,
   issuesByRef: {} as Record<string, Issue>,
   chatBinding: null as Record<string, unknown> | null,
   onPostComment: null as ((pathname: string, init?: RequestInit) => Promise<Response> | Response) | null,
   onPatchIssue: null as ((pathname: string, init?: RequestInit) => Promise<Response> | Response) | null,
 }));
+
+const stableMocks = vi.hoisted(() => {
+  const companyId = "company-1";
+  const selectedCompany = { id: companyId, name: "Paperclip", issuePrefix: "PAP" };
+  const companies = [selectedCompany];
+  return {
+    setSidebarOpen: vi.fn(),
+    toggleSidebar: vi.fn(),
+    companyContext: {
+      selectedCompanyId: companyId,
+      selectedCompany,
+      companies,
+      setSelectedCompanyId: vi.fn(),
+    },
+    optionalCompanyContext: {
+      selectedCompanyId: companyId,
+      selectedCompany,
+      companies,
+    },
+    pluginSlots: { slots: [] },
+    pluginLaunchers: { launchers: [] },
+  };
+});
 
 vi.mock("../components/MarkdownEditor", () => {
   const MarkdownEditor = forwardRef(function MockMarkdownEditor(
@@ -144,25 +168,16 @@ vi.mock("../components/MarkdownEditor", () => {
 
 vi.mock("../context/SidebarContext", () => ({
   useSidebar: () => ({
-    isMobile: true,
+    isMobile: testState.isMobile,
     sidebarOpen: false,
-    setSidebarOpen: vi.fn(),
-    toggleSidebar: vi.fn(),
+    setSidebarOpen: stableMocks.setSidebarOpen,
+    toggleSidebar: stableMocks.toggleSidebar,
   }),
 }));
 
 vi.mock("../context/CompanyContext", () => ({
-  useCompany: () => ({
-    selectedCompanyId: COMPANY_ID,
-    selectedCompany: { id: COMPANY_ID, name: "Paperclip", issuePrefix: "PAP" },
-    companies: [{ id: COMPANY_ID, name: "Paperclip", issuePrefix: "PAP" }],
-    setSelectedCompanyId: vi.fn(),
-  }),
-  useOptionalCompany: () => ({
-    selectedCompanyId: COMPANY_ID,
-    selectedCompany: { id: COMPANY_ID, name: "Paperclip", issuePrefix: "PAP" },
-    companies: [{ id: COMPANY_ID, name: "Paperclip", issuePrefix: "PAP" }],
-  }),
+  useCompany: () => stableMocks.companyContext,
+  useOptionalCompany: () => stableMocks.optionalCompanyContext,
 }));
 
 vi.mock("../context/LiveUpdatesProvider", async (importOriginal) => {
@@ -196,13 +211,13 @@ vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
 }));
 
 vi.mock("@/plugins/slots", () => ({
-  usePluginSlots: () => ({ slots: [] }),
+  usePluginSlots: () => stableMocks.pluginSlots,
   PluginSlotOutlet: () => null,
   PluginSlotMount: () => null,
 }));
 
 vi.mock("@/plugins/launchers", () => ({
-  usePluginLaunchers: () => ({ launchers: [] }),
+  usePluginLaunchers: () => stableMocks.pluginLaunchers,
   PluginLauncherOutlet: () => null,
 }));
 
@@ -352,6 +367,7 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     testState.issuesByRef = {};
     testState.chatBinding = null;
     testState.onPostComment = null;
+    testState.isMobile = true;
     testState.onPatchIssue = null;
     restoreFetch = installMockFetch();
     if (!globalThis.ResizeObserver) {
@@ -906,7 +922,7 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     expect(document.activeElement).toBe(note);
   });
 
-  it("renders the external connection banner inside the scrollable thread header on mobile", async () => {
+  it("renders the external connection banner once inside the scrollable thread header on mobile and preserves unsent drafts across breakpoint changes", async () => {
     testState.chatBinding = {
       endpointId: "endpoint-gh",
       provider: "github",
@@ -918,22 +934,59 @@ describe("IssueDetail & AgentChat mobile parity", () => {
       assignedAgentLocked: true,
     };
 
+    const renderPage = () => (
+      <Harness initialEntry="/PAP/issues/PAP-6794">
+        <BreadcrumbBar showPropertiesToggle={false} />
+        <Routes>
+          <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+        </Routes>
+      </Harness>
+    );
+
     await act(async () => {
-      root.render(
-        <Harness initialEntry="/PAP/issues/PAP-6794">
-          <BreadcrumbBar showPropertiesToggle={false} />
-          <Routes>
-            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
-          </Routes>
-        </Harness>,
-      );
+      root.render(renderPage());
     });
     await flush();
 
-    const banner = container.querySelector('section[aria-label="External conversation"]');
+    const mobileBanners = container.querySelectorAll('section[aria-label="External conversation"]');
     const threadHeader = container.querySelector('[data-testid="task-chat-thread-header"]');
-    expect(banner).not.toBeNull();
+    expect(mobileBanners).toHaveLength(1);
     expect(threadHeader).not.toBeNull();
-    expect(threadHeader?.contains(banner)).toBe(true);
+    expect(threadHeader?.contains(mobileBanners[0] ?? null)).toBe(true);
+
+    // Open the composer and type an unsent draft on mobile.
+    const sendButton = Array.from(mobileBanners[0]!.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Send to channel",
+    )!;
+    await act(async () => {
+      sendButton.click();
+    });
+    await flush();
+
+    const mobileTextarea = container.querySelector<HTMLTextAreaElement>("#external-board-update");
+    expect(mobileTextarea).not.toBeNull();
+    const setNativeValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    await act(async () => {
+      setNativeValue?.call(mobileTextarea, "Draft update before rotation");
+      mobileTextarea!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    expect(mobileTextarea?.value).toBe("Draft update before rotation");
+
+    // Crossing the 768px breakpoint moves the banner out of the thread header without losing the draft.
+    testState.isMobile = false;
+    await act(async () => {
+      root.render(renderPage());
+    });
+    await flush();
+
+    const desktopBanners = container.querySelectorAll('section[aria-label="External conversation"]');
+    const desktopThreadHeader = container.querySelector('[data-testid="task-chat-thread-header"]');
+    expect(desktopBanners).toHaveLength(1);
+    expect(desktopThreadHeader).not.toBeNull();
+    expect(desktopThreadHeader?.contains(desktopBanners[0] ?? null)).toBe(false);
+    const desktopTextarea = container.querySelector<HTMLTextAreaElement>("#external-board-update");
+    expect(desktopTextarea).not.toBeNull();
+    expect(desktopTextarea?.value).toBe("Draft update before rotation");
   });
 });

@@ -859,7 +859,6 @@
   a,
   button,
   [role="button"],
-  a[data-slot="button"],
   input,
   select,
   textarea,
