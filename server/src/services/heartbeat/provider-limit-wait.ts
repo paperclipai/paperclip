@@ -2,11 +2,22 @@ import { and, eq, gt, inArray, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { agents, heartbeatRuns } from "@paperclipai/db";
+import type { AiConnectionUsage, AiConnectionUsageLimit, ProviderLimitAdmissionProbe, ProviderLimitAdmissionProbeIdentity } from "@paperclipai/shared";
+import {
+  providerLimitAdmissionProbeMatches,
+  readProviderLimitAdmissionProbe,
+} from "@paperclipai/shared";
+import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
 import {
-  agentHasProviderLimitEvidence, agentProviderLimitCooldown, runProviderLimitCredential, runProviderQuotaScope, type ProviderLimitCredential,
+  agentHasProviderLimitEvidence,
+  agentProviderLimitCooldown,
+  providerLimitHoldClearedBySuccess,
+  runProviderLimitCredential,
+  runProviderQuotaScope,
+  type ProviderLimitCredential,
 } from "../native-runtime/native-startup-retry.js";
 
 /** Plain words for the work a scoped quota serves. */
@@ -14,6 +25,10 @@ function quotaScopeLabel(scope: string): string {
   return scope === ANTIGRAVITY_CLI_QUOTA_SCOPE ? "Swarms" : "Some requests for this agent";
 }
 import { aiConnectionService } from "../ai-connections.js";
+import {
+  readAgentProviderLimitEvidenceAfter,
+  recordProviderLimitAdmissionProbe,
+} from "../agent-provider-rate-limits.js";
 import { ANTIGRAVITY_CLI_QUOTA_SCOPE } from "../antigravity-swarm-refusal.js";
 import { parseObject } from "../../adapters/utils.js";
 import { logActivity, publishActivity } from "../activity-log.js";
@@ -52,6 +67,62 @@ export interface ProviderLimitWaitDependencies {
 /** How an SSH environment signs the harness in; null when no SSH environment applies. */
 export type SshAuthentication = "host" | "managed" | null;
 
+function usageLimitBlocksAdmission(limit: AiConnectionUsageLimit): boolean {
+  if (limit.allowed === true && limit.id !== "spend_control" && limit.scope !== "overage") return false;
+  return limit.limitReached === true || limit.allowed === false;
+}
+
+function admissionProbeIdentity(
+  credential: ProviderLimitCredential,
+  evidenceAfter: string,
+  quotaScope: string | null,
+): ProviderLimitAdmissionProbeIdentity | null {
+  if (credential.kind === "unresolved") return null;
+  return {
+    evidenceAfter,
+    grantId: credential.kind === "host" ? null : credential.grantIds[0] ?? null,
+    quotaScope,
+  };
+}
+
+function cooldownFromStoredProbe(
+  probe: ProviderLimitAdmissionProbe,
+  now: Date,
+): { resetAt: Date; resetReported: boolean; grantId: string | null } | null {
+  if (!probe.limited) return null;
+  if (probe.resetsAt) {
+    const resetMs = Date.parse(probe.resetsAt);
+    if (!Number.isFinite(resetMs) || resetMs <= now.getTime()) return null;
+    return { resetAt: new Date(resetMs), resetReported: true, grantId: probe.grantId ?? null };
+  }
+  return {
+    resetAt: new Date(now.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS),
+    resetReported: false,
+    grantId: probe.grantId ?? null,
+  };
+}
+
+/** Whether a live usage probe says this quota scope is full right now. */
+export function providerLimitHoldFromUsage(
+  usage: AiConnectionUsage,
+  quotaScope: string | null,
+  now: Date,
+): { resetAt: Date; resetReported: boolean } | null {
+  if (usage.status !== "ok") return null;
+  const blocked = usage.limits
+    .filter((limit) => limit.scope === quotaScope)
+    .filter(usageLimitBlocksAdmission);
+  if (blocked.length === 0) return null;
+  const nowMs = now.getTime();
+  const futureResets = blocked
+    .map((limit) => (limit.resetsAt ? Date.parse(limit.resetsAt) : Number.NaN))
+    .filter((value) => Number.isFinite(value) && value > nowMs);
+  if (futureResets.length > 0) {
+    return { resetAt: new Date(Math.min(...futureResets)), resetReported: true };
+  }
+  return { resetAt: new Date(nowMs + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS), resetReported: false };
+}
+
 /** Holds new work while the agent's provider account is out of allowance. */
 export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependencies) {
   const {
@@ -79,29 +150,104 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     if (run.invocationSource === "on_demand" && run.triggerDetail === "manual") return false;
     if (parseObject(parseObject(agent.runtimeConfig).aiConnection).mode === "router") return false;
     const now = new Date();
-    // The limit belongs to the credential it was reported on. A run that would
-    // use another account, or whose limited account was revoked, is not held.
-    // Most agents have no live limit, so resolving the account waits for one.
-    let quotaScope: string | null = null;
-    const cooldown = await agentHasProviderLimitEvidence(db, {
+    const evidenceEpoch = await readAgentProviderLimitEvidenceAfter(db, { companyId: run.companyId, agentId: run.agentId })
+      .catch(() => null);
+    const ssh = options.sshAuthentication !== undefined ? options.sshAuthentication
+      : deps.sshAuthentication ? await deps.sshAuthentication(agent, run) : null;
+    if (ssh === "undecided") return false;
+    const quotaScope = deps.providerQuotaScope ? await deps.providerQuotaScope(agent, run)
+      : runProviderQuotaScope(run.contextSnapshot, run.runnerProfileJson);
+    const bindingParsed = aiRuntimeConnectionBindingSchema.safeParse(parseObject(parseObject(agent.runtimeConfig).aiConnection));
+    const hasEvidence = await agentHasProviderLimitEvidence(db, {
       companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
-    }).then(async limited => {
-      if (!limited) return null;
-      quotaScope = deps.providerQuotaScope ? await deps.providerQuotaScope(agent, run) : runProviderQuotaScope(run.contextSnapshot, run.runnerProfileJson);
-      const ssh = options.sshAuthentication !== undefined ? options.sshAuthentication
-        : deps.sshAuthentication ? await deps.sshAuthentication(agent, run) : null;
-      // Dispatch checks again once the environment, and so the account, is known.
-      if (ssh === "undecided") return null;
-      return agentProviderLimitCooldown(db, {
-        companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
-        credential: await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh),
-        quotaScope,
-      });
+      evidenceAfter: evidenceEpoch?.at ?? null,
     }).catch((err: unknown) => {
-      // Missing evidence must not stop work; the provider still reports its own limit.
       logger.warn({ err, runId: run.id }, "provider limit evidence unavailable before dispatch");
-      return null;
+      return false;
     });
+    // The limit belongs to the credential it was reported on. Without live
+    // evidence and without a cutoff, skip account resolution entirely.
+    if (!evidenceEpoch && !hasEvidence) return false;
+
+    let cooldown: Awaited<ReturnType<typeof agentProviderLimitCooldown>> = null;
+    let admissionCredential: ProviderLimitCredential | null = null;
+    if (hasEvidence) {
+      const credential = await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh).catch(() => null);
+      if (credential) {
+        cooldown = await agentProviderLimitCooldown(db, {
+          companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
+          credential, quotaScope, evidenceAfter: evidenceEpoch?.at ?? null,
+        }).catch((err: unknown) => {
+          logger.warn({ err, runId: run.id }, "provider limit cooldown unavailable before dispatch");
+          return null;
+        });
+      }
+    } else if (evidenceEpoch) {
+      admissionCredential = await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh).catch(() => null);
+      const identity = admissionCredential ? admissionProbeIdentity(admissionCredential, evidenceEpoch.iso, quotaScope) : null;
+      if (identity && providerLimitAdmissionProbeMatches(evidenceEpoch.stateJson, identity)) {
+        const probe = readProviderLimitAdmissionProbe(evidenceEpoch.stateJson)!;
+        if (!probe.limited) return false;
+        const cleared = admissionCredential && await providerLimitHoldClearedBySuccess(db, {
+          companyId: run.companyId, agentId: run.agentId, credential: admissionCredential, quotaScope,
+          after: new Date(probe.checkedAt), evidenceAfter: evidenceEpoch.at,
+        }).catch(() => false);
+        if (!cleared) {
+          const saved = cooldownFromStoredProbe(probe, now);
+          if (!saved) return false;
+          cooldown = {
+            ...saved,
+            category: "quota_exhausted",
+            sourceRunId: null,
+          };
+        }
+      }
+    }
+
+    if (!cooldown && evidenceEpoch) {
+      const userId = run.responsibleUserId;
+      admissionCredential ??= await agentProviderLimitCredential(db, agent, userId, ssh).catch(() => null);
+      const identity = admissionCredential ? admissionProbeIdentity(admissionCredential, evidenceEpoch.iso, quotaScope) : null;
+      const skipProbe = identity !== null && providerLimitAdmissionProbeMatches(evidenceEpoch.stateJson, identity);
+      if (!skipProbe && userId) {
+        const credential = admissionCredential;
+        let hold: { resetAt: Date; resetReported: boolean } | null = null;
+        let recordedGrantId: string | null = identity?.grantId ?? null;
+        try {
+          if (credential?.kind === "grants" && bindingParsed.success && bindingParsed.data.mode !== "router") {
+            const config = parseObject(agent.adapterConfig);
+            const selection = await aiConnectionService(db).select({
+              companyId: agent.companyId, agentId: agent.id, userId, adapterType: agent.adapterType,
+              model: config.model, runnerProvider: config.provider, acpxAgent: config.acpxAgent, binding: bindingParsed.data,
+            });
+            recordedGrantId = selection.grant.id;
+            const usage = await aiConnectionService(db).probeUsage(
+              agent.companyId, userId, selection.connection.id, selection.grant.id,
+            );
+            hold = providerLimitHoldFromUsage(usage, quotaScope, now);
+            await recordProviderLimitAdmissionProbe(db, { companyId: run.companyId, agentId: run.agentId }, {
+              evidenceAfter: evidenceEpoch.iso,
+              checkedAt: now.toISOString(),
+              limited: hold !== null,
+              resetsAt: hold?.resetAt.toISOString() ?? null,
+              grantId: recordedGrantId,
+              quotaScope,
+            });
+            if (hold) {
+              cooldown = {
+                resetAt: hold.resetAt,
+                resetReported: hold.resetReported,
+                category: "quota_exhausted",
+                sourceRunId: null,
+                grantId: recordedGrantId,
+              };
+            }
+          }
+        } catch (err) {
+          logger.warn({ err, runId: run.id }, "provider limit live probe failed before dispatch");
+        }
+      }
+    }
     if (!cooldown) return false;
     const resetAt = cooldown.resetAt.toISOString();
     const message = quotaScope !== null
