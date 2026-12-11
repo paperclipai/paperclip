@@ -35,9 +35,24 @@ export function isCredentialQueryParameter(name: string): boolean {
   return OAUTH_QUERY_PARAMETER_NAMES.has(name.toLowerCase()) || isCredentialNamedKey(name);
 }
 
+function decodeParameterName(name: string): string {
+  let decoded = name;
+  for (let pass = 0; pass < 3; pass += 1) {
+    let next: string;
+    try {
+      next = decodeURIComponent(decoded.replace(/\+/g, " "));
+    } catch {
+      return decoded;
+    }
+    if (next === decoded) return decoded;
+    decoded = next;
+  }
+  return decoded;
+}
+
 export function redactCredentialQueryParameters(text: string, replacement = "[REDACTED]"): string {
-  return text.replace(/([?&#])([\w.~-]+)=([^&#\s"'<>]+)/g, (match, separator: string, name: string) =>
-    isCredentialQueryParameter(name) ? `${separator}${name}=${replacement}` : match,
+  return text.replace(/([?&#])([\w.~%+-]+)=([^&#\s"'<>]+)/g, (match, separator: string, name: string) =>
+    isCredentialQueryParameter(decodeParameterName(name)) ? `${separator}${name}=${replacement}` : match,
   );
 }
 

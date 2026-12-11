@@ -26,4 +26,13 @@ describe("credential names", () => {
       "POST https://provider.example.test/token?code_verifier=v-canary&nonce=n-canary&page=2#state=s-canary",
     )).toBe("POST https://provider.example.test/token?code_verifier=[REDACTED]&nonce=[REDACTED]&page=2#state=[REDACTED]");
   });
+
+  it("redacts credential parameters whose names are percent-encoded", () => {
+    expect(redactCredentialQueryParameters(
+      "https://provider.example/cb?%63ode=opaque-value&page=2&%2563ode=double&acc%65ss_token=t",
+    )).toBe(
+      "https://provider.example/cb?%63ode=[REDACTED]&page=2&%2563ode=[REDACTED]&acc%65ss_token=[REDACTED]",
+    );
+    expect(redactCredentialQueryParameters("https://x.example/?%E0%A4%A=1")).toBe("https://x.example/?%E0%A4%A=1");
+  });
 });
