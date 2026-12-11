@@ -297,6 +297,7 @@ try {
   const sourcesStarted = performance.now();
   for (const entry of entries.filter(entry => entry.bundled)) stageSource(entry);
   const installsStarted = performance.now();
+  env.PAPERCLIP_PACK_WORKSPACE_VERSIONS = JSON.stringify(Object.fromEntries(entries.map(entry => [entry.name, releaseVersion])));
   const installs = startBundledInstalls(entries.filter(entry => entry.bundled), { logDir: prefetched, cwd: repo, env });
   prefetches.push(...installs.map(({ handle }) => handle));
   for (const entry of entries.filter(entry => !entry.bundled)) {
