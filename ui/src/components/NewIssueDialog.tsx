@@ -47,6 +47,7 @@ import { PendingSendNotice } from "./PendingSendNotice";
 import { useBackgroundSubmitQueue } from "../hooks/useBackgroundSubmitQueue";
 import { describeError, type ErrorDescription } from "../api/errors";
 import { clearPendingSend, pendingSendKeyFor, readPendingSend, writePendingSend, PendingSendAccountChangedError, type PendingSend } from "../lib/pending-send";
+import { isWorkModePeriodShortcut } from "../lib/work-mode-shortcut";
 import { useDraftOwner, useDraftOwnerReader } from "../hooks/useDraftOwner";
 import { InlineEntitySelector, type InlineEntityOption } from "./InlineEntitySelector";
 import { getTrustPreset } from "../lib/trust-policy-ui";
@@ -427,11 +428,6 @@ function defaultExecutionWorkspaceModeForIssueDefaults(
   return typeof defaults.executionWorkspaceMode === "string" && defaults.executionWorkspaceMode.length > 0
     ? defaults.executionWorkspaceMode
     : defaultExecutionWorkspaceModeForProject(project);
-}
-
-function isWorkModePeriodShortcut(e: Pick<React.KeyboardEvent, "code" | "ctrlKey" | "key" | "metaKey">) {
-  const isPeriod = e.code === "Period" || e.key === ".";
-  return (e.metaKey || e.ctrlKey) && isPeriod;
 }
 
 function isWorkModeEscapeShortcut(e: Pick<KeyboardEvent, "key" | "metaKey">) {
