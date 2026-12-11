@@ -25,6 +25,11 @@ export type RunDatabaseBackupOptions = {
    * engine selection.
    */
   includeMigrationJournal?: boolean;
+  /**
+   * Total wall-clock timeout for the pg_dump backup operation.
+   * Defaults to 1800 seconds (30 minutes).
+   */
+  backupTimeoutSeconds?: number;
   excludeTables?: string[];
   nullifyColumns?: Record<string, string[]>;
   backupEngine?: "auto" | "pg_dump" | "javascript";
@@ -321,6 +326,7 @@ async function runPgDumpBackup(opts: {
   connectionString: string;
   backupFile: string;
   connectTimeout: number;
+  totalTimeout: number;
 }): Promise<void> {
   const pgDumpBin = process.env.PAPERCLIP_PG_DUMP_PATH || "pg_dump";
   const child = spawn(
@@ -346,10 +352,24 @@ async function runPgDumpBackup(opts: {
     throw new Error("pg_dump did not expose stdout");
   }
 
-  await Promise.all([
-    pipeline(child.stdout, createGzip(), createWriteStream(opts.backupFile)),
-    waitForChildExit(child, pgDumpBin),
+  const dumpPromise = Promise.race([
+    Promise.all([
+      pipeline(child.stdout, createGzip(), createWriteStream(opts.backupFile)),
+      waitForChildExit(child, pgDumpBin),
+    ]),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error("pg_dump timed out")), opts.totalTimeout * 1000),
+    ),
   ]);
+
+  try {
+    await dumpPromise;
+  } finally {
+    if (child.exitCode == null) {
+      child.kill("SIGTERM");
+      try { await waitForChildExit(child, pgDumpBin); } catch { /* ignore */ }
+    }
+  }
 }
 
 async function restoreWithPsql(opts: RunDatabaseRestoreOptions, connectTimeout: number): Promise<void> {
@@ -529,6 +549,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   const retention = opts.retention;
   const connectTimeout = Math.max(1, Math.trunc(opts.connectTimeoutSeconds ?? 5));
   const backupEngine = opts.backupEngine ?? "auto";
+  const backupTimeout = Math.max(1, Math.trunc(opts.backupTimeoutSeconds ?? 1800));
   const canUsePgDump = !hasBackupTransforms(opts);
   const excludedTableNames = normalizeTableNameSet(opts.excludeTables);
   const nullifiedColumnsByTable = normalizeNullifyColumnMap(opts.nullifyColumns);
@@ -553,10 +574,12 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           connectionString: opts.connectionString,
           backupFile,
           connectTimeout,
+          totalTimeout: backupTimeout,
         });
         await writer.abort();
         const sizeBytes = statSync(backupFile).size;
         const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
+        console.log(`[paperclip-backup] pg_dump backup complete (${sizeBytes} bytes)`);
         return {
           backupFile,
           sizeBytes,
@@ -970,6 +993,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     const sizeBytes = statSync(backupFile).size;
     const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
 
+    console.log(`[paperclip-backup] javascript backup complete (${sizeBytes} bytes)`);
     return {
       backupFile,
       sizeBytes,

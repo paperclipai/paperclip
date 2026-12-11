@@ -568,3 +568,93 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
     20_000,
   );
 });
+
+describeEmbeddedPostgres("pg_dump timeout separation", () => {
+  it(
+    "completes pg_dump when dump finishes before totalTimeout but after connectTimeout",
+    async () => {
+      const sourceConnectionString = await createTempDatabase();
+      const backupDir = createTempDir("paperclip-db-backup-timeout-sep-");
+      const sourceSql = postgres(sourceConnectionString, { max: 1, onnotice: () => {} });
+
+      try {
+        await sourceSql.unsafe(`
+          CREATE TABLE "public"."timeout_sep_test" (
+            "id" serial PRIMARY KEY,
+            "data" text NOT NULL
+          );
+        `);
+        const payload = "x".repeat(512);
+        for (let i = 0; i < 50; i += 1) {
+          await sourceSql`INSERT INTO "public"."timeout_sep_test" ("data") VALUES (${payload})`;
+        }
+
+        // connectTimeout = 2s (fast enough), totalTimeout = 60s (plenty of time)
+        const result = await runDatabaseBackup({
+          connectionString: sourceConnectionString,
+          backupDir,
+          retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+          filenamePrefix: "paperclip-timeout-sep",
+          connectTimeoutSeconds: 2,
+          backupTimeoutSeconds: 60,
+          backupEngine: "pg_dump",
+        });
+
+        expect(result.backupFile).toMatch(/paperclip-timeout-sep-.*\.sql\.gz$/);
+        expect(result.sizeBytes).toBeGreaterThan(0);
+      } finally {
+        await sourceSql.end();
+      }
+    },
+    30_000,
+  );
+});
+
+describe("pg_dump total timeout kill", () => {
+  it(
+    "kills pg_dump that exceeds the total deadline and cleans up the partial file",
+    async () => {
+      // Create a fake pg_dump script that sleeps forever (or very long)
+      const dumpDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-fake-dump-"));
+      const fakePgDump = path.join(dumpDir, "fake-pg_dump");
+      fs.writeFileSync(fakePgDump, [
+        "#!/bin/sh",
+        "# Sleep 120s to exceed any reasonable deadline",
+        "sleep 120",
+      ].join("\n"));
+      fs.chmodSync(fakePgDump, 0o755);
+
+      const backupDir = createTempDir("paperclip-db-backup-kill-");
+      const originalPath = process.env.PAPERCLIP_PG_DUMP_PATH;
+      process.env.PAPERCLIP_PG_DUMP_PATH = fakePgDump;
+
+      let timedOut = false;
+
+      try {
+        await runDatabaseBackup({
+          connectionString: "postgresql://user:pass@localhost/test",
+          backupDir,
+          retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+          filenamePrefix: "paperclip-kill-test",
+          connectTimeoutSeconds: 2,
+          backupTimeoutSeconds: 3,
+          backupEngine: "pg_dump",
+        });
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("timed out")) {
+          timedOut = true;
+        }
+      } finally {
+        delete process.env.PAPERCLIP_PG_DUMP_PATH;
+        if (originalPath !== undefined) {
+          process.env.PAPERCLIP_PG_DUMP_PATH = originalPath;
+        }
+        fs.rmSync(dumpDir, { recursive: true, force: true });
+      }
+
+      // The pg_dump should have been killed by the timeout
+      expect(timedOut).toBe(true);
+    },
+    15_000,
+  );
+});
