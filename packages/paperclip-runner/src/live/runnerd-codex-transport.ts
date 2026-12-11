@@ -6794,10 +6794,19 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // continuation; the control-plane copy serves a controller/runner resume.
     this.#runAttachTemplate = structuredClone(runAttachTemplate);
     core.persistRunAttachTemplate(runAttachTemplate);
+    let prepareCommandId: string | undefined;
+    let openingCommandId: string | undefined;
     if (!unclaimedBootstrap) {
-      core.queueCommand("run.prepare", runAttachTemplate);
+      const reconcileRejectedSessionOpen = (this.options.provider ?? "codex") === "codex"
+        && rejectedSessionOpenPermitsSkillsRelease(core.store.state);
+      const preparation: { commandId?: string } | undefined = core.queueCommand("run.prepare", {
+        ...runAttachTemplate,
+        ...(reconcileRejectedSessionOpen ? { reconcileRejectedSessionOpen: true } : {}),
+      });
+      prepareCommandId = preparation?.commandId;
       const opening: { commandId?: string } | undefined = core.queueCommand("session.open", { reuse: "same_session" });
-      this.#openingCommandId = opening?.commandId ?? null;
+      openingCommandId = opening?.commandId;
+      this.#openingCommandId = openingCommandId ?? null;
     }
     const registration = this.options.controlPlaneRegistration
       ? await this.#registerControlPlane(core)
@@ -6867,12 +6876,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#evidence.runnerProcessGroupId = handle.processGroupId ?? null;
     this.#publish();
     this.#startPump();
-    await this.#waitCommand("run.prepare", undefined, undefined, true);
+    await this.#waitCommand("run.prepare", prepareCommandId, undefined, true);
     this.#startupSteps?.advance("runner.process.launch", "provider.session.load");
     // Compute the cold admission deadline after registration and run.prepare so
     // remote runtime staging does not spend the session.open budget.
     const admissionDeadline = this.#coldAdmissionDeadline();
-    await this.#waitCommand("session.open", undefined, admissionDeadline, true);
+    await this.#waitCommand("session.open", openingCommandId, admissionDeadline, true);
     await this.#waitForProviderIdentity(undefined, admissionDeadline);
     this.#startupSteps?.end();
     this.#startupComplete = true;

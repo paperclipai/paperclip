@@ -464,6 +464,13 @@ diagnostics do not block this cleanup. Pending or indeterminate opens and opened
 sessions keep their skills trees. The retry can then rematerialize the same
 assigned snapshot instead of failing the fresh-destination guard.
 
+The retry waits for its own `run.prepare` and `session.open` command IDs rather
+than the first commands of those types. Its prepare command explicitly marks
+the proven rejection for reconciliation. Runner retires that startup fence only
+for a pre-open `thread_open` rejection with no provider identity or work and a
+retired provider process. Opened or resumed sessions, no-reply timeouts and all
+other startup outcomes keep the existing fence.
+
 The optional controller persistence callback stores recovery control state, not
 an output transcript. Text deltas do not trigger callbacks; usage updates are
 coalesced into the next control checkpoint. Authentication, command intents and

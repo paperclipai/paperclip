@@ -2562,6 +2562,64 @@ impl CodexCommandExecutor {
         Ok(())
     }
 
+    fn reconcile_rejected_session_open(&mut self) -> Result<(), DurableRunnerError> {
+        if self.provider.is_some() {
+            return Err(DurableRunnerError::invalid(
+                "rejected session open reconciliation requires a stopped provider",
+            ));
+        }
+        if self.state.is_none() {
+            self.load_state_without_provider()?;
+        }
+        let state = self
+            .state
+            .as_ref()
+            .ok_or_else(|| DurableRunnerError::invalid("rejected session open state is missing"))?;
+        let attempt = state.startup_attempt.clone().ok_or_else(|| {
+            DurableRunnerError::invalid("rejected session open startup fact is missing")
+        })?;
+        let process_retired = match (attempt.process_id, attempt.process_group_id) {
+            (Some(pid), Some(group)) => {
+                local_process_definitely_gone(pid, false)
+                    && local_process_definitely_gone(group, true)
+            }
+            _ => false,
+        };
+        let admitted = state.config.provider == "codex"
+            && state.lifecycle == "prepared"
+            && state.thread_id.is_none()
+            && state.provider_session_id.is_none()
+            && state.active_provider_turn_id.is_none()
+            && !state.ambiguous_turn_start_pending
+            && state.provider_process_generation == 0
+            && state.tool_bridge.pending_calls().next().is_none()
+            && attempt.phase == ProviderStartupPhase::InitializationFailed
+            && attempt.failed_stage == Some(ProviderStartupStage::ThreadOpen)
+            && !attempt.no_reply
+            && attempt.direct_child_exit_observed
+            && attempt.requested_thread_id.is_none()
+            && attempt
+                .command
+                .as_ref()
+                .is_some_and(|command| command.command_type == "session.open")
+            && process_retired;
+        if !admitted {
+            return Err(DurableRunnerError::invalid(
+                "rejected session open reconciliation is not admitted",
+            ));
+        }
+        let mut next = state.clone();
+        next.startup_attempt = None;
+        next.push_terminal_event(NormalizedProviderEvent {
+            event_type: "harness.diagnostic".to_owned(),
+            priority: EventPriority::P0,
+            payload: json!({"code":"provider_startup_retired", "startup": attempt}),
+        })?;
+        self.persist_state(&next)?;
+        self.state = Some(next);
+        Ok(())
+    }
+
     fn load_state_without_provider(&mut self) -> Result<(), DurableRunnerError> {
         let path = self.state_path();
         let mut file = match open_private_regular_file(&path) {
@@ -6085,6 +6143,11 @@ impl CommandExecutor for CodexCommandExecutor {
         });
         let outcome = (|| {
             self.save_before_provider_writes(false)?;
+            if command.command_type == "run.prepare"
+                && command.payload.get("reconcileRejectedSessionOpen") == Some(&Value::Bool(true))
+            {
+                self.reconcile_rejected_session_open()?;
+            }
             self.restore()?;
             if self.awaiting_new_run_attach
                 && !matches!(
@@ -6810,6 +6873,20 @@ mod tests {
             assert!(reload_and_retire(&directory)
                 .assert_startup_admitted()
                 .is_err());
+            fs::remove_dir_all(directory).unwrap();
+        }
+
+        #[test]
+        fn explicit_reconciliation_keeps_an_existing_session_fenced() {
+            let pid = exited_process_group();
+            let directory = orphaned_startup_fixture(
+                "rejected-existing-session",
+                "turn_active",
+                failed_without_reply(pid, ProviderStartupStage::ThreadOpen, false),
+            );
+            let mut restarted = reload_and_retire(&directory);
+            assert!(restarted.reconcile_rejected_session_open().is_err());
+            assert!(restarted.assert_startup_admitted().is_err());
             fs::remove_dir_all(directory).unwrap();
         }
 

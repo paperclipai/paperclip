@@ -71,13 +71,22 @@ it("rematerializes assigned skills for a bootstrap retry after session.open reje
   const prpIdentity = { runnerInstanceId: "runner-1", environmentLeaseId: "lease-1", runId: "run-1",
     normalizedSessionId: "session-1", turnId: "turn-1", itemId: "item-1" };
   const provider = resolve(import.meta.dirname, "../../runner/target/debug/fake-codex-app-server");
+  const providerLauncher = join(root, "reject-first-provider.sh");
+  const rejectionMarker = join(root, "provider-rejected");
+  await writeFile(providerLauncher, `#!/bin/sh
+if [ ! -e ${JSON.stringify(rejectionMarker)} ]; then
+  : > ${JSON.stringify(rejectionMarker)}
+  exec ${JSON.stringify(provider)} "$@" --reject-thread-start ${JSON.stringify(REJECTION)}
+fi
+exec ${JSON.stringify(provider)} "$@"
+`, { mode: 0o700 });
   const attempt = async () => {
     const bundle = createCapabilityRunnerdCodexTransport({
       runnerBinary: defaultCapabilityRunnerdBinary(),
       prpIdentity,
       authorityRunId: prpIdentity.runId,
-      codexCommand: provider,
-      codexArgs: ["--state-file", join(root, "provider.json"), "--reject-thread-start", REJECTION],
+      codexCommand: providerLauncher,
+      codexArgs: ["--state-file", join(root, "provider.json")],
       stateDirectory: root,
       runtimeContext,
       controlPlaneRegistration: async authority => {
@@ -85,11 +94,13 @@ it("rematerializes assigned skills for a bootstrap retry after session.open reje
         return { release: () => undefined };
       },
     });
-    const failure = await bundle.transport.request("thread/start", { cwd: root })
-      .then(() => null, (error: unknown) => error);
+    const result = await bundle.transport.request("thread/start", { cwd: root }).then(
+      response => ({ response, failure: null }),
+      (error: unknown) => ({ response: null, failure: error }),
+    );
     const runnerPid = bundle.evidence().runnerPid;
     await bundle.transport.close().catch(() => undefined);
-    return { failure, runnerPid };
+    return { ...result, runnerPid };
   };
   try {
     const first = await attempt();
@@ -102,8 +113,17 @@ it("rematerializes assigned skills for a bootstrap retry after session.open reje
     expect(state.commands.find((command: { type: string }) => command.type === "session.open"))
       .toMatchObject({ status: "failed" });
     const second = await attempt();
-    expect(String(second.failure)).toContain("session.open");
-    expect(String(second.failure)).not.toContain("skills home must be a fresh destination");
+    const retryControl = JSON.parse(await readFile(join(root, "control-plane", "control-plane-state.json"), "utf8"));
+    const retryState = retryControl.state ?? retryControl;
+    expect(retryState.commands.findLast((command: { type: string }) => command.type === "run.prepare"))
+      .toMatchObject({ payload: { reconcileRejectedSessionOpen: true } });
+    const sessionOpens = retryState.commands.filter((command: { type: string }) => command.type === "session.open");
+    expect(sessionOpens).toHaveLength(2);
+    expect(sessionOpens[0]).toMatchObject({ status: "failed" });
+    expect(sessionOpens[1]).toMatchObject({ status: "completed" });
+    expect(sessionOpens[1].commandId).not.toBe(sessionOpens[0].commandId);
+    expect(second.failure).toBeNull();
+    expect(second.response).toMatchObject({ thread: expect.any(Object) });
     expect(second.runnerPid).not.toBe(first.runnerPid);
     expect(second.runnerPid).not.toBeNull();
     await expect(readFile(assignedSkill, "utf8")).resolves.toBe("# Assigned\n");
