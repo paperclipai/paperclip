@@ -3669,6 +3669,13 @@
       "when": 1797014617812,
       "tag": "0525_dashing_sentinel",
       "breakpoints": true
+    },
+    {
+      "idx": 526,
+      "version": "7",
+      "when": 1797014677812,
+      "tag": "0526_heartbeat_runs_wakeup_request_index",
+      "breakpoints": true
     }
   ]
 }
