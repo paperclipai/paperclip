@@ -24,21 +24,25 @@ const SECRET_NAME_START = String.raw`(?<![A-Za-z0-9_-])`;
 const SECRET_OPTION_NAME_PATTERN = String.raw`(?:[A-Za-z0-9_]|-(?!-))*${SECRET_NAME_WORDS}`;
 
 const COMMAND_CLI_SECRET_OPTION_RE = new RegExp(
-  String.raw`(\B-{1,2}${SECRET_OPTION_NAME_PATTERN}(?:\s+|=)(["']?))[^\s"'` +
+  String.raw`(\B-{1,2}${SECRET_OPTION_NAME_PATTERN}(?:\s+|=)(["']?))(?:\\+(?:[^\s"'` +
     "`" +
-    String.raw`]+(\2)`,
+    String.raw`\\]|$)|[^\s"'` +
+    "`" +
+    String.raw`\\])+((?:\\+)?\2)`,
   "gi",
 );
 const COMMAND_ENV_SECRET_ASSIGNMENT_RE = new RegExp(
   String.raw`(${SECRET_NAME_START}${SECRET_NAME_PATTERN}\s*=\s*)(?:(\\["'])([\s\S]*?)\2|(["'])([^"'` +
     "`" +
-    String.raw`\r\n]*)\4|([^\s"'` +
+    String.raw`\r\n]*)\4|((?:\\+(?:[^\s"'` +
     "`" +
-    String.raw`]+))`,
+    String.raw`\\]|$)|[^\s"'` +
+    "`" +
+    String.raw`\\])+))`,
   "gi",
 );
 const COMMAND_AUTHORIZATION_BEARER_RE =
-  /(\bAuthorization\s*:\s*Bearer\s+)[^\s"'`]+/gi;
+  /(\bAuthorization\s*:\s*Bearer\s+)(?:\\+(?:[^\s"'`\\]|$)|[^\s"'`\\])+/gi;
 const COMMAND_OPENAI_KEY_SOURCE = String.raw`\bsk-[A-Za-z0-9_-]{12,}\b`;
 const COMMAND_UNDERSCORE_SECRET_KEY_SOURCE = String.raw`\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b`;
 const COMMAND_GITHUB_TOKEN_SOURCE = String.raw`\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}\b`;
