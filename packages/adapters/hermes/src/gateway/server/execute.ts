@@ -240,9 +240,6 @@ export function resolveSessionKey(input: {
     return `paperclip:run:${input.runId}`;
   }
   const issuePart = input.issueId ? `issue:${input.issueId}` : `run:${input.runId}`;
-  // A chat `/new` bumps the issue's conversation session generation. Hermes
-  // addresses its session by this key, so a new generation needs a new key;
-  // generation 0 keeps the original key so existing sessions still resume.
   const generation = input.conversationSessionGeneration;
   const generationPart =
     input.issueId && typeof generation === "number" && Number.isInteger(generation) && generation > 0
