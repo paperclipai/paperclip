@@ -60,6 +60,11 @@ boolean result and exact target ID rather than inventing a new deployment ID.
 Railway enforces the workspace/account permissions granted by consent. The
 project/environment/service labels in the catalog are **not local allowlists**.
 Dedicated operations verify that all supplied IDs belong to the same target.
+Target validation reads the project/environment first, then the service/instance
+in a separate request. Railway's workspace OAuth can reject a combined project
+and service root query even when the same resources are accessible separately.
+Both requests must succeed and all membership checks must match before a
+deployment read, mutation, or container command proceeds.
 They do not narrow a workspace-wide credential to one service. Use provider
 access controls and explicit Paperclip action policies to constrain authorization.
 Hosted tool arguments and filters do not establish authorization boundaries.
