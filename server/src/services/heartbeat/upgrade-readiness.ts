@@ -14,7 +14,6 @@ import { HttpError } from "../../errors.js";
 
 const MAX_UPGRADE_RUNS = 1_000;
 const POST_RESULT_INSPECTION_BUDGET_MS = 2_000;
-/** SQLSTATEs of a census cancelled by its own budgets. Each maps to the budget that ended it. */
 const CENSUS_BUDGET_FAILURES: Record<string, string> = { "57014": "statement_timeout", "55P03": "lock_timeout" };
 /** `unsavedWakes`: pending wakes whose wake and run have not committed. A caller
  * that does not report it leaves every pending wake unsaved. */
@@ -47,7 +46,6 @@ export async function readUpgradeReadiness(db: Db, input: {
   const censusStarted = performance.now();
   const rows = await db.transaction(async tx => {
     await tx.execute(sql`set local statement_timeout = '2s'`);
-    // A lock wait (for example behind a schema change) ends sooner and is named separately from slow execution.
     await tx.execute(sql`set local lock_timeout = '1s'`);
     return tx.execute<Candidate & { companyId: string; issueId: string; runnerId: string; sessionId: string; workspace: unknown; remoteWorkspace: unknown; hasRemoteWorkspace: boolean; hasResult: boolean; pluginLeaseId: string | null; headerRevision: string | null; material: Record<string, unknown> | null }>(sql`
     select q.id, q."companyId", q."issueId", q."runnerId", q."sessionId", q.workspace, q."remoteWorkspace",
@@ -91,9 +89,6 @@ export async function readUpgradeReadiness(db: Db, input: {
           and f.phase = 'observed' and f.result_id is null and f.failure_code is null)
         or (r.runtime_mode = 'legacy' and r.execution_stage = 'preparing' and r.controller_boot_id is not null))
     ) is true
-      -- Only a run that passes every check above reads its events. AND keeps evaluating
-      -- after a NULL, so without the CASE a run with a missing owner row or fencing
-      -- version would read its whole event history.
       then not exists (select 1 from heartbeat_run_events e
         where e.company_id = r.company_id and e.run_id = r.id and (e.source_event_id is not null
           or e.event_type in ('adapter.invoke', ${PROCESS_START_REQUESTED}, ${PROCESS_IDENTITY_RECORDED}, 'tool.execution.started')))
@@ -151,8 +146,6 @@ export async function readUpgradeReadiness(db: Db, input: {
   }, retained } };
 }
 
-/** A census its own budgets cancelled is a temporary answer (503), not a server fault.
- * The details are counts and timings only; the original error stays as the cause. */
 function censusBudgetFailure(error: unknown, elapsedMs: number, rememberedHeaders: boolean) {
   let reason: string | undefined;
   for (let cause = error, depth = 0; cause && typeof cause === "object" && depth < 4 && !reason; depth++) {

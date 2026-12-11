@@ -29,7 +29,6 @@ describe("upgrade readiness", () => {
     expect(failure).toMatchObject({ status: 503, cause: failedQuery,
       details: { code: "upgrade_readiness_census_unavailable", reason: "statement_timeout", rememberedHeaders: false } });
     expect(Number.isFinite(failure.details.elapsedMs)).toBe(true);
-    // Every other database failure keeps its original error.
     const refused = Object.assign(new Error("Failed query: select ..."), { cause: Object.assign(new Error("relation missing"), { code: "42P01" }) });
     const other = { transaction: async () => { throw refused; } } as unknown as Db;
     expect(await readUpgradeReadiness(other, { activeRunIds: new Set(), counters: () => idle }).then(() => null, error => error)).toBe(refused);
@@ -432,7 +431,6 @@ postgresTests("upgrade readiness persisted execution evidence", () => {
       expect(await db.execute(sql`select 1 as value`)).toMatchObject([{ value: 1 }]);
       expect(performance.now() - unrelatedStarted).toBeLessThan(1_000);
       const failure = await result;
-      // A lock wait ends at the shorter lock budget and says so, instead of surfacing the census SQL as a crash.
       expect(failure).toBeInstanceOf(HttpError);
       expect(failure).toMatchObject({ status: 503, details: { code: "upgrade_readiness_census_unavailable", reason: "lock_timeout" } });
       expect(failure.details.elapsedMs).toBeGreaterThanOrEqual(900);
