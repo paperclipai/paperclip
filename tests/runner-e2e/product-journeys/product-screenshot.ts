@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import { errors, type Page } from "@playwright/test";
 import { JourneyError } from "./types.js";
 
 export function isProductScreenshotUrl(value: string, origin: string): boolean {
@@ -20,5 +20,10 @@ export async function captureProductScreenshot(page: Page, origin: string, file:
   try { await product.waitFor({ state: "visible", timeout: timeout(10_000) }); }
   catch { throw new JourneyError("failed", "product_screen_unavailable"); }
   if (!permitted() || !await product.isVisible() || deadlineAt <= Date.now()) throw new JourneyError("failed", "product_screen_unavailable");
-  await product.screenshot({ path: file, timeout: timeout(2000) });
+  // A newly visible task can still be loading fonts or moving as its thread mounts.
+  try { await product.screenshot({ path: file, timeout: timeout(5000) }); }
+  catch (error) {
+    if (error instanceof errors.TimeoutError) throw new JourneyError("failed", "product_screenshot_timeout");
+    throw error;
+  }
 }
