@@ -17542,7 +17542,8 @@ async function createRunnerdBackendWithinSessionClaim(
           grokDisableWebSearch: "grokDisableWebSearch" in provider ? provider.grokDisableWebSearch : undefined,
           acpxPermissionModePinned: true } : {}),
         ...(nativeProviderStartedTurns(provider) ? { providerStartedTurns: true } : {}),
-        ...(provider.kind === "opencode" ? { opencodePermissionMode: provider.permissionMode } : {}),
+        ...(provider.kind === "opencode" ? { opencodePermissionMode: provider.permissionMode,
+          ...("permissionRules" in provider && provider.permissionRules ? { opencodePermissionRules: provider.permissionRules } : {}) } : {}),
         runnerReconnectGraceMs: REMOTE_RUNNER_RECONNECT_GRACE_MS, runnerProcessReconnectGraceMs: null,
         lifecyclePolicy: input.execution.session.lifecyclePolicy,
         runtimeContext: "runtimeContext" in input.execution ? input.execution.runtimeContext : null,
@@ -19120,6 +19121,7 @@ async function createRunnerdBackendWithinSessionClaim(
       }
     : input.execution;
   const preconfiguredHome = "homeMode" in input.execution && input.execution.homeMode === "preconfigured";
+  if (preconfiguredHome && remoteTarget && input.execution.provider.kind === "opencode") throw new Error("runner_preconfigured_home_remote_unsupported");
   const isGrok = input.execution.provider.kind === "acpx" && input.execution.provider.agent === "grok";
   const isAntigravity = input.execution.provider.kind === "acpx" && input.execution.provider.agent === "antigravity";
   let effectiveRunnerEnvironmentBase: NodeJS.ProcessEnv = {
@@ -19405,7 +19407,7 @@ async function createRunnerdBackendWithinSessionClaim(
                 input.execution.schema === "paperclip.native-execution-input.v4" ||
                 input.execution.schema === "paperclip.native-execution-input.v5" ||
                 input.execution.schema === "paperclip.native-execution-input.v7" ||
-                input.execution.schema === "paperclip.native-execution-input.v9" || input.execution.schema === "paperclip.native-execution-input.v10",
+                input.execution.schema === "paperclip.native-execution-input.v9" || input.execution.schema === "paperclip.native-execution-input.v10" || input.execution.schema === "paperclip.native-execution-input.v11",
               acpxRuntimeDirectory: remoteRunnerFilesystemRoot
                 ? posix.join(remoteRunnerFilesystemRoot, "acpx")
                 : resolve(
@@ -19421,6 +19423,8 @@ async function createRunnerdBackendWithinSessionClaim(
         ...(input.execution.provider.kind === "opencode"
           ? {
               opencodePermissionMode: input.execution.provider.permissionMode,
+              ...("permissionRules" in input.execution.provider && input.execution.provider.permissionRules
+                ? { opencodePermissionRules: input.execution.provider.permissionRules } : {}),
             }
           : {}),
         ...(input.execution.provider.kind === "claude_managed"

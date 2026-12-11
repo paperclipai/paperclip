@@ -30,7 +30,7 @@ import {
   claudeCodeVersionForAgentSdk,
   minimumClaudeCliVersionForModel,
 } from "@paperclipai/adapter-claude-local/server";
-import { parseNativeCursorCloudConfig, type NativeCursorCloudConfig } from "../../vendor/paperclip-runner/index.js";
+import { hasOpenCodePermissionRules, parseNativeCursorCloudConfig, parseOpenCodePermissionRules, type NativeCursorCloudConfig, type OpenCodePermissionRules } from "../../vendor/paperclip-runner/index.js";
 
 export const QUALIFIED_OPENCODE_RUNNER_VERSION = "1.18.34" as const;
 export const DEFAULT_OPENCODE_RUNNER_MODEL =
@@ -105,7 +105,9 @@ export type PaperclipRunnerNativeProviderInput =
   | {
       provider: "opencode";
       model: string;
+      homeMode?: "isolated" | "preconfigured";
       opencodePermissionMode: "allow" | "ask" | "deny";
+      opencodePermissionRules?: OpenCodePermissionRules;
     }
   | {
       provider: "claude_managed";
@@ -194,7 +196,7 @@ export function resolvePaperclipRunnerCursorCloudConfig(config: Record<string, u
       throw new PaperclipRunnerProviderProfileError("paperclip_runner_cursor_cloud_config_invalid", `Choose one matching value for ${current} and ${legacy}.`);
     }
   }
-  const unsupported = ["codexPermissionMode", "opencodePermissionMode", "acpxPermissionMode", "acpxSessionMode", "command", "extraArgs", "promptTemplate", "bootstrapPromptTemplate", "modelReasoningEffort", "reasoningEffort", "effort", "modelParams", "executionPlacement", "providerApiPlacement", "controllerPlacement", "apiOnly", "cwd", "workspaceRuntime", "workspaceStrategy"]
+  const unsupported = ["codexPermissionMode", "opencodePermissionMode", "opencodePermissionRules", "acpxPermissionMode", "acpxSessionMode", "command", "extraArgs", "promptTemplate", "bootstrapPromptTemplate", "modelReasoningEffort", "reasoningEffort", "effort", "modelParams", "executionPlacement", "providerApiPlacement", "controllerPlacement", "apiOnly", "cwd", "workspaceRuntime", "workspaceStrategy"]
     .filter(key => config[key] !== undefined && config[key] !== "" && !(Array.isArray(config[key]) && config[key].length === 0));
   if (config.lifecycleMode !== undefined && config.lifecycleMode !== "per_turn") unsupported.push("lifecycleMode");
   if (config.homeMode === "preconfigured") unsupported.push("homeMode");
@@ -542,6 +544,7 @@ export function resolvePaperclipRunnerProviderProfile(
         "Paperclip Runner OpenCode requires model in provider/model form.",
       );
     }
+    resolvePaperclipRunnerOpenCodePermissionRules(config);
     return {
       provider: "opencode",
       backend: "opencode_server",
@@ -710,6 +713,15 @@ export function resolvePaperclipRunnerProviderProfile(
   };
 }
 
+export function resolvePaperclipRunnerOpenCodePermissionRules(config: Record<string, unknown>): OpenCodePermissionRules | undefined {
+  if (config.opencodePermissionRules === undefined || config.opencodePermissionRules === null) return undefined;
+  let rules: OpenCodePermissionRules;
+  try { rules = parseOpenCodePermissionRules(config.opencodePermissionRules); } catch (error) {
+    throw new PaperclipRunnerProviderProfileError("paperclip_runner_opencode_permission_rules_invalid", (error as Error).message);
+  }
+  return hasOpenCodePermissionRules(rules) ? rules : undefined;
+}
+
 export function supportsPaperclipRunnerPreconfiguredHome(adapterConfig: unknown, options: { companyId?: string } = {}): boolean {
   const config = asRecord(adapterConfig);
   const profile = resolvePaperclipRunnerProviderProfile(config, options);
@@ -753,11 +765,11 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
     throw new PaperclipRunnerProviderProfileError("paperclip_runner_home_mode_invalid", "homeMode must be isolated or preconfigured");
   }
   const preconfigured = config.homeMode === "preconfigured";
-  if (preconfigured && profile.provider !== "codex" && !(profile.provider === "acpx" && ["claude", "codex"].includes(profile.acpxAgent))) {
-    throw new PaperclipRunnerProviderProfileError("paperclip_runner_home_mode_unsupported", "Preconfigured home supports native Codex and ACPX Claude only");
+  if (preconfigured && profile.provider !== "codex" && profile.provider !== "opencode" && !(profile.provider === "acpx" && ["claude", "codex"].includes(profile.acpxAgent))) {
+    throw new PaperclipRunnerProviderProfileError("paperclip_runner_home_mode_unsupported", "Preconfigured home supports native Codex, OpenCode, and ACPX Claude only");
   }
-  if (preconfigured && profile.provider === "acpx" && config.acpxPermissionMode !== undefined && config.acpxPermissionMode !== "approve-all") {
-    throw new PaperclipRunnerProviderProfileError("paperclip_runner_home_permission_mode_unsupported", "Preconfigured home currently requires ACPX approve-all; local permission rules still apply");
+  if (preconfigured && ((profile.provider === "acpx" && config.acpxPermissionMode !== undefined && config.acpxPermissionMode !== "approve-all") || (profile.provider === "opencode" && config.opencodePermissionMode !== undefined && config.opencodePermissionMode !== "allow"))) {
+    throw new PaperclipRunnerProviderProfileError("paperclip_runner_home_permission_mode_unsupported", "Preconfigured home currently requires ACPX approve-all or OpenCode allow; local permission rules still apply");
   }
   if (preconfigured && profile.provider === "acpx" && profile.acpxAgent === "codex") {
     throw new PaperclipRunnerProviderProfileError("paperclip_runner_home_state_boundary_unsupported", "preconfigured ACPX Codex cannot protect Runner state; use native Codex or isolated mode");
@@ -784,13 +796,13 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
     return { provider: "openai_dot", model: null, dotBinding: input.dotBinding };
   }
   if (profile.provider === "opencode") {
+    const opencodePermissionRules = resolvePaperclipRunnerOpenCodePermissionRules(config);
     return {
       provider: "opencode",
       model: profile.model,
-      opencodePermissionMode: resolvePaperclipRunnerPermissionMode(
-        "opencode",
-        config.opencodePermissionMode,
-      ) as "allow" | "ask" | "deny",
+      ...(preconfigured ? { homeMode: "preconfigured" as const } : {}),
+      opencodePermissionMode: resolvePaperclipRunnerPermissionMode("opencode", config.opencodePermissionMode) as "allow" | "ask" | "deny",
+      ...(opencodePermissionRules ? { opencodePermissionRules } : {}),
     };
   }
   if (profile.provider === "acpx") {

@@ -45,6 +45,7 @@ export type {
   NativeExecutionInputV8,
   NativeExecutionInputV9,
   NativeExecutionInputV10,
+  NativeExecutionInputV11,
   MuseBindingSnapshot,
   DotBindingSnapshot,
   ExternalProviderPort,
@@ -54,6 +55,7 @@ export type {
   NativeCompletionSources,
   NativeInteractionResponseEnvelope,
   NativeOpenCodePermissionMode,
+  OpenCodePermissionRules,
   NativePlanningContext,
   NativeRunEvent,
   NativeRunResult,
@@ -265,6 +267,8 @@ export const PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS = runner.PROVIDER_CREDENTIAL_E
 export const probeNativeRunnerEnvironment = runner.probeNativeRunnerEnvironment;
 
 export const resolveGrokDisableWebSearch = runner.resolveGrokDisableWebSearch;
+export const parseOpenCodePermissionRules = runner.parseOpenCodePermissionRules;
+export const hasOpenCodePermissionRules = runner.hasOpenCodePermissionRules;
 
 export const CursorCloudClient = runner.CursorCloudClient;
 export const parseNativeCursorCloudConfig = runner.parseNativeCursorCloudConfig;

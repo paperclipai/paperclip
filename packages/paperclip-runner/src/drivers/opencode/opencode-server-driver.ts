@@ -47,6 +47,8 @@ import {
   startOpenCodeProviderProxy,
 } from "./provider-proxy.js";
 import { markOpenCodeConfigDependenciesInstalled } from "./config-dependencies.js";
+import { usesPreconfiguredHome } from "../preconfigured-home.js";
+import { openCodePermissionConfig, parseOpenCodePermissionRules, type OpenCodePermissionRules } from "../../contracts/opencode-permission-rules.js";
 
 import {
   CODEX_SKILLLESS_BASE_INSTRUCTIONS,
@@ -210,6 +212,7 @@ export type OpenCodeCompletionFeedback = (result: PrpStructuredRunResult, call: 
 export interface OpenCodeServerDriverOptions {
   model: string;
   permissionMode?: "allow" | "ask" | "deny";
+  permissionRules?: OpenCodePermissionRules;
   taskEnvelope?: CodexTaskEnvelope;
   conversationMode?: "task" | "prepared";
   runnerInstanceId?: string;
@@ -349,6 +352,17 @@ export class OpenCodeServerDriver implements HarnessDriver {
         code: "invalid_permission_mode",
         message: "OpenCode permission mode must be allow, ask, or deny.",
       });
+    }
+    if (candidate.permissionRules !== undefined) {
+      try {
+        parseOpenCodePermissionRules(candidate.permissionRules, "permissionRules");
+      } catch (error) {
+        issues.push({
+          path: "permissionRules",
+          code: "invalid_permission_rules",
+          message: error instanceof Error ? error.message : "OpenCode permission rules are invalid.",
+        });
+      }
     }
     return issues.length === 0
       ? { ok: true, config: { model, command, permissionMode }, issues: [] }
@@ -2658,6 +2672,13 @@ async function startRuntime(input: {
   }) => Promise<unknown>;
 }): Promise<OpenCodeRuntime> {
   const taskEnvironment = configuredOpenCodeEnvironment(input.options.environment);
+  const permissionRules = parseOpenCodePermissionRules(input.options.permissionRules ?? {});
+  const preconfigured = usesPreconfiguredHome(input.options.environment);
+  const userHome = input.options.environment?.HOME;
+  if (preconfigured && !userHome) throw new Error("preconfigured_home_unavailable");
+  if (preconfigured && (input.options.permissionMode ?? "allow") !== "allow") {
+    throw new Error("preconfigured OpenCode home requires the allow permission mode");
+  }
   const port = await reservePort();
   const password = randomBytes(32).toString("base64url");
   const username = "paperclip";
@@ -2827,7 +2848,8 @@ async function startRuntime(input: {
         question: true,
       },
       permission: {
-        "*": input.options.permissionMode ?? "allow",
+        ...(preconfigured ? {} : { "*": input.options.permissionMode ?? "allow" }),
+        ...openCodePermissionConfig(permissionRules),
         question: "allow",
         "paperclip_*": "allow",
         "mcp__paperclip__*": "allow",
@@ -2847,16 +2869,21 @@ async function startRuntime(input: {
         },
       },
     };
-    await writeFile(
-      join(configHome, "opencode", "opencode.json"),
-      `${JSON.stringify(config, null, 2)}\n`,
-      { mode: 0o600 },
-    );
+    if (!preconfigured) {
+      await writeFile(
+        join(configHome, "opencode", "opencode.json"),
+        `${JSON.stringify(config, null, 2)}\n`,
+        { mode: 0o600 },
+      );
+    }
     const environment = sanitizedEnvironment(
       input.options.environment,
       {
-        HOME: isolatedHome,
-        XDG_CONFIG_HOME: configHome,
+        HOME: preconfigured ? userHome! : isolatedHome,
+        ...(preconfigured
+          ? { ...(input.options.environment?.XDG_CONFIG_HOME ? { XDG_CONFIG_HOME: input.options.environment.XDG_CONFIG_HOME } : {}),
+              OPENCODE_CONFIG_CONTENT: JSON.stringify(config) }
+          : { XDG_CONFIG_HOME: configHome }),
         XDG_DATA_HOME: dataHome,
         XDG_CACHE_HOME: cacheHome,
         OPENCODE_DISABLE_PROJECT_CONFIG: "true",

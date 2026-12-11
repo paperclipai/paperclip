@@ -13,6 +13,7 @@ export * from "./contracts/sandbox-disk-full.js";
 export * from "./contracts/harness-driver.js";
 export * from "./contracts/local-runner.js";
 export * from "./contracts/native-execution.js";
+export * from "./contracts/opencode-permission-rules.js";
 export * from "./contracts/external-provider.js";
 export * from "./contracts/provider-mode.js";
 export * from "./contracts/native-session-backend.js";

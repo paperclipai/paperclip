@@ -41,6 +41,10 @@ export function preconfiguredHomeEnvironment(source: NodeJS.ProcessEnv = process
   return result;
 }
 
+export function preconfiguredOpenCodeHome(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  return { HOME: source.HOME ?? userInfo().homedir, ...(source.XDG_CONFIG_HOME ? { XDG_CONFIG_HOME: source.XDG_CONFIG_HOME } : {}) };
+}
+
 export function preconfiguredCodexHome(source: NodeJS.ProcessEnv = process.env): string {
   return source.CODEX_HOME ?? join(source.HOME ?? userInfo().homedir, ".codex");
 }

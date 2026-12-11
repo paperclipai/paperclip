@@ -188,6 +188,15 @@ describe("session fingerprint keeps sessions across non-thread changes", () => {
     expect(next.fingerprint).toBe(saved.fingerprint);
     expect((await freshness(withAdapterConfig({ search: false }))).reset).toBe(true);
   });
+
+  it("keeps OpenCode permission rules for OpenCode and drops them for another provider", async () => {
+    const opencode = { provider: "opencode", opencodePermissionMode: "allow" };
+    const rules = { opencodePermissionRules: { bash: [{ pattern: "*", action: "ask" }] } };
+    const saved = await buildEffectiveRunSessionConfigMetadata({ ...baseInput, ...withAdapterConfig(opencode) });
+    const ruled = await buildEffectiveRunSessionConfigMetadata({ ...baseInput, ...withAdapterConfig({ ...opencode, ...rules }) });
+    expect(ruled.fingerprint).not.toBe(saved.fingerprint);
+    expect(await freshness(withAdapterConfig(rules))).toMatchObject({ reset: false, changedCategories: [] });
+  });
 });
 
 describe("session fingerprint still resets for thread changes", () => {

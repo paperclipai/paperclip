@@ -3041,6 +3041,45 @@ it("preserves OpenCode runtime bindings when a durable runner is respawned", () 
     "allow",
   );
   expect(defaultPermissionEnvironment).not.toHaveProperty("PAPERCLIP_RUNNER_HARNESS_STATE_DIR");
+  expect(defaultPermissionEnvironment).not.toHaveProperty("PAPERCLIP_OPENCODE_PERMISSION_RULES");
+  const rulesEnvironment = createCapabilityRunnerdProviderEnvironment({
+    provider: "opencode",
+    options: { provider: "opencode", stateDirectory: "/isolated/session", environment: { PATH: "/bin" },
+      opencodePermissionRules: { bash: [{ pattern: "*", action: "ask" }, { pattern: "git status *", action: "allow" }] } },
+    identity: { runnerInstanceId: "runner-1", environmentLeaseId: "lease-1", runId: "run-1",
+      normalizedSessionId: "session-1", turnId: "turn-1", itemId: "item-1" },
+    codexHome: "/isolated/codex-home", runtimeContextPath: "/isolated/runtime-context.json", hasRuntimeContext: false,
+  });
+  expect(JSON.parse(rulesEnvironment.PAPERCLIP_OPENCODE_PERMISSION_RULES!)).toEqual({ bash: [{ pattern: "*", action: "ask" }, { pattern: "git status *", action: "allow" }] });
+});
+
+it("passes only the user's HOME and config home to a preconfigured OpenCode launch", () => {
+  const environment = (homeMode: "isolated" | "preconfigured") => createCapabilityRunnerdProviderEnvironment({
+    provider: "opencode",
+    options: { provider: "opencode", homeMode, stateDirectory: "/isolated/session",
+      environment: { PATH: "/bin", HOME: "/home/user", XDG_CONFIG_HOME: "/home/user/.xdg", XDG_DATA_HOME: "/home/user/.data" } },
+    identity: { runnerInstanceId: "runner-1", environmentLeaseId: "lease-1", runId: "run-1",
+      normalizedSessionId: "session-1", turnId: "turn-1", itemId: "item-1" },
+    codexHome: "/isolated/codex-home", runtimeContextPath: "/isolated/runtime-context.json", hasRuntimeContext: false,
+  });
+  expect(environment("preconfigured")).toMatchObject({ HOME: "/home/user", XDG_CONFIG_HOME: "/home/user/.xdg", PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" });
+  expect(environment("preconfigured")).not.toHaveProperty("XDG_DATA_HOME");
+  for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "PAPERCLIP_RUNNER_HOME_MODE"]) expect(environment("isolated")).not.toHaveProperty(key);
+});
+
+it("admits a preconfigured OpenCode home only locally and with the allow permission mode", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-opencode-preconfigured-transport-")));
+  try {
+    const options = { provider: "opencode" as const, homeMode: "preconfigured" as const, stateDirectory: root, environment: { PATH: "/bin", HOME: root } };
+    const { transport } = createCapabilityRunnerdCodexTransport(options);
+    await transport.close();
+    expect(() => createCapabilityRunnerdCodexTransport({ ...options, runnerFilesystemRoot: "/workspaces/task/.paperclip-runtime/session" }))
+      .toThrow("preconfigured_home_remote_unsupported");
+    expect(() => createCapabilityRunnerdCodexTransport({ ...options, opencodePermissionMode: "ask" }))
+      .toThrow("preconfigured_home_permission_mode_unsupported");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 it("passes the configured Codex API key only through the provider process environment", () => {

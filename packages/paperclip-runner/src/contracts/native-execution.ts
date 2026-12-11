@@ -10,11 +10,13 @@ import { GENERATED_ANTIGRAVITY_SWARM_PROVIDER_MODE, GENERATED_ANTIGRAVITY_SWARM_
 import { createHash } from "node:crypto";
 import type { PrpStructuredRunResult, PrpTerminalState } from "../protocol/replay-contract.js";
 import { explicitTaskSkillNames, parseNativeRuntimeContext, type NativeRuntimeContextSnapshot } from "./runtime-context.js";
+import { OpenCodePermissionRulesError, hasOpenCodePermissionRules, parseOpenCodePermissionRules, type OpenCodePermissionRules } from "./opencode-permission-rules.js";
 
 export const NATIVE_EXECUTION_INPUT_SCHEMA_V1 = "paperclip.native-execution-input.v1" as const;
 export const NATIVE_EXECUTION_INPUT_SCHEMA_V2 = "paperclip.native-execution-input.v2" as const;
 export const NATIVE_EXECUTION_INPUT_SCHEMA_V3 = "paperclip.native-execution-input.v3" as const;
 export const NATIVE_EXECUTION_INPUT_SCHEMA_V10 = "paperclip.native-execution-input.v10" as const;
+export const NATIVE_EXECUTION_INPUT_SCHEMA_V11 = "paperclip.native-execution-input.v11" as const;
 export const NATIVE_EXECUTION_INPUT_SCHEMA_V9 = "paperclip.native-execution-input.v9" as const;
 export const NATIVE_EXECUTION_INPUT_SCHEMA_V8 = "paperclip.native-execution-input.v8" as const;
 export const NATIVE_EXECUTION_INPUT_SCHEMA_V6 = "paperclip.native-execution-input.v6" as const;
@@ -289,13 +291,20 @@ export interface NativeExecutionInputV10 extends Omit<NativeExecutionInputV9, "s
   provider: NativeProviderConfigV10;
 }
 
+export type NativeProviderConfigV11 = Exclude<NativeProviderConfigV10, { kind: "opencode" }>
+  | (Extract<NativeProviderConfigV10, { kind: "opencode" }> & { permissionRules?: OpenCodePermissionRules });
+export interface NativeExecutionInputV11 extends Omit<NativeExecutionInputV10, "schema" | "provider"> {
+  schema: typeof NATIVE_EXECUTION_INPUT_SCHEMA_V11;
+  provider: NativeProviderConfigV11;
+}
+
 export interface NativeExecutionInputV8 extends Omit<NativeExecutionInputV6, "schema" | "provider" | "session"> {
   schema: typeof NATIVE_EXECUTION_INPUT_SCHEMA_V8;
   provider: { kind: "muse"; model: null; binding: MuseBindingSnapshot; bridgeRevision: "muse-v1" };
   session: Omit<NativeExecutionInputV6["session"], "driverKind"> & { driverKind: "muse_external" };
 }
 
-export type NativeExecutionInput = NativeExecutionInputV1 | NativeExecutionInputV2 | NativeExecutionInputV3 | NativeExecutionInputV4 | NativeExecutionInputV5 | NativeExecutionInputV6 | NativeExecutionInputV7 | NativeExecutionInputV8 | NativeExecutionInputV9 | NativeExecutionInputV10;
+export type NativeExecutionInput = NativeExecutionInputV1 | NativeExecutionInputV2 | NativeExecutionInputV3 | NativeExecutionInputV4 | NativeExecutionInputV5 | NativeExecutionInputV6 | NativeExecutionInputV7 | NativeExecutionInputV8 | NativeExecutionInputV9 | NativeExecutionInputV10 | NativeExecutionInputV11;
 
 /** The only task data that may enter provider-visible model input. */
 export interface NativeModelEnvelopeV1 {
@@ -444,7 +453,8 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
   const input = record(value, "input");
   if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V8) return parseMuseNativeExecutionInput(input);
   if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V6) return parseExternalNativeExecutionInput(input);
-  const isV10 = input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V10;
+  const isV11 = input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V11;
+  const isV10 = isV11 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V10;
   const isV9 = isV10 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V9;
   const isV7 = isV9 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V7;
   const isV5 = isV7 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA;
@@ -487,9 +497,15 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     if (input.homeMode === "preconfigured" && selected.kind === "acpx" && selected.agent === "codex") {
       throw new NativeExecutionInputError("preconfigured ACPX Codex cannot protect Runner state; use native Codex or isolated mode");
     }
-    if (input.homeMode === "preconfigured" && selected.kind !== "codex"
+    if (input.homeMode === "preconfigured" && selected.kind === "opencode" && input.executionMode === "plan") {
+      throw new NativeExecutionInputError("preconfigured OpenCode read-only execution is not supported; use isolated mode");
+    }
+    if (input.homeMode === "preconfigured" && selected.kind === "opencode" && selected.permissionMode !== "allow") {
+      throw new NativeExecutionInputError("preconfigured home currently requires OpenCode allow; local permission rules still apply");
+    }
+    if (input.homeMode === "preconfigured" && selected.kind !== "codex" && selected.kind !== "opencode"
       && !(selected.kind === "acpx" && selected.agent === "claude")) {
-      throw new NativeExecutionInputError("preconfigured home supports native Codex and ACPX Claude only");
+      throw new NativeExecutionInputError("preconfigured home supports native Codex, OpenCode, and ACPX Claude only");
     }
   }
   const binding = record(input.binding, "input.binding");
@@ -607,7 +623,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
       : provider.kind === "codex" && isV4
         ? ["kind", "model", "approvalPolicy", ...(isV5 ? ["reasoningEffort", "webSearch"] : [])]
         : provider.kind === "opencode" && isV4
-          ? ["kind", "model", "permissionMode"]
+          ? ["kind", "model", "permissionMode", ...(isV11 ? ["permissionRules"] : [])]
           : ["kind", "model"],
     "input.provider",
   );
@@ -627,7 +643,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
   if (provider.kind === "opencode" && (providerModel === null || !providerModel.includes("/"))) {
     throw new NativeExecutionInputError("input.provider.model is required for opencode in provider/model form");
   }
-  let parsedProvider: NativeProviderConfigV9 | NativeProviderConfig | NativeProviderConfigV5;
+  let parsedProvider: NativeProviderConfigV11 | NativeProviderConfigV9 | NativeProviderConfig | NativeProviderConfigV5;
   if (provider.kind === "cursor_cloud") {
     if (!isV5 || !providerModel || providerModel.length > 240 || /[\x00-\x1f\x7f]/.test(providerModel) || lifecyclePolicy.mode !== "per_turn") {
       throw new NativeExecutionInputError("Cursor Cloud requires a model and per-turn lifecycle in a v5 or later input");
@@ -819,12 +835,25 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     if (isV4 && provider.permissionMode !== "allow" && provider.permissionMode !== "ask" && provider.permissionMode !== "deny") {
       throw new NativeExecutionInputError("input.provider.permissionMode must be allow, ask, or deny");
     }
+    let permissionRules: OpenCodePermissionRules | undefined;
+    if (provider.permissionRules !== undefined) {
+      try {
+        permissionRules = parseOpenCodePermissionRules(provider.permissionRules, "input.provider.permissionRules");
+      } catch (error) {
+        if (error instanceof OpenCodePermissionRulesError) throw new NativeExecutionInputError(error.message);
+        throw error;
+      }
+      if (!hasOpenCodePermissionRules(permissionRules)) {
+        throw new NativeExecutionInputError("input.provider.permissionRules must contain at least one rule");
+      }
+    }
     parsedProvider = {
       kind: "opencode",
       model: providerModel!,
       ...(isV4
         ? { permissionMode: provider.permissionMode as NativeOpenCodePermissionMode }
         : {}),
+      ...(permissionRules ? { permissionRules } : {}),
     };
   } else {
     if (isV4 && provider.approvalPolicy !== "never" && provider.approvalPolicy !== "on-request" && provider.approvalPolicy !== "untrusted") {
@@ -959,6 +988,11 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     provider: parsedProvider as NativeProviderConfigV4,
   };
   if (!isV5) return { ...withPermissions, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V4 };
+  if (isV11) return {
+    ...withPermissions, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V11, homeMode: input.homeMode as NativeHomeMode,
+    provider: parsedProvider as NativeProviderConfigV11,
+    ...(input.completionSources !== undefined ? { completionSources: parseCompletionSources(input.completionSources) } : {}),
+  };
   if (isV10) return {
     ...withPermissions, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V10, homeMode: input.homeMode as NativeHomeMode,
     provider: parsedProvider as NativeProviderConfigV10,
@@ -1035,7 +1069,7 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       interactionResponses: structuredClone(input.interactionResponses),
     };
   }
-  if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V6 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V7 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V8 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V9 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V10) {
+  if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V6 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V7 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V8 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V9 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V10 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V11) {
     const sourceBinding = input.completionSources;
     const references = sourceBinding?.contractRevision === input.completionContract.contract.revision
       && sourceBinding.promptSha256 === createHash("sha256").update(input.task.prompt).digest("hex")

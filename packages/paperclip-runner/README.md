@@ -517,7 +517,9 @@ OpenCode defaults to `allow`; native Codex defaults to `never` (no approval
 pauses). These defaults cover all assigned tools and connections, including
 provider-native operations. Full auto is resolved consistently for agent
 creation, adapter conversion, direct driver launches, and fresh/resumed turns.
-Explicitly stored restrictive modes still apply.
+Explicitly stored restrictive modes still apply. OpenCode agents can add
+per-tool rules with `opencodePermissionRules`; see
+[the permission catalog](docs/adding-a-harness.md#current-permission-catalog).
 
 Native OpenCode forwards incremental text and reasoning parts as they arrive;
 the final full snapshot selects the final response without repeating streamed
@@ -1192,8 +1194,8 @@ affect each other.
 
 Set `homeMode: "preconfigured"` in a `paperclip_runner` agent's adapter config
 (or the runnerd transport options) to use the execution account's existing home.
-The default is `"isolated"`. The initial supported providers are native Codex
-and ACPX Claude. Preconfigured ACPX Codex fails before launch until its session
+The default is `"isolated"`. The initial supported providers are native Codex,
+ACPX Claude, and OpenCode on a local execution target. Preconfigured ACPX Codex fails before launch until its session
 permissions can enforce denial of Runner state; use native Codex or isolated mode.
 An operator must select this mode on the agent/Runner
 configuration. Task-level overrides are rejected, and agent credentials cannot
@@ -1235,8 +1237,33 @@ Remote execution discovers the execution account's home on the remote machine
 using `getent`; it does not copy the controller's HOME, XDG paths, or login state.
 The external provider history must still exist to resume a session after a remote
 machine is replaced. Missing history fails recovery rather than importing an
-isolated home. OpenCode and the remaining ACPX profiles require separate
+isolated home. The remaining ACPX profiles require separate
 qualification before this mode can be enabled for them.
+
+### Preconfigured OpenCode
+
+OpenCode uses the real `HOME`, and `XDG_CONFIG_HOME` when the execution
+environment sets it. Command-line logins under HOME (for example `gh`, `gcloud`,
+`netlify`, `supabase` and `wrangler`) and the global OpenCode configuration apply.
+Runner sends its configuration in `OPENCODE_CONFIG_CONTENT`. OpenCode merges that
+layer after the user's global and `~/.opencode` files, so Runner's
+model, provider, Paperclip MCP server and permission keys win. Runner writes no file
+into the user's directories. Project configuration stays disabled because the
+workspace is writable by the agent.
+
+OpenCode's data and cache directories stay in the Runner session, so session
+recovery works and Runner sessions do not mix with the user's own OpenCode history.
+For the same reason, `opencode auth login` credentials do not apply: supply
+provider keys through the agent environment or the user's configuration. Tools that
+keep state in `XDG_DATA_HOME` or `XDG_CACHE_HOME` see the session directories.
+
+Runner omits its `"*"` default so the user's permission rules keep their order, and
+requires `opencodePermissionMode: "allow"` (its default). Agent
+`opencodePermissionRules` still apply. OpenCode merges objects key by key: a key
+that the user's file already defines keeps its position and takes Runner's value,
+and a user MCP server named `paperclip` is merged with Runner's server. Remote,
+sandbox and read-only (planning) executions reject this mode; an SSH environment
+that uses host authentication runs OpenCode with an isolated home.
 
 ## Assigned local MCP servers
 

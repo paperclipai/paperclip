@@ -57,6 +57,7 @@ it("forwards from the actual proxy open callback instead of losing normal semant
     const openCodeProxyCompletionContract=()=>undefined;
     const activeRunId="run",launchBinding={},resolve=x=>x,text=(x,f="")=>typeof x==="string"?x:f,record=x=>x;
     const runtimeDirectory=()=>"/synthetic",withoutAmbientOpenCodeCommand=()=>({}),parseOpenCodeProxyPermissionMode=()=>"allow",openCodeProxyTaskEnvelope=()=>({});
+    const OPENCODE_PERMISSION_RULES_ENV="PAPERCLIP_OPENCODE_PERMISSION_RULES",parseOpenCodePermissionRulesEnvironment=()=>undefined;
     const openCodeProxyCompletionFeedback=()=>()=>{},requestController=()=>{},pumpEvents=async()=>{},failProxy=()=>{},threadResponse=id=>({thread:{id}});
     ${body}
     return open({model:"provider/model",cwd:"/synthetic"},false);

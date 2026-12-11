@@ -101,6 +101,19 @@ export const environmentTaskCredentialSchema = z.discriminatedUnion("type", [
 ]);
 export type PluginEnvironmentTaskCredential = z.infer<typeof environmentTaskCredentialSchema>;
 
+const openCodePermissionAction = z.enum(["allow", "ask", "deny"]);
+// Ordered: OpenCode applies the last matching pattern.
+const openCodePermissionRule = z.union([openCodePermissionAction,
+  z.array(z.object({
+    pattern: z.string().min(1).max(512).regex(/^(?!\d+$)[^\x00-\x1f\x7f]+$/),
+    action: openCodePermissionAction,
+  }).strict()).min(1, "Use 1 to 256 patterns").max(256, "Use 1 to 256 patterns")
+    .refine(rules => new Set(rules.map(rule => rule.pattern)).size === rules.length, "List each pattern once")]);
+const openCodePermissionRules = z.object(Object.fromEntries(
+  ["bash", "edit", "read", "glob", "grep", "task", "skill", "lsp", "webfetch", "websearch"]
+    .map(key => [key, openCodePermissionRule.optional()]),
+)).strict();
+
 /** Runner owns this versioned data contract. The plugin resolves its execution-host locations. */
 export const environmentRunnerLaunchRequirementsSchema = z.object({
   schema: z.literal("paperclip.runner.launch-requirements.v1"),
@@ -115,6 +128,7 @@ export const environmentRunnerLaunchRequirementsSchema = z.object({
     grokEffort: z.enum(["minimal", "low", "medium", "high", "xhigh"]).optional(),
     grokDisableWebSearch: z.boolean().optional(),
     opencodePermissionMode: z.enum(["allow", "ask", "deny"]).optional(),
+    opencodePermissionRules: openCodePermissionRules.optional(),
     disableCodexWebSearch: z.literal(true).optional(),
     disableCodexProjectInstructions: z.literal(true).optional(),
     managedProfile: z.record(z.string(), z.unknown()).optional(), agentCoreProfile: z.record(z.string(), z.unknown()).optional(),

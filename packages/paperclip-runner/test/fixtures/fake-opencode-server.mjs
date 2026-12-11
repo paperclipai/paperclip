@@ -16,7 +16,7 @@ const session = { id: "ses_fake_1", title: "Paperclip fake" };
 const clients = new Set();
 let eventConnections = 0;
 const runtimeConfig = JSON.parse(
-  await readFile(
+  process.env.OPENCODE_CONFIG_CONTENT ?? await readFile(
     join(process.env.XDG_CONFIG_HOME, "opencode", "opencode.json"),
     "utf8",
   ),
@@ -105,6 +105,7 @@ await writeFile(
     noProxy: process.env.NO_PROXY,
     home: process.env.HOME,
     configHome: process.env.XDG_CONFIG_HOME,
+    permissionKeys: Object.keys(runtimeConfig.permission ?? {}),
     projectConfigDisabled: process.env.OPENCODE_DISABLE_PROJECT_CONFIG,
     modelsFetchDisabled: process.env.OPENCODE_DISABLE_MODELS_FETCH,
     defaultPluginsDisabled: process.env.OPENCODE_DISABLE_DEFAULT_PLUGINS,
