@@ -1451,8 +1451,6 @@ describe("verifyPluginRunnerTaskReattachment", () => {
   });
 
   it("records the provider's exit code when a Runner killed mid-turn left no saved state", async () => {
-    // A Runner the sandbox's out-of-memory killer stopped while a turn was in
-    // flight: the only evidence of why it exited is the provider's status.
     const task = vi.fn(async (operation: any): Promise<unknown> => {
       if (operation.kind === "status") {
         return { kind: "status", taskId: "task", phase: "failed", exitCode: 137, executionStopped: true };

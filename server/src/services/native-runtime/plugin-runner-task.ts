@@ -30,7 +30,6 @@ function pluginRunnerStateMatchesIdentity(
 
 type PluginRunnerExitedStateRead = "read" | "not_retained" | "not_state" | "identity_mismatch" | "read_failed";
 
-/** Closed labels only: the phase and exit code the provider reported, and whether the saved state was readable. */
 function describeStoppedPluginRunnerTask(
   status: Extract<PluginEnvironmentTaskResult, { kind: "status" }>,
   durableState: PluginRunnerExitedStateRead,
@@ -90,8 +89,6 @@ export async function verifyPluginRunnerTaskReattachment(
       stage: "process_verification",
       reason: "process_not_running",
       ...exitedDiagnostics,
-      // The provider's own exit report, so the run log tells a crash or
-      // out-of-memory kill (for example exit code 137) from an orderly exit.
       runnerExitEvidence: describeStoppedPluginRunnerTask(status, durableState),
     });
   }
