@@ -1,3 +1,4 @@
+import { usePublicMcpEnabled } from "@/hooks/usePublicMcpEnabled";
 import { appPath } from "@/lib/deployment-base-path";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -165,13 +166,15 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
 
 export function AssistantConnectionsPage() {
   const client = useQueryClient();
-  const connections = useQuery({ queryKey: ["mcp-connections"], queryFn: () => api.get<McpConnection[]>("/mcp/connections") });
+  const publicMcpEnabled = usePublicMcpEnabled();
+  const connections = useQuery({ enabled: publicMcpEnabled === true, queryKey: ["mcp-connections"], queryFn: () => api.get<McpConnection[]>("/mcp/connections") });
   const connectionsView = useQueryView(connections);
   const active = connections.data?.filter(connection => !connection.revokedAt);
   const revoke = useMutation({ mutationFn: (id: string) => api.delete(`/mcp/connections/${id}`), onSuccess: (_, id) => {
     client.setQueryData<McpConnection[]>(["mcp-connections"], rows => rows?.filter(row => row.id !== id));
     return client.invalidateQueries({ queryKey: ["mcp-connections"] });
   } });
+  if (publicMcpEnabled === false) return <p className="text-sm text-muted-foreground">Public MCP is disabled on this instance.</p>;
   return <div className="mx-auto max-w-xl space-y-4 py-10">
     <h1 className="text-xl font-semibold">Assistant connections</h1>
     <p className="text-sm text-muted-foreground">Revoking a connection stops its future tool calls. Work already delegated continues under your organization’s normal controls.</p>

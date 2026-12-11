@@ -326,7 +326,7 @@
     "packages/shared/src/mcp-icons.test.ts": "ec1cf4c6cfe238cde0a4f6ea7aa14aa53f1bca52",
     "packages/shared/src/mcp-remote-headers.test.ts": "b59cd4fc197145d400d2eca7998a09b6fb834cb6",
     "packages/shared/src/mcp-remote-headers.ts": "d4522440255ddbb5b117bf1575e7fb1a6744f505",
-    "packages/shared/src/mcp-setup.ts": "a774458f00a85aacd0ba4c7f4700eca02011ee24",
+    "packages/shared/src/mcp-setup.ts": "a6a80e6ae11835cbe5b848795577e09aef5678ea",
     "packages/shared/src/mcp-skills.ts": "25167b6428463fa58d7fb66f7560691f2aee69e1",
     "packages/shared/src/memory-connectors.test.ts": "a0cfd02a7915d6ef2d975df2e7ba8f7d0ef159af",
     "packages/shared/src/memory-connectors.ts": "c224910a12bcfda947bd560384887325a70a4720",

@@ -1,3 +1,4 @@
+import { normalizeDeploymentBasePath, withDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 /**
  * Signed workspace login handoff (PAP-17572).
  *
@@ -290,7 +291,7 @@ export function issueWorkspaceHandoffTicket(input: {
 export function buildWorkspaceHandoffExchangeUrl(input: { origin: string; ticket: string }): string {
   const origin = normalizeWorkspaceHandoffOrigin(input.origin);
   if (!origin) throw new Error("Workspace login handoff needs an absolute http(s) target origin");
-  const url = new URL(`/api/auth${WORKSPACE_HANDOFF_EXCHANGE_PATH}`, origin);
+  const url = new URL(withDeploymentBasePath(`/api/auth${WORKSPACE_HANDOFF_EXCHANGE_PATH}`, normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH)), origin);
   url.searchParams.set(WORKSPACE_HANDOFF_TICKET_QUERY_PARAM, input.ticket);
   return url.toString();
 }

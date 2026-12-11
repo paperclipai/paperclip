@@ -92,6 +92,13 @@ default for builds without a prefix. For authenticated deployments, set
 for example `https://board.example.com/tools/paperclip`. Paperclip uses its
 origin to validate browser writes when the reverse proxy rewrites `Host`.
 
+For personal Public MCP, use an HTTPS public URL. With the example prefix,
+the resource is `/tools/paperclip/mcp/paperclip`. Forward the standard OAuth
+discovery paths `/.well-known/oauth-authorization-server/tools/paperclip`
+and `/.well-known/oauth-protected-resource/tools/paperclip/mcp/paperclip`
+to the same Paperclip service without rewriting them. The browser approval
+and OAuth endpoints use the ordinary `/tools/paperclip` prefix.
+
 The Kubernetes plugin is rebuilt and bundled by default. This build argument
 accepts space-separated sandbox provider directory names, or an empty value
 to omit sandbox plugins. Each selected plugin is built from the checkout and

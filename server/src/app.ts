@@ -625,13 +625,14 @@ export async function createApp(
       bindHost: opts.bindHost,
     }),
   );
-  let mcpConfig: ReturnType<typeof publicMcpConfig> = null;
+  let mcpConfig: ReturnType<typeof livePublicMcpConfig> | null = null;
   try {
     const startupMcpConfig = publicMcpConfig(process.env, opts.authPublicBaseUrl);
     mcpConfig = startupMcpConfig && livePublicMcpConfig(
       () => runtimeCanonicalOrigin() ?? startupMcpConfig.origin,
       PUBLIC_MCP_PATH,
       startupMcpConfig.authorizationOrigin,
+      startupMcpConfig.basePath,
     );
   }
   catch { logger.warn("Assistant connections require an HTTPS public URL (HTTP loopback is allowed for development)."); }
@@ -802,6 +803,10 @@ export async function createApp(
   const agentAvatars = agentAvatarRoutes();
   api.use(agentAvatars.router);
   api.use(boardMutationGuard(opts.authPublicBaseUrl));
+  api.get("/mcp/status", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ enabled: publicMcpOAuth !== null });
+  });
   api.use("/health", health);
   api.use(openApiRoutes());
   api.use("/cloud", cloudRoutes());

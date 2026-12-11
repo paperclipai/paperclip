@@ -5,7 +5,7 @@ export const assistantClientNames: Record<AssistantClient, string> = {
   codex: "Codex", claude: "Claude Code", opencode: "OpenCode", browser: "ChatGPT / Claude web", headless: "Headless", other: "Other",
 };
 export function mcpSetupUrl(serverUrl: string, companyId?: string) {
-  const url = new URL("/mcp/setup", serverUrl);
+  const url = new URL("./setup", serverUrl);
   if (companyId) url.searchParams.set("company", companyId);
   return url.toString();
 }
