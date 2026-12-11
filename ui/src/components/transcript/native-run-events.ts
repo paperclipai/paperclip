@@ -990,7 +990,9 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       }
       const value = itemId && proposedMessageIds.has(itemId) ? withoutProposedPlanBlock(raw) : raw;
       if (!value) continue;
-      const channel = itemIdentity.assistantChannel;
+      const channel = itemId && truncatedFinalAgentMessageIds.has(itemId)
+        ? "final"
+        : itemIdentity.assistantChannel;
       entries.push({ kind: "assistant", ts, text: value, channel, ...(itemId ? { itemId } : {}) });
       continue;
     }
