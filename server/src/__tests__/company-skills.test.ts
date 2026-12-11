@@ -433,7 +433,7 @@ describe("missing local skill reconciliation", () => {
 });
 
 describe("bundled proactive automation skill package", () => {
-  it("imports paperclip-proactive-automation and its channel index reference cleanly", async () => {
+  it("imports paperclip-proactive-automation cleanly as a markdown-only skill", async () => {
     const skillDir = path.resolve(import.meta.dirname, "../../../skills/paperclip-proactive-automation");
     const imported = await readLocalSkillImportFromDirectory(
       "11111111-1111-1111-1111-111111111111",
@@ -445,9 +445,6 @@ describe("bundled proactive automation skill package", () => {
     expect(imported.key).toBe("paperclipai/paperclip/paperclip-proactive-automation");
     expect(imported.trustLevel).toBe("markdown_only");
     expect(imported.description).toContain("Introspect a person's Paperclip usage");
-    expect(imported.fileInventory.map((entry) => entry.path).sort()).toEqual([
-      "SKILL.md",
-      "references/channel-state-index.md",
-    ]);
+    expect(imported.fileInventory.map((entry) => entry.path)).toEqual(["SKILL.md"]);
   });
 });
