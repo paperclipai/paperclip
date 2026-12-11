@@ -15,6 +15,15 @@ const store = path.resolve(process.env.npm_config_virtual_store_dir || "node_mod
 fs.mkdirSync(store, { recursive: true }); fs.writeFileSync(path.join(store, "lock.yaml"), "");
 fs.writeFileSync("node_modules/.modules.yaml", "layoutVersion: 5\\nvirtualStoreDir: " + path.relative("node_modules", store) + "\\n");'`;
 
+// The test environment without a developer's own virtual store location, so
+// FAKE_PNPM_INSTALL never writes outside the temporary worktree.
+function testEnv(overrides) {
+  const env = { ...process.env, ...overrides };
+  delete env.npm_config_virtual_store_dir;
+  delete env.pnpm_config_virtual_store_dir;
+  return env;
+}
+
 // A worktree with the real ensure-plugin-build-deps script and a stand-in
 // compiler that emits dist/index.js next to the tsconfig it is given.
 function worktree(t) {
@@ -96,7 +105,7 @@ test("dependency-only setup uses PATH or the pinned mise pnpm and never probes R
   for (const tool of ["rustc", "cargo"]) script(bin, tool, 'echo probed > "$PROBE"');
   const pnpm = `case "$*" in --version) echo 9.15.4;; "install --frozen-lockfile --prefer-offline --config.confirm-modules-purge=false")
   ${FAKE_PNPM_INSTALL};; *) exit 2;; esac`;
-  const env = { ...process.env, PATH: bin, PROBE: path.join(root, "rust-probe"), MANAGED: managed, NODE: process.execPath };
+  const env = testEnv({ PATH: bin, PROBE: path.join(root, "rust-probe"), MANAGED: managed, NODE: process.execPath });
   const run = () => preflight({ root, options: parseArguments(["--deps-only"]), env }).results;
   assert.throws(run, /Install pnpm@9.15.4 or make mise available/);
 
@@ -134,9 +143,7 @@ set -eu
 case "$*" in --version) echo 9.15.4;; "install --frozen-lockfile --prefer-offline --config.confirm-modules-purge=false")
   ${FAKE_PNPM_INSTALL};; *) exit 2;; esac
 `, { mode: 0o755 });
-  const base = { ...process.env, PATH: bin, NODE: process.execPath };
-  delete base.npm_config_virtual_store_dir;
-  delete base.pnpm_config_virtual_store_dir;
+  const base = testEnv({ PATH: bin, NODE: process.execPath });
   const run = env => preflight({ root, options: parseArguments(["--deps-only"]), env }).results[0].action;
 
   const local = path.join(root, "local-disk/virtual-store");
