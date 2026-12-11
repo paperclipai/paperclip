@@ -61,14 +61,16 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
   it("returns the legacy authorized index, archived parent captions and canonical rich failure state in one snapshot", async () => {
     const f = await seed("Snapshot equivalence");
     const app = appFor(f.userId);
-    const [failedAgent, resolvedAgent, supersededAgent] = await Promise.all([
-      addAgent(f.companyId), addAgent(f.companyId), addAgent(f.companyId),
+    const otherUser = `other-${randomUUID()}`;
+    const [failedAgent, resolvedAgent, supersededAgent, otherUserAgent] = await Promise.all([
+      addAgent(f.companyId), addAgent(f.companyId), addAgent(f.companyId), addAgent(f.companyId),
     ]);
     const indexedParent = await addTask(f.companyId, f.userId, { title: "Indexed parent" });
     const archivedParent = await addTask(f.companyId, f.userId, { title: "Archived parent", status: "done" });
     const failedTask = await addTask(f.companyId, f.userId, { title: "Failed task", status: "blocked", assigneeAgentId: failedAgent.id });
     const resolvedTask = await addTask(f.companyId, f.userId, { title: "Resolved task", status: "done", assigneeAgentId: resolvedAgent.id });
     const supersededTask = await addTask(f.companyId, f.userId, { title: "Superseded failure", assigneeAgentId: supersededAgent.id });
+    const otherUserTask = await addTask(f.companyId, otherUser, { title: "Other user failure", status: "blocked", assigneeAgentId: otherUserAgent.id });
     await ctx.db.insert(issueInboxArchives).values({ companyId: f.companyId, issueId: archivedParent.id, userId: f.userId });
     await addTask(f.companyId, f.userId, { parentId: indexedParent.id });
     await addTask(f.companyId, f.userId, { parentId: archivedParent.id });
@@ -77,6 +79,7 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
       { companyId: f.companyId, agentId: resolvedAgent.id, issueId: resolvedTask.id, status: "failed", responsibleUserId: f.userId, contextSnapshot: { issueId: resolvedTask.id }, createdAt: new Date("2026-11-01T00:00:02Z") },
       { companyId: f.companyId, agentId: supersededAgent.id, issueId: supersededTask.id, status: "failed", responsibleUserId: f.userId, contextSnapshot: { issueId: supersededTask.id }, createdAt: new Date("2026-11-01T00:00:03Z") },
       { companyId: f.companyId, agentId: supersededAgent.id, issueId: supersededTask.id, status: "succeeded", responsibleUserId: f.userId, contextSnapshot: { issueId: supersededTask.id }, createdAt: new Date("2026-11-01T00:00:04Z") },
+      { companyId: f.companyId, agentId: otherUserAgent.id, issueId: otherUserTask.id, status: "failed", responsibleUserId: otherUser, contextSnapshot: { issueId: otherUserTask.id }, createdAt: new Date("2026-11-01T00:00:05Z") },
     ]);
 
     const snapshotResponse = await request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200);
@@ -90,21 +93,23 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
       .query({ summary: true, latestFailuresOnly: true, limit: 200 }).expect(200);
     const parent = await request(app).get(`/api/companies/${f.companyId}/issues`)
       .query({ view: "index", ids: archivedParent.id, includeRoutineExecutions: true, limit: 100 }).expect(200);
-    const failureIds = [failedTask.id, resolvedTask.id].sort();
+    const failureIds = [failedTask.id, otherUserTask.id, resolvedTask.id].sort();
     const rich = await request(app).get(`/api/companies/${f.companyId}/issues`)
       .query({ view: "rows", ids: failureIds.join(","), includeRoutineExecutions: true, limit: 100 }).expect(200);
 
     expect(snapshot.companyId).toBe(f.companyId);
     expect(snapshot.userId).toBe(f.userId);
     expect(snapshot.issues).toEqual(index.body);
-    expect(snapshot.failureRuns).toEqual(failures.body);
-    expect(sortedContext(snapshot.contextIssues)).toEqual(sortedContext([...parent.body, ...rich.body]));
-    expect(snapshot.failureIssueIds).toEqual(failureIds);
+    expect(snapshot.failureRuns).toEqual(failures.body.filter((run: { agentId: string }) => run.agentId === failedAgent.id));
+    expect(sortedContext(snapshot.contextIssues)).toEqual(sortedContext([...parent.body, ...rich.body.filter((row: { id: string }) => row.id !== otherUserTask.id)]));
+    expect(snapshot.failureIssueIds).toEqual([failedTask.id, resolvedTask.id].sort());
     expect(snapshot.contextIssues).not.toEqual(expect.arrayContaining([expect.objectContaining({ id: indexedParent.id })]));
     expect(snapshot.contextIssues.find(row => row.id === archivedParent.id)).toMatchObject({ title: "Archived parent", listProjection: "index" });
     expect(snapshot.contextIssues.find(row => row.id === failedTask.id)?.interruption).toMatchObject({ state: "failed", canRetry: true });
     expect(snapshot.contextIssues.find(row => row.id === resolvedTask.id)?.interruption).toMatchObject({ state: "resolved", canRetry: false });
     expect(snapshot.failureRuns.map(run => run.agentId)).not.toContain(supersededAgent.id);
+    expect(snapshot.failureRuns.map(run => run.agentId)).not.toContain(resolvedAgent.id);
+    expect(snapshot.failureRuns.map(run => run.agentId)).not.toContain(otherUserAgent.id);
     expect(snapshotResponse.headers["cache-control"]).toBe("private, no-store");
     const timingPhases = new Map((snapshotResponse.headers["server-timing"] ?? "").split(", ").map((entry: string) => {
       const match = /^([a-z_]+);dur=(\d+\.\d)$/.exec(entry);
@@ -127,7 +132,7 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     const f = await seed("Snapshot privacy");
     const foreign = await seed("Foreign snapshot");
     const privateUser = `private-${randomUUID()}`;
-    const agent = await addAgent(f.companyId), missingAgent = await addAgent(f.companyId);
+    const agent = await addAgent(f.companyId), missingAgent = await addAgent(f.companyId), otherUserAgent = await addAgent(f.companyId);
     const privateId = randomUUID(), missingId = randomUUID();
     const publicTask = await addTask(f.companyId, f.userId, { title: "Visible task" });
     await addTask(f.companyId, privateUser, {
@@ -135,10 +140,11 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
       responsibleUserId: privateUser, assigneeAgentId: agent.id,
     });
     await addTask(foreign.companyId, f.userId, { title: "FOREIGN_TASK_TITLE" });
-    const privateRunId = randomUUID(), missingRunId = randomUUID();
+    const privateRunId = randomUUID(), missingRunId = randomUUID(), otherUserRunId = randomUUID();
     await ctx.db.insert(heartbeatRuns).values([
-      { id: privateRunId, companyId: f.companyId, agentId: agent.id, issueId: privateId, status: "failed", contextSnapshot: { issueId: privateId, secret: "PRIVATE_RUN_CONTEXT" }, error: "PRIVATE_RUN_ERROR" },
-      { id: missingRunId, companyId: f.companyId, agentId: missingAgent.id, status: "failed", contextSnapshot: { issueId: missingId, secret: "MISSING_RUN_CONTEXT" } },
+      { id: privateRunId, companyId: f.companyId, agentId: agent.id, issueId: privateId, status: "failed", responsibleUserId: f.userId, contextSnapshot: { issueId: privateId, secret: "PRIVATE_RUN_CONTEXT" }, error: "PRIVATE_RUN_ERROR" },
+      { id: missingRunId, companyId: f.companyId, agentId: missingAgent.id, status: "failed", responsibleUserId: f.userId, contextSnapshot: { issueId: missingId, secret: "MISSING_RUN_CONTEXT" } },
+      { id: otherUserRunId, companyId: f.companyId, agentId: otherUserAgent.id, status: "failed", responsibleUserId: privateUser, contextSnapshot: { issueId: privateId, secret: "OTHER_USER_RUN_CONTEXT" } },
     ]);
     const app = appFor(f.userId);
     const snapshot = (await request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200)).body as InboxMineSnapshot;
@@ -149,13 +155,14 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
       expect.objectContaining({ id: privateRunId, redacted: true }),
       expect.objectContaining({ id: missingRunId, redacted: true }),
     ]));
+    expect(snapshot.failureRuns.map(run => run.id)).not.toContain(otherUserRunId);
     const serialized = JSON.stringify(snapshot);
-    for (const secret of [privateId, missingId, "PRIVATE_TASK_TITLE", "FOREIGN_TASK_TITLE", "PRIVATE_RUN_CONTEXT", "PRIVATE_RUN_ERROR", "MISSING_RUN_CONTEXT"]) {
+    for (const secret of [privateId, missingId, "PRIVATE_TASK_TITLE", "FOREIGN_TASK_TITLE", "PRIVATE_RUN_CONTEXT", "PRIVATE_RUN_ERROR", "MISSING_RUN_CONTEXT", "OTHER_USER_RUN_CONTEXT"]) {
       expect(serialized).not.toContain(secret);
     }
     const legacy = await request(app).get(`/api/companies/${f.companyId}/heartbeat-runs`)
       .query({ summary: true, latestFailuresOnly: true, limit: 200 }).expect(200);
-    expect(snapshot.failureRuns).toEqual(legacy.body);
+    expect(snapshot.failureRuns).toEqual(legacy.body.filter((run: { id: string }) => run.id !== otherUserRunId));
   });
 
   it("limits an agent's Mine read to tasks the agent may open", async () => {
@@ -215,7 +222,7 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
       companyId: f.companyId, name: `Bounded run agent ${index}`, adapterType: "process",
     }))).returning();
     await ctx.db.insert(heartbeatRuns).values(runAgents.map((agent, index) => ({
-      companyId: f.companyId, agentId: agent.id, status: "failed",
+      companyId: f.companyId, agentId: agent.id, status: "failed", responsibleUserId: f.userId,
       createdAt: new Date(Date.UTC(2026, 10, 1, 0, index)),
     })));
     const app = appFor(f.userId);
