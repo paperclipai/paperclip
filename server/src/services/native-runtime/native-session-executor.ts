@@ -913,25 +913,24 @@ async function retireWarmPredecessor(
   entry: WarmNativeSession,
   reason: string,
   options?: Parameters<typeof closeWarmNativeSession>[2] & {
-    otherSandbox?: { scope: string; target?: AdapterExecutionTarget | null };
+    otherSandboxTarget?: AdapterExecutionTarget | null;
   },
 ): Promise<WarmRetirementOutcome> {
   // Chaos cell SR1U: a sandbox owner whose stop stays unconfirmed even when
   // forced. Test instrumentation only: armed only in a NODE_ENV=test server.
   if (process.env.NODE_ENV === "test" && process.env.PAPERCLIP_TEST_WARM_RETIREMENT_FAULT === "unconfirmed" && entry.providerLeaseId) {
     entry.retirementUnproven = true;
-    if (options?.otherSandbox && isDifferentSandboxTarget(entry, options.otherSandbox.target)) {
+    if (options?.otherSandboxTarget && isDifferentSandboxTarget(entry, options.otherSandboxTarget)) {
       logger.warn(
-        { runId: entry.runId, providerLeaseId: entry.providerLeaseId, nextProviderLeaseId: sandboxProviderLeaseId(options.otherSandbox.target) },
+        { runId: entry.runId, providerLeaseId: entry.providerLeaseId, nextProviderLeaseId: sandboxProviderLeaseId(options.otherSandboxTarget) },
         "forgetting warm predecessor after unconfirmed stop on a different sandbox",
       );
-      forgetWarmNativeSession(options.otherSandbox.scope, entry);
       return "forgotten";
     }
     throw new NativePredecessorRetirementUnprovenError(entry.runId, entry.providerLeaseId,
       new Error("warm Runner stop unconfirmed (injected test fault)"));
   }
-  const { otherSandbox, ...closeOptions } = options ?? {};
+  const { otherSandboxTarget, ...closeOptions } = options ?? {};
   const closeArg = Object.keys(closeOptions).length > 0 ? closeOptions : undefined;
   const directoryWaitDeadline = Date.now() + warmRetirementDirectoryWait.timeoutMs;
   for (;;) {
@@ -950,12 +949,11 @@ async function retireWarmPredecessor(
         throw new NativePredecessorRetirementDirectoryBusyError(entry.runId, error);
       }
       entry.retirementUnproven = true;
-      if (otherSandbox && isDifferentSandboxTarget(entry, otherSandbox.target)) {
+      if (otherSandboxTarget && isDifferentSandboxTarget(entry, otherSandboxTarget)) {
         logger.warn(
-          { err: error, runId: entry.runId, providerLeaseId: entry.providerLeaseId, nextProviderLeaseId: sandboxProviderLeaseId(otherSandbox.target) },
+          { err: error, runId: entry.runId, providerLeaseId: entry.providerLeaseId, nextProviderLeaseId: sandboxProviderLeaseId(otherSandboxTarget) },
           "forgetting warm predecessor on a different sandbox after close failed",
         );
-        forgetWarmNativeSession(otherSandbox.scope, entry);
         return "forgotten";
       }
       throw new NativePredecessorRetirementUnprovenError(entry.runId, entry.providerLeaseId ?? null, error);
@@ -1087,8 +1085,8 @@ export async function claimWarmNativeInstructionCopy(input: {
     if (warmNativeSessions.get(scope) !== entry) return;
     entry.closeOnReleaseReason = reason;
     try {
-      const outcome = await retireWarmPredecessor(entry, reason, { otherSandbox: { scope, target: input.target } });
-      if (outcome === "retired") forgetWarmNativeSession(scope, entry);
+      await retireWarmPredecessor(entry, reason, { otherSandboxTarget: input.target });
+      forgetWarmNativeSession(scope, entry);
     } finally { entry.busy = false; }
   };
   try {
@@ -1152,8 +1150,8 @@ export async function reserveWarmNativeInstructionDirectory(input: {
   const retire = async (reason: string) => {
     entry.closeOnReleaseReason = reason;
     try {
-      const outcome = await retireWarmPredecessor(entry, reason, { otherSandbox: { scope: id, target: input.target } });
-      if (outcome === "retired") forgetWarmNativeSession(id, entry);
+      await retireWarmPredecessor(entry, reason, { otherSandboxTarget: input.target });
+      forgetWarmNativeSession(id, entry);
     } finally {
       // Failed containment remains registered and cannot be adopted. The next
       // admission retries retirement instead of launching over a live owner.
@@ -2753,14 +2751,14 @@ async function retireSupersededWarmNativeSessions(
     entry.busy = true;
     entry.closeOnReleaseReason = logicalOwner ? "warm native session identity changed" : "warm native ingress requires another session";
     try {
-      const outcome = await retireWarmPredecessor(entry, entry.closeOnReleaseReason, {
+      await retireWarmPredecessor(entry, entry.closeOnReleaseReason, {
         discardUnsettledSession: logicalOwner && entry.normalizedSessionId !== nextSessionId,
         ...(ownReservation ? { preserveInstructionsForRunId: runId } : {}),
-        ...(logicalOwner ? { otherSandbox: { scope, target } } : {}),
+        ...(logicalOwner ? { otherSandboxTarget: target } : {}),
       });
       // A failed close keeps the reservation, so its release retries retirement.
       if (ownReservation) entry.preparingRunId = undefined;
-      if (outcome === "retired") forgetWarmNativeSession(scope, entry);
+      forgetWarmNativeSession(scope, entry);
       if (!logicalOwner) await assertNativeWarmIngressRetirement(ingress!.db, ingress!.claim, priorIngress!);
     } finally {
       // A failed close retains the owner and prevents launch. A later attempt
@@ -7931,88 +7929,15 @@ export function nativeControllerMigrationDescriptor(execution: NativeExecutionIn
 function idleWarmNativeSessionOwnerRunId(input: {
   execution: NativeExecutionInput;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
+  ignoreWarmOwner?: boolean;
 }): string | undefined {
-  if (input.execution.session.lifecyclePolicy.mode !== "warm") return undefined;
+  if (input.ignoreWarmOwner || input.execution.session.lifecyclePolicy.mode !== "warm") return undefined;
   const entry = warmNativeSessions.get(nativeSessionScopeKey(input.execution));
   if (!entry || (entry.busy && entry.instructionPreparationRunId !== input.execution.binding.runId)) return undefined;
-  if (!entry.released && isDifferentSandboxTarget(entry, input.runnerExecutionTarget)) return undefined;
   const environmentId = input.runnerExecutionTarget?.environmentId ?? null;
   return entry.companyId === input.execution.binding.companyId && entry.environmentId === environmentId
     ? entry.runId
     : undefined;
-}
-
-async function assertPreClaimRunAdmissible(input: {
-  db: Db;
-  execution: NativeExecutionInput;
-  leaseOwner?: string;
-  cleanupOnly: boolean;
-  restartRecovery?: NativeRestartRecoveryClaim;
-}): Promise<void> {
-  const [coordinator] = await input.db
-    .select()
-    .from(nativeRunFinalizations)
-    .where(
-      and(
-        eq(nativeRunFinalizations.runId, input.execution.binding.runId),
-        eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
-        eq(nativeRunFinalizations.issueId, input.execution.binding.issueId),
-      ),
-    )
-    .limit(1);
-  if (!coordinator) throw new Error("native_finalization_coordinator_missing");
-  if (coordinator.resultId) throw new NativeResultPendingFinalizationError();
-  const [boundRun] = await input.db
-    .select({
-      agentId: heartbeatRuns.agentId,
-      companyId: heartbeatRuns.companyId,
-      nativeIssueId: heartbeatRuns.nativeIssueId,
-      resultJson: heartbeatRuns.resultJson,
-      runtimeMode: heartbeatRuns.runtimeMode,
-      status: heartbeatRuns.status,
-    })
-    .from(heartbeatRuns)
-    .where(eq(heartbeatRuns.id, input.execution.binding.runId))
-    .limit(1);
-  if (
-    !boundRun ||
-    boundRun.runtimeMode !== "native" ||
-    boundRun.companyId !== input.execution.binding.companyId ||
-    boundRun.agentId !== input.execution.binding.agentId ||
-    boundRun.nativeIssueId !== input.execution.binding.issueId
-  ) {
-    throw new Error("native_execution_binding_changed");
-  }
-  const stopRecovery = input.restartRecovery?.kind === "reattach_remote_runner"
-    && Boolean(input.leaseOwner)
-    && await readClaimedNativeStopRecovery(input.db, { ...boundRun, id: input.execution.binding.runId }, input.leaseOwner!);
-  if ((input.cleanupOnly && !stopRecovery) || boundRun.status !== "running"
-    || (boundRun.resultJson?.startupCancellation && !stopRecovery)
-    || coordinator.phase === "terminal_failure") {
-    throw new NativeCancellationPendingRecoveryError();
-  }
-  const cancellationIntent = record(record(boundRun.resultJson).nativeCancellation);
-  if (
-    cancellationIntent.scope === "run" &&
-    (cancellationIntent.dispatchState === "pending" || cancellationIntent.dispatchState === "acknowledged")
-  ) {
-    const intentMatchesBinding =
-      cancellationIntent.schema === "paperclip.native-cancellation.v1" &&
-      cancellationIntent.companyId === input.execution.binding.companyId &&
-      cancellationIntent.runId === input.execution.binding.runId &&
-      cancellationIntent.issueId === input.execution.binding.issueId;
-    if (!intentMatchesBinding) throw new Error("native_cancellation_intent_conflict");
-    if (input.restartRecovery?.kind !== "reattach_remote_runner"
-      || cancellationIntent.dispatchState !== "pending" || !stopRecovery) {
-      throw new NativeCancellationPendingRecoveryError();
-    }
-  }
-  if (["committed", "applied"].includes(coordinator.phase)) {
-    throw new Error("native_run_already_committed");
-  }
-  if (coordinator.leaseOwner && coordinator.leaseOwner !== input.leaseOwner) {
-    throw new NativeControllerDetachedForRestartError();
-  }
 }
 
 async function restorePerTurnRunnerdController(input: {
@@ -8251,6 +8176,7 @@ async function restoreWarmRunnerdController(input: {
   db: Db; execution: NativeExecutionInput;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   restartRecovery?: NativeRestartRecoveryClaim;
+  ignoreWarmOwner?: boolean;
 }): Promise<void> {
   if (input.restartRecovery || input.runnerExecutionTarget?.kind !== "remote" ||
       input.execution.session.lifecyclePolicy.mode !== "warm") return;
@@ -11508,63 +11434,22 @@ async function executePaperclipNativeSessionAttempt(
   }
   const replayPortablePreparation = portablePreparationLeaseId !== undefined;
   const canRecoverWarmOwner = !input.restartRecovery || replayPortablePreparation;
+  let otherSandboxPredecessorEnded = false;
   if (canRecoverWarmOwner && input.useRunnerd && input.runnerExecutionTarget?.kind === "remote"
     && input.execution.session.lifecyclePolicy.mode === "warm") {
-    const warmScope = nativeSessionScopeKey(input.execution);
-    let priorOtherSandbox = warmNativeSessions.get(warmScope);
-    if (priorOtherSandbox && !priorOtherSandbox.released
-      && isDifferentSandboxTarget(priorOtherSandbox, input.runnerExecutionTarget)
-      && !(await priorRemoteSandboxLeasesEnded(input.db, {
+    const prior = warmNativeSessions.get(nativeSessionScopeKey(input.execution));
+    if (prior && !prior.released && isDifferentSandboxTarget(prior, input.runnerExecutionTarget)) {
+      otherSandboxPredecessorEnded = await priorRemoteSandboxLeasesEnded(input.db, {
         companyId: input.execution.binding.companyId,
-        runId: priorOtherSandbox.runId,
+        runId: prior.runId,
         currentProviderLeaseId: sandboxProviderLeaseId(input.runnerExecutionTarget) ?? undefined,
-      }))) {
-      await assertPreClaimRunAdmissible({
-        db: input.db,
-        execution: input.execution,
-        leaseOwner: input.leaseOwner,
-        cleanupOnly,
-        restartRecovery: input.restartRecovery,
       });
-      if ((priorOtherSandbox.busy && priorOtherSandbox.instructionPreparationRunId !== input.execution.binding.runId)
-        || settlingNativeSessionScopes.has(warmScope) || closingWarmNativeSessions.has(warmScope)) {
-        await waitForWarmNativeSessionSettled(warmScope);
-        priorOtherSandbox = warmNativeSessions.get(warmScope);
-      }
-      if (priorOtherSandbox && !priorOtherSandbox.released
-        && !forgetUnretiredOwnerOnOtherSandbox(warmScope, priorOtherSandbox, input.runnerExecutionTarget)
-        && isDifferentSandboxTarget(priorOtherSandbox, input.runnerExecutionTarget)) {
-        const preparedCopy = priorOtherSandbox.instructionPreparationRunId === input.execution.binding.runId;
-        if ((priorOtherSandbox.busy && !preparedCopy)
-          || (priorOtherSandbox.preparingRunId && priorOtherSandbox.preparingRunId !== input.execution.binding.runId)) {
-          throw new Error("native_session_supervisor_busy");
-        }
-        if (priorOtherSandbox.idleTimer !== null) clearTimeout(priorOtherSandbox.idleTimer);
-        priorOtherSandbox.idleTimer = null;
-        priorOtherSandbox.busy = true;
-        priorOtherSandbox.closeOnReleaseReason = "warm native session sandbox changed";
-        let retirementOutcome: WarmRetirementOutcome;
-        try {
-          retirementOutcome = await retireWarmPredecessor(priorOtherSandbox, priorOtherSandbox.closeOnReleaseReason, {
-            preserveInstructionsForRunId: input.execution.binding.runId,
-            otherSandbox: { scope: warmScope, target: input.runnerExecutionTarget },
-          });
-          if (retirementOutcome === "retired") forgetWarmNativeSession(warmScope, priorOtherSandbox);
-        } finally {
-          priorOtherSandbox.busy = false;
-        }
-        if (preparedCopy) throw new Error("native_instruction_preparation_configuration_changed");
-        if (retirementOutcome === "retired") {
-          await refreshRetiredWarmOwnerProjection(controllerProjectionInput(input, {
-            runId: priorOtherSandbox.runId,
-            issueId: priorOtherSandbox.issueId,
-          }));
-        }
-      }
     }
   }
   if (input.useRunnerd) await timeController("warm_restore", () => restoreWarmRunnerdController(
-    replayPortablePreparation ? { ...input, restartRecovery: undefined } : input));
+    replayPortablePreparation
+      ? { ...input, restartRecovery: undefined, ignoreWarmOwner: otherSandboxPredecessorEnded }
+      : { ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }));
   const identityRedactor = createAgentIdentityRedactor(input.runnerEnvironment?.PAPERCLIP_AGENT_PRIVATE_KEY);
   const outputRedactor = createAgentIdentityRedactor(input.runnerEnvironment?.PAPERCLIP_AGENT_PRIVATE_KEY, input.outputSecrets);
   const redactIdentityText = (text: string) => redactSensitiveText(
@@ -11728,7 +11613,7 @@ async function executePaperclipNativeSessionAttempt(
   if (input.useRunnerd && canRecoverWarmOwner && !input.backend &&
       input.runnerExecutionTarget?.kind === "remote" &&
       input.execution.session.lifecyclePolicy.mode === "warm" &&
-      !idleWarmNativeSessionOwnerRunId(input)) {
+      !idleWarmNativeSessionOwnerRunId({ ...input, ignoreWarmOwner: otherSandboxPredecessorEnded })) {
     const root = scopedRunnerdStateRoot(input.execution);
     const identity = readRunnerdDurableIdentity(root);
     const taskTarget = input.runnerExecutionTarget;
@@ -11805,7 +11690,7 @@ async function executePaperclipNativeSessionAttempt(
       execution: input.execution,
       preparedExecutionAdmission: input.preparedExecutionAdmission,
       allowVerifiedBackup: input.runnerExecutionTarget?.kind === "remote",
-      retainedWarmOwnerRunId: idleWarmNativeSessionOwnerRunId(input) ?? remoteWarmRecovery?.identity.runId,
+      retainedWarmOwnerRunId: idleWarmNativeSessionOwnerRunId({ ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }) ?? remoteWarmRecovery?.identity.runId,
       allowLocalRecovery: input.runnerExecutionTarget?.kind !== "remote",
       onLog: input.onLog,
       restartRecovery: input.restartRecovery,
@@ -12039,7 +11924,7 @@ async function executePaperclipNativeSessionAttempt(
           const target = input.runnerExecutionTarget;
           const retained = warmNativeSessions.get(nativeSessionScopeKey(input.execution));
           if (canRecoverWarmOwner && target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask && target.leaseId &&
-              ((retained?.pluginTaskId && idleWarmNativeSessionOwnerRunId(input) !== undefined) || remoteWarmRecovery?.releasedSource) &&
+              ((retained?.pluginTaskId && idleWarmNativeSessionOwnerRunId({ ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }) !== undefined) || remoteWarmRecovery?.releasedSource) &&
               (input.execution.provider.kind === "codex" || (input.execution.provider.kind === "acpx" && input.execution.provider.agent === "claude"))) {
             claimedStartupContext = new NativeExecutionContext(input.execution, Math.min(executionLeaseTtlMs,
               coldAdmissionTimeoutMs(input.execution.provider.kind, input.execution.provider.kind === "acpx" ? input.execution.provider.agent : undefined, false)));
@@ -12796,10 +12681,29 @@ async function executePaperclipNativeSessionAttempt(
     executionContext = undefined;
     startupForAdmission!.executionContext = undefined;
   };
+  const retireUnretainedRemoteControllerState = async () => {
+    if (!input.useRunnerd || input.runnerExecutionTarget?.kind !== "remote" || otherSandboxPredecessorEnded) return;
+    const migration = await timeController("state_migration", () => migrateRunnerdStateRootForExecution({
+      db: input.db,
+      execution: input.execution,
+      preparedExecutionAdmission: input.preparedExecutionAdmission,
+      allowVerifiedBackup: true,
+      retainedWarmOwnerRunId: undefined,
+      allowLocalRecovery: false,
+      onLog: input.onLog,
+      restartRecovery: input.restartRecovery,
+      runnerExecutionTarget: input.runnerExecutionTarget,
+      bootstrapRetryLeaseOwner: input.leaseOwner,
+      pluginCheckpointUnavailableConfirmed,
+    }));
+    retainedTransition = migration.binding;
+    priorOwnerRetired = migration.priorOwnerRetired;
+  };
   if (warmSessionId !== null && warmConfigDigest !== null && canRecoverWarmOwner) {
     const registered = warmNativeSessions.get(warmSessionId);
     const entry = registered && forgetUnretiredOwnerOnOtherSandbox(warmSessionId, registered, input.runnerExecutionTarget)
       ? undefined : registered;
+    if (registered && !entry) await retireUnretainedRemoteControllerState();
     const releasedSource = entry?.released ? releasedWarmSource(input, entry.pluginTaskId ?? null) : undefined;
     if (entry || remoteWarmRecovery?.releasedSource) {
       if (input.execution.provider.kind === "codex" ||
@@ -12851,13 +12755,17 @@ async function executePaperclipNativeSessionAttempt(
         try {
           retirementOutcome = await retireWarmPredecessor(entry, entry.closeOnReleaseReason, {
             preserveInstructionsForRunId: input.execution.binding.runId,
-            otherSandbox: { scope: warmSessionId, target: input.runnerExecutionTarget },
+            otherSandboxTarget: input.runnerExecutionTarget,
           });
-          if (retirementOutcome === "retired") forgetWarmNativeSession(warmSessionId, entry);
+          forgetWarmNativeSession(warmSessionId, entry);
         } finally { entry.busy = false; }
         if (preparedCopy) throw new Error("native_instruction_preparation_configuration_changed");
-        if (retirementOutcome === "retired" && input.useRunnerd && input.runnerExecutionTarget?.kind === "remote") {
-          await refreshRetiredWarmOwnerProjection(controllerProjectionInput(input, { runId: entry.runId, issueId: entry.issueId }));
+        if (input.useRunnerd && input.runnerExecutionTarget?.kind === "remote") {
+          if (retirementOutcome === "retired") {
+            await refreshRetiredWarmOwnerProjection(controllerProjectionInput(input, { runId: entry.runId, issueId: entry.issueId }));
+          } else {
+            await retireUnretainedRemoteControllerState();
+          }
         }
         persistedWarmSession = loadWarmNativeCheckpoint(
           input.execution,
