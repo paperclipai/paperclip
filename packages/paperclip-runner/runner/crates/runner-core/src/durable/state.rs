@@ -694,12 +694,7 @@ impl DurableState {
         let byte_size = serde_json::to_vec(&envelope)
             .map_err(|error| DurableRunnerError::invalid(error.to_string()))?
             .len();
-        let frame_budget = if is_assignment {
-            (config.max_frame_bytes / 2).saturating_sub(SECURE_EVENT_FRAME_HEADROOM_BYTES)
-        } else {
-            config.max_frame_bytes
-        };
-        if byte_size > frame_budget {
+        if byte_size > config.max_frame_bytes {
             return Err(DurableRunnerError::invalid(
                 "durable event exceeds the transport frame limit",
             ));
@@ -1991,6 +1986,23 @@ fn sanitize_event_payload(payload: &Value, full_assignment_text: bool) -> Value 
     sanitized
 }
 
+pub(crate) fn validate_external_assignment_payload(
+    payload: &Value,
+    max_frame_bytes: usize,
+) -> Result<(), DurableRunnerError> {
+    let redacted = sanitize_event_payload(payload, true);
+    let bytes = serde_json::to_vec(&redacted)
+        .map_err(|error| DurableRunnerError::invalid(error.to_string()))?
+        .len();
+    let budget = (max_frame_bytes / 2).saturating_sub(SECURE_EVENT_FRAME_HEADROOM_BYTES);
+    if bytes > budget {
+        return Err(DurableRunnerError::invalid(
+            "External assignment exceeds the secure transport frame limit",
+        ));
+    }
+    Ok(())
+}
+
 fn sanitize_bounded_display_value(value: &Value) -> Value {
     match value {
         Value::Object(object) => Value::Object(
@@ -2984,7 +2996,10 @@ mod tests {
             .unwrap());
 
         let mut changed = payload.clone();
-        changed["text"] = json!(format!("{}\nDifferent request.", "Previous message. ".repeat(300)));
+        changed["text"] = json!(format!(
+            "{}\nDifferent request.",
+            "Previous message. ".repeat(300)
+        ));
         assert!(state
             .has_executor_event_receipt("offer-1", event_type, EventPriority::P0, &changed)
             .is_err());
@@ -2993,9 +3008,10 @@ mod tests {
             "fingerprint": executor_event_fingerprint(event_type, EventPriority::P0, &payload, false),
             "sourceSeq": 1,
         });
-        state
-            .executor_event_receipts
-            .insert("offer-1".to_owned(), serde_json::from_value(legacy).unwrap());
+        state.executor_event_receipts.insert(
+            "offer-1".to_owned(),
+            serde_json::from_value(legacy).unwrap(),
+        );
         assert!(state
             .has_executor_event_receipt("offer-1", event_type, EventPriority::P0, &payload)
             .unwrap());
