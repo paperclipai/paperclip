@@ -12,7 +12,8 @@ test("captures the product checkpoint when a font needs more than two seconds", 
   const origin = "https://fixture.invalid";
   const font = `${origin}/late.woff2`;
   const requestedFont = page.waitForRequest(font);
-  const { promise: releaseFont, resolve } = Promise.withResolvers<void>();
+  let resolve!: () => void;
+  const releaseFont = new Promise<void>(done => { resolve = done; });
   await page.route(font, async route => {
     await releaseFont;
     await route.abort();
