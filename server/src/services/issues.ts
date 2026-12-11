@@ -13664,8 +13664,8 @@ export function issueService(db: Db) {
         const labelValue =
           data.labelValue !== undefined &&
           data.labelValue !== null &&
-          data.labelValue.trim().length > 0
-            ? data.labelValue.trim()
+          data.labelValue.length > 0
+            ? data.labelValue
             : null;
         const labelKey =
           data.labelKey ?? normalizeLabelNameToKvKey(data.name ?? "label");

@@ -103,7 +103,11 @@ export function mergeIssueKvLabelsOrThrow(
     next[key] = value;
   }
 
-  if (Object.keys(next).length > MAX_ISSUE_KV_LABELS) {
+  const previousCount = Object.keys(current ?? {}).length;
+  if (
+    Object.keys(next).length > MAX_ISSUE_KV_LABELS &&
+    Object.keys(next).length > previousCount
+  ) {
     throw badRequest(`kvLabels may contain at most ${MAX_ISSUE_KV_LABELS} entries`, {
       error: "validation_error",
       code: "validation_error",

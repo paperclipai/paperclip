@@ -874,6 +874,11 @@ export function IssueUnifiedLabelsRow({
             <span className="text-sm text-muted-foreground">None</span>
           ) : null}
         </div>
+        {!open && errorMessage ? (
+          <p role="alert" className="text-xs text-destructive">
+            {errorMessage}
+          </p>
+        ) : null}
       </div>
     </PropertyRow>
   );
