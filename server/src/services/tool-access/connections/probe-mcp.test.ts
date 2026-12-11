@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { HttpError } from "../../../errors.js";
 import { isExpectedMcpConnectionFailure } from "../../mcp-connection-failure.js";
+import { readMcpModernErrorResponse } from "../../mcp-http.js";
 import { createGenericMcpProbe } from "./probe-mcp.js";
 
 const ENDPOINT = "https://8.8.8.8/mcp";
@@ -88,6 +89,63 @@ describe("custom MCP probe of a URL that answers HTTP 400", () => {
     expect(error.status).toBe(502);
     expect(error.message).toBe("Remote app returned HTTP 400");
     expect(isExpectedMcpConnectionFailure(error)).toBe(false);
+  });
+
+  it("stops reading a 400 body that trickles in and still answers within the deadline", async () => {
+    let cancelled = false;
+    let chunks = 0;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const trickle = () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        // A small chunk every 50 ms keeps an idle timeout from ever firing.
+        timer = setInterval(() => {
+          chunks += 1;
+          controller.enqueue(new TextEncoder().encode(" "));
+        }, 50);
+      },
+      cancel() {
+        cancelled = true;
+        clearInterval(timer);
+      },
+    }), { status: 400, headers: { "content-type": "application/json" } });
+    const { run } = probeAgainst(({ method }) =>
+      method === "server/discover"
+        ? jsonResponse({ jsonrpc: "2.0", id: "paperclip-mcp-probe-discover", result: { supportedVersions: ["2026-07-28"] } })
+        : trickle());
+
+    const started = Date.now();
+    const error = await failureOf(run);
+
+    expect(Date.now() - started).toBeLessThan(4_000);
+    expect(error.status).toBe(422);
+    expect(error.details).toMatchObject({ code: "mcp_endpoint_invalid" });
+    expect(cancelled).toBe(true);
+    const chunksAtCancel = chunks;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(chunks).toBe(chunksAtCancel);
+  });
+
+  it("cancels the error body at its deadline and when the body is larger than the read limit", async () => {
+    const cancelledBy: string[] = [];
+    const endless = (label: string, everyMs: number, chunk: string) => {
+      let timer: ReturnType<typeof setInterval> | undefined;
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          timer = setInterval(() => controller.enqueue(new TextEncoder().encode(chunk)), everyMs);
+        },
+        cancel() {
+          cancelledBy.push(label);
+          clearInterval(timer);
+        },
+      }), { status: 400 });
+    };
+
+    await expect(readMcpModernErrorResponse(endless("deadline", 10, " "), { timeoutMs: 100 })).resolves.toBeNull();
+    await expect(readMcpModernErrorResponse(endless("size", 1, "x".repeat(1024)), { timeoutMs: 5_000, maxBytes: 4096 })).resolves.toBeNull();
+    await expect(readMcpModernErrorResponse(jsonResponse({ jsonrpc: "2.0", id: 1, error: { code: -32021, message: "Missing capability" } }, 400)))
+      .resolves.toMatchObject({ code: -32021 });
+
+    expect(cancelledBy).toEqual(["deadline", "size"]);
   });
 
   it.each([
