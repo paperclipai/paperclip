@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { recordSidecarShutdownThenQueue, sidecarShutdownSnapshot } from "./acpx-sidecar-shutdown.js";
 import { RUNNER_TOOL_BRIDGE_DIAGNOSTIC_CODE } from "../drivers/tool-input-coercion.js";
-import { classifyClaudeStatusBanner } from "../drivers/acpx/claude-status-banners.js";
+import { classifyClaudeStatusBanner, stoppedClaudeCompaction, type ClaudeStatusBanner } from "../drivers/acpx/claude-status-banners.js";
 import { resolveGrokDisableWebSearch } from "../drivers/acpx/grok-web-search.js";
 import { toolFileChangesFromAcpContent, workspaceRootsFor, type ToolFileChange } from "../tool-file-changes.js";
 import { redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
@@ -187,8 +187,8 @@ let host: AcpxRuntimeHost | null = null;
 let activeHostCleanup: Promise<void> | null = null;
 let failedAdmissionCleanup: Promise<void> | null = null;
 let openParams: AcpxSidecarOpenParams | null = null;
-/** Claude compaction banners seen by this sidecar; pairs start and end notices. */
 let claudeCompactionCount = 0;
+type ClaudeCompaction = { noticeKey?: string };
 let runId: string | null = null;
 let turnId: string | null = null;
 let turnStartedInProcess = false;
@@ -762,6 +762,7 @@ async function dispatch(
 
 function createRuntimeEventStep(
   currentTurnId: string,
+  compaction: ClaudeCompaction,
   toolEvidence?: AcpxToolEvidence,
 ): { accept(event: AcpRuntimeEvent): void; settle(): void } {
   // ACP tool updates are deltas. Preserve the opening event's identity and
@@ -794,6 +795,7 @@ function createRuntimeEventStep(
     }
     const sanitized = sanitizeRuntimeEvent(
       normalizeMessage(normalizeToolEvent(withSidecarToolDetail(event, boundRuntimeEventForNormalization(event)))),
+      compaction,
     );
     const lineage = trackSubagents && event.type === "tool_call" && typeof sanitized.toolCallId === "string"
       ? trackSubagents({
@@ -840,8 +842,9 @@ async function pumpTurn(
   sessionFailure: { value?: AcpxTerminalSessionFailure } = {},
 ): Promise<void> {
   let terminal: Record<string, unknown>;
+  const compaction: ClaudeCompaction = {};
   try {
-    const step = createRuntimeEventStep(currentTurnId, toolEvidence);
+    const step = createRuntimeEventStep(currentTurnId, compaction, toolEvidence);
     for await (const event of runtimeTurn.events) step.accept(event);
     const result = await runtimeTurn.result;
     if (result.status === "completed") step.settle();
@@ -889,7 +892,7 @@ async function pumpTurn(
     rejectTurnWaiters(currentTurnId, "ACPX turn became terminal");
     if (turnId === currentTurnId) turnId = null;
   }
-  emitSettledTurnTerminal(currentTurnId, terminal, activeHost);
+  emitSettledTurnTerminal(currentTurnId, terminal, activeHost, compaction);
 }
 
 function publishPlanProposal(currentTurnId: string, activeHost: AcpxRuntimeHost, proposal: AcpxPlanProposal): void {
@@ -904,8 +907,13 @@ function emitSettledTurnTerminal(
   currentTurnId: string,
   terminal: Record<string, unknown>,
   activeHost: AcpxRuntimeHost,
+  compaction: ClaudeCompaction,
   providerStarted = false,
 ): void {
+  if (compaction.noticeKey) {
+    const notice = claudeStatusNotice(stoppedClaudeCompaction(terminal.status !== "completed"), compaction.noticeKey);
+    emit("runtime.event", notice, currentTurnId);
+  }
   // Declining Claude's native plan approval interrupts its turn. The captured
   // proposal is this turn's deliverable, so the turn completes normally.
   const declinedPlan = planProposalTurns.delete(currentTurnId)
@@ -1003,8 +1011,9 @@ function disarmProviderTurn(): void {
 
 async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycleStream, activeHost: AcpxRuntimeHost): Promise<void> {
   let terminal: Record<string, unknown>;
+  const compaction: ClaudeCompaction = {};
   try {
-    const step = createRuntimeEventStep(currentTurnId);
+    const step = createRuntimeEventStep(currentTurnId, compaction);
     let item = await cycles.next();
     for (; item?.type === "event"; item = await cycles.next()) step.accept(item.event);
     const result = item?.type === "ended" ? item.result
@@ -1025,7 +1034,7 @@ async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycle
     if (turnId === currentTurnId) turnId = null;
     if (providerTurnId === currentTurnId) providerTurnId = null;
   }
-  emitSettledTurnTerminal(currentTurnId, terminal, activeHost, true);
+  emitSettledTurnTerminal(currentTurnId, terminal, activeHost, compaction, true);
 }
 
 function optionalBackgroundTasks(activeHost: AcpxRuntimeHost): { backgroundTasks?: GeneratedAcpxBackgroundTasks } {
@@ -1429,11 +1438,11 @@ function boundRuntimeEventForNormalization(
   } as BoundedRuntimeToolEvent;
 }
 
-function sanitizeRuntimeEvent(event: PiProjectedMessageEvent<AcpRuntimeEvent> & KimiProjectedMessageEvent<AcpRuntimeEvent>): Record<string, unknown> {
+function sanitizeRuntimeEvent(event: PiProjectedMessageEvent<AcpRuntimeEvent> & KimiProjectedMessageEvent<AcpRuntimeEvent>, compaction?: ClaudeCompaction): Record<string, unknown> {
   const runtimeType = text(record(event).type);
   const planEntries = acpxPlanSnapshot(event);
   if (planEntries) return { type: "plan", entries: planEntries };
-  const statusNotice = claudeStatusBannerNotice(event);
+  const statusNotice = claudeStatusBannerNotice(event, compaction);
   if (statusNotice) return statusNotice;
   if (event.type === "text_delta") {
     return {
@@ -1557,17 +1566,24 @@ function sanitizeRuntimeEvent(event: PiProjectedMessageEvent<AcpRuntimeEvent> & 
 }
 
 /** Claude harness lifecycle text becomes a status notice, never part of the answer. */
-function claudeStatusBannerNotice(event: AcpRuntimeEvent): Record<string, unknown> | null {
+function claudeStatusBannerNotice(event: AcpRuntimeEvent, compaction?: ClaudeCompaction): Record<string, unknown> | null {
   if (initializedAgent !== "claude" || event.type !== "text_delta" || event.stream === "thought") return null;
   const banner = classifyClaudeStatusBanner(event.text, typeof event.messageId === "string" && event.messageId ? event.messageId : null);
   if (!banner) return null;
-  if (banner.phase === "running") claudeCompactionCount += 1;
+  if (banner.category !== "context_compaction" || !compaction) return claudeStatusNotice(banner);
+  const noticeKey = compaction.noticeKey ?? `compaction-${++claudeCompactionCount}`;
+  if (banner.phase === "running") compaction.noticeKey = noticeKey;
+  else delete compaction.noticeKey;
+  return claudeStatusNotice(banner, noticeKey);
+}
+
+function claudeStatusNotice(banner: ClaudeStatusBanner, noticeKey?: string): Record<string, unknown> {
   return {
     type: "provider_notice",
     severity: banner.severity,
     category: banner.category,
     summary: banner.summary,
-    ...(banner.category === "context_compaction" ? { noticeKey: `compaction-${claudeCompactionCount}` } : {}),
+    ...(noticeKey ? { noticeKey } : {}),
     ...(banner.phase || banner.details.length > 0
       ? { details: [...(banner.phase ? [{ name: "Phase", value: banner.phase }] : []), ...banner.details] }
       : {}),

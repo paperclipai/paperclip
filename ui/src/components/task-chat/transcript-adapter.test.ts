@@ -36,6 +36,7 @@ import type {
 } from "./task-chat-model";
 import { latestPendingRuntimeRequest } from "./task-chat-model";
 import { providerActivityPresentation } from "./task-chat-activity-presentation";
+import { statusNoticePresentation } from "./status-notice-presentation";
 import { nativeRunEventsToTranscript } from "../transcript/native-run-events";
 
 const TS = "2026-07-31T12:00:00.000Z";
@@ -3180,6 +3181,20 @@ describe("harness status notices", () => {
       .filter((row) => row.kind === "protocol" && row.surface === "provider_activity");
     expect(rows(true)[0]).toMatchObject({ status: "informational" });
     expect(rows(false)[0]).toMatchObject({ status: "interrupted" });
+  });
+
+  it("shows the stopped compaction without claiming it compacted the context", () => {
+    const running = notice("compaction-1", { severity: "info", category: "context_compaction", recoverable: true,
+      summary: "Compacting context", details: [{ name: "Phase", value: "running" }] });
+    const stopped = notice("compaction-1", { severity: "info", category: "context_compaction", recoverable: true,
+      summary: "Context compaction stopped", details: [{ name: "Phase", value: "stopped" }] });
+    const items = transcriptToTaskChatItems([read, running, running, running, stopped], { runId: "r", running: false });
+    const rows = buildTurnTimelineRows(paperclipRunnerTimelineItems(items), false)
+      .filter(item => item.kind === "protocol" && item.surface === "provider_activity");
+    expect(rows).toHaveLength(1);
+    const [row] = rows;
+    if (!row || row.kind !== "protocol" || row.surface !== "provider_activity") throw new Error("Missing compaction notice");
+    expect(statusNoticePresentation(row)).toMatchObject({ label: "Compaction stopped", active: false });
   });
 
   it("marks a retry left unresolved by a stopped turn as interrupted", () => {
