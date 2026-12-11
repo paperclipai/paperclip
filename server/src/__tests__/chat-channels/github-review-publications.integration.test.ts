@@ -26,6 +26,7 @@ import { githubResponseCommentService } from "../../services/chat-github-respons
 import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
 import { resolveRunScopedMentionedSkillKeys } from "../../services/heartbeat/run-preparation.js";
 import { heartbeatService } from "../../services/heartbeat.js";
+import { conflict } from "../../errors.js";
 import { registerServerAdapter, unregisterServerAdapter } from "../../adapters/index.js";
 import { type TestDb, describeEmbeddedPostgres, makeThread, makeMessage } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
@@ -140,6 +141,16 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
         .where(eq(agentWakeupRequests.agentId, f.assignedAgentId))).find(row => row.status === "deferred_issue_execution");
       await expect.poll(readWake).toMatchObject({ status: "deferred_issue_execution", runId: null });
       const wake = (await readWake())!;
+      for (const stop of [
+        vi.fn(async () => { throw conflict("Provider Stop is pending", { code: "native_stop_pending" }); }),
+        vi.fn(async () => null),
+      ]) {
+        const review = githubChatReviewService(db, f.providerFetch, stop);
+        await expect(review.execute(f.session, "read_pull_request", { section: "metadata" }))
+          .rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", newerReviewQueued: true } });
+        expect(stop).toHaveBeenCalledExactlyOnceWith(f.run.id);
+        expect(await readWake()).toMatchObject({ id: wake.id, status: "deferred_issue_execution", runId: null });
+      }
       const requestAnotherModelStep = vi.fn();
       const stopSupersededRun = vi.fn((runId: string) => heartbeat.cancelRun(runId, "Replacement review queued", {
         expectedStatus: "running", errorCode: "github_review_superseded", suppressImmediateRecovery: true,

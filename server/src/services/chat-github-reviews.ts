@@ -20,7 +20,6 @@ import { githubResponseCommentService, writeGitHubResponseComment } from "./chat
 import { and, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
-  agentWakeupRequests,
   toolInvocations,
   agents,
   chatActions,
@@ -68,7 +67,8 @@ import {
   githubPreviousAssessment,
 } from "./chat-github-events.js";
 import { logActivity } from "./activity-log.js";
-import { resumeDeferredChatWake } from "./durable-chat-wakeup.js";
+import { deferredChatWakeDeclineForError, findIndependentInboundChatWake, recordDeferredChatWakeDecline, resumeDeferredChatWake } from "./durable-chat-wakeup.js";
+import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { logger } from "../middleware/logger.js";
 
@@ -138,10 +138,12 @@ const formalSchema = commentSchema
   })
   .strict();
 
+export type StopSupersededGitHubReviewRun = (runId: string) => Promise<{ status: string } | null>;
+
 export function githubChatReviewService(
   db: Db,
   fetchImpl = fetch,
-  stopSupersededRun?: (runId: string) => Promise<unknown>,
+  stopSupersededRun?: StopSupersededGitHubReviewRun,
 ) {
   async function scope(session: Session, publishing = false) {
     if (!session.agentId || !session.issueId || !session.runId)
@@ -349,63 +351,45 @@ export function githubChatReviewService(
   ) {
     const currentCommit = pull.head.sha;
     const closed = pull.state === "closed";
-    // A webhook in flight is useful context, but only a separate durable wake
-    // can take over the task after we stop its current run.
-    const replacementWake = db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
-      .innerJoin(chatActions, and(
-        eq(chatActions.id, agentWakeupRequests.id),
-        eq(chatActions.companyId, agentWakeupRequests.companyId),
-        eq(chatActions.deliveryId, chatDeliveries.id),
-        eq(chatActions.endpointId, source.endpoint.id),
-        eq(chatActions.conversationId, source.conversation.id),
-        eq(chatActions.kind, "inbound_wakeup"),
-        eq(chatActions.status, "processed"),
-        sql`${chatActions.payload}->>'sessionGeneration' = ${String(source.conversation.sessionGeneration)}`,
-        sql`${chatActions.payload}->>'commentId' = ${agentWakeupRequests.payload}->>'wakeCommentId'`,
-      ))
-      .innerJoin(issues, and(
-        eq(issues.id, source.issue.id),
-        eq(issues.companyId, agentWakeupRequests.companyId),
-        eq(issues.assigneeAgentId, agentWakeupRequests.agentId),
-        eq(issues.executionRunId, source.run.id),
-      ))
-      .where(and(
-        eq(agentWakeupRequests.companyId, source.run.companyId),
-        eq(agentWakeupRequests.agentId, source.run.agentId),
-        sql`${agentWakeupRequests.payload}->>'issueId' = ${source.issue.id}`,
-        inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
-        sql`${agentWakeupRequests.runId} is distinct from ${source.run.id}::uuid`,
-        sql`not (coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) ? 'githubSteering')`,
-      )).limit(1);
-    const replacementWakeId = sql<string | null>`(${replacementWake})`;
-    const [newer] = closed || requestedCommit === currentCommit ? [] : await db
-      .select({ wakeId: replacementWakeId })
-      .from(chatDeliveries)
-      .where(
-        and(
-          eq(chatDeliveries.companyId, source.endpoint.companyId),
-          eq(chatDeliveries.endpointId, source.endpoint.id),
-          or(
-            eq(chatDeliveries.conversationId, source.conversation.id),
-            isNull(chatDeliveries.conversationId),
-          ),
-          gt(chatDeliveries.createdAt, source.delivery.createdAt),
-          inArray(chatDeliveries.state, ["received", "processing", "processed", "retry"]),
-          sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'repositoryId' = ${source.repositoryId}`,
-          sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'pullNumber' = ${String(source.number)}`,
-          sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'headSha' = ${currentCommit}`,
-        ),
-      )
-      .orderBy(sql`${replacementWakeId} asc nulls last`)
-      .limit(1);
-    if (newer?.wakeId && stopSupersededRun) {
-      await stopSupersededRun(source.run.id);
-      // The normal Stop path retains deferred chat input for reauthorization.
-      // Resume only this saved input through its inbound owner.
-      await resumeDeferredChatWake(db, { requestId: newer.wakeId, companyId: source.run.companyId,
-        agentId: source.run.agentId, issueId: source.issue.id }).catch(() => {
-        logger.warn({ requestId: newer.wakeId }, "Queued GitHub review will be reconsidered by deferred wake recovery");
-      });
+    // A webhook in flight is useful context. Stopping the current run
+    // requires a separate wake that has passed inbound admission.
+    const deliveries = db.select({ id: chatDeliveries.id }).from(chatDeliveries).where(and(
+      eq(chatDeliveries.companyId, source.endpoint.companyId),
+      eq(chatDeliveries.endpointId, source.endpoint.id),
+      or(eq(chatDeliveries.conversationId, source.conversation.id), isNull(chatDeliveries.conversationId)),
+      gt(chatDeliveries.createdAt, source.delivery.createdAt),
+      inArray(chatDeliveries.state, ["received", "processing", "processed", "retry"]),
+      sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'repositoryId' = ${source.repositoryId}`,
+      sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'pullNumber' = ${String(source.number)}`,
+      sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'headSha' = ${currentCommit}`,
+    ));
+    const superseded = !closed && requestedCommit !== currentCommit;
+    const wakeId = superseded ? await findIndependentInboundChatWake(db, {
+      companyId: source.run.companyId, agentId: source.run.agentId, issueId: source.issue.id, runId: source.run.id,
+      endpointId: source.endpoint.id, conversationId: source.conversation.id,
+      sessionGeneration: source.conversation.sessionGeneration,
+    }, deliveries) : null;
+    const newer = Boolean(wakeId) || (superseded && (await deliveries.limit(1)).length > 0);
+    if (wakeId && stopSupersededRun) {
+      const stopped = await stopSupersededRun(source.run.id).then(
+        result => result?.status === "cancelled",
+        () => {
+          logger.warn({ runId: source.run.id }, "Superseded GitHub review stop did not settle");
+          return false;
+        },
+      );
+      // The inbound owner reauthorizes the exact wake after Stop. An execution
+      // hold already carries a reason. Other refusals need a recovery receipt.
+      if (stopped) {
+        const wake = { requestId: wakeId, companyId: source.run.companyId,
+          agentId: source.run.agentId, issueId: source.issue.id };
+        await resumeDeferredChatWake(db, { ...wake, recoverySweep: true })
+          .catch(error => error instanceof PersistedExecutionWaitRefusal ? undefined : deferredChatWakeDeclineForError(error))
+          .then(decline => decline && recordDeferredChatWakeDecline(db, wake, decline))
+          .catch(() => {
+            logger.warn({ requestId: wakeId }, "Could not record queued GitHub review recovery");
+          });
+      }
     }
     const target = requestedCommit === currentCommit
       ? `This automatic review was requested for ${requestedCommit.slice(0, 7)}, and `
@@ -413,7 +397,7 @@ export function githubChatReviewService(
         `The pull request now points to ${currentCommit.slice(0, 7)}, and `;
     const next = closed
       ? "the pull request is already merged or closed, so no review is needed. Stop this review and finish the task as done"
-      : newer?.wakeId
+      : wakeId
         ? "a newer automatic review for that commit is already queued on this task. Stop this run and leave the task " +
           "open for the queued review"
         : newer
@@ -429,7 +413,7 @@ export function githubChatReviewService(
         retryable: false,
         requestedCommit,
         currentCommit,
-        newerReviewQueued: Boolean(newer?.wakeId),
+        newerReviewQueued: Boolean(wakeId),
         pullRequestClosed: closed,
       },
     );
