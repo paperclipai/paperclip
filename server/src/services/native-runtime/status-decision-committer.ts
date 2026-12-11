@@ -12,6 +12,7 @@ import { hasNativeWorkspaceFinalizationOwner } from "./native-workspace-finaliza
 import { tryLockNativeWorkspaceFinalization } from "./native-workspace-finalization-ownership.js";
 import { lockCurrentNativeCompletionContract } from "./completion-contracts.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
+import { recordedLocalExecutionStopped, recordNativeLocalProcessStopInTransaction } from "../native-local-process-stop.js";
 import { readPreservedNativeResultFinalization, type PreservedNativeResultFinalization } from "./preserved-native-result-finalization.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
@@ -41,6 +42,7 @@ import {
   agents,
   approvals,
   completionContracts,
+  environmentLeases,
   heartbeatRuns,
   issueApprovals,
   issueRecoveryActions,
@@ -981,12 +983,24 @@ async function materializeDecisionEffect(input: {
   }
   if (effect.kind === "release_run_resources") {
     failAt("recovery_materialization", input.failpoint);
+    const [run] = await input.tx
+      .select()
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
+      .limit(1)
+      .for("update");
+    if (!run) throw new Error("native_run_resources_not_released");
+    const remote = (await input.tx
+      .select({ provider: environmentLeases.provider })
+      .from(environmentLeases)
+      .where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId))))
+      .some((lease) => lease.provider !== "local");
+    const processReleased = remote || (!run.processPid && !run.processGroupId) ||
+      (await recordedLocalExecutionStopped(input.tx, run) && await recordNativeLocalProcessStopInTransaction(input.tx, run));
     const [released] = await input.tx
       .update(heartbeatRuns)
       .set({
-        processPid: null,
-        processGroupId: null,
-        processStartedAt: null,
+        ...(processReleased ? { processPid: null, processGroupId: null, processStartedAt: null } : {}),
         nativePhase: "committed",
         nativePhaseUpdatedAt: new Date(),
         updatedAt: new Date(),
@@ -1003,7 +1017,7 @@ async function materializeDecisionEffect(input: {
       effectKind: effect.kind,
       targetType: "heartbeat_run",
       targetId: released.id,
-      payload: { processReleased: true },
+      payload: { processReleased },
     };
   }
   if (effect.kind === "record_expiry") {
