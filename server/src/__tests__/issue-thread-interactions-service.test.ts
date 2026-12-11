@@ -46,6 +46,7 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
 import * as productTelemetry from "../services/product-telemetry.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { presentReviewQuestion } from "../services/question-interaction-answers.js";
 import { agentService } from "../services/agents.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_INTERACTIONS_TEST_DATABASE_URL");
@@ -323,7 +324,10 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     expect(created.payload.questionSet).toEqual(questionSet);
     const [pending] = await interactionsSvc.listForIssue(issueId);
     if (pending?.kind !== "ask_user_questions") throw new Error("expected pending questions");
-    expect(pending.payload.questionSet?.questions).toEqual([
+    expect(pending.payload.questionSet).toEqual(questionSet);
+    const presented = presentReviewQuestion(pending);
+    if (presented.kind !== "ask_user_questions") throw new Error("expected a question card");
+    expect(presented.payload.questionSet?.questions).toEqual([
       questionSet.questions[0],
       { ...questionSet.questions[1], customAnswer: { enabled: true } },
       { ...questionSet.questions[2], customAnswer: { enabled: true } },

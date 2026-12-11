@@ -774,7 +774,7 @@ function hydrateInteractionForIssue(
   row: IssueThreadInteractionRow,
   issue?: { status: string },
 ): IssueThreadInteraction {
-  const interaction = hydrateInteraction(
+  return hydrateInteraction(
     issue &&
       isTerminalIssueStatus(issue.status) &&
       row.status === "pending" &&
@@ -787,10 +787,6 @@ function hydrateInteractionForIssue(
         }
       : row,
   );
-  if (interaction.kind === "ask_user_questions" && interaction.status === "pending") {
-    return { ...interaction, payload: pendingReviewQuestionPayload(interaction.payload, interaction.idempotencyKey) };
-  }
-  return interaction;
 }
 
 function hydrateInteraction(

@@ -1,4 +1,4 @@
-import type { AskUserQuestionsAnswer, AskUserQuestionsPayload, PaperclipQuestionSetPayload } from "@paperclipai/shared";
+import type { AskUserQuestionsAnswer, AskUserQuestionsPayload, IssueThreadInteraction, PaperclipQuestionSetPayload } from "@paperclipai/shared";
 import { parsePaperclipQuestionResponse, type PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
 import { isAppQuestionCardKey } from "./mcp-elicitation.js";
 import { validateQuestionPatterns } from "./question-pattern-validation.js";
@@ -21,6 +21,11 @@ export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, i
         }),
     } } : {}),
   };
+}
+
+export function presentReviewQuestion(interaction: IssueThreadInteraction): IssueThreadInteraction {
+  if (interaction.kind !== "ask_user_questions" || interaction.status !== "pending") return interaction;
+  return { ...interaction, payload: pendingReviewQuestionPayload(interaction.payload, interaction.idempotencyKey) };
 }
 
 function prepareQuestionInteractionAnswers(
