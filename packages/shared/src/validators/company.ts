@@ -5,9 +5,9 @@ import {
 } from "../constants.js";
 import { objectWithoutDefaults } from "./partial.js";
 
-const COMPANY_ISSUE_PREFIX_RE = /^[A-Z][A-Z0-9]{0,9}$/;
+const COMPANY_ISSUE_PREFIX_RE = /^[A-Z]{1,10}$/;
 
-const logoAssetIdSchema =z.string().guid().nullable().optional();
+const logoAssetIdSchema = z.string().guid().nullable().optional();
 const feedbackDataSharingTermsVersionSchema = z.string().min(1).nullable().optional();
 
 const interactionResolverKindGovernanceSchema = z.object({

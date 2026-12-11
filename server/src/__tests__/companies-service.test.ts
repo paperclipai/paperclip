@@ -1,7 +1,7 @@
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   applyPendingMigrations,
   activityLog,
@@ -1294,6 +1294,73 @@ describeEmbeddedPostgres("companyService", () => {
           .from(activityLog)
           .where(eq(activityLog.companyId, companyId));
         expect(logged).toHaveLength(0);
+      });
+
+      it("rejects a prefix that is the name of an app route", async () => {
+        const companyId = await seedCompanyWithWork("Acme Robotics", "ACM");
+
+        await expect(
+          companyService(db).update(companyId, { issuePrefix: "SKILLS" }, TEST_ACTOR),
+        ).rejects.toMatchObject({ status: 422 });
+
+        await expect(readIdentifiers(companyId)).resolves.toEqual({
+          issues: ["ACM-1", "ACM-12", null],
+          cases: ["ACM-C3"],
+        });
+      });
+
+      it("re-keys a case that a concurrent request saves on the old prefix", async () => {
+        const companyId = await seedCompanyWithWork("Acme Robotics", "ACM");
+        let releaseCaseCreation!: () => void;
+        const caseCreationMayFinish = new Promise<void>((resolve) => {
+          releaseCaseCreation = resolve;
+        });
+        let caseCreationHoldsLock!: () => void;
+        const caseCreationStarted = new Promise<void>((resolve) => {
+          caseCreationHoldsLock = resolve;
+        });
+
+        const caseCreation = db.transaction(async (tx) => {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`paperclip:cases:${companyId}`}))`);
+          caseCreationHoldsLock();
+          await caseCreationMayFinish;
+          await tx.insert(cases).values({
+            companyId,
+            caseNumber: 4,
+            identifier: "ACM-C4",
+            caseType: "decision",
+            title: "A concurrent case",
+          });
+        });
+        await caseCreationStarted;
+
+        const prefixChange = companyService(db).update(companyId, { issuePrefix: "ROBO" }, TEST_ACTOR);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        releaseCaseCreation();
+        await caseCreation;
+        await prefixChange;
+
+        await expect(readIdentifiers(companyId)).resolves.toEqual({
+          issues: ["ROBO-1", "ROBO-12", null],
+          cases: ["ROBO-C3", "ROBO-C4"],
+        });
+      });
+
+      it("still re-derives the prefix on a managed rename that repeats the current prefix", async () => {
+        process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = "test-server-token";
+        const companyId = await seedCompanyWithWork("Acme Robotics", "ACM");
+
+        const updated = await companyService(db).update(
+          companyId,
+          { name: "Northwind Traders", issuePrefix: "ACM" },
+          TEST_ACTOR,
+        );
+
+        expect(updated).toMatchObject({ name: "Northwind Traders", issuePrefix: "NOR" });
+        await expect(readIdentifiers(companyId)).resolves.toEqual({
+          issues: ["NOR-1", "NOR-12", null],
+          cases: ["NOR-C3"],
+        });
       });
 
       it("rejects a different prefix on a managed instance", async () => {

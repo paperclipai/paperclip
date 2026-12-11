@@ -316,7 +316,7 @@ export function CompanySettings() {
                 type="text"
                 value={issuePrefix}
                 maxLength={10}
-                onChange={(e) => setIssuePrefix(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ""))}
+                onChange={(e) => setIssuePrefix(e.target.value.toUpperCase().replace(/[^A-Z]/g, ""))}
               />
             </Field>
           )}
@@ -399,7 +399,7 @@ export function CompanySettings() {
           <Button
             size="sm"
             onClick={handleSaveGeneral}
-            disabled={generalMutation.isPending || !companyName.trim() || !/^[A-Z]/.test(issuePrefix)}
+            disabled={generalMutation.isPending || !companyName.trim() || !issuePrefix}
           >
             {generalMutation.isPending ? "Saving..." : "Save changes"}
           </Button>

@@ -32,6 +32,7 @@ import {
   MAX_ISSUE_PREFIX_ATTEMPTS,
   deriveIssuePrefixBase,
   isIssuePrefixConflict,
+  isReservedIssuePrefix,
   issuePrefixSuffixForAttempt,
   pickAvailableIssuePrefix,
   rekeyCompanyIssueIdentifiers,
@@ -263,6 +264,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     requestedPrefix: string | undefined,
   ): Promise<{ fromPrefix: string; toPrefix: string } | null> {
     if (requestedPrefix === undefined) return null;
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`paperclip:cases:${companyId}`}))`);
     const locked = await tx
       .select({ issuePrefix: companies.issuePrefix })
       .from(companies)
@@ -272,6 +274,9 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     if (!locked || locked.issuePrefix === requestedPrefix) return null;
     if (isCloudManagedInstance()) {
       throw unprocessable("The issue prefix follows the company name on a managed instance");
+    }
+    if (isReservedIssuePrefix(requestedPrefix)) {
+      throw unprocessable(`Issue prefix ${requestedPrefix} is reserved for an app route`);
     }
     const holder = await tx
       .select({ id: companies.id })
@@ -369,6 +374,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         }
 
         const explicitPrefix = await resolveExplicitIssuePrefix(tx, id, companyPatch.issuePrefix);
+        if (!explicitPrefix) delete companyPatch.issuePrefix;
         const prefixChange = explicitPrefix ?? await resolveRenamedIssuePrefix(tx, id, companyPatch);
 
         if (companyPatch.status !== undefined && companyPatch.status !== existing.status) {

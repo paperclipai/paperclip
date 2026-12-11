@@ -75,12 +75,12 @@ describe("portability company manifest tolerance", () => {
 
 describe("company issue prefix", () => {
   it("accepts an explicit prefix on update and normalizes it to upper case", () => {
-    const parsed = updateCompanySchema.parse({ issuePrefix: " robo2 " });
+    const parsed = updateCompanySchema.parse({ issuePrefix: " robo " });
 
-    expect(parsed.issuePrefix).toBe("ROBO2");
+    expect(parsed.issuePrefix).toBe("ROBO");
   });
 
-  it.each(["", "2ROBO", "RO-BO", "RO BO", "ABCDEFGHIJK"])("rejects the prefix %j", (issuePrefix) => {
+  it.each(["", "ROBO2", "RO-BO", "RO BO", "ABCDEFGHIJK"])("rejects the prefix %j", (issuePrefix) => {
     expect(updateCompanySchema.safeParse({ issuePrefix }).success).toBe(false);
   });
 
