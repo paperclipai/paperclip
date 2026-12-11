@@ -4089,15 +4089,24 @@ registry.registerPath({
   path: "/api/agents/{id}",
   tags: ["agents"],
   summary: "Update an agent",
+  description:
+    "Update agent configuration or pause, resume, or terminate an agent. Manage instruction files through PUT /api/agents/{id}/instructions-bundle/file.",
   request: {
     params: z.object({ id: z.string() }),
-    body: jsonBody(updateAgentSchema.omit({ permissions: true, spentMonthlyCents: true })),
+    body: jsonBody(
+      updateAgentSchema.omit({
+        permissions: true,
+        spentMonthlyCents: true,
+        instructionsBundle: true,
+      }),
+    ),
   },
   responses: {
     200: r.ok(),
     400: r.badRequest,
     401: r.unauthorized,
     404: r.notFound,
+    409: r.conflict,
   },
 });
 
