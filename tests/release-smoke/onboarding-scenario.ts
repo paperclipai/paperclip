@@ -11,7 +11,7 @@ async function getJson<T>(page: Page, url: string): Promise<T> {
 }
 const ONBOARDING_DRAFT_STORAGE_KEY = "paperclip-onboarding-state";
 
-async function openOnboarding(page: Page, existingCompanyRoute: string | null) {
+export async function openOnboarding(page: Page, existingCompanyRoute: string | null = null) {
   // Clear any interrupted onboarding draft before the first document loads.
   // sessionStorage keeps the reset one-shot across navigation in this page.
   await page.addInitScript(({ draftKey, resetKey }) => {
