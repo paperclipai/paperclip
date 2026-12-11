@@ -67,6 +67,12 @@ describe("product screenshot boundary", () => {
     await expect(captureProductScreenshot(f.page, origin, "shot.png"))
       .rejects.toMatchObject({ outcome: "failed", code: "product_screenshot_timeout", message: "product_screenshot_timeout" });
   });
+  it("caps capture at five seconds when the campaign has more time", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1000);
+    const f = fixture();
+    await captureProductScreenshot(f.page, origin, "shot.png", 11_000);
+    expect(f.screenshot).toHaveBeenCalledWith({ path: "shot.png", timeout: 5000 });
+  });
   it("does not capture after readiness consumes the remaining deadline", async () => {
     const now = vi.spyOn(Date, "now").mockReturnValue(1000), f = fixture({ afterMount: () => { now.mockReturnValue(1050); } });
     await expect(captureProductScreenshot(f.page, origin, "shot.png", 1050)).rejects.toThrow("product_screen_unavailable");

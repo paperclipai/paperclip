@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
 import { captureLoadedContinuation, waitForTaskIdentity, waitForTaskChatRendered } from "./continuation-screenshot.js";
 import { captureProductScreenshot } from "./product-journeys/product-screenshot.js";
@@ -18,7 +19,10 @@ test("captures the authenticated task after its layout takes more than two secon
     </style>
   ` }));
   await page.goto(`${origin}/RUN/issues/RUN-1`, { waitUntil: "domcontentloaded" });
-  await captureProductScreenshot(page, origin, testInfo.outputPath("question.png"));
+  const screenshotPath = testInfo.outputPath("question.png");
+  await captureProductScreenshot(page, origin, screenshotPath);
+  const screenshot = await readFile(screenshotPath);
+  expect(screenshot.readUInt32BE(16)).toBe(500);
 });
 
 test("capture waits through app loading and conversation loading", async ({ page }) => {
