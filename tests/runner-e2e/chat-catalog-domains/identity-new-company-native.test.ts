@@ -102,7 +102,7 @@ describe("actual supported route and provider contracts", () => {
     expect(source("ui/src/context/DialogContext.tsx")).toContain('const [onboardingOpen, setOnboardingOpen] = useState(false)');
     expect(source("ui/src/components/new-agent/AgentBasicsDialog.tsx")).toContain('role: existing.length ? "general" : "ceo"');
     expect(source("ui/src/components/new-agent/AgentBasicsDialog.tsx")).toContain('buildNewAgentRuntimeConfig({ heartbeatEnabled: false })');
-    expect(source("ui/src/components/new-agent/NewAgentSetup.tsx")).toContain('setupAgentId: created.id');
+    expect(source("ui/src/components/new-agent/AgentBasicsDialog.tsx")).toContain('setupAgentId: created.id');
     expect(source("ui/src/lib/test-agent-setup.ts")).toContain('input.adapterType,');
   });
 });

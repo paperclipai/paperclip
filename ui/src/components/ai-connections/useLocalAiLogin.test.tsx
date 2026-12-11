@@ -53,7 +53,7 @@ it.each(["anthropic", "openai"] as const)("waits for the %s authorization card b
 
   api.checkLocalLogin.mockResolvedValue({ status: "sign_in_required", authorizationUrl: "https://example.test/authorize", code: "ABCD-12345" });
   window.dispatchEvent(new Event("focus"));
-  await vi.waitFor(() => expect(host.querySelector('a[href="https://example.test/authorize"]')).not.toBeNull());
+  await vi.waitFor(() => expect(Array.from(host.querySelectorAll("button")).find(b => b.textContent?.trim() === "Sign in")).toBeTruthy());
   if (provider === "anthropic") expect(host.querySelector('input[aria-label="Authorization code"]')).not.toBeNull();
   else expect(host.textContent).toContain("ABCD-12345");
   const retry = Array.from(host.querySelectorAll("button")).find(button => button.textContent === "Restart sign-in");
@@ -100,7 +100,7 @@ it("explicit retry can replace an attempt opened in another authentication host"
   api.startLocalLogin.mockRejectedValueOnce(new Error("Another sign-in is still open."));
   flushSync(() => root.render(<Harness />));
   await vi.waitFor(() => expect(host.textContent).toContain("Another sign-in"));
-  flushSync(() => Array.from(host.querySelectorAll('button')).find(b => b.textContent === 'Restart sign-in')!.click());
+  flushSync(() => Array.from(host.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Retry sign in')!.click());
   await vi.waitFor(() => expect(host.textContent).toContain("ABCD-12345"));
   expect(api.startLocalLogin).toHaveBeenLastCalledWith("company", expect.objectContaining({ restart: true }));
 });
@@ -158,7 +158,7 @@ it("hides a failed device prompt and lets the user restart sign-in", async () =>
   expect(host.textContent).not.toContain("OLD-CODE");
   expect(host.querySelector('a[href="https://auth.openai.com/codex/device"]')).toBeNull();
   api.checkLocalLogin.mockResolvedValue({ status: "sign_in_required", authorizationUrl: "https://auth.openai.com/codex/device", code: "NEW-CODE" });
-  flushSync(() => Array.from(host.querySelectorAll("button")).find(b => b.textContent === "Restart sign-in")!.click());
+  flushSync(() => Array.from(host.querySelectorAll("button")).find(b => b.textContent?.trim() === "Retry sign in")!.click());
   await vi.waitFor(() => expect(host.textContent).toContain("NEW-CODE"));
   expect(host.querySelector('[role="alert"]')).toBeNull();
 });

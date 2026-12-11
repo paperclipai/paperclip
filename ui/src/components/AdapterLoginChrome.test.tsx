@@ -9,7 +9,6 @@ import {
   LocalProviderLoginInstructions,
   OnboardingLoginCard,
   OnboardingCardField,
-  OnboardingSignInMark,
   ProviderSubscriptionCard,
   OnboardingLoginCodeRow,
   onboardingCardInputClass,
@@ -84,12 +83,10 @@ describe("the connect step's cards", () => {
     const reopen = vi.fn();
     const retry = vi.fn();
     const card = (failure?: "expired") => (
-      <OnboardingSignInMark.Provider value={<span />}>
-        <ProviderSubscriptionCard providerName={providerName} mode={mode} failure={failure}
-          authorizationUrl="https://example.test/login" onOpenAuthorization={open} onReopenAuthorization={reopen} onRetry={retry}>
-          {failure ? null : <input aria-label="Code" />}
-        </ProviderSubscriptionCard>
-      </OnboardingSignInMark.Provider>
+      <ProviderSubscriptionCard providerName={providerName} mode={mode} failure={failure}
+        authorizationUrl="https://example.test/login" onOpenAuthorization={open} onReopenAuthorization={reopen} onRetry={retry}>
+        {failure ? null : <input aria-label="Code" />}
+      </ProviderSubscriptionCard>
     );
     render(card());
     flushSync(() => container.querySelector("button")!.click());
@@ -128,13 +125,11 @@ describe("the connect step's cards", () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     try {
       render(
-        <OnboardingSignInMark.Provider value={<span />}>
-          <LocalProviderLoginInstructions
-            adapterType="codex_local"
-            onAuthorizationOpened={onAuthorizationOpened}
-            login={{ authorizationUrl, code: "WXYZ-1234", preparing: false, error: null, retry: vi.fn() }}
-          />
-        </OnboardingSignInMark.Provider>,
+        <LocalProviderLoginInstructions
+          adapterType="codex_local"
+          onAuthorizationOpened={onAuthorizationOpened}
+          login={{ authorizationUrl, code: "WXYZ-1234", preparing: false, error: null, retry: vi.fn() }}
+        />,
       );
       flushSync(() => container.querySelector("button")!.click());
       expect(open).toHaveBeenCalledWith(authorizationUrl, "_blank", "noopener,noreferrer");
@@ -157,17 +152,15 @@ describe("the connect step's cards", () => {
     const refresh = vi.fn();
     try {
       render(
-        <OnboardingSignInMark.Provider value={<span />}>
-          <ProviderSubscriptionCard
-            providerName="OpenAI"
-            mode="displayed_code"
-            authorizationUrl="https://example.test/login"
-            onOpenAuthorization={() => {}}
-            onRefresh={refresh}
-          >
-            {null}
-          </ProviderSubscriptionCard>
-        </OnboardingSignInMark.Provider>,
+        <ProviderSubscriptionCard
+          providerName="OpenAI"
+          mode="displayed_code"
+          authorizationUrl="https://example.test/login"
+          onOpenAuthorization={() => {}}
+          onRefresh={refresh}
+        >
+          {null}
+        </ProviderSubscriptionCard>,
       );
       flushSync(() => container.querySelector("button")!.click());
       expect(container.textContent).not.toContain("Get a new link");
@@ -403,12 +396,21 @@ describe("session replay", () => {
     expect(isBlockedFromReplay("MNPL-48WQD", document.body)).toBe(true);
   });
 
-  it("shows Grok's Cursor-hosted sign-in as a browser link with no terminal command", async () => {
+  it("shows Grok's Cursor-hosted sign-in as a browser sign-in card with no terminal command", async () => {
     const url = "https://cursor.com/api/auth/login?redirect_uri=%2FloginDeepControl";
-    const container = await render(<LocalProviderLoginInstructions adapterType="grok_local" login={{ ...login, authorizationUrl: url }} />);
-    expect(container.querySelector(`a[href="${url}"]`)?.textContent).toBe("Sign in to Grok");
-    expect(container.textContent).toContain("Finish signing in in the browser window, then return here.");
-    expect(container.textContent).not.toMatch(/terminal|grok login/);
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    try {
+      const container = await render(<LocalProviderLoginInstructions adapterType="grok_local" login={{ ...login, authorizationUrl: url }} />);
+      const signInButton = Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.trim() === "Sign in");
+      expect(signInButton).toBeDefined();
+      await act(() => signInButton!.click());
+      expect(open).toHaveBeenCalledWith(url, "_blank", "noopener,noreferrer");
+      expect(container.querySelector(`a[href="${url}"]`)?.textContent).toBe("Open sign-in link again");
+      expect(container.textContent).toContain("Finish signing in in the browser window, then return here.");
+      expect(container.textContent).not.toMatch(/terminal|grok login/);
+    } finally {
+      open.mockRestore();
+    }
   });
 
   it("blocks Grok's displayed device code", async () => {
@@ -434,12 +436,21 @@ describe("session replay", () => {
         }}
       />,
     );
-    const link = container.querySelector('a[href="https://accounts.google.com/o/oauth2/v2/auth?state=test-state"]') as HTMLAnchorElement | null;
-    expect(link).not.toBeNull();
-    expect(link!.getAttribute("target")).toBe("_blank");
-    expect(link!.getAttribute("rel")).toBe("noreferrer noopener");
-    expect(container.textContent).toContain("Sign in to Antigravity");
-    expect(container.textContent).toContain("authorization code or full callback URL");
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    try {
+      const signInButton = Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.trim() === "Sign in");
+      expect(signInButton).toBeDefined();
+      await act(() => signInButton!.click());
+      expect(open).toHaveBeenCalledWith("https://accounts.google.com/o/oauth2/v2/auth?state=test-state", "_blank", "noopener,noreferrer");
+      const link = container.querySelector('a[href="https://accounts.google.com/o/oauth2/v2/auth?state=test-state"]') as HTMLAnchorElement | null;
+      expect(link).not.toBeNull();
+      expect(link!.getAttribute("target")).toBe("_blank");
+      expect(link!.getAttribute("rel")).toContain("noreferrer");
+      expect(container.textContent).toContain("Sign into your Antigravity account");
+      expect(container.textContent).toContain("authorization code or callback URL");
+    } finally {
+      open.mockRestore();
+    }
 
     const input = container.querySelector('input[aria-label="Antigravity authorization code or callback URL"]') as HTMLInputElement | null;
     expect(input).not.toBeNull();
@@ -483,8 +494,8 @@ describe("session replay", () => {
         }}
       />,
     );
-    expect(container.textContent).toContain("then paste the authorization code below");
-    expect(container.textContent).toContain("copy the authorization code shown on the page");
+    expect(container.textContent).toContain("Sign into your Antigravity account");
+    expect(container.textContent).toContain("paste the authorization code");
     const input = container.querySelector('input[aria-label="Antigravity authorization code"]') as HTMLInputElement | null;
     expect(input).not.toBeNull();
     await act(async () => {
@@ -559,13 +570,13 @@ describe("session replay", () => {
     const standalone = await render(
       <LocalProviderLoginInstructions adapterType="antigravity_runtime" hostedRedirect login={failedLogin} />,
     );
-    expect(standalone.textContent).toContain("Restart sign-in");
+    expect(standalone.textContent).toContain("Retry sign in");
 
     const footerOwned = await render(
       <LocalProviderLoginInstructions adapterType="antigravity_runtime" hostedRedirect primaryHandlesRetry login={failedLogin} />,
     );
     expect(footerOwned.textContent).toContain("Google sign-in did not complete.");
-    expect(Array.from(footerOwned.querySelectorAll("button")).find(b => b.textContent === "Restart sign-in")).toBeUndefined();
+    expect(Array.from(footerOwned.querySelectorAll("button")).find(b => b.textContent?.trim() === "Retry sign in")).toBeUndefined();
   });
 
   it("maps local/hosted sign-in state to the expected primary footer CTA", () => {

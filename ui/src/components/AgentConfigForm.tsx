@@ -3331,6 +3331,7 @@ function DisplayedCodeLoginPanel({
       : undefined;
     return (
       <ProviderSubscriptionCard
+        adapterType={adapterType}
         loading={retryLogin.isPending || (!prompt && !failure)}
         failure={failure}
         failureMessage={requiresAgent ? startError ?? undefined : undefined}
@@ -4184,6 +4185,7 @@ function SubmittedBrowserCodeLoginPanel({
         : undefined;
     return (
       <ProviderSubscriptionCard
+        adapterType={adapterType}
         loading={retryLogin.isPending || (!authorizationUrl && !failure)}
         failure={failure}
         failureMessage={onboardingFailureMessage}
