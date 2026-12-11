@@ -45,6 +45,20 @@ describe("routable blocked notifications", () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  it("does not wake the agent who just reported the blocker", async () => {
+    const wakeup = vi.fn(async () => undefined);
+    const markNotified = vi.fn(async () => undefined);
+
+    await expect(deliverAgentUnblockNotification({
+      issue: blockedIssue(),
+      actorAgentId: agentId,
+      wakeup,
+      markNotified,
+    })).resolves.toBe(false);
+    expect(wakeup).not.toHaveBeenCalled();
+    expect(markNotified).not.toHaveBeenCalled();
+  });
+
   it("leaves pre-existing blocked issues untouched", async () => {
     const wakeup = vi.fn(async () => undefined);
     const markNotified = vi.fn(async () => undefined);

@@ -61,6 +61,18 @@ node ./paperclip-task.mjs update-status --issue PAP-123 --status in_review --com
 
 `create-task` defaults to assigning the task to the authenticated Hermes agent so the work is immediately actionable. Use `--unassigned` to create backlog work instead. Use `--assignee-agent-id <uuid>` only when the Paperclip API key has permission to assign work to that agent.
 
+If the agent needs to take an action before work can resume, mark the task blocked
+and describe that action:
+
+```sh
+node ./paperclip-task.mjs update-status --issue PAP-123 --status blocked \
+  --unblock-action "Retry after the package mirror is back online."
+```
+
+The helper names the authenticated agent as the unblock owner. If the task
+already has an unresolved blocker, a pending interaction, or a pending approval,
+you can mark it blocked without a new action.
+
 For multiline bodies, prefer files or stdin:
 
 ```sh

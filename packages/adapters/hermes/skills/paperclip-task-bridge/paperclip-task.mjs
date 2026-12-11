@@ -14,6 +14,7 @@ Usage:
   paperclip-task.mjs create-task --title <title> [--description <text>|--description-file <path|->] [options]
   paperclip-task.mjs comment --issue <id|identifier> (--body <text>|--body-file <path|->) [--resume|--reopen]
   paperclip-task.mjs update-status --issue <id|identifier> --status <status> [--comment <text>|--comment-file <path|->]
+                                 [--unblock-action <text>]
 
 Environment:
   PAPERCLIP_API_URL    Paperclip base URL, with or without /api.
@@ -301,10 +302,18 @@ async function comment(config, args) {
 async function updateStatus(config, args) {
   const issueRef = requireStringFlag(args, "issue");
   const status = validateEnum(requireStringFlag(args, "status"), STATUSES, "status");
+  let unblockDescriptor;
+  if (Object.hasOwn(args, "unblock-action")) {
+    if (status !== "blocked") throw new UsageError("--unblock-action requires --status blocked");
+    const action = requireStringFlag(args, "unblock-action");
+    const agent = await apiFetch(config, "/agents/me");
+    unblockDescriptor = { owner: { agentId: agent.id }, action };
+  }
   const commentText = await readBody(args, "comment", "comment-file");
   const body = {
     status,
     ...(commentText && commentText.trim().length > 0 ? { comment: commentText } : {}),
+    ...(unblockDescriptor !== undefined ? { unblockDescriptor } : {}),
     ...(boolFlag(args, "resume") ? { resume: true } : {}),
     ...(boolFlag(args, "reopen") ? { reopen: true } : {}),
   };
