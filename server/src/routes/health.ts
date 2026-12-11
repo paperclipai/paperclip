@@ -1,3 +1,4 @@
+import { markCloudBootstrapReady, measureCloudBootstrapPhase, observeCloudBootstrapHealth } from "../services/cloud-bootstrap-diagnostics.js";
 import { supportsHostedGoogleAiLogin, supportsLocalAiLogin } from "../services/local-ai-login-policy.js";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { Router } from "express";
@@ -237,7 +238,7 @@ export function healthRoutes(
     });
   });
 
-  router.get("/", async (req, res) => {
+  router.get("/", observeCloudBootstrapHealth(async (req, res) => {
     const actorType = "actor" in req ? req.actor?.type : null;
     const exposeFullDetails = shouldExposeFullHealthDetails(
       actorType,
@@ -321,14 +322,14 @@ export function healthRoutes(
     }
 
     try {
-      await db.execute(sql`SELECT 1`);
+      await measureCloudBootstrapPhase("health.database_probe", () => db.execute(sql`SELECT 1`));
     } catch (error) {
       logger.warn({ err: error }, "Health check database probe failed");
       // Carry readiness on the unhealthy response too: the seed phase recorded on
       // disk is exactly what tells an operator whether this is a half-finished
       // restore or a database that died after being verified.
       const workspace = exposeWorkspaceReadiness
-        ? await resolveWorkspaceReadiness({ db, handoffSubject }).catch(() => null)
+        ? await measureCloudBootstrapPhase("health.details", () => resolveWorkspaceReadiness({ db, handoffSubject })).catch(() => null)
         : null;
       res.status(503).json({
         status: "unhealthy",
@@ -381,7 +382,7 @@ export function healthRoutes(
     let devServer: ReturnType<typeof toDevServerHealthStatus> | undefined;
     if (exposeDevServerDetails && persistedDevServerStatus && typeof (db as { select?: unknown }).select === "function") {
       const instanceSettings = instanceSettingsService(db);
-      const experimentalSettings = await instanceSettings.getExperimental();
+      const experimentalSettings = await measureCloudBootstrapPhase("health.details", () => instanceSettings.getExperimental());
       const activeRunCount = await db
         .select({ count: count() })
         .from(heartbeatRuns)
@@ -395,23 +396,24 @@ export function healthRoutes(
     }
 
     const workspaceReadiness = exposeWorkspaceReadiness
-      ? await resolveWorkspaceReadiness({ db, handoffSubject }).catch((error) => {
+      ? await measureCloudBootstrapPhase("health.details", () => resolveWorkspaceReadiness({ db, handoffSubject })).catch((error) => {
           logger.warn({ err: error }, "workspace readiness probe failed");
           return null;
         })
       : null;
 
     const databaseBackup = opts.databaseBackupHealth
-      ? await inspectDatabaseBackupHealth(opts.databaseBackupHealth)
+      ? await measureCloudBootstrapPhase("health.details", () => inspectDatabaseBackupHealth(opts.databaseBackupHealth!))
       : undefined;
     const warnings = databaseBackup?.warnings.length ? databaseBackup.warnings : undefined;
     const nativeRecovery = exposeFullDetails
-      ? await nativeRestartRecoverySummary(db).catch((error) => {
+      ? await measureCloudBootstrapPhase("health.details", () => nativeRestartRecoverySummary(db)).catch((error) => {
           logger.warn({ err: error }, "native recovery health summary failed");
           return {};
         })
       : undefined;
 
+    markCloudBootstrapReady(healthStatus === "ok" && bootstrapStatus === "ready");
     if (!exposeFullDetails) {
       const redactedDatabaseBackup = databaseBackup ? redactedDatabaseBackupHealth(databaseBackup) : undefined;
       const redactedWarnings = redactedDatabaseBackup?.warnings.length ? redactedDatabaseBackup.warnings : undefined;
@@ -463,7 +465,7 @@ export function healthRoutes(
       ...(cloud ? { cloud } : {}),
       ...(hiddenSettings.length ? { hiddenSettings } : {}),
     });
-  });
+  }));
 
   return router;
 }

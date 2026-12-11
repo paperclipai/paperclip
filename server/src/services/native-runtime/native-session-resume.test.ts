@@ -2161,9 +2161,25 @@ describe("rebindNativeSessionCheckpoint", () => {
   it.each([
     ["codex", "sha256:07b116cd7f04b0c9a53b87818a910be32682d5df6181c2019cb1ba8e0077be99"],
     ["opencode", "sha256:310dd0367d7157669e9fbf4c41698372a9977ef94183330317167fe07a8987cb"],
-  ] as const)("keeps a remote %s checkpoint that already relayed its assigned gateway", (providerKind, retainedFingerprint) => {
-    expect(nativeToolContractFingerprintForTarget("remote", providerKind)).toBe(retainedFingerprint);
+  ] as const)("refreshes a remote %s checkpoint saved before full-context paging", (providerKind, retainedFingerprint) => {
+    expect(nativeToolContractFingerprintForTarget("remote", providerKind)).not.toBe(retainedFingerprint);
     expect(nativeToolContractFingerprintForTarget("local", providerKind)).not.toBe(retainedFingerprint);
+    const prior = previousRun({ nativeToolContractFingerprint: retainedFingerprint });
+    const saved = structuredClone(prior);
+    const calls: boolean[] = [];
+    const result = buildNativeExecutionWithCheckpoint({ previousRun: prior, normalizedSessionId,
+      executionTargetKind: "remote", toolRefreshOnResume: false,
+      buildExecution: options => {
+        calls.push(options.resumedSession);
+        const current = execution(currentRunId);
+        return { ...current, session: { ...current.session, normalizedSessionId: options.normalizedSessionId },
+          task: { ...current.task, prompt: options.resumedSession ? "Retained context" : "Fresh context with paged tools" } };
+      },
+    });
+    expect(calls).toEqual([true, false]);
+    expect(result.checkpoint).toBeNull();
+    expect(result.execution.task.prompt).toBe("Fresh context with paged tools");
+    expect(prior).toEqual(saved);
   });
 
   it("binds the provider tool catalog to the local or remote execution target", () => {

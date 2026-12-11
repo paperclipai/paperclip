@@ -12,6 +12,7 @@ import {
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import { projectSafeChatPublicationText } from "./chat-publication-projection.js";
 import { githubReviewCheckService } from "./chat-github-checks.js";
+import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
 import { githubReviewSummary } from "./chat-channels/github/review-heading.js";
 import { githubPublicationRetry, GITHUB_INLINE_RETRY_WINDOW_MS, GITHUB_INLINE_MAX_ATTEMPTS } from "./chat-channels/github/retry.js";
 import { createHash } from "node:crypto";
@@ -1207,12 +1208,14 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
           };
           const operation = action.payload.operation;
           let receipt: Record<string, unknown>;
+          let emitProcessedActionMessage = false;
           if (operation === "comment" || operation === "update_comment") {
             receipt = await writeGitHubResponseComment(db, source, api, lease, {
               body: String(action.payload.body), final: operation === "comment", versionAt: action.createdAt,
             }, async () => assertPublicationAuthority(await scope(session, true), action));
             if (operation === "comment") await githubResponseCommentService(db, fetchImpl).finishRun({ companyId: session.companyId, issueId: source.issue.id, runId: source.run.id, endpointId: source.endpoint.id }, source,
               receipt as { id: string; url: string }, api, lease, async () => assertPublicationAuthority(await scope(session, true), action));
+            emitProcessedActionMessage = true;
           } else if (operation === "formal_review") {
             const parsed = formalSchema.parse({
               body: action.payload.body,
@@ -1240,6 +1243,7 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
                 },
               ));
             receipt = { id: String(posted.id), url: posted.html_url };
+            emitProcessedActionMessage = !prior;
           } else if (operation === "assessment") {
             const [review] = await db
               .select()
@@ -1312,11 +1316,26 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
               const published = await writeGitHubResponseComment(db, source, api, lease, {
                 body: `${summary}\n\n${summaryMarker}`, final: true, versionAt: action.createdAt,
               }, async () => { await currentHead(review.headSha); });
+              const isNewSummary = !review.publicationReceipts.summary;
               summaryReceipt = { id: Number(published.id), html_url: published.url };
               receipts.summary = { id: published.id, url: published.url, digest: hash(summary) };
               await lease.commit(async tx => {
                 await tx.update(chatGitHubReviews).set({ summaryId: published.id, summaryUrl: published.url,
                   publicationReceipts: receipts, updatedAt: new Date() }).where(eq(chatGitHubReviews.id, review.id));
+                if (isNewSummary) {
+                  emitChatChannelMessageAfterCommit({
+                    endpoint: source.endpoint,
+                    direction: "outbound",
+                    messageKind: "reply",
+                    conversationId: source.conversation.id,
+                    issueId: source.issue.id,
+                    actorKind: "agent",
+                    actorUserId: source.endpoint.sponsorUserId,
+                    isDm: false,
+                    isTest: source.endpoint.status === "verifying",
+                    isEdit: false,
+                  });
+                }
               });
               await githubResponseCommentService(db, fetchImpl).finishRun({ companyId: session.companyId, issueId: source.issue.id, runId: source.run.id, endpointId: source.endpoint.id }, source, published, api, lease,
                 async () => { await currentHead(review.headSha); });
@@ -1398,11 +1417,26 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
                     })
                     .onConflictDoNothing();
                 });
+                const isNewInlineComment = !prior && !review.publicationReceipts[key];
                 receipts[key] = { id: String(posted.id), url: posted.html_url, digest: hash(finding) };
                 firstInlineReceipt ??= { id: String(posted.id), url: posted.html_url };
                 await lease.commit(async tx => {
                   await tx.update(chatGitHubReviews).set({ publicationReceipts: receipts, updatedAt: new Date() })
                     .where(eq(chatGitHubReviews.id, review.id));
+                  if (isNewInlineComment) {
+                    emitChatChannelMessageAfterCommit({
+                      endpoint: source.endpoint,
+                      direction: "outbound",
+                      messageKind: "reply",
+                      conversationId: source.conversation.id,
+                      issueId: source.issue.id,
+                      actorKind: "agent",
+                      actorUserId: source.endpoint.sponsorUserId,
+                      isDm: false,
+                      isTest: source.endpoint.status === "verifying",
+                      isEdit: false,
+                    });
+                  }
                 });
               }
             if (!source.policy.publishSummary && firstInlineReceipt) {
@@ -1480,6 +1514,20 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
                 updatedAt: new Date(),
               })
               .where(eq(chatActions.id, action.id));
+            if (emitProcessedActionMessage) {
+              emitChatChannelMessageAfterCommit({
+                endpoint: source.endpoint,
+                direction: "outbound",
+                messageKind: operation === "update_comment" ? "progress" : "reply",
+                conversationId: source.conversation.id,
+                issueId: source.issue.id,
+                actorKind: "agent",
+                actorUserId: source.endpoint.sponsorUserId,
+                isDm: false,
+                isTest: source.endpoint.status === "verifying",
+                isEdit: operation === "update_comment",
+              });
+            }
             // A confirmed tool reply completes the acknowledgement even while
             // the model continues its turn. Commit cleanup in the same outbox
             // transaction; a restart or failed removal is retried independently.

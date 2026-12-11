@@ -254,7 +254,12 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
               },
               startupFailureCode: "runner_direct_wss_failed" as const,
               checkpoint: input.checkpoint,
-              ready: input.processIdentityReady ? async () => { await input.processIdentityReady; } : undefined,
+              ready: input.processStarted || input.processIdentityReady
+                ? async () => {
+                    if (input.processStarted) await input.processStarted;
+                    if (input.processIdentityReady) await input.processIdentityReady;
+                  }
+                : undefined,
               release: () => inbound.release(),
             };
           }

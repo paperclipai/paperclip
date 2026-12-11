@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { expect, type Page } from "@playwright/test";
 
 const AGENT_ROLE = "general";
@@ -10,13 +11,15 @@ async function getJson<T>(page: Page, url: string): Promise<T> {
 }
 const ONBOARDING_DRAFT_STORAGE_KEY = "paperclip-onboarding-state";
 
-async function openOnboarding(page: Page) {
-  await page.evaluate((key) => {
-    window.localStorage.removeItem(key);
-  }, ONBOARDING_DRAFT_STORAGE_KEY);
+export async function openOnboarding(page: Page) {
+  await page.addInitScript(({ draftKey, resetKey }) => {
+    if (window.sessionStorage.getItem(resetKey)) return;
+    window.localStorage.removeItem(draftKey);
+    window.sessionStorage.setItem(resetKey, "done");
+  }, { draftKey: ONBOARDING_DRAFT_STORAGE_KEY, resetKey: `paperclip-release-smoke-onboarding-reset:${randomUUID()}` });
   await page.goto("/onboarding");
 
-  const orgNameField = page.getByRole("textbox");
+  const orgNameField = page.locator("#onboarding-company-name");
   await expect(orgNameField).toBeVisible({ timeout: 20_000 });
   return orgNameField;
 }

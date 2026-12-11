@@ -631,7 +631,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     async (req, res) => {
       if (!(await assertEndpointManagementAccess(req, res))) return;
       const userId = actorUserId(req);
-      if (!userId) throw badRequest("A board user is required");
+      if (!userId) throw badRequest("A user is required");
       await service.resolvePublication(
         endpointId(req),
         req.params.publicationId as string,
@@ -649,7 +649,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     async (req, res) => {
       if (!(await assertEndpointManagementAccess(req, res))) return;
       const userId = actorUserId(req);
-      if (!userId) throw badRequest("A board user is required");
+      if (!userId) throw badRequest("A user is required");
       await service.resolveAction(
         endpointId(req),
         req.params.actionId as string,
@@ -678,7 +678,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
         return;
       }
       const userId = actorUserId(req);
-      if (!userId) throw badRequest("A board user is required");
+      if (!userId) throw badRequest("A user is required");
       res
         .status(201)
         .json(

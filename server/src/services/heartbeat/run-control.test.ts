@@ -1293,12 +1293,12 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
       const deps = callbacks(db);
       const cancelled = await createHeartbeatRunControl(db, deps).cancelRunInternal(
         run.id,
-        "Cancelled by a board operator",
+        "Cancelled by a user",
         { resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" } },
       );
       expect(cancelled).toMatchObject({ id: run.id, status: "cancelled" });
       expect(prepController.signal.aborted).toBe(true);
-      expect((prepController.signal.reason as Error).message).toBe("Cancelled by a board operator");
+      expect((prepController.signal.reason as Error).message).toBe("Cancelled by a user");
     } finally {
       unregister();
     }

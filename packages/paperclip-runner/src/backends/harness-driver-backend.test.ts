@@ -419,6 +419,29 @@ describe("HarnessDriverBackend", () => {
     }, { signal: new AbortController().signal })).resolves.toEqual({
       recovered: false, reason: "Error: PRP command run.attach failed", failureClass: PROVIDER_STATE_INCOMPATIBLE,
     });
+
+    const mismatchError = Object.assign(
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+      {
+        data: { schema: "paperclip/environment-task-error-code/v1", errorCode: "runner_revision_mismatch" },
+        pluginTaskError: { operation: "prepare", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    const mismatchBackend = new HarnessDriverBackend({
+      ...driver,
+      recoverSession: async () => {
+        const result = { recovered: false, reason: String(mismatchError) };
+        Object.defineProperty(result, "cause", { value: mismatchError, enumerable: false });
+        return result;
+      },
+    });
+    const forwarded = await mismatchBackend.recoverSession({
+      backendKind: "runner", driverKind: "fake", sessionId: "driver-1", providerSessionId: "provider-1",
+      providerIdentity,
+      identity: { runId: "run-2", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" },
+    }, { signal: new AbortController().signal });
+    expect(forwarded).toEqual({ recovered: false, reason: String(mismatchError) });
+    expect(forwarded.cause).toBe(mismatchError);
   });
 
   it("builds a native snapshot from the driver's boundary snapshot only when asked for that sequence", async () => {

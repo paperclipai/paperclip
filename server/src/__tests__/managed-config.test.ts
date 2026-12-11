@@ -79,6 +79,28 @@ describe("plugins.enabledCompanies", () => {
   });
 });
 
+describe("plugins.uninstall", () => {
+  const plugins = (uninstall: unknown) => ({ plugins: { autoInstall: ["agent-computer"], uninstall } });
+
+  it("is absent from documents that do not declare it", () => {
+    expect(parseManagedConfigEnv(envWith(validDoc()))?.plugins.uninstall).toBeUndefined();
+  });
+
+  it("accepts plugin keys that are not auto-installed", () => {
+    expect(parseManagedConfigEnv(envWith(validDoc(plugins(["daytona", "e2b"]))))?.plugins.uninstall).toEqual(["daytona", "e2b"]);
+  });
+
+  it.each([
+    ["a non-array section", { daytona: true }, /must be an array of plugin keys/],
+    ["an empty key", [""], /non-empty strings/],
+    ["a padded key", [" daytona"], /non-empty strings/],
+    ["a duplicate key", ["daytona", "daytona"], /duplicate entry/],
+    ["an auto-installed key", ["agent-computer"], /also in "plugins.autoInstall"/],
+  ])("refuses to start with %s", (_label, uninstall, message) => {
+    expect(() => parseManagedConfigEnv(envWith(validDoc(plugins(uninstall))))).toThrow(message);
+  });
+});
+
 describe("managedFeatureKeySet", () => {
   it("contains exactly the boolean flags of the experimental schema", () => {
     const keys = managedFeatureKeySet();
