@@ -117,9 +117,9 @@ proxy gets full board access. Neither is safe once other people can reach the
 URL, so use `authenticated` mode with `private` exposure, which requires
 sign-in.
 
-The dev runner chooses the mode from its own flags. Without one, it removes
-`PAPERCLIP_DEPLOYMENT_MODE` and `PAPERCLIP_DEPLOYMENT_EXPOSURE` from the
-server's environment, so pass a flag instead:
+The dev runner chooses the mode from its own flags and the instance config. It
+ignores `PAPERCLIP_DEPLOYMENT_MODE` and `PAPERCLIP_DEPLOYMENT_EXPOSURE` and warns
+when they are set, so pass a flag instead:
 
 ```sh
 pnpm dev --bind custom --bind-host 127.0.0.1
@@ -131,10 +131,9 @@ interfaces; `--authenticated-private` is a legacy alias for it.
 
 You can instead set `"deploymentMode": "authenticated"` and
 `"exposure": "private"` under `server` in the instance config (the file on the
-`Config` line of the startup banner). Plain `pnpm dev` then uses them, although
-the runner still prints `dev mode: local_trusted (default)`. The `Deploy` line of
-the server's startup banner shows the mode in effect. When you start the server
-without the dev runner, `PAPERCLIP_DEPLOYMENT_MODE=authenticated` and
+`Config` line of the startup banner). Plain `pnpm dev` then uses them and
+prints `dev mode: authenticated/private (from <config path>)`. When you start
+the server without the dev runner, `PAPERCLIP_DEPLOYMENT_MODE=authenticated` and
 `PAPERCLIP_DEPLOYMENT_EXPOSURE=private` also work.
 
 ### 3. Claim the board
