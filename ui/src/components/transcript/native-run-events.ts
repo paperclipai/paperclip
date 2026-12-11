@@ -50,6 +50,14 @@ function normalizedItemText(payload: Record<string, unknown>): string | null {
   return text(payload.text) ?? text(item.text);
 }
 
+function isTruncatedAssistantSnapshot(
+  payload: Record<string, unknown>,
+  completedText: string | null,
+): boolean {
+  return payload.truncated === true
+    || (completedText !== null && completedText.endsWith("…[truncated]"));
+}
+
 function providerMessageId(payload: Record<string, unknown>): string | null {
   return text(payload.providerItemId) ?? text(record(payload.update)?.providerItemId);
 }
@@ -767,6 +775,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     }
   >();
   const completedAgentMessageIds = new Set<string>();
+  const truncatedFinalAgentMessageIds = new Set<string>();
   const assistantDeltaItemIds = new Set<string>();
   const completedReasoningIds = new Set<string>();
   const completionItemIdentityById = new Map<string, ItemIdentity>();
@@ -849,13 +858,14 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     }
     if (event.eventType !== "item.completed") continue;
     const completedText = normalizedItemText(payload);
-    if (
-      isAssistantItemKind(kind)
-      && itemId
-      && completedText
-      && !(payload.truncated === true || completedText.endsWith("…[truncated]"))
-    ) {
-      completedAgentMessageIds.add(itemId);
+    if (isAssistantItemKind(kind) && itemId) {
+      if (isTruncatedAssistantSnapshot(payload, completedText)) {
+        if (identity.assistantChannel === "final") {
+          truncatedFinalAgentMessageIds.add(itemId);
+        }
+      } else if (completedText) {
+        completedAgentMessageIds.add(itemId);
+      }
     }
     if (kind === "reasoning" && itemId && completedText) {
       completedReasoningIds.add(itemId);
@@ -943,7 +953,9 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       // Once the loss-resistant completion is present, prefer its full text.
       // Before that point the deltas still provide the live streaming view.
       if (completedAgentMessageIds.has(itemId)) continue;
-      const channel = itemIdentity.assistantChannel;
+      const channel = truncatedFinalAgentMessageIds.has(itemId)
+        ? "final"
+        : itemIdentity.assistantChannel;
       const messageId = providerMessageId(payload);
       const startsNewMessage =
         lastAssistantDeltaIndex === entries.length - 1
@@ -968,7 +980,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (event.eventType === "item.completed" && isAssistantItemKind(itemKind)) {
       // A `<proposed_plan>` block is shown by its plan proposal card instead.
       const raw = normalizedItemText(payload) ?? "";
-      const isTruncatedSnapshot = payload.truncated === true || raw.endsWith("…[truncated]");
+      const isTruncatedSnapshot = isTruncatedAssistantSnapshot(payload, raw);
       if (
         isTruncatedSnapshot
         && itemId

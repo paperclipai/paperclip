@@ -1662,6 +1662,51 @@ describe("truncated progress completion snapshots", () => {
     expect(assistantEntries[0]?.text).toBe(fullText);
   });
 
+  it("retains the final channel when a final completion over 32,000 chars is truncated and saved deltas survive", () => {
+    const part1 = "F".repeat(20_000);
+    const part2 = "G".repeat(15_000);
+    const fullAnswer = `${part1}${part2}`;
+    const truncatedFinal = `${part1}${"G".repeat(11_988)}…[truncated]`;
+    const transcript = nativeRunEventsToTranscript([
+      itemEvent(1, "item.delta", "acpx-seg-1", {
+        kind: "agentMessage",
+        channel: "unknown",
+        update: { channel: "progress" },
+        text: part1,
+      }),
+      itemEvent(2, "item.delta", "acpx-seg-1", {
+        kind: "agentMessage",
+        channel: "unknown",
+        update: { channel: "progress" },
+        text: part2,
+      }),
+      itemEvent(3, "item.completed", "acpx-seg-1", {
+        kind: "agentMessage",
+        channel: "final",
+        text: truncatedFinal,
+      }),
+      event(4, "run.result.accepted", {
+        result: runResult("Short run summary."),
+      }),
+    ]);
+
+    const assistantEntries = transcript.filter(
+      (entry): entry is Extract<typeof entry, { kind: "assistant" }> =>
+        entry.kind === "assistant" && entry.itemId === "acpx-seg-1",
+    );
+    expect(assistantEntries.length).toBeGreaterThan(0);
+    expect(assistantEntries.every((entry) => entry.channel === "final")).toBe(true);
+    expect(assistantEntries.map((entry) => entry.text).join("")).toBe(fullAnswer);
+
+    const items = transcriptToTaskChatItems(transcript, { runId: RUN_ID, running: false });
+    const finalResponse = paperclipRunnerFinalResponse(items, {
+      runId: RUN_ID,
+      fallbackSummary: "Short run summary.",
+    });
+    expect(finalResponse?.channel).toBe("final");
+    expect(finalResponse?.text).toBe(fullAnswer);
+  });
+
   it("still renders a standalone truncated completion when no saved deltas exist", () => {
     const truncatedOnly = `${"Z".repeat(4_096)}…[truncated]`;
     const transcript = nativeRunEventsToTranscript([
