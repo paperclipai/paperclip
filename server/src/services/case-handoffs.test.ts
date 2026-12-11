@@ -947,14 +947,14 @@ describe("durable same-task case handoffs", () => {
     else if (reason === "board_key_expired") await db.update(boardApiKeys).set({ expiresAt: new Date(0) }).where(eq(boardApiKeys.id, credentialId));
     else if (reason === "session_deleted") await db.delete(authSessions).where(eq(authSessions.id, credentialId));
     else await db.update(authSessions).set({ expiresAt: new Date(0) }).where(eq(authSessions.id, credentialId));
-    await f.release(); await f.sweep(); await f.assertHeld(/board (key|session) was revoked or expired/i);
+    await f.release(); await f.sweep(); await f.assertHeld(/user (key|session) was revoked or expired/i);
   });
 
   it("cannot restore recorded local board authority in a managed Cloud instance", async () => {
     const f = await delayedTransfer(async () => board);
     await f.release();
     vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-cloud-instance");
-    try { await f.sweep(); await f.assertHeld(/local board authority is unavailable/i); }
+    try { await f.sweep(); await f.assertHeld(/local user authority is unavailable/i); }
     finally { vi.unstubAllEnvs(); }
   });
 

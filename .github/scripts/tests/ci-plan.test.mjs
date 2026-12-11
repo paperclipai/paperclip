@@ -4,9 +4,10 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { compactHostedEntries, comparisonPaths, HOSTED_SHARD_COUNTS, planSummary, planTasks } from "../ci-plan.mjs";
-import { mergeDiff } from "../ci-diff.mjs";
+import { mergeDiff, queueDiff } from "../ci-diff.mjs";
 import { planLane } from "../../../scripts/ci-typecheck-lane.mjs";
 
 const root = new URL("../../../", import.meta.url);
@@ -259,7 +260,7 @@ test("PR workflow keeps Build fast and passes PR-mode context to typecheck and V
   assert.doesNotMatch(typecheck.split("Restore prebuilt Runner dist")[1].split("Restore incremental typecheck")[0], /restore-keys:/);
 
   const releaseTypecheck = releaseVerify.split("\n  typecheck:\n")[1].split("\n  general_tests:\n")[0];
-  const prIncPrefix = typecheck.match(/key: (typecheck-incremental-v1-.+)-\$\{\{ github\.event\.pull_request\.base\.sha \}\}/)?.[1];
+  const prIncPrefix = typecheck.match(/key: (typecheck-incremental-v1-.+)-\$\{\{ github\.event_name == 'merge_group' && github\.event\.merge_group\.base_sha \|\| github\.event\.pull_request\.base\.sha \}\}/)?.[1];
   const releaseIncPrefix = releaseTypecheck.match(/key: (typecheck-incremental-v1-.+)-\$\{\{ github\.sha \}\}/)?.[1];
   assert.ok(prIncPrefix && releaseIncPrefix, "both pr-trusted.yml and release-verify.yml must define typecheck-incremental-v1 prefix");
   assert.equal(prIncPrefix, releaseIncPrefix, "typecheck-incremental-v1 reader and writer prefixes must match exactly");
@@ -646,4 +647,66 @@ test("complete merge trees handle more than 300 files, base advancement, renames
   assert.throws(() => mergeDiff(head, base, directory), /expected PR head/);
   assert.throws(() => mergeDiff(prHead, prHead, directory), /merge commit/);
   assert.throws(() => mergeDiff("f".repeat(40), prHead, directory));
+});
+
+test("queueDiff and merge_group planning resolve multi-PR squash batches from shallow endpoint fetches", (t) => {
+  const directory = mkdtempSync(path.join(tmpdir(), "ci-queue-diff-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", args, { cwd: directory, encoding: "utf8" }).trim();
+  const write = (file, value) => {
+    mkdirSync(path.dirname(path.join(directory, file)), { recursive: true });
+    writeFileSync(path.join(directory, file), value);
+  };
+  const commit = (msg) => { git("add", "-A"); git("commit", "-qm", msg); return git("rev-parse", "HEAD"); };
+  git("init", "-q", "-b", "master");
+  git("config", "user.name", "CI");
+  git("config", "user.email", "ci@example.invalid");
+  write("ui/src/old.tsx", "old");
+  write("server/src/untouched.ts", "keep");
+  const base = commit("base");
+
+  // Simulate three squashed PRs in one merge_group batch (linear single-parent commits).
+  write("ui/src/pages/Inbox.tsx", "pr1");
+  commit("pr1 (#1)");
+  write("ui/src/components/Header.tsx", "pr2");
+  git("rm", "-q", "ui/src/old.tsx");
+  commit("pr2 (#2)");
+  write("doc/DEVELOPING.md", "pr3 docs");
+  const head = commit("pr3 (#3)");
+
+  // Fetch only the two endpoint trees into a bare repository (--depth=1), matching ci-routing.yml.
+  const bare = path.join(directory, "bare.git");
+  execFileSync("git", ["init", "--bare", bare], { stdio: "ignore" });
+  execFileSync("git", ["-C", bare, "fetch", "--quiet", "--no-tags", "--filter=blob:none", "--depth=1",
+    `file://${directory}`, base, head]);
+
+  const diffResult = queueDiff(base, head, bare);
+  assert.deepEqual(diffResult, {
+    diff: { source: "git-queue-range", base, head },
+    changed: ["doc/DEVELOPING.md", "ui/src/components/Header.tsx", "ui/src/old.tsx", "ui/src/pages/Inbox.tsx"],
+  });
+
+  const output = path.join(directory, "github-output");
+  writeFileSync(output, "");
+  const cli = spawnSync(process.execPath, [fileURLToPath(new URL("../ci-plan.mjs", import.meta.url))], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      EVENT_NAME: "merge_group",
+      EVENT_BASE_SHA: base,
+      EVENT_MERGE_SHA: head,
+      CI_DIFF_REPOSITORY: bare,
+      CI_TASK_CONFIG: fileURLToPath(new URL("turbo.json", root)),
+      CI_TASK_MATRIX: fileURLToPath(new URL(".github/ci-task-matrix.json", root)),
+      GITHUB_OUTPUT: output,
+    },
+  });
+  assert.equal(cli.status, 0, cli.stderr);
+  const emitted = JSON.parse(readFileSync(output, "utf8").trim().slice("plan=".length));
+  assert.deepEqual(emitted.diff, { source: "git-queue-range", base, head });
+  assert.equal(emitted.forceReason, null);
+  assert.equal(emitted.jobs.build.run, true);
+  assert.equal(emitted.jobs.e2e_shards.run, true);
+  assert.equal(emitted.jobs.verify_serialized_server.run, false, "UI+prose merge batch skips server serialized shards");
+  assert.equal(emitted.jobs.canary_dry_run.run, false, "UI+prose merge batch skips canary dry run");
 });

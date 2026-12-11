@@ -6,6 +6,7 @@ import { credentialAccessConnectionNameSql } from "./credential-access-visibilit
 import { acceptedFirstTurnCommentIdsSql } from "./queued-comment-delivery.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -502,32 +503,50 @@ export function activityService(db: Db) {
       const companyPredicate = companyId
         ? eq(activityLog.companyId, companyId)
         : sql`${activityLog.companyId} = (select company_id from issues where id = ${issueId})`;
-      const query = db
+      const orderCols = [desc(activityLog.createdAt), desc(activityLog.id)] as const;
+      const issueBranchBase = db
         .select()
         .from(activityLog)
         .where(
-          or(
-            and(
-              ...(companyId ? [eq(activityLog.companyId, companyId)] : []),
-              eq(activityLog.entityType, "issue"),
-              eq(activityLog.entityId, issueId),
-            ),
-            and(
-              companyPredicate,
-              eq(activityLog.entityType, "project"),
-              eq(activityLog.action, "project.created"),
-              sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
-            ),
-            and(
-              companyPredicate,
-              eq(activityLog.entityType, "company_skill"),
-              eq(activityLog.action, "company.skill_created"),
-              sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
-            ),
+          and(
+            ...(companyId ? [eq(activityLog.companyId, companyId)] : []),
+            eq(activityLog.entityType, "issue"),
+            eq(activityLog.entityId, issueId),
           ),
-        )
-        .orderBy(desc(activityLog.createdAt), desc(activityLog.id));
-      return limit === undefined ? query : query.limit(limit);
+        );
+      const projectBranchBase = db
+        .select()
+        .from(activityLog)
+        .where(
+          and(
+            companyPredicate,
+            eq(activityLog.entityType, "project"),
+            eq(activityLog.action, "project.created"),
+            sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+          ),
+        );
+      const skillBranchBase = db
+        .select()
+        .from(activityLog)
+        .where(
+          and(
+            companyPredicate,
+            eq(activityLog.entityType, "company_skill"),
+            eq(activityLog.action, "company.skill_created"),
+            sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+          ),
+        );
+      const combined = limit === undefined
+        ? unionAll(issueBranchBase, projectBranchBase, skillBranchBase)
+          .orderBy(...orderCols)
+        : unionAll(
+            issueBranchBase.orderBy(...orderCols).limit(limit),
+            projectBranchBase.orderBy(...orderCols).limit(limit),
+            skillBranchBase.orderBy(...orderCols).limit(limit),
+          )
+          .orderBy(...orderCols)
+          .limit(limit);
+      return combined;
     },
 
     runsForIssue: async (
@@ -539,7 +558,10 @@ export function activityService(db: Db) {
       // Read-only callers (the chat bootstrap) skip the background liveness
       // backfill: it writes to runs and outlives the request's own limits.
       // The task page's own `/runs` read still schedules it.
-      options: { skipLivenessBackfill?: boolean } = {},
+      options: {
+        skipLivenessBackfill?: boolean;
+        precomputedExecutionProjections?: Promise<ReadonlyMap<string, Awaited<ReturnType<typeof executionProjectionsForRuns>> extends Map<string, infer V> ? V : never>>;
+      } = {},
     ) => {
       if (selectedRunIds && !selectedRunIds.length) return [];
       if (!options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
@@ -686,10 +708,20 @@ export function activityService(db: Db) {
         }).from(agentWakeupRequests)
           .where(and(eq(agentWakeupRequests.companyId, companyId), inUuidArray(agentWakeupRequests.id, retryWakeIds)))
         : Promise.resolve([]);
+      const executionProjectionsPromise = options.precomputedExecutionProjections
+        ? options.precomputedExecutionProjections.then(async (precomputed) => {
+            const missingRunIds = runIds.filter((id) => !precomputed.has(id));
+            if (missingRunIds.length === 0) return precomputed;
+            const fetched = await executionProjectionsForRuns(db, companyId, missingRunIds, new Date(), { retryDatabaseReads: true });
+            const merged = new Map(precomputed);
+            for (const [id, value] of fetched) merged.set(id, value);
+            return merged;
+          })
+        : executionProjectionsForRuns(db, companyId, runIds, new Date(), { retryDatabaseReads: true });
       const [exhaustionRows, leaseRows, executionByRunId, [savedPlan], retryWakes] = await Promise.all([
         exhaustionRowsQuery,
         leaseRowsQuery,
-        executionProjectionsForRuns(db, companyId, runIds, new Date(), { retryDatabaseReads: true }),
+        executionProjectionsPromise,
         savedPlanQuery,
         retryWakesQuery,
       ]);

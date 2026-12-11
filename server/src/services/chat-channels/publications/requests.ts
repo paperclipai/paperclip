@@ -273,7 +273,7 @@ export function createChatPublicationRequests(db: Db, options: RequestOptions) {
           rejected.result?.code !== rejectionCode ||
           !validRejectedIds(payload.attachmentIds)
         ) {
-          throw conflict("Board send rejection receipt is unavailable");
+          throw conflict("Message rejection receipt is unavailable");
         }
         // The negative receipt is immutable, including when the caller retries
         // with different content or the previous owner comment was deleted.

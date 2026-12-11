@@ -12,6 +12,7 @@ import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
  * other code, including codes that do not exist yet, gets the fallback.
  */
 import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
+import { WORKSPACE_PROVIDER_FAILED_CODE } from "./workspace-provider-failure.js";
 
 export const PERSON_OWNED_FAILURE_CODES = [
   // A person stopped or paused the work.
@@ -44,6 +45,8 @@ export const PERMANENT_FAILURE_CODES = [
   "agent_interaction_delivery_denied", "adapter_engine_unavailable", "agent_not_invokable", "agent_not_found",
   "low_trust_isolation_unavailable", "low_trust_requires_isolated_workspace", "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
+  "binding_not_allowed",
+  WORKSPACE_PROVIDER_FAILED_CODE,
   ...TRUST_PRESET_DENY_REASONS,
 ] as const;
 

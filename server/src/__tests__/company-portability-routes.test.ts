@@ -528,7 +528,7 @@ describe("company portability routes", () => {
       ]) {
         const res = await request(app).post(path).send(exportRequest);
         expect(res.status, `${path}: ${JSON.stringify(res.body)}`).toBe(403);
-        expect(res.body.error).toMatch(/Instance admin|Board access/);
+        expect(res.body.error).toMatch(/Instance admin|User access/);
       }
     }
 
@@ -770,7 +770,7 @@ describe("company portability routes", () => {
       });
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("Board access required");
+    expect(res.body.error).toContain("User access required");
   });
 
   it("keeps global import preview board-only before validating request shape", async () => {
@@ -787,7 +787,7 @@ describe("company portability routes", () => {
       .send({ target: { mode: "existing_company", companyId: "not-a-uuid" } });
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("Board access required");
+    expect(res.body.error).toContain("User access required");
     expect(mockCompanyPortabilityService.previewImport).not.toHaveBeenCalled();
   });
 
@@ -1237,7 +1237,7 @@ describe("company portability routes", () => {
     const res = await request(app).get("/api/companies/import/jobs/import-does-not-exist");
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("Board access required");
+    expect(res.body.error).toContain("User access required");
   });
 
   it("returns 404 for an unknown import job id", async () => {
@@ -1386,7 +1386,7 @@ describe("company portability routes", () => {
     expect(succeeded.body.job.importResult).toEqual(fullResult);
   });
 
-  it("engages the async path for board sessions via ?async=1, not the stripped cloud header", async () => {
+  it("engages the async path for user sessions via ?async=1, not the stripped cloud header", async () => {
     mockCompanyPortabilityService.importBundle.mockReturnValueOnce(new Promise(() => undefined));
     const app = await createBoardApp();
 

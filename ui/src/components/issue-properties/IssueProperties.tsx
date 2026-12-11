@@ -1930,7 +1930,7 @@ export function IssueProperties({
         ) : null}
         {visibleUserOptions.length > 0 ? (
           <>
-            {sectionHeader("Board users")}
+            {sectionHeader("Users")}
             {visibleUserOptions.map((option) => renderAssigneeOption(option))}
           </>
         ) : null}
@@ -2813,6 +2813,14 @@ export function IssueProperties({
         ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "environment_provider_wait" ? (
           <PropertyRow label="Sandbox">
             <span className="text-sm text-muted-foreground">Waiting for the provider</span>
+          </PropertyRow>
+        ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "runtime_update_wait" ? (
+          <PropertyRow label="Computer">
+            <span className="text-sm text-muted-foreground">Waiting for update</span>
+          </PropertyRow>
+        ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "runner_revision_wait" ? (
+          <PropertyRow label="Runner">
+            <span className="text-sm text-muted-foreground">Waiting for update</span>
           </PropertyRow>
         ) : showScheduledRetryRow && scheduledRetryContent ? (
           <PropertyPicker

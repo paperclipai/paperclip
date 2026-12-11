@@ -566,7 +566,7 @@ function cleanRoomView(identifier: string, withTurn: boolean) {
                 kind: "user_message",
                 id: "transcript-1",
                 at: "2026-08-10T12:00:00.000Z",
-                author: "You (board user)",
+                author: "You",
                 body: "Read this issue and record a status.",
               },
               {
@@ -966,7 +966,7 @@ function interactionView(
           kind: "user_message",
           id: "transcript-3",
           at: "2026-08-10T12:01:00.000Z",
-          author: "You (board user)",
+          author: "You",
           body: "Carry on with the plan.",
         },
         {

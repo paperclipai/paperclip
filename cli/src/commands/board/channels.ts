@@ -563,7 +563,7 @@ export function registerBoardChannelCommands(program: Command): void {
   const channelsCmd = program.command("channels");
   configureChannelsSubtree(channelsCmd, { forceBoard: false });
 
-  const board = program.commands.find((c) => c.name() === "board") ?? program.command("board").description("Board operator operations");
+  const board = program.commands.find((c) => c.name() === "board") ?? program.command("board").description("User operations");
   const boardChannelsCmd = board.command("channels");
   configureChannelsSubtree(boardChannelsCmd, { forceBoard: true });
 

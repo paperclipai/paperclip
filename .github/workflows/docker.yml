@@ -571,7 +571,21 @@ jobs:
           test -n "$IMAGE_DIGEST"
           bash scripts/docker-pid1-prewarm.sh stop 15
           echo "Verifying orphan reaping in $IMAGE_NAME@$IMAGE_DIGEST ($PLATFORM)"
-          docker run --rm -i --pull always --platform "$PLATFORM" "$IMAGE_NAME@$IMAGE_DIGEST" sh -s < scripts/assert-orphan-reaping.sh
+          for attempt in 1 2 3 4 5 6; do
+            if pull_output="$(docker pull --platform "$PLATFORM" "$IMAGE_NAME@$IMAGE_DIGEST" 2>&1)"; then
+              printf '%s\n' "$pull_output"
+              break
+            else
+              pull_status=$?
+              printf '%s\n' "$pull_output" >&2
+            fi
+            if [ "$attempt" -eq 6 ] || [[ "$pull_output" != *"manifest unknown"* ]]; then
+              exit "$pull_status"
+            fi
+            echo "Published manifest is not visible yet (attempt $attempt/6); retrying in 5s." >&2
+            sleep 5
+          done
+          docker run --rm -i --pull never --platform "$PLATFORM" "$IMAGE_NAME@$IMAGE_DIGEST" sh -s < scripts/assert-orphan-reaping.sh
 
       # The digest is the only thing `merge` needs from this job. Carried as an
       # empty file named for it, which is the upstream pattern — the name is

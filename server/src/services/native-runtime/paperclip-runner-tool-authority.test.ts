@@ -338,6 +338,15 @@ describe("PaperclipRunnerToolAuthority", () => {
     expect(ordinary.definitions()).toEqual(truncatedChat.definitions());
   });
 
+  it("settles an unavailable Dot wake-comments read live and on recovery", async () => {
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, dotRuntime: true });
+    const call = { tool: READ_CURRENT_WAKE_COMMENTS_TOOL_NAME, callId: "unbound-dot-wake-comments", arguments: {} };
+    const failure = { outcome: "failed", code: "paperclip_runner_tool_not_advertised" };
+
+    await expect(authority.execute(call)).resolves.toMatchObject(failure);
+    await expect(authority.recover(call)).resolves.toMatchObject({ result: failure, isError: true });
+  });
+
   it("reads current tool authority without transferring saved profiles or output", async () => {
     const binding = { companyId, agentId, issueId, runId };
     const authority = new PaperclipRunnerToolAuthority(db, binding);
