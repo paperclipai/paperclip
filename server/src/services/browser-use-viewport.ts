@@ -13,11 +13,67 @@ import {
 import { guardedRemoteHttpFetch } from "./remote-http-fetch.js";
 import { resolveApprovedRemoteHttpAddresses } from "./remote-http-endpoint-guard.js";
 
-const unavailable = () =>
-  new BrowserUseError(
+/** Which resize step failed. It is the only failure detail kept for logs and Sentry. */
+export type BrowserUseViewportFailureStage =
+  | "address_rejected"
+  | "discovery_failed"
+  | "discovery_invalid"
+  | "socket_failed"
+  | "socket_closed"
+  | "cdp_timeout"
+  | "cdp_error"
+  | "no_pages"
+  | "internal";
+/**
+ * The cause of a 502 resize failure. Sentry records it as a linked error.
+ * It holds fixed-shape fields only: never a URL, a token, or a provider message
+ * other than Chromium's own protocol error text.
+ */
+export class BrowserUseViewportFailure extends Error {
+  constructor(
+    readonly stage: BrowserUseViewportFailureStage,
+    readonly detail: Readonly<Record<string, string | number>> = {},
+  ) {
+    super(
+      [
+        `stage=${stage}`,
+        ...Object.entries(detail).map(([key, value]) => `${key}=${value}`),
+      ].join(" "),
+    );
+    this.name = "BrowserUseViewportFailure";
+  }
+}
+const safeCode = (value: unknown) =>
+  typeof value === "string" && /^[A-Za-z][\w.-]{0,63}$/.test(value)
+    ? value
+    : undefined;
+/** Chromium protocol errors are fixed strings; strip anything URL-like anyway. */
+const protocolMessage = (value: unknown) =>
+  String(value ?? "")
+    .replace(/\S*:\/\/\S*/g, "[url]")
+    .replace(/[^\w .,:'()[\]-]/g, "")
+    .slice(0, 120);
+const errorDetail = (error: unknown) => {
+  const detail: Record<string, string> = {};
+  const name = safeCode((error as Error | undefined)?.name);
+  const code = safeCode((error as { code?: unknown } | undefined)?.code);
+  if (name) detail.error = name;
+  if (code) detail.code = code;
+  return detail;
+};
+const unavailable = (
+  stage?: BrowserUseViewportFailureStage,
+  detail?: Record<string, string | number>,
+) => {
+  const error = new BrowserUseError(
     502,
     "Browser size could not be changed. Reconnect the view and try again.",
   );
+  if (stage) error.cause = new BrowserUseViewportFailure(stage, detail);
+  return error;
+};
+const isUnavailable = (error: unknown): error is BrowserUseError =>
+  error instanceof BrowserUseError && error.status === 502;
 const unsupported = () =>
   new BrowserUseError(
     409,
@@ -40,10 +96,11 @@ export function browserUseCdpUrl(
       url.password ||
       url.hash
     )
-      throw unavailable();
+      throw unavailable("address_rejected", { protocol });
     return url;
-  } catch {
-    throw unavailable();
+  } catch (error) {
+    if (isUnavailable(error)) throw error;
+    throw unavailable("address_rejected", { protocol });
   }
 }
 async function connectSocket(url: URL) {
@@ -52,7 +109,7 @@ async function connectSocket(url: URL) {
   const addresses = await resolveApprovedRemoteHttpAddresses(
     dnsUrl,
     {},
-    unavailable,
+    (_message, code) => unavailable("socket_failed", { code }),
   );
   const options: WebSocket.ClientOptions &
     Pick<TcpNetConnectOpts, "autoSelectFamily" | "lookup"> = {
@@ -67,8 +124,12 @@ async function connectSocket(url: URL) {
   const socket = new WebSocket(url, options);
   await new Promise<void>((resolve, reject) => {
     socket.once("open", resolve);
-    socket.on("error", () => reject(unavailable()));
-    socket.once("close", () => reject(unavailable()));
+    socket.on("error", (error) =>
+      reject(unavailable("socket_failed", errorDetail(error))),
+    );
+    socket.once("close", (code) =>
+      reject(unavailable("socket_closed", { code })),
+    );
   });
   return socket;
 }
@@ -91,22 +152,31 @@ export function createBrowserUseViewportManager(
     const request =
       deps.request ??
       ((url, init) =>
-        guardedRemoteHttpFetch(url, init, { error: unavailable }));
+        guardedRemoteHttpFetch(url, init, {
+          error: (_message, code) => unavailable("discovery_failed", { code }),
+        }));
     const response = await request(origin.href, {
       redirect: "error",
       signal: AbortSignal.timeout(10000),
+    }).catch((error: unknown) => {
+      throw isUnavailable(error)
+        ? error
+        : unavailable("discovery_failed", errorDetail(error));
     });
     if (!response.ok) {
       await response.body?.cancel();
-      throw unavailable();
+      throw unavailable("discovery_failed", { status: response.status });
     }
     const text = await response.text();
-    if (text.length > 100_000) throw unavailable();
-    const endpoint = browserUseCdpUrl(
-      JSON.parse(text).webSocketDebuggerUrl,
-      browserId,
-      "wss:",
-    );
+    if (text.length > 100_000)
+      throw unavailable("discovery_invalid", { reason: "too_large" });
+    let discovered: unknown;
+    try {
+      discovered = JSON.parse(text)?.webSocketDebuggerUrl;
+    } catch {
+      throw unavailable("discovery_invalid", { reason: "json" });
+    }
+    const endpoint = browserUseCdpUrl(discovered, browserId, "wss:");
     const socket = await (deps.connect ?? connectSocket)(endpoint);
     const owner = clients.get(browserId);
     const forget = () => {
@@ -127,6 +197,7 @@ export function createBrowserUseViewportManager(
     const pending = new Map<
       number,
       {
+        method: string;
         resolve: (data: any) => void;
         reject: (error: Error) => void;
         timer: ReturnType<typeof setTimeout>;
@@ -139,15 +210,15 @@ export function createBrowserUseViewportManager(
     ): Promise<any> =>
       new Promise((resolve, reject) => {
         if (socket.readyState !== WebSocket.OPEN) {
-          reject(unavailable());
+          reject(unavailable("socket_closed", { method }));
           return;
         }
         const id = ++sequence;
         const timer = setTimeout(() => {
           pending.delete(id);
-          reject(unavailable());
+          reject(unavailable("cdp_timeout", { method }));
         }, 10000);
-        pending.set(id, { resolve, reject, timer });
+        pending.set(id, { method, resolve, reject, timer });
         socket.send(
           JSON.stringify({
             id,
@@ -194,14 +265,42 @@ export function createBrowserUseViewportManager(
       )
         throw unsupported();
     };
+    /**
+     * A tab can close between listing and a command. A protocol error for a
+     * target that is no longer listed drops that tab instead of failing every
+     * resize; anything else (timeouts, socket loss, live targets) still fails.
+     */
+    const closedTab = async (targetId: string, error: unknown) => {
+      if (
+        !(
+          isUnavailable(error) &&
+          error.cause instanceof BrowserUseViewportFailure &&
+          error.cause.stage === "cdp_error"
+        )
+      )
+        return false;
+      const { targetInfos } = await command("Target.getTargets");
+      if (
+        (targetInfos as Array<{ targetId: string }>).some(
+          (target) => target.targetId === targetId,
+        )
+      )
+        return false;
+      pages.delete(targetId);
+      return true;
+    };
     const attach = async (target: { targetId: string; type: string }) => {
       if (target.type !== "page" || pages.has(target.targetId)) return;
-      const { sessionId } = await command("Target.attachToTarget", {
-        targetId: target.targetId,
-        flatten: true,
-      });
-      pages.set(target.targetId, sessionId);
-      await apply(sessionId, desired);
+      try {
+        const { sessionId } = await command("Target.attachToTarget", {
+          targetId: target.targetId,
+          flatten: true,
+        });
+        pages.set(target.targetId, sessionId);
+        await apply(sessionId, desired);
+      } catch (error) {
+        if (!(await closedTab(target.targetId, error))) throw error;
+      }
     };
     const close = () => {
       forget();
@@ -224,7 +323,7 @@ export function createBrowserUseViewportManager(
       clearTimeout(expiry);
       for (const p of pending.values()) {
         clearTimeout(p.timer);
-        p.reject(unavailable());
+        p.reject(unavailable("socket_closed", { method: p.method }));
       }
       pending.clear();
     });
@@ -235,13 +334,25 @@ export function createBrowserUseViewportManager(
         if (p) {
           pending.delete(message.id);
           clearTimeout(p.timer);
-          message.error ? p.reject(unavailable()) : p.resolve(message.result);
+          if (message.error)
+            p.reject(
+              unavailable("cdp_error", {
+                method: p.method,
+                code: Number(message.error.code) || 0,
+                message: protocolMessage(message.error.message),
+              }),
+            );
+          else p.resolve(message.result);
         } else if (message.method === "Target.targetCreated") {
           queue = queue
             .then(() => attach(message.params.targetInfo))
             .catch(close);
         } else if (message.method === "Target.targetDestroyed") {
           pages.delete(message.params.targetId);
+        } else if (message.method === "Target.detachedFromTarget") {
+          // The session is unusable even if the target still exists.
+          for (const [targetId, sessionId] of pages)
+            if (sessionId === message.params.sessionId) pages.delete(targetId);
         }
       } catch {
         close();
@@ -282,9 +393,14 @@ export function createBrowserUseViewportManager(
             value.preset === "fit" ? { owner, until: now() + leaseMs } : null;
           if (JSON.stringify(desired) === JSON.stringify(previous)) return;
           try {
-            if (!pages.size) throw unavailable();
-            for (const sessionId of pages.values())
-              await apply(sessionId, desired);
+            for (const [targetId, sessionId] of [...pages]) {
+              try {
+                await apply(sessionId, desired);
+              } catch (error) {
+                if (!(await closedTab(targetId, error))) throw error;
+              }
+            }
+            if (!pages.size) throw unavailable("no_pages");
             selection = desired;
             applied = true;
           } catch (error) {
@@ -339,7 +455,9 @@ export function createBrowserUseViewportManager(
         const client = clients.get(browserId);
         clients.delete(browserId);
         await client?.then((c) => c.close()).catch(() => {});
-        throw unavailable();
+        throw isUnavailable(error)
+          ? error
+          : unavailable("internal", errorDetail(error));
       }
     },
     async release(browserId: string) {
