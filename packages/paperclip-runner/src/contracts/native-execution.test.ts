@@ -4,7 +4,7 @@ import { QUALIFIED_ACPX_PROFILES } from "../drivers/acpx/qualified-profiles.js";
 import { QUALIFIED_ACPX_VERSION } from "../drivers/acpx/generated-profiles.js";
 import { describe, expect, it } from "vitest";
 
-import { buildNativeModelEnvelope, parseNativeExecutionInput, NATIVE_EXECUTION_INPUT_SCHEMA, NATIVE_EXECUTION_INPUT_SCHEMA_V6, NATIVE_EXECUTION_INPUT_SCHEMA_V7, NATIVE_EXECUTION_INPUT_SCHEMA_V9, NATIVE_EXECUTION_INPUT_SCHEMA_V10, type NativeExecutionInputV1 } from "./native-execution.js";
+import { buildNativeModelEnvelope, parseNativeExecutionInput, NATIVE_EXECUTION_INPUT_SCHEMA, NATIVE_EXECUTION_INPUT_SCHEMA_V6, NATIVE_EXECUTION_INPUT_SCHEMA_V7, NATIVE_EXECUTION_INPUT_SCHEMA_V9, NATIVE_EXECUTION_INPUT_SCHEMA_V10, NATIVE_EXECUTION_INPUT_SCHEMA_V11, type NativeExecutionInputV1 } from "./native-execution.js";
 import {
   NATIVE_RUNTIME_ASSET_SCHEMA,
   PAPERCLIP_EXECUTION_PROMPT,
@@ -935,5 +935,27 @@ describe("Grok effort input v10", () => {
     }
     expect(() => parseNativeExecutionInput({ ...current, provider: { ...current.provider, grokEffort: "ultra" } })).toThrow("Grok effort");
     expect(() => parseNativeExecutionInput({ ...current, provider: { ...current.provider, agent: "codex", profile: QUALIFIED_ACPX_PROFILES.codex, grokEffort: "high" } })).toThrow("Grok effort");
+  });
+});
+
+describe("OpenCode permission rules input v11", () => {
+  const digest = "0".repeat(64);
+  const context = { prompt: { revision: PAPERCLIP_EXECUTION_PROMPT_REVISION, text: PAPERCLIP_EXECUTION_PROMPT, digest: nativeRuntimePromptDigest() },
+    instructions: { entryPath: "AGENTS.md", bundle: { schema: NATIVE_RUNTIME_ASSET_SCHEMA, digest, manifestDigest: digest, rootPath: "/runtime/instructions", fileCount: 1, totalBytes: 1 } },
+    skills: [], mcp: { assignmentSetId: "none", digest, bindingId: null } };
+  const rules = { bash: [{ pattern: "*", action: "ask" }, { pattern: "git status *", action: "allow" }], webfetch: "deny" };
+  const current = { ...input, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V11, homeMode: "isolated", executionMode: "default", planningContext: null,
+    runtimeContext: { ...context, aggregateDigest: canonicalNativeRuntimeContextDigest(context) },
+    session: { ...input.session, driverKind: "opencode_server" },
+    provider: { kind: "opencode", model: "openrouter/test-model", permissionMode: "deny", permissionRules: rules } };
+  it("round trips the rules only in v11 and keeps the compact model envelope free of them", () => {
+    const parsed = parseNativeExecutionInput(current);
+    expect(parsed).toMatchObject({ schema: NATIVE_EXECUTION_INPUT_SCHEMA_V11, provider: { permissionMode: "deny", permissionRules: rules } });
+    expect(JSON.stringify(buildNativeModelEnvelope(parsed))).not.toContain("git status");
+    expect(parseNativeExecutionInput({ ...current, provider: { ...current.provider, permissionRules: undefined } }).provider).not.toHaveProperty("permissionRules");
+    expect(() => parseNativeExecutionInput({ ...current, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V10 })).toThrow("unknown field permissionRules");
+  });
+  it.each([{}, { external_directory: { "/**": "allow" } }, { bash: "yes" }, { fetch: "allow" }])("rejects invalid rules %j", permissionRules => {
+    expect(() => parseNativeExecutionInput({ ...current, provider: { ...current.provider, permissionRules } })).toThrow("input.provider.permissionRules");
   });
 });

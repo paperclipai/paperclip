@@ -32,6 +32,7 @@ import {
   openCodeProxyCollaborationModes,
 } from "./opencode-proxy-collaboration-mode.js";
 import { parseOpenCodeProxyPermissionMode } from "./opencode-proxy-permission-mode.js";
+import { OPENCODE_PERMISSION_RULES_ENV, parseOpenCodePermissionRulesEnvironment } from "../contracts/opencode-permission-rules.js";
 import {
   trustedOpenCodeLaunchBinding,
   withoutAmbientOpenCodeCommand,
@@ -115,11 +116,13 @@ async function open(
       )
     : null;
   const finishDiagnostics = createOpenCodeFinishDiagnosticForwarder(send);
+  const permissionRules = parseOpenCodePermissionRulesEnvironment(process.env[OPENCODE_PERMISSION_RULES_ENV]);
   driver = new OpenCodeServerDriver({
     model,
     permissionMode: parseOpenCodeProxyPermissionMode(
       process.env.PAPERCLIP_OPENCODE_PERMISSION_MODE,
     ),
+    ...(permissionRules ? { permissionRules } : {}),
     command: launchBinding.command,
     commandFd: launchBinding.commandFd,
     commandLifecycle: launchBinding.commandLifecycle,

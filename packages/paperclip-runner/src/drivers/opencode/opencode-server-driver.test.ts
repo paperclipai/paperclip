@@ -515,6 +515,68 @@ describe("OpenCodeServerDriver", () => {
     }
   });
 
+  it("orders agent permission rules after the mode default and before runner-owned permissions", async () => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-permission-rules-"));
+    roots.push(root);
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/test-model", command: fixture, runtimeDirectory: root, environment: { PATH: process.env.PATH },
+      permissionMode: "deny",
+      permissionRules: { bash: [{ pattern: "*", action: "ask" }, { pattern: "git status *", action: "allow" }], webfetch: "allow" },
+    });
+    const session = await driver.openSession({ runId: "rules", normalizedSessionId: "rules", workingDirectory: root });
+    try {
+      const config = JSON.parse(await readFile(join(root, "rules", "config", "opencode", "opencode.json"), "utf8"));
+      expect(Object.keys(config.permission)).toEqual([
+        "*", "bash", "webfetch", "question", "paperclip_*", "mcp__paperclip__*", "external_directory",
+      ]);
+      expect(config.permission).toMatchObject({
+        "*": "deny",
+        bash: { "*": "ask", "git status *": "allow" },
+        webfetch: "allow",
+        question: "allow",
+        "paperclip_*": "allow",
+        "mcp__paperclip__*": "allow",
+      });
+      expect(Object.keys(config.permission.bash)).toEqual(["*", "git status *"]);
+      expect(config.permission.external_directory["*"]).toBe("deny");
+    } finally {
+      await session.close({ reason: "test" });
+    }
+  });
+
+  it("keeps the legacy permission block when no agent rules are set", async () => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-permission-legacy-"));
+    roots.push(root);
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/test-model", command: fixture, runtimeDirectory: root, environment: { PATH: process.env.PATH },
+    });
+    const session = await driver.openSession({ runId: "legacy", normalizedSessionId: "legacy", workingDirectory: root });
+    try {
+      const config = JSON.parse(await readFile(join(root, "legacy", "config", "opencode", "opencode.json"), "utf8"));
+      expect(Object.keys(config.permission)).toEqual([
+        "*", "question", "paperclip_*", "mcp__paperclip__*", "external_directory",
+      ]);
+      expect(config.permission["*"]).toBe("allow");
+    } finally {
+      await session.close({ reason: "test" });
+    }
+  });
+
+  it("refuses agent rules for runner-owned permissions before it starts OpenCode", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-permission-owned-"));
+    roots.push(root);
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/test-model", command: fixture, runtimeDirectory: root, environment: { PATH: process.env.PATH },
+      permissionRules: { external_directory: { "/**": "allow" } } as never,
+    });
+    await expect(driver.openSession({ runId: "owned", normalizedSessionId: "owned", workingDirectory: root }))
+      .rejects.toThrow("external_directory is set by Paperclip Runner");
+    await expect(driver.validateConfig({ model: "openrouter/test-model", permissionRules: { question: "deny" } }))
+      .resolves.toMatchObject({ ok: false, issues: [expect.objectContaining({ code: "invalid_permission_rules" })] });
+  });
+
   it("protects configured secrets in OpenCode output across controller and runner cutovers in one saved session", async () => {
     await chmod(fixture, 0o755);
     const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-output-custody-"));

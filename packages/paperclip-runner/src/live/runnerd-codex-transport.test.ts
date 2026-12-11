@@ -3041,6 +3041,16 @@ it("preserves OpenCode runtime bindings when a durable runner is respawned", () 
     "allow",
   );
   expect(defaultPermissionEnvironment).not.toHaveProperty("PAPERCLIP_RUNNER_HARNESS_STATE_DIR");
+  expect(defaultPermissionEnvironment).not.toHaveProperty("PAPERCLIP_OPENCODE_PERMISSION_RULES");
+  const rulesEnvironment = createCapabilityRunnerdProviderEnvironment({
+    provider: "opencode",
+    options: { provider: "opencode", stateDirectory: "/isolated/session", environment: { PATH: "/bin" },
+      opencodePermissionRules: { bash: [{ pattern: "*", action: "ask" }, { pattern: "git status *", action: "allow" }] } },
+    identity: { runnerInstanceId: "runner-1", environmentLeaseId: "lease-1", runId: "run-1",
+      normalizedSessionId: "session-1", turnId: "turn-1", itemId: "item-1" },
+    codexHome: "/isolated/codex-home", runtimeContextPath: "/isolated/runtime-context.json", hasRuntimeContext: false,
+  });
+  expect(JSON.parse(rulesEnvironment.PAPERCLIP_OPENCODE_PERMISSION_RULES!)).toEqual({ bash: [{ pattern: "*", action: "ask" }, { pattern: "git status *", action: "allow" }] });
 });
 
 it("passes the configured Codex API key only through the provider process environment", () => {

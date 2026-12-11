@@ -47,6 +47,7 @@ import {
   startOpenCodeProviderProxy,
 } from "./provider-proxy.js";
 import { markOpenCodeConfigDependenciesInstalled } from "./config-dependencies.js";
+import { openCodePermissionConfig, parseOpenCodePermissionRules, type OpenCodePermissionRules } from "../../contracts/opencode-permission-rules.js";
 
 import {
   CODEX_SKILLLESS_BASE_INSTRUCTIONS,
@@ -210,6 +211,7 @@ export type OpenCodeCompletionFeedback = (result: PrpStructuredRunResult, call: 
 export interface OpenCodeServerDriverOptions {
   model: string;
   permissionMode?: "allow" | "ask" | "deny";
+  permissionRules?: OpenCodePermissionRules;
   taskEnvelope?: CodexTaskEnvelope;
   conversationMode?: "task" | "prepared";
   runnerInstanceId?: string;
@@ -349,6 +351,17 @@ export class OpenCodeServerDriver implements HarnessDriver {
         code: "invalid_permission_mode",
         message: "OpenCode permission mode must be allow, ask, or deny.",
       });
+    }
+    if (candidate.permissionRules !== undefined) {
+      try {
+        parseOpenCodePermissionRules(candidate.permissionRules, "permissionRules");
+      } catch (error) {
+        issues.push({
+          path: "permissionRules",
+          code: "invalid_permission_rules",
+          message: error instanceof Error ? error.message : "OpenCode permission rules are invalid.",
+        });
+      }
     }
     return issues.length === 0
       ? { ok: true, config: { model, command, permissionMode }, issues: [] }
@@ -2658,6 +2671,7 @@ async function startRuntime(input: {
   }) => Promise<unknown>;
 }): Promise<OpenCodeRuntime> {
   const taskEnvironment = configuredOpenCodeEnvironment(input.options.environment);
+  const permissionRules = parseOpenCodePermissionRules(input.options.permissionRules ?? {});
   const port = await reservePort();
   const password = randomBytes(32).toString("base64url");
   const username = "paperclip";
@@ -2828,6 +2842,7 @@ async function startRuntime(input: {
       },
       permission: {
         "*": input.options.permissionMode ?? "allow",
+        ...openCodePermissionConfig(permissionRules),
         question: "allow",
         "paperclip_*": "allow",
         "mcp__paperclip__*": "allow",

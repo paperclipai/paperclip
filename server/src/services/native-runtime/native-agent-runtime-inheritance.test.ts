@@ -6,6 +6,14 @@ describe("native hire runtime inheritance", () => {
   it("does not inherit operator-owned home mode into a hired agent", () => {
     expect(inheritNativeRunnerAdapterConfig({ provider: "codex", homeMode: "preconfigured" })).toEqual({ provider: "codex" });
   });
+  it("inherits valid OpenCode permission rules and drops invalid or foreign ones", () => {
+    const opencodePermissionRules = { bash: [{ pattern: "*", action: "ask" }, { pattern: "git status *", action: "allow" }], webfetch: "deny" };
+    expect(inheritNativeRunnerAdapterConfig({ provider: "opencode", model: "openrouter/test-model", opencodePermissionRules }))
+      .toEqual({ provider: "opencode", model: "openrouter/test-model", opencodePermissionRules });
+    expect(inheritNativeRunnerAdapterConfig({ provider: "opencode", opencodePermissionRules: { external_directory: { "/**": "allow" } } }))
+      .toEqual({ provider: "opencode" });
+    expect(inheritNativeRunnerAdapterConfig({ provider: "codex", opencodePermissionRules })).toEqual({ provider: "codex" });
+  });
   it("preserves Cursor's selected mode without its live session or credentials", () => {
     expect(inheritNativeRunnerAdapterConfig({
       provider: "acpx", acpxAgent: "cursor", acpxSessionMode: "plan", model: "exact-cursor-model",

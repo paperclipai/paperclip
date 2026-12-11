@@ -558,6 +558,35 @@ describe("native execution input external-chat framing", () => {
     expect(input.task.prompt).not.toContain("payload.questionSet");
   });
 
+  it("selects input v11 only when an OpenCode agent has permission rules", () => {
+    const args = {
+      companyId: "10000000-0000-4000-8000-000000000001",
+      runId: "50000000-0000-4000-8000-000000000005",
+      agentId: "30000000-0000-4000-8000-000000000003",
+      issue: { id: "20000000-0000-4000-8000-000000000002", identifier: "QA-1", title: "Rules", description: null, workMode: "standard" as const },
+      taskPrompt: "Check the repository status.",
+      workspace: { id: "40000000-0000-4000-8000-000000000004", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId: null,
+      provider: "opencode" as const,
+      model: "openai/gpt-5.5",
+      opencodePermissionMode: "deny" as const,
+      completionContract: {
+        id: "70000000-0000-4000-8000-000000000007", sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Report status", criteria: [{ id: "objective", requirement: "Report status" }] },
+      },
+      runtimeContext: nativeRuntimeContextFixture(),
+    };
+    const legacy = buildNativeExecutionInput(args);
+    expect(legacy.schema).toBe("paperclip.native-execution-input.v5");
+    expect(legacy.provider).toEqual({ kind: "opencode", model: "openai/gpt-5.5", permissionMode: "deny" });
+    expect(buildNativeExecutionInput({ ...args, opencodePermissionRules: {} }).schema).toBe("paperclip.native-execution-input.v5");
+    const opencodePermissionRules = { bash: [{ pattern: "*", action: "ask" as const }, { pattern: "git status *", action: "allow" as const }] };
+    const ruled = buildNativeExecutionInput({ ...args, opencodePermissionRules });
+    expect(ruled).toMatchObject({ schema: "paperclip.native-execution-input.v11", homeMode: "isolated",
+      provider: { kind: "opencode", permissionMode: "deny", permissionRules: opencodePermissionRules } });
+    expect(JSON.stringify(buildNativeModelEnvelope(ruled))).not.toContain("git status");
+  });
+
 });
 
 

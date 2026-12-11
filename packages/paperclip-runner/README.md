@@ -517,7 +517,9 @@ OpenCode defaults to `allow`; native Codex defaults to `never` (no approval
 pauses). These defaults cover all assigned tools and connections, including
 provider-native operations. Full auto is resolved consistently for agent
 creation, adapter conversion, direct driver launches, and fresh/resumed turns.
-Explicitly stored restrictive modes still apply.
+Explicitly stored restrictive modes still apply. OpenCode agents can add
+per-tool rules with `opencodePermissionRules`; see
+[the permission catalog](docs/adding-a-harness.md#current-permission-catalog).
 
 Native OpenCode forwards incremental text and reasoning parts as they arrive;
 the final full snapshot selects the final response without repeating streamed
