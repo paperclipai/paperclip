@@ -16,6 +16,7 @@ import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../serv
 import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { parseObject } from "../adapters/utils.js";
+import { requiresSignedNativeReviewCredential } from "./native-review-credential.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
 import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
 import { readIssueChatBootstrapItems } from "../services/issue-chat-bootstrap.js";
@@ -19163,6 +19164,9 @@ export function issueRoutes(
       if (!authorizedResolution) return;
       const { interactionSvc, current, resolutionAuthorization } =
         authorizedResolution;
+      if (requiresSignedNativeReviewCredential(req.actor, current)) {
+        throw forbidden("Native completion review requires a signed agent run credential");
+      }
       if (current.kind === "connection_intent") {
         throw unprocessable(
           "Connection intents must be resolved through the connection intent endpoints",
@@ -19509,6 +19513,9 @@ export function issueRoutes(
       if (!authorizedResolution) return;
       const { interactionSvc, current, resolutionAuthorization } =
         authorizedResolution;
+      if (requiresSignedNativeReviewCredential(req.actor, current)) {
+        throw forbidden("Native completion review requires a signed agent run credential");
+      }
       if (current.kind === "connection_intent") {
         throw unprocessable(
           "Connection intents must be resolved through the connection intent endpoints",
