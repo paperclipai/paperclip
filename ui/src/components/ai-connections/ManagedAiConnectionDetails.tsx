@@ -164,7 +164,7 @@ export function ManagedAiConnectionDetails({
         }
         onReconnect={() =>
           navigate(
-            `/apps/connect?source=${aiConnectionCatalogSlug(account.provider)}&reconnect=${connection.id}&method=ai-${account.method}`,
+            `/apps/connect?source=${aiConnectionCatalogSlug(account.provider, account.routing)}&reconnect=${connection.id}&method=ai-${account.method}`,
           )
         }
       />

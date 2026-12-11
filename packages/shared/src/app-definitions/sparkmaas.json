@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "slug": "sparkmaas",
+  "name": "SparkMaaS",
+  "description": "Use iFlytek Spark-X2.6 and Spark-X2.6-4B with OpenCode or Hermes.",
+  "categories": [
+    "ai"
+  ],
+  "branding": {
+    "logoUrl": "/brands/apps/api-key-generic.svg"
+  },
+  "urlPatterns": [],
+  "methods": [
+    {
+      "key": "ai-api_key",
+      "label": "SparkMaaS API key",
+      "purpose": "ai",
+      "transport": "runtime_auth",
+      "auth": "api_key",
+      "ai": {
+        "provider": "openai",
+        "method": "api_key"
+      },
+      "grantKinds": [
+        "user",
+        "organization"
+      ],
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Run OpenCode or Hermes with Spark-X2.6 or Spark-X2.6-4B.",
+      "guidanceMd": "Create a MaaS API key at https://spark-model.xf-yun.com/modelSquare. Use a personal account or an explicitly shared company account. This connection uses Chat Completions; it does not provide Codex Responses or Claude Messages.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Enter API key",
+          "secret": true
+        }
+      ],
+      "keyPlacement": {
+        "location": "env",
+        "name": "OPENAI_API_KEY"
+      }
+    }
+  ],
+  "tags": [
+    "model-provider"
+  ]
+}

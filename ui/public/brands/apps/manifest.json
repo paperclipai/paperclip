@@ -795,6 +795,12 @@
       "darkAsset": "/brands/apps/okara-dark.svg"
     },
     {
+      "slug": "sparkmaas",
+      "provider": "SparkMaaS",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/api-key-generic.svg"
+    },
+    {
       "slug": "buffer",
       "provider": "Buffer",
       "catalogVisible": true,

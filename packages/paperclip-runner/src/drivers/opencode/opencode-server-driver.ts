@@ -2781,6 +2781,10 @@ async function startRuntime(input: {
     }
   };
   try {
+    const sparkOptions = providerRoute?.baseUrl.replace(/\/+$/, "") === "https://maas-api.cn-huabei-1.xf-yun.com/v2"
+      && ["spark-x2.6", "spark-x2.6-4b"].includes(providerModelId)
+      ? { thinking: { type: "disabled" }, temperature: 1, top_p: 0.95, max_completion_tokens: 8192 }
+      : undefined;
     const config = {
       $schema: "https://opencode.ai/config.json",
       model: input.options.model,
@@ -2813,6 +2817,10 @@ async function startRuntime(input: {
           models: {
             [providerModelId]: {
               name: providerModelId,
+              ...(sparkOptions ? {
+                temperature: false,
+                options: sparkOptions,
+              } : {}),
               ...(modelProvider === "openrouter"
                 ? { variants: {
                     "paperclip-default": {},
