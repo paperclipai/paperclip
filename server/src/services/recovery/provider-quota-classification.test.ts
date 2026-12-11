@@ -16,6 +16,78 @@ describe("provider quota failure classification", () => {
     ).toMatchObject({ kind: "provider_quota" });
   });
 
+  it("handles saved providerFailure quota payloads with and without reset timestamps", () => {
+    const now = new Date("2026-04-01T08:00:00.000Z");
+
+    expect(
+      classifyAdapterFailureForRecovery(
+        {
+          errorCode: "adapter_failed",
+          error: "You've hit your 5-hour limit · resets 11am (UTC)",
+          resultJson: {
+            providerFailure: {
+              schema: "paperclip.provider-failure.v1",
+              provider: "anthropic",
+              phase: "turn",
+              category: "quota_exhausted",
+              message: "You've hit your 5-hour limit · resets 11am (UTC)",
+              retryability: "transient",
+            },
+          },
+        },
+        now,
+      ),
+    ).toEqual({
+      kind: "provider_quota",
+      parsedResetTime: true,
+      retryAt: new Date("2026-04-01T11:00:00.000Z"),
+    });
+
+    expect(
+      classifyAdapterFailureForRecovery(
+        {
+          errorCode: "adapter_failed",
+          error: "You\u2019ve hit your Opus weekly limit \u00b7 resets Friday",
+          resultJson: {
+            providerFailure: {
+              schema: "paperclip.provider-failure.v1",
+              provider: "anthropic",
+              phase: "turn",
+              category: "quota_exhausted",
+              message: "You\u2019ve hit your Opus weekly limit \u00b7 resets Friday",
+              retryability: "requires_action",
+            },
+          },
+        },
+        now,
+      ),
+    ).toBeNull();
+
+    expect(
+      classifyAdapterFailureForRecovery(
+        {
+          errorCode: "adapter_failed",
+          error: "You\u2019ve hit your Opus weekly limit \u00b7 resets Friday",
+          resultJson: {
+            providerFailure: {
+              schema: "paperclip.provider-failure.v1",
+              provider: "anthropic",
+              phase: "turn",
+              category: "quota_exhausted",
+              message: "You\u2019ve hit your Opus weekly limit \u00b7 resets Friday",
+              retryability: "transient",
+              retryAt: "2026-04-03T00:00:00.000Z",
+            },
+          },
+        },
+        now,
+      ),
+    ).toMatchObject({
+      kind: "provider_quota",
+      parsedResetTime: false,
+    });
+  });
+
   it.each([
     "This Claude turn reached its configured limit.",
     "Context window limit exceeded",
