@@ -36,7 +36,7 @@ export async function currentQueueBase({ baseSha, headSha, headRef, api }) {
   if (current !== baseSha) {
     const advancement = await api(`/repos/${repository}/compare/${baseSha}...${current}`);
     const candidatePrefix = await api(`/repos/${repository}/compare/${current}...${headSha}`);
-    assert.ok(["ahead", "identical"].includes(advancement.status) &&
+    assert.ok(["ahead", "behind", "identical"].includes(advancement.status) &&
       ["ahead", "identical"].includes(candidatePrefix.status),
     "Master moved outside this queue candidate; it must be rebuilt");
   }

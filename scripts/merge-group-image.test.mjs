@@ -202,6 +202,10 @@ test("the merge-queue build has no publishing credentials or AWS release fleet a
   assert.match(workflow, /scripts\/assert-orphan-reaping\.sh/);
   assert.ok(workflow.indexOf("assert-orphan-reaping.sh") < workflow.indexOf("merge-group-image.mjs record"),
     "the record is written only after the probe passes");
+  for (const jobName of ["macos_runner_runtime", "runner_image", "build"]) {
+    const jobBlock = workflow.split(`\n  ${jobName}:\n`)[1].split(/\n  [\w-]+:\n/)[0];
+    assert.match(jobBlock, /vars\.CORE_RELEASE_AWS_ENABLED != 'true'/, `${jobName} skips hosted builds when AWS release builders are active`);
+  }
 });
 
 test("master promotes only after proof and otherwise builds exactly as before", () => {
