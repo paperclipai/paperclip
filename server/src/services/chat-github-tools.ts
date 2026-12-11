@@ -298,9 +298,10 @@ export async function githubBotToolsForSession(
     }).onConflictDoNothing().returning();
     if (entry) rows.push({ ...row, entry });
   }
-  // Serve canonical in-code titles, descriptions, and schemas for active
-  // builtin tools so existing bots pick up updated guidance and schema bounds
-  // without re-saving bot config or mutating saved permissions/quarantine.
+  // Serve canonical in-code titles and descriptions for active builtin tools
+  // so existing bots pick up updated guidance without re-saving bot config or
+  // mutating saved permissions/quarantine, while keeping parametersSchema
+  // pinned to the reviewed catalog entry so it matches stored schemaHash.
   const builtinByName = new Map<string, (typeof GITHUB_BOT_TOOLS)[number]>(
     GITHUB_BOT_TOOLS.map((tool) => [`github_bot:${tool.name}`, tool] as const),
   );
@@ -318,7 +319,7 @@ export async function githubBotToolsForSession(
         name: `github-bot.${endpoint.id}:${entry.toolName}`,
         displayName: builtin.title,
         description: builtin.description,
-        parametersSchema: builtin.schema,
+        parametersSchema: entry.inputSchema,
         pluginId: `github-bot:${endpoint.id}`,
         providerType: "paperclip_github_chat" as const,
         risk: entry.riskLevel === "read" ? ("read" as const) : ("write" as const),

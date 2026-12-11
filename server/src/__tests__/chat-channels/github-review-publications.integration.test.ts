@@ -481,11 +481,12 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       expect(existing).toBeDefined();
 
       // Simulate an already-configured bot whose stored catalog entry predates this change.
+      const reviewedSchema = { type: "object", properties: { reviewedCommit: { type: "string" } } };
       await db
         .update(toolCatalogEntries)
         .set({
           description: "Legacy submit_review description without complete: true guidance.",
-          inputSchema: { type: "object", properties: {} },
+          inputSchema: reviewedSchema,
         })
         .where(eq(toolCatalogEntries.id, existing!.id));
 
@@ -497,11 +498,8 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       expect(discovered!.description).toContain("complete: true");
       expect(discovered!.description).toContain("coverage.omittedPaths must be empty");
       expect(discovered!.description).toContain("complete: false");
-      expect(discovered!.parametersSchema).toMatchObject({
-        properties: {
-          coverage: { properties: { limitations: { items: { maxLength: 256 } } } },
-        },
-      });
+      // Keep parametersSchema pinned to the reviewed catalog entry so it matches stored schemaHash.
+      expect(discovered!.parametersSchema).toEqual(reviewedSchema);
 
       // Discovery must remain read-only on the catalog entry and respect quarantine.
       const [afterDiscovery] = await db
