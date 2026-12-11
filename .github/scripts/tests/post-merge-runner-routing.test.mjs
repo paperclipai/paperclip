@@ -108,6 +108,6 @@ test("Cloud source proof keeps source-only gating on protected verification capa
     assert.equal(body.match(/^    needs: (.+)$/m)?.[1] ?? null, needs, `${name} prerequisites`);
   }
   assert.match(bodies.get("source_verified"), /^        run: node scripts\/cloud-merge-group-receipt\.mjs --require$/m);
-  assert.match(bodies.get("source_verified"), /^        run: node --test scripts\/cloud-source-verification\.test\.mjs scripts\/cloud-merge-group-receipt\.test\.mjs scripts\/github-actions-rate-limit\.test\.mjs scripts\/docker-image-metadata\.test\.mjs$/m);
+  assert.match(bodies.get("source_verified"), /^        run: node --test scripts\/cloud-source-verification\.test\.mjs scripts\/cloud-merge-group-receipt\.test\.mjs scripts\/github-actions-rate-limit\.test\.mjs scripts\/docker-image-metadata\.test\.mjs packages\/paperclip-runner\/scripts\/render-runner-workflow-evalbook\.test\.mjs$/m);
   assert.match(bodies.get("source_verified"), /echo "Cloud source verified v1: \$SOURCE_SHA"/);
 });
