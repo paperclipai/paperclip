@@ -145,18 +145,20 @@ export async function authorizeSlackWrite(
   return channel;
 }
 
-/** Persist only source identity, never retrieved message text. Commit before returning private data. */
-export async function recordSlackReadBoundary(
-  db: Db,
-  authority: SlackTaskAuthority,
+type SlackBoundaryDb =
+  | Db
+  | Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+export function assertSlackReadBoundaryAllowed(
+  authority: Pick<SlackTaskAuthority, "conversation">,
   channel: SlackObject,
-) {
+): boolean {
   if (
     channel.is_private !== true &&
     channel.is_im !== true &&
     channel.is_mpim !== true
   )
-    return;
+    return false;
   if (
     authority.conversation &&
     !authority.conversation.isDirectMessage &&
@@ -166,6 +168,19 @@ export async function recordSlackReadBoundary(
     throw forbidden(
       "Ask for cross-channel private research in a DM with the bot",
     );
+  return true;
+}
+
+/** Persist only source identity, never retrieved message text. Commit before returning private data. */
+export async function recordSlackReadBoundary(
+  db: SlackBoundaryDb,
+  authority: Pick<
+    SlackTaskAuthority,
+    "endpoint" | "issueId" | "conversation" | "principalId" | "slackUserId"
+  >,
+  channel: SlackObject,
+) {
+  if (!assertSlackReadBoundaryAllowed(authority, channel)) return;
   await db
     .insert(chatActions)
     .values({

@@ -300,8 +300,8 @@ function readNonEmptyString(value: unknown): string | null {
 }
 
 export type CancelRunOptions = {
-    /** Return null if a parked retry was promoted or settled before this cancellation. */
-    expectedStatus?: "scheduled_retry";
+    /** Cancel only the run in the state the caller authorized. */
+    expectedStatus?: "scheduled_retry" | "running";
     budgetEnforcement?: BudgetEnforcementScope;
     /** Optional board request identity, atomically reserved for native Stop. */
     cancellationRequestId?: string;

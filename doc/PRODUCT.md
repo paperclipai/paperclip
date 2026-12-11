@@ -618,11 +618,21 @@ Decision, problem, and update cards use the compact Paper design. Each type keep
 its own context and supported actions, with the primary action at the right of
 the footer. Plans, documents, attachments, and approval details open in sidebar
 tabs and highlight their source card. Confirmation and approval revision drafts
-and pending submissions synchronize across review views. Other requests keep one
+and pending submissions synchronize across review views. In the same browser,
+each reviewer can move between a pending question in the inbox and its task
+with the active question, choices, and unfinished text intact. Submission or
+a recorded resolution retires that reviewer’s draft. Other requests keep one
 editable form on the inbox card while their supporting artifact is open, so a
 second form cannot submit an older answer. Claim, transfer,
 personal archive/snooze, withdrawal, receipts, and personal history retain their
 multiplayer behavior and update open views through live events.
+
+On upgrade, previously submitted answers remain in the decision history. Older
+browser drafts used inbox- or task-specific keys that did not identify the
+reviewer. Paperclip leaves those entries in browser storage and starts a fresh
+reviewer-scoped draft on the next edit. Reviewers with unsent answers from the
+older version need to enter them again. Older inbox cards that kept answers
+only while open have no saved copy to restore.
 
 Tasks defaults to **All tasks**, with a saved view per person and company. Mine uses
 the previous Inbox's personal participation rules, mixed attention items,

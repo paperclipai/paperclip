@@ -19,7 +19,9 @@ import { badRequest, forbidden, HttpError, unprocessable } from "../../../errors
 import { lockConnectionForSignIn } from "../connections/first-sign-in.js";
 import { secretService } from "../../secrets.js";
 
-import type { OAuthStateStore } from "./state.js";
+import { type OAuthStateStore } from "./state.js";
+import { decodeOAuthStateCodeVerifier } from "./relay-state.js";
+import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
 import type { OAuthCredentialStore } from "./credential-store.js";
 import type { OAuthCatalogCompletion } from "./catalog-completion.js";
 import type { RefreshConnectionCatalog, CheckConnectionHealth } from "../catalog/contracts.js";
@@ -48,11 +50,12 @@ type Dependencies = {
   ensureDefaultOrganizationGrant: ReturnType<typeof createOrganizationGrantStore>;
   oauthEndpointsForConnection: ReturnType<typeof createOAuthDiscovery>["oauthEndpointsForConnection"];
   exchangeOAuthToken: ReturnType<typeof createOAuthClientProtocol>["exchangeOAuthToken"];
+  currentCloudConnector?: () => PaperclipCloudConnector | null;
 };
 
 export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
-  const { now, getConnectionRow, state, store, setupPolicy, refreshCatalog, finishOAuthCatalogWithRecommendedDefaults, checkConnectionHealth, ensureDefaultOrganizationGrant, oauthEndpointsForConnection, exchangeOAuthToken } = dependencies;
-  const { consumeOAuthState, rejectPendingOAuthInteraction } = state;
+  const { now, getConnectionRow, state, store, setupPolicy, refreshCatalog, finishOAuthCatalogWithRecommendedDefaults, checkConnectionHealth, ensureDefaultOrganizationGrant, oauthEndpointsForConnection, exchangeOAuthToken, currentCloudConnector } = dependencies;
+  const { validateOAuthState, consumeOAuthState, rejectPendingOAuthInteraction } = state;
   const { createOrRotateOAuthSecret, oauthClientForConnection, syncCredentialBindings } = store;
   const { assertConnectorConnectionSetupEnabled } = setupPolicy;
   async function completeOAuthCallback(input: {
@@ -68,22 +71,70 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
     redirectUri: string;
     /** RFC 9207 `iss`, when the authorization server returns it. */
     iss?: string | null;
+    /** Short-lived sealed claim ID returned by Paperclip Cloud's MCP OAuth callback relay. */
+    relayClaimId?: string | null;
     actor?: ActorInfo;
   }): Promise<ConnectToolAppResult> {
     // Binding first, outcome second: the provider's report of a failure is only
     // acted on once the callback is bound to a state Paperclip issued and to the
     // actor that started the flow, so an unsolicited callback cannot drive any
-    // path here. Consuming the state up front is what makes a denial terminal —
-    // a refused request must not stay completable by a later code (PAP-17109).
+    // path here. For relayed callbacks, redeem the sealed claim before consuming
+    // the local state so a transient broker error stays retryable; then consume
+    // atomically before acting on the provider outcome (PAP-17109).
+    const validatedState = await validateOAuthState(input.state, input.actor);
+    const decodedVerifier = decodeOAuthStateCodeVerifier(validatedState.codeVerifier);
+    if (decodedVerifier.mode === "non_direct") {
+      throw badRequest("OAuth state does not belong to this callback flow", { code: "oauth_state_invalid" });
+    }
+    let effectiveCode = input.code ?? null;
+    let effectiveError = input.error ?? null;
+    let effectiveIss = input.iss ?? null;
+    let effectiveRedirectUri = input.redirectUri;
+    const effectiveCodeVerifier = decodedVerifier.codeVerifier;
+    if (decodedVerifier.mode === "cloud_relay") {
+      if (!input.relayClaimId) {
+        throw badRequest("OAuth callback is missing a relay claim identifier", { code: "oauth_relay_claim_missing" });
+      }
+      const relayClient = currentCloudConnector?.()?.mcpOAuthRelay ?? null;
+      if (!relayClient) {
+        throw unprocessable(
+          "Paperclip Cloud OAuth callback relay is not available on this instance yet",
+          { code: "paperclip_cloud_connector_unavailable" },
+        );
+      }
+      const relaySubject = validatedState.subjectUserId ?? validatedState.createdByActorId;
+      if (!relaySubject) {
+        throw forbidden("OAuth relay callback requires an authenticated subject");
+      }
+      const sealed = await relayClient.claim({
+        subject: relaySubject,
+        companyId: validatedState.companyId,
+        claimId: input.relayClaimId,
+        redemptionId: input.state,
+      });
+      if (sealed.redirectUri !== decodedVerifier.redirectUri) {
+        throw badRequest("OAuth relay callback URI did not match the started sign-in flow", {
+          code: "oauth_relay_binding_mismatch",
+        });
+      }
+      effectiveCode = sealed.code ?? null;
+      effectiveError = sealed.error ?? null;
+      effectiveIss = sealed.iss ?? null;
+      effectiveRedirectUri = decodedVerifier.redirectUri;
+    } else if (input.relayClaimId) {
+      throw badRequest("OAuth callback mode does not match the started sign-in flow", {
+        code: "oauth_relay_mode_mismatch",
+      });
+    }
     const stateRow = await consumeOAuthState(input.state, input.actor);
-    if (input.error) {
+    if (effectiveError) {
       // RFC 9207: an error from a server other than the one we sent the user to
       // is neither acted on nor shown.
       const errorConnection = await getConnectionRow(stateRow.connectionId, stateRow.companyId);
       const savedIssuer = oauthConfig(errorConnection).issuer;
-      assertOAuthCallbackIssuer(errorConnection, { issuer: typeof savedIssuer === "string" ? savedIssuer : null }, input.iss);
+      assertOAuthCallbackIssuer(errorConnection, { issuer: typeof savedIssuer === "string" ? savedIssuer : null }, effectiveIss);
       await rejectPendingOAuthInteraction(stateRow, input.actor);
-      const providerError = normalizeOAuthProviderError(input.error);
+      const providerError = normalizeOAuthProviderError(effectiveError);
       throw new HttpError(
         400,
         oauthProviderErrorMessage(
@@ -99,7 +150,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
     // Neither a code nor an error is not a usable answer either. It still spends
     // the request: the recovery is a fresh authorization, not a state left live
     // waiting for a better callback.
-    if (!input.code) throw badRequest("OAuth callback is missing a code");
+    if (!effectiveCode) throw badRequest("OAuth callback is missing a code");
 
     let connection = await getConnectionRow(
       stateRow.connectionId,
@@ -120,13 +171,13 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
     const galleryEntry = sourceTemplateKey
       ? getConnectableAppDefinition(sourceTemplateKey)
       : null;
-    assertOAuthRedirectConstraints(galleryEntry, input.redirectUri);
+    assertOAuthRedirectConstraints(galleryEntry, effectiveRedirectUri);
     const endpoints = await oauthEndpointsForConnection(
       connection,
       null,
-      input.redirectUri,
+      effectiveRedirectUri,
     );
-    assertOAuthCallbackIssuer(connection, endpoints, input.iss);
+    assertOAuthCallbackIssuer(connection, endpoints, effectiveIss);
     // Generic states created before requested scopes were persisted may still
     // complete after an upgrade. Keep their original cached/discovered scope set.
     const authorizedScopes = normalizeOauthScopes(
@@ -152,9 +203,9 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         oauthConfig(connection),
         client.clientSecret,
       ),
-      redirectUri: input.redirectUri,
-      codeVerifier: stateRow.codeVerifier,
-      code: input.code,
+      redirectUri: effectiveRedirectUri,
+      codeVerifier: effectiveCodeVerifier,
+      code: effectiveCode,
       resource: endpoints.resource,
     });
     if (sourceTemplateKey === "google-workspace") {

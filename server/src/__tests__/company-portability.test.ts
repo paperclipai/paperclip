@@ -635,6 +635,28 @@ describe("company portability", () => {
     expect(exported.warnings).toContain("Agent claudecoder PATH override was omitted from export because it is system-dependent.");
   });
 
+  it("exports saved instructions for an agent whose managed files still need migration", async () => {
+    // The instructions service owns the fallback; export must opt into it so
+    // one unmigrated agent cannot fail the whole package with a 503.
+    agentInstructionsSvc.exportFiles.mockImplementation(async (agent: { name: string }, options?: { savedRevisionsWhenFilesUnavailable?: boolean }) => {
+      if (agent.name === "CMO" && !options?.savedRevisionsWhenFilesUnavailable) {
+        throw Object.assign(new Error("Migrate managed agent files on their current server before replacing its filesystem"),
+          { status: 503, details: { code: "AGENT_FILES_MIGRATION_REQUIRED" } });
+      }
+      return agent.name === "CMO"
+        ? { files: { "AGENTS.md": "Saved CMO policy." }, entryFile: "AGENTS.md",
+          warnings: ['Agent "CMO" exported only its saved instruction revisions (AGENTS.md): its managed instruction files must first be migrated on the server that holds them.'] }
+        : { files: { "AGENTS.md": "You are ClaudeCoder." }, entryFile: "AGENTS.md", warnings: [] };
+    });
+
+    const exported = await exportCompanyAndAgents(companyPortabilityService({} as any));
+
+    expect(agentInstructionsSvc.exportFiles).toHaveBeenCalledWith(expect.objectContaining({ name: "CMO" }), { savedRevisionsWhenFilesUnavailable: true });
+    expect(asTextFile(exported.files["agents/cmo/AGENTS.md"])).toContain("Saved CMO policy.");
+    expect(asTextFile(exported.files["agents/claudecoder/AGENTS.md"])).toContain("You are ClaudeCoder.");
+    expect(exported.warnings).toContainEqual(expect.stringContaining('Agent "CMO" exported only its saved instruction revisions'));
+  });
+
   it("does not load or emit skills when agents are included but skills are disabled", async () => {
     const portability = companyPortabilityService({} as any);
 
