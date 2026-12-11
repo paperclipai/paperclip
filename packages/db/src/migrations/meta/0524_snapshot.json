@@ -1,5 +1,5 @@
 {
-  "id": "d8069d24-550c-4a51-b91e-c9d4f1cb2ca3",
+  "id": "0e86cb2e-b712-458f-ae37-bd2706f1775c",
   "prevId": "3fc0e194-e922-4e60-9237-00dd227a2bc8",
   "version": "7",
   "dialect": "postgresql",
@@ -1621,6 +1621,34 @@
           ],
           "isUnique": false,
           "where": "\"activity_log\".\"entity_type\" = 'issue' AND \"activity_log\".\"action\" NOT IN ('issue.read_marked', 'issue.read_unmarked', 'issue.inbox_archived', 'issue.inbox_unarchived')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_log_company_agent_issue_idx": {
+          "name": "activity_log_company_agent_issue_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "entity_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"activity_log\".\"entity_type\" = 'issue' AND \"activity_log\".\"agent_id\" IS NOT NULL",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -41140,6 +41168,34 @@
           "method": "btree",
           "with": {}
         },
+        "issue_comments_company_agent_author_idx": {
+          "name": "issue_comments_company_agent_author_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "author_agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issue_comments\".\"author_agent_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "issue_comments_company_issue_human_author_idx": {
           "name": "issue_comments_company_issue_human_author_idx",
           "columns": [
@@ -47499,6 +47555,34 @@
           "method": "btree",
           "with": {}
         },
+        "issues_company_agent_creator_idx": {
+          "name": "issues_company_agent_creator_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_by_agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issues\".\"created_by_agent_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "issues_company_project_non_conv_idx": {
           "name": "issues_company_project_non_conv_idx",
           "columns": [
@@ -48090,18 +48174,6 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
-        },
-        "label_key": {
-          "name": "label_key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "label_value": {
-          "name": "label_value",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
         },
         "color": {
           "name": "color",
