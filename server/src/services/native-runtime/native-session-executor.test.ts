@@ -21505,6 +21505,7 @@ describe("runnerd provider runtime wiring", () => {
       runnerLifecycle: "recoverable_failure",
       runnerSettled: true,
       runnerRecoverableFailure: "transport_reconnect_grace_exceeded",
+      runnerExitEvidence: "== plugin task status\nphase=completed\nexitCode=unreported\nsessionStateAvailable=true\ndurableState=read",
     };
     expect(caught).toBeInstanceOf(RemoteRunnerRecoveryError);
     expect(readRemoteRunnerRecoveryError(caught)).toEqual(expectedDiagnostic);
