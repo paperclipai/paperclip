@@ -93,6 +93,26 @@ export function isPrivateToolCallHttpRequest(url: string | undefined): boolean {
   return TOOL_CALL_HTTP_PATHS.some((pattern) => pattern.test(pathname));
 }
 
+const ISSUE_CONTENT_HTTP_ROUTES: ReadonlyArray<readonly [string, RegExp]> = [
+  ["POST", /^\/api\/companies\/[^/]+\/issues\/?$/i],
+  ["PATCH", /^\/api\/issues\/[^/]+\/?$/i],
+  ["PUT", /^\/api\/issues\/[^/]+\/title\/?$/i],
+  ["POST", /^\/api\/issues\/[^/]+\/comments\/?$/i],
+  ["PUT", /^\/api\/issues\/[^/]+\/documents\/[^/]+\/?$/i],
+];
+
+export function isPrivateIssueContentHttpRequest(
+  method: string | undefined,
+  url: string | undefined,
+): boolean {
+  if (!method || !url) return false;
+  const upperMethod = method.toUpperCase();
+  const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "");
+  return ISSUE_CONTENT_HTTP_ROUTES.some(
+    ([routeMethod, pattern]) => routeMethod === upperMethod && pattern.test(pathname),
+  );
+}
+
 /** Destination credentials stay private even on malformed settings requests. */
 export function isPrivateAgentObservabilityHttpRequest(url: string | undefined): boolean {
   if (!url) return false;
