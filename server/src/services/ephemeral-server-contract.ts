@@ -1,8 +1,10 @@
+import fs from "node:fs/promises";
+import path from "node:path";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
-import { agentFileRoots, agents, executionWorkspaces, heartbeatRuns, providerTraceRecords, type Db } from "@paperclipai/db";
+import { agentFileRoots, agentInstructionHeads, agents, executionWorkspaces, heartbeatRuns, providerTraceRecords, type Db } from "@paperclipai/db";
 import type { Config } from "../config.js";
 import { isValidLocalEncryptedMasterKey } from "../secrets/local-encrypted-provider.js";
-import { agentInstructionsBundleMode } from "./agent-instructions.js";
+import { agentInstructionsBundleMode, resolveManagedInstructionsRoot } from "./agent-instructions.js";
 import { skillInstallationMaintenance } from "./skill-installation-maintenance.js";
 import { hasLocalNativeHarnessObligations } from "./native-runtime/native-harness-backup-migration.js";
 import { findLocalNativeControllerObligation } from "./native-runtime/native-controller-migration.js";
@@ -90,24 +92,49 @@ async function settleRuntimeSkillObligations(db: Db, owned: () => Promise<boolea
 
 export const AGENT_FILES_BLOCKER = "agent_files_require_migration";
 
-const agentsWithoutFileRoot = (db: Db, adapterType?: string) => db.select({ id: agents.id, companyId: agents.companyId })
+const agentsWithoutFileRoot = (db: Db, adapterType?: string) => db.select({ id: agents.id, companyId: agents.companyId, adapterConfig: agents.adapterConfig })
   .from(agents).leftJoin(agentFileRoots, and(eq(agentFileRoots.companyId, agents.companyId), eq(agentFileRoots.agentId, agents.id)))
   .where(and(isNull(agentFileRoots.agentId), adapterType === undefined ? undefined : eq(agents.adapterType, adapterType)));
 
+const instructionConfigKeys = ["instructionsBundleMode", "instructionsRootPath", "instructionsEntryFile", "instructionsFilePath"];
+
+/** True only when nothing the agent-files migration would adopt exists for
+ * this agent: no saved instructions configuration, no instruction revision in
+ * the database, and no file in its local agent directory (instructions,
+ * adoption markers or receipts). The owner marker covers only the runner
+ * state directory, so this directory is checked on its own. */
+async function agentHoldsNoFiles(db: Db, agent: { id: string; companyId: string; adapterConfig: Record<string, unknown> | null }) {
+  const config = agent.adapterConfig ?? {};
+  if (instructionConfigKeys.some(key => config[key] !== undefined && config[key] !== null)) return false;
+  const [revision] = await db.select({ agentId: agentInstructionHeads.agentId }).from(agentInstructionHeads)
+    .where(and(eq(agentInstructionHeads.companyId, agent.companyId), eq(agentInstructionHeads.agentId, agent.id))).limit(1);
+  if (revision) return false;
+  const directory = path.dirname(resolveManagedInstructionsRoot(agent));
+  const entries = await fs.readdir(directory, { recursive: true, withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  return entries.every(entry => entry.isDirectory());
+}
+
 /** Headless agents created before their creation path initialized durable
- * files (Dec 2026) have no file root. They hold no files to adopt: the
- * headless adapter has no instructions bundle, and a volume-free server
- * requires durable agent files, so any file write would have created the root.
- * On a filesystem with the volume-free owner marker there is also no volume
- * that could hold their files. Give them the empty root their creation should
- * have committed, instead of refusing every restart (production,
- * 2026-12-11). Any other agent without a root still needs the agent-files
- * migration. */
+ * files (Dec 2026) have no file root. A headless agent created that way never
+ * saved files: the headless adapter has no instructions bundle, and a
+ * volume-free server requires durable agent files, so any file write would
+ * have created the root. Give such an agent the empty root its creation
+ * should have committed, instead of refusing every restart (production,
+ * 2026-12-11). An agent with any saved instructions or local files, for
+ * example one switched to headless after it saved files, and every other
+ * agent without a root, still needs the agent-files migration. */
 async function settleHeadlessAgentFileRoots(db: Db) {
   try {
-    const missing = await agentsWithoutFileRoot(db, "headless");
-    for (const agent of missing) await initializeDurableAgentFiles(db, agent);
-    if (missing.length) logger.info({ agents: missing.length }, "Volume-free server gave headless agents their empty durable file root");
+    let settled = 0;
+    for (const agent of await agentsWithoutFileRoot(db, "headless")) {
+      if (!await agentHoldsNoFiles(db, agent)) continue;
+      await initializeDurableAgentFiles(db, agent);
+      settled += 1;
+    }
+    if (settled) logger.info({ agents: settled }, "Volume-free server gave headless agents their empty durable file root");
     return (await agentsWithoutFileRoot(db).limit(1)).length === 0;
   } catch (error) {
     logger.warn({ err: error }, "Volume-free server could not give headless agents their durable file root");
