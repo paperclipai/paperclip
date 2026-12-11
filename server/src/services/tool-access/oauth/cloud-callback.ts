@@ -1,3 +1,5 @@
+import { logger } from "../../../middleware/logger.js";
+import { withManagedCallbackDiagnostic, type ManagedCallbackStage } from "../../managed-callback-diagnostic.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
 import type { createGitHubGrantContinuity } from "../github-grant-continuity.js";
 import { randomUUID } from "node:crypto";
@@ -50,10 +52,13 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
     error?: string | null;
     actor?: ActorInfo;
   }): Promise<ConnectToolAppResult> {
+    let callbackStage: ManagedCallbackStage = "state_validation";
+    return withManagedCallbackDiagnostic(async () => {
     // Keep the local state live until the sealed claim is in the durable vault.
     // The broker binds repeat claim requests to this stable state value, so a
     // transient broker, database, or secret-store failure can retry safely.
     const stateRow = await validateOAuthState(input.state, input.actor);
+    callbackStage = "connection_lookup";
     let connection = await getConnectionRow(
       stateRow.connectionId,
       stateRow.companyId,
@@ -80,6 +85,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
       ? connectionMethodForConnection(galleryEntry, connection)
       : null;
     const providerName = galleryEntry?.name ?? "Google Workspace";
+    callbackStage = "provider_response";
     if (input.error) {
       const consumedState = await consumeOAuthState(input.state, input.actor);
       await rejectPendingOAuthInteraction(consumedState, input.actor);
@@ -94,10 +100,12 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         },
       );
     }
+    callbackStage = "claim_identifier";
     if (!input.claimId)
       throw badRequest(
         `${providerName} callback is missing a claim identifier`,
       );
+    callbackStage = "connector_availability";
     const cloudConnector = currentCloudConnector();
     if (!cloudConnector) {
       throw unprocessable(
@@ -107,6 +115,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         },
       );
     }
+    callbackStage = "profile_validation";
     const subjectUserId = stateRow.subjectUserId;
     const subjectAgentId = stateRow.subjectAgentId;
     if (
@@ -124,6 +133,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
     const connectorSubject = subjectAgentId
       ? `agent:${subjectAgentId}`
       : subjectUserId!;
+    callbackStage = "claim";
     const credentials = await cloudConnector.claim({
       subject: connectorSubject,
       companyId: stateRow.companyId,
@@ -137,6 +147,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
       credentials.scopes = googleWorkspaceEffectiveScopes(requested, googleWorkspaceSubmittedScopesIn(credentials.scopes));
       if (!isGoogleWorkspaceScopeGrant(credentials.scopes)) throw unprocessable("Google did not grant any selected service permissions", { code: "oauth_scope_grant_invalid" });
     }
+    callbackStage = "offline_access";
     const refreshToken = credentials.refreshToken;
     if ((profile.provider === "google" || profile.provider === "asana" || profile.provider === "buffer") && !refreshToken) {
       throw unprocessable(
@@ -146,6 +157,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         },
       );
     }
+    callbackStage = "github_metadata";
     const githubMetadata =
       profile.provider === "github"
         ? await loadGitHubGrantMetadata(
@@ -154,6 +166,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
             credentials.appSlug,
           )
         : null;
+    callbackStage = "authorizing_user";
     const authorizingUserId =
       subjectUserId ??
       (stateRow.createdByActorType === "user"
@@ -164,6 +177,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         `A signed-in connection manager must authorize ${providerName}`,
       );
 
+    callbackStage = "credential_persistence";
     await db.transaction(async (tx) => {
       // Keep connector credential persistence serialized with membership
       // suspension, downgrade, and removal. A successful claim is only durable
@@ -452,12 +466,14 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
     emitConnectionUpdated(connection, preCloudCallbackLifecycle, "oauth_callback");
     // Binding registration is saved above before Cloud I/O. The continuity
     // worker drains it after activation, including after a callback/server crash.
+    callbackStage = "catalog_refresh";
     const refresh = await refreshCatalog(connection.id, input.actor, {
       enableAllByDefault: false,
       quarantineManagedOAuthDraft: shouldFinalizeManagedDefaults,
       skipDefaultProfileSync: true,
       credentialHeaders: { Authorization: `Bearer ${credentials.accessToken}` },
     });
+    callbackStage = "recommended_defaults";
     const recommended = recommendedDefaultsForApp(galleryEntry!, method.key);
     const suggestedDefaults = subjectAgentId
       ? { ...recommended, access: { agentIds: [subjectAgentId] } as const }
@@ -493,6 +509,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         ? { ...entry, status: "active" as const }
         : entry,
     );
+    callbackStage = "result";
     const [application] = await db
       .select()
       .from(toolApplications)
@@ -506,6 +523,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
       suggestedDefaults,
       auth: null,
     };
+    }, () => callbackStage, diagnostic => logger.warn(diagnostic, "Managed connector callback failed"));
   }
   return completePaperclipCloudConnectorCallback;
 }
