@@ -6,6 +6,10 @@ import { connectionCredentialConfigPath } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { CONNECTION_OAUTH_TOKEN_CONFIG_PATHS, secretService } from "./secrets.js";
 
+function isConnectionOAuthTokenPath(configPath: string) {
+  return (CONNECTION_OAUTH_TOKEN_CONFIG_PATHS as readonly string[]).includes(configPath);
+}
+
 export { connectionCredentialConfigPath } from "@paperclipai/shared";
 
 type CredentialDb = Parameters<typeof secretService>[0];
@@ -80,7 +84,10 @@ export async function writeConnectionCredential(
     description: `Credential for ${input.connectionName} (${input.configPath}).`,
   };
   if (!input.ownerUserId) {
-    return { secret: await vault.create(input.companyId, { ...metadata, value: input.value }, input.actor), created: true, definitionId: null };
+    const secret = isConnectionOAuthTokenPath(input.configPath)
+      ? await vault.createSystemSecret(input.companyId, { ...metadata, value: input.value }, "connection_oauth", input.actor ?? undefined)
+      : await vault.create(input.companyId, { ...metadata, value: input.value }, input.actor);
+    return { secret, created: true, definitionId: null };
   }
   let definition = input.definitionKey ? (await db.select().from(userSecretDefinitions).where(and(
     eq(userSecretDefinitions.companyId, input.companyId), eq(userSecretDefinitions.key, input.definitionKey),
@@ -193,7 +200,7 @@ export async function readConnectionGrantCredentialStates(db: Pick<Db, "select">
     const paths = new Set<string>();
     for (const ref of input.grant.credentialSecretRefs) {
       checkBudget();
-      if (!(CONNECTION_OAUTH_TOKEN_CONFIG_PATHS as readonly string[]).includes(ref.configPath)) continue;
+      if (!isConnectionOAuthTokenPath(ref.configPath)) continue;
       if (paths.has(ref.configPath)) return;
       paths.add(ref.configPath);
       requests.push({ input, ref });

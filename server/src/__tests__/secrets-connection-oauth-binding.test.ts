@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { eq } from "drizzle-orm";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
@@ -15,7 +17,7 @@ import {
   toolConnections,
 } from "@paperclipai/db";
 import { secretService, systemPurposeAllowsResolution } from "../services/secrets.js";
-import { resolveConnectionGrantSecret } from "../services/connection-credentials.js";
+import { resolveConnectionGrantSecret, writeConnectionCredential } from "../services/connection-credentials.js";
 import { createOAuthCredentialStore } from "../services/tool-access/oauth/credential-store.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -207,5 +209,55 @@ describeEmbeddedPostgres("connection OAuth token secrets", () => {
       consumerType: "tool_connection", consumerId: connectionId, actorType: "system", actorId: null,
     });
     expect(resolved.value).toBe("fixture-store-access");
+  });
+
+  it("tags new organization OAuth tokens and hides them from the secrets list", async () => {
+    const { companyId, agentId, connectionId } = await seed();
+    const svc = secretService(db);
+    const access = await writeConnectionCredential(db, {
+      companyId, connectionName: "Workspace", configPath: "oauth.access_token", label: "Access token", value: "fixture-new-access",
+    });
+    const clientSecret = await writeConnectionCredential(db, {
+      companyId, connectionName: "Workspace", configPath: "oauth.client_secret", label: "Client secret", value: "fixture-client-secret",
+    });
+    expect(access.secret.systemPurpose).toBe("connection_oauth");
+    expect(clientSecret.secret.systemPurpose).toBeNull();
+    const listed = (await svc.list(companyId)).map((secret) => secret.id);
+    expect(listed).not.toContain(access.secret.id);
+    expect(listed).toContain(clientSecret.secret.id);
+    await expect(svc.resolveSecretValue(companyId, access.secret.id, "latest", {
+      accessContext: { consumerType: "tool_connection", consumerId: connectionId, configPath: "oauth.access_token", actorType: "system", actorId: null },
+    })).resolves.toBe("fixture-new-access");
+    await expect(svc.createBinding({ companyId, secretId: access.secret.id, targetType: "agent", targetId: agentId,
+      configPath: "env.SIGN_IN_TOKEN" })).rejects.toMatchObject({ status: 403 });
+    await svc.rotate(access.secret.id, { value: "fixture-rotated-access" });
+    expect((await svc.getById(access.secret.id))?.systemPurpose).toBe("connection_oauth");
+  });
+
+  it("backfills the purpose on existing connection OAuth token rows only", async () => {
+    const { companyId, connectionId } = await seed();
+    const svc = secretService(db);
+    const access = await svc.create(companyId, { name: "Old access", key: `old_access_${randomUUID().slice(0, 8)}`, provider: "local_encrypted", value: "fixture-old-access" });
+    const direct = await svc.create(companyId, { name: "Old direct", key: `old_direct_${randomUUID().slice(0, 8)}`, provider: "local_encrypted", value: "fixture-old-direct" });
+    const clientSecret = await svc.create(companyId, { name: "Old client", key: `old_client_${randomUUID().slice(0, 8)}`, provider: "local_encrypted", value: "fixture-old-client" });
+    const unrelated = await svc.create(companyId, { name: "Unrelated", key: `unrelated_${randomUUID().slice(0, 8)}`, provider: "local_encrypted", value: "fixture-unrelated" });
+    await db.insert(connectionGrants).values({
+      companyId, connectionId, kind: "organization",
+      credentialSecretRefs: [
+        { secretId: access.id, versionSelector: "latest", configPath: "oauth.refresh_token" },
+        { secretId: clientSecret.id, versionSelector: "latest", configPath: "oauth.client_secret" },
+      ],
+    });
+    await db.update(toolConnections).set({
+      credentialSecretRefs: [{ secretId: direct.id, versionSelector: "latest", configPath: "oauth.access_token" }],
+    }).where(eq(toolConnections.id, connectionId));
+    const migration = readFileSync(fileURLToPath(new URL(
+      "../../../packages/db/src/migrations/0526_connection_oauth_secret_purpose.sql", import.meta.url)), "utf8");
+    await db.execute(sql.raw(migration));
+    const purposeOf = async (id: string) => (await svc.getById(id))?.systemPurpose ?? null;
+    expect(await purposeOf(access.id)).toBe("connection_oauth");
+    expect(await purposeOf(direct.id)).toBe("connection_oauth");
+    expect(await purposeOf(clientSecret.id)).toBeNull();
+    expect(await purposeOf(unrelated.id)).toBeNull();
   });
 });
