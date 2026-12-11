@@ -447,6 +447,7 @@ async function runCoalescedChannelPostsBatch(
               ? item.actor.agentId!
               : (item.actor.userId ?? "local-board"),
           agentId: item.actor.agentId,
+          apiKeyId: item.actor.keyId ?? null,
           issueId: pi.newIssueId,
           responsibleUserIdOverride: item.actor.responsibleUserId,
           action:

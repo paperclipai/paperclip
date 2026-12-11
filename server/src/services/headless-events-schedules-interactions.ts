@@ -391,6 +391,7 @@ export async function askOnIssue(
           ? actor.agentId ?? "unknown-agent"
           : actor.userId ?? "board",
       agentId: actor.agentId ?? null,
+      apiKeyId: actor.keyId ?? null,
       responsibleUserId: actor.responsibleUserId ?? null,
       action: "issue.thread_interaction_created",
       entityType: "issue",
@@ -618,6 +619,7 @@ export async function confirmOnIssue(
           ? actor.agentId ?? "unknown-agent"
           : actor.userId ?? "board",
       agentId: actor.agentId ?? null,
+      apiKeyId: actor.keyId ?? null,
       responsibleUserId: actor.responsibleUserId ?? null,
       action: "issue.thread_interaction_created",
       entityType: "issue",
@@ -931,6 +933,7 @@ async function resolveInteractionOnIssue(
           ? actor.agentId ?? "unknown-agent"
           : actor.userId ?? "board",
       agentId: actor.agentId ?? null,
+      apiKeyId: actor.keyId ?? null,
       responsibleUserId: actor.responsibleUserId ?? null,
       action:
         decision === "approve"
@@ -1218,6 +1221,7 @@ export async function createSchedule(
           ? actor.agentId ?? "unknown-agent"
           : actor.userId ?? "board",
       agentId: actor.agentId ?? null,
+      apiKeyId: actor.keyId ?? null,
       responsibleUserId: actor.responsibleUserId ?? null,
       action: "schedule.created",
       entityType: "scheduled_board_post",
@@ -1435,6 +1439,7 @@ export async function cancelSchedule(
           ? actor.agentId ?? "unknown-agent"
           : actor.userId ?? "board",
       agentId: actor.agentId ?? null,
+      apiKeyId: actor.keyId ?? null,
       responsibleUserId: actor.responsibleUserId ?? null,
       action: "schedule.cancelled",
       entityType: "scheduled_board_post",

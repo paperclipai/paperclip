@@ -264,6 +264,7 @@ async function runCoalescedCommentsBatch(
                 ? item.actor.agentId!
                 : (item.actor.userId ?? "local-board"),
             agentId: item.actor.agentId,
+            apiKeyId: item.actor.keyId ?? null,
             issueId: item.targetIssue.id,
             responsibleUserIdOverride: item.actor.responsibleUserId,
             action: "issue.comment_added",
