@@ -34,6 +34,7 @@ const AGENTMAIL_EMAIL_CONTRACT = {
           bcc: { type: "array", items: { type: "string" } },
           subject: { type: "string" },
           text: { type: "string" },
+          html: { type: "string" },
           attachmentIds: { type: "array", items: { type: "string" } },
           idempotencyKey: { type: "string" },
         },
