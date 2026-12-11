@@ -142,19 +142,23 @@ describe("AppsConnect SparkMaaS preset", () => {
     });
   }
 
-  it("saves the supplied credential separately from the endpoint and both model IDs", async () => {
+  it.each([false, true])("saves one model editor's selection separately from credentials (override=%s)", async (override) => {
     mocks.searchParams = new URLSearchParams({ source: "sparkmaas" });
     renderAppsConnect();
     await vi.waitFor(() => expect(host.textContent).toContain("SparkMaaS"));
     expect((host.querySelector('[aria-label="Provider URL"]') as HTMLInputElement).value).toBe("https://maas-api.cn-huabei-1.xf-yun.com/v2");
-    expect((host.querySelector('[aria-label="Model IDs"]') as HTMLInputElement).value).toBe("spark-x2.6, spark-x2.6-4b");
+    flushSync(() => Array.from(host.querySelectorAll("button")).find(button => button.textContent?.trim() === "Change")!.click());
+    expect(host.querySelectorAll('[aria-label="Model IDs"]')).toHaveLength(1);
+    const modelInput = host.querySelector<HTMLInputElement>('[aria-label="Model IDs"]')!;
+    expect(modelInput.value).toBe("spark-x2.6, spark-x2.6-4b");
+    if (override) fill(modelInput, "spark-x2.6-4b");
     expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
     fill(host.querySelector('input[type="password"]')!, "fixture-spark-key");
     await vi.waitFor(() => expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(false));
     flushSync(() => host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
     await vi.waitFor(() => expect(aiConnectionsApi.create).toHaveBeenCalledWith("company-1", expect.objectContaining({
       provider: "openai", method: "api_key", apiKey: "fixture-spark-key", name: "Company SparkMaaS",
-      routing: { kind: "gateway", protocol: "chat", auth: "bearer", baseUrl: "https://maas-api.cn-huabei-1.xf-yun.com/v2", models: [{ id: "spark-x2.6", label: "Spark-X2.6" }, { id: "spark-x2.6-4b", label: "Spark-X2.6-4B" }] },
+      routing: { kind: "gateway", protocol: "chat", auth: "bearer", baseUrl: "https://maas-api.cn-huabei-1.xf-yun.com/v2", models: override ? [{ id: "spark-x2.6-4b", label: "Spark-X2.6-4B" }] : [{ id: "spark-x2.6", label: "Spark-X2.6" }, { id: "spark-x2.6-4b", label: "Spark-X2.6-4B" }] },
     })));
     await vi.waitFor(() => expect((host.querySelector('input[type="password"]') as HTMLInputElement).value).toBe(""));
   });
@@ -169,6 +173,8 @@ describe("AppsConnect SparkMaaS preset", () => {
     await vi.waitFor(() => expect(host.querySelector('[aria-label="Provider URL"]')).not.toBeNull());
     expect((host.querySelector('[aria-label="Provider URL"]') as HTMLInputElement).value).toBe("https://maas-api.cn-huabei-1.xf-yun.com/v2/");
     expect((host.querySelector('[aria-label="Model IDs"]') as HTMLInputElement).value).toBe("spark-x2.6-4b");
+    expect(host.querySelectorAll('[aria-label="Model IDs"]')).toHaveLength(1);
+    expect((host.querySelector('[aria-label="Model IDs"]') as HTMLInputElement).disabled).toBe(true);
     expect((host.querySelector('[aria-label="Provider URL"]') as HTMLInputElement).disabled).toBe(true);
   });
 });

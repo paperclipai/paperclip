@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import {
   aiProviderRoutingSchema,
   aiProviderSetupPreset,
@@ -34,9 +35,6 @@ describe("provider routing", () => {
     expect(Object.entries(hermes.env).filter(([, value]) => value === "test-credential").map(([name]) => name)).toEqual(["OPENAI_API_KEY"]);
     expect(hermes.hermesConfig).toContain('provider: "paperclip-sparkmaas"');
     expect(hermes.hermesConfig).not.toContain("max_completion_tokens");
-    expect(hermes.hermesProviderPlugin).toContain('env_vars=("OPENAI_API_KEY",)');
-    expect(hermes.hermesProviderPlugin).toContain("forwards_max_tokens=True");
-    expect(hermes.hermesProviderPlugin).toContain('return "max_completion_tokens"');
     expect(hermes.hermesConfig).not.toContain("test-credential");
     const home = await mkdtemp(path.join(os.tmpdir(), "paperclip-sparkmaas-"));
     try {
@@ -47,6 +45,58 @@ describe("provider routing", () => {
       expect(await readFile(path.join(pluginHome, "__init__.py"), "utf8")).toBe(hermes.hermesProviderPlugin);
       expect(hermes.hermesProviderPlugin).not.toContain("test-credential");
       expect(await readFile(path.join(pluginHome, "plugin.yaml"), "utf8")).toContain("kind: model-provider");
+      const loaded = JSON.parse(execFileSync(process.platform === "win32" ? "python" : "python3", ["-I", "-c", `
+import json, runpy, sys, types
+
+registry = []
+providers = types.ModuleType("providers")
+providers.register_provider = registry.append
+base = types.ModuleType("providers.base")
+base.ProviderProfile = types.SimpleNamespace
+sys.modules.update({"providers": providers, "providers.base": base})
+runpy.run_path(sys.argv[1])
+assert len(registry) == 1
+profile = registry[0]
+model = sys.argv[2]
+endpoint = sys.argv[3]
+budgets = [None, 0, -1, 1, 128, 8192, 8193]
+cases = []
+for reasoning in [None, {"enabled": False}, {"enabled": True}]:
+    for budget in budgets:
+        context = {} if budget is None else {"max_tokens": budget}
+        before = dict(context)
+        extras, overrides = profile.build_api_kwargs_extras(reasoning_config=reasoning, **context)
+        assert context == before
+        cases.append({"reasoning": reasoning, "budget": budget, "extras": extras, "overrides": overrides})
+print(json.dumps({
+    "name": profile.name,
+    "env_vars": profile.env_vars,
+    "secret_env_vars": profile.secret_env_vars,
+    "default_aux_model": profile.default_aux_model,
+    "default_max_tokens": profile.default_max_tokens,
+    "forwards_max_tokens": profile.forwards_max_tokens,
+    "reasoning": profile.default_reasoning_config(model),
+    "token_params": [profile.max_tokens_param(base_url=url, model=model) for url in
+        [endpoint, endpoint + "/", "", "https://other.example/v2", endpoint + "/other", endpoint + "?query=1"]],
+    "cases": cases,
+}))
+`, path.join(pluginHome, "__init__.py"), model, route.baseUrl!], { encoding: "utf8", timeout: 10_000 }));
+      expect(loaded).toMatchObject({
+        name: "paperclip-sparkmaas",
+        env_vars: ["OPENAI_API_KEY"],
+        secret_env_vars: ["OPENAI_API_KEY"],
+        default_aux_model: model,
+        default_max_tokens: 8192,
+        forwards_max_tokens: true,
+        reasoning: { enabled: false },
+        token_params: ["max_completion_tokens", "max_completion_tokens", null, null, null, null],
+      });
+      expect(loaded.cases).toEqual([null, { enabled: false }, { enabled: true }].flatMap(reasoning =>
+        [null, 0, -1, 1, 128, 8192, 8193].map(budget => ({
+          reasoning, budget,
+          extras: { thinking: { type: reasoning?.enabled ? "enabled" : "disabled" }, top_p: 0.95 },
+          overrides: { temperature: 1 },
+        }))));
     } finally {
       await rm(home, { recursive: true, force: true });
     }
