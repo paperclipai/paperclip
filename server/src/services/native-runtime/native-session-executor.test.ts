@@ -20132,6 +20132,464 @@ describe("runnerd provider runtime wiring", () => {
     expect(existsSync(join(root, "control-plane", "control-plane-state.json"))).toBe(true);
   });
 
+  it.each([
+    { scenario: "rotated-exited", runnerPhase: "rotated", alive: false, controlPlanePhase: "staged" },
+    { scenario: "rotated-live", runnerPhase: "rotated", alive: true, controlPlanePhase: "warm-transition" },
+    { scenario: "source-exited", runnerPhase: "source", alive: false, controlPlanePhase: "staged" },
+    { scenario: "activated-before-reattach", runnerPhase: "activated-before-reattach", alive: false, controlPlanePhase: "activated" },
+    { scenario: "activated-during-recover", runnerPhase: "activated-during-recover", alive: false, controlPlanePhase: "staged" },
+  ] as const)(
+    "replaces a staged remote reattachment across authority states cleanly ($scenario)",
+    async ({ scenario, runnerPhase, alive, controlPlanePhase }) => {
+      const current = scopedNativeExecution(`staged-replacement-${scenario}`);
+      const runnerVersion = "admitted-version";
+      const runnerDigest = `sha256:${"a".repeat(64)}`;
+      const sourceIdentity = {
+        runId: `source-run-${scenario}`,
+        normalizedSessionId: current.session.normalizedSessionId!,
+        runnerInstanceId: "staged-codex-runner",
+        environmentLeaseId: "staged-lease",
+        turnId: `turn_source_${randomUUID()}`,
+        itemId: `item_source_${randomUUID()}`,
+      };
+      const targetIdentity = {
+        ...sourceIdentity,
+        runId: current.binding.runId,
+        turnId: `turn_target_${randomUUID()}`,
+        itemId: `item_target_${randomUUID()}`,
+      };
+      const root = await initializeScopedRunnerRoot(current, sourceIdentity.runnerInstanceId);
+      const controller = new DurablePrpControlPlane({
+        stateDirectory: join(root, "control-plane"),
+        identity: sourceIdentity,
+        expectedRunnerVersion: runnerVersion,
+        expectedRunnerDigest: runnerDigest,
+      });
+      controller.stageRunAttachment(targetIdentity, {
+        provider: { kind: "codex", instructions: "prepared attachment grant" },
+      });
+      await controller.stop();
+
+      const canonical = (value: unknown): string => Array.isArray(value)
+        ? `[${value.map(canonical).join(",")}]`
+        : value && typeof value === "object"
+          ? `{${Object.keys(value).sort().filter(key => (value as Record<string, unknown>)[key] !== undefined)
+              .map(key => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(",")}}`
+          : JSON.stringify(value);
+      const digest = (value: unknown) => createHash("sha256").update(canonical(value)).digest("hex");
+
+      const corePath = join(root, "control-plane", "control-plane-state.json");
+      const savedControl = JSON.parse(await readFile(corePath, "utf8")) as Record<string, unknown>;
+      const expiresAtUnixMs = Date.now() + 300_000;
+      const leaseId = "lease-warm-1";
+      const credentialId = "cred-warm-1";
+      const commandId = `cmd-attach-${randomUUID()}`;
+      const commandWire = {
+        schema: "paperclip.prp.command.v3",
+        commandId,
+        controllerSeq: 1,
+        type: "run.attach",
+        payload: {
+          provider: { kind: "codex", instructions: "prepared attachment grant" },
+          paperclipNextAuthority: {
+            identity: targetIdentity,
+            connection: { mode: "external" },
+          },
+        },
+        issuedAt: new Date().toISOString(),
+        deadlineAt: null,
+        precondition: null,
+      };
+      const attachResult = {
+        status: "completed",
+        commandId,
+        commandType: "run.attach",
+        controllerSeq: 1,
+        result: {},
+      };
+      const receiptBody = {
+        schema: "paperclip.runner.warm-transition.v1",
+        oldIdentity: sourceIdentity,
+        newIdentity: targetIdentity,
+        commandId,
+        controllerSeq: 1,
+        commandFingerprint: digest(commandWire),
+        resultDigest: digest(attachResult),
+        oldAckedSourceSeq: 0,
+        connection: { mode: "external" },
+        runnerVersion,
+        runnerDigest,
+        leaseId,
+        leaseExpiresAtUnixMs: expiresAtUnixMs,
+        leaseRevocationEpoch: 0,
+      };
+      const receipt = { ...receiptBody, transitionId: digest(receiptBody) };
+      const leaseRecord = {
+        credentialId,
+        leaseId,
+        authKeyDigest: `sha256:${"b".repeat(64)}`,
+        identity: sourceIdentity,
+        protocolVersion: 3,
+        runnerVersion,
+        runnerDigest,
+        issuedAt: new Date().toISOString(),
+        expiresAt: new Date(expiresAtUnixMs).toISOString(),
+        expiresAtUnixMs,
+        revocationEpoch: 0,
+        revokedAt: null,
+      };
+      const warmCommand = { ...commandWire, status: "completed", result: attachResult };
+      const stagedWithCommand = {
+        sourceIdentity,
+        targetIdentity,
+        templateDigest: (savedControl.stagedRunAttachment as { templateDigest: string }).templateDigest,
+        commandId,
+      };
+      if (controlPlanePhase === "warm-transition") {
+        await writeFile(corePath, JSON.stringify({
+          ...savedControl,
+          stagedRunAttachment: stagedWithCommand,
+          leases: { [credentialId]: leaseRecord },
+          commands: [warmCommand],
+          warmTransition: {
+            receipt,
+            phase: "prepared",
+            credentialId,
+            command: warmCommand,
+          },
+        }));
+      } else if (controlPlanePhase === "activated") {
+        await writeFile(corePath, JSON.stringify({
+          ...savedControl,
+          identity: targetIdentity,
+          stagedRunAttachment: stagedWithCommand,
+          leases: { [credentialId]: leaseRecord },
+          commands: [warmCommand],
+          completedWarmTransition: {
+            receipt,
+            phase: "activated",
+            credentialId,
+            command: warmCommand,
+          },
+        }));
+      }
+
+      const rotatedRunnerState = {
+        schema: "paperclip.runner.durable.state.warm-transition.v1",
+        ...targetIdentity,
+        lifecycle: alive ? "ready" : "suspended",
+        ackedSourceSeq: 0,
+        nextSourceSeq: 1,
+        outbox: [],
+        pendingTerminalDelivery: null,
+        pendingProviderCleanup: null,
+        warmTransition: {
+          receipt,
+          phase: "activating",
+          command: commandWire,
+          result: attachResult,
+        },
+      };
+      const sourceRunnerState = {
+        ...durableRunnerState(sourceIdentity, "suspended"),
+        outbox: [],
+        pendingTerminalDelivery: null,
+        pendingProviderCleanup: null,
+      };
+      const activatedRunnerState = {
+        ...durableRunnerState(targetIdentity, "suspended"),
+        outbox: [],
+        pendingTerminalDelivery: null,
+        pendingProviderCleanup: null,
+      };
+
+      const savedWithTemplate = JSON.parse(await readFile(corePath, "utf8")) as {
+        stagedRunAttachment: { templateDigest: string };
+      };
+      const restore = vi.spyOn(runnerCheckpoint, "restoreNativeRunnerCheckpoint").mockResolvedValue(null);
+      const header = vi.spyOn(runnerCheckpoint, "loadNativeRunnerCheckpointHeader").mockResolvedValue("staged header");
+      const verify = vi.spyOn(stagedAttachmentRecovery, "resolveNativeStagedAttachmentRecovery").mockResolvedValue({
+        currentExecution: structuredClone(current),
+        sourceIdentity,
+        targetIdentity,
+        protocolIdentity: controlPlanePhase === "activated" ? targetIdentity : sourceIdentity,
+        phase: controlPlanePhase === "activated" ? "activated" : "staged",
+        templateDigest: savedWithTemplate.stagedRunAttachment.templateDigest,
+        runnerVersion,
+        runnerDigest,
+      } as never);
+      onTestFinished(() => {
+        restore.mockRestore();
+        header.mockRestore();
+        verify.mockRestore();
+      });
+
+      let runnerStopped = !alive;
+      let sessionArchived = false;
+      let activeRunnerState: Record<string, unknown> = scenario === "rotated-live"
+        ? rotatedRunnerState
+        : controlPlanePhase === "activated"
+          ? activatedRunnerState
+          : sourceRunnerState;
+      const execute = vi.fn(async (request: { args: string[] }) => {
+        const script = request.args[1] ?? "";
+        if (script.includes(".continuity-break-")) sessionArchived = true;
+        if (request.args[2] === "paperclip-runner-recovery-check") {
+          const signalled = script.includes('kill -"$6"');
+          const exitCode = runnerStopped ? 45 : 0;
+          if (signalled) runnerStopped = true;
+          return { exitCode, timedOut: false, stderr: "", stdout: "" };
+        }
+        if (sessionArchived && script.includes("runner-state.json")) {
+          return { exitCode: 1, timedOut: false, stderr: "", stdout: "" };
+        }
+        return {
+          exitCode: 0,
+          timedOut: false,
+          stderr: "",
+          stdout: request.args[0] === "--build-metadata"
+            ? JSON.stringify({
+                schema: "paperclip-runner/runnerd-build-metadata/v1",
+                binaryName: "paperclip-runnerd",
+                packageName: "@paperclipai/paperclip-runner",
+                binaryContractVersion: 2,
+                durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"],
+                prpTransportModes: ["listen_ws"],
+              })
+            : script.includes("base64")
+              ? Buffer.from(JSON.stringify(activeRunnerState)).toString("base64")
+              : script.includes("cat --")
+                ? `nonce\n929\n2026-09-19T10:00:00.000Z\n${sourceIdentity.runnerInstanceId}\nlinux:abcd-1234:100\n`
+                : "",
+        };
+      });
+
+      state.createBackend.mockClear();
+      state.createTransport.mockClear();
+      const nativeIdentity = { ...current.binding, sessionId: current.session.normalizedSessionId! };
+      const openSession = vi.fn(async () => ({ close: async () => undefined, identity: () => nativeIdentity }));
+      const freshOpenSession = vi.fn(async () => ({ close: async () => undefined, identity: () => nativeIdentity }));
+      state.createBackend
+        .mockReturnValueOnce({ kind: "test", openSession, descriptor: () => ({ name: "staged-reattached" }) } as never)
+        .mockReturnValueOnce({ kind: "test", openSession: freshOpenSession, descriptor: () => ({ name: "replacement" }) } as never);
+
+      const backend = await createRunnerdBackend({
+        db: leaseDb(current),
+        execution: current,
+        runnerInstanceId: sourceIdentity.runnerInstanceId,
+        runnerIngressAuthorized: true,
+        controllerPersistence: { bootId: "successor", runnerArtifact: { version: runnerVersion, digest: runnerDigest } },
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          remoteCwd: "/workspace",
+          environmentId: "environment",
+          leaseId: sourceIdentity.environmentLeaseId,
+          providerKey: "daytona",
+          runner: { execute },
+          effectiveCapabilities: { runnerWebSocketIngress: true },
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" },
+        } as never,
+        restartRecovery: {
+          kind: "reattach_remote_runner",
+          runId: current.binding.runId,
+          leaseOwner: "controller",
+          controllerGeneration: 2,
+          providerAttempt: 2,
+          restartKind: "hard",
+          recoveryRequestId: null,
+          remote: { providerLeaseId: "sandbox", remoteCwd: "/workspace" },
+        },
+      });
+
+      if (scenario === "rotated-exited") {
+        // Simulate issueWarmTransitionBootstrapTicket + runnerd advancing runner-state.json to targetIdentity and suspending during recoverSession.
+        await writeFile(corePath, JSON.stringify({
+          ...savedControl,
+          stagedRunAttachment: stagedWithCommand,
+          leases: { [credentialId]: leaseRecord },
+          commands: [warmCommand],
+          warmTransition: {
+            receipt,
+            phase: "prepared",
+            credentialId,
+            command: warmCommand,
+          },
+        }));
+        activeRunnerState = rotatedRunnerState;
+      } else if (runnerPhase === "activated-during-recover") {
+        // Simulate run.attach completing warm activation during recoverSession before thread/read failed.
+        await writeFile(corePath, JSON.stringify({
+          ...savedControl,
+          identity: targetIdentity,
+          stagedRunAttachment: stagedWithCommand,
+          commands: [warmCommand],
+          leases: { [credentialId]: leaseRecord },
+          completedWarmTransition: {
+            receipt,
+            phase: "activated",
+            credentialId,
+            command: warmCommand,
+          },
+        }));
+        activeRunnerState = activatedRunnerState;
+      }
+
+      const replaced = await backend.openReplacementSession!({ identity: nativeIdentity } as never, {} as never);
+      expect(runnerStopped).toBe(true);
+      if (alive) {
+        const signalIndex = execute.mock.calls.findIndex(([request]) => request.args[1]?.includes('kill -"$6"'));
+        const archiveIndex = execute.mock.calls.findIndex(([request]) => request.args[1]?.includes(".continuity-break-"));
+        expect(signalIndex).toBeGreaterThanOrEqual(0);
+        expect(signalIndex).toBeLessThan(archiveIndex);
+      } else {
+        expect(execute.mock.calls.some(([request]) => request.args[1]?.includes('kill -"$6"'))).toBe(false);
+      }
+      expect(execute.mock.calls.some(([request]) => request.args[1]?.includes(".continuity-break-"))).toBe(true);
+      expect(backend.descriptor()).toEqual({ name: "replacement" });
+      expect(backend.bindManagedSession(replaced)).toBe(replaced);
+      expect(freshOpenSession).toHaveBeenCalledOnce();
+      expect(state.createBackend).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(["probe-timeout", "corrupt-warm-transition", "foreign-runner-identity"] as const)(
+    "refuses a staged remote replacement when stop proof fails closed (%s)",
+    async failureMode => {
+      const current = scopedNativeExecution(`staged-replacement-refuse-${failureMode}`);
+      const runnerVersion = "admitted-version";
+      const runnerDigest = `sha256:${"a".repeat(64)}`;
+      const sourceIdentity = {
+        runId: `source-run-${failureMode}`,
+        normalizedSessionId: current.session.normalizedSessionId!,
+        runnerInstanceId: "staged-codex-runner",
+        environmentLeaseId: "staged-lease",
+        turnId: `turn_source_${randomUUID()}`,
+        itemId: `item_source_${randomUUID()}`,
+      };
+      const targetIdentity = {
+        ...sourceIdentity,
+        runId: current.binding.runId,
+        turnId: `turn_target_${randomUUID()}`,
+        itemId: `item_target_${randomUUID()}`,
+      };
+      const root = await initializeScopedRunnerRoot(current, sourceIdentity.runnerInstanceId);
+      const controller = new DurablePrpControlPlane({
+        stateDirectory: join(root, "control-plane"),
+        identity: sourceIdentity,
+        expectedRunnerVersion: runnerVersion,
+        expectedRunnerDigest: runnerDigest,
+      });
+      controller.stageRunAttachment(targetIdentity, {
+        provider: { kind: "codex", instructions: "prepared attachment grant" },
+      });
+      await controller.stop();
+
+      const corePath = join(root, "control-plane", "control-plane-state.json");
+      const savedControlBytes = await readFile(corePath, "utf8");
+      const savedControl = JSON.parse(savedControlBytes) as {
+        stagedRunAttachment: { templateDigest: string };
+      };
+      const restore = vi.spyOn(runnerCheckpoint, "restoreNativeRunnerCheckpoint").mockResolvedValue(null);
+      const header = vi.spyOn(runnerCheckpoint, "loadNativeRunnerCheckpointHeader").mockResolvedValue("staged header");
+      const verify = vi.spyOn(stagedAttachmentRecovery, "resolveNativeStagedAttachmentRecovery").mockResolvedValue({
+        currentExecution: structuredClone(current),
+        sourceIdentity,
+        targetIdentity,
+        protocolIdentity: sourceIdentity,
+        phase: "staged",
+        templateDigest: savedControl.stagedRunAttachment.templateDigest,
+        runnerVersion,
+        runnerDigest,
+      } as never);
+      onTestFinished(() => {
+        restore.mockRestore();
+        header.mockRestore();
+        verify.mockRestore();
+      });
+
+      const sourceRunnerState = {
+        ...durableRunnerState(sourceIdentity, "suspended"),
+        outbox: [],
+        pendingTerminalDelivery: null,
+        pendingProviderCleanup: null,
+      };
+      let replacementPhase = false;
+      const execute = vi.fn(async (request: { args: string[] }) => {
+        const script = request.args[1] ?? "";
+        if (request.args[2] === "paperclip-runner-recovery-check") {
+          if (replacementPhase && failureMode === "probe-timeout") {
+            return { exitCode: 0, timedOut: true, stderr: "", stdout: "" };
+          }
+          return { exitCode: 45, timedOut: false, stderr: "", stdout: "" };
+        }
+        if (replacementPhase && script.includes("base64")) {
+          const statePayload = failureMode === "corrupt-warm-transition"
+            ? { ...sourceRunnerState, warmTransition: { phase: "prepared", bad: true } }
+            : failureMode === "foreign-runner-identity"
+              ? { ...sourceRunnerState, runId: "foreign-unrecognized-run" }
+              : sourceRunnerState;
+          return { exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify(statePayload)).toString("base64") };
+        }
+        return {
+          exitCode: 0,
+          timedOut: false,
+          stderr: "",
+          stdout: script.includes("base64")
+            ? Buffer.from(JSON.stringify(sourceRunnerState)).toString("base64")
+            : script.includes("cat --")
+              ? `nonce\n929\n2026-09-19T10:00:00.000Z\n${sourceIdentity.runnerInstanceId}\nlinux:abcd-1234:100\n`
+              : "",
+        };
+      });
+
+      state.createBackend.mockClear();
+      const nativeIdentity = { ...current.binding, sessionId: current.session.normalizedSessionId! };
+      state.createBackend.mockReturnValueOnce({
+        kind: "test",
+        openSession: vi.fn(),
+        descriptor: () => ({ name: "staged-reattached" }),
+      } as never);
+
+      const backend = await createRunnerdBackend({
+        db: leaseDb(current),
+        execution: current,
+        runnerInstanceId: sourceIdentity.runnerInstanceId,
+        runnerIngressAuthorized: true,
+        controllerPersistence: { bootId: "successor", runnerArtifact: { version: runnerVersion, digest: runnerDigest } },
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          remoteCwd: "/workspace",
+          environmentId: "environment",
+          leaseId: sourceIdentity.environmentLeaseId,
+          providerKey: "daytona",
+          runner: { execute },
+          effectiveCapabilities: { runnerWebSocketIngress: true },
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" },
+        } as never,
+        restartRecovery: {
+          kind: "reattach_remote_runner",
+          runId: current.binding.runId,
+          leaseOwner: "controller",
+          controllerGeneration: 2,
+          providerAttempt: 2,
+          restartKind: "hard",
+          recoveryRequestId: null,
+          remote: { providerLeaseId: "sandbox", remoteCwd: "/workspace" },
+        },
+      });
+
+      replacementPhase = true;
+      await expect(backend.openReplacementSession!({ identity: nativeIdentity } as never, {} as never))
+        .rejects.toThrow("native_runner_replacement_stop_unproven");
+      expect(execute.mock.calls.some(([request]) => request.args[1]?.includes(".continuity-break-"))).toBe(false);
+      expect(execute.mock.calls.some(([request]) => request.args[1]?.includes('kill -"$6"'))).toBe(false);
+      expect(state.createBackend).toHaveBeenCalledTimes(1);
+      expect(await readFile(corePath, "utf8")).toBe(savedControlBytes);
+    },
+  );
+
   it.each(["progressing", "wedged"] as const)("reattaches a live %s Runner whose recovery read went unanswered on a resumed sandbox lease", async mode => {
     const current = scopedNativeExecution(`unanswered-live-runner-${mode}`);
     const identity = { runId: current.binding.runId, normalizedSessionId: current.session.normalizedSessionId!,
