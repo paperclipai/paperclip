@@ -6,7 +6,7 @@ function deferred<T>() {
   const promise = new Promise<T>((done) => { resolve = done; });
   return { promise, resolve };
 }
-type Row = { id: string; parentId?: string; interruption?: string };
+type Row = { id: string; parentId?: string; interruption?: string | { state?: string | null } | null };
 const sourceError = (_error: unknown, source: string) => ({ status: 503, message: `${source} unavailable` });
 
 describe("Mine read composition", () => {
@@ -122,5 +122,23 @@ describe("Mine read composition", () => {
       contextIssues: [{ id: "parent-1" }],
       failureIssueIds: [],
     });
+  });
+
+  it("excludes failureRuns whose target issue has a resolved interruption", async () => {
+    const result = await readInboxMine({
+      loadIssues: async () => [{ id: "primary-resolved", interruption: { state: "resolved" } }],
+      loadFailures: async () => [
+        { id: "run-resolved-primary", issueId: "primary-resolved" },
+        { id: "run-resolved-context", issueId: "context-resolved" },
+        { id: "run-active", issueId: "active-issue" },
+        { id: "run-no-issue" },
+      ],
+      loadContext: async () => [
+        { id: "context-resolved", interruption: { state: "resolved" } },
+        { id: "active-issue", interruption: { state: "waiting_human" } },
+      ],
+      sourceError,
+    });
+    expect(result.failureRuns.map((run) => run.id)).toEqual(["run-active", "run-no-issue"]);
   });
 });
