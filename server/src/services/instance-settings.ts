@@ -418,15 +418,30 @@ export function applyManagedExperimentalOverlay(
 }
 
 /**
- * Keep self-hosted-only defaults out of Cloud.
+ * Flags whose `cloudDefault: true` elevates instance authority and must stay
+ * opt-in via explicit `PAPERCLIP_MANAGED_CONFIG` rather than being auto-enabled
+ * by `applyCloudCatalogDefaults`.
+ */
+const CLOUD_DEFAULT_OPT_IN_ONLY_KEYS = new Set<string>(["enableOwnerInstanceAdmin"]);
+
+function isGuardedCloudCatalogDefault(
+  key: string,
+  entry: { cloudDefault: boolean; selfHostedDefault: boolean },
+): boolean {
+  return entry.cloudDefault !== entry.selfHostedDefault && !CLOUD_DEFAULT_OPT_IN_ONLY_KEYS.has(key);
+}
+
+/**
+ * Apply catalog-declared Cloud defaults when Cloud and self-hosted diverge.
  *
  * The experimental schema carries one default per flag, and the feature
- * catalog pins it to `selfHostedDefault`. A flag that is on by default for
- * self-hosted but off by default for Cloud (`selfHostedDefault: true`,
- * `cloudDefault: false`) would therefore normalize to "on" for a managed
- * instance whose tenant row and managed overlay both leave it unset. Re-assert
- * the declared Cloud default for exactly those flags. An explicit tenant value
- * or a managed feature value still wins (the overlay is applied afterwards).
+ * catalog pins it to `selfHostedDefault`. A flag whose `cloudDefault` differs
+ * from `selfHostedDefault` would therefore normalize to the self-hosted default
+ * on a managed instance whose tenant row and managed overlay both leave it
+ * unset. Re-assert the declared `cloudDefault` for those flags (except
+ * authority-elevating flags in `CLOUD_DEFAULT_OPT_IN_ONLY_KEYS`, which require
+ * explicit managed config). An explicit tenant value or a managed feature value
+ * still wins (the overlay is applied afterwards).
  */
 export function applyCloudCatalogDefaults(
   experimental: InstanceExperimentalSettings,
@@ -440,10 +455,10 @@ export function applyCloudCatalogDefaults(
       : {};
   const next: InstanceExperimentalSettings = { ...experimental };
   for (const [key, entry] of Object.entries(INSTANCE_FEATURE_CATALOG)) {
-    if (entry.cloudDefault !== false || entry.selfHostedDefault !== true) continue;
+    if (!isGuardedCloudCatalogDefault(key, entry)) continue;
     if (typeof stored[key] === "boolean") continue;
     if (typeof managedConfig.features[key as ManagedExperimentalFeatureKey] === "boolean") continue;
-    (next as unknown as Record<string, unknown>)[key] = false;
+    (next as unknown as Record<string, unknown>)[key] = entry.cloudDefault;
   }
   return next;
 }
@@ -454,9 +469,10 @@ export function applyCloudCatalogDefaults(
  * `updateExperimental` persists the whole normalized object, and the schema
  * normalizes an omitted flag to its self-hosted default. Without this step an
  * unrelated experimental write (say, turning on Cases) would store
- * `enableNativeRunner: true` on a managed instance whose tenant row had never
- * mentioned the flag; every later read would then treat the stored boolean as
- * an explicit tenant choice and stop re-asserting the Cloud default.
+ * `enableNativeRunner: true` or `enableChatConnectors: false` on a managed
+ * instance whose tenant row had never mentioned the flag; every later read
+ * would then treat the stored boolean as an explicit tenant choice and stop
+ * re-asserting the Cloud default.
  *
  * For each guarded flag (see `applyCloudCatalogDefaults`), the stored key is
  * left absent unless the tenant already stored a boolean or this patch sets
@@ -479,7 +495,7 @@ export function stripCloudCatalogDefaultEchoes(
   const patchRecord = patch as Record<string, unknown>;
   const result: Record<string, unknown> = { ...next };
   for (const [key, entry] of Object.entries(INSTANCE_FEATURE_CATALOG)) {
-    if (entry.cloudDefault !== false || entry.selfHostedDefault !== true) continue;
+    if (!isGuardedCloudCatalogDefault(key, entry)) continue;
     if (typeof stored[key] === "boolean") continue;
     if (
       Object.prototype.hasOwnProperty.call(patchRecord, key) &&

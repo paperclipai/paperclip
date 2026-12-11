@@ -1,5 +1,6 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { heartbeatRuns } from "@paperclipai/db";
+import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -10,6 +11,9 @@ import type { heartbeatRuns } from "@paperclipai/db";
  * a budget stop, or a provider usage limit that is waiting as designed. Every
  * other code, including codes that do not exist yet, gets the fallback.
  */
+import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
+import { WORKSPACE_PROVIDER_FAILED_CODE } from "./workspace-provider-failure.js";
+
 export const PERSON_OWNED_FAILURE_CODES = [
   // A person stopped or paused the work.
   "cancelled", "operator_cancelled", "operator_interrupted", "issue_cancelled", "issue_paused", "agent_paused",
@@ -20,7 +24,7 @@ export const PERSON_OWNED_FAILURE_CODES = [
   "permission_denied", "responsible_user_unauthorized", "oauth_access_projection_disabled",
   "acpx_auth_required", "codex_auth_required", "claude_auth_required", "provider_auth_failed", "hermes_gateway_auth_failed",
   // A configuration choice the person must change.
-  "native_provider_model_rejected", "provider_tool_definition_invalid", "turn_limit_exhausted",
+  "native_provider_model_rejected", "provider_tool_definition_invalid", "turn_limit_exhausted", CLAUDE_CODE_VERSION_FAILURE,
   // Budget stops.
   "budget_blocked", "budget_hard_stop", "budget_exceeded",
   // Provider usage limits that wait (and resume) as designed.
@@ -41,6 +45,9 @@ export const PERMANENT_FAILURE_CODES = [
   "agent_interaction_delivery_denied", "adapter_engine_unavailable", "agent_not_invokable", "agent_not_found",
   "low_trust_isolation_unavailable", "low_trust_requires_isolated_workspace", "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
+  "binding_not_allowed",
+  WORKSPACE_PROVIDER_FAILED_CODE,
+  ...TRUST_PRESET_DENY_REASONS,
 ] as const;
 
 export const RESTART_CLASS_FAILURE_CODES = [

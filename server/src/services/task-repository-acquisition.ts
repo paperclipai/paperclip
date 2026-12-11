@@ -48,7 +48,7 @@ export function requiresAnonymousRepositoryAcquisition(input: {
   }
   const trust = resolveCoreTrustPreset({ companyId, agent, project, workspaceSourceProject, issue,
     run: run ? { companyId: run.companyId, executionPolicy: run.contextSnapshot?.executionPolicy } : null });
-  if (trust.kind === "denied") throw forbidden(trust.detail);
+  if (trust.kind === "denied") throw forbidden(trust.detail, { code: trust.reason });
   return trust.kind === "low_trust_review";
 }
 

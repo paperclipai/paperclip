@@ -1,13 +1,19 @@
 import { readFile } from "node:fs/promises";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createDb, authUsers, companies, companyMemberships, agents, dotAgentBindings, dotMailboxItems, mcpEventSubscriptions, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens } from "@paperclipai/db";
+import { createDb, authUsers, companies, companyMemberships, agents, dotAgentBindings, dotMailboxItems, mcpEventSubscriptions, mcpOauthClientMirrorState, mcpOauthDeviceRequests, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createPublicMcpOAuth, publicMcpConfig, hashMcpSecret, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import {
+  applyCloudRuntimeIdentityAssertion, CLOUD_CONTROL_AUDIENCE, CLOUD_CONTROL_HEADER, CLOUD_CONTROL_JWS_TYPE,
+  CLOUD_RUNTIME_IDENTITY_AUDIENCE, CLOUD_RUNTIME_IDENTITY_ISSUER, CLOUD_RUNTIME_IDENTITY_JWS_TYPE,
+  initializeCloudRuntimeIdentity, resetCloudRuntimeIdentityForTests,
+} from "../services/cloud-runtime-identity.js";
+import { mcpClientMirrorGeneration } from "../services/public-mcp/client-mirror-contract.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { publicMcpManagementRoutes, publicMcpIngressRoutes } from "../routes/public-mcp.js";
 
@@ -147,6 +153,81 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     await f.oauth.revokeToken(next.access_token, f.client.client_id);
     await expect(f.oauth.token({ grant_type: "refresh_token", client_id: f.client.client_id, resource: config.resource, refresh_token: next.refresh_token })).rejects.toThrow();
   });
+  it("mints a Dot device through the signed Cloud route only with the current acknowledgment", async () => {
+    const f = await fixture();
+    const stackId = "dot-mint-stack", instanceId = "dot-mint-instance", kid = "dot-mint-test";
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const jwks = JSON.stringify({ keys: [{ ...publicKey.export({ format: "jwk" }), kid, use: "sig", alg: "EdDSA" }] });
+    const env = { PAPERCLIP_PUBLIC_URL: config.origin, PAPERCLIP_CLOUD_STACK_ID: stackId, PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS: jwks };
+    const signed = (typ: string, aud: string, claims: Record<string, unknown>, iat: number, exp: number) => {
+      const header = Buffer.from(JSON.stringify({ alg: "EdDSA", typ, kid })).toString("base64url");
+      const payload = Buffer.from(JSON.stringify({ v: 1, iss: CLOUD_RUNTIME_IDENTITY_ISSUER, aud, sub: stackId, iat, exp, ...claims })).toString("base64url");
+      const bytes = `${header}.${payload}`;
+      return `${bytes}.${sign(null, Buffer.from(bytes, "ascii"), privateKey).toString("base64url")}`;
+    };
+    const now = Math.floor(Date.now() / 1_000);
+    const receipt = {
+      version: 1 as const, instanceId, origin: config.origin, revision: 50, enabled: true,
+      frontDoor: "tenant-personal-v1" as const, dotProfile: "hosted-dot-v1" as const,
+      deviceStatus: { keyId: "a".repeat(64), generation: "b".repeat(64), count: 0 }, generation: "",
+    };
+    receipt.generation = mcpClientMirrorGeneration(receipt);
+    const mirror = {
+      enabled: true, remoteResponsibility: true, revision: receipt.revision, receipt,
+      dotDeviceCutover: { version: 1 as const, profile: "hosted-dot-v1" as const, stackId, instanceId, origin: config.origin },
+    };
+    const app = express();
+    app.use(publicMcpIngressRoutes(f.oauth, vi.fn()));
+    const form = { client_id: f.client.client_id, resource: config.resource, scope: "paperclip:agent offline_access",
+      company_id: f.company.id, expected_instance_id: instanceId };
+    const mint = (body: typeof form, signedBody = body, expiresAt = now + 60) => {
+      const digest = createHash("sha256").update(JSON.stringify(["mcp-dot-device-mint-v1", signedBody.expected_instance_id,
+        signedBody.resource, signedBody.client_id, signedBody.scope, signedBody.company_id])).digest("hex");
+      const assertion = signed(CLOUD_CONTROL_JWS_TYPE, CLOUD_CONTROL_AUDIENCE,
+        { action: "mcp-device:mint", requestId: `${randomUUID()}.${digest}` }, expiresAt - 60, expiresAt);
+      return request(app).post("/mcp/runner/oauth/device_authorization").type("form").set(CLOUD_CONTROL_HEADER, assertion).send(body);
+    };
+    const devices = () => db.select({ clientId: mcpOauthDeviceRequests.clientId, ingressOwner: mcpOauthDeviceRequests.ingressOwner,
+      requestedCompanyId: mcpOauthDeviceRequests.requestedCompanyId, scopes: mcpOauthDeviceRequests.scopes }).from(mcpOauthDeviceRequests)
+      .where(eq(mcpOauthDeviceRequests.clientId, f.client.client_id));
+    try {
+      await initializeCloudRuntimeIdentity(db, env);
+      await applyCloudRuntimeIdentityAssertion({ db, env, compactJws: signed(CLOUD_RUNTIME_IDENTITY_JWS_TYPE,
+        CLOUD_RUNTIME_IDENTITY_AUDIENCE, { claimId: randomUUID(), previousOrigin: config.origin, canonicalOrigin: config.origin,
+          stackSlug: "paperclip" }, now, now + 60) });
+      vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", stackId);
+      vi.stubEnv("PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS", jwks);
+      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID", instanceId);
+      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY", "unused-test-key");
+      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY", "unused-test-key");
+      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT", "test");
+      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_BASE_URL", "https://test.paperclip.app");
+      await db.insert(mcpOauthClientMirrorState).values({ id: "public", ...mirror })
+        .onConflictDoUpdate({ target: mcpOauthClientMirrorState.id, set: mirror });
+
+      const denied = { error: "access_denied", error_description: "Cloud device authorization failed." };
+      await mint({ ...form, scope: "paperclip:agent" }, form).expect(401, denied);
+      await mint({ ...form, expected_instance_id: "wrong-instance" }).expect(401, denied);
+      await mint(form, form, now - 1).expect(401, denied);
+      expect(await devices()).toEqual([]);
+
+      const granted = await mint(form).expect(200);
+      expect(granted.body).toMatchObject({ device_code: expect.any(String), user_code: expect.any(String), expires_in: 600 });
+      const durable = await devices();
+      expect(durable).toEqual([{ clientId: form.client_id, ingressOwner: "cloud", requestedCompanyId: form.company_id,
+        scopes: ["paperclip:agent", "offline_access"] }]);
+
+      const stale = await mint(form).expect(503);
+      expect(stale.body.error).toBe("temporarily_unavailable");
+      expect(await devices()).toEqual(durable);
+    } finally {
+      await db.update(mcpOauthClientMirrorState).set({ dotDeviceCutover: null, receipt: null })
+        .where(eq(mcpOauthClientMirrorState.id, "public"));
+      vi.unstubAllEnvs();
+      resetCloudRuntimeIdentityForTests();
+    }
+  });
+
   it("pins browser ingress without changing the issuer, resource or token endpoint", async () => {
     const browserOrigin = "https://paperclip-browser.example:10000";
     const f = await fixture(browserOrigin);

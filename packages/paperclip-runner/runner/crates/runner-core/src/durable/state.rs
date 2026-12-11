@@ -318,6 +318,8 @@ pub(crate) struct PendingWarmRunTransition {
 struct ExecutorEventReceipt {
     fingerprint: String,
     source_seq: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    full_assignment_text: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -507,7 +509,14 @@ impl DurableState {
         let Some(existing) = self.executor_event_receipts.get(executor_event_id) else {
             return Ok(false);
         };
-        if existing.fingerprint != executor_event_fingerprint(event_type, priority, payload) {
+        if existing.fingerprint
+            != executor_event_fingerprint(
+                event_type,
+                priority,
+                payload,
+                existing.full_assignment_text,
+            )
+        {
             return Err(DurableRunnerError::invalid(
                 "executor event identity was reused with different event data",
             ));
@@ -529,7 +538,9 @@ impl DurableState {
             ));
         }
         let source_event_id = self.source_event_id_for_executor(&executor_event_id)?;
-        let fingerprint = executor_event_fingerprint(&event_type, priority, &payload);
+        let full_assignment_text = is_external_assignment(&event_type, &payload);
+        let fingerprint =
+            executor_event_fingerprint(&event_type, priority, &payload, full_assignment_text);
         let source_seq = self.enqueue_event_with_source_event_id(
             config,
             source_event_id,
@@ -542,6 +553,7 @@ impl DurableState {
             ExecutorEventReceipt {
                 fingerprint,
                 source_seq,
+                full_assignment_text,
             },
         );
         self.compact_executor_event_receipts();
@@ -612,10 +624,11 @@ impl DurableState {
             payload
         };
 
+        let is_assignment = is_external_assignment(&event_type, &payload);
         let sanitized_payload = preserve_bounded_display_content(
             event_type.as_str(),
             &payload,
-            sanitize_value(&payload),
+            sanitize_event_payload(&payload, is_assignment),
         )?;
         let sanitized_payload = preserve_final_agent_message_text(
             event_type.as_str(),
@@ -1073,11 +1086,12 @@ fn executor_event_fingerprint(
     event_type: &str,
     priority: EventPriority,
     payload: &Value,
+    full_assignment_text: bool,
 ) -> String {
     let identity = json!({
         "eventType": event_type,
         "priority": priority.number(),
-        "payload": sanitize_value(payload),
+        "payload": sanitize_event_payload(payload, full_assignment_text),
     });
     format!("{:x}", Sha256::digest(canonical_json(&identity).as_bytes()))
 }
@@ -1955,6 +1969,40 @@ pub(crate) fn sanitize_value(value: &Value) -> Value {
     }
 }
 
+fn is_external_assignment(event_type: &str, payload: &Value) -> bool {
+    event_type == "external_provider.dispatch_requested"
+        && payload.get("text").is_some_and(Value::is_string)
+}
+
+fn sanitize_event_payload(payload: &Value, full_assignment_text: bool) -> Value {
+    let mut sanitized = sanitize_value(payload);
+    if full_assignment_text {
+        for field in ["text", "instructions"] {
+            if let Some(text) = payload.get(field).and_then(Value::as_str) {
+                sanitized[field] = Value::String(redact_sensitive_text_values(text));
+            }
+        }
+    }
+    sanitized
+}
+
+pub(crate) fn validate_external_assignment_payload(
+    payload: &Value,
+    max_frame_bytes: usize,
+) -> Result<(), DurableRunnerError> {
+    let redacted = sanitize_event_payload(payload, true);
+    let bytes = serde_json::to_vec(&redacted)
+        .map_err(|error| DurableRunnerError::invalid(error.to_string()))?
+        .len();
+    let budget = (max_frame_bytes / 2).saturating_sub(SECURE_EVENT_FRAME_HEADROOM_BYTES);
+    if bytes > budget {
+        return Err(DurableRunnerError::invalid(
+            "External assignment exceeds the secure transport frame limit",
+        ));
+    }
+    Ok(())
+}
+
 fn sanitize_bounded_display_value(value: &Value) -> Value {
     match value {
         Value::Object(object) => Value::Object(
@@ -2069,16 +2117,15 @@ fn preserve_final_agent_message_text(
     let Ok(serialized_bytes) = serde_json::to_vec(&candidate).map(|bytes| bytes.len()) else {
         return sanitized;
     };
-    let budget = (max_frame_bytes / 2).saturating_sub(FINAL_AGENT_MESSAGE_FRAME_HEADROOM_BYTES);
+    let budget = (max_frame_bytes / 2).saturating_sub(SECURE_EVENT_FRAME_HEADROOM_BYTES);
     if serialized_bytes > budget {
         return sanitized;
     }
     candidate
 }
 
-/// Plaintext reserved for the event envelope fields around a final answer
-/// payload and for the secure-frame wrapper.
-const FINAL_AGENT_MESSAGE_FRAME_HEADROOM_BYTES: usize = 4_096;
+/// Plaintext reserved for event envelope fields and the secure-frame wrapper.
+const SECURE_EVENT_FRAME_HEADROOM_BYTES: usize = 4_096;
 
 pub(crate) fn validate_semantic_tool_input(
     operation_id: &str,
@@ -2917,6 +2964,57 @@ mod tests {
             precondition: None,
             payload: json!({}),
         }
+    }
+
+    #[test]
+    fn external_assignment_text_is_redacted_and_bound_to_its_event_receipt() {
+        let config = config(PathBuf::from("unused"));
+        let mut state = DurableState::new(&config);
+        let event_type = "external_provider.dispatch_requested";
+        let payload = json!({
+            "text": format!("{}\nCurrent request.", "Previous message. ".repeat(300)),
+            "instructions": format!("{}\nAuthorization: Bearer synthetic-provider-secret\nFinish the assignment.", "Background. ".repeat(420)),
+        });
+        state
+            .enqueue_executor_event(
+                &config,
+                "offer-1".to_owned(),
+                event_type.to_owned(),
+                EventPriority::P0,
+                payload.clone(),
+            )
+            .unwrap();
+
+        let saved = &state.outbox[0].envelope["payload"]["payload"];
+        assert_eq!(saved["text"], payload["text"]);
+        assert!(saved["instructions"]
+            .as_str()
+            .unwrap()
+            .ends_with("Authorization: Bearer [REDACTED]\nFinish the assignment."));
+        assert!(state
+            .has_executor_event_receipt("offer-1", event_type, EventPriority::P0, &payload)
+            .unwrap());
+
+        let mut changed = payload.clone();
+        changed["text"] = json!(format!(
+            "{}\nDifferent request.",
+            "Previous message. ".repeat(300)
+        ));
+        assert!(state
+            .has_executor_event_receipt("offer-1", event_type, EventPriority::P0, &changed)
+            .is_err());
+
+        let legacy = json!({
+            "fingerprint": executor_event_fingerprint(event_type, EventPriority::P0, &payload, false),
+            "sourceSeq": 1,
+        });
+        state.executor_event_receipts.insert(
+            "offer-1".to_owned(),
+            serde_json::from_value(legacy).unwrap(),
+        );
+        assert!(state
+            .has_executor_event_receipt("offer-1", event_type, EventPriority::P0, &payload)
+            .unwrap());
     }
 
     // Section G: every runner event carries the runner process generation, so

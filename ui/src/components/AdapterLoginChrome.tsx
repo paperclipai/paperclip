@@ -474,6 +474,7 @@ export function ProviderSubscriptionCard({
   providerName,
   authorizationUrl,
   onOpenAuthorization,
+  onReopenAuthorization,
   authorizationOpened = false,
   mode,
   loading,
@@ -486,6 +487,7 @@ export function ProviderSubscriptionCard({
   providerName: string;
   authorizationUrl?: string;
   onOpenAuthorization?: () => void;
+  onReopenAuthorization?: () => void;
   authorizationOpened?: boolean;
   failure?: "expired" | "failed";
   failureMessage?: string;
@@ -560,13 +562,18 @@ export function ProviderSubscriptionCard({
           </div>
           {waiting && authorizationUrl && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-              <button
-                type="button"
-                className="underline underline-offset-2 hover:text-foreground"
-                onClick={openAuthorizationLink}
+              <a
+                href={authorizationUrl}
+                onClick={onReopenAuthorization}
+                onAuxClick={event => {
+                  if (event.button === 1) onReopenAuthorization?.();
+                }}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={cn("underline underline-offset-2 hover:text-foreground", ANALYTICS_NO_CAPTURE_CLASS)}
               >
                 Open sign-in link again
-              </button>
+              </a>
               {waitingLong && refresh && (
                 <span>
                   Taking a while?{" "}
@@ -666,6 +673,10 @@ export type LocalLoginPrimaryAction =
   | null;
 
 /** Maps local/hosted sign-in state to the step footer's primary CTA. */
+function isBrowserLoginAdapter(adapterType: string) {
+  return adapterType === "claude_local" || adapterType === "codex_local" || adapterType === "grok_local" || adapterType === "antigravity_runtime";
+}
+
 export function resolveLocalLoginPrimaryAction({
   adapterType,
   login,
@@ -682,7 +693,7 @@ export function resolveLocalLoginPrimaryAction({
   submitting?: boolean;
 }): LocalLoginPrimaryAction {
   if (!login || login.status === "ready") return null;
-  const browserLogin = adapterType === "claude_local" || adapterType === "codex_local" || adapterType === "antigravity_runtime";
+  const browserLogin = isBrowserLoginAdapter(adapterType);
   if (login.preparing) {
     return { kind: "preparing", label: "Preparing sign-in…", icon: "spinner", disabled: true };
   }
@@ -757,18 +768,17 @@ export function useLocalLoginPrimaryAction({
 }
 
 /** Shared instructions for local subscription setup in every authentication host. */
-export function LocalProviderLoginInstructions({ adapterType, login, hostedRedirect = false, primaryHandlesRetry = false, onSubmittingChange, authorizationOpened, onOpenAuthorization }: {
+export function LocalProviderLoginInstructions({ adapterType, login, hostedRedirect = false, primaryHandlesRetry = false, onSubmittingChange, authorizationOpened, onAuthorizationOpened }: {
   authorizationOpened?: boolean;
-  onOpenAuthorization?: (url: string) => void;
+  onAuthorizationOpened?: () => void;
   adapterType: string;
   hostedRedirect?: boolean | "optional";
   /** Omit the inline retry link when an error/expiry is already surfaced on the primary footer CTA. */
   primaryHandlesRetry?: boolean;
   onSubmittingChange?: (submitting: boolean) => void;
-  login?: { isolated?: boolean; command?: string; authorizationUrl?: string | null; code?: string | null; accountLabel?: string | null; submitCode?: (code: string) => Promise<void>; preparing: boolean; status?: "ready" | "sign_in_required" | "expired" | null; error: string | null; retry: () => void };
+  login?: { isolated?: boolean; authorizationUrl?: string | null; code?: string | null; accountLabel?: string | null; submitCode?: (code: string) => Promise<void>; preparing: boolean; status?: "ready" | "sign_in_required" | "expired" | null; error: string | null; retry: () => void };
 }) {
   const onboardingSignIn = useContext(OnboardingSignInMark);
-  const [showCommand, setShowCommand] = useState(false);
   const [browserCode, setBrowserCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [codeSubmitted, setCodeSubmitted] = useState(false);
@@ -787,8 +797,7 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
   useEffect(() => () => onSubmittingChange?.(false), [onSubmittingChange]);
   const provider = adapterType === "antigravity_runtime" ? "Antigravity" : adapterType === "claude_local" ? "Claude Code" : adapterType === "grok_local" ? "Grok CLI" : "Codex CLI";
   const isolated = login?.isolated ?? (adapterType === "codex_local" || adapterType === "grok_local");
-  const command = login?.command;
-  const browserLogin = adapterType === "claude_local" || adapterType === "codex_local" || adapterType === "antigravity_runtime";
+  const browserLogin = isBrowserLoginAdapter(adapterType);
   const hostedGoogleRedirect = adapterType === "antigravity_runtime" && Boolean(hostedRedirect);
   const optionalHostedGoogleRedirect = adapterType === "antigravity_runtime" && hostedRedirect === "optional";
   async function submitBrowserCode(value = browserCode) {
@@ -850,7 +859,7 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
   return <div className="min-w-0 max-w-full space-y-3 text-sm text-muted-foreground">
     {ready ? <>
       <p role="status" className={cn("flex items-center gap-2 text-foreground", ANALYTICS_MASK_CLASS)}><Check className="size-4 shrink-0 text-(--status-task-icon-done)" />{login?.accountLabel ?? provider} is signed in. Click Connect to use this account.</p>
-      {!showCommand && <button type="button" className="underline underline-offset-4" onClick={() => browserLogin ? login?.retry() : setShowCommand(true)}>Use a different account</button>}
+      {browserLogin && <button type="button" className="underline underline-offset-4" onClick={() => login?.retry()}>Use a different account</button>}
     </> : !browserLogin && <p>{isolated ? `Sign in to ${provider} for this connection on the machine running Paperclip. Your existing terminal login stays separate.` : `Connect uses your local ${provider} account on the machine running Paperclip.`}</p>}
     {awaitingBrowserSignIn && <p role="status" className={cn("flex items-center gap-2", onboardingSignIn && "justify-center")}>
       <Loader2 aria-hidden="true" className="size-4 shrink-0 motion-safe:animate-spin" />
@@ -864,9 +873,13 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
       providerName={connectSourceName(adapterType)}
       authorizationUrl={safeAuthorizationUrl}
       authorizationOpened={authorizationOpened}
-      onOpenAuthorization={onOpenAuthorization && (() => onOpenAuthorization(safeAuthorizationUrl))}
+      onOpenAuthorization={onAuthorizationOpened && (() => {
+        onAuthorizationOpened();
+        window.open(safeAuthorizationUrl, "_blank", "noopener,noreferrer");
+      })}
+      onReopenAuthorization={onAuthorizationOpened}
       onRefresh={login?.retry}
-      mode={hostedGoogleRedirect && !optionalHostedGoogleRedirect ? "hosted_redirect" : adapterType === "antigravity_runtime" ? "browser_redirect" : adapterType === "claude_local" ? "submitted_code" : "displayed_code"}
+      mode={hostedGoogleRedirect && !optionalHostedGoogleRedirect ? "hosted_redirect" : adapterType === "antigravity_runtime" || (adapterType === "grok_local" && !login?.code) ? "browser_redirect" : adapterType === "claude_local" ? "submitted_code" : "displayed_code"}
     >
       {adapterType === "claude_local" ? <div className="flex flex-col gap-2">
         <OnboardingCardField
@@ -908,15 +921,10 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
           </Button>
         </div>
         {submitError && <p role="alert" className="px-2 text-xs text-destructive">{submitError}</p>}
-      </div> : adapterType === "antigravity_runtime" ? <p>Finish signing in in the Antigravity browser window, then return here.</p> : <OnboardingLoginCodeRow code={login?.code ?? ""} />}
+      </div> : adapterType === "antigravity_runtime" ? <p>Finish signing in in the Antigravity browser window, then return here.</p>
+        : adapterType === "grok_local" && !login?.code ? <p>Finish signing in in the browser window, then return here. Grok signs in through Cursor, so the page may say Cursor.</p>
+        : <OnboardingLoginCodeRow code={login?.code ?? ""} />}
     </ProviderSubscriptionCard>}
-    {!browserLogin && (!ready || showCommand) && !needsRetry && <>
-      <p>Run this in a terminal on that machine and finish signing in in your browser. We’ll check automatically when you return.</p>
-      {command && <div className="flex min-w-0 max-w-full items-start gap-2 rounded-md border bg-muted p-3 text-foreground">
-        <pre className={cn("min-w-0 flex-1 whitespace-pre-wrap break-all font-mono text-xs", ANALYTICS_NO_CAPTURE_CLASS)}><code>{command}</code></pre>
-        <LoginCardCopyButton value={command} label="Copy sign-in command" />
-      </div>}
-    </>}
     {login?.error && <p role="alert">{login.error}</p>}
     {showInlineRetry && <button type="button" className="underline underline-offset-4" onClick={login!.retry}>{isolated ? "Restart sign-in" : "Check again"}</button>}
   </div>;

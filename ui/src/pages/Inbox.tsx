@@ -8,7 +8,7 @@ import { topTaskTargets, usePreloadTaskChats } from "../hooks/usePreloadTaskChat
 import { describeError } from "../api/errors";
 import { useIssueRowDetails } from "../hooks/useIssueRowDetails";
 import { IssueRowDetailsNotice } from "../components/IssueRowDetailsNotice";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { deriveOriginatingActor, isHeartbeatRunVisibleInMine } from "@paperclipai/shared";
@@ -108,13 +108,16 @@ import {
 } from "../components/IssueColumns";
 import { IssueFiltersPopover } from "../components/IssueFiltersPopover";
 import { InboxArchiveButton, IssueRow } from "../components/IssueRow";
-import { BlockedInboxView } from "../components/BlockedInboxView";
 import { SwipeToArchive } from "../components/SwipeToArchive";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
-import { Inbox as LegacyInbox } from "./LegacyInbox";
 import { useInboxTouchedIssues } from "../hooks/useInboxTouchedIssues";
 import { useInboxMineIssues } from "../hooks/useInboxMineIssues";
 import { TaskListPagination } from "../components/TaskListPagination";
+
+const BlockedInboxView = lazy(() =>
+  import("../components/BlockedInboxView").then((module) => ({ default: module.BlockedInboxView })),
+);
+const LegacyInbox = lazy(() => import("./LegacyInbox").then((module) => ({ default: module.Inbox })));
 
 import { StatusIcon } from "../components/StatusIcon";
 import { cn } from "../lib/utils";
@@ -860,7 +863,13 @@ export interface InboxSurfaceProps {
 export function Inbox(props: InboxSurfaceProps = {}) {
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
   const coordinator = useCoordinatorPresentation();
-  return streamlinedUiEnabled || coordinator ? <StreamlinedInbox {...props} /> : <LegacyInbox />;
+  return streamlinedUiEnabled || coordinator ? (
+    <StreamlinedInbox {...props} />
+  ) : (
+    <Suspense fallback={<PageSkeleton variant="inbox" />}>
+      <LegacyInbox />
+    </Suspense>
+  );
 }
 
 function StreamlinedInbox({
@@ -1161,9 +1170,10 @@ function StreamlinedInbox({
     if (tab !== "mine" || !mineSnapshot) return issueContext?.issues ?? [];
     const sourceIds = new Set(mineIssuesRaw.map((issue) => issue.id));
     const parentIds = new Set(mineIssuesRaw.map((issue) => issue.parentId));
+    const failureIds = new Set(mineSnapshot.failureIssueIds);
     return [
       ...mineSnapshot.issues.filter((issue) => !sourceIds.has(issue.id) && parentIds.has(issue.id)),
-      ...mineSnapshot.contextIssues.filter((issue) => parentIds.has(issue.id) || mineSnapshot.failureIssueIds.includes(issue.id)),
+      ...mineSnapshot.contextIssues.filter((issue) => parentIds.has(issue.id) || failureIds.has(issue.id)),
       ...(issueContext?.issues ?? []),
     ] as Issue[];
   }, [tab, mineSnapshot, mineIssuesRaw, issueContext]);
@@ -1340,9 +1350,9 @@ function StreamlinedInbox({
     if (currentUserId) {
       options.set(`user:${currentUserId}`, {
         id: `user:${currentUserId}`,
-        label: currentUserId === "local-board" ? "Board" : "Me",
+        label: currentUserId === "local-board" ? "Local user" : "Me",
         kind: "user",
-        searchText: currentUserId === "local-board" ? "board me human local-board" : `me board human ${currentUserId}`,
+        searchText: currentUserId === "local-board" ? "board me human local-board" : `me user human ${currentUserId}`,
       });
     }
 
@@ -1354,7 +1364,7 @@ function StreamlinedInbox({
             id,
             label: formatAssigneeUserLabel(issue.createdByUserId, currentUserId) ?? issue.createdByUserId.slice(0, 5),
             kind: "user",
-            searchText: `${issue.createdByUserId} board user human`,
+            searchText: `${issue.createdByUserId} user human`,
           });
         }
       }
@@ -1405,6 +1415,11 @@ function StreamlinedInbox({
   const agentById = useMemo(() => {
     const map = new Map<string, string>();
     for (const agent of agents ?? []) map.set(agent.id, agent.name);
+    return map;
+  }, [agents]);
+  const agentRecordById = useMemo(() => {
+    const map = new Map<string, NonNullable<typeof agents>[number]>();
+    for (const agent of agents ?? []) map.set(agent.id, agent);
     return map;
   }, [agents]);
 
@@ -3059,6 +3074,7 @@ function StreamlinedInbox({
 
       {tab === "blocked" ? (
         <div className="-mx-2 sm:mx-0">
+        <Suspense fallback={<PageSkeleton variant="inbox" />}>
         <BlockedInboxView
           companyId={selectedCompanyId!}
           searchQuery={searchQuery}
@@ -3077,6 +3093,7 @@ function StreamlinedInbox({
           showUpdatedColumn={visibleIssueColumnSet.has("updated") && availableIssueColumnSet.has("updated")}
           presentation={streamlinedUiEnabled ? "task" : "legacy"}
         />
+        </Suspense>
         </div>
       ) : null}
 
@@ -3281,8 +3298,8 @@ function StreamlinedInbox({
                               defaultProjectWorkspaceIdByProjectId,
                             })}
                             assigneeName={agentName(issue.assigneeAgentId)}
-                            assigneeAgent={agents?.find((agent) => agent.id === issue.assigneeAgentId)}
-                            creatorAgent={agents?.find((agent) => agent.id === issue.createdByAgentId)}
+                            assigneeAgent={issue.assigneeAgentId ? agentRecordById.get(issue.assigneeAgentId) : undefined}
+                            creatorAgent={issue.createdByAgentId ? agentRecordById.get(issue.createdByAgentId) : undefined}
                             assigneeUserName={
                               formatAssigneeUserLabel(issue.assigneeUserId, currentUserId, companyUserLabelMap)
                               ?? assigneeUserProfile?.label

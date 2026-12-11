@@ -5,7 +5,8 @@ import { assertOAuthClientBindingUnchanged, createOAuthClientRegistration } from
 import type { ActorInfo } from "../types.js";
 import { createOAuthEndpointPolicy } from "./endpoint-policy.js";
 import { createOAuthDiscovery } from "./discovery.js";
-import { asRecord, oauthConfig, normalizeOauthScopes, originOf } from "./metadata.js";
+import { asRecord, isSmokeLabOAuthFixture, oauthConfig, normalizeOauthScopes, originOf } from "./metadata.js";
+import { encodeRelayedOAuthCodeVerifier } from "./relay-state.js";
 import { connectionMethodForConnection } from "../connection-methods.js";
 import { GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE, googleWorkspaceDraftRequestedScopes, googleWorkspaceSelectedScopes, type GoogleWorkspaceServiceSelection, isGoogleWorkspaceScopeGrant } from "@paperclipai/shared";
 import { paperclipGoogleSignInAvailable } from "../../google-sign-in-availability.js";
@@ -15,7 +16,7 @@ import { companies, agents, connectionGrants, issueThreadInteractions, toolConne
 import type { ConnectionGrantKind, ToolOAuthStartResult } from "@paperclipai/shared";
 import { getConnectableAppDefinition } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, tooManyRequests, unprocessable } from "../../../errors.js";
-import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, paperclipCloudConnectorConsentAllowed, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, paperclipCloudConnectorConsentAllowed, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "../../paperclip-cloud-connector.js";
 import { deriveVercelConnectSubject, vercelConnectCallbackUrl, VercelConnectClientError, type VercelConnectClient } from "../../vercel-connect.js";
 
 import type { ConnectionSetupPolicy } from "../connections/setup-policy.js";
@@ -32,6 +33,7 @@ type Dependencies = {
   setupPolicy: ConnectionSetupPolicy;
   fixedPersonalIdentityForReconnect: ReturnType<typeof createPersonalConnectionIdentity>;
   currentCloudConnector: () => PaperclipCloudConnector | null;
+  currentMcpOAuthRelay?: () => Promise<PaperclipCloudMcpOAuthRelayConfig | null>;
   vercelConnect: VercelConnectClient | null;
   ensureOAuthClient: ReturnType<typeof createOAuthClientRegistration>;
   oauthEndpointsForConnection: ReturnType<typeof createOAuthDiscovery>["oauthEndpointsForConnection"];
@@ -56,7 +58,7 @@ function cloudConnectorStartHttpError(error: unknown, provider: string, provider
 }
 
 export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies) {
-  const { now, getConnectionRow, setupPolicy, fixedPersonalIdentityForReconnect, currentCloudConnector, vercelConnect, ensureOAuthClient, oauthEndpointsForConnection, assertOAuthEndpointUrl } = dependencies;
+  const { now, getConnectionRow, setupPolicy, fixedPersonalIdentityForReconnect, currentCloudConnector, currentMcpOAuthRelay, vercelConnect, ensureOAuthClient, oauthEndpointsForConnection, assertOAuthEndpointUrl } = dependencies;
   const { assertConnectorConnectionSetupEnabled, assertExperimentalConnectorSetupEnabled } = setupPolicy;
   async function retainedSubjectAgentId(connection: typeof toolConnections.$inferSelect): Promise<string | undefined> {
     if (connection.credentialPolicy !== "per_agent") return undefined;
@@ -444,7 +446,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
         subjectUserId !== binding.actorId
       ) {
         throw forbidden(
-          `Board users may only authorize their own ${providerName} identity`,
+          `Users may only authorize their own ${providerName} identity`,
         );
       }
       await db
@@ -505,6 +507,41 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
         registrationSource: null,
       };
     }
+    const storedOAuth = oauthConfig(connection);
+    const manualClient =
+      storedOAuth.clientRegistrationSource === "manual" &&
+      connection.ownership !== "dcr";
+    // Preserve manual clients bound to the direct tenant callback as well as
+    // legacy manual clients whose clientRedirectUri was never recorded; only
+    // route a manual client through the relay when explicitly bound to it.
+    const manualEligibleForRelay =
+      !manualClient ||
+      (typeof storedOAuth.clientRedirectUri === "string" &&
+        storedOAuth.clientRedirectUri !== input.redirectUri);
+    let advertisedRelay: PaperclipCloudMcpOAuthRelayConfig | null = null;
+    if (!galleryEntry && !isSmokeLabOAuthFixture(connection) && manualEligibleForRelay) {
+      try {
+        advertisedRelay = currentMcpOAuthRelay
+          ? await currentMcpOAuthRelay()
+          : ((await currentCloudConnector()?.mcpOAuthRelay?.getConfig()) ?? null);
+      } catch (error) {
+        if (!(error instanceof PaperclipCloudConnectorError)) throw error;
+        advertisedRelay = null;
+      }
+    }
+    const relayClient =
+      advertisedRelay && (!manualClient || storedOAuth.clientRedirectUri === advertisedRelay.callbackUrl)
+        ? (() => {
+            try {
+              return currentCloudConnector()?.mcpOAuthRelay ?? null;
+            } catch (error) {
+              if (error instanceof PaperclipCloudConnectorError) return null;
+              throw error;
+            }
+          })()
+        : null;
+    const mcpOAuthRelay = relayClient ? advertisedRelay : null;
+    const effectiveRedirectUri = mcpOAuthRelay?.callbackUrl ?? input.redirectUri;
     const endpoints = await oauthEndpointsForConnection(
       connection,
       null,
@@ -518,7 +555,8 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
     const resolvedClient = await ensureOAuthClient({
       connection,
       endpoints,
-      redirectUri: input.redirectUri,
+      redirectUri: effectiveRedirectUri,
+      ...(mcpOAuthRelay ? { clientIdMetadataDocumentUrl: mcpOAuthRelay.clientMetadataUrl } : {}),
       galleryEntry,
       actor: input.actor,
     });
@@ -530,6 +568,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
     if (!client.clientId)
       throw unprocessable(
         `OAuth client id is not configured for ${endpoints.provider}`,
+        { code: "oauth_client_not_configured" },
       );
 
     const authorizationScopes = normalizeOauthScopes(
@@ -549,16 +588,43 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
 
     const state = randomOauthToken();
     const codeVerifier = randomOauthToken(48);
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    let expiresAt = new Date(Date.now() + 10 * 60 * 1000);
     const binding = starterBinding;
     if (!binding.actorType || !binding.actorId) {
-      throw forbidden("OAuth sign-in requires an authenticated board session");
+      throw forbidden("OAuth sign-in requires an authenticated user session");
+    }
+    let providerState = state;
+    let providerRedirectUri = effectiveRedirectUri;
+    let storedCodeVerifier = codeVerifier;
+    if (mcpOAuthRelay && relayClient) {
+      const relaySubject = authorizationSubjectUserId ?? binding.actorId;
+      let relaySession;
+      try {
+        relaySession = await relayClient.startSession({
+          subject: relaySubject,
+          companyId,
+          returnUri: input.redirectUri,
+          returnState: state,
+        });
+      } catch (error) {
+        throw cloudConnectorStartHttpError(error, "mcp", connection.name || "MCP server", now());
+      }
+      providerState = relaySession.state;
+      providerRedirectUri = relaySession.callbackUrl;
+      const remoteExpiry = new Date(relaySession.expiresAt);
+      if (Number.isFinite(remoteExpiry.getTime())) {
+        expiresAt = new Date(Math.min(remoteExpiry.getTime(), now().getTime() + 10 * 60 * 1000));
+      }
+      storedCodeVerifier = encodeRelayedOAuthCodeVerifier({
+        codeVerifier,
+        redirectUri: relaySession.callbackUrl,
+      });
     }
     await db.insert(toolOauthStates).values({
       state,
       companyId,
       connectionId: connection.id,
-      codeVerifier,
+      codeVerifier: storedCodeVerifier,
       createdByActorType: binding.actorType,
       createdByActorId: binding.actorId,
       createdBySessionId: binding.sessionId,
@@ -583,8 +649,8 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
     );
     authorizationUrl.searchParams.set("response_type", "code");
     authorizationUrl.searchParams.set("client_id", client.clientId);
-    authorizationUrl.searchParams.set("redirect_uri", input.redirectUri);
-    authorizationUrl.searchParams.set("state", state);
+    authorizationUrl.searchParams.set("redirect_uri", providerRedirectUri);
+    authorizationUrl.searchParams.set("state", providerState);
     authorizationUrl.searchParams.set(
       "code_challenge",
       base64UrlSha256(codeVerifier),
@@ -743,7 +809,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
         eq(toolConnections.id, connection.id), eq(toolConnections.companyId, companyId),
       )).for("no key update");
       if (!saved) throw notFound("Tool connection not found");
-      assertOAuthClientBindingUnchanged(connection, saved, endpoints, input.redirectUri);
+      assertOAuthClientBindingUnchanged(connection, saved, endpoints, effectiveRedirectUri);
       const oauth = {
         provider: endpoints.provider,
         authorizationUrl: endpoints.authorizationUrl,

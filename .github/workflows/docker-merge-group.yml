@@ -23,6 +23,7 @@ concurrency:
 
 jobs:
   macos_runner_runtime:
+    if: vars.CORE_RELEASE_AWS_ENABLED != 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event.merge_group.base_ref == 'refs/heads/master'
     uses: ./.github/workflows/macos-runner-runtime.yml
     permissions:
       contents: read
@@ -30,7 +31,7 @@ jobs:
 
   runner_image:
     name: Resolve the Runner image of this commit
-    if: vars.RUNNER_IMAGE_CONSUME_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event.merge_group.base_ref == 'refs/heads/master'
+    if: vars.CORE_RELEASE_AWS_ENABLED != 'true' && vars.RUNNER_IMAGE_CONSUME_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event.merge_group.base_ref == 'refs/heads/master'
     continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -59,7 +60,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           package-manager-cache: false
 
       - name: Set up Docker Buildx
@@ -109,7 +110,7 @@ jobs:
 
   build:
     needs: [macos_runner_runtime, runner_image]
-    if: ${{ !cancelled() && needs.macos_runner_runtime.result == 'success' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event.merge_group.base_ref == 'refs/heads/master' }}
+    if: ${{ !cancelled() && vars.CORE_RELEASE_AWS_ENABLED != 'true' && needs.macos_runner_runtime.result == 'success' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event.merge_group.base_ref == 'refs/heads/master' }}
     strategy:
       fail-fast: false
       matrix:
@@ -164,7 +165,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version-file: .nvmrc
 
       - name: Refresh lockfile for Docker build context
         if: needs.runner_image.outputs.mode != 'published'

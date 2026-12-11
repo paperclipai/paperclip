@@ -92,6 +92,23 @@ describe("complete Anthropic receipt pricing", () => {
       outputCentsPerMillion: "500",
     });
   });
+  it("prices a dated snapshot id with the rate card of its model", () => {
+    const opus45 = priceAnthropicReceipt({ ...receipt, model: "claude-opus-4-5-20251101" });
+    expect(opus45.pricingProvenance).toMatchObject({
+      version: "anthropic-standard-2026-12-03",
+      inputCentsPerMillion: "500",
+      cachedInputCentsPerMillion: "50",
+      cacheWriteCentsPerMillion: "1000",
+      outputCentsPerMillion: "2500",
+    });
+    expect(opus45.pricingProvenance?.evidence).not.toContain("family maximum");
+
+    const opus41 = priceAnthropicReceipt({ ...receipt, model: "claude-opus-4-1-20250805" });
+    expect(opus41.pricingProvenance).toMatchObject({ inputCentsPerMillion: "1500", outputCentsPerMillion: "7500" });
+
+    const long = priceAnthropicReceipt({ ...receipt, model: "claude-opus-4-5-20251101[1m]" });
+    expect(long.pricingProvenance).toMatchObject({ version: "anthropic-opus-family-max-2026-12-03" });
+  });
   it("keeps every immutable family-max fallback >= every explicit card in its family", () => {
     for (const [modelId, card] of Object.entries(ANTHROPIC_RATE_CARDS)) {
       const family = anthropicModelFamily(modelId);

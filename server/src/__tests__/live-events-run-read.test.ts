@@ -1,4 +1,5 @@
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
+import { secretSafeTaskTitle } from "../services/task-title-secrets.js";
 import { plugins, heartbeatRunEvents } from "@paperclipai/db";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -340,7 +341,8 @@ describe("live-event run read boundaries", () => {
         expect(JSON.stringify(payload)).not.toContain(registered.slice(0, 9));
       }
       const titleWithPath = `${homedir()}/notify-task ${registered}`;
-      await db.update(issues).set({ title: titleWithPath }).where(eq(issues.id, issueId));
+      // Titles reach storage only through the secret check on write.
+      await db.update(issues).set({ title: await secretSafeTaskTitle(db, { companyId, issueId, title: titleWithPath }) }).where(eq(issues.id, issueId));
       const deliverTitle = async (action: string) => {
         const message = once(socket, "message");
         publishLiveEvent({ companyId, type: "activity.logged", payload: { action, entityType: "issue", entityId: issueId,
@@ -367,7 +369,8 @@ describe("live-event run read boundaries", () => {
       const [comment] = await db.insert(issueComments).values({ companyId, issueId, body: registered }).returning();
       failRedaction = true;
       const refused = await deliver(comment.id, registered);
-      expect(refused.issueTitle).toBeNull();
+      // A failed comment check drops only the preview; the stored title is already secret-free.
+      expect(refused.issueTitle).toBe(maskedTitle?.issueTitle);
       expect(refused.notificationDetails).not.toHaveProperty("bodySnippet");
       expect(JSON.stringify(refused)).not.toContain(registered);
     } finally {
@@ -413,14 +416,16 @@ describe("live-event run read boundaries", () => {
       for (let event = 0; event < 3; event += 1) {
         for (const message of await deliver()) expect(message.payload.issueTitle).toBe("Review ***REDACTED***");
       }
-      expect(registryQueries).toHaveLength(6);
-      expect(resolve).toHaveBeenCalledTimes(3);
+      // Titles are secret-free at rest, so alerts read no run history for them.
+      expect(registryQueries).toHaveLength(0);
+      expect(resolve).not.toHaveBeenCalled();
+      // A secret registered after the title was saved is removed from the stored title.
       const nextSecret = "newly-registered-fanout-value";
-      await registry.register(companyId, run.id, nextSecret);
       await db.update(issues).set({ title: `Review ${nextSecret}` }).where(eq(issues.id, issueId));
+      await registry.register(companyId, run.id, nextSecret);
       for (const message of await deliver()) expect(message.payload.issueTitle).toBe("Review ***REDACTED***");
-      expect(registryQueries).toHaveLength(8);
-      expect(resolve).toHaveBeenCalledTimes(5);
+      expect(registryQueries).toHaveLength(0);
+      expect(resolve).not.toHaveBeenCalled();
     } finally {
       resolve.mockRestore();
       sockets.forEach(socket => socket.terminate());
@@ -454,13 +459,15 @@ describe("live-event run read boundaries", () => {
     const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`);
     try {
       await once(socket, "open");
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, body: "Bounded comment body" }).returning();
       const received = once(socket, "message");
-      publishLiveEvent({ companyId, type: "activity.logged", payload: { action: "issue.updated", entityType: "issue", entityId: issueId,
-        actorType: "system", details: { status: "blocked" } } });
+      publishLiveEvent({ companyId, type: "activity.logged", payload: { action: "issue.comment_added", entityType: "issue", entityId: issueId,
+        actorType: "system", details: { commentId: comment.id, status: "blocked" } } });
       const [bytes] = await received;
       const event = JSON.parse(bytes.toString());
-      expect(event.payload.issueTitle).toBeNull();
-      expect(event.payload.notificationDetails).toEqual({ status: "blocked" });
+      // Over budget, the comment preview is hidden but the task keeps its name.
+      expect(event.payload.issueTitle).toBe("Bounded title");
+      expect(event.payload.notificationDetails).not.toHaveProperty("bodySnippet");
       expect(registryQueries).toHaveLength(2);
       expect(resolve).not.toHaveBeenCalled();
       await db.$client.unsafe('ANALYZE heartbeat_runs');
@@ -486,7 +493,8 @@ describe("live-event run read boundaries", () => {
       publishLiveEvent({ companyId, type: "activity.logged", payload: { action: "issue.updated", entityType: "issue", entityId: oversizedIssue,
         actorType: "system", details: { status: "blocked" } } });
       const [oversizedBytes] = await oversizedMessage;
-      expect(JSON.parse(oversizedBytes.toString()).payload.issueTitle).toBeNull();
+      // Registration removed the secret from the stored title.
+      expect(JSON.parse(oversizedBytes.toString()).payload.issueTitle).toBe("***REDACTED***");
       expect(resolve).not.toHaveBeenCalled();
     } finally {
       resolve.mockRestore();

@@ -56,6 +56,18 @@ export const activityLog = pgTable(
       .on(table.companyId, table.actorId, table.entityId)
       .where(sql`${table.actorType} = 'user' AND ${table.entityType} = 'issue' AND ${table.action} NOT IN ('issue.read_marked', 'issue.read_unmarked', 'issue.inbox_archived', 'issue.inbox_unarchived')`)
       .concurrently(),
+    companyUserMineParticipationIdx: index("activity_log_company_user_mine_participation_idx")
+      .on(table.companyId, table.actorId, table.entityId, table.action)
+      .where(
+        sql`${table.actorType} = 'user' AND ${table.entityType} = 'issue' AND ${table.action} NOT IN ('issue.read_marked', 'issue.read_unmarked', 'issue.inbox_archived', 'issue.inbox_unarchived', 'issue.execution_recovery_settled', 'issue.comment_added', 'issue.created', 'issue.retry_requested', 'issue.document_created', 'issue.workspace_recovery_requested', 'issue.tree_control_previewed') AND NOT (${table.action} = 'issue.recovery_action_resolved' AND COALESCE(${table.details}->>'source', '') = 'source_revalidation' AND COALESCE(${table.details}->>'trigger', '') = 'read_projection') AND COALESCE(${table.details}->>'source', '') <> 'needs_you_responsibility_repair' AND NOT (${table.action} = 'issue.inbox_touched' AND COALESCE(${table.details}->>'source', '') = 'manual_routine_run')`,
+      )
+      .concurrently(),
+    companyIssueStatusReactivationIdx: index("activity_log_company_issue_status_reactivation_idx")
+      .on(table.companyId, table.entityId, table.createdAt, sql`(${table.details}->>'status')`)
+      .where(
+        sql`${table.entityType} = 'issue' AND ${table.action} = 'issue.updated' AND (${table.details}->>'status') IN ('in_review', 'blocked', 'done') AND (${table.details}->'_previous'->>'status') IS DISTINCT FROM (${table.details}->>'status')`,
+      )
+      .concurrently(),
     companyIssueCreatedIdx: index("activity_log_company_issue_created_idx")
       .on(table.companyId, table.createdAt.desc().nullsFirst())
       .where(sql`${table.entityType} = 'issue' AND ${table.action} NOT IN ('issue.read_marked', 'issue.read_unmarked', 'issue.inbox_archived', 'issue.inbox_unarchived')`)

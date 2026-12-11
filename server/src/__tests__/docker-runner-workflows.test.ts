@@ -250,7 +250,7 @@ describe("the merge-queue build's Runner image in docker-merge-group.yml", () =>
 
   it("gates resolution to canonical master merge groups when RUNNER_IMAGE_CONSUME_ENABLED is true and stays read-only", () => {
     expect(condition(resolver, 4)).toBe(
-      `vars.RUNNER_IMAGE_CONSUME_ENABLED == 'true' && ${canonical} && github.event.merge_group.base_ref == 'refs/heads/master'`,
+      `vars.CORE_RELEASE_AWS_ENABLED != 'true' && vars.RUNNER_IMAGE_CONSUME_ENABLED == 'true' && ${canonical} && github.event.merge_group.base_ref == 'refs/heads/master'`,
     );
     expect(permissions(resolver)).toEqual(["contents: read", "actions: read", "attestations: read"]);
     expect(resolver).toContain("\n    continue-on-error: true\n");

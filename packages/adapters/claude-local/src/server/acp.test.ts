@@ -28,6 +28,7 @@ import { readBundledClaudeCodeVersion } from "./cli-capabilities.js";
 import {
   buildClaudeAcpConfig,
   createClaudeAcpExecutor,
+  createLocalClaudeAcpVersionCheck,
   nodeVersionMeetsClaudeAcpMinimum,
   resolveClaudeAcpBillingIdentity,
   resolveClaudeExecutionEngine,
@@ -832,6 +833,21 @@ describe("claude_local ACP lane", () => {
 
   it("reads the Claude Code version bundled with the ACP bridge", async () => {
     await expect(readBundledClaudeCodeVersion()).resolves.toMatch(/^\d+\.\d+\.\d+$/);
+  });
+
+  it("shares the bundled version read across a batch of local preflight checks", async () => {
+    const readVersion = vi.mocked(readBundledClaudeCodeVersion);
+    readVersion.mockClear().mockResolvedValueOnce("2.1.280");
+    const checkVersion = createLocalClaudeAcpVersionCheck();
+    const [compatible, tooOld] = await Promise.all([
+      checkVersion({ model: "claude-opus-5-5" }),
+      checkVersion({ model: "claude-sonnet-5-5" }),
+    ]);
+    expect(compatible).toBeNull();
+    expect(tooOld).toMatchObject({ minimumCliVersion: "2.1.284", bundledCliVersion: "2.1.280" });
+    expect(readVersion).toHaveBeenCalledTimes(1);
+    readVersion.mockResolvedValueOnce("2.1.284");
+    expect(await createLocalClaudeAcpVersionCheck()({ model: "claude-sonnet-5-5" })).toBeNull();
   });
 
   it.each([

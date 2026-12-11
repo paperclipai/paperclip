@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { deterministicRunAttachFailure } from "./native-run-attach-failure.js";
+import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
 import {
   nativeSessionFailureDisposition,
   nativeSessionFailureSourceCode,
@@ -9,7 +9,7 @@ import {
   NATIVE_PROVIDER_STATE_INCOMPATIBLE,
 } from "./native-session-resume.js";
 
-function runAttachFailure(message: string, classification?: string): Error {
+function runAttachFailure(message: string, classification?: string, sidecarRejection?: object): Error {
   return new Error(
     `native_session_recovery_failed: Error: PRP command run.attach failed: ${JSON.stringify({
       commandId: "command_prp_00000001",
@@ -18,6 +18,7 @@ function runAttachFailure(message: string, classification?: string): Error {
       result: {
         code: "command_execution_failed",
         message,
+        ...(sidecarRejection ? { sidecarRejection } : {}),
         ...(classification ? { classification } : {}),
       },
       status: "failed",
@@ -72,6 +73,27 @@ describe("deterministic run.attach failure classification", () => {
     expect(
       deterministicRunAttachFailure(runAttachFailure("reworded pending tool", "provider_side_effect_pending").message),
     ).toBe(NATIVE_PROVIDER_SIDE_EFFECT_PENDING);
+  });
+
+  it.each([
+    ["ACPX_ADMISSION_IDENTITY", "ACPX recovery identity does not match the persisted runtime record", NATIVE_PROVIDER_STATE_INCOMPATIBLE],
+    ["ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH", "changed detail", NATIVE_PROVIDER_STATE_INCOMPATIBLE],
+    ["ACPX_ADMISSION_IDENTITY", "runtime admission verification timed out", "native_session_interrupted"],
+  ])("uses the sidecar's session.open rejection during attach (%s, %s)", (code, message, expected) => {
+    const failure = runAttachFailure("failed to start ACPX provider", undefined, { command: "session.open", code, message });
+    const source = nativeSessionFailureSourceCode(failure);
+    expect(source).toBe(expected);
+    expect(nativeSessionFailureDisposition(1, undefined, source).phase)
+      .toBe(expected === NATIVE_PROVIDER_STATE_INCOMPATIBLE ? "terminal_failure" : "retryable_failure");
+  });
+
+  it("requires the incompatible attachment to be the failing command", () => {
+    const refusal = runAttachFailure("saved state is incompatible", "provider_state_incompatible").message;
+    expect(runAttachRefusedSavedSession(refusal)).toBe(true);
+    const pending = runAttachFailure("run.attach could not settle tool calls left by a closed turn", "provider_state_incompatible");
+    expect(runAttachRefusedSavedSession(pending.message)).toBe(false);
+    expect(deterministicRunAttachFailure(pending.message)).toBe(NATIVE_PROVIDER_SIDE_EFFECT_PENDING);
+    expect(runAttachRefusedSavedSession(`provider output quoted: ${refusal}`)).toBe(false);
   });
 
   it.each([

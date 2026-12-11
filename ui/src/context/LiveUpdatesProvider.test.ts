@@ -14,10 +14,90 @@ import { describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
+import { issueCommentInputFactsQueryKey, recentIssueActivityQueryKey } from "../lib/issue-chat-history-queries";
 import { issueListOlderPageKey, parseMineOlderPageKey, queryKeys } from "../lib/queryKeys";
 import { replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content";
 
 describe("LiveUpdatesProvider issue invalidation", () => {
+  it.each([1, 20])("refreshes history and only the changed comment in %i mounted batches", async count => {
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+    const ref = "chat-1", base = issueCommentInputFactsQueryKey(ref);
+    const batches = Array.from({ length: count }, (_, i) => [`comment-${i}`]);
+    client.setQueryData([...base, "batch-ids"], batches);
+    const reads = vi.fn(async (_id: string) => []);
+    const subscribe = (queryKey: readonly unknown[], queryFn: () => Promise<never[]>) => {
+      client.setQueryData(queryKey, []);
+      return new QueryObserver(client, { queryKey, queryFn }).subscribe(() => {});
+    };
+    const history = vi.fn(async () => []);
+    const unsubscribe = [
+      subscribe(recentIssueActivityQueryKey(ref), history),
+      ...batches.map(batch => subscribe([...base, "batch", batch], () => reads(batch[0]!))),
+    ];
+    const event = (action: string, hint = {}) => __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1",
+      { entityType: "issue", entityId: ref, action, ...hint }, { userId: "viewer", agentId: null });
+    try {
+      event("issue.updated");
+      await vi.waitFor(() => expect(history).toHaveBeenCalledOnce());
+      expect(reads).not.toHaveBeenCalled();
+      event("issue.queued_comment_steered", { commentInputId: "comment-0" });
+      await vi.waitFor(() => expect(reads.mock.calls).toEqual([["comment-0"]]));
+      event("issue.comment_added", { notificationDetails: { commentId: "new-comment" } });
+      expect(reads).toHaveBeenCalledOnce();
+      event("issue.comment_added", { notificationDetails: { commentId: "comment-0" } });
+      await vi.waitFor(() => expect(reads.mock.calls).toEqual([["comment-0"], ["comment-0"]]));
+      event("issue.queued_comment_steered");
+      await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(2 + count));
+    } finally {
+      unsubscribe.forEach(stop => stop());
+      client.clear();
+    }
+  });
+  it("replaces an initial read that started before the steer receipt arrived", async () => {
+    const client = new QueryClient();
+    const base = issueCommentInputFactsQueryKey("chat-1");
+    const batch = ["comment-1"];
+    const key = [...base, "batch", batch];
+    client.setQueryData([...base, "batch-ids"], [batch]);
+    let finishInitial!: (value: string[]) => void;
+    const original = new Promise<string[]>(resolve => { finishInitial = resolve; });
+    const read = vi.fn().mockReturnValueOnce(original).mockResolvedValue(["steered"]);
+    const stop = new QueryObserver(client, { queryKey: key, queryFn: read }).subscribe(() => {});
+    try {
+      expect(read).toHaveBeenCalledOnce();
+      __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
+        action: "issue.queued_comment_steered", entityType: "issue", entityId: "chat-1", commentInputId: "comment-1",
+      }, { userId: "viewer", agentId: null });
+      await vi.waitFor(() => expect(client.getQueryData(key)).toEqual(["steered"]));
+      finishInitial([]);
+      await original;
+      expect(client.getQueryData(key)).toEqual(["steered"]);
+    } finally {
+      stop();
+      client.clear();
+    }
+  });
+
+  it("keeps linked-task panels cached on chat progress and refreshes them on task or scope changes", () => {
+    const client = new QueryClient();
+    const keys = ["chat-handoffs", "pending-questions", "decision-receipts"].map(kind => ["issues", kind, "chat-1", "viewer"]);
+    const event = (action: string, entityId: string, hint = {}) => __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1",
+      { action, entityType: "issue", entityId, ...hint }, { userId: "viewer", agentId: null });
+    for (const [action, entityId, hint, refreshed] of [
+      ["issue.updated", "chat-1", { chatTaskPanelsUnchanged: true }, false],
+      ["issue.updated", "linked-task", {}, true],
+      ["issue.status_decision_recorded", "linked-task", {}, true],
+      ["issue.status_decision_recorded", "chat-1", {}, true],
+      ["issue.updated", "chat-1", {}, true],
+      ["issue.conversation_session_started", "chat-1", {}, true],
+    ] as const) {
+      keys.forEach(key => client.setQueryData(key, []));
+      event(action, entityId, hint);
+      expect(keys.map(key => client.getQueryState(key)?.isInvalidated)).toEqual(keys.map(() => refreshed));
+    }
+    client.clear();
+  });
+
   it("discovers first proactive deliveries without invalidating another human's chat list", () => {
     const client = new QueryClient();
     const mine = queryKeys.agentChats.list("company-1", "user-1");
@@ -379,6 +459,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
       getQueryCache: () => ({ findAll: () => [] }),
+      cancelQueries: vi.fn(),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -1187,6 +1268,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
       getQueryCache: () => ({ findAll: () => [] }),
+      cancelQueries: vi.fn(),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -2190,6 +2272,23 @@ describe("LiveUpdatesProvider run lifecycle toasts", () => {
       action: { label: "View run" },
     });
   });
+
+  it("suppresses error toasts for routine computer and Runner update waits", () => {
+    for (const errorCode of ["workspace_runtime_updating", "runner_revision_mismatch"]) {
+      expect(
+        __liveUpdatesTestUtils.buildRunStatusToast(
+          {
+            runId: `run-${errorCode}`,
+            agentId: "agent-1",
+            status: "failed",
+            error: "The selected runtime is updating",
+            errorCode,
+          },
+          () => "Antigravity",
+        ),
+      ).toBeNull();
+    }
+  });
 });
 
 describe("applyRunLifecycleToCompanyLiveRuns", () => {
@@ -2473,11 +2572,16 @@ describe("activity toast attribution", () => {
   it.each([
     ["issue.created", {}, "Alex Example created the task"],
     ["issue.updated", { status: "in_review", statusFrom: "in_progress" }, "Alex Example changed status from in progress to in review"],
-    ["issue.comment_added", { commentId: "c", bodySnippet: "## Ready **for review**\nSee [the plan](/plan)." }, "Alex Example: Ready for review See the plan."],
   ])("shows the task title and useful content for %s with an empty cache", (action, notificationDetails, body) => {
     const toast = build(new QueryClient(), "company", { ...payload, action, notificationDetails }, viewer);
     expect(toast?.title).toBe("Fix task notifications");
     expect(toast?.body).toBe(body);
+    expect(toast?.action).toEqual({ label: "View task", href: "/issues/PAP-1234" });
+  });
+  it("shows the commenter as the title and the comment text as the body", () => {
+    const toast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: { commentId: "c", bodySnippet: "## Ready **for review**\nSee [the plan](/plan)." } }, viewer);
+    expect(toast?.title).toBe("Alex Example");
+    expect(toast?.body).toBe("Ready for review See the plan.");
     expect(toast?.action).toEqual({ label: "View task", href: "/issues/PAP-1234" });
   });
   it("uses a generic task title when the title and identifier are unavailable", () => {
@@ -2513,31 +2617,33 @@ describe("activity toast attribution", () => {
   });
   it("combines a comment with its status change without repeating the task title", () => {
     const toast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: { commentId: "c", bodySnippet: "Finished the fix", status: "done", statusFrom: "in_progress" } }, viewer);
-    expect(toast?.title).toBe("Fix task notifications");
-    expect(toast?.body).toBe("Alex Example changed status from in progress to done: Finished the fix");
+    expect(toast?.title).toBe("Alex Example");
+    expect(toast?.body).toBe("Changed status from in progress to done: Finished the fix");
   });
   it("reports a projected reopen once and retains other changes and the comment", () => {
     const toast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: {
       commentId: "reopen-comment", bodySnippet: "One more fix", reopened: true, reopenedFrom: "done",
       status: "todo", statusFrom: "done", priority: "high", descriptionChanged: true,
     } }, viewer);
-    expect(toast?.body).toBe("Alex Example reopened from done to to do, set priority to high, changed the description: One more fix");
+    expect(toast?.body).toBe("Reopened from done to to do, set priority to high, changed the description: One more fix");
     expect(toast?.body).not.toContain("changed status");
   });
   it("includes reopen context and uses a clear fallback when the comment is unavailable", () => {
     expect(build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: { reopened: true, reopenedFrom: "done", bodySnippet: "One more fix" } }, viewer)?.body)
-      .toBe("Alex Example reopened from done: One more fix");
-    expect(build(new QueryClient(), "company", { ...payload, action: "issue.comment_added" }, viewer)?.body).toBe("Alex Example added a comment");
+      .toBe("Reopened from done: One more fix");
+    expect(build(new QueryClient(), "company", { ...payload, action: "issue.comment_added" }, viewer)?.body).toBe("Commented on Fix task notifications");
+    expect(build(new QueryClient(), "company", { ...payload, issueTitle: undefined, issueIdentifier: undefined, action: "issue.comment_added" }, viewer)?.body).toBe("Added a comment");
   });
   it("retains legacy comment snippets and change details", () => {
-    expect(build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", details: { bodySnippet: "Ready" } }, viewer)?.body).toBe("Alex Example: Ready");
+    expect(build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", details: { bodySnippet: "Ready" } }, viewer)?.body).toBe("Ready");
     expect(build(new QueryClient(), "company", { ...payload, action: "issue.updated", details: { status: "blocked" } }, viewer)?.body).toBe("Alex Example changed status to blocked");
   });
-  it("bounds long titles and comments while retaining the actor", () => {
-    const toast = build(new QueryClient(), "company", { ...payload, issueTitle: "Title ".repeat(100), action: "issue.comment_added", notificationDetails: { bodySnippet: "Comment ".repeat(100) } }, viewer);
+  it("bounds long names and comments while retaining the actor", () => {
+    const toast = build(new QueryClient(), "company", { ...payload, actorName: "Alex ".repeat(50), action: "issue.comment_added", notificationDetails: { bodySnippet: "Comment ".repeat(100) } }, viewer);
     expect(toast?.title.length).toBeLessThanOrEqual(120);
+    expect(toast?.title).toMatch(/^Alex Alex/);
     expect(toast?.body?.length).toBeLessThanOrEqual(240);
-    expect(toast?.body).toMatch(/^Alex Example: Comment/);
+    expect(toast?.body).toMatch(/^Comment/);
     expect(toast?.body).toMatch(/…$/);
   });
   it("deduplicates by comment ID rather than the task", () => {

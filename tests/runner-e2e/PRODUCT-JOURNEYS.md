@@ -417,6 +417,8 @@ The shared Plan story additionally retains draft and revised task screenshots pr
 retained only after tenant setup; authentication pages are excluded. Browser state, login codes, raw
 errors, credentials, request headers, and auth screenshots are excluded. All
 Cloud evidence is private; the public history publisher rejects these bundles.
+After the product region appears, element capture has up to five seconds within
+the campaign deadline. A capture timeout is reported as `product_screenshot_timeout`.
 The private provider uses conditional S3 identity/stack leases and intent/receipt
 ownership manifests. An expired lease permits cleanup recovery, not reuse.
 
@@ -591,6 +593,15 @@ to the existing creation-receipt and uncertain-outcome cleanup checks.
 A journey failure from a hosted API call keeps its fixed code, such as
 `api_status_500` or `api_request_failed`; other errors stay
 `journey_operation_failed`.
+For `hire-delegate-reuse`, a terminal `ConnectionApi` transport failure during
+fixture setup or the journey writes
+`private-stories/hire-delegate-reuse/api-request-failure.json`. It contains
+the HTTP method, a fixed route template, the failure category, and the attempt
+number. Unknown routes and categories are recorded as `unknown`. The diagnostic
+excludes request URLs, identifiers, headers, payloads, and raw exception text.
+To identify a new route in this evidence, add its fixed template to
+`diagnosticOperations` in `connection-target.ts`. Use `:id` for UUID segments
+and leave other dynamic path segments out of the allowlist.
 
 `ConnectionApi` repeats a JSON read up to three times after a dropped connection
 or a 408, 429, 502, 503 or 504 response, inside the caller's original timeout. It
