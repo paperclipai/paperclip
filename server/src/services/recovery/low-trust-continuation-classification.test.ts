@@ -3,6 +3,7 @@ import { continuesAutomatically } from "../continuation-cause.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../heartbeat/run-lifecycle.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { classifyContinuationFailure } from "./service.js";
+import { buildStrandedRecoveryEscalationNotice } from "./stranded-notice.js";
 
 // Low-trust preflight denials are owner policy decisions: the same agent,
 // task and boundary deny again on every attempt until a person changes them.
@@ -42,4 +43,17 @@ describe("low-trust preflight denial continuation", () => {
       });
     },
   );
+
+  it("shows the owner why a binding_not_allowed task stopped and what to change", () => {
+    const notice = buildStrandedRecoveryEscalationNotice({
+      recoveryActionId: "action-1",
+      recoveryOwner: null,
+      retryOffered: true,
+      sourceRun: { id: "run-1", status: "failed", errorCode: "binding_not_allowed" },
+    });
+    expect(notice.presentation).toMatchObject({ title: "Secret not allowed by the low-trust boundary" });
+    expect(notice.body).toContain("low-trust boundary");
+    // A "system" notice is hidden from the task thread; this one needs the owner.
+    expect(notice.metadata.recoveryResponsibility).toBe("user");
+  });
 });
