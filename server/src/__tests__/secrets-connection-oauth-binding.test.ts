@@ -289,6 +289,22 @@ describeEmbeddedPostgres("connection OAuth token secrets", () => {
     expect(await purposeOf(refreshed.id)).toBe("connection_oauth");
     expect(await purposeOf(unused.id)).toBeNull();
 
+    // The new release labels a token the first time its connection reads it.
+    const readFirst = await svc.create(companyId, { name: "Late read", key: `late_read_${randomUUID().slice(0, 8)}`, provider: "local_encrypted", value: "fixture-late-read" });
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    await db.update(toolConnections).set({
+      credentialSecretRefs: [...connection!.credentialSecretRefs,
+        { secretId: readFirst.id, versionSelector: "latest", configPath: "oauth.access_token" }],
+    }).where(eq(toolConnections.id, connectionId));
+    await expect(svc.resolveSecretValue(companyId, readFirst.id, "latest", {
+      accessContext: { consumerType: "tool_connection", consumerId: connectionId, configPath: "oauth.access_token", actorType: "system", actorId: null },
+    })).resolves.toBe("fixture-late-read");
+    expect(await purposeOf(readFirst.id)).toBe("connection_oauth");
+    await expect(svc.resolveSecretValue(companyId, clientSecret.id, "latest", {
+      accessContext: { consumerType: "tool_connection", consumerId: connectionId, configPath: "oauth.access_token", actorType: "system", actorId: null },
+    })).resolves.toBe("fixture-late-client");
+    expect(await purposeOf(clientSecret.id)).toBeNull();
+
     // The boot repair labels the rest once the old writers are gone.
     expect(await tagConnectionOAuthTokenSecrets(db)).toBe(1);
     expect(await purposeOf(unused.id)).toBe("connection_oauth");
