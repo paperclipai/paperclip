@@ -12,6 +12,20 @@ describe("task search query intent", () => {
     expect(parseTaskSearch('callback "callback"').terms).toEqual([{ text: "callback", quoted: true }]);
   });
 
+  it("keeps the typed casing of non-ASCII terms for C-locale ILIKE", () => {
+    const search = parseTaskSearch("Баг:");
+    expect(search.tokens).toEqual(["баг:"]);
+    expect(search.caseVariantPatterns[0]).toContain("%Баг:%");
+    expect(search.caseVariantPatterns[0]).toContain("%баг:%");
+    const repeated = parseTaskSearch("Баг: баг:");
+    expect(repeated.tokens).toEqual(["баг:"]);
+    expect(repeated.caseVariantPatterns[0]).toContain("%Баг:%");
+    expect(repeated.caseVariantPatterns[0]).toContain("%баг:%");
+    const short = parseTaskSearch("баг");
+    expect(short.tokens).toEqual(["баг"]);
+    expect(short.caseVariants[0]).toEqual(expect.arrayContaining(["баг", "Баг"]));
+  });
+
   it("normalizes task identifiers without guessing their numbers", () => {
     for (const q of ["PAP-42", "pap42", "PAP 42"]) expect(parseTaskSearch(q).identifierQuery).toBe("pap-42");
     expect(parseTaskSearch("T123-42").identifierQuery).toBe("t123-42");
