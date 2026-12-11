@@ -1,3 +1,4 @@
+import { workspaceProcessEnv } from "./workspace-process-env.js";
 import { formatCommandForDisplay } from "./workspace-command-display.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
@@ -908,7 +909,7 @@ async function executeProcess(input: {
     const child = spawn(input.command, input.args, {
       cwd: input.cwd,
       stdio: ["ignore", "pipe", "pipe"],
-      env: input.env ?? process.env,
+      env: input.env ?? workspaceProcessEnv(),
       detached: input.timeoutMs !== undefined && process.platform !== "win32",
     });
     const stdout = createProcessOutputCapture(input.maxStdoutBytes ?? DEFAULT_EXECUTE_PROCESS_OUTPUT_BYTES);
@@ -1064,7 +1065,7 @@ async function refreshRemoteTrackingBaseRefWithDiagnostic(
       remoteTracking.remote,
       `+refs/heads/${remoteTracking.branch}:refs/remotes/${remoteTracking.remote}/${remoteTracking.branch}`,
     ], repoRoot, {
-      ...(auth ? { env: { ...process.env, ...auth.env } } : {}),
+      ...(auth ? { env: workspaceProcessEnv(auth.env) } : {}),
       observe: (proc) => {
         diagnostic.fetch = proc.code === 0 ? "succeeded" : "failed";
         if (proc.code !== null) diagnostic.fetchExitCode = proc.code;
@@ -2817,7 +2818,7 @@ async function readAdvertisedDefaultBranch(repoRoot: string, resolveGitAuth?: Gi
     const output = await new Promise<string>((resolve, reject) => {
       execFile("git", [...(auth?.configArgs ?? []), "ls-remote", "--symref", "origin", "HEAD"], {
         cwd: repoRoot, timeout: 10_000, maxBuffer: 64 * 1024,
-        env: { ...process.env, ...auth?.env, GIT_TERMINAL_PROMPT: "0" },
+        env: workspaceProcessEnv({ ...auth?.env, GIT_TERMINAL_PROMPT: "0" }),
       }, (error, stdout) => error ? reject(error) : resolve(stdout));
     });
     return /^ref: refs\/heads\/(.+)\tHEAD$/m.exec(output)?.[1] ?? null;
@@ -3047,7 +3048,7 @@ function buildWorkspaceCommandEnv(input: {
   agent: ExecutionWorkspaceAgentRef;
   created: boolean;
 }) {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  const env: NodeJS.ProcessEnv = workspaceProcessEnv();
   env.PAPERCLIP_WORKSPACE_CWD = input.worktreePath;
   env.PAPERCLIP_WORKSPACE_PATH = input.worktreePath;
   env.PAPERCLIP_WORKSPACE_WORKTREE_PATH = input.worktreePath;
@@ -3416,7 +3417,7 @@ function buildExecutionWorkspaceCleanupEnv(input: {
   };
   projectWorkspaceCwd?: string | null;
 }) {
-  const env: NodeJS.ProcessEnv = sanitizeRuntimeServiceBaseEnv(process.env);
+  const env: NodeJS.ProcessEnv = sanitizeRuntimeServiceBaseEnv(workspaceProcessEnv());
   env.PAPERCLIP_WORKSPACE_CWD = input.workspace.cwd ?? "";
   env.PAPERCLIP_WORKSPACE_PATH = input.workspace.cwd ?? "";
   env.PAPERCLIP_WORKSPACE_WORKTREE_PATH =
@@ -5379,7 +5380,7 @@ function resolveWorkspaceCommandExecution(input: {
     input.workspace.cwd,
   );
   const env = {
-    ...sanitizeRuntimeServiceBaseEnv(process.env),
+    ...sanitizeRuntimeServiceBaseEnv(workspaceProcessEnv()),
     ...input.adapterEnv,
     ...renderRuntimeServiceEnv({
       envConfig: parseObject(input.command.env),
@@ -6540,7 +6541,7 @@ async function spawnLocalRuntimeService(input: StartLocalRuntimeServiceInput): P
     runtimeEnvOverrides[key] = value;
   }
   const env: Record<string, string> = {
-    ...sanitizeRuntimeServiceBaseEnv(process.env),
+    ...sanitizeRuntimeServiceBaseEnv(workspaceProcessEnv()),
     ...runtimeEnvOverrides,
   } as Record<string, string>;
   // Managed Paperclip worktrees are development environments, so their UI
