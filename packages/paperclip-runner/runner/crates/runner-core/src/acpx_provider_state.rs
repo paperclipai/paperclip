@@ -117,6 +117,7 @@ pub struct AcpxProviderState {
     provider_requests: u64,
     plan_revision: u64,
     assistant_text: String,
+    assistant_text_segment: u64,
     progress_text: String,
     progress_item_id: Option<String>,
     progress_segment_count: u64,
@@ -145,6 +146,7 @@ impl AcpxProviderState {
             provider_requests: 0,
             plan_revision: 0,
             assistant_text: String::new(),
+            assistant_text_segment: 0,
             progress_text: String::new(),
             progress_item_id: None,
             progress_segment_count: 0,
@@ -240,6 +242,7 @@ impl AcpxProviderState {
         self.provider_requests = next_provider_requests;
         self.plan_revision = 0;
         self.assistant_text.clear();
+        self.assistant_text_segment = 0;
         self.progress_text.clear();
         self.progress_item_id = None;
         self.progress_segment_count = 0;
@@ -447,11 +450,12 @@ impl AcpxProviderState {
                     events.push(AcpxProviderStateEvent::AssistantMessage {
                         turn_id: turn_id.clone(),
                         text: std::mem::take(&mut self.assistant_text),
-                        segment: self.progress_segment_count,
+                        segment: self.assistant_text_segment,
                     });
                 } else {
                     self.assistant_text.clear();
                 }
+                self.assistant_text_segment = 0;
                 self.progress_text.clear();
                 self.progress_segment_count = 0;
                 self.assistant_message_id = None;
@@ -676,6 +680,7 @@ impl AcpxProviderState {
                     }
                 }
                 self.assistant_text.clear();
+                self.assistant_text_segment = self.progress_segment_count;
             }
             if self
                 .assistant_text
@@ -686,6 +691,9 @@ impl AcpxProviderState {
                 return Err(LocalRunnerError::invalid(
                     "ACPX assistant text exceeds its retained limit",
                 ));
+            }
+            if !raw_text.is_empty() {
+                self.assistant_text_segment = self.progress_segment_count;
             }
             self.assistant_text.push_str(raw_text);
             if let Some(turn_id) = event.turn_id.as_deref() {

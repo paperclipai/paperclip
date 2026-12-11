@@ -266,3 +266,52 @@ fn projects_progress_completion_with_matching_assistant_item_id_and_preserves_lo
     assert_eq!(projected_progress[0].payload["channel"], "progress");
     assert_eq!(projected_progress[0].payload["text"], long_segment);
 }
+
+#[test]
+fn projects_tool_only_turn_final_with_same_segment_item_id_as_flushed_progress() {
+    let mut state = AcpxProviderState::new("run-1").unwrap();
+    state.begin_turn("turn-1").unwrap();
+
+    let delta_events = state
+        .accept_event(&event(
+            1,
+            GeneratedAcpxSidecarEventType::RuntimeEvent,
+            Some("turn-1"),
+            json!({"type":"text_delta","text":"Checking the config."}),
+        ))
+        .unwrap();
+    let tool_events = state
+        .accept_event(&event(
+            2,
+            GeneratedAcpxSidecarEventType::RuntimeEvent,
+            Some("turn-1"),
+            json!({"type":"tool_call","tag":"tool_call","toolCallId":"tc-1","title":"Read","kind":"read","status":"in_progress"}),
+        ))
+        .unwrap();
+    let terminal_events = state
+        .accept_event(&event(
+            3,
+            GeneratedAcpxSidecarEventType::RuntimeTurnTerminal,
+            Some("turn-1"),
+            json!({"status":"completed"}),
+        ))
+        .unwrap();
+
+    let context = AcpxEventProjectionContext {
+        run_id: "run-1".to_owned(),
+        normalized_session_id: "session-1".to_owned(),
+        turn_id: "turn-1".to_owned(),
+        provider_turn_id: Some("turn-1".to_owned()),
+        item_id: "item-1".to_owned(),
+    };
+    let projected_delta = project_acpx_state_event(&context, &delta_events[0]).unwrap();
+    let projected_progress = project_acpx_state_event(&context, &tool_events[0]).unwrap();
+    let projected_final = project_acpx_state_event(&context, &terminal_events[0]).unwrap();
+
+    let delta_id = projected_delta[0].payload["itemId"].as_str().unwrap();
+    let progress_id = projected_progress[0].payload["itemId"].as_str().unwrap();
+    let final_id = projected_final[0].payload["itemId"].as_str().unwrap();
+    assert_eq!(delta_id, progress_id);
+    assert_eq!(final_id, progress_id);
+    assert_eq!(projected_final[0].payload["text"], "Checking the config.");
+}
