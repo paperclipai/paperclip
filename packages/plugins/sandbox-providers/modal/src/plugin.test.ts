@@ -139,6 +139,7 @@ describe("Modal sandbox provider plugin", () => {
     expect(plugin.definition.onEnvironmentExecute).toBeTypeOf("function");
     expect(plugin.definition.onEnvironmentReleaseLease).toBeTypeOf("function");
     expect(plugin.definition.onEnvironmentResumeLease).toBeTypeOf("function");
+    expect(plugin.definition.onEnvironmentStopLease).toBeTypeOf("function");
   });
 
   it("normalizes config when both tokens are provided", async () => {
@@ -514,6 +515,75 @@ describe("Modal sandbox provider plugin", () => {
         config: baseConfig,
       }),
     ).resolves.toBeUndefined();
+  });
+
+  it("requires a provider lease id to stop a lease", async () => {
+    await expect(
+      plugin.definition.onEnvironmentStopLease?.({
+        driverKey: "modal",
+        companyId: "c-1",
+        environmentId: "e-1",
+        providerLeaseId: null,
+        config: baseConfig,
+        resourceDisposition: "stop_and_retain",
+      }),
+    ).rejects.toThrow("No provider lease ID available to stop.");
+    expect(mockSandboxesFromId).not.toHaveBeenCalled();
+  });
+
+  it("confirms a stop as destroyed when the sandbox no longer exists", async () => {
+    mockSandboxesFromId.mockRejectedValueOnce(new MockNotFoundError("missing"));
+
+    await expect(
+      plugin.definition.onEnvironmentStopLease?.({
+        driverKey: "modal",
+        companyId: "c-1",
+        environmentId: "e-1",
+        providerLeaseId: "sb-gone",
+        config: baseConfig,
+        resourceDisposition: "stop_and_retain",
+      }),
+    ).resolves.toEqual({ providerLeaseId: "sb-gone", state: "destroyed" });
+    expect(mockClientClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("confirms a stop as destroyed when the sandbox has already exited", async () => {
+    const sandbox = createFakeSandbox({ id: "sb-exited" });
+    sandbox.poll.mockResolvedValueOnce(0);
+    mockSandboxesFromId.mockResolvedValueOnce(sandbox);
+
+    await expect(
+      plugin.definition.onEnvironmentStopLease?.({
+        driverKey: "modal",
+        companyId: "c-1",
+        environmentId: "e-1",
+        providerLeaseId: "sb-exited",
+        config: baseConfig,
+        resourceDisposition: "stop_and_retain",
+      }),
+    ).resolves.toEqual({ providerLeaseId: "sb-exited", state: "destroyed" });
+    expect(sandbox.terminate).not.toHaveBeenCalled();
+  });
+
+  it("refuses to confirm a stop while the sandbox is still running and never terminates it", async () => {
+    const sandbox = createFakeSandbox({ id: "sb-running" });
+    mockSandboxesFromId.mockResolvedValueOnce(sandbox);
+
+    await expect(
+      plugin.definition.onEnvironmentStopLease?.({
+        driverKey: "modal",
+        companyId: "c-1",
+        environmentId: "e-1",
+        providerLeaseId: "sb-running",
+        config: { ...baseConfig, reuseLease: false },
+        resourceDisposition: "stop_and_retain",
+        cancelActiveWork: true,
+      }),
+    ).rejects.toThrow("Modal sandbox sb-running is still running.");
+    expect(sandbox.poll).toHaveBeenCalledTimes(1);
+    expect(sandbox.detach).toHaveBeenCalledTimes(1);
+    expect(sandbox.terminate).not.toHaveBeenCalled();
+    expect(mockClientClose).toHaveBeenCalledTimes(1);
   });
 
   it("realizes the workspace using the lease metadata cwd when available", async () => {
