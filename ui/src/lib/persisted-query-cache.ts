@@ -151,6 +151,38 @@ export function recordTaskOpen(client: QueryClient, issue: { id: string }) {
   controllers.get(client)?.open?.(issue.id);
 }
 
+/**
+ * Revokes the saved reads of every account except `keepUserId` (all of them
+ * when it is null) through the same protocol as sign-out: each revoked account
+ * gets a new revision and a published clear token, so no tab can restore or
+ * re-save its records, and the records are removed. Use it when the server
+ * reports another account, or none, than the one whose reads are saved.
+ */
+export function revokeSavedReads(keepUserId: string | null, storage: CacheStorage | null = browserStorage()) {
+  if (!storage) return;
+  try {
+    const users = new Set<string>();
+    for (const key of storageKeys(storage)) {
+      if (!key.startsWith(QUERY_CACHE_PREFIX) || key === QUERY_CACHE_ACTIVE) continue;
+      const encoded = key.slice(QUERY_CACHE_PREFIX.length).split(":")[0];
+      try { users.add(decodeURIComponent(encoded!)); } catch { storage.removeItem(key); }
+    }
+    for (const userId of users) {
+      if (userId === keepUserId) continue;
+      const token = createUuid();
+      try {
+        storage.setItem(`${REVISION_PREFIX}${encodeURIComponent(userId)}`, token);
+        storage.setItem(QUERY_CACHE_CLEARED, JSON.stringify({ token, userId }));
+      } catch { /* Records are still removed below. */ }
+      removeUserRecords(storage, userId);
+    }
+    const active = storage.getItem(QUERY_CACHE_ACTIVE);
+    if (active !== null && active !== keepUserId) storage.removeItem(QUERY_CACHE_ACTIVE);
+  } catch {
+    // Storage can be unavailable (private windows). Nothing was saved then.
+  }
+}
+
 export function clearPersistedQueryCache(client: QueryClient) {
   controllers.get(client)?.clear();
 }

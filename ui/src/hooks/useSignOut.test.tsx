@@ -146,7 +146,8 @@ describe("useSignOut", () => {
     queryClient.setQueryData(queryKeys.issues.list("company-a"), [{ id: "issue-a" }]);
     // An agent setup token from this account, plus something unrelated in the tab.
     window.sessionStorage.setItem("paperclip:agent-setup-progress:company-a:aws_connection:conn-1", "{\"token\":\"pcsp_account_a\"}");
-    window.sessionStorage.setItem("unrelated:key", "kept");
+    window.sessionStorage.setItem("unrelated:key", "account data");
+    window.sessionStorage.setItem("paperclip.cloud-sign-in-attempt", "kept");
     const onSignedOut = vi.fn();
     const root = renderHarness(onSignedOut);
 
@@ -172,7 +173,9 @@ describe("useSignOut", () => {
     expect(queryClient.getQueryData(queryKeys.issues.list("company-a"))).toBeUndefined();
     // The next account in this tab never inherits the previous account's agent setup token.
     expect(window.sessionStorage.getItem("paperclip:agent-setup-progress:company-a:aws_connection:conn-1")).toBeNull();
-    expect(window.sessionStorage.getItem("unrelated:key")).toBe("kept");
+    // Storage is account data unless it is listed as a device setting.
+    expect(window.sessionStorage.getItem("unrelated:key")).toBeNull();
+    expect(window.sessionStorage.getItem("paperclip.cloud-sign-in-attempt")).toBe("kept");
 
     // Health describes the instance, not the account, and several observers
     // read it with `enabled: false`. It is refreshed in place.

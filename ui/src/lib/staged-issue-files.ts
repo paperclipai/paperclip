@@ -60,23 +60,24 @@ export async function writeStagedIssueFiles(key: string, files: StagedIssueFile[
 /**
  * Deletes every staged draft file in this browser. Sign-out calls it. Other
  * tabs close their connection on `versionchange`, so a blocked delete still
- * finishes once they do. Waits at most one second, and never throws.
+ * finishes once they do. Waits at most one second and never throws. Resolves
+ * true only when the browser confirmed the deletion.
  */
-export async function deleteStagedIssueFileStore(): Promise<void> {
+export async function deleteStagedIssueFileStore(): Promise<boolean> {
   const open = database;
   database = undefined;
   try { (await open)?.close(); } catch { /* The store never opened. */ }
-  if (typeof indexedDB === "undefined") return;
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, DELETE_WAIT_MS);
-    const done = () => { clearTimeout(timer); resolve(); };
+  if (typeof indexedDB === "undefined") return true;
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(false), DELETE_WAIT_MS);
+    const done = (deleted: boolean) => { clearTimeout(timer); resolve(deleted); };
     try {
       const request = indexedDB.deleteDatabase(DATABASE_NAME);
-      request.onsuccess = done;
-      request.onerror = done;
-      request.onblocked = done;
+      request.onsuccess = () => done(true);
+      request.onerror = () => done(false);
+      request.onblocked = () => done(false);
     } catch {
-      done();
+      done(false);
     }
   });
 }

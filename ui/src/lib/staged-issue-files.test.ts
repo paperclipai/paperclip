@@ -1,101 +1,81 @@
+import { IDBFactory } from "fake-indexeddb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-type Handler = (() => void) | null;
-type FakeRequest = { result?: unknown; error?: unknown; onsuccess: Handler; onerror: Handler; onblocked: Handler; onupgradeneeded?: Handler };
+const DATABASE_NAME = "paperclip:issue-draft-files";
 
-/** A minimal IndexedDB stand-in: enough to open the draft-file store and delete it. */
-function fakeIndexedDb(deleteOutcome: "success" | "blocked" | "never") {
-  const opened: Array<{ close: ReturnType<typeof vi.fn>; closed: boolean }> = [];
-  const deletes: string[] = [];
-  const indexedDB = {
-    open: vi.fn((name: string) => {
-      const db = {
-        name,
-        closed: false,
-        onversionchange: null as Handler,
-        close: vi.fn(() => { db.closed = true; }),
-        createObjectStore: vi.fn(),
-        transaction: vi.fn(() => {
-          const transaction = {
-            oncomplete: null as Handler, onabort: null as Handler, onerror: null as Handler,
-            objectStore: () => ({
-              get: () => {
-                const request: FakeRequest = { result: undefined, onsuccess: null, onerror: null, onblocked: null };
-                queueMicrotask(() => { request.onsuccess?.(); transaction.oncomplete?.(); });
-                return request;
-              },
-            }),
-          };
-          return transaction;
-        }),
-      };
-      opened.push(db);
-      const request: FakeRequest = { result: db, onsuccess: null, onerror: null, onblocked: null, onupgradeneeded: null };
-      queueMicrotask(() => request.onsuccess?.());
-      return request;
-    }),
-    deleteDatabase: vi.fn((name: string) => {
-      deletes.push(name);
-      const request: FakeRequest = { onsuccess: null, onerror: null, onblocked: null };
-      if (deleteOutcome !== "never") queueMicrotask(() => (deleteOutcome === "success" ? request.onsuccess : request.onblocked)?.());
-      return request;
-    }),
-  };
-  return { indexedDB, opened, deletes };
+function stagedFile(id: string) {
+  return { id, kind: "attachment" as const, file: { name: `${id}.txt` } as unknown as File };
+}
+
+/** Opens the store the way another tab would, and closes it on `versionchange` like the app does. */
+function openFromAnotherTab(factory: IDBFactory, closeOnVersionChange: boolean): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = factory.open(DATABASE_NAME, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("files");
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      if (closeOnVersionChange) db.onversionchange = () => db.close();
+      resolve(db);
+    };
+  });
 }
 
 describe("deleteStagedIssueFileStore", () => {
+  let factory: IDBFactory;
+
   beforeEach(() => {
     vi.resetModules();
+    factory = new IDBFactory();
+    vi.stubGlobal("indexedDB", factory);
   });
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
-  it("closes the open connection, deletes the store, and opens a fresh connection afterwards", async () => {
-    const fake = fakeIndexedDb("success");
-    vi.stubGlobal("indexedDB", fake.indexedDB);
-    const { deleteStagedIssueFileStore, readStagedIssueFiles } = await import("./staged-issue-files");
+  it("deletes staged files, and a later write opens a fresh store", async () => {
+    const store = await import("./staged-issue-files");
+    await store.writeStagedIssueFiles("draft-a", [stagedFile("one")], []);
+    expect(await store.readStagedIssueFiles("draft-a")).toHaveLength(1);
 
-    await readStagedIssueFiles("draft-a");
-    expect(fake.opened).toHaveLength(1);
+    await expect(store.deleteStagedIssueFileStore()).resolves.toBe(true);
+    expect((await factory.databases()).map(db => db.name)).not.toContain(DATABASE_NAME);
 
-    await deleteStagedIssueFileStore();
-    expect(fake.opened[0]!.close).toHaveBeenCalledOnce();
-    expect(fake.deletes).toEqual(["paperclip:issue-draft-files"]);
-
-    await readStagedIssueFiles("draft-a");
-    expect(fake.opened).toHaveLength(2);
+    expect(await store.readStagedIssueFiles("draft-a")).toEqual([]);
+    await store.writeStagedIssueFiles("draft-b", [stagedFile("two")], []);
+    expect(await store.readStagedIssueFiles("draft-b")).toHaveLength(1);
   });
 
-  it("finishes when another tab blocks the delete", async () => {
-    const fake = fakeIndexedDb("blocked");
-    vi.stubGlobal("indexedDB", fake.indexedDB);
-    const { deleteStagedIssueFileStore } = await import("./staged-issue-files");
+  it("finishes the delete once another tab closes its connection", async () => {
+    const store = await import("./staged-issue-files");
+    await store.writeStagedIssueFiles("draft-a", [stagedFile("one")], []);
+    const other = await openFromAnotherTab(factory, true);
 
-    await expect(deleteStagedIssueFileStore()).resolves.toBeUndefined();
-    expect(fake.deletes).toEqual(["paperclip:issue-draft-files"]);
+    await expect(store.deleteStagedIssueFileStore()).resolves.toBe(true);
+    expect((await factory.databases()).map(db => db.name)).not.toContain(DATABASE_NAME);
+    other.close();
   });
 
-  it("stops waiting after one second when the delete never answers", async () => {
-    vi.useFakeTimers();
-    const fake = fakeIndexedDb("never");
-    vi.stubGlobal("indexedDB", fake.indexedDB);
-    const { deleteStagedIssueFileStore } = await import("./staged-issue-files");
+  it("reports an unconfirmed delete when another tab keeps the store open", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const store = await import("./staged-issue-files");
+    const other = await openFromAnotherTab(factory, false);
 
-    let finished = false;
-    const pending = deleteStagedIssueFileStore().then(() => { finished = true; });
-    await vi.advanceTimersByTimeAsync(999);
-    expect(finished).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
-    await pending;
-    expect(finished).toBe(true);
+    const result = store.deleteStagedIssueFileStore();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(result).resolves.toBe(false);
+
+    // The queued delete completes once the other tab lets go.
+    vi.useRealTimers();
+    other.close();
+    await vi.waitFor(async () => expect((await factory.databases()).map(db => db.name)).not.toContain(DATABASE_NAME));
+    expect(await store.readStagedIssueFiles("draft-a")).toEqual([]);
   });
 
-  it("does nothing when the browser has no IndexedDB", async () => {
+  it("reports success when the browser has no IndexedDB", async () => {
     vi.stubGlobal("indexedDB", undefined);
-    const { deleteStagedIssueFileStore } = await import("./staged-issue-files");
-    await expect(deleteStagedIssueFileStore()).resolves.toBeUndefined();
+    const store = await import("./staged-issue-files");
+    await expect(store.deleteStagedIssueFileStore()).resolves.toBe(true);
   });
 });
