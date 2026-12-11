@@ -9,6 +9,12 @@ const CODEX_TRANSIENT_UPSTREAM_RE =
 const CODEX_REMOTE_COMPACTION_RE = /remote\s+compact\s+task/i;
 const CODEX_USAGE_LIMIT_RE =
   /you(?:'|’)ve hit your usage limit for .+\.\s+switch to another model now,\s+or try again at\s+([^.!\n]+)(?:[.!]|\n|$)/i;
+const CODEX_USAGE_LIMIT_DATED_RE =
+  /you(?:'|’)ve hit your usage limit\b[^\n]*?\btry again at\s+([a-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4}),?\s+(\d{1,2})(?::(\d{2}))?\s*([ap])\.?\s*m\b/i;
+const MONTH_NAMES = [
+  "january", "february", "march", "april", "may", "june",
+  "july", "august", "september", "october", "november", "december",
+];
 // Subscription plans (for example ChatGPT Plus) get a different wording with
 // no model name and no "switch to another model" clause: "You've hit your
 // usage limit. Upgrade to Pro (...), visit ... to purchase more credits or
@@ -17,6 +23,7 @@ const CODEX_USAGE_LIMIT_RE =
 // path as the model wording.
 const CODEX_USAGE_LIMIT_SUBSCRIPTION_RE =
   /you(?:'|’)ve hit your usage limit\.[^\n]*?\btry again at\s+([^.!\n]+)(?:[.!]|\n|$)/i;
+const MAX_DATED_RETRY_WINDOW_MS = 31 * 24 * 60 * 60 * 1000;
 const CODEX_PROVIDER_QUOTA_RE =
   /(?:you(?:'|’)ve hit your usage limit|usage limit|model (?:is )?at capacity|at capacity for this model|capacity limit)/i;
 const CODEX_REFRESH_TOKEN_REUSED_RE =
@@ -325,17 +332,93 @@ function parseLocalClockTime(clockText: string, now: Date): Date | null {
   return retryAt;
 }
 
+function buildCodexStdoutErrorHaystack(stdout: string | null | undefined): string {
+  const lines: string[] = [];
+  for (const rawLine of (stdout ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const event = parseJson(line);
+    if (!event) {
+      lines.push(line);
+      continue;
+    }
+    const type = asString(event.type, "");
+    if (type === "error") {
+      const message = asString(event.message, "").trim();
+      if (message) lines.push(message);
+      continue;
+    }
+    if (type === "turn.failed") {
+      const error = parseObject(event.error);
+      const message = asString(error.message, "").trim();
+      if (message) lines.push(message);
+      continue;
+    }
+    // Other JSONL records are protocol bookkeeping. Item text is tool or
+    // agent output, which may quote a quota message from elsewhere; it must
+    // not choose the retry time.
+  }
+  return lines.join("\n");
+}
+
+function extractCodexRetryFromText(text: string, now: Date): Date | null {
+  const normalized = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join("\n");
+  if (!normalized) return null;
+  const datedMatch = normalized.match(CODEX_USAGE_LIMIT_DATED_RE);
+  if (datedMatch) return parseLocalDateTime(datedMatch, now);
+  const usageLimitMatch =
+    normalized.match(CODEX_USAGE_LIMIT_RE) ??
+    normalized.match(CODEX_USAGE_LIMIT_SUBSCRIPTION_RE);
+  if (!usageLimitMatch) return null;
+  return parseLocalClockTime(usageLimitMatch[1] ?? "", now);
+}
+
 export function extractCodexRetryNotBefore(input: {
   stdout?: string | null;
   stderr?: string | null;
   errorMessage?: string | null;
 }, now = new Date()): Date | null {
-  const haystack = buildCodexErrorHaystack(input);
-  const usageLimitMatch =
-    haystack.match(CODEX_USAGE_LIMIT_RE) ??
-    haystack.match(CODEX_USAGE_LIMIT_SUBSCRIPTION_RE);
-  if (!usageLimitMatch) return null;
-  return parseLocalClockTime(usageLimitMatch[1] ?? "", now);
+  // The current provider error wins over anything quoted in the stream: a
+  // tool or agent can repeat an older dated quota message, which must not
+  // postpone the real clock-only reset. Protocol stdout is only a fallback,
+  // and item text (tool/agent output) is excluded from it.
+  for (const text of [
+    input.errorMessage,
+    input.stderr,
+    buildCodexStdoutErrorHaystack(input.stdout),
+  ]) {
+    const retryAt = extractCodexRetryFromText(text ?? "", now);
+    if (retryAt) return retryAt;
+  }
+  return null;
+}
+
+function parseLocalDateTime(match: RegExpMatchArray, now: Date): Date | null {
+  const monthText = (match[1] ?? "").toLowerCase();
+  const month = MONTH_NAMES.findIndex((name) =>
+    monthText === name || monthText === name.slice(0, 3) || (name === "september" && monthText === "sept"),
+  );
+  const day = Number.parseInt(match[2] ?? "", 10);
+  const year = Number.parseInt(match[3] ?? "", 10);
+  const hour12 = Number.parseInt(match[4] ?? "", 10);
+  const minute = Number.parseInt(match[5] ?? "0", 10);
+  if (month < 0 || day < 1 || day > 31 || hour12 < 1 || hour12 > 12 || minute > 59) return null;
+  const hour24 = (hour12 % 12) + ((match[6] ?? "").toLowerCase() === "p" ? 12 : 0);
+  const retryAt = new Date(year, month, day, hour24, minute, 0, 0);
+  if (
+    retryAt.getFullYear() !== year ||
+    retryAt.getMonth() !== month ||
+    retryAt.getDate() !== day ||
+    retryAt.getHours() !== hour24 ||
+    retryAt.getMinutes() !== minute
+  ) return null;
+  const aheadMs = retryAt.getTime() - now.getTime();
+  if (aheadMs <= 0 || aheadMs > MAX_DATED_RETRY_WINDOW_MS) return null;
+  return retryAt;
 }
 
 export function isCodexTransientUpstreamError(input: {
