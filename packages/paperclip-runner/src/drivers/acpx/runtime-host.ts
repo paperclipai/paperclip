@@ -25,6 +25,7 @@ import { stageManagedAntigravityCredential } from "./antigravity-credentials.js"
 import { verifyAntigravityInstallation } from "./antigravity-installation.js";
 import { claudeNativeSkillPrompt } from "./native-skill-prompt.js";
 import { prepareStdioMcpBindings } from "../stdio-mcp.js";
+import { antigravityAdvertisedToolName } from "./antigravity-tool-identity.js";
 import { antigravityLocalLinkEvents } from "./antigravity-local-links.js";
 import { antigravityRouteChangeRefusal, antigravitySwarmArguments, antigravitySwarmBinding, antigravitySwarmLaunchEnvironment, type AntigravitySwarmChannel, antigravitySwarmTools, antigravitySwarmRouteRefusal, antigravitySwarmStateDirectory, isAntigravitySwarmRoute, verifyAntigravitySwarmInstallation } from "./antigravity-swarm-route.js";
 
@@ -757,6 +758,7 @@ export class AcpxRuntimeHost {
               // and keep the Runner bridge within the remaining safe budget.
               ...(options.agent === "antigravity"
                 ? {
+                    advertisedToolName: antigravityAdvertisedToolName,
                     schemaPatternDialect: "re2" as const,
                     compactToolSchemas: true,
                     toolListBudget: antigravityBridgeToolListBudget(extraStdioMcpServers.length),

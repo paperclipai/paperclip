@@ -63,6 +63,15 @@ describe("runner semantic MCP bridge", () => {
     expect(listed.result.tools.find(tool => tool.name === "documents.read")?._meta).toBeUndefined();
   });
 
+  it("rejects a public alias that matches a private tool name", async () => {
+    await expect(startRunnerToolBridge({
+      tools: [tool("public_tool")],
+      privateTools: [tool("private_tool")],
+      advertisedToolName: name => name === "public_tool" ? "private_tool" : name,
+      handler: async () => ({}),
+    })).rejects.toThrow("Runner tool alias private_tool collides with another tool");
+  });
+
   it("binds to loopback, requires authentication, and exposes a closed catalog", async () => {
     const bridge = await startRunnerToolBridge({
       secret: "session-secret",
