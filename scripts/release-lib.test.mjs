@@ -126,6 +126,44 @@ case "$PNPM_MODE" in
     echo "npm error error creating tlog entry - (400) Bad Request"
     exit 1
     ;;
+  tlog-network-then-success)
+    attempts=0
+    if [ -f "$FAKE_STATE_DIR/pnpm-net-attempts" ]; then
+      read -r attempts < "$FAKE_STATE_DIR/pnpm-net-attempts"
+    fi
+    attempts=$((attempts + 1))
+    echo "$attempts" > "$FAKE_STATE_DIR/pnpm-net-attempts"
+    if [ "$attempts" -eq 1 ]; then
+      echo "npm error code TLOG_CREATE_ENTRY_ERROR"
+      echo "npm error error creating tlog entry - ETIMEDOUT"
+      exit 1
+    fi
+    if [ "$attempts" -eq 2 ]; then
+      echo "npm error code TLOG_CREATE_ENTRY_ERROR"
+      echo "npm error error creating tlog entry - socket hang up"
+      exit 1
+    fi
+    echo "published after transient tlog network recovery"
+    exit 0
+    ;;
+  tlog-network-until-no-provenance)
+    case " $* " in
+      *" --provenance=false "*)
+        echo "published without provenance after tlog network outage"
+        exit 0
+        ;;
+      *)
+        echo "npm error code TLOG_CREATE_ENTRY_ERROR"
+        echo "npm error error creating tlog entry - fetch failed"
+        exit 1
+        ;;
+    esac
+    ;;
+  network-without-tlog-code)
+    echo "npm error code ETIMEDOUT"
+    echo "npm error request to https://registry.npmjs.org/ failed, reason: socket hang up"
+    exit 1
+    ;;
   non-tlog-failure)
     echo "npm error code E500"
     exit 1
@@ -464,6 +502,58 @@ test("publish_package_to_npm does not retry non-5xx tlog client errors", () => {
   assert.notEqual(result.status, 0);
   assert.equal(result.calls.match(/^pnpm publish /gm)?.length, 1);
   assert.doesNotMatch(result.calls, /^sleep /m);
+  assert.doesNotMatch(result.calls, /--provenance=false/);
+});
+
+test("publish_package_to_npm retries transient tlog network errors with provenance and backoff", () => {
+  const result = runPublishHelper({ pnpmMode: "tlog-network-then-success", distTag: "nightly" });
+
+  assert.equal(result.status, 0, result.output);
+  assert.equal(
+    result.calls.match(/^pnpm publish --no-git-checks --tag nightly --access public$/gm)?.length,
+    3,
+  );
+  assert.deepEqual(
+    result.calls.split("\n").filter((call) => call.startsWith("sleep ")),
+    ["sleep 15", "sleep 30"],
+  );
+  assert.doesNotMatch(result.calls, /--provenance=false/);
+  assert.doesNotMatch(result.calls, /npm view/);
+});
+
+test("publish_package_to_npm applies bounded provenance fallback to persistent tlog network errors", () => {
+  for (const distTag of ["canary", "nightly"]) {
+    const result = runPublishHelper({ pnpmMode: "tlog-network-until-no-provenance", distTag });
+
+    assert.equal(result.status, 0, result.output);
+    assert.equal(
+      result.calls.match(new RegExp(`^pnpm publish --no-git-checks --tag ${distTag} --access public$`, "gm"))?.length,
+      4,
+    );
+    assert.deepEqual(
+      result.calls.split("\n").filter((call) => call.startsWith("sleep ")),
+      ["sleep 15", "sleep 30", "sleep 45"],
+    );
+    assert.match(result.calls, /^npm view @paperclipai\/example@1\.2\.3 version$/m);
+    assert.match(result.calls, /--provenance=false/);
+  }
+
+  const stable = runPublishHelper({ pnpmMode: "tlog-network-until-no-provenance", distTag: "latest" });
+  assert.notEqual(stable.status, 0);
+  assert.equal(
+    stable.calls.match(/^pnpm publish --no-git-checks --tag latest --access public$/gm)?.length,
+    4,
+  );
+  assert.doesNotMatch(stable.calls, /--provenance=false/);
+});
+
+test("publish_package_to_npm rejects network errors without TLOG_CREATE_ENTRY_ERROR", () => {
+  const result = runPublishHelper({ pnpmMode: "network-without-tlog-code", distTag: "nightly" });
+
+  assert.notEqual(result.status, 0);
+  assert.equal(result.calls.match(/^pnpm publish /gm)?.length, 1);
+  assert.doesNotMatch(result.calls, /^sleep /m);
+  assert.doesNotMatch(result.calls, /npm view/);
   assert.doesNotMatch(result.calls, /--provenance=false/);
 });
 
