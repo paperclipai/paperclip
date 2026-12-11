@@ -169,6 +169,10 @@ export function revokeSavedReads(
     // before this runs, so the caller names that owner explicitly: its
     // revision and clear token are still published to the other tabs.
     const users = new Set<string>(previousOwners);
+    // The active owner is read before anything is removed: its records may
+    // already be gone, but its revision and clear token must still change.
+    const active = storage.getItem(QUERY_CACHE_ACTIVE);
+    if (active) users.add(active);
     for (const key of storageKeys(storage)) {
       if (!key.startsWith(QUERY_CACHE_PREFIX) || key === QUERY_CACHE_ACTIVE) continue;
       const encoded = key.slice(QUERY_CACHE_PREFIX.length).split(":")[0];
@@ -183,7 +187,6 @@ export function revokeSavedReads(
       } catch { /* Records are still removed below. */ }
       removeUserRecords(storage, userId);
     }
-    const active = storage.getItem(QUERY_CACHE_ACTIVE);
     if (active !== null && active !== keepUserId) storage.removeItem(QUERY_CACHE_ACTIVE);
   } catch {
     // Storage can be unavailable (private windows). Nothing was saved then.

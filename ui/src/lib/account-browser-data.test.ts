@@ -143,16 +143,18 @@ describe("account browser data", () => {
     expect(staged.calls).toBe(0);
   });
 
-  it("lets a signed-in account adopt data saved before any owner was recorded", async () => {
+  it("clears a previous account's drafts left by an earlier build when another account signs in", async () => {
+    // An earlier build recorded no owner and left alice's drafts behind on sign-out.
     seedAccountData("alice");
-    const before = accountKeys().length;
+    localStorage.setItem("paperclip:issue-comment-draft:issue-x", "alice comment");
 
-    await reconcileBrowserDataOwner("alice");
+    await reconcileBrowserDataOwner("bob");
 
-    expect(accountKeys()).toHaveLength(before);
-    expect(staged.calls).toBe(0);
-    expect(localStorage.getItem(BROWSER_DATA_OWNER_KEY)).toBe("alice");
-    expect(sessionStorage.getItem(BROWSER_DATA_OWNER_KEY)).toBe("alice");
+    expect(accountKeys()).toEqual([]);
+    expect(savedPageKeys()).toEqual([]);
+    expect(staged.calls).toBe(1);
+    expect(localStorage.getItem(BROWSER_DATA_OWNER_KEY)).toBe("bob");
+    expect(sessionStorage.getItem(BROWSER_DATA_OWNER_KEY)).toBe("bob");
   });
 
   it("clears unowned data when the server reports that no account is signed in", async () => {

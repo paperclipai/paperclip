@@ -102,23 +102,20 @@ export async function clearBrowserDataForSignOut(): Promise<void> {
 /**
  * Compares the account the server reports (`null` when signed out) with the
  * accounts that own the stored data, and clears the data whose owner differs
- * or is unknown. Data saved before any owner was recorded is adopted only by
- * a signed-in account, so an upgrade does not discard that account's drafts.
- * Each owner is written only after its data is cleared.
+ * or is unknown. Data saved before any owner was recorded is unknown too: an
+ * earlier build may have left another account's drafts behind, so it is
+ * cleared rather than adopted. Each owner is written only after its data is
+ * cleared.
  */
 export async function reconcileBrowserDataOwner(userId: string | null): Promise<void> {
   const next = userId ?? SIGNED_OUT_OWNER;
   const shared = read("localStorage", BROWSER_DATA_OWNER_KEY);
   const tab = read("sessionStorage", BROWSER_DATA_OWNER_KEY);
-  const adopt = userId !== null && shared === null;
 
-  if (tab !== next && !(adopt && tab === null)) clearAccountKeys("sessionStorage");
+  if (tab !== next) clearAccountKeys("sessionStorage");
   write("sessionStorage", BROWSER_DATA_OWNER_KEY, next);
 
-  if (shared === next || adopt) {
-    write("localStorage", BROWSER_DATA_OWNER_KEY, next);
-    return;
-  }
+  if (shared === next) return;
   const deleting = clearSharedAccountData(userId, shared);
   write("localStorage", BROWSER_DATA_OWNER_KEY, next);
   await deleting;
