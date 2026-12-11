@@ -336,6 +336,14 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     expect(maintenance.body.resultJson.summary).toBe("Maintenance complete");
   });
 
+  it("rejects a run history filter whose agentId is not a UUID", async () => {
+    const f = await seedFixture();
+    const response = await request(createApp(f.companyId, f.otherAgentId))
+      .get(`/api/companies/${f.companyId}/heartbeat-runs?agentId=${f.otherAgentId.slice(0, 8)}`);
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe("agentId must be an agent UUID");
+  });
+
   it("filters latest failures within the requested run window and preserves private-run redaction", async () => {
     const f = await seedFixture();
     await db.update(heartbeatRuns).set({ status: "failed", createdAt: new Date("2026-10-26T10:00:00Z") })
