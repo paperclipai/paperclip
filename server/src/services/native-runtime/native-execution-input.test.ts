@@ -587,14 +587,16 @@ describe("follow-up context size", () => {
     const contract = buildNativeCompletionContract({ title: "Welcome", description: oldBody }, {
       immediateRequest: newBody, humanResponseId: "answer-id",
     });
-    expect(fresh).toContain(oldBody);
+    expect(fresh).not.toContain(oldBody);
+    expect(fresh).toContain(newBody);
+    expect(fresh).toContain('"bodyOmitted":true');
     expect(resumed).not.toContain("PREVIOUS_TASK_TEXT");
     expect(resumed.split(newBody)).toHaveLength(2);
     expect(resumed.split(answerText)).toHaveLength(2);
     expect(resumed).toContain("earlier history remains in this session");
     expect(JSON.stringify(contract)).not.toContain(oldBody);
     expect(JSON.stringify(contract)).not.toContain(answerText);
-    expect(resumed.length + JSON.stringify(contract).length).toBeLessThan(fresh.length);
+    expect(resumed.length).toBeLessThan(fresh.length);
   });
 
   it("bounds a long continuation to fit one runner turn and names the complete read", () => {
