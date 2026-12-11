@@ -1290,6 +1290,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (run.processPid || run.processGroupId || run.processStartedAt)
       return await recordedLocalExecutionStopped(db, run) ? "local_process_exit" : null;
     if (await readNativeLocalProcessStop(db, run.companyId, run.id)) return "local_process_stop_receipt";
+    if (parseObject(run.resultJson?.startupCancellation).beforeNativeSelection === true && run.runtimeMode === "legacy"
+      && !run.runtimeModeResolvedAt && !run.nativeSessionId && !run.nativeIssueId
+      && await nativeRunNeverLaunchedRunner(db, run.id, run.companyId)) return "never_launched_before_runtime_selection";
     // Normal native finalization clears mutable process fields. Rebind the
     // latest server-owned launch identity before checking that exact local
     // process and group. Any newer start invalidates the older observation.
