@@ -1,3 +1,5 @@
+// @vitest-environment jsdom
+
 import { IDBFactory } from "fake-indexeddb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -28,6 +30,7 @@ describe("deleteStagedIssueFileStore", () => {
     vi.resetModules();
     factory = new IDBFactory();
     vi.stubGlobal("indexedDB", factory);
+    localStorage.clear();
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -57,7 +60,7 @@ describe("deleteStagedIssueFileStore", () => {
     other.close();
   });
 
-  it("reports an unconfirmed delete when another tab keeps the store open", async () => {
+  it("clears the pending marker when a blocked delete completes late", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const store = await import("./staged-issue-files");
     const other = await openFromAnotherTab(factory, false);
@@ -65,12 +68,30 @@ describe("deleteStagedIssueFileStore", () => {
     const result = store.deleteStagedIssueFileStore();
     await vi.advanceTimersByTimeAsync(1_000);
     await expect(result).resolves.toBe(false);
+    expect(localStorage.getItem(store.STAGED_FILES_PENDING_DELETE_KEY)).toBe("1");
 
     // The queued delete completes once the other tab lets go.
     vi.useRealTimers();
     other.close();
-    await vi.waitFor(async () => expect((await factory.databases()).map(db => db.name)).not.toContain(DATABASE_NAME));
-    expect(await store.readStagedIssueFiles("draft-a")).toEqual([]);
+    await vi.waitFor(() => expect(localStorage.getItem(store.STAGED_FILES_PENDING_DELETE_KEY)).toBeNull());
+    expect((await factory.databases()).map(db => db.name)).not.toContain(DATABASE_NAME);
+  });
+
+  it("finishes an unconfirmed delete before the next page reads, and keeps files staged afterwards", async () => {
+    // An earlier page staged a file, asked for the deletion, and closed first.
+    const earlier = await import("./staged-issue-files");
+    await earlier.writeStagedIssueFiles("draft-a", [stagedFile("old")], []);
+    localStorage.setItem(earlier.STAGED_FILES_PENDING_DELETE_KEY, "1");
+    vi.resetModules();
+
+    const next = await import("./staged-issue-files");
+    expect(await next.readStagedIssueFiles("draft-a")).toEqual([]);
+    expect(localStorage.getItem(next.STAGED_FILES_PENDING_DELETE_KEY)).toBeNull();
+
+    await next.writeStagedIssueFiles("draft-b", [stagedFile("new")], []);
+    vi.resetModules();
+    const later = await import("./staged-issue-files");
+    expect(await later.readStagedIssueFiles("draft-b")).toHaveLength(1);
   });
 
   it("reports success when the browser has no IndexedDB", async () => {

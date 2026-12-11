@@ -1,7 +1,7 @@
 import { hashKey, type QueryClient } from "@tanstack/react-query";
 import { queryKeys } from "./queryKeys";
 import { revokeSavedReads } from "./persisted-query-cache";
-import { deleteStagedIssueFileStore } from "./staged-issue-files";
+import { STAGED_FILES_PENDING_DELETE_KEY, deleteStagedIssueFileStore } from "./staged-issue-files";
 
 /**
  * Account data that the UI keeps in this browser: drafts, setup state, staged
@@ -24,8 +24,6 @@ import { deleteStagedIssueFileStore } from "./staged-issue-files";
  * and therefore cannot clear.
  */
 export const BROWSER_DATA_OWNER_KEY = "paperclip:browser-data-owner";
-/** Set while the staged-file store still has to be deleted; the next load retries. */
-export const STAGED_FILES_PENDING_DELETE_KEY = "paperclip:browser-data-pending-delete";
 export const SIGNED_OUT_OWNER = "signed-out";
 
 /**
@@ -94,21 +92,16 @@ function write(name: StorageName, key: string, value: string | null) {
   } catch { /* Storage unavailable. */ }
 }
 
-/** Deletes the staged-file store, and keeps a marker until the browser confirms it. */
-async function deleteStagedFiles(): Promise<void> {
-  write("localStorage", STAGED_FILES_PENDING_DELETE_KEY, "1");
-  if (await deleteStagedIssueFileStore()) write("localStorage", STAGED_FILES_PENDING_DELETE_KEY, null);
-}
-
 /**
  * Clears the data every tab shares, keeping the saved pages of `keepUserId`.
- * Web Storage is cleared before this returns; the staged-file store is
- * deleted afterwards and retried on the next load if it does not finish.
+ * Web Storage is cleared before this returns. The staged-file store is
+ * deleted afterwards; an unconfirmed deletion is finished by the store's next
+ * open, before anything reads it.
  */
-function clearSharedAccountData(keepUserId: string | null): Promise<void> {
+async function clearSharedAccountData(keepUserId: string | null): Promise<void> {
   clearAccountKeys("localStorage");
   revokeSavedReads(keepUserId);
-  return deleteStagedFiles();
+  await deleteStagedIssueFileStore();
 }
 
 /** Sign-out: clears the account's browser data and records that no account owns it. */
@@ -138,7 +131,6 @@ export async function reconcileBrowserDataOwner(userId: string | null): Promise<
 
   if (shared === next || adopt) {
     write("localStorage", BROWSER_DATA_OWNER_KEY, next);
-    if (read("localStorage", STAGED_FILES_PENDING_DELETE_KEY)) await deleteStagedFiles();
     return;
   }
   const deleting = clearSharedAccountData(userId);
@@ -157,14 +149,12 @@ function sessionUserId(session: unknown): string | null {
  * Watches the session the server reports. Restored or locally written session
  * data does not count: only a completed session read decides the owner. When
  * another tab records a different owner, this tab clears its own data at
- * once, because the other tab cannot reach it. A staged-file deletion that did
- * not finish on an earlier page is retried at start.
+ * once, because the other tab cannot reach it.
  */
 export function startBrowserDataOwnerGuard(
   client: QueryClient,
   eventTarget: Window | null = typeof window === "undefined" ? null : window,
 ): () => void {
-  if (read("localStorage", STAGED_FILES_PENDING_DELETE_KEY)) void deleteStagedFiles();
   const sessionHash = hashKey(queryKeys.auth.session);
   const unsubscribe = client.getQueryCache().subscribe((event) => {
     if (event.type !== "updated" || event.action.type !== "success" || event.action.manual) return;

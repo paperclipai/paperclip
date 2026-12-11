@@ -7,17 +7,18 @@ import { QUERY_CACHE_ACTIVE, QUERY_CACHE_CLEARED, QUERY_CACHE_PREFIX } from "./p
 
 const staged = vi.hoisted(() => ({ result: true, calls: 0 }));
 vi.mock("./staged-issue-files", () => ({
+  STAGED_FILES_PENDING_DELETE_KEY: "paperclip:browser-data-pending-delete",
   deleteStagedIssueFileStore: async () => { staged.calls += 1; return staged.result; },
 }));
 
 const {
   BROWSER_DATA_OWNER_KEY,
   SIGNED_OUT_OWNER,
-  STAGED_FILES_PENDING_DELETE_KEY,
   clearBrowserDataForSignOut,
   reconcileBrowserDataOwner,
   startBrowserDataOwnerGuard,
 } = await import("./account-browser-data");
+const STAGED_FILES_PENDING_DELETE_KEY = "paperclip:browser-data-pending-delete";
 
 const DEVICE_KEYS = ["paperclip:pending-invite-token", "paperclip.theme", "paperclip:panel-visible", "paperclip.cloud-sign-in-attempt"];
 
@@ -86,7 +87,6 @@ describe("account browser data", () => {
     expect(savedPageKeys()).toEqual([]);
     expect(JSON.parse(localStorage.getItem(QUERY_CACHE_CLEARED)!).userId).toBe("alice");
     expect(staged.calls).toBe(1);
-    expect(localStorage.getItem(STAGED_FILES_PENDING_DELETE_KEY)).toBeNull();
     expect(localStorage.getItem(BROWSER_DATA_OWNER_KEY)).toBe(SIGNED_OUT_OWNER);
     expect(sessionStorage.getItem(BROWSER_DATA_OWNER_KEY)).toBe(SIGNED_OUT_OWNER);
     expectDeviceSettingsKept();
@@ -173,7 +173,7 @@ describe("account browser data", () => {
     expect(ownKeys(sessionStorage)).toEqual([]);
   });
 
-  it("records the owner after clearing, and retries an unfinished staged-file deletion on the next load", async () => {
+  it("records the owner after clearing, even when the staged-file deletion is unconfirmed", async () => {
     setOwners("alice", "alice");
     seedAccountData("alice");
     staged.result = false;
@@ -181,14 +181,8 @@ describe("account browser data", () => {
     await reconcileBrowserDataOwner("bob");
 
     expect(accountKeys()).toEqual([]);
+    expect(staged.calls).toBe(1);
     expect(localStorage.getItem(BROWSER_DATA_OWNER_KEY)).toBe("bob");
-    expect(localStorage.getItem(STAGED_FILES_PENDING_DELETE_KEY)).toBe("1");
-
-    staged.result = true;
-    const stop = startBrowserDataOwnerGuard(new QueryClient(), null);
-    stop();
-    await vi.waitFor(() => expect(localStorage.getItem(STAGED_FILES_PENDING_DELETE_KEY)).toBeNull());
-    expect(staged.calls).toBe(2);
   });
 
   it("acts only on a session the server reported, not on restored or local session data", async () => {
