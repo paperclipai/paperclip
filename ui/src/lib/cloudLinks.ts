@@ -36,8 +36,6 @@ export function tenantSignInReturnPath(path: string): string {
   const base = "https://tenant.invalid";
   const url = new URL(path, base);
   if (url.origin !== base) return "/";
-  // Dot segments can collapse to a leading `//`, which a browser reads as
-  // another host. Check the normalized result, not just the input.
   if (url.pathname.startsWith("//")) return "/";
   if (url.pathname.replace(/\/+$/, "") === "/auth") return "/";
   const normalized = `${url.pathname}${url.search}${url.hash}`;
