@@ -110,6 +110,20 @@ const AGENT_ACCESS_CONFIG_PATH_PREFIX = "access.";
 // resolves the recorded connection secret under this id so the audit trail
 // marks the read as an orphan-sandbox teardown, not a normal environment read.
 export const SANDBOX_CLEANUP_CONSUMER_ID = "environment-sandbox-cleanup";
+
+export const CONNECTION_OAUTH_TOKEN_CONFIG_PATHS = ["oauth.access_token", "oauth.refresh_token"] as const;
+const CONNECTION_OAUTH_CONSUMER_TYPES: ReadonlySet<string> = new Set(["tool_connection", "system"]);
+
+export function systemPurposeAllowsResolution(
+  secretPurpose: string | null,
+  requestedPurpose: string | null,
+  consumerTypes: ReadonlyArray<string | undefined>,
+): boolean {
+  if (secretPurpose === requestedPurpose) return true;
+  if (secretPurpose !== "connection_oauth" || requestedPurpose !== null) return false;
+  const present = consumerTypes.filter((type): type is string => type !== undefined);
+  return present.length > 0 && present.every((type) => CONNECTION_OAUTH_CONSUMER_TYPES.has(type));
+}
 // System consumer id for a device-login account-home secret check. A device
 // login resolves a pre-existing secret's value under this id, so the audit
 // trail marks the read as a same-account idempotency check, not a normal
@@ -1273,7 +1287,31 @@ export function secretService(db: Db | DbTransaction) {
     if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
     if (secret.scope !== "company") throw unprocessable("Secret references require company-scoped secrets");
     if (secret.systemPurpose) throw forbidden("System-owned secrets cannot be bound to agent or environment credentials");
+    if (await isConnectionOAuthTokenSecret(companyId, secret.id, source)) {
+      throw forbidden("Connection sign-in tokens cannot be bound to agent or environment credentials", {
+        code: "secret_connection_oauth",
+      });
+    }
     return secret;
+  }
+
+  async function isConnectionOAuthTokenSecret(
+    companyId: string,
+    secretId: string,
+    source: Pick<Db | DbTransaction, "select"> = db,
+  ) {
+    const referencesToken = (column: typeof connectionGrants.credentialSecretRefs | typeof toolConnections.credentialSecretRefs) =>
+      sql`exists (select 1 from jsonb_array_elements(${column}) as ref
+        where ref->>'secretId' = ${secretId}
+          and ref->>'configPath' in (${sql.join(CONNECTION_OAUTH_TOKEN_CONFIG_PATHS.map((path) => sql`${path}`), sql`, `)}))`;
+    const [grant] = await source.select({ id: connectionGrants.id }).from(connectionGrants)
+      .where(and(eq(connectionGrants.companyId, companyId), referencesToken(connectionGrants.credentialSecretRefs)))
+      .limit(1);
+    if (grant) return true;
+    const [connection] = await source.select({ id: toolConnections.id }).from(toolConnections)
+      .where(and(eq(toolConnections.companyId, companyId), referencesToken(toolConnections.credentialSecretRefs)))
+      .limit(1);
+    return Boolean(connection);
   }
 
   async function lockCompanySecretsForBindings(executor: SecretBindingDb, companyId: string, refs: Array<{ secretId: string }>) {
@@ -1456,7 +1494,10 @@ export function secretService(db: Db | DbTransaction) {
       if (secret.status !== "active") {
         throw unprocessable("Secret is not active", { code: "secret_inactive" });
       }
-      if ((secret.systemPurpose ?? null) !== (systemPurpose ?? null)) {
+      if (!systemPurposeAllowsResolution(secret.systemPurpose ?? null, systemPurpose ?? null, [
+        bindingContext?.consumerType,
+        accessContext?.consumerType,
+      ])) {
         throw forbidden("System-owned secrets require their server-only consumer", { code: "secret_system_only" });
       }
       const binding = await assertBindingContext(companyId, secret.id, bindingContext);
