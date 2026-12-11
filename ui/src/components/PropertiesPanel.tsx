@@ -1,5 +1,5 @@
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { X } from "lucide-react";
 import { usePanel } from "../context/PanelContext";
 import { useClassicTaskInterfaceEnabled } from "../hooks/useClassicTaskInterfaceEnabled";
@@ -92,6 +92,7 @@ const PROPOSAL_WIDTH_STORAGE_KEY = "paperclip.design-proposal.properties-pane-wi
 const DEFAULT_PANE_WIDTH = 322;
 const TASK_DETAIL_DEFAULT_PANE_WIDTH = 434;
 const MIN_PANE_WIDTH = 260;
+const KEYBOARD_RESIZE_STEP = 16;
 /** ~236px sidebar + ~420px minimum center column stay usable while resizing. */
 const RESERVED_LAYOUT_WIDTH = 656;
 /** Fallback when `--sz-420px` is unavailable (e.g. non-browser test environments). */
@@ -116,12 +117,14 @@ function readProposalPaneWidth(fallback: number): number {
   return readCssPxToken("--design-page-aside-width", fallback);
 }
 
+function getMaximumPaneWidth(): number | undefined {
+  return typeof window === "undefined"
+    ? undefined
+    : Math.max(MIN_PANE_WIDTH, window.innerWidth - RESERVED_LAYOUT_WIDTH);
+}
+
 function clampPaneWidth(width: number, fittedMax: number | null = null): number {
-  const max =
-    fittedMax ??
-    (typeof window === "undefined"
-      ? Number.POSITIVE_INFINITY
-      : Math.max(MIN_PANE_WIDTH, window.innerWidth - RESERVED_LAYOUT_WIDTH));
+  const max = fittedMax ?? getMaximumPaneWidth() ?? Number.POSITIVE_INFINITY;
   return Math.min(Math.max(Math.round(width), MIN_PANE_WIDTH), max);
 }
 
@@ -216,6 +219,7 @@ function ResizablePropertiesPanel({
   const [width, setWidth] = useState(() =>
     clampPaneWidth(readStoredPaneWidth(widthStorageKey, defaultPaneWidth)),
   );
+  const [maximumPaneWidth, setMaximumPaneWidth] = useState(getMaximumPaneWidth);
   const [dragging, setDragging] = useState(false);
   const [maximized, setMaximized] = useState(false);
   const [fixedPane, setFixedPane] = useState<FixedPane | null>(null);
@@ -223,9 +227,17 @@ function ResizablePropertiesPanel({
   // The host can outlive a viewport change while its content is loading.
   // Clamp before revealing it, without overwriting the user's saved width.
   useLayoutEffect(() => {
-    if (panelVisible) setWidth(clampPaneWidth);
+    if (!panelVisible) return;
+    function syncPaneWidth() {
+      setMaximumPaneWidth(getMaximumPaneWidth());
+      setWidth(clampPaneWidth);
+    }
+    syncPaneWidth();
+    window.addEventListener("resize", syncPaneWidth);
+    return () => window.removeEventListener("resize", syncPaneWidth);
   }, [panelVisible]);
 
+  const paneId = useId();
   const asideRef = useRef<HTMLElement | null>(null);
   const [fittedMax, setFittedMax] = useState<number | null>(null);
   const fittedMaxRef = useRef(fittedMax);
@@ -333,8 +345,24 @@ function ResizablePropertiesPanel({
     endDrag(true);
   }, [endDrag]);
 
+  function handleGripKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    let nextWidth: number;
+    switch (event.key) {
+      case "ArrowLeft": nextWidth = displayWidth + KEYBOARD_RESIZE_STEP; break;
+      case "ArrowRight": nextWidth = displayWidth - KEYBOARD_RESIZE_STEP; break;
+      case "Home": nextWidth = MIN_PANE_WIDTH; break;
+      case "End": nextWidth = window.innerWidth; break;
+      default: return;
+    }
+    event.preventDefault();
+    const clamped = clampPaneWidth(nextWidth, fittedMax);
+    setWidth(clamped);
+    persistPaneWidth(widthStorageKey, clamped);
+  }
+
   const handleGripDoubleClick = useCallback(() => {
-    setWidth(designSandbox ? clampPaneWidth(readProposalPaneWidth(productionPaneWidth)) : defaultPaneWidth);
+    setWidth(clampPaneWidth(designSandbox ? readProposalPaneWidth(productionPaneWidth) : defaultPaneWidth));
     clearStoredPaneWidth(widthStorageKey);
   }, [defaultPaneWidth, designSandbox, productionPaneWidth, widthStorageKey]);
 
@@ -452,6 +480,12 @@ function ResizablePropertiesPanel({
             role="separator"
             aria-orientation="vertical"
             aria-label="Resize panel"
+            aria-controls={paneId}
+            aria-valuemin={MIN_PANE_WIDTH}
+            aria-valuemax={fittedMax ?? maximumPaneWidth}
+            aria-valuenow={displayWidth}
+            tabIndex={0}
+            onKeyDown={handleGripKeyDown}
             data-dragging={dragging ? "" : undefined}
             className="pane-resize-handle group absolute inset-y-0 z-10 max-w-full cursor-col-resize touch-none"
             style={{ left: -4, width: 8 }}
@@ -465,12 +499,12 @@ function ResizablePropertiesPanel({
             <div
               className={cn(
                 "mx-auto h-full w-0.5 transition-colors",
-                dragging ? "bg-ring" : "bg-transparent group-hover:bg-ring",
+                dragging ? "bg-ring" : "bg-transparent group-hover:bg-ring group-focus-visible:bg-ring",
               )}
             />
           </div>
         ) : null}
-        <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div id={paneId} className="flex min-h-0 flex-1 overflow-hidden">
           <div
             className={cn("flex shrink-0 flex-col min-h-0", !maximized && "border-l border-border", isFixed && "w-full")}
             style={isFixed ? undefined : { width: displayWidth, minWidth: displayWidth }}
