@@ -259,16 +259,16 @@ export async function agentQueueLinesForRuns(
         .then((rows) => new Map(rows.map((row) => [row.agentId, Number(row.count)]))),
   ]);
   const fullAgents = agentRows.flatMap(agent => {
-    const maxConcurrentRuns = parseHeartbeatPolicy(agent).maxConcurrentRuns;
+    const { maxConcurrentRuns, concurrencyConfigurable } = parseHeartbeatPolicy(agent);
     const runningCount = runningByAgent.get(agent.id) ?? 0;
-    return runningCount >= maxConcurrentRuns ? [{ agent, maxConcurrentRuns, runningCount }] : [];
+    return runningCount >= maxConcurrentRuns ? [{ agent, maxConcurrentRuns, runningCount, concurrencyConfigurable }] : [];
   }).slice(0, MAX_AGENT_QUEUE_LINES_PER_READ);
   if (!fullAgents.length) return result;
   // Lazy: the issue service imports the execution projection that calls this.
   const { issueService } = await import("../issues.js");
   const issuesSvc = issueService(db);
   const wanted = new Set(queuedRuns.map(run => run.id));
-  await Promise.all(fullAgents.map(async ({ agent, maxConcurrentRuns, runningCount }) => {
+  await Promise.all(fullAgents.map(async ({ agent, maxConcurrentRuns, runningCount, concurrencyConfigurable }) => {
     const line = await cachedAgentQueuedRunLine(db, issuesSvc, agent, now);
     line.forEach((runId, index) => {
       if (!wanted.has(runId)) return;
@@ -276,6 +276,7 @@ export async function agentQueueLinesForRuns(
         agentId: agent.id,
         agentName: agent.name,
         maxConcurrentRuns,
+        concurrencyConfigurable,
         runningCount,
         position: index + 1,
         queuedCount: line.length,

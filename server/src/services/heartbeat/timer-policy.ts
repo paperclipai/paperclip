@@ -54,14 +54,15 @@ export function heartbeatTimerPolicyIsWellFormed(agent: typeof agents.$inferSele
 export function parseHeartbeatPolicy(agent: typeof agents.$inferSelect) {
   const runtimeConfig = parseObject(agent.runtimeConfig);
   const heartbeat = parseObject(runtimeConfig.heartbeat);
+  const hasFixedConcurrency = agent.adapterType === "paperclip_runner" &&
+    SINGLE_RUN_RUNNER_PROVIDERS.includes(String(parseObject(agent.adapterConfig).provider));
 
   return {
     enabled: asBoolean(heartbeat.enabled, false),
     intervalSec: Math.max(0, asNumber(heartbeat.intervalSec, 0)),
     wakeOnDemand: isHeartbeatWakeOnDemandEnabled(agent),
-    maxConcurrentRuns: agent.adapterType === "paperclip_runner" &&
-      SINGLE_RUN_RUNNER_PROVIDERS.includes(String(parseObject(agent.adapterConfig).provider))
-      ? 1 : normalizeMaxConcurrentRuns(heartbeat.maxConcurrentRuns),
+    maxConcurrentRuns: hasFixedConcurrency ? 1 : normalizeMaxConcurrentRuns(heartbeat.maxConcurrentRuns),
+    concurrencyConfigurable: !hasFixedConcurrency,
     skipTimerWhenNoActionableWork: asBoolean(
       heartbeat.skipTimerWhenNoActionableWork ??
         heartbeat.requireActionableTimerWork ??
