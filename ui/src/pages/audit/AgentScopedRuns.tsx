@@ -1,12 +1,15 @@
 import { useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQueries, type UseQueryResult } from "@tanstack/react-query";
 import { isUuidLike, type CompactIssue, type HeartbeatRun } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { QueryErrorState, queryViewKind } from "@/components/QueryView";
 import { StatusBadge } from "@/components/StatusBadge";
+import { routinePath } from "@/components/routine-page/routine-routes";
+import { useConnectivity, useConnectivityStore } from "@/lib/connectivity";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
-import { formatDateTime, formatDurationMs, relativeTime } from "@/lib/utils";
+import { formatDateTime, issueOriginRoutineId, issueUrl, relativeTime } from "@/lib/utils";
+import { formatRunDuration, readableSource } from "./runPresentation";
 
 const TASK_BATCH_SIZE = 100;
 const linkClass = "text-foreground underline decoration-border underline-offset-4 hover:decoration-current";
@@ -18,6 +21,26 @@ function runTaskId(run: HeartbeatRun) {
   return typeof id === "string" && isUuidLike(id) ? id.trim().toLowerCase() : null;
 }
 
+function combineTaskBatches(results: UseQueryResult<CompactIssue[]>[]) {
+  return {
+    pages: results.map(result => result.data),
+    pending: results.map(result => result.isPending),
+    failures: results.filter(result => result.isError),
+  };
+}
+
+function TaskBatchError({ failures }: { failures: UseQueryResult<CompactIssue[]>[] }) {
+  const { status } = useConnectivity();
+  const connectivity = useConnectivityStore();
+  const failure = failures.find(result => queryViewKind(result, status) === "error");
+  if (!failure) return null;
+  const retry = () => {
+    if (status !== "online") connectivity.probeNow();
+    void Promise.all(failures.map(result => result.refetch()));
+  };
+  return <QueryErrorState error={failure.error} action="load run tasks" onRetry={retry} retrying={failure.isFetching} size="inline" />;
+}
+
 function AgentRunRow({ run, task, taskId, loadingTask }: {
   run: HeartbeatRun;
   task?: CompactIssue;
@@ -25,17 +48,14 @@ function AgentRunRow({ run, task, taskId, loadingTask }: {
   loadingTask: boolean;
 }) {
   const isAutomation = run.triggeredByRoutine || run.invocationSource === "automation";
-  const sourceLabel = isAutomation ? "Automation"
-    : run.invocationSource === "assignment" ? "Assignment" : run.invocationSource.replaceAll("_", " ");
-  const taskHref = task ? `/issues/${task.identifier ?? task.id}` : null;
-  const sourceHref = isAutomation && task?.originKind === "routine_execution" && task.originId
-    ? `/routines/${task.originId}`
-    : !isAutomation && run.invocationSource === "assignment" ? taskHref : null;
+  const isAssignment = !isAutomation && run.invocationSource === "assignment";
+  const sourceLabel = isAutomation ? "Automation" : isAssignment ? "Assignment" : readableSource(run.invocationSource);
+  const taskHref = task ? issueUrl(task) : null;
+  const routineId = issueOriginRoutineId(task);
+  const sourceHref = isAutomation && routineId ? routinePath(routineId) : isAssignment ? taskHref : null;
   const runLabel = `Run ${run.id.slice(0, 8)}`;
   const when = run.startedAt ?? run.createdAt;
-  const duration = run.startedAt && run.finishedAt
-    ? new Date(run.finishedAt).getTime() - new Date(run.startedAt).getTime()
-    : null;
+  const duration = formatRunDuration(run);
   const title = task?.title ?? (loadingTask ? "Loading task…" : run.redacted || taskId ? "Task unavailable" : "Agent run");
 
   return (
@@ -61,7 +81,7 @@ function AgentRunRow({ run, task, taskId, loadingTask }: {
       <dl className={columnsClass}>
         <div>
           <dt className="text-xs text-muted-foreground @2xl:sr-only">Runtime</dt>
-          <dd className="font-mono text-xs">{duration === null ? "—" : formatDurationMs(duration)}</dd>
+          <dd className="font-mono text-xs">{duration ?? "—"}</dd>
         </div>
         <div>
           <dt className="text-xs text-muted-foreground @2xl:sr-only">When</dt>
@@ -83,32 +103,35 @@ function AgentRunRow({ run, task, taskId, loadingTask }: {
 }
 
 export function AgentScopedRuns({ companyId, runs }: { companyId: string; runs: HeartbeatRun[] }) {
-  const taskIds = useMemo(() => [...new Set(runs.flatMap(run => runTaskId(run) ?? []))].sort(), [runs]);
-  const tasks = useQuery({
-    queryKey: [...queryKeys.issues.list(companyId), "agent-run-tasks", taskIds],
-    enabled: taskIds.length > 0,
-    staleTime: 30_000,
-    queryFn: async ({ signal }) => {
-      const batches: Promise<CompactIssue[]>[] = [];
-      for (let offset = 0; offset < taskIds.length; offset += TASK_BATCH_SIZE) {
-        const ids = taskIds.slice(offset, offset + TASK_BATCH_SIZE);
-        batches.push(issuesApi.listCompact(companyId, {
-          ids, projection: "index", limit: ids.length, includeRoutineExecutions: true,
-        }, { signal }));
-      }
-      return (await Promise.all(batches)).flat();
-    },
+  const rows = useMemo(() => runs.map(run => ({ run, taskId: runTaskId(run) })), [runs]);
+  const batches = useMemo(() => {
+    const ids = [...new Set(rows.flatMap(({ taskId }) => taskId ?? []))].sort();
+    const batches: string[][] = [];
+    for (let offset = 0; offset < ids.length; offset += TASK_BATCH_SIZE) {
+      batches.push(ids.slice(offset, offset + TASK_BATCH_SIZE));
+    }
+    return batches;
+  }, [rows]);
+  const tasks = useQueries({
+    queries: batches.map(ids => ({
+      queryKey: [...queryKeys.issues.list(companyId), "agent-run-tasks", ids],
+      staleTime: 30_000,
+      queryFn: ({ signal }: { signal: AbortSignal }) => issuesApi.listCompact(companyId, {
+        ids, projection: "index", limit: ids.length, includeRoutineExecutions: true,
+      }, { signal }),
+    })),
+    combine: combineTaskBatches,
   });
-  const tasksView = useQueryView(tasks);
   const tasksById = useMemo(() => new Map(
-    tasks.data?.filter(task => task.companyId === companyId).map(task => [task.id, task]),
-  ), [tasks.data, companyId]);
+    tasks.pages.flatMap(page => page?.filter(task => task.companyId === companyId).map(task => [task.id, task] as const) ?? []),
+  ), [tasks.pages, companyId]);
+  const pendingTaskIds = useMemo(() => new Set(
+    batches.flatMap((ids, index) => tasks.pending[index] ? ids : []),
+  ), [batches, tasks.pending]);
 
   return (
     <div className="@container">
-      {tasksView.kind === "error" && (
-        <QueryErrorState error={tasksView.error} action="load run tasks" onRetry={tasksView.retry} retrying={tasksView.isFetching} size="inline" />
-      )}
+      {tasks.failures.length > 0 && <TaskBatchError failures={tasks.failures} />}
       <div aria-hidden className="hidden items-center justify-between border-b border-border px-3 pb-2 text-xs font-medium text-muted-foreground @2xl:flex">
         <span>Task / run</span>
         <div className={columnsClass}>
@@ -118,10 +141,15 @@ export function AgentScopedRuns({ companyId, runs }: { companyId: string; runs: 
         </div>
       </div>
       <ul className="divide-y divide-border border-b border-border" aria-label="Recent runs">
-        {runs.map(run => {
-          const taskId = runTaskId(run);
-          return <AgentRunRow key={run.id} run={run} taskId={taskId} task={taskId ? tasksById.get(taskId) : undefined} loadingTask={Boolean(taskId) && tasks.isPending} />;
-        })}
+        {rows.map(({ run, taskId }) => (
+          <AgentRunRow
+            key={run.id}
+            run={run}
+            taskId={taskId}
+            task={taskId ? tasksById.get(taskId) : undefined}
+            loadingTask={taskId !== null && pendingTaskIds.has(taskId)}
+          />
+        ))}
       </ul>
     </div>
   );

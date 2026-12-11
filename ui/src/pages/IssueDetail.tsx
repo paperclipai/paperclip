@@ -233,9 +233,11 @@ import {
   cn,
   formatDurationMs,
   formatTokens,
+  issueOriginRoutineId,
   visibleRunCostUsd,
   visibleRunTokenTotal,
 } from "../lib/utils";
+import { routinePath } from "@/components/routine-page/routine-routes";
 import { liveBlueBadge } from "../lib/status-colors";
 import { ApprovalCard } from "../components/ApprovalCard";
 import { ProjectTile } from "../components/ProjectTile";
@@ -1022,8 +1024,7 @@ export function IssueDetailLoadingState({
                   {identifier}
                 </span>
               ) : null}
-              {headerSeed.originKind === "routine_execution" &&
-              headerSeed.originId ? (
+              {issueOriginRoutineId(headerSeed) ? (
                 <Badge
                   variant="outline"
                   className="border-violet-500/30 bg-violet-500/10 text-(length:--text-nano) text-violet-600 dark:text-violet-400"
@@ -7911,6 +7912,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       />
     ) : null;
 
+  const originRoutineId = issueOriginRoutineId(issue);
   const issueStatusControl = (
     <StatusIcon
       {...taskStatusIconProps(issue)}
@@ -8019,11 +8021,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           </Badge>
         )}
 
-        {issue.originKind === "routine_execution" && issue.originId && (
+        {originRoutineId && (
           <Link
-            to={`/routines/${issue.originId}`}
+            to={routinePath(originRoutineId)}
             className="inline-flex items-center gap-1 rounded-full bg-violet-500/10 border border-violet-500/30 px-2 py-0.5 text-(length:--text-nano) font-medium text-violet-600 dark:text-violet-400 shrink-0 hover:bg-violet-500/20 transition-colors"
-            title={`Routine execution from routine ${issue.originId}`}
+            title={`Routine execution from routine ${originRoutineId}`}
           >
             <Repeat className="h-3 w-3" />
             Routine
