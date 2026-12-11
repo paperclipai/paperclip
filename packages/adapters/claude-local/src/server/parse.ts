@@ -8,7 +8,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 
 const CLAUDE_LOGIN_PROMPT_RE =
-  /(?:not\s+logged\s+in|please\s+log\s+in|please\s+run\s+(?:`?claude\s+login`?|\/login)|login\s+required|requires\s+login|unauthorized|authentication\s+required|invalid\s+api\s+key[\s\S]{0,120}(?:\/login|claude\s+login|log\s+in))/i;
+  /(?:not\s+logged\s+in|please\s+log\s+in|please\s+run\s+(?:`?claude\s+login`?|\/login)|login\s+required|requires\s+login|authentication\s+required|invalid\s+api\s+key[\s\S]{0,120}(?:\/login|claude\s+login|log\s+in))/i;
 
 // The token-failure markers. An assistant or model event can print these same
 // words as ordinary prose, so the detector matches them only against the parsed
@@ -259,8 +259,6 @@ export function detectClaudeLoginRequired(input: {
   const terminalText = terminalFailed
     ? collectClaudeTerminalText(isClaudeMaxTurnsResult(parsed) ? { ...parsed, result: "" } : parsed)
     : "";
-  // Plain startup output and failed-run stderr can carry a CLI login prompt.
-  // JSON transcript records and diagnostics after success are not auth evidence.
   const isPlainLine = (line: string) => {
     try {
       JSON.parse(line);
