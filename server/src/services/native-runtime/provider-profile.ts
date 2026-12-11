@@ -717,6 +717,11 @@ export function supportsPaperclipRunnerPreconfiguredHome(adapterConfig: unknown,
     && (config.acpxPermissionMode === undefined || config.acpxPermissionMode === "approve-all"));
 }
 
+export function supportsSshHostAuthentication(agent: { adapterType: string; adapterConfig: unknown; companyId: string }): boolean {
+  return agent.adapterType !== "paperclip_runner"
+    || supportsPaperclipRunnerPreconfiguredHome(agent.adapterConfig, { companyId: agent.companyId });
+}
+
 /**
  * Project the operator-owned adapter configuration and a qualified stored
  * profile into the closed native execution descriptor. Editable adapter
