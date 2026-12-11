@@ -1,3 +1,4 @@
+import { projectGitAuthorizationService } from "../../../services/project-git-authorization.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
@@ -57,7 +58,7 @@ import { HttpError } from "../../../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
-import { classifyContinuationFailure } from "../../../services/recovery/service.js";
+import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../../services/recovery/service.js";
 import { executionRetryAccounting } from "../../../services/execution-recovery-attempt.js";
 import { issueService } from "../../../services/issues.js";
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
@@ -147,7 +148,7 @@ function toRunSnapshot(row: ReleaseRun): RunSnapshot {
 function carriedRetryAccounting(row: ReleaseRun): Record<string, unknown> | null {
   const accounting = executionRetryAccounting(row);
   return accounting.failureRetries > 0 || accounting.maxTurnContinuations > 0 || (accounting.interruptedPreparations ?? 0) > 0
-    || (accounting.storageWaits ?? 0) > 0 || (accounting.agentDirectoryWaits ?? 0) > 0
+    || (accounting.storageWaits ?? 0) > 0 || (accounting.agentDirectoryWaits ?? 0) > 0 || (accounting.runtimeUpdateWaits ?? 0) > 0
     || (accounting.serverRestarts ?? 0) > 0 ? { ...accounting } : null;
 }
 
@@ -693,6 +694,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .limit(1)
         .then((rows) => rows[0] ?? null);
       return row !== null;
+    },
+
+    async hasPendingWakeInteraction({ companyId, issueId }) {
+      return hasPendingWakeInteraction(tx, companyId, issueId);
     },
 
     async hasExplicitBlockerPath({ companyId, issueId }) {
@@ -1329,6 +1334,13 @@ export type IssueAdmissionRow = Pick<IssueRow, keyof typeof issueAdmissionFields
 export type IssueWakeContinuationInput = Omit<Parameters<typeof admitExplicitNativeContinuation>[0], "db" | "companyId" | "issueId" | "dryRun" | "onBlocked">;
 export type IssueWakeContinuationResult = NonNullable<Awaited<ReturnType<typeof admitExplicitNativeContinuation>>>;
 
+export class FreshIssueAdmissionRollbackError extends Error {
+  constructor() {
+    super("wake-queue: fresh issue admission aborted after continuation write");
+    this.name = "FreshIssueAdmissionRollbackError";
+  }
+}
+
 export function createPostgresIssueWakeAdmission(db: Db) {
   return async function withIssueAdmission(
     { companyId, issueId, durableChatRequest }: IssueAdmissionTarget,
@@ -1415,7 +1427,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
         });
       }));
     } catch (error) {
-      if (isExternalChatWaitAuthorizationContention(error)) return null;
+      if (isExternalChatWaitAuthorizationContention(error) || error instanceof FreshIssueAdmissionRollbackError) return null;
       throw error;
     }
   };
@@ -1540,11 +1552,13 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           run.runtimeModeResolvedAt === null && run.startedAt === null && run.processStartedAt === null &&
           run.processPid === null && run.processGroupId === null &&
           cancellation?.source === "operator" && cancellation.expected;
+        runSnapshot.configurationRestored = Boolean(issueRow && await projectGitAuthorizationService(tx as unknown as Db)
+          .hasAcceptedPreparationAuthorization(input.companyId, issueRow.id, run));
         const preDrainFacts: PreDrainFacts = {
           issueRowPresent: issueRow !== null,
           executionRunIdMatchesRun: !issueRow || !issueRow.executionRunId || issueRow.executionRunId === run.id,
           isWorkspaceValidationFailedRun: isWorkspaceValidationFailedRun(run),
-          isConfigurationIncompleteFailedRun: isConfigurationIncompleteFailedRun(run),
+          isConfigurationIncompleteFailedRun: !runSnapshot.configurationRestored && isConfigurationIncompleteFailedRun(run),
           issueStatus: issueRow?.status ?? "",
           hasAssigneeUser: Boolean(issueRow?.assigneeUserId),
           assigneeAgentMatchesRunAgent: issueRow?.assigneeAgentId === run.agentId,
@@ -1584,7 +1598,8 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // agent's review participation retains its separate recovery path.
         const [successor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.companyId, input.companyId),
-          input.resumeStrandedQueue ? undefined : eq(heartbeatRuns.agentId, run.agentId),
+          input.resumeStrandedQueue ? undefined : handoffAssigneeAgentId
+            ? inArray(heartbeatRuns.agentId, [run.agentId, handoffAssigneeAgentId]) : eq(heartbeatRuns.agentId, run.agentId),
           input.resumeStrandedQueue ? undefined : sql`${heartbeatRuns.id} <> ${run.id}`,
           or(eq(heartbeatRuns.nativeIssueId, issueRow.id),
             sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueRow.id}`),
@@ -1631,13 +1646,13 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // A native run blocked for a rejected model or incomplete configuration waits for that
         // change and a retry. The provider refused the request, so there is no execution to
         // reconcile; a reconciliation incident would also hide the run's Retry.
-        if (!handoffAssigneeAgentId && run.runtimeMode === "native" && isConfigurationIncompleteFailedRun(run)
+        if (!runSnapshot.configurationRestored && !handoffAssigneeAgentId && run.runtimeMode === "native" && isConfigurationIncompleteFailedRun(run)
           && issueRow.status === "blocked" && issueRow.assigneeAgentId === run.agentId) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
         // The fallback already decided this run's continuation; a reconciliation
         // incident would re-block the task it just released.
-        if (!handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run)
+        if (!runSnapshot.configurationRestored && !handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run)
           && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now)) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
@@ -1707,7 +1722,7 @@ export function createFreshIssueRunStore(
       )).returning();
       return receipt;
     },
-    async readCommentCandidates({ issueId, agentId, handoffRunId, receiptScope, checkExecutionBlocker }) {
+    async readCommentCandidates({ issueId, agentId, handoffRunId, receiptScope, checkExecutionBlocker, conversationResetCommentId }) {
       const [handoff] = handoffRunId ? await tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, handoffRunId), eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "issue_reassigned"),
@@ -1729,7 +1744,11 @@ export function createFreshIssueRunStore(
             receiptScope.kind === "exact" ? eq(agentWakeupRequests.id, receiptScope.wakeId) : undefined,
           )).orderBy(asc(agentWakeupRequests.requestedAt))
         : [];
-      const blocked = candidates.length > 0 && checkExecutionBlocker && await getExecutionBlocker(tx, companyId, issueId);
+      const blocked = candidates.length > 0 && checkExecutionBlocker && await (
+        conversationResetCommentId
+          ? getExecutionBlocker(tx, companyId, issueId, { conversationResetCommentId })
+          : getExecutionBlocker(tx, companyId, issueId)
+      );
       return { handoffAgentId: handoff?.agentId ?? null, candidates: blocked ? [] : candidates };
     },
     readUndeliveredLegacyCommentIds(issueId, agentId, commentIds) {

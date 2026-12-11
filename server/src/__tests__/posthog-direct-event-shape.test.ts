@@ -4,6 +4,8 @@ import golden from "../services/posthog-direct/__fixtures__/loader-golden.json" 
 import { UNKNOWN_ENUM_FALLBACKS } from "../services/posthog-direct/enum-fallbacks.generated.js";
 import {
   buildPostHogDirectEvent,
+  deterministicEventId,
+  eventIdToPostHogUuid,
   resolveDistinctId,
 } from "../services/posthog-direct/event-shape.js";
 
@@ -98,6 +100,72 @@ describe("Cloud direct PostHog event shape", () => {
     expect(resolveDistinctId(config, undefined)).toBe("workspace:stack-123");
     expect(resolveDistinctId(config, { companyId: "company-1", sessionId: "sess-1" })).toBe("workspace:stack-123");
     expect(resolveDistinctId(config, { userId: "user-9" })).toBe("user-9");
+  });
+
+  it("gives same-name events for different tasks different uuids, and keeps the uuid without a task", () => {
+    const event: TelemetryEvent = {
+      name: "task.completed",
+      occurredAt: "2026-11-17T11:58:06.000Z",
+      dimensions: { completed_by_kind: "agent", is_subtask: false },
+    };
+    const build = (taskId?: string) =>
+      buildPostHogDirectEvent(event, { companyId: "company-1", ...(taskId ? { taskId } : {}) }, meta, config)!;
+    const taskA = build("00000000-0000-4000-8000-00000000000a");
+    const taskB = build("00000000-0000-4000-8000-00000000000b");
+    const noTask = build();
+
+    expect(taskA.properties.task_id).toBe("00000000-0000-4000-8000-00000000000a");
+    expect(taskB.properties.task_id).toBe("00000000-0000-4000-8000-00000000000b");
+    expect(taskA.uuid).not.toBe(taskB.uuid);
+    expect(build("00000000-0000-4000-8000-00000000000a").uuid).toBe(taskA.uuid);
+
+    // Without a task scope the uuid is the unchanged backend formula.
+    expect(noTask.properties).not.toHaveProperty("task_id");
+    expect(noTask.uuid).toBe(eventIdToPostHogUuid(deterministicEventId({
+      app: meta.app,
+      installId: meta.installId,
+      event: { name: event.name, occurredAt: event.occurredAt, dimensions: event.dimensions },
+    })));
+    expect(noTask.uuid).not.toBe(taskA.uuid);
+  });
+
+  it("attaches Cloud-only stack_url and run_id and distinguishes same-millisecond runs by uuid", () => {
+    const event: TelemetryEvent = {
+      name: "agent.task_run",
+      occurredAt: "2026-12-10T15:39:09.184Z",
+      dimensions: {
+        agent_id: "f64b0fa4-755e-4a10-ad4f-88653fb272b5",
+        state: "failed",
+        task_id: "d0519470-5cec-46ae-9f9a-e3599f751f4e",
+        failure_cause: "platform_error",
+      },
+    };
+    const stackConfig = { ...config, stackUrl: "https://paperclip.staging.paperclip.app" };
+    const runA = buildPostHogDirectEvent(
+      event,
+      { companyId: "company-1", runId: "5e51a0de-e718-4d57-9ad8-cb01887b075c" },
+      meta,
+      stackConfig,
+    )!;
+    const runB = buildPostHogDirectEvent(
+      event,
+      { companyId: "company-1", runId: "94fdfee8-8d65-4183-9fd4-a8ebcbd677f2" },
+      meta,
+      stackConfig,
+    )!;
+    const noRun = buildPostHogDirectEvent(event, { companyId: "company-1" }, meta, stackConfig)!;
+
+    expect(runA.properties).toMatchObject({
+      stack_id: "stack-123",
+      stack_url: "https://paperclip.staging.paperclip.app",
+      task_id: "d0519470-5cec-46ae-9f9a-e3599f751f4e",
+      run_id: "5e51a0de-e718-4d57-9ad8-cb01887b075c",
+      state: "failed",
+      failure_cause: "platform_error",
+    });
+    expect(runA.uuid).not.toBe(runB.uuid);
+    expect(runA.uuid).not.toBe(noRun.uuid);
+    expect(noRun.properties).not.toHaveProperty("run_id");
   });
 
   it("keeps every generated fallback rule tied to an enum in the shared contract", () => {

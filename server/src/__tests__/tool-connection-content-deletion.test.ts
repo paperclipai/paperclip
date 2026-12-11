@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   activityLog,
   connectionGrants,
@@ -16,6 +16,8 @@ import {
   agentWakeupRequests,
   agents,
   companies,
+  completionContracts,
+  nativeRunResults,
   createDb,
   heartbeatRunEvents,
   heartbeatRuns,
@@ -31,7 +33,7 @@ import {
   toolMcpAppViews,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { createConnectionContentDeletion, requestConnectionContentDeletion } from "../services/tool-access/connections/content-deletion.js";
+import { createConnectionContentDeletion, initialContentDeletionProgress, requestConnectionContentDeletion } from "../services/tool-access/connections/content-deletion.js";
 import { forgetHandoffAfterDeletedRuns } from "../services/tool-access/connections/run-copies.js";
 import {
   createGoogleTechnicalInformationRetention,
@@ -42,6 +44,10 @@ import { deleteGoogleContentWhenAccessEnds } from "../services/tool-access/conne
 import { forgetSessionsOfDeletedRun, runContentDeleted } from "../services/tool-access/connections/run-session-reset.js";
 import type { RunLogHandle, RunLogStore } from "../services/run-log-store.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
+import { hasAcceptedSemanticResult } from "../services/heartbeat-run-summary.js";
+import { nativeSha256 } from "../services/native-runtime/canonical.js";
+import { checkpointProfileForRun, DELETED_TEXT } from "../services/tool-access/connections/content-cleaning.js";
+import { validatePrpStructuredRunResult } from "../vendor/paperclip-runner/index.js";
 import { errorHandler } from "../middleware/index.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -469,6 +475,133 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
     expect(revisionAgain!.body).toBe("");
   });
 
+  it("removes the run's final answer and evidence from its result and session checkpoint, and keeps the task text", async () => {
+    const runLogs = memoryRunLogs();
+    const service = createConnectionContentDeletion(db, { runLogStore: () => runLogs.store });
+    const seed = await seedCompany(runLogs);
+    const link = "https://docs.google.com/document/d/board-notes/edit";
+    const answer = {
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "done",
+      summary: SECRET,
+      evidence: [{ kind: "url", ref: link }],
+      verification: [{ commandOrCheck: `Read ${link}`, status: "passed", detail: SECRET }],
+      completionClaim: { contractRevision: "rev-1", objectiveSatisfied: true, criteria: [{ criterionId: "c1", status: "satisfied", evidenceRefs: [link], explanation: SECRET }], remainingWork: [] },
+      artifacts: [{ kind: `${SECRET} kind`, ref: link, title: SECRET }],
+      continuation: { kind: "response_wake", summary: SECRET, idempotencyKey: "wake-1" },
+    };
+    expect(validatePrpStructuredRunResult(answer).issues).toEqual([]);
+    const fingerprint = JSON.stringify({ terminalState: "completed", result: answer });
+    const checkpoint = {
+      backendKind: "harness", driverKind: "codex_app_server", sessionId: "session-1", activeTurnId: null,
+      identity: { runId: seed.settledRun.id },
+      semanticResult: answer,
+      governedWait: { sourceEvent: { type: "tool.execution.completed", payload: { toolName: "read_doc", output: SECRET } }, result: answer },
+      terminalTurns: [{ turnId: "turn-1", fingerprint }],
+    };
+    const task = { description: "Summarise the board notes in the shared drive" };
+    const profile = { nativeExecutionInput: { task }, sessionCheckpoint: checkpoint, nativeControllerRecovery: { schema: "paperclip.native-controller-recovery.v1", snapshotSha256: nativeSha256(checkpoint) } };
+    await db.update(heartbeatRuns).set({
+      resultJson: { executionRecovery: { kind: "none" }, nativeResult: answer, nativeTerminal: { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded" } },
+      runnerProfileJson: profile,
+      contextSnapshot: { paperclipIssue: { description: task.description } },
+    }).where(eq(heartbeatRuns.id, seed.settledRun.id));
+
+    const [issue] = await db.insert(issues).values({ companyId: seed.company.id, title: "Native answer" }).returning();
+    const [contract] = await db.insert(completionContracts).values({
+      companyId: seed.company.id, issueId: issue!.id, revision: 1, schemaVersion: "v1", policyVersion: "v1", risk: "low",
+      completionAuthority: "agent", incompleteCriteriaPolicy: "block", contractJson: {}, canonicalSha256: "contract-hash",
+      createdByActorType: "user", createdByActorId: "board-user",
+    }).returning();
+    await db.update(heartbeatRuns).set({ issueId: issue!.id, nativeIssueId: issue!.id, completionContractId: contract!.id })
+      .where(eq(heartbeatRuns.id, seed.settledRun.id));
+    const terminal = { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "done" };
+    const [nativeResult] = await db.insert(nativeRunResults).values({
+      companyId: seed.company.id, issueId: issue!.id, runId: seed.settledRun.id, completionContractId: contract!.id,
+      serverFingerprint: "server-fingerprint", schemaStatus: "accepted", canonicalSha256: "result-hash",
+      resultJson: { result: answer, terminal, normalizationDiagnostics: { ignoredAttentionRequests: [] } },
+    }).returning();
+
+    await service.request(seed.connection, { actorType: "user", actorId: "board-user" });
+    await drain(service);
+
+    const [storedResult] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, nativeResult!.id));
+    expect(JSON.stringify(storedResult!.resultJson)).not.toContain(SECRET);
+    expect(JSON.stringify(storedResult!.resultJson)).not.toContain("board-notes");
+    expect(storedResult!.resultJson).toMatchObject({ terminal, result: { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: DELETED_TEXT } });
+    expect(validatePrpStructuredRunResult((storedResult!.resultJson as { result: unknown }).result)).toMatchObject({ ok: true });
+
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seed.settledRun.id));
+    for (const value of [run!.resultJson, run!.runnerProfileJson]) {
+      expect(JSON.stringify(value)).not.toContain(SECRET);
+      expect(JSON.stringify(value)).not.toContain("board-notes");
+    }
+    expect(run!.status).toBe("succeeded");
+    expect(run!.resultJson).toMatchObject({
+      executionRecovery: { kind: "none" },
+      nativeTerminal: { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded" },
+      nativeResult: { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
+        verification: [{ status: "passed" }], completionClaim: { contractRevision: "rev-1", objectiveSatisfied: true, criteria: [{ criterionId: expect.stringMatching(/^sha256:[a-f0-9]{64}$/), status: "satisfied" }] },
+        continuation: { kind: "response_wake", idempotencyKey: expect.stringMatching(/^sha256:[a-f0-9]{64}$/), summary: DELETED_TEXT } },
+    });
+    expect(hasAcceptedSemanticResult(run!.resultJson)).toBe(true);
+    const cleanedAnswer = (run!.resultJson as { nativeResult: unknown }).nativeResult;
+    expect(validatePrpStructuredRunResult(cleanedAnswer)).toMatchObject({ ok: true });
+    expect(cleanedAnswer).toMatchObject({ summary: DELETED_TEXT, evidence: [{ kind: DELETED_TEXT, ref: DELETED_TEXT }],
+      verification: [{ commandOrCheck: DELETED_TEXT, detail: DELETED_TEXT }], artifacts: [{ kind: DELETED_TEXT, ref: DELETED_TEXT, title: DELETED_TEXT }] });
+    const saved = run!.runnerProfileJson as typeof profile;
+    expect(saved.nativeExecutionInput).toEqual({ task });
+    expect(run!.contextSnapshot).toEqual({ paperclipIssue: { description: task.description } });
+    expect(saved.sessionCheckpoint).toMatchObject({
+      driverKind: "codex_app_server", identity: { runId: seed.settledRun.id },
+      semanticResult: { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: DELETED_TEXT, completionClaim: { contractRevision: "rev-1" },
+        evidence: [{ kind: DELETED_TEXT, ref: DELETED_TEXT }], verification: [{ status: "passed", detail: DELETED_TEXT }] },
+      governedWait: { sourceEvent: { type: "tool.execution.completed", payload: { output: DELETED_TEXT } }, result: { schema: "paperclip.run_result.v1", summary: DELETED_TEXT } },
+      terminalTurns: [{ turnId: "turn-1" }],
+      contentDeletedAt: expect.any(String),
+    });
+    expect(validatePrpStructuredRunResult(saved.sessionCheckpoint.semanticResult)).toMatchObject({ ok: true });
+    expect(saved.sessionCheckpoint.terminalTurns[0]!.fingerprint).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(saved.nativeControllerRecovery.snapshotSha256).toBe(nativeSha256(saved.sessionCheckpoint));
+
+    const before = { resultJson: run!.resultJson, runnerProfileJson: run!.runnerProfileJson };
+    const { answerCopiesDeletedAt: _cleanedAt, ...legacyResult } = run!.resultJson as Record<string, unknown>;
+    const legacyAnswer = { ...(legacyResult.nativeResult as Record<string, unknown>), evidence: [{ kind: "url", ref: link }] };
+    const legacyCheckpoint = { ...checkpoint, terminalTurns: saved.sessionCheckpoint.terminalTurns, semanticResult: legacyAnswer,
+      governedWait: { ...checkpoint.governedWait, result: legacyAnswer } };
+    await db.update(heartbeatRuns).set({
+      resultJson: { ...legacyResult, nativeResult: legacyAnswer },
+      runnerProfileJson: { ...profile, sessionCheckpoint: legacyCheckpoint, nativeControllerRecovery: { ...profile.nativeControllerRecovery, snapshotSha256: nativeSha256(legacyCheckpoint) } },
+    }).where(eq(heartbeatRuns.id, seed.settledRun.id));
+    await service.request(seed.connection, { actorType: "user", actorId: "board-user" });
+    await drain(service);
+    const [again] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seed.settledRun.id));
+    expect(JSON.stringify(again!.resultJson)).not.toContain(SECRET);
+    expect(JSON.stringify(again!.runnerProfileJson)).not.toContain(SECRET);
+    expect(JSON.stringify(again!.resultJson)).not.toContain("board-notes");
+    expect(JSON.stringify(again!.runnerProfileJson)).not.toContain("board-notes");
+    const withoutMark = (value: unknown) => {
+      const copy = structuredClone(value) as { sessionCheckpoint: Record<string, unknown>; nativeControllerRecovery: unknown };
+      delete copy.sessionCheckpoint.contentDeletedAt;
+      delete (copy as Record<string, unknown>).nativeControllerRecovery;
+      return copy;
+    };
+    expect(withoutMark(again!.runnerProfileJson)).toEqual(withoutMark(before.runnerProfileJson));
+    expect(again!.resultJson).toMatchObject({ answerCopiesDeletedAt: expect.any(String) });
+
+    const rewritten = { ...checkpoint };
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { ...profile, sessionCheckpoint: rewritten } }).where(eq(heartbeatRuns.id, seed.settledRun.id));
+    await service.request(seed.connection, { actorType: "user", actorId: "board-user" });
+    await drain(service);
+    const [afterRewrite] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seed.settledRun.id));
+    expect(JSON.stringify(afterRewrite!.runnerProfileJson)).not.toContain(SECRET);
+    expect(JSON.stringify(afterRewrite!.runnerProfileJson)).not.toContain("board-notes");
+
+    const written = checkpointProfileForRun((afterRewrite!.resultJson as Record<string, string>).contentDeletedAt, { ...profile, sessionCheckpoint: rewritten });
+    expect(JSON.stringify(written)).not.toContain(SECRET);
+    expect(checkpointProfileForRun(null, profile)).toBe(profile);
+  });
+
   describe("Google Technical Information", () => {
     const DAY = 24 * 60 * 60_000;
 
@@ -582,6 +715,81 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
     }).returning();
     const started = await db.transaction(async (tx) => deleteGoogleContentWhenAccessEnds(tx as never, connection!, "connection_removed"));
     expect(Boolean(started)).toBe(google);
+  });
+
+  async function seedAbandonedCalls(runLogs: ReturnType<typeof memoryRunLogs>) {
+    const seed = await seedCompany(runLogs);
+    const summary = { summary: SECRET, sizeBytes: 42, sha256: "hash-42", redactedFields: [] };
+    const created = new Date(Date.now() - 26 * 60 * 60_000);
+    await db.update(toolInvocations).set({ createdAt: created }).where(eq(toolInvocations.companyId, seed.company.id));
+    await db.update(toolCallEvents).set({ createdAt: created }).where(eq(toolCallEvents.companyId, seed.company.id));
+    await db.update(toolAccessAuditEvents).set({ createdAt: created }).where(eq(toolAccessAuditEvents.companyId, seed.company.id));
+    await db.update(toolMcpAppViews).set({ createdAt: created }).where(eq(toolMcpAppViews.companyId, seed.company.id));
+    const abandoned = await db.insert(toolInvocations).values([
+      { companyId: seed.company.id, connectionId: seed.connection.id, runId: seed.settledRun.id, toolName: "search_threads", status: "awaiting_approval",
+        errorCode: "elicitation_required", argumentsSummary: summary, createdAt: created },
+      { companyId: seed.company.id, connectionId: seed.connection.id, runId: seed.settledRun.id, toolName: "search_threads", status: "pending",
+        argumentsSummary: summary, createdAt: created },
+    ]).returning();
+    return { seed, abandoned };
+  }
+
+  it("deletes calls a finished run left open after the connection is removed, and still waits for a running run's calls", async () => {
+    const runLogs = memoryRunLogs();
+    const service = createConnectionContentDeletion(db, { runLogStore: () => runLogs.store });
+    const { seed, abandoned } = await seedAbandonedCalls(runLogs);
+    await db.update(toolInvocations).set({ status: "executing" }).where(eq(toolInvocations.id, seed.liveCall.id));
+    const [retryRun] = await db.insert(heartbeatRuns).values({
+      companyId: seed.company.id, agentId: seed.agent.id, status: "running", startedAt: new Date(Date.now() - 10_000),
+    }).returning();
+    const [retried] = await db.insert(toolInvocations).values({
+      companyId: seed.company.id, connectionId: seed.connection.id, runId: seed.settledRun.id, executionRunId: retryRun!.id, agentId: seed.agent.id,
+      toolName: "search_threads", status: "executing", startedAt: new Date(),
+      argumentsSummary: { summary: SECRET, sizeBytes: 42, sha256: "hash-42", redactedFields: [] },
+      createdAt: new Date(Date.now() - 26 * 60 * 60_000),
+    }).returning();
+    const { deletion } = await requestConnectionContentDeletion(db, seed.connection, { actorType: "user", actorId: "board-user" }, "connection_removed");
+    await db.update(toolConnectionContentDeletions).set({ requestedAt: new Date(Date.now() - 25 * 60 * 60_000) })
+      .where(eq(toolConnectionContentDeletions.id, deletion.id));
+    await drain(service);
+
+    expect((await service.storedContent(seed.connection)).deletion).toMatchObject({ id: deletion.id, status: "pending" });
+    for (const call of abandoned) {
+      const [row] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, call.id));
+      expect(row!.argumentsSummary?.summary).toBe("");
+    }
+    const [running] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, seed.liveCall.id));
+    expect(running!.resultSummary?.summary).toBe(SECRET);
+    const [retrying] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, retried!.id));
+    expect(retrying!.argumentsSummary?.summary).toBe(SECRET);
+
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(inArray(heartbeatRuns.id, [seed.liveRun.id, retryRun!.id]));
+    await db.update(toolConnectionContentDeletions).set({ notBefore: new Date(Date.now() - 1_000) }).where(eq(toolConnectionContentDeletions.id, deletion.id));
+    await drain(service);
+
+    const finished = await service.storedContent(seed.connection);
+    expect(finished.deletion).toMatchObject({ id: deletion.id, status: "completed" });
+    expect(finished.stored.toolCalls).toBe(0);
+  });
+
+  it("finishes a removed connection's deletion that was already stuck waiting on a call its finished run left open", async () => {
+    const runLogs = memoryRunLogs();
+    const service = createConnectionContentDeletion(db, { runLogStore: () => runLogs.store });
+    const { seed } = await seedAbandonedCalls(runLogs);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(Date.now() - 60_000) }).where(eq(heartbeatRuns.id, seed.liveRun.id));
+    const { deletion } = await requestConnectionContentDeletion(db, seed.connection, { actorType: "user", actorId: "board-user" }, "connection_removed");
+    const stuck = initialContentDeletionProgress();
+    Object.assign(stuck, { phase: "done", waiting: true, counts: { ...stuck.counts, itemsInProgress: 1 } });
+    await db.update(toolConnectionContentDeletions).set({
+      requestedAt: new Date(Date.now() - 25 * 60 * 60_000),
+      progress: stuck as unknown as Record<string, unknown>,
+      notBefore: new Date(Date.now() - 1_000),
+    }).where(eq(toolConnectionContentDeletions.id, deletion.id));
+    await drain(service);
+
+    const finished = await service.storedContent(seed.connection);
+    expect(finished.deletion).toMatchObject({ id: deletion.id, status: "completed", counts: { itemsInProgress: 0 } });
+    expect(finished.stored.toolCalls).toBe(0);
   });
 
   it("finishes once earlier work settles, even while the connection keeps making new calls", async () => {

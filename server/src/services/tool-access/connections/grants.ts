@@ -1,3 +1,4 @@
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
 import type { secretService } from "../../secrets.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
@@ -12,6 +13,7 @@ import { agents, connectionGrantMembers, connectionGrantDelegations, connectionG
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../../../errors.js";
 import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
 import { createManagedGoogleAccessRemoval } from "./google-access-removal.js";
+import { createAntigravitySignInRemoval } from "../../antigravity-access-removal.js";
 import { contentDeletionActor, deleteGoogleContentWhenAccessEnds } from "./google-content-retention.js";
 import type { ConnectionGrantRevocationResult } from "@paperclipai/shared";
 import { vercelTokenRequest, type VercelConnectClient } from "../../vercel-connect.js";
@@ -30,6 +32,7 @@ type GrantDependencies = {
 
 export function createConnectionGrants(db: Db, { getConnectionRow, assertSecretRefs, vercelConnect, currentCloudConnector, secrets }: GrantDependencies) {
   const managedGoogleAccess = createManagedGoogleAccessRemoval(db, { currentCloudConnector });
+  const antigravitySignIn = createAntigravitySignInRemoval(db, { secrets });
   return {
     listConnectionGrants: async (idOrUid: string, companyId?: string) => {
       const connection = await getConnectionRow(idOrUid, companyId);
@@ -161,6 +164,7 @@ replaceConnectionGrantMembers: async (
       ];
       const binding = actorBinding(actor);
       const members = await db.transaction(async (tx) => {
+        if (connection.connectionPurpose === "ai") await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, connection.companyId);
         // Serialize replacements before taking the current audience snapshot.
         // Otherwise a second replacement could read the old rows, wait behind
         // an in-flight replacement, and then miss locking a newly-added member.
@@ -518,6 +522,7 @@ replaceConnectionGrantMembers: async (
         removingConnection: false,
         removeSecret: (secretId, expectedVersion) => secrets.remove(secretId, { expectedVersion }),
       });
+      const signInRemoval = await antigravitySignIn.prepare(connection, [currentGrant], { removingConnection: false });
       if (
         connection.credentialSource === "vercel_connect" &&
         connection.externalCredential
@@ -545,14 +550,14 @@ replaceConnectionGrantMembers: async (
       const releasedWaitPublications: ActivityPublication[] = [];
       const grant = await db.transaction(async (tx) => {
         await notifyGitHubCredentialChange(tx, connection);
-        const [lockedGrant] = await tx.select({ id: connectionGrants.id }).from(connectionGrants)
+        const [lockedGrant] = await tx.select({ id: connectionGrants.id, kind: connectionGrants.kind }).from(connectionGrants)
           .where(and(eq(connectionGrants.id, grantId), eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id)))
           .for("update");
         if (!lockedGrant) throw notFound("Connection grant not found");
         await tx.select({ id: agents.id }).from(agents)
           .where(and(eq(agents.companyId, connection.companyId), notInArray(agents.status, ["pending_approval", "terminated"])))
           .orderBy(agents.id).for("no key update");
-        const removedDelegations = await tx
+        const removedDelegations = lockedGrant.kind === "agent" ? [] : await tx
           .delete(connectionGrantDelegations)
           .where(
             and(
@@ -612,6 +617,7 @@ replaceConnectionGrantMembers: async (
       });
       if (!grant) throw notFound("Connection grant not found");
       const providerAccess = providerAccessRemoval ? await providerAccessRemoval.send() : null;
+      const signIn = signInRemoval ? await signInRemoval.send() : null;
       await db.insert(toolAccessAuditEvents).values({
         companyId: connection.companyId,
         connectionId: connection.id,
@@ -623,7 +629,7 @@ replaceConnectionGrantMembers: async (
         details: { grantId: grant.id, kind: grant.kind, providerRevocation },
       });
       releasedWaitPublications.forEach(publishActivity);
-      return { ...toConnectionGrant(grant), ...(providerAccess ? { providerAccess } : {}) };
+      return { ...toConnectionGrant(grant), ...(providerAccess ? { providerAccess } : {}), ...(signIn ? { signInRemoval: signIn } : {}) };
     }
   };
 }

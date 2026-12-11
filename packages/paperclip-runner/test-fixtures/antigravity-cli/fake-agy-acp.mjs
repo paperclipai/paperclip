@@ -12,6 +12,10 @@
 //   cancel         helpers keep running (a real child process) until session/cancel; the CLI
 //                  streams a token count, then answers the stopped prompt with its usage so far
 //   die            the CLI streams a token count, then exits in the middle of the swarm
+//   orphan-helpers a helper runs as its own process-group leader holding the CLI's output
+//                  pipe (as the real CLI's helper shells do) and writes late.txt in the
+//                  workspace after FAKE_AGY_HELPER_DELAY_MS; the CLI never stops it itself.
+//                  The test kills the CLI, stops the turn or closes the runtime.
 //   refusal        the provider refusal arrives as ordinary text with end_turn
 //   quota          the 429 quota refusal, as seen live on 2026-11-24
 //   wrong-version | no-auto | wrong-mode | wrong-model   receipt mismatches
@@ -185,6 +189,14 @@ async function prompt(id, params) {
   }
   // The terminal hint arrives in pieces, as recorded live: the hint complete without its period, then the period alone.
   for (const chunk of ["I have configured and launched the swarm.\n", "\nRun /swarm board (default shortcut alt+s) to open the live board", "."]) say(chunk);
+  if (scenario === "orphan-helpers") {
+    const late = join(state.cwd, "late.txt");
+    const helper = spawn(process.execPath, ["-e", `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(late)}, "late"), ${Number(process.env.FAKE_AGY_HELPER_DELAY_MS ?? 3000)})`],
+      { detached: true, stdio: ["ignore", "inherit", "inherit"] });
+    if (process.env.FAKE_AGY_WORKER_PID_FILE) writeFileSync(process.env.FAKE_AGY_WORKER_PID_FILE, String(helper.pid));
+    if (!state.cancelled) await new Promise(resolve => { state.cancel = resolve; });
+    return write({ jsonrpc: "2.0", id, result: { stopReason: "cancelled", usage: stoppedUsage } });
+  }
   if (scenario === "cancel" || scenario === "die") {
     update(state.sessionId, { sessionUpdate: "usage_update", used: 52000, size: 1048576, _meta: { usage: streamedUsage } });
     // A helper is a real descendant in the CLI's process group.
@@ -235,7 +247,7 @@ async function handle(message) {
   if (method === "initialize") {
     return write({ jsonrpc: "2.0", id, result: { protocolVersion: 1,
       agentCapabilities: { loadSession: true, promptCapabilities: { image: true, embeddedContext: true }, _meta: { antigravity: { tier: true, systemPrompt: { append: true } } } },
-      agentInfo: { name: "Antigravity ACP Server", version: scenario === "wrong-version" ? "1.5.16" : "1.5.15" },
+      agentInfo: { name: "Antigravity ACP Server", version: scenario === "wrong-version" ? "1.5.20" : "1.5.19" },
       authMethods: [{ id: "oauth-personal" }, { id: "gemini-api-key" }] } });
   }
   if (method === "session/new") {
@@ -259,8 +271,8 @@ async function handle(message) {
     write({ jsonrpc: "2.0", id, result: {} });
     const match = /^(.*)-(low|medium|high)$/.exec(params.modelId);
     state.model = match[1]; state.level = scenario === "wrong-model" ? "high" : match[2];
-    update(state.sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions() });
     if (scenario === "mode-flip") update(state.sessionId, { sessionUpdate: "current_mode_update", currentModeId: "default" });
+    update(state.sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions() });
     if (scenario === "mode-flip-idle") setTimeout(() => update(state.sessionId, { sessionUpdate: "current_mode_update", currentModeId: "default" }), 100);
     return;
   }

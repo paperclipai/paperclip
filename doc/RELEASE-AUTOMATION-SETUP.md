@@ -404,10 +404,11 @@ Rust cache step in both workflows.
 
 Workspace crates and installed Cargo binaries are excluded from this entry.
 Every run runs all assigned checks, including on a cache hit. In release
-verification, only an own-repository master-push run verifying that push's exact
-SHA can restore the cache, and only a successful Rust lane saves it. The PR
-workflow restores master's cache read only. Tag and manual candidate release
-verification compile without this cache. A miss or eviction costs compilation
+verification, candidates can restore dependency entries read only. Only a
+successful canonical master-push Rust lane verifying that push's exact SHA
+saves the shared Runner cache. The typecheck dependency cache retains its own
+successful exact-master-push writer. PR, merge-group, tag, and manual candidate
+jobs rebuild workspace crates and rerun their checks. A miss or eviction costs compilation
 time but does not change the checks. To discard old dependency caches, increment
 the shared-key version and let the next successful master verification warm it.
 

@@ -21,6 +21,7 @@ import { resolveCompletionContinuation } from "../drivers/completion-continuatio
 import { createInterface } from "node:readline";
 import { deliverAcpxResponse, requireAcpxResponseDelivery } from "../drivers/acpx/response-delivery.js";
 import { createAcpxSidecarHostEnvironment } from "../drivers/acpx/environment.js";
+import { acpxCredentialFileSourcePath } from "../drivers/acpx/credential-file.js";
 
 import type {
   AcpElicitationContext,
@@ -216,6 +217,7 @@ let initializedModel: string | null = null;
 let initializedCandidateAdmission: AcpxCandidateStartupAdmission | undefined;
 let inputClosed = false;
 const tools = new Map<string, PendingTool>();
+const abortedTools = new Map<string, string>();
 const normalizingTools = new Set<string>();
 const inputs = new Map<string, PendingInput>();
 const permissions = new Map<string, PendingPermission>();
@@ -358,6 +360,7 @@ async function dispatch(
       {
         candidateAdmission: params.candidateAdmission,
         runtimeDirectory: params.runtimeDirectory,
+        ...(params.harnessStateDirectory === undefined ? {} : { harnessStateDirectory: params.harnessStateDirectory }),
         normalizedSessionId: params.normalizedSessionId,
         workingDirectory: params.workingDirectory,
         agent: params.agent,
@@ -379,6 +382,7 @@ async function dispatch(
           MCP_TOOL_TIMEOUT: String(60 * 60 * 1_000),
         } : createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId),
         expectedIdentity: params.expectedIdentity,
+        managedCredentialSourcePath: acpxCredentialFileSourcePath(process.env),
         assignedMcpTransport: "prp",
         semanticTools: {
           tools: params.tools,
@@ -612,11 +616,19 @@ async function dispatch(
     const callId = boundedIdentity(request.params.callId, "callId");
     const expectedTurnId = boundedIdentity(request.params.turnId, "turnId");
     const pending = tools.get(callId);
-    if (
-      !pending ||
-      pending.turnId !== expectedTurnId ||
-      turnId !== expectedTurnId
-    ) {
+    if (!pending) {
+      if (
+        turnId === expectedTurnId &&
+        abortedTools.get(callId) === expectedTurnId
+      ) {
+        abortedTools.delete(callId);
+        return { resolved: true };
+      }
+      throw Object.assign(new Error("tool call is stale or unknown"), {
+        code: "ACPX_TOOL_CALL_STALE",
+      });
+    }
+    if (pending.turnId !== expectedTurnId || turnId !== expectedTurnId) {
       throw Object.assign(new Error("tool call is stale or unknown"), {
         code: "ACPX_TOOL_CALL_STALE",
       });
@@ -766,9 +778,13 @@ function createRuntimeEventStep(
   const trackSubagents = initializedAgent === "claude"
     ? createClaudeSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool"))
     : null;
-  const accept = (event: AcpRuntimeEvent): void => {
-    toolUseAdmission?.observe(currentTurnId, event);
-    toolEvidence?.tool(event);
+  const projectToolEvent = acpxProfileActivity(openParams?.agent ?? initializedAgent).createToolEventProjection?.()
+    ?? ((event: AcpRuntimeEvent) => event);
+  const accept = (raw: AcpRuntimeEvent): void => {
+    toolUseAdmission?.observe(currentTurnId, raw);
+    toolEvidence?.tool(raw);
+    const event = projectToolEvent(raw);
+    if (!event) return;
     // Claude hook lifecycle rides on session_info_update `_meta`; publish it
     // as schema-validated display activity rather than a raw status event.
     const hook = claudeHookCanonicalEvent(event);
@@ -1046,7 +1062,8 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
       ? providerCallId
       : boundedIdentity(`${callIdNamespace}:${providerCallId}`, "callId");
   }
-  if (tools.has(callId) || normalizingTools.has(callId)) throw new Error("ACPX tool call is duplicated");
+  if (tools.has(callId) || normalizingTools.has(callId) || abortedTools.has(callId))
+    throw new Error("ACPX tool call is duplicated");
   const operationId = boundedIdentity(call.tool, "operationId");
   if (tools.size + normalizingTools.size >= MAX_PENDING_TOOLS) {
     throw new Error("ACPX pending tool limit reached");
@@ -1146,6 +1163,13 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
       const pending = tools.get(callId);
       if (!pending || !tools.delete(callId)) return;
       pending.cleanup();
+      if (turnId === activeTurnId) {
+        if (abortedTools.size >= MAX_PENDING_TOOLS) {
+          const oldest = abortedTools.keys().next().value;
+          if (oldest !== undefined) abortedTools.delete(oldest);
+        }
+        abortedTools.set(callId, activeTurnId);
+      }
       reject(new Error("ACPX tool call was cancelled"));
     };
     call.signal.addEventListener("abort", abort, { once: true });
@@ -1308,6 +1332,9 @@ function rejectTurnWaiters(terminalTurnId: string, message: string): void {
     pending.cleanup();
     pending.reject(new Error(message));
   }
+  for (const [callId, abortedTurnId] of abortedTools) {
+    if (abortedTurnId === terminalTurnId) abortedTools.delete(callId);
+  }
   for (const [requestId, pending] of inputs) {
     if (pending.turnId !== terminalTurnId || !inputs.delete(requestId))
       continue;
@@ -1330,7 +1357,8 @@ type BoundedRuntimeToolEvent = AcpRuntimeEvent & {
  */
 function withSidecarToolDetail(raw: AcpRuntimeEvent, bounded: AcpRuntimeEvent): AcpRuntimeEvent {
   if (raw.type !== "tool_call" || bounded.type !== "tool_call") return bounded;
-  const detail = acpxToolDetailFromRuntimeEvent(raw);
+  // A provider projection (profile-activity.ts) may already name the tool.
+  const detail = { ...acpxToolDetailFromRuntimeEvent(raw), ...record(record(raw).paperclipToolDetail) };
   const inputPath = bounded.locations?.length ? undefined : acpxToolInputPath(raw);
   const locations = inputPath
     ? safeAcpxLocations([{ path: inputPath }], openParams?.workingDirectory, bounded.kind, bounded.title)
@@ -1711,6 +1739,9 @@ function parseOpenParams(
   return {
     ...(candidateAdmission ? { candidateAdmission } : {}),
     runtimeDirectory: requiredText(value.runtimeDirectory, "runtimeDirectory"),
+    ...(value.harnessStateDirectory === undefined
+      ? {}
+      : { harnessStateDirectory: requiredText(value.harnessStateDirectory, "harnessStateDirectory") }),
     normalizedSessionId: boundedIdentity(
       value.normalizedSessionId,
       "normalizedSessionId",

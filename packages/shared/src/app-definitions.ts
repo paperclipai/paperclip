@@ -4,7 +4,7 @@ import type { AppDefinition, ConnectionMethodDef, FieldDef } from "./types/app-d
 import type { ToolConnectionOwnership } from "./types/tool-access.js";
 
 export const CONNECTABLE_APP_SLUGS = new Set([
-  "anthropic", "openai", "openrouter", "xai", "google", "bedrock",
+  "anthropic", "openai", "openrouter", "xai", "antigravity", "bedrock",
   "responses-api", "messages-api", "chat-completions-api", "local",
   "agentmail",
   "browser-use-cloud",
@@ -20,12 +20,17 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "arcade",
   "executor",
   "slack",
+  "slackbot",
   "notion",
   "paperclip-notebook",
   "railway",
   "aws",
   "posthog",
   "linear",
+  "linkedin",
+  "buffer",
+  "okara",
+  "spreadjam",
   "google-sheets",
   "context7",
   "shopify",
@@ -158,6 +163,39 @@ export function getAvailableConnectionMethods(app: AppDefinition): ConnectionMet
  * left every write action Off. Capability metadata is the durable signal; apps
  * without an explicit write/draft capability retain their declared order.
  */
+export function connectionMethodUsesManagedConnector(
+  method: ConnectionMethodDef | null | undefined,
+): boolean {
+  return method?.oauthStrategy === "paperclip_cloud_connector"
+    || method?.oauthStrategy === "paperclip_id_connector";
+}
+
+/**
+ * Resolve the alternate non-managed method offered on the Paperclip Cloud
+ * unavailable/enrollment screen when a managed OAuth profile is withheld.
+ *
+ * Reads availability-filtered methods from the runtime gallery entry so an
+ * unavailable ownership mode is never offered, preferring customer-owned OAuth
+ * apps first and falling back to an available tool API-key method.
+ */
+export function getManagedConnectorFallbackMethod(
+  app: AppDefinition | null | undefined,
+): ConnectionMethodDef | null {
+  if (!app) return null;
+  const availableMethods = getAvailableConnectionMethods(app);
+  const customOAuthMethod = availableMethods.find((candidate) =>
+    connectionMethodAcceptsCustomerOAuthClient(candidate)
+    && !connectionMethodSupportsAutomaticOAuth(candidate),
+  );
+  if (customOAuthMethod) return customOAuthMethod;
+  return availableMethods.find((candidate) =>
+    candidate.auth === "api_key"
+    && candidate.transport !== "runtime_auth"
+    && candidate.purpose !== "ai"
+    && candidate.purpose !== "channel",
+  ) ?? null;
+}
+
 export function getRecommendedConnectionMethod(
   methods: readonly ConnectionMethodDef[],
 ): ConnectionMethodDef | null {
@@ -165,10 +203,7 @@ export function getRecommendedConnectionMethod(
     const capabilityKey = method.capabilityProfile?.key;
     return capabilityKey === "write" || capabilityKey === "draft";
   });
-  const managedMethods = methods.filter((method) =>
-    method.oauthStrategy === "paperclip_cloud_connector"
-    || method.oauthStrategy === "paperclip_id_connector"
-  );
+  const managedMethods = methods.filter(connectionMethodUsesManagedConnector);
 
   // Prefer the permissions needed for agent work, then the simplest sign-in.
   // Explicit read-only selections pass their own capability group here.
@@ -189,9 +224,28 @@ export function getAvailableConnectionMethod(
     : getRecommendedConnectionMethod(methods);
 }
 
+/**
+ * Methods removed from new connection setup that remain reconnectable on the
+ * server for previously persisted connections.
+ */
+const RETIRED_RECONNECTABLE_CONNECTION_METHODS: Readonly<
+  Record<string, ReadonlySet<string>>
+> = {
+  buffer: new Set(["mcp-oauth"]),
+};
+
+export function isRetiredReconnectableConnectionMethod(
+  slug: string | null | undefined,
+  methodKey: string | null | undefined,
+): boolean {
+  return Boolean(
+    slug && methodKey && RETIRED_RECONNECTABLE_CONNECTION_METHODS[slug]?.has(methodKey),
+  );
+}
+
 export function connectionMethodSupportsAutomaticOAuth(method: ConnectionMethodDef | null | undefined): boolean {
   return method?.auth === "oauth" && (
-    (method.oauthStrategy === "paperclip_cloud_connector" || method.oauthStrategy === "paperclip_id_connector")
+    connectionMethodUsesManagedConnector(method)
     || method.ownershipModes.includes("dcr")
   );
 }
@@ -302,6 +356,18 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
   // classifyRisk) and require Ask first so new token connections do not ship
   // that action as Allowed.
   if (app.slug === "enterpret") {
+    return {
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    };
+  }
+  // SpreadJam OAuth and workspace API keys inherit the signed-in user's full
+  // workspace role (including publishing, credit-spending, billing allocation,
+  // and delete actions), and Okara's mcp:write scope allows mutations across
+  // all accessible projects, and Kitful's write_article spends account credits
+  // while publish_article puts a post live. Start write and destructive actions
+  // on Ask first on new connections while keeping read actions immediately usable.
+  if (app.slug === "spreadjam" || app.slug === "okara" || app.slug === "kitful") {
     return {
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],
