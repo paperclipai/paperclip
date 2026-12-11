@@ -2038,6 +2038,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // when a sweep reaches the end of the candidate set.
   let terminalSweepCursor: { updatedAt: string; id: string } | null = null;
   const terminalInspections = new Map<string, { revision: string; issueIds: Set<string>; nextAt: number; parked?: boolean }>();
+  // A local terminal workspace keeps no hold record. Its `unmerged` re-checks
+  // back off here, keyed by the head they inspected.
+  const localTerminalRechecks = new Map<string, { headSha: string | null; checks: number }>();
   // A `workspace:` or `issue:` hint ends the persisted inspection holds it names
   // that were checked at or before the hint. A sweep visit clears such a hold
   // from the row, so an entry is dropped once a full rotation that started after
@@ -4308,7 +4311,23 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             checkedAt: new Date(inspectionStartedAt).toISOString(), recheckAt: recheckAt === null ? null : new Date(recheckAt).toISOString() };
           await recordTerminalWorkspaceHold(db, workspace.id, hold);
           setTerminalWorkspaceDeadline(workspace.id, recheckAt, pendingCompactionAt);
+        } else if (keepReason && !reopenPending) {
+          // `local_data` waits for a hint or a full rotation. `unmerged` re-checks on
+          // a growing interval, because a pull request can merge without a write
+          // that would hint this workspace.
+          let recheckAt: number | null = null;
+          if (keepReason === "unmerged") {
+            const headSha = git?.headSha ?? null;
+            const prior = localTerminalRechecks.get(workspace.id);
+            const checks = prior && prior.headSha === headSha ? prior.checks + 1 : 1;
+            localTerminalRechecks.delete(workspace.id);
+            if (localTerminalRechecks.size >= 4096) localTerminalRechecks.delete(localTerminalRechecks.keys().next().value!);
+            localTerminalRechecks.set(workspace.id, { headSha, checks });
+            recheckAt = inspectionStartedAt + terminalWorkspaceRecheckDelayMs(checks);
+          }
+          setTerminalWorkspaceDeadline(workspace.id, recheckAt, pendingCompactionAt);
         }
+        if (keepReason !== "unmerged" || holdFingerprint || reopenPending) localTerminalRechecks.delete(workspace.id);
         if (keepReason === "local_data") {
           result.skippedUndelivered += 1;
           continue;
