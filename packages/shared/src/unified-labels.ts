@@ -408,12 +408,37 @@ export function projectIssueTagLabelsFromCatalog<T extends IssueLabel>(
   return Array.from(byId.values());
 }
 
+export interface UnifiedLabelCatalogIndex {
+  byKey: Map<string, IssueLabel>;
+  byKeyValue: Map<string, IssueLabel>;
+}
+
 /**
- * Resolves the visual style (Asana swatch + human display name + matched catalog entry)
- * for any `(key, value)` pair in `kvLabels` using the company's `IssueLabel[]` catalog.
+ * Builds an O(1) lookup index over a company's label catalog so repeated pill/picker
+ * renders never scan the catalog array inside a loop.
  */
-export function resolveUnifiedLabelVisual(
+export function buildUnifiedLabelCatalogIndex(
   catalog: readonly IssueLabel[],
+): UnifiedLabelCatalogIndex {
+  const byKey = new Map<string, IssueLabel>();
+  const byKeyValue = new Map<string, IssueLabel>();
+
+  for (const entry of catalog) {
+    const entryKey = effectiveLabelCatalogKey(entry);
+    const entryVal = entry.labelValue ?? null;
+    if (entryVal === null || entryVal === "") {
+      if (!byKey.has(entryKey)) byKey.set(entryKey, entry);
+    } else {
+      const compositeKey = `${entryKey}\0${entryVal}`;
+      if (!byKeyValue.has(compositeKey)) byKeyValue.set(compositeKey, entry);
+    }
+  }
+
+  return { byKey, byKeyValue };
+}
+
+export function resolveUnifiedLabelVisualFromIndex(
+  index: UnifiedLabelCatalogIndex,
   key: string,
   value: string,
 ): {
@@ -423,20 +448,9 @@ export function resolveUnifiedLabelVisual(
   exactCatalogEntry?: IssueLabel;
   keyCatalogEntry?: IssueLabel;
 } {
-  let exactCatalogEntry: IssueLabel | undefined;
-  let keyCatalogEntry: IssueLabel | undefined;
-
-  for (const entry of catalog) {
-    const entryKey = effectiveLabelCatalogKey(entry);
-    if (entryKey !== key) continue;
-    const entryVal = entry.labelValue ?? null;
-    if (entryVal === null || entryVal === "") {
-      if (!keyCatalogEntry) keyCatalogEntry = entry;
-      if (value === "" && !exactCatalogEntry) exactCatalogEntry = entry;
-    } else if (value !== "" && entryVal === value) {
-      if (!exactCatalogEntry) exactCatalogEntry = entry;
-    }
-  }
+  const keyCatalogEntry = index.byKey.get(key);
+  const exactCatalogEntry =
+    value === "" ? keyCatalogEntry : index.byKeyValue.get(`${key}\0${value}`);
 
   const chosenColor = exactCatalogEntry?.color ?? keyCatalogEntry?.color ?? null;
   const swatch = resolveAsanaLabelSwatch(chosenColor);
@@ -458,6 +472,28 @@ export function resolveUnifiedLabelVisual(
     exactCatalogEntry,
     keyCatalogEntry,
   };
+}
+
+/**
+ * Resolves the visual style (Asana swatch + human display name + matched catalog entry)
+ * for any `(key, value)` pair in `kvLabels` using the company's `IssueLabel[]` catalog.
+ */
+export function resolveUnifiedLabelVisual(
+  catalog: readonly IssueLabel[],
+  key: string,
+  value: string,
+): {
+  swatch: AsanaLabelSwatch | null;
+  swatchId: AsanaLabelSwatchId;
+  displayName: string;
+  exactCatalogEntry?: IssueLabel;
+  keyCatalogEntry?: IssueLabel;
+} {
+  return resolveUnifiedLabelVisualFromIndex(
+    buildUnifiedLabelCatalogIndex(catalog),
+    key,
+    value,
+  );
 }
 
 /**

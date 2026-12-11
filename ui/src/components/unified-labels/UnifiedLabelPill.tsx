@@ -1,12 +1,15 @@
 import { memo, useMemo, useState } from "react";
 import { Check, Lock, X } from "lucide-react";
 import {
+  buildUnifiedLabelCatalogIndex,
   isReservedKvLabelKey,
   isValidKvLabelValue,
   mergeLegacyLabelsIntoKvLabels,
   resolveUnifiedLabelVisual,
+  resolveUnifiedLabelVisualFromIndex,
   type Issue,
   type IssueLabel,
+  type UnifiedLabelCatalogIndex,
 } from "@paperclipai/shared";
 import { cn } from "../../lib/utils";
 import { Badge } from "../ui/badge";
@@ -20,6 +23,7 @@ export const UnifiedLabelPill = memo(function UnifiedLabelPill({
   labelKey,
   value,
   catalog = EMPTY_CATALOG,
+  catalogIndex,
   size = "default",
   editable = false,
   onEditValue,
@@ -29,6 +33,7 @@ export const UnifiedLabelPill = memo(function UnifiedLabelPill({
   labelKey: string;
   value: string;
   catalog?: readonly IssueLabel[];
+  catalogIndex?: UnifiedLabelCatalogIndex;
   size?: "default" | "compact";
   editable?: boolean;
   onEditValue?: (nextValue: string) => void;
@@ -41,8 +46,11 @@ export const UnifiedLabelPill = memo(function UnifiedLabelPill({
   const canMutate = editable && !reserved;
   const isTag = value === "";
   const visual = useMemo(
-    () => resolveUnifiedLabelVisual(catalog, labelKey, value),
-    [catalog, labelKey, value],
+    () =>
+      catalogIndex
+        ? resolveUnifiedLabelVisualFromIndex(catalogIndex, labelKey, value)
+        : resolveUnifiedLabelVisual(catalog, labelKey, value),
+    [catalog, catalogIndex, labelKey, value],
   );
   const isCompact = size === "compact";
 
@@ -257,6 +265,10 @@ export const UnifiedRowLabelsCell = memo(function UnifiedRowLabelsCell({
     () => (catalog.length > 0 ? catalog : (issue.labels ?? EMPTY_CATALOG)),
     [catalog, issue.labels],
   );
+  const catalogIndex = useMemo(
+    () => buildUnifiedLabelCatalogIndex(effectiveCatalog),
+    [effectiveCatalog],
+  );
   const entries = useMemo(() => {
     const merged = mergeLegacyLabelsIntoKvLabels(issue.kvLabels, issue.labels ?? []);
     return Object.entries(merged)
@@ -281,7 +293,7 @@ export const UnifiedRowLabelsCell = memo(function UnifiedRowLabelsCell({
           key={k}
           labelKey={k}
           value={v}
-          catalog={effectiveCatalog}
+          catalogIndex={catalogIndex}
           size="compact"
         />
       ))}

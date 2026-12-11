@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronRight, Palette, Plus, Search, Tag, X } from "lucide-react";
 import {
   ASANA_LABEL_SWATCHES,
+  buildUnifiedLabelCatalogIndex,
   effectiveLabelCatalogKey,
   isReservedKvLabelKey,
   isValidKvLabelKey,
@@ -10,7 +11,7 @@ import {
   mergeLegacyLabelsIntoKvLabels,
   normalizeLabelNameToKvKey,
   projectIssueTagLabelsFromCatalog,
-  resolveUnifiedLabelVisual,
+  resolveUnifiedLabelVisualFromIndex,
   type AsanaLabelSwatchId,
   type Issue,
   type IssueLabel,
@@ -126,6 +127,11 @@ export function IssueUnifiedLabelsRow({
     }
     return Array.from(byId.values());
   }, [catalog, issue.labels]);
+
+  const catalogIndex = useMemo(
+    () => buildUnifiedLabelCatalogIndex(resolvedCatalog),
+    [resolvedCatalog],
+  );
 
   const incomingMergedKv = useMemo(() => {
     const selectedIds = issue.labelIds ?? [];
@@ -372,8 +378,8 @@ export function IssueUnifiedLabelsRow({
   }) => {
     if (!companyId && !onSaveLabelColor) return;
     setErrorMessage(null);
-    const visual = resolveUnifiedLabelVisual(
-      resolvedCatalog,
+    const visual = resolveUnifiedLabelVisualFromIndex(
+      catalogIndex,
       input.key,
       input.value ?? "",
     );
@@ -437,7 +443,7 @@ export function IssueUnifiedLabelsRow({
     const val = parsedInput.mode === "tag" ? "" : parsedInput.value;
     const ok = await setSingleLabel(key, val);
     if (ok) {
-      const existingStyle = resolveUnifiedLabelVisual(resolvedCatalog, key, val);
+      const existingStyle = resolveUnifiedLabelVisualFromIndex(catalogIndex, key, val);
       if (!existingStyle.exactCatalogEntry && draftSwatch !== "none") {
         await upsertCatalogSwatch({
           key,
@@ -452,8 +458,8 @@ export function IssueUnifiedLabelsRow({
   };
 
   const activeColorTargetVisual = colorTarget
-    ? resolveUnifiedLabelVisual(
-        resolvedCatalog,
+    ? resolveUnifiedLabelVisualFromIndex(
+        catalogIndex,
         colorTarget.key,
         colorTarget.value ?? "",
       )
@@ -471,7 +477,7 @@ export function IssueUnifiedLabelsRow({
               key={key}
               labelKey={key}
               value={val}
-              catalog={resolvedCatalog}
+              catalogIndex={catalogIndex}
               editable={canEdit && !saving}
               onEditValue={(nextVal) => {
                 void setSingleLabel(key, nextVal);
@@ -551,7 +557,7 @@ export function IssueUnifiedLabelsRow({
                       <UnifiedLabelPill
                         labelKey={colorTarget.key}
                         value={colorTarget.value ?? ""}
-                        catalog={resolvedCatalog}
+                        catalogIndex={catalogIndex}
                       />
                     </div>
                     <AsanaLabelSwatchPicker
@@ -632,8 +638,8 @@ export function IssueUnifiedLabelsRow({
                                 labelsState,
                                 tagKey,
                               ) && labelsState[tagKey] !== "";
-                            const visual = resolveUnifiedLabelVisual(
-                              resolvedCatalog,
+                            const visual = resolveUnifiedLabelVisualFromIndex(
+                              catalogIndex,
                               tagKey,
                               "",
                             );
@@ -721,8 +727,8 @@ export function IssueUnifiedLabelsRow({
                                   {options.map((opt) => {
                                     const optVal = opt.labelValue ?? "";
                                     const active = currentVal === optVal;
-                                    const optVisual = resolveUnifiedLabelVisual(
-                                      resolvedCatalog,
+                                    const optVisual = resolveUnifiedLabelVisualFromIndex(
+                                      catalogIndex,
                                       key,
                                       optVal,
                                     );

@@ -1,6 +1,6 @@
 import { memo, useMemo } from "react";
 import { Terminal } from "lucide-react";
-import type { IssueLabel } from "@paperclipai/shared";
+import { buildUnifiedLabelCatalogIndex, type IssueLabel } from "@paperclipai/shared";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import type { CompanyUserProfile } from "../lib/company-members";
@@ -122,6 +122,10 @@ export const CommentKvLabelsBar = memo(function CommentKvLabelsBar({
     companyId ?? contextCompanyId,
     catalog,
   );
+  const catalogIndex = useMemo(
+    () => buildUnifiedLabelCatalogIndex(effectiveCatalog),
+    [effectiveCatalog],
+  );
   const entries = useMemo(() => {
     if (!kvLabels) return [];
     return Object.entries(kvLabels).filter(
@@ -141,7 +145,7 @@ export const CommentKvLabelsBar = memo(function CommentKvLabelsBar({
           key={key}
           labelKey={key}
           value={value}
-          catalog={effectiveCatalog}
+          catalogIndex={catalogIndex}
         />
       ))}
     </div>
