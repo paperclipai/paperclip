@@ -329,6 +329,35 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       expect(review.assessment?.summary).toBe(assessment.summary);
     });
 
+    it("rejects an oversized coverage note and publishes one at the advertised limit", async () => {
+      const f = await publicationRetryFixture();
+      vi.stubGlobal("fetch", f.providerFetch);
+      onTestFinished(() => { vi.unstubAllGlobals(); });
+      const { createToolGatewayService } = await import("../../services/tool-gateway.js");
+      const gateway = createToolGatewayService(db);
+      const session = await gateway.createSession({ companyId: f.companyId, agentId: f.assignedAgentId, runId: f.run.id });
+      const tool = (await githubBotToolsForSession(db, f.session)).find(tool => tool.upstreamToolName === "submit_review")!;
+      expect(tool.parametersSchema).toMatchObject({ properties: {
+        coverage: { properties: { limitations: { items: { maxLength: 256 } } } },
+      } });
+
+      const limitation = "Runtime verification was limited to the affected module. ".repeat(5).slice(0, 256);
+      const submit = (note: string, idempotencyKey: string) => gateway.executeTool({
+        sessionToken: session.token, tool: tool.name, idempotencyKey,
+        parameters: { ...f.assessment, coverage: { ...f.assessment.coverage, limitations: [note] } },
+      });
+      await expect(submit(`${limitation}x`, "oversized-coverage")).rejects.toThrow(/coverage\.limitations\.0:.*256/);
+      expect(await f.action()).toBeUndefined();
+
+      await expect(submit(limitation, "valid-coverage")).resolves.toMatchObject({
+        status: "completed", result: { data: { status: "processed", score: 3 } },
+      });
+      const [review] = await readChatGitHubReviewsByEndpointId(f.endpoint.id);
+      expect(review.assessment?.coverage.limitations).toEqual([limitation]);
+      expect((await f.action()).status).toBe("processed");
+      expect([...f.responseComments.values()][0].body).toContain(limitation);
+    });
+
     it.each(["same_head", "new_head"] as const)("reuses one main GitHub PR comment across review requests: %s", async headCase => {
       const f = await publicationRetryFixture();
       await f.service.execute(f.session, "submit_review", f.assessment, "first-review");
