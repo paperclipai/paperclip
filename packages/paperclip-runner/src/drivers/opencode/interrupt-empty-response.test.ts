@@ -122,3 +122,74 @@ it.each(["idle", "status", "silent", "correcting-idle", "correcting-silent", "bu
     await rm(root, { recursive: true, force: true });
   }
 }, 15_000);
+
+it("releases a stalled cooperative abort before governed shutdown without inventing a terminal", async () => {
+  const root = await mkdtemp(join(tmpdir(), "opencode-abort-deadline-"));
+  const command = join(root, "fake-opencode.mjs");
+  await copyFile(resolve("test/fixtures/fake-opencode-server.mjs"), command);
+  await chmod(command, 0o755);
+  let streamOpened!: () => void;
+  const opened = new Promise<void>(done => { streamOpened = done; });
+  let abortStarted!: () => void;
+  const aborting = new Promise<void>(done => { abortStarted = done; });
+  let abortSignal: AbortSignal | undefined;
+  const observed: PrpEvent[] = [];
+  let prompts = 0;
+  const driver = new OpenCodeServerDriver({
+    model: "openrouter/controlled-model", runtimeDirectory: root, command,
+    environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "controlled-fixture-key" },
+    fetch: async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/event") return new Response(new ReadableStream<Uint8Array>({
+        start() { streamOpened(); },
+      }), { headers: { "Content-Type": "text/event-stream" } });
+      if (url.pathname.endsWith("/prompt_async")) {
+        prompts += 1;
+        return new Response(null, { status: 204 });
+      }
+      if (url.pathname.endsWith("/abort")) {
+        abortSignal = init!.signal!;
+        abortStarted();
+        return new Promise<Response>((_resolve, reject) => {
+          abortSignal!.addEventListener("abort", () => reject(abortSignal!.reason), { once: true });
+        });
+      }
+      return fetch(input, init);
+    },
+  });
+  const session = await driver.openSession({ runId: "owned-run", normalizedSessionId: "owned-session", workingDirectory: root });
+  let collecting: Promise<void> | undefined;
+  try {
+    await opened;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException("Deadline exceeded", "TimeoutError")), ms);
+      return controller.signal;
+    });
+    collecting = (async () => { for await (const event of session.events()) observed.push(event); })();
+    const turn = await session.startTurn({ message: { role: "user", text: "Save a question and wait." } });
+    const interruption = session.interrupt!({ turnId: turn.turnId });
+    void interruption.catch(() => undefined);
+    await aborting;
+    await vi.advanceTimersByTimeAsync(5_001);
+    expect(abortSignal?.aborted).toBe(true);
+    await expect(interruption).rejects.toThrow(/abort request failed: TimeoutError/);
+    expect(observed.filter(event => ["turn.completed", "turn.cancelled", "turn.failed"].includes(event.eventType))).toEqual([]);
+    expect(prompts).toBe(1);
+    expect((await session.snapshot()).activeTurnId).toBe(turn.turnId);
+  } finally {
+    try {
+      if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(20_001);
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+      try {
+        await session.close({ reason: "controlled test complete" });
+        await collecting;
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  }
+}, 15_000);

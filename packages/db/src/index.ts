@@ -1,5 +1,7 @@
 export {
   createDb,
+  databaseClientOptionsFromEnv,
+  type DatabaseClientOptions,
   withDedicatedDbConnection,
   closeDedicatedDbConnections,
   DEDICATED_CONNECTION_IDLE_MAX,
@@ -8,6 +10,7 @@ export {
   dedicatedDbConnectionStats,
   type DedicatedDbConnectionStats,
   type DedicatedDbConnectionOptions,
+  preparedStatementStats,
   databaseConnectionBudget,
   PRIVATE_POOL_MAX_CONNECTIONS,
   createOwnedDatabaseListener,
@@ -33,6 +36,7 @@ export {
   migratePostgresIfEmpty,
   type MigrationBootstrapResult,
   type Db,
+  afterTransactionCommit,
 } from "./client.js";
 export {
   getEmbeddedPostgresTestSupport,

@@ -53,10 +53,10 @@ export async function waitForLiveWarmSessionOwner(input: {
   const finishedAt = prior?.finishedAt ?? null;
   const retryAt = await liveWarmSessionOwnerRetryAt({ owner, finishedAt,
     idleTimeoutMs: input.execution.session.lifecyclePolicy.idleTimeoutMs ?? null });
-  if (!retryAt) return;
+  if (!retryAt || !owner.controllerBootId) return;
   const checkpointedAt = await input.checkpointedAt();
   if (checkpointedAt && finishedAt && checkpointedAt >= finishedAt) return;
-  throw new NativeControllerRecoveryWaitingError(retryAt);
+  throw new NativeControllerRecoveryWaitingError(retryAt, { runId: input.priorRunId, controllerBootId: owner.controllerBootId });
 }
 
 export type RemoteWarmSessionRecovery = {
@@ -65,6 +65,7 @@ export type RemoteWarmSessionRecovery = {
   previousExecution: NativeExecutionInput;
   reuseProcess: boolean;
   releasedSource?: DurableRecoveryIdentity;
+  releasedSourceRunner?: { version: string; digest: string };
   portableSourceTaskId?: string;
   remote: { providerLeaseId: string; remoteCwd: string };
   revalidate: (leaseOwner: string) => Promise<void>;
@@ -228,7 +229,9 @@ export async function inspectRemoteWarmSessionRecovery(input: {
   if (prior.owner.phase !== "committed" || prior.owner.leaseOwner) return deny("owner_unsettled");
   const liveOwnerRetryAt = await liveWarmSessionOwnerRetryAt({ owner: prior.owner, finishedAt: prior.run.finishedAt,
     idleTimeoutMs: previous.session?.lifecyclePolicy?.idleTimeoutMs ?? null });
-  if (liveOwnerRetryAt) throw new NativeControllerRecoveryWaitingError(liveOwnerRetryAt);
+  if (liveOwnerRetryAt) {
+    throw new NativeControllerRecoveryWaitingError(liveOwnerRetryAt, { runId: identity.runId, controllerBootId: prior.owner.controllerBootId });
+  }
   if (sourceProviderLeaseId === providerLeaseId) settledPredecessor = { runId: identity.runId, providerLeaseId };
   const checkpoint = input.loadCheckpoint(previous);
   if (!checkpoint || checkpoint.identity.runId !== identity.runId ||
@@ -287,8 +290,7 @@ export async function inspectRemoteWarmSessionRecovery(input: {
       if (!current || current.run.status !== "running" || current.run.resultJson?.nativeCancellation ||
           current.company.status !== "active" || current.agent.lifecycleState !== "ready" ||
           ["paused", "terminated", "pending_approval"].includes(current.agent.status) ||
-          current.issue.executionRunId !== binding.runId || current.issue.assigneeAgentId !== binding.agentId ||
-          current.issue.status !== "in_progress") return refuseCurrentRun("current_run_not_admitted");
+          current.issue.executionRunId !== binding.runId || current.issue.assigneeAgentId !== binding.agentId) return refuseCurrentRun("current_run_not_admitted");
       if (current.owner.leaseOwner !== leaseOwner || !current.owner.leaseExpiresAt ||
           current.owner.leaseExpiresAt <= new Date() || current.owner.resultId ||
           current.owner.controllerBootId !== controller.bootId || current.owner.controllerPid !== controller.pid) {

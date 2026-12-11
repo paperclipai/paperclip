@@ -27,7 +27,7 @@ describe("IssueWriteDenialNotice", () => {
     expect(html).toContain("Issue visibility");
     expect(html).toContain("TASK-482");
     expect(html).toContain("Fable");
-    expect(html).toContain("Ask the board to widen visibility for Fable.");
+    expect(html).toContain("Ask a user to widen visibility for Fable.");
   });
 
   it("tones a run lock as transient rather than a permission wall", () => {

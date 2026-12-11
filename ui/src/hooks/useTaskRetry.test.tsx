@@ -147,4 +147,31 @@ describe("optimistic task Retry", () => {
     expect(queryFn).toHaveBeenCalledTimes(reads);
     expect(issuesApi.retryTask).toHaveBeenCalledTimes(1);
   });
+  it.each([false, true])("renders no top notice or Retry header when blocked by a pending question (canRetry=%s)", async (canRetry) => {
+    const questionWait = {
+      intentId: null,
+      responsibility: "user" as const,
+      state: "waiting_for_user" as const,
+      canRetry,
+      nextRetryAt: null,
+      userAction: "question" as const,
+      sourceRunIds: ["failed-run"],
+      observedRunId: "failed-run",
+    };
+    await act(async () => root.render(
+      <ExecutionBlockerNotice presentation={questionWait} canRetry onRetry={vi.fn()} />,
+    ));
+    expect(container.textContent).toBe("");
+    expect(container.querySelector('[data-testid="task-execution-waiting"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-execution-retry"]')).toBeNull();
+
+    await act(async () => root.render(
+      <ExecutionBlockerNotice
+        presentation={{ ...questionWait, responsibility: "system", state: "failed", userAction: null, canRetry: true }}
+        canRetry
+        onRetry={vi.fn()}
+      />,
+    ));
+    expect(container.querySelector('[data-testid="task-execution-retry"]')).not.toBeNull();
+  });
 });

@@ -1114,12 +1114,31 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const biller = managedBilling?.biller ?? resolveCodexBiller(effectiveEnv, billingType);
       const networkScope = parseLocalProcessNetworkScope(config.networkScope);
       const filesystemScope = parseLocalProcessFilesystemScope(config.filesystemScope);
+      if (filesystemScope && !executionTargetIsRemote) {
+        for (const entry of codexSkillEntries.filter((e) => desiredSkillNames.includes(e.key))) {
+          const link = path.join(codexSkillsDir, entry.runtimeName);
+          const linkedPath = await fs.readlink(link).catch(() => null);
+          if (linkedPath && path.resolve(codexSkillsDir, linkedPath) !== entry.source) {
+            await onLog(
+              "stderr",
+              `[paperclip] Codex skill "${entry.runtimeName}" links to ${path.resolve(codexSkillsDir, linkedPath)}, outside the Paperclip skill sources: it is not mounted and will not be readable in the workspace sandbox.\n`,
+            );
+          }
+        }
+      }
       const localProcessSandbox: LocalProcessSandboxOptions | null =
         (filesystemScope || networkScope) && !executionTargetIsRemote
           ? {
               workspaceDir: effectiveExecutionCwd,
               filesystemScope,
-              managedPaths: [{ path: effectiveCodexHome, access: "rw" }],
+              managedPaths: [
+                { path: effectiveCodexHome, access: "rw" },
+                // Only the Paperclip source of each skill: CODEX_HOME is writable in the sandbox, so what a
+                // kept link resolves to is agent-controlled and must not be mounted.
+                ...codexSkillEntries
+                  .filter((entry) => desiredSkillNames.includes(entry.key))
+                  .map((entry) => ({ path: entry.source, access: "ro" as const })),
+              ],
               extraPaths: parseLocalProcessSandboxExtraPaths(config.filesystemExtraPaths),
               pathAliases: targetWorkspaceRealization?.mode === "copy"
                 ? targetWorkspaceRealization.pathAliases
@@ -1168,12 +1187,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           const version = await runAdapterExecutionTargetProcess(`${runId}-observability-version`, executionTarget, command, ["--version"], {
             cwd, env: runtimeEnv, timeoutSec: 5, graceSec: 1, onLog: async () => {},
           });
-          qualified = version.exitCode === 0 && /^codex-cli 0\.160\.0\s*$/.test(version.stdout.trim());
+          qualified = version.exitCode === 0 && /^codex-cli 0\.170\.0\s*$/.test(version.stdout.trim());
         } catch { /* Export qualification must not block baseline work. */ }
         if (!qualified) {
           await observabilityProfile.cleanup();
           observabilityProfile = null;
-          await onLog("stderr", "[paperclip] Company observability was not applied: this Codex executable is not the qualified 0.160.0 release.\n");
+          await onLog("stderr", "[paperclip] Company observability was not applied: this Codex executable is not the qualified 0.170.0 release.\n");
         }
       }
       const loggedEnv = buildInvocationEnvForLogs(env, {

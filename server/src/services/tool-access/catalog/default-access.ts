@@ -1,11 +1,13 @@
 import { isDeepStrictEqual } from "node:util";
 import { connectionActorUserId } from "../actor.js";
-import { lockManagedAppPolicies, lockToolAssignmentAgents } from "../assignment-locks.js";
+import { lockConnectionManagedProfiles, lockManagedAppPolicies, lockToolAssignmentAgents } from "../assignment-locks.js";
+import { deleteOrphanedConnectionIntentPolicies } from "../connection-intent-policies.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { toolCatalogEntries, toolConnections, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { ToolPolicy } from "@paperclipai/shared";
+import { defaultConnectionProfileBindingTargets } from "../connection-access-boundary.js";
 
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
@@ -58,6 +60,7 @@ export function createCatalogDefaultAccess(db: Db) {
     if (input.connection.status !== "active" && !input.restoreDraftDefaults)
       return;
     const profileKey = `app:${input.connection.id}`;
+    await lockConnectionManagedProfiles(dbClient, input.connection.companyId, input.connection.id);
     let [profile] = await dbClient
       .select()
       .from(toolProfiles)
@@ -67,11 +70,13 @@ export function createCatalogDefaultAccess(db: Db) {
           eq(toolProfiles.profileKey, profileKey),
         ),
       )
-      .limit(1).for("no key update");
+      .limit(1);
     await lockManagedAppPolicies(dbClient, input.connection.companyId, input.connection.id);
     const createdProfile = !profile;
     const resetToRecommendedDefaults = !profile || profile.status !== "active";
     if (resetToRecommendedDefaults) await lockToolAssignmentAgents(dbClient, input.connection.companyId, [{ targetType: "company", targetId: input.connection.companyId }]);
+    const defaultBindingTargets = () => defaultConnectionProfileBindingTargets(dbClient, input.connection);
+
     if (!profile) {
       const [sameName] = await dbClient
         .select({ id: toolProfiles.id })
@@ -101,25 +106,30 @@ export function createCatalogDefaultAccess(db: Db) {
           },
         })
         .returning();
-      await dbClient.insert(toolProfileBindings).values({
-        companyId: input.connection.companyId,
-        profileId: profile.id,
-        targetType: "company",
-        targetId: input.connection.companyId,
-        priority: 100,
-        metadata: { source: "app_gallery_finish" },
-        createdByAgentId:
-          input.actor?.actorType === "agent"
-            ? (input.actor.actorId ?? null)
-            : null,
-        createdByUserId:
-          connectionActorUserId(input.actor),
-      });
+      const targets = await defaultBindingTargets();
+      if (targets.length > 0) {
+        await dbClient.insert(toolProfileBindings).values(
+          targets.map((target) => ({
+            companyId: input.connection.companyId,
+            profileId: profile.id,
+            targetType: target.targetType,
+            targetId: target.targetId,
+            priority: 100,
+            metadata: { source: "app_gallery_finish" },
+            createdByAgentId:
+              input.actor?.actorType === "agent"
+                ? (input.actor.actorId ?? null)
+                : null,
+            createdByUserId:
+              connectionActorUserId(input.actor),
+          })),
+        );
+      }
     } else if (resetToRecommendedDefaults) {
       // Removing an app may retain its profile row when another record still
       // references it (for example, an MCP gateway). Reconnecting revives the
-      // same connection id, so restore that retained profile as a fresh
-      // all-agents assignment instead of leaving every read action Off.
+      // same connection id, so restore that retained profile without widening
+      // any saved install boundaries.
       [profile] = await dbClient
         .update(toolProfiles)
         .set({
@@ -151,20 +161,25 @@ export function createCatalogDefaultAccess(db: Db) {
             eq(toolProfileEntries.profileId, profile.id),
           ),
         );
-      await dbClient.insert(toolProfileBindings).values({
-        companyId: input.connection.companyId,
-        profileId: profile.id,
-        targetType: "company",
-        targetId: input.connection.companyId,
-        priority: 100,
-        metadata: { source: "app_gallery_finish" },
-        createdByAgentId:
-          input.actor?.actorType === "agent"
-            ? (input.actor.actorId ?? null)
-            : null,
-        createdByUserId:
-          connectionActorUserId(input.actor),
-      });
+      const targets = await defaultBindingTargets();
+      if (targets.length > 0) {
+        await dbClient.insert(toolProfileBindings).values(
+          targets.map((target) => ({
+            companyId: input.connection.companyId,
+            profileId: profile.id,
+            targetType: target.targetType,
+            targetId: target.targetId,
+            priority: 100,
+            metadata: { source: "app_gallery_finish" },
+            createdByAgentId:
+              input.actor?.actorType === "agent"
+                ? (input.actor.actorId ?? null)
+                : null,
+            createdByUserId:
+              connectionActorUserId(input.actor),
+          })),
+        );
+      }
     }
 
     if (resetToRecommendedDefaults) {
@@ -231,17 +246,23 @@ export function createCatalogDefaultAccess(db: Db) {
     },
     dbClient: ToolAccessMutationDb = db,
   ): Promise<ToolPolicy[]> {
-    const managedPolicies = await dbClient
+    const connectionPolicies = await dbClient
       .select()
       .from(toolPolicies)
       .where(
         and(
           eq(toolPolicies.companyId, input.companyId),
           eq(toolPolicies.policyType, "require_approval"),
-          sql`${toolPolicies.config}->>'source' = 'app_gallery_finish'`,
+          sql`${toolPolicies.config}->>'source' in ('app_gallery_finish', 'connection_intent')`,
           sql`${toolPolicies.config}->>'connectionId' = ${input.connection.id}`,
         ),
       );
+    const managedPolicies = connectionPolicies.filter(
+      (policy) => asRecord(policy.config).source === "app_gallery_finish",
+    );
+    const connectionIntentPolicies = connectionPolicies.filter(
+      (policy) => asRecord(policy.config).source === "connection_intent",
+    );
     const policiesByCatalogEntryId = new Map<
       string,
       typeof toolPolicies.$inferSelect
@@ -316,6 +337,14 @@ export function createCatalogDefaultAccess(db: Db) {
             eq(toolPolicies.companyId, input.companyId),
             inArray(toolPolicies.id, stalePolicies.map(policy => policy.id)),
           ));
+      }
+      if (connectionIntentPolicies.length > 0) {
+        await deleteOrphanedConnectionIntentPolicies(
+          dbClient,
+          input.companyId,
+          input.connection.id,
+          connectionIntentPolicies,
+        );
       }
     }
     return input.askFirstEntries.map(entry => toPolicy(policiesByCatalogEntryId.get(entry.id)!));

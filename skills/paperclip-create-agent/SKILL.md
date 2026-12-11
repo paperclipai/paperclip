@@ -14,7 +14,7 @@ Use this skill when you are asked to hire/create an agent.
 
 You need either:
 
-- board access, or
+- user access, or
 - agent permission `can_create_agents=true` in your company
 
 If you do not have this permission, keep the current task assigned to yourself
@@ -144,7 +144,7 @@ curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/agent-h
 
 - if the response has `approval`, the hire is `pending_approval`
 - monitor and discuss on the approval thread
-- when the board approves, you will be woken with `PAPERCLIP_APPROVAL_ID`; read linked issues and close/comment follow-up
+- when a user approves, you will be woken with `PAPERCLIP_APPROVAL_ID`; read linked issues and close/comment follow-up
 
 ```sh
 curl -sS "$PAPERCLIP_API_URL/api/approvals/<approval-id>" \

@@ -1,10 +1,11 @@
 import { nativeResponsePresentationWork } from "./native-response-presentation-work.js";
+import { DELETED_TEXT } from "../tool-access/connections/content-cleaning.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { plugins } from "@paperclipai/db";
 import { readTaskPanelActivations } from "../plugin-task-panels.js";
 import { startServerMetrics, stopServerMetrics } from "../server-metrics.js";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -578,6 +579,23 @@ describe("PaperclipControlPlanePort conformance", () => {
     expect(JSON.stringify(result)).toContain('"status":"satisfied"');
   });
 
+  it.each([false, true])("cleans a checkpoint saved after the run's connection content was deleted (deleted: %s)", async deleted => {
+    const f = await terminalObserverFixture();
+    const text = "Quarterly board notes from https://docs.google.com/document/d/board-notes";
+    if (deleted) await db.update(heartbeatRuns).set({ resultJson: { contentDeletedAt: new Date().toISOString() } })
+      .where(eq(heartbeatRuns.id, f.identity.runId));
+    await f.port.checkpointSession({ ...f.snapshot, semanticResult: { ...CONTROL_PLANE_CONFORMANCE_RESULT, summary: text } });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.identity.runId));
+    const checkpoint = run!.runnerProfileJson?.sessionCheckpoint as { semanticResult: { summary: string }; contentDeletedAt?: string };
+    if (deleted) {
+      expect(JSON.stringify(run!.runnerProfileJson)).not.toContain("board-notes");
+      expect(checkpoint).toMatchObject({ semanticResult: { summary: DELETED_TEXT }, contentDeletedAt: expect.any(String) });
+    } else {
+      expect(checkpoint.semanticResult.summary).toBe(text);
+      expect(checkpoint.contentDeletedAt).toBeUndefined();
+    }
+  });
+
   it.each(["default", "deferred"] as const)("keeps %s terminal observation owned before checkpoint and result acceptance", async mode => {
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
@@ -1094,6 +1112,31 @@ describe("PaperclipControlPlanePort conformance", () => {
     await f.port.appendEvent(f.event(10, "tool.execution.started"));
     await expect(f.port.appendEvent(f.event(11, "item.delta", ""), f.streamed)).resolves.toMatchObject({ cursor: 11 });
     await expect(f.port.appendEvent(f.event(12), f.streamed)).resolves.toMatchObject({ cursor: 12 });
+  });
+
+  it("commits progress events that arrive while a batch commits in the next single batch", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const f = await streamingFixture({ streamingBatchMs: 600_000, onCommittedEvent: async (event) => {
+      if (event.sourceSeq === 1) await gate;
+    } });
+    const first = f.port.appendEvent(f.event(1, "tool.execution.progressed"), f.streamed);
+    await vi.waitFor(async () => expect(await f.stored()).toHaveLength(1));
+    const options = db.$client.options as { debug?: unknown };
+    const statements: string[] = [];
+    options.debug = (_connection: number, text: string) => { statements.push(text.trim().replace(/\s+/g, " ")); };
+    try {
+      const later = [2, 3, 4].map(sourceSeq => f.port.appendEvent(f.event(sourceSeq, "tool.execution.progressed"), f.streamed));
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(statements.filter(text => /^begin/i.test(text))).toHaveLength(0);
+      release();
+      await expect(first).resolves.toMatchObject({ cursor: 1, disposition: "committed" });
+      expect((await Promise.all(later)).map(receipt => receipt.cursor)).toEqual([2, 3, 4]);
+      expect(statements.filter(text => /^begin/i.test(text))).toHaveLength(1);
+    } finally { options.debug = undefined; }
+    const boundary = await f.port.appendEvent(f.event(5, "tool.execution.started"));
+    expect(boundary).toMatchObject({ cursor: 5, disposition: "committed" });
+    expect(await f.stored()).toEqual([1, 2, 3, 4, 5].map(seq => ({ seq, sourceSeq: seq })));
   });
 
   it("observes every committed delta of a batch when one observer fails", async () => {
@@ -1975,9 +2018,6 @@ describe("PaperclipControlPlanePort conformance", () => {
       companyId: identity.companyId, issueId: taskIssueId, runId: taskRunId,
     });
     expect(await repair()).toBe(false);
-    await db.update(heartbeatRuns).set({ contextSnapshot: { externalChatContinuation: true } })
-      .where(eq(heartbeatRuns.id, taskRunId));
-    expect(await repair()).toBe(false);
     await db.update(heartbeatRuns).set({ contextSnapshot: {} }).where(eq(heartbeatRuns.id, taskRunId));
     const work = nativeResponsePresentationWork(db);
     const [entry] = await work.load({ companyId: identity.companyId, runId: taskRunId });
@@ -2552,6 +2592,42 @@ describe("PaperclipControlPlanePort conformance", () => {
       .resolves.toMatchObject({ childReviewOutcomes: expect.arrayContaining([expect.objectContaining({
         ...expectedChildReview, result: expect.objectContaining(expectedChildReview.result),
       })]) });
+    // Review outcomes have their own query and can refer to children outside
+    // the 100 task rows. Cached pages must retain those resource boundaries.
+    const newerChildIds = Array.from({ length: 100 }, () => randomUUID());
+    await db.insert(issues).values(newerChildIds.map((id, index) => ({
+      id, companyId: identity.companyId, parentId, title: `Newer task ${index}`,
+      description: "Current task context. ".repeat(100), status: "todo",
+      createdAt: new Date("2099-01-01T00:00:00.000Z"),
+    })));
+    type ContextPage = { jsonText: string; contextDigest: string; nextOffset: number | null };
+    const readPage = (input: { offset?: number; contextDigest?: string } = {}) => parentAuthority.execute({
+      tool: "get_task_context", callId: randomUUID(), arguments: { view: "full", ...input },
+    }) as Promise<ContextPage>;
+    try {
+      const first = await readPage();
+      expect(first.nextOffset).not.toBeNull();
+      let text = first.jsonText;
+      for (let offset = first.nextOffset; offset !== null;) {
+        const page = await readPage({ offset, contextDigest: first.contextDigest });
+        text += page.jsonText;
+        offset = page.nextOffset;
+      }
+      const full = JSON.parse(text) as { childTasks: Array<{ id: string }>; childReviewOutcomes: unknown[] };
+      expect(full.childTasks).toHaveLength(100);
+      expect(full.childTasks.some(child => child.id === issueId)).toBe(false);
+      expect(full.childReviewOutcomes).toContainEqual(expect.objectContaining({ id: agentReview.id }));
+      const beforeRevocation = await readPage();
+      await db.update(issues).set({ visibility: "private", privacyRootIssueId: issueId }).where(eq(issues.id, issueId));
+      expect(await childReviewOutcomes(db, identity.companyId, parentId, {
+        type: "agent", agentId: reviewerAgentId, companyId: identity.companyId,
+      })).not.toContainEqual(expect.objectContaining({ id: agentReview.id }));
+      await expect(readPage({ offset: beforeRevocation.nextOffset!, contextDigest: beforeRevocation.contextDigest }))
+        .rejects.toThrow("snapshot is no longer accessible");
+    } finally {
+      await db.update(issues).set({ visibility: "open", privacyRootIssueId: null }).where(eq(issues.id, issueId));
+      await db.delete(issues).where(inArray(issues.id, newerChildIds));
+    }
     const answerId = "39000000-0000-4000-8000-000000000024";
     const answers = [{ questionId: "delivery", optionIds: ["zip"], otherText: null }];
     await db.insert(issueThreadInteractions).values({
