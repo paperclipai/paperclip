@@ -58,6 +58,76 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
   } = rev;
 
   describe("GitHub agent review finding threads and delivery fallbacks", () => {
+    it("publishes a corrected verdict from a finding reply and preserves the original assessment", async () => {
+      const f = await publicationRetryFixture();
+      const original = await f.service.execute(f.session, "submit_review", {
+        ...f.assessment,
+        findings: [{ key: "math-edge", path: "src/math.ts", line: 1, side: "RIGHT",
+          severity: "error", category: "correctness", body: "This result is wrong at the boundary." }],
+      });
+      expect(original).toMatchObject({ status: "processed", score: 3 });
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.run.id));
+
+      const providerMessageId = "41802";
+      const thread = makeThread({ channelId: "paperclipai/paperclip",
+        id: `github:paperclipai/paperclip:418:rc:${f.inline[0].id}` }).thread;
+      await deliverMessage({
+        callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread, trigger: "subscribed_message",
+        message: makeMessage({ id: providerMessageId, text: "The boundary case is intentional.",
+          userId: "42", userName: "octocat" }),
+      });
+      const [followUp] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.assignedAgentId, status: "running", runtimeMode: "native",
+        contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id, issueId: f.conversation.issueId,
+          provider: "github", providerMessageId }),
+      }).returning();
+      const session = { ...f.session, runId: followUp.id };
+      const readMetadata = () => f.service.execute(session, "read_pull_request", { section: "metadata" });
+      expect(await readMetadata()).toMatchObject({
+        previousAssessment: { reviewedCommit: f.head, assessment: { score: 3 } },
+        canCorrectPublishedAssessment: true,
+      });
+      const checkActions = () => db.select({ id: chatActions.id }).from(chatActions).where(and(
+        eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_check"),
+      ));
+      const beforeCorrection = await checkActions();
+      const checksWritten: Array<{ url: string; title: string }> = [];
+      let head = f.head;
+      f.setSupplementalProviderFetch(async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/pulls/418") && head !== f.head) {
+          const unchanged = await f.provider(input, init);
+          return Response.json({ ...await unchanged!.json(), head: { sha: head } });
+        }
+        if (url.includes("/check-runs") && init?.method === "PATCH") {
+          checksWritten.push({ url, title: JSON.parse(String(init.body)).output.title });
+        }
+        return f.provider(input, init);
+      });
+      const corrected = { ...f.assessment, score: 4, summary: "I withdraw the boundary finding.",
+        rationale: "The documented boundary behavior explains the result. One minor concern remains." };
+      expect(await f.service.execute(session, "submit_review", corrected, "corrected-review"))
+        .toMatchObject({ status: "processed", score: 4 });
+      expect(await f.service.execute(session, "submit_review", corrected, "corrected-review"))
+        .toMatchObject({ status: "processed", score: 4 });
+      expect(checksWritten).toEqual([
+        { url: expect.stringMatching(/\/check-runs\/419$/), title: "4/5" },
+      ]);
+      expect(await checkActions()).toEqual(beforeCorrection);
+      const history = await readChatGitHubReviewsByEndpointId(f.endpoint.id);
+      expect(history).toHaveLength(2);
+      expect(history).toEqual(expect.arrayContaining([
+        expect.objectContaining({ headSha: f.head, checkId: "419", assessment: expect.objectContaining({
+          score: 3, findings: [expect.objectContaining({ key: "math-edge" })],
+        }) }),
+        expect.objectContaining({ headSha: f.head, checkId: "419", assessment: expect.objectContaining({
+          score: 4, findings: [],
+        }) }),
+      ]));
+      head = "c".repeat(40);
+      expect(await readMetadata()).toMatchObject({ canCorrectPublishedAssessment: false });
+    });
+
     it.each([
       { boardFollowUp: false, legacyOrigin: false },
       { boardFollowUp: true, legacyOrigin: false },
