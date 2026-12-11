@@ -498,9 +498,6 @@ describe("issue comment reopen routes", () => {
         };
         return query;
       } };
-      if (name === "case_handoffs") return { where: vi.fn(() => ({
-        orderBy: vi.fn(() => ({ limit: vi.fn(async () => []) })),
-      })) };
       if (name === "heartbeat_runs") return { where: vi.fn(() => {
         const query = mockDbSelectWhere();
         return { ...query, limit: vi.fn((count: number) => Promise.resolve(query).then(rows => rows.slice(0, count))) };

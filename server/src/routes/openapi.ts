@@ -24,7 +24,6 @@ import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAutho
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
 import { pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
 import { LINK_PREVIEW_BATCH_LIMIT, ATTENTION_SOURCE_KINDS } from "@paperclipai/shared";
-import { agentCaseHandoffSchema, caseWorkflowDocumentTextSchema, doneCaseHandoffSchema, createWorkflowSchema, updateWorkflowSchema, listWorkflowsSchema, readWorkflowQuerySchema } from "@paperclipai/shared";
 import {
   experimentalApiDocs,
   experimentalApiPaths,
@@ -7864,11 +7863,11 @@ registry.registerPath({
 // ─── Instance settings ────────────────────────────────────────────────────────
 
 // Agents cannot read or write experimental settings; the person turns a feature on in the UI.
-const EXPERIMENTAL_SETTINGS_PAGE = "Instance experimental features (for example Cases via enableCases) are turned on or off by an instance admin in "
+const EXPERIMENTAL_SETTINGS_PAGE = "Instance experimental features (for example Decisions via enableDecisions) are turned on or off by an instance admin in "
   + "Experimental settings at /<prefix>/company/settings/instance/experimental. Agent credentials cannot read or change these settings, "
   + "so do not claim a change: link that page as [Experimental settings](/<prefix>/company/settings/instance/experimental), name the feature's setting, and reply.";
 // When the hosting operator hides the Experimental page, it redirects away, so name the operator instead.
-const EXPERIMENTAL_SETTINGS_OPERATOR_GUIDANCE = "Instance experimental features (for example Cases via enableCases) are controlled by the hosting operator on this instance, "
+const EXPERIMENTAL_SETTINGS_OPERATOR_GUIDANCE = "Instance experimental features (for example Decisions via enableDecisions) are controlled by the hosting operator on this instance, "
   + "so no Paperclip page offers that change. Agent credentials cannot read or change these settings, "
   + "so do not claim a change or search for another route: reply that the hosting operator controls it.";
 
@@ -14499,42 +14498,6 @@ registerCurrentRoute({
 
 // Every experimental REST route remains discoverable while its runtime feature
 // flag and actor checks stay authoritative. Shared validators prevent drift.
-// OpenAPI 3.0 cannot represent the shared validator's conditional refinement.
-// Derive separate creation/existing branches so discovery marks workflow text
-// required for case.create without requiring it for ordinary phase transfers.
-const caseHandoffApiBodySchema = z.union([
-  agentCaseHandoffSchema.safeExtend({ case: agentCaseHandoffSchema.shape.case.options[1], workflow_document_text: caseWorkflowDocumentTextSchema }),
-  agentCaseHandoffSchema.safeExtend({ case: agentCaseHandoffSchema.shape.case.options[1], workflowId: z.string().uuid() }),
-  agentCaseHandoffSchema.safeExtend({ case: agentCaseHandoffSchema.shape.case.options[0] }),
-  doneCaseHandoffSchema,
-]);
-registry.registerPath({ method: "post", path: "/api/companies/{companyId}/case-handoffs", tags: ["Cases"],
-  summary: "Start or hand off a case using its primary task",
-  description: "Requires enableCases and standard work mode. Kickoff requires either workflowId or workflow_document_text. Workflows are reusable name-and-prompt definitions; phases are free text. On later agent handoffs, omit workflowId to preserve instructions, supply an ID to adopt its latest prompt (including refresh of the current ID), or null to detach while keeping instructions. Acceptance snapshots the selected prompt. Transfer applies workflow, phase and task-document revision together after outgoing execution settles; a document revision conflict holds the handoff for recovery. Workflow and other initial document bodies together must total at most 200000 characters. Inline callers remain supported. Current company, case, task assignment, source-trust and run authority apply. Reuses the primary task; self-handoffs also yield. An idempotent replay returns the existing authorized receipt.",
-  request: { params: z.object({ companyId: z.string().uuid() }), body: jsonBody(caseHandoffApiBodySchema) },
-  responses: { 200: r.ok(), 202: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden,
-    404: r.notFound, 409: r.conflict, 422: r.unprocessable } });
-registry.registerPath({ method: "get", path: "/api/cases/{caseId}/handoffs", tags: ["Cases"],
-  summary: "Read a standalone case's handoff history", description: "Requires enableCases and access to all retained case permission sources.",
-  request: { params: z.object({ caseId: z.string().uuid() }), query: z.object({ limit: z.coerce.number().int().min(1).max(100).optional(),
-    before: z.iso.datetime().optional(), cursor: z.string().max(400).optional() }) }, responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } });
-for (const action of ["retry", "cancel"] as const) registry.registerPath({ method: "post", path: `/api/cases/{caseId}/handoffs/{handoffId}/${action}`,
-  tags: ["Cases"], summary: `${action === "retry" ? "Retry" : "Cancel"} pending case handoff`,
-  description: "Requires case access and ordinary task-control authority. Retry preserves the existing handoff/task identity. Cancellation remains available when enableCases is disabled; it prevents delivery and does not undo an applied assignment.",
-  request: { params: z.object({ caseId: z.string().uuid(), handoffId: z.string().uuid() }) },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict } });
-
-for (const [method, path, body, summary] of [
-  ["get", "/api/companies/{companyId}/workflows", undefined, "List reusable workflow metadata"],
-  ["post", "/api/companies/{companyId}/workflows", createWorkflowSchema, "Create a reusable workflow"],
-  ["get", "/api/workflows/{id}", undefined, "Read a reusable workflow and its Markdown prompt"],
-  ["patch", "/api/workflows/{id}", updateWorkflowSchema, "Update a reusable workflow for future adoptions"],
-] as const) registry.registerPath({ method, path, tags: ["Cases"], summary,
-  description: "Requires enableCases and company access. Definitions are company-shared. Writes enforce the current agent run fence and source-trust policy. Editing a definition does not change existing case task documents. Individual reads return an ETag containing a SHA-256 content fingerprint; pass it without quotes or the optional W/ prefix as snapshot to reject a changed definition with 409.",
-  request: { params: path.includes("{companyId}") ? z.object({ companyId: z.string().uuid() }) : z.object({ id: z.string().uuid() }),
-    ...(body ? { body: jsonBody(body) } : {}), ...(method === "get" ? { query: path.includes("{companyId}") ? listWorkflowsSchema : readWorkflowQuerySchema } : {}) },
-  responses: { [method === "post" ? 201 : 200]: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict } });
-
 for (const [method, path, body] of experimentalApiPaths) {
   const query = experimentalApiQueries[`${method.toUpperCase()} ${path}`];
   const metadata = experimentalApiMetadata[`${method.toUpperCase()} ${path}`];
@@ -14558,29 +14521,14 @@ for (const [method, path, body] of experimentalApiPaths) {
         ),
       ),
       ...(query ? { query } : {}),
-      ...(path === "/api/cases/{id}/attachments"
+      ...(body
         ? {
             body: {
               required: true,
-              content: {
-                "multipart/form-data": {
-                  schema: {
-                    type: "object",
-                    required: ["file"],
-                    properties: { file: { type: "string", format: "binary" } },
-                  },
-                },
-              },
+              content: { "application/json": { schema: body } },
             },
           }
-        : body
-          ? {
-              body: {
-                required: true,
-                content: { "application/json": { schema: body } },
-              },
-            }
-          : {}),
+        : {}),
     },
     responses: {
       ...Object.fromEntries(

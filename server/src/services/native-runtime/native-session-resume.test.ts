@@ -52,6 +52,7 @@ import {
 import {
   appendRetainedNativeCleanupEvent,
   createRunnerdBackend,
+  nativeSessionFailureSourceCode,
   retainedNativeCleanupJournalMatches,
 } from "./native-session-executor.js";
 import * as publicationSignals from "../chat-publication-reconciliation.js";
@@ -63,6 +64,7 @@ import {
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
 import {
+  assertNoRetiredCaseHandoffResult,
   buildNativeExecutionWithCheckpoint,
   findNativeSessionResumeRun,
   NATIVE_PROVIDER_SIDE_EFFECT_PENDING,
@@ -311,6 +313,46 @@ describe("a source whose saved provider session the runner proved incompatible",
     expect(result.execution.task.prompt).toContain("complete handoff");
     expect(result.execution.binding.executionWorkspaceId).toBe(current.binding.executionWorkspaceId);
     expect(result.execution.workspace).toEqual(current.workspace);
+  });
+
+  it("classifies a saved retired case_handoff result as permanent incompatible state and starts the next run fresh", () => {
+    let caught: unknown;
+    try {
+      assertNoRetiredCaseHandoffResult({
+        schema: "paperclip.run_result.v1",
+        reportedWorkDisposition: "yielded",
+        summary: "Handed off in previous release",
+        continuation: { kind: "case_handoff", summary: "Transfer", idempotencyKey: "case-handoff:1" },
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(nativeSessionFailureSourceCode(caught)).toBe(NATIVE_PROVIDER_STATE_INCOMPATIBLE);
+    expect(nativeSessionFailureSourceCode(caught)).not.toBe("native_session_interrupted");
+
+    const source = previousRun();
+    (source.runnerProfileJson.sessionCheckpoint as Record<string, unknown>).semanticResult = {
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "yielded",
+      summary: "Handed off in previous release",
+      continuation: { kind: "case_handoff", summary: "Transfer", idempotencyKey: "case-handoff:1" },
+    };
+    const current = execution(currentRunId);
+    expect(rebindNativeSessionCheckpoint({ previousRun: source, currentExecution: current })).toBeNull();
+    const result = buildNativeExecutionWithCheckpoint({
+      previousRun: source,
+      normalizedSessionId,
+      buildExecution: ({ normalizedSessionId: sessionId, resumedSession }) => {
+        const built = execution(currentRunId);
+        built.session.normalizedSessionId = sessionId;
+        built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+        return built;
+      },
+    });
+    expect(result.checkpoint).toBeNull();
+    expect(result.normalizedSessionId).not.toBe(normalizedSessionId);
+    expect(result.execution.task.prompt).toContain("complete handoff");
   });
 });
 

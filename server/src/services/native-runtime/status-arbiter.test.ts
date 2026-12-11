@@ -95,10 +95,13 @@ describe("native status authority", () => {
     expect(arbitrate({ assessment: monitor, publishedExternalReview: true }))
       .toMatchObject({ statusAction: "preserve", reasonCode: "monitor_wait_authority_lost" });
   });
-  it("preserves an open task after an accepted case handoff even if the departing model claims done", () => {
-    expect(arbitrate({ caseHandoffAuthorized: true })).toMatchObject({
-      statusAction: "preserve", toStatus: "in_progress", reasonCode: "case_handoff_waiting_for_release",
-      effects: [{ kind: "release_checkout" }],
+  it("preserves an open task and records a permanent cutover error when finalizing a retired case_handoff continuation", () => {
+    expect(arbitrate({ retiredCaseHandoffContinuation: true })).toMatchObject({
+      statusAction: "preserve", toStatus: "in_progress", reasonCode: "retired_case_handoff_continuation",
+      effects: [
+        { kind: "release_checkout" },
+        { kind: "record_finalization_error", cause: "retired_case_handoff_continuation" },
+      ],
     });
   });
 
@@ -114,8 +117,8 @@ describe("native status authority", () => {
     }
   });
 
-  it("keeps workspace repair ahead of an accepted case handoff", () => {
-    expect(arbitrate({ caseHandoffAuthorized: true, workspaceFinalizeStatus: "failed" })).toMatchObject({
+  it("keeps workspace repair ahead of a retired case_handoff continuation", () => {
+    expect(arbitrate({ retiredCaseHandoffContinuation: true, workspaceFinalizeStatus: "failed" })).toMatchObject({
       statusAction: "preserve", reasonCode: "finalization_failed_claim_preserved",
     });
   });

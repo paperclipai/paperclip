@@ -8,6 +8,7 @@ import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_A
 import { planNotProducedDecision } from "./plan-mode-status.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE,
   NATIVE_AGENT_BLOCKER_MAX_CONTINUATIONS } from "./native-agent-blocker.js";
+import { RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
 
 export const NATIVE_STATUS_ARBITER_POLICY_VERSION = "phase6-v14";
 
@@ -241,7 +242,8 @@ export function arbitrateNativeStatus(input: {
   /** A Plan-mode run settled with no unanswered plan revision to review. */
   planNotProduced?: boolean;
   monitorWaitAuthorized?: boolean;
-  caseHandoffAuthorized?: boolean;
+  /** An accepted result saved by the previous release carried `continuation.kind === "case_handoff"`. */
+  retiredCaseHandoffContinuation?: boolean;
   /** The saved timer already admitted another run and this run no longer owns checkout. */
   monitorWaitDispatched?: boolean;
   monitorWaitPreserved?: boolean;
@@ -329,11 +331,19 @@ export function arbitrateNativeStatus(input: {
     statusAction: "preserve", toStatus: input.priorIssueStatus,
     reasonCode: "provider_failure_authority_superseded", unblockDescriptor: null, effects: [],
   };
-  if (input.caseHandoffAuthorized) return {
+  if (input.retiredCaseHandoffContinuation) return {
     policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
     statusAction: "preserve", toStatus: input.priorIssueStatus,
-    reasonCode: "case_handoff_waiting_for_release", unblockDescriptor: null,
-    effects: [{ kind: "release_checkout" }],
+    reasonCode: RETIRED_CASE_HANDOFF_CONTINUATION_CODE, unblockDescriptor: null,
+    effects: [
+      { kind: "release_checkout" },
+      {
+        kind: "record_finalization_error",
+        cause: RETIRED_CASE_HANDOFF_CONTINUATION_CODE,
+        nextAction: "Cases and case handoffs were retired; continue or reassign the task explicitly.",
+        agentId: input.agentId,
+      },
+    ],
   };
   if (input.providerModelRejected && input.terminalState === "failed" &&
       input.nativeReviewOutcome !== "stale" && input.nativeReviewOutcome !== "resolved") {
@@ -925,7 +935,6 @@ export function arbitrateNativeStatus(input: {
   if (
     input.assessment.reportedDisposition === "yielded" &&
     input.assessment.continuation &&
-    input.assessment.continuation.kind !== "case_handoff" &&
     !unfinishedResponseWait
   ) {
     return {
