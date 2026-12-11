@@ -3,8 +3,22 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, describe, expect, it } from "vitest";
-import { resolveLabelColorHex, type Issue, type IssueLabel } from "@paperclipai/shared";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  ASANA_LABEL_SWATCHES,
+  buildUnifiedLabelCatalogIndex,
+  resolveLabelColorHex,
+  type Issue,
+  type IssueLabel,
+} from "@paperclipai/shared";
+
+vi.mock("@paperclipai/shared", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@paperclipai/shared")>();
+  return {
+    ...actual,
+    buildUnifiedLabelCatalogIndex: vi.fn(actual.buildUnifiedLabelCatalogIndex),
+  };
+});
 import {
   AsanaLabelSwatchPicker,
   IssueUnifiedLabelsRow,
@@ -233,5 +247,95 @@ describe("IssueUnifiedLabelsRow & UnifiedRowLabelsCell", () => {
     expect(
       applyIssueFilters([sampleIssue], { ...defaultIssueFilterState, labels: ["stage=blocked"] }),
     ).toHaveLength(0);
+  });
+
+  it("indexes a large 250-entry catalog once across picker search and unchanged rerenders", async () => {
+    const buildIndexSpy = vi.mocked(buildUnifiedLabelCatalogIndex);
+    buildIndexSpy.mockClear();
+
+    const largeCatalog: IssueLabel[] = [];
+    for (let i = 0; i < 150; i += 1) {
+      const swatch = ASANA_LABEL_SWATCHES[i % ASANA_LABEL_SWATCHES.length]!;
+      largeCatalog.push({
+        id: `tag-${i}`,
+        companyId: "comp-1",
+        name: `Tag ${i}`,
+        labelKey: `tag-${i}`,
+        labelValue: null,
+        color: swatch.hex,
+        createdAt: EPOCH,
+        updatedAt: EPOCH,
+      });
+    }
+    for (let i = 0; i < 100; i += 1) {
+      const group = `group-${i % 10}`;
+      const val = `opt-${i}`;
+      const swatch = ASANA_LABEL_SWATCHES[i % ASANA_LABEL_SWATCHES.length]!;
+      largeCatalog.push({
+        id: `kv-${i}`,
+        companyId: "comp-1",
+        name: `${group}=${val}`,
+        labelKey: group,
+        labelValue: val,
+        color: swatch.hex,
+        createdAt: EPOCH,
+        updatedAt: EPOCH,
+      });
+    }
+
+    const issue = {
+      id: "i-large",
+      kvLabels: { "tag-1": "", "group-0": "opt-10", "group-1": "opt-11" },
+      labels: [],
+      labelIds: [],
+    };
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const renderRow = async (canEdit = true) => {
+      await act(async () => {
+        root!.render(
+          <QueryClientProvider client={queryClient}>
+            <IssueUnifiedLabelsRow
+              issue={issue}
+              companyId="comp-1"
+              catalog={largeCatalog}
+              canEdit={canEdit}
+            />
+          </QueryClientProvider>,
+        );
+      });
+    };
+
+    await renderRow(true);
+    expect(buildIndexSpy).toHaveBeenCalledTimes(1);
+
+    // Open the picker and type a search query against all 250 catalog entries.
+    const trigger = container.querySelector(
+      '[data-testid="issue-unified-labels-add-trigger"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      trigger.click();
+    });
+    const searchInput = document.body.querySelector(
+      'input[aria-label="Search labels or type key=value"]',
+    ) as HTMLInputElement | null;
+    if (searchInput) {
+      const valueSetter = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )?.set;
+      await act(async () => {
+        valueSetter?.call(searchInput, "group-0");
+        searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+
+    // Rerender with unchanged catalog data; index must not be rebuilt.
+    await renderRow(true);
+    expect(buildIndexSpy).toHaveBeenCalledTimes(1);
   });
 });
