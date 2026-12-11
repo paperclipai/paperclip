@@ -1427,6 +1427,7 @@ describe("verifyPluginRunnerTaskReattachment", () => {
       runnerSettled: true,
       runnerRecoverableFailure: "transport_reconnect_grace_exceeded",
       runnerDiagnostics: [expect.not.stringContaining("secret-token-value")],
+      runnerExitEvidence: "== plugin task status\nphase=completed\nexitCode=unreported\nsessionStateAvailable=true\ndurableState=read",
     });
     expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
   });
@@ -1444,6 +1445,24 @@ describe("verifyPluginRunnerTaskReattachment", () => {
     expect(readRemoteRunnerRecoveryError(caught)).toEqual({
       stage: "process_verification",
       reason: "process_not_running",
+      runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=unreported\nsessionStateAvailable=false\ndurableState=not_retained",
+    });
+    expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status"]);
+  });
+
+  it("records the provider's exit code when a Runner killed mid-turn left no saved state", async () => {
+    const task = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "status") {
+        return { kind: "status", taskId: "task", phase: "failed", exitCode: 137, executionStopped: true };
+      }
+      throw new Error(`unexpected operation: ${operation.kind}`);
+    });
+
+    const caught = await verifyPluginRunnerTaskReattachment(task, requirements.identity).catch(error => error);
+    expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+      stage: "process_verification",
+      reason: "process_not_running",
+      runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=137\nsessionStateAvailable=unreported\ndurableState=not_retained",
     });
     expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status"]);
   });
@@ -1460,6 +1479,7 @@ describe("verifyPluginRunnerTaskReattachment", () => {
     expect(readRemoteRunnerRecoveryError(caughtFailed)).toEqual({
       stage: "process_verification",
       reason: "process_not_running",
+      runnerExitEvidence: "== plugin task status\nphase=completed\nexitCode=unreported\nsessionStateAvailable=true\ndurableState=read_failed",
     });
 
     const mismatchedTask = vi.fn(async (operation: any): Promise<unknown> => {
@@ -1483,6 +1503,7 @@ describe("verifyPluginRunnerTaskReattachment", () => {
     expect(readRemoteRunnerRecoveryError(caughtMismatch)).toEqual({
       stage: "process_verification",
       reason: "process_not_running",
+      runnerExitEvidence: "== plugin task status\nphase=completed\nexitCode=unreported\nsessionStateAvailable=true\ndurableState=identity_mismatch",
     });
   });
 

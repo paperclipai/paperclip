@@ -28,6 +28,21 @@ function pluginRunnerStateMatchesIdentity(
     && Object.entries(identity).every(([key, value]) => state[key] === value);
 }
 
+type PluginRunnerExitedStateRead = "read" | "not_retained" | "not_state" | "identity_mismatch" | "read_failed";
+
+function describeStoppedPluginRunnerTask(
+  status: Extract<PluginEnvironmentTaskResult, { kind: "status" }>,
+  durableState: PluginRunnerExitedStateRead,
+): string {
+  return [
+    "== plugin task status",
+    `phase=${status.phase}`,
+    `exitCode=${status.exitCode ?? "unreported"}`,
+    `sessionStateAvailable=${status.sessionStateAvailable ?? "unreported"}`,
+    `durableState=${durableState}`,
+  ].join("\n");
+}
+
 export async function verifyPluginRunnerTaskReattachment(
   task: (operation: unknown) => Promise<unknown>, identity: unknown,
 ): Promise<void> {
@@ -50,10 +65,16 @@ export async function verifyPluginRunnerTaskReattachment(
   const status = parsedStatus.data;
   if (status.executionStopped === true) {
     let exitedDiagnostics: Partial<RemoteRunnerRecoveryDiagnostic> = {};
+    let durableState: PluginRunnerExitedStateRead = "not_retained";
     if (status.sessionStateAvailable === true) {
       try {
         const result = environmentTaskResultSchema.parse(await task(operation));
-        if (result.kind === "state" && pluginRunnerStateMatchesIdentity(result.state, operation.identity)) {
+        if (result.kind !== "state") {
+          durableState = "not_state";
+        } else if (!pluginRunnerStateMatchesIdentity(result.state, operation.identity)) {
+          durableState = "identity_mismatch";
+        } else {
+          durableState = "read";
           exitedDiagnostics = {
             ...describeExitedRemoteRunner(result.state),
             ...describeExitedRemoteRunnerReason(result.state, redactSensitiveText),
@@ -61,12 +82,14 @@ export async function verifyPluginRunnerTaskReattachment(
         }
       } catch {
         // Best-effort diagnostics: keep process_not_running even if state read fails.
+        durableState = "read_failed";
       }
     }
     throw new RemoteRunnerRecoveryError({
       stage: "process_verification",
       reason: "process_not_running",
       ...exitedDiagnostics,
+      runnerExitEvidence: describeStoppedPluginRunnerTask(status, durableState),
     });
   }
   if (status.phase !== "running") {
