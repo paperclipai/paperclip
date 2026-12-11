@@ -28,7 +28,7 @@ import {
   type RefetchOptions,
   type RefetchQueryFilters,
 } from "@tanstack/react-query";
-import { classifyError, describeError, errorRetryAfterMs, isTransientError } from "@/api/errors";
+import { classifyError, describeError, errorRetryAfterMs, isRemoteMcpAppUnavailableError, isTransientError } from "@/api/errors";
 import { MAX_PROBE_DELAY_MS, PROBE_BACKOFF_MS, type ConnectivityStore } from "./connectivity";
 
 export interface AppMutationMeta extends Record<string, unknown> {
@@ -114,9 +114,14 @@ export class QueryStateConflictError extends Error {
   readonly status = 409;
 }
 
-/** Query errors worth a Sentry event: not outages, not denials or missing items. */
+/**
+ * Query errors worth a Sentry event: not outages, not denials or missing
+ * items, and not a remote MCP app's own outage relayed by Paperclip.
+ */
 export function shouldReportQueryError(error: unknown): boolean {
-  return !(error instanceof QueryNotReadyError) && classifyError(error) === "unknown";
+  return !(error instanceof QueryNotReadyError)
+    && classifyError(error) === "unknown"
+    && !isRemoteMcpAppUnavailableError(error);
 }
 
 export interface MutationErrorToast {

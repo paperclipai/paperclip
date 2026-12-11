@@ -14,6 +14,7 @@
 
 import {
   isRetryableUpstreamFailure,
+  isTransientUpstreamHttpStatus,
   isUpstreamBadGatewayFailureCode,
 } from "@paperclipai/shared";
 import { CancelledError } from "@tanstack/react-query";
@@ -200,6 +201,19 @@ function isRetryableUpstreamBadGateway(err: unknown): boolean {
     providerError: stringField(details?.providerError),
     status: upstreamStatus,
   });
+}
+
+/**
+ * A remote MCP app answered Paperclip with its own outage or rate-limit status
+ * (5xx, 408, 425 or 429), which Paperclip relays as a structured 502. The
+ * server already treats this as an expected connection failure, not a
+ * Paperclip fault; the UI still shows the message.
+ */
+export function isRemoteMcpAppUnavailableError(err: unknown): boolean {
+  if (!isStructuredUpstreamBadGateway(err)) return false;
+  if (!structuredApplicationCodes(err).includes("mcp_remote_http_error")) return false;
+  const status = record(record(record(err)?.body)?.details)?.status;
+  return typeof status === "number" && isTransientUpstreamHttpStatus(status);
 }
 
 /**
