@@ -553,6 +553,20 @@ describeEmbeddedPostgres("built-in agents", () => {
     expect(rows).toHaveLength(0);
   });
 
+  it("provisions a built-in on a non-default adapter without carrying the default model", async () => {
+    const companyId = await seedCompany();
+
+    const state = await builtInAgentService(db).ensure(companyId, "summarizer", {
+      adapterType: "gemini_local",
+    });
+
+    expect(state.agentId).toBeTruthy();
+    const rows = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].adapterType).toBe("gemini_local");
+    expect(rows[0].adapterConfig).not.toMatchObject({ model: "claude-haiku-4-5" });
+  });
+
   it("recovers an orphaned marked row instead of creating a duplicate", async () => {
     const companyId = await seedCompany();
     const orphanId = randomUUID();
