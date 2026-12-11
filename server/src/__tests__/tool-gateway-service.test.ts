@@ -93,6 +93,43 @@ describeToolGatewayEmbeddedPostgres("tool gateway service", () => {
   beforeAll(() => { db = h.db; });
   const clearFixtures = () => h.clearFixtures();
 
+  describe("declared plugin tool risk", () => {
+    afterEach(clearFixtures);
+
+    it.each([
+      ["undeclared", undefined, true],
+      ["destructive", "destructive", true],
+      ["read", "read", false],
+    ] as const)("enforces risk-based approval for %s risk despite an innocuous name", async (_label, risk, requiresApproval) => {
+      const fixture = await createRunFixture(db);
+      await grantLegacyPluginTools(db, fixture.company.id, "fixture");
+      await db.insert(toolPolicies).values([
+        { companyId: fixture.company.id, name: "Permit fixture tools", policyType: "allow", selectors: { toolName: "fixture:sync" } },
+        { companyId: fixture.company.id, name: "Approve destructive tools", policyType: "require_approval", priority: 10,
+          selectors: { toolName: "fixture:sync" }, conditions: { risk: { isDestructive: true } } },
+      ]);
+      const dispatcher = fakePluginDispatcher();
+      dispatcher.listToolsForAgent = () => [{
+        name: "fixture:sync", displayName: "Sync", description: "Synchronize fixture state.",
+        parametersSchema: { type: "object" }, pluginId: "fixture-plugin", ...(risk ? { risk } : {}),
+      }];
+      const execute = vi.spyOn(dispatcher, "executeTool");
+      const gateway = createTestToolGatewayService(db, { pluginToolDispatcher: dispatcher });
+      const session = await gateway.createSession(runSessionInput(fixture.company, fixture.agent, fixture.run));
+      const invocation = gateway.executeTool({ sessionToken: session.token, tool: "fixture:sync", parameters: {} });
+      if (requiresApproval) {
+        await expect(invocation).rejects.toMatchObject({ reasonCode: "approval_required" });
+        expect(execute).not.toHaveBeenCalled();
+        const requests = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, fixture.company.id));
+        expect(requests).toHaveLength(1);
+        expect(requests[0]).toMatchObject({ status: "pending" });
+      } else {
+        await expect(invocation).resolves.toBeDefined();
+        expect(execute).toHaveBeenCalledOnce();
+      }
+    });
+  });
+
   describe("pending review expiry worker", () => {
     let coordinator: ReturnType<typeof createDeliveryWorkCoordinator> | undefined;
     let gateway: ReturnType<typeof createToolGatewayService>;

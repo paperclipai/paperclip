@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { PLUGIN_CAPABILITIES } from "../constants.js";
 import { resolveDeclaredSandboxCapabilities } from "../environment-support.js";
-import { pluginApiRouteDeclarationSchema, pluginManagedRoutineDeclarationSchema, pluginManifestV1Schema, pluginUiSlotDeclarationSchema } from "./plugin.js";
+import { pluginToolDeclarationSchema, pluginApiRouteDeclarationSchema, pluginManagedRoutineDeclarationSchema, pluginManifestV1Schema, pluginUiSlotDeclarationSchema } from "./plugin.js";
 
 function buildSandboxProviderManifest(driver: Record<string, unknown>) {
   return {
@@ -630,5 +630,19 @@ describe("supported adapters", () => {
     }
     expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, supportsTasks: false, supportedAdapters: ["copilot_runtime"] })).success).toBe(false);
     expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, supportedAdapters: ["claude_local", "claude_local"] })).success).toBe(false);
+  });
+});
+
+
+describe("plugin tool risk declarations", () => {
+  const tool = { name: "sync", displayName: "Sync", description: "Synchronize state", parametersSchema: { type: "object" } };
+  it("preserves supported explicit risk and keeps legacy declarations compatible", () => {
+    expect(pluginToolDeclarationSchema.parse(tool).risk).toBeUndefined();
+    for (const risk of ["read", "write", "destructive"]) {
+      expect(pluginToolDeclarationSchema.parse({ ...tool, risk }).risk).toBe(risk);
+    }
+  });
+  it("rejects unsupported risk classifications", () => {
+    for (const risk of ["safe", null, true]) expect(pluginToolDeclarationSchema.safeParse({ ...tool, risk }).success).toBe(false);
   });
 });

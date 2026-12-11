@@ -51,7 +51,7 @@ function pluginDispatcher(names: string[], onExecute: () => void = () => {}): Pl
     initialize: async () => {},
     teardown: () => {},
     listToolsForAgent: () => names.map((name) => ({
-      name, displayName: name, description: "Read a status.", pluginId: "fixture",
+      name, displayName: name, description: "Read a status.", pluginId: "fixture", risk: "read" as const,
       parametersSchema: { type: "object" },
     })),
     getTool: () => null,
