@@ -80,16 +80,19 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   }
 
   const censorUsernameInLogs = generalQuery.data?.censorUsernameInLogs === true;
+  const automaticDefaultAssignee = generalQuery.data?.automaticDefaultAssignee !== false;
   const feedbackDataSharingPreference = generalQuery.data?.feedbackDataSharingPreference ?? "prompt";
   const backupRetention: BackupRetentionPolicy = generalQuery.data?.backupRetention ?? DEFAULT_BACKUP_RETENTION;
   const hiddenSettings = new Set(healthQuery.data?.hiddenSettings ?? []);
   const showDeploymentStatus = !hiddenSettings.has("instance.general.deploymentStatus");
   const showCensorUsernameInLogs = !hiddenSettings.has("instance.general.censorUsernameInLogs");
+  const showAutomaticDefaultAssignee = !hiddenSettings.has("instance.general.automaticDefaultAssignee");
   const showBackupRetention = !hiddenSettings.has("instance.general.backupRetention");
   const showFeedbackDataSharing = !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
   const showSignOut = !hiddenSettings.has("instance.general.signOut");
   const visibleTopics = [
     ...(showCensorUsernameInLogs ? ["log display"] : []),
+    ...(showAutomaticDefaultAssignee ? ["task creation"] : []),
     ...(showBackupRetention ? ["backup retention"] : []),
     ...(showFeedbackDataSharing ? ["data sharing"] : []),
   ];
@@ -172,6 +175,25 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
             onCheckedChange={() => updateGeneralMutation.mutate({ censorUsernameInLogs: !censorUsernameInLogs })}
             disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
             aria-label="Toggle username log censoring"
+          />
+        </div>
+      </section>
+      )}
+
+      {showAutomaticDefaultAssignee && (
+      <section>
+        <div className="flex items-start justify-between gap-4">
+          <div className="space-y-1.5">
+            <h2 className="text-sm font-semibold">Automatic default assignee</h2>
+            <p className="max-w-2xl text-sm text-muted-foreground">
+              Preselect an assignee when opening a new task without a recipient. Turn this off to start fresh tasks unassigned.
+            </p>
+          </div>
+          <ToggleSwitch
+            checked={automaticDefaultAssignee}
+            onCheckedChange={(checked) => updateGeneralMutation.mutate({ automaticDefaultAssignee: checked })}
+            disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
+            aria-label="Automatic default assignee"
           />
         </div>
       </section>
