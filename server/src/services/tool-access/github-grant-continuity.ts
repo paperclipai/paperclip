@@ -1,4 +1,5 @@
 import { readConnectionGrantCredentialStates } from "../connection-credentials.js";
+import { markGrantNeedsReauthorization } from "../connection-grant-reauthorization.js";
 import { randomUUID } from "node:crypto";
 import { notifyGitHubCredentialChange } from "../github-connection-notifications.js";
 import type { ActorInfo } from "./types.js";
@@ -156,15 +157,16 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
             ? asRecord(retryError.details).code
             : null;
         if (retryCode === "oauth_reauthorization_required") {
-          await measureRunPhase("connectors.github.grant_write", () => db
-            .update(connectionGrants)
-            .set({ status: "needs_reauthorization", updatedAt: now() })
-            .where(
-              and(
-                eq(connectionGrants.id, grant.id),
-                eq(connectionGrants.companyId, grant.companyId),
-              ),
-            ));
+          await measureRunPhase("connectors.github.grant_write", () =>
+            markGrantNeedsReauthorization(db, {
+              companyId: grant.companyId,
+              grantId: grant.id,
+              reason: "oauth_reauthorization_required",
+              updatedAt: now(),
+              actorType: actor?.actorType,
+              actorId: actor?.actorId ?? undefined,
+            }),
+          );
         }
         throw retryError;
       }
