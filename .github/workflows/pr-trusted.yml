@@ -234,18 +234,30 @@ jobs:
           version: 9.15.4
           run_install: false
 
-      - name: Reject an obsolete merge-queue candidate before continuing
+      - name: Verify merge-queue candidate freshness and master source anchor
         if: github.event_name == 'merge_group'
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: node scripts/ci/merge-queue-health.mjs --candidate-only
+          CI_PLAN: ${{ needs.gate.outputs.plan }}
+        run: |
+          # Execute only protected master admission scripts so a queued candidate
+          # cannot rewrite merge-queue-health.mjs or cloud-source-verification.mjs.
+          trusted_dir="$RUNNER_TEMP/trusted-master-admission"
+          rm -rf "$trusted_dir"
+          mkdir -p "$trusted_dir"
+          git archive origin/master scripts .github/scripts | tar -x -C "$trusted_dir"
+          node "$trusted_dir/scripts/ci/merge-queue-health.mjs" --verify-master-anchor
 
       - name: Validate migration ordering against target branch
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-        run: >-
-          node .github/scripts/check-pr-migration-order.mjs
-          "${{ needs.gate.outputs.plan != '' && fromJSON(needs.gate.outputs.plan).diff.base || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha) }}"
-          "${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}"
+        run: |
+          base_sha="${{ needs.gate.outputs.plan != '' && fromJSON(needs.gate.outputs.plan).diff.base || github.event.pull_request.base.sha }}"
+          if [[ "${{ github.event_name }}" == 'merge_group' ]]; then
+            base_sha="$(git rev-parse origin/master)"
+          fi
+          node .github/scripts/check-pr-migration-order.mjs \
+            "$base_sha" \
+            "${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}"
 
       - name: Validate Dockerfile deps stage
         run: |
@@ -986,6 +998,7 @@ jobs:
           assert.equal(results.gate.result, 'success', 'CI routing must succeed');
           assert.equal(results.policy.result, 'success', 'Policy must succeed');
           assert.ok(['true', 'false'].includes(process.env.FULL_CI), 'Valid scope required');
+          if (process.env.GITHUB_EVENT_NAME === 'merge_group') assert.equal(process.env.FULL_CI, 'true', 'Merge-group runs require full_ci=true scope');
           const plan = process.env.CI_PLAN ? JSON.parse(process.env.CI_PLAN) : null;
           if (plan) assert.equal(plan.version, 1, 'Supported task plan required');
           if (plan?.testSelection) assert.equal(results.test_selection.result, 'success', 'Published selection must succeed');
@@ -2017,6 +2030,7 @@ jobs:
           assert.equal(results.gate.result, 'success', 'CI routing must succeed');
           assert.equal(results.policy.result, 'success', 'Policy must succeed');
           assert.ok(['true', 'false'].includes(process.env.FULL_CI), 'Valid scope required');
+          if (process.env.GITHUB_EVENT_NAME === 'merge_group') assert.equal(process.env.FULL_CI, 'true', 'Merge-group runs require full_ci=true scope');
           const plan = process.env.CI_PLAN ? JSON.parse(process.env.CI_PLAN) : null;
           if (plan) assert.equal(plan.version, 1, 'Supported task plan required');
           for (const job of ["e2e_shards"]) {
