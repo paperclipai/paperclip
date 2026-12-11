@@ -1,6 +1,33 @@
 import { redactCommandText } from "@paperclipai/adapter-utils";
-import { isPublicExecutorToolSelector, looksLikeCredentialJwt } from "@paperclipai/adapter-utils/command-redaction";
+import {
+  containsStandaloneSecretToken,
+  isPublicExecutorToolSelector,
+  looksLikeCredentialJwt,
+} from "@paperclipai/adapter-utils/command-redaction";
+import {
+  getPreservedNotionUploadGrant,
+  getPreservedSigV4PostKeys,
+  protectStructuredTransferCapabilitiesInText,
+  protectTransferCapabilityUrlParameters,
+} from "@paperclipai/adapter-utils/transfer-capabilities";
 import { looksLikeCredentialToken } from "@paperclipai/shared";
+
+export interface RedactionOptions {
+  /**
+   * Preserve strictly validated short-lived transfer capabilities (S3/R2/MinIO
+   * presigned POST fields, AWS SigV4 / GCS V4 / scoped signed upload &
+   * download URLs). Defaults to `false` so durable audit logs, summaries,
+   * transcripts, and stored state stay fail-closed.
+   */
+  preserveTransferCapabilities?: boolean;
+  /**
+   * Additionally preserve validated Notion MCP single-file upload grants
+   * (`upload_url` paired with `upload_headers.authorization`). Defaults to
+   * `false` and must only be enabled for live results from a trusted Notion
+   * file-upload tool so untrusted text cannot spoof upload bearer headers.
+   */
+  preserveNotionUploadGrant?: boolean;
+}
 
 const SECRET_FIELD_NAME_PATTERN = String.raw`[A-Za-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth(?:_?token)?|token|authorization(?:[-_]?code)?|bearer|secrets?|passwd|passwords?|credentials?|jwt|private[-_]?key|cookie|connectionstring|browser[-_]?code|login[-_]?url)(?:[-_]?(?:value|header|prod(?:uction)?|dev(?:elopment)?|test|staging|primary|secondary))*`;
 const SECRET_FIELD_NAME_START = String.raw`(?<![A-Za-z0-9_-])`;
@@ -770,7 +797,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function sanitizeValue(value: unknown): unknown {
+function sanitizeValue(value: unknown, options?: RedactionOptions): unknown {
   if (value === null || value === undefined) return value;
   // Adapter diagnostics are provider-controlled text. Secret-bearing header or
   // command fragments can appear under otherwise innocuous keys such as
@@ -780,9 +807,9 @@ function sanitizeValue(value: unknown): unknown {
   if (typeof value === "string") {
     return looksLikeCredentialJwt(value) && !isPublicExecutorToolSelector(value)
       ? REDACTED_EVENT_VALUE
-      : redactSensitiveText(value);
+      : redactSensitiveText(value, options);
   }
-  if (Array.isArray(value)) return value.map(sanitizeValue);
+  if (Array.isArray(value)) return value.map((item) => sanitizeValue(item, options));
   if (isSecretRefBinding(value)) {
     const version = safeSecretVersion(value.version);
     return {
@@ -818,9 +845,9 @@ function sanitizeValue(value: unknown): unknown {
     };
   }
   if (isPlainBinding(value))
-    return { type: "plain", value: sanitizeValue(value.value) };
+    return { type: "plain", value: sanitizeValue(value.value, options) };
   if (!isPlainObject(value)) return value;
-  return sanitizeRecord(value);
+  return sanitizeRecord(value, options);
 }
 
 const SECRET_REFERENCE_ID_RE =
@@ -946,11 +973,42 @@ function createRedactedObjectKeyAllocator(
 
 export function sanitizeRecord(
   record: Record<string, unknown>,
+  options?: RedactionOptions,
+  preservedKeys?: ReadonlySet<string>,
 ): Record<string, unknown> {
+  const preserveTransferCapabilities = options?.preserveTransferCapabilities === true;
+  const preserveNotionUploadGrant =
+    preserveTransferCapabilities && options?.preserveNotionUploadGrant === true;
+  const preservedNotionGrant = preserveNotionUploadGrant
+    ? getPreservedNotionUploadGrant(record)
+    : null;
+  const preservedSigV4PostKeys = preserveTransferCapabilities
+    ? getPreservedSigV4PostKeys(record, containsStandaloneSecretToken)
+    : null;
   const entries = Object.entries(record);
   let allocateRedactedKey: (() => string) | null = null;
   const redacted: Record<string, unknown> = {};
   for (const [key, value] of entries) {
+    if (
+      preserveTransferCapabilities &&
+      typeof value === "string" &&
+      (preservedKeys?.has(key) || preservedSigV4PostKeys?.has(key))
+    ) {
+      redacted[key] = value;
+      continue;
+    }
+    if (
+      preservedNotionGrant &&
+      key === "upload_headers" &&
+      value === preservedNotionGrant.headersRecord
+    ) {
+      redacted[key] = sanitizeRecord(
+        preservedNotionGrant.headersRecord,
+        options,
+        new Set([preservedNotionGrant.authKey]),
+      );
+      continue;
+    }
     if (isCredentialShapedObjectKey(key)) {
       if (!allocateRedactedKey) {
         allocateRedactedKey = createRedactedObjectKeyAllocator(
@@ -1018,17 +1076,18 @@ export function sanitizeRecord(
       redacted[key] = REDACTED_EVENT_VALUE;
       continue;
     }
-    redacted[key] = sanitizeValue(value);
+    redacted[key] = sanitizeValue(value, options);
   }
   return redacted;
 }
 
 export function redactEventPayload(
   payload: Record<string, unknown> | null,
+  options?: RedactionOptions,
 ): Record<string, unknown> | null {
   if (!payload) return null;
   if (!isPlainObject(payload)) return payload;
-  const sanitized = sanitizeRecord(payload);
+  const sanitized = sanitizeRecord(payload, options);
   if (payload.schema !== NATIVE_RUN_SPAN_SCHEMA) return sanitized;
 
   // Native run span identities are controlled diagnostics emitted by
@@ -1087,15 +1146,96 @@ export function redactAgentAdapterConfig(
   return { ...(redactEventPayload(rest) ?? {}), env: redactedEnv };
 }
 
-export function redactSensitiveText(input: string): string {
+export function redactSensitiveText(
+  input: string,
+  options?: RedactionOptions,
+): string {
   if (!maybeContainsSecretText(input)) return input;
-  return redactCommandText(
-    redactStandaloneBearerCredentials(redactAuthorizationCredentials(input))
+  const preserveTransferCapabilities =
+    options?.preserveTransferCapabilities === true;
+  if (!preserveTransferCapabilities) {
+    return redactCommandText(
+      redactStandaloneBearerCredentials(redactAuthorizationCredentials(input))
+        .replace(JSON_SECRET_FIELD_TEXT_RE, `$1${REDACTED_EVENT_VALUE}$2`)
+        .replace(
+          ESCAPED_JSON_SECRET_FIELD_TEXT_RE,
+          `$1${REDACTED_EVENT_VALUE}$2`,
+        ),
+      REDACTED_EVENT_VALUE,
+      { preserveTransferCapabilities: false },
+    );
+  }
+  const structured = protectStructuredTransferCapabilitiesInText(
+    input,
+    containsStandaloneSecretToken,
+    { preserveNotionUploadGrant: options?.preserveNotionUploadGrant === true },
+  );
+  const urls = protectTransferCapabilityUrlParameters(
+    structured.text,
+    containsStandaloneSecretToken,
+  );
+  const redacted = redactCommandText(
+    redactStandaloneBearerCredentials(redactAuthorizationCredentials(urls.text))
       .replace(JSON_SECRET_FIELD_TEXT_RE, `$1${REDACTED_EVENT_VALUE}$2`)
       .replace(
         ESCAPED_JSON_SECRET_FIELD_TEXT_RE,
         `$1${REDACTED_EVENT_VALUE}$2`,
       ),
     REDACTED_EVENT_VALUE,
+    { preserveTransferCapabilities: false },
   );
+  return structured.restore(urls.restore(redacted));
+}
+
+/**
+ * Sanitize a live native REST connector response while stripping the
+ * connector's own long-lived auth credential first and preserving only
+ * strictly validated short-lived transfer capabilities.
+ */
+export function redactConnectorResponseValue(
+  value: unknown,
+  connectorSecret: string,
+  options?: { stripSecretFromKeys?: boolean; redactKeys?: boolean },
+): unknown {
+  if (typeof value === "string") {
+    const stripped = connectorSecret
+      ? value.split(connectorSecret).join("[REDACTED]")
+      : value;
+    return redactSensitiveText(stripped, { preserveTransferCapabilities: true });
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      redactConnectorResponseValue(item, connectorSecret, options),
+    );
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const sigV4PostKeys = getPreservedSigV4PostKeys(
+      record,
+      containsStandaloneSecretToken,
+    );
+    return Object.fromEntries(
+      Object.entries(record).map(([key, item]) => {
+        let safeKey = key;
+        if (options?.stripSecretFromKeys && connectorSecret) {
+          safeKey = safeKey.split(connectorSecret).join("[REDACTED]");
+        }
+        if (options?.redactKeys) {
+          safeKey = redactSensitiveText(safeKey);
+        }
+        if (
+          typeof item === "string" &&
+          (!connectorSecret || !item.includes(connectorSecret)) &&
+          sigV4PostKeys?.has(key)
+        ) {
+          return [safeKey, item];
+        }
+        return [
+          safeKey,
+          redactConnectorResponseValue(item, connectorSecret, options),
+        ];
+      }),
+    );
+  }
+  return value;
 }
