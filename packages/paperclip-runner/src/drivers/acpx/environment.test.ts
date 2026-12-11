@@ -22,6 +22,15 @@ describe("ACPX launch environment", () => {
     expect(createSanitizedAcpxSpawnInput(host, "codex").env[CLAUDE_CRON_DISABLE_ENV]).toBeUndefined();
   });
 
+  it("keeps the account name only for a preconfigured home", () => {
+    const source = { PATH: "/bin", USER: "operator", LOGNAME: "operator" };
+    expect(createSanitizedAcpxSpawnInput({ ...source, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" }, "claude").env)
+      .toMatchObject({ USER: "operator", LOGNAME: "operator" });
+    const isolated = createSanitizedAcpxSpawnInput(source, "claude").env;
+    expect(isolated).not.toHaveProperty("USER");
+    expect(isolated).not.toHaveProperty("LOGNAME");
+  });
+
   it("rejects task shell selectors without a controller-owned helper projection", () => {
     const selectors = { BASH_ENV: "/workspace/hook.sh", ZDOTDIR: "/workspace", GH_CONFIG_DIR: "/workspace/gh" };
     expect(createSanitizedAcpxSpawnInput(selectors, "claude").env).toEqual(claudeLauncherEnv);

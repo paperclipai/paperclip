@@ -8,6 +8,17 @@ export const PRECONFIGURED_HOME_KEYS = [
   "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
 ] as const;
 
+export const PRECONFIGURED_IDENTITY_KEYS = ["USER", "LOGNAME"] as const;
+
+export function preconfiguredIdentityEnvironment(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const user = source.USER || source.LOGNAME || userInfo().username;
+  const identity = { USER: source.USER || user, LOGNAME: source.LOGNAME || user };
+  for (const value of Object.values(identity)) {
+    if (!value || /[\0\r\n]/.test(value)) throw new Error("preconfigured_home_invalid");
+  }
+  return identity;
+}
+
 export function usesPreconfiguredHome(environment: NodeJS.ProcessEnv | undefined): boolean {
   return environment?.[PRECONFIGURED_HOME_ENV] === "preconfigured";
 }

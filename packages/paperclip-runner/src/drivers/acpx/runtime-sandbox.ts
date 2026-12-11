@@ -5,7 +5,7 @@ import { AGENT_OBSERVABILITY_ENV_KEYS, codexObservabilityToml } from "../agent-o
 import { piProviderConfiguration } from "./pi-provider-config.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironmentKeys } from "../../configured-environment.js";
 import { COPILOT_SYSTEM_INSTRUCTIONS_FILE } from "./copilot-profile.js";
-import { preparedHarnessHome, preconfiguredHomeEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
+import { preparedHarnessHome, preconfiguredHomeEnvironment, preconfiguredIdentityEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
 import { randomBytes } from "node:crypto";
 import {
   constants,
@@ -386,6 +386,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
     const launchEnvironment = {
       ...createSanitizedAcpxSpawnInput(input.environment, input.agent).env,
       ...homes,
+      ...preconfiguredIdentityEnvironment(input.environment),
       PAPERCLIP_ACPX_PROFILE: input.agent,
       PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
       ...(input.agent === "claude" ? { ACPX_CLAUDE_INCLUDE_USER_SETTINGS: "1" } : {}),

@@ -1,6 +1,7 @@
 import { composeCopilotSystemInstructions, COPILOT_TASK_ORIENTATION_INSTRUCTIONS } from "./copilot-profile.js";
 import { configuredEnvironmentProjection } from "../../configured-environment.js";
 import { preconfiguredHomeEnvironment } from "../preconfigured-home.js";
+import { userInfo } from "node:os";
 import {
   chmod,
   lstat,
@@ -74,6 +75,9 @@ describe("ACPX runtime sandbox", () => {
     for (let attempt = 0; attempt < 2; attempt++) {
       const sandbox = await prepareAcpxRuntimeSandbox({ binding: fixture.binding, agent, environment });
       expect(sandbox.launchEnvironment.XDG_CACHE_HOME).toBe(environment.XDG_CACHE_HOME);
+      expect(sandbox.launchEnvironment.USER).toBe(userInfo().username);
+      expect(sandbox.launchEnvironment.LOGNAME).toBe(userInfo().username);
+      expect(sandbox.persistedEnvironment).not.toHaveProperty("USER");
       expect(sandbox.homeDirectory).toBe(await realpath(home));
       expect(sandbox.agentHomeDirectory).toBe(await realpath(providerHome));
       expect(sandbox.launchEnvironment.PAPERCLIP_ACPX_ISOLATED_CONTEXT).toBeUndefined();
@@ -82,6 +86,8 @@ describe("ACPX runtime sandbox", () => {
       expect((await stat(home)).mode & 0o777).toBe(0o755);
       await expect(stat(join(sandbox.root, "home"))).rejects.toMatchObject({ code: "ENOENT" });
     }
+    const named = await prepareAcpxRuntimeSandbox({ binding: fixture.binding, agent, environment: { ...environment, USER: "operator", LOGNAME: "operator-login" } });
+    expect(named.launchEnvironment).toMatchObject({ USER: "operator", LOGNAME: "operator-login" });
   });
 
   it("reuses a prepared Claude home without importing old permission settings", async () => {
