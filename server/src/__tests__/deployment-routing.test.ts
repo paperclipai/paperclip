@@ -6,6 +6,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createPaperclipHttpServer } from "../http/server.js";
 import { deploymentRedirect } from "../http/deployment-redirect.js";
 
+// This test exercises the plugin upgrade path; Runner has its own suite.
+vi.mock("../realtime/runner-prp-ws.js", () => ({ setupRunnerPrpWebSocketServer: vi.fn() }));
+
 afterEach(() => vi.unstubAllEnvs());
 
 it.each(["", "/paperclip"])("routes HTTP, redirects and WebSocket upgrades with prefix %j", async (prefix) => {
