@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { parse } from 'yaml';
+import { parse, stringify } from 'yaml';
 import { prepareReportLock, refreshReportLock } from './prepare-report-lock.mjs';
 
 const pendingDependabotLock = process.env.PAPERCLIP_CI_PR_AUTHOR === 'dependabot[bot]';
@@ -41,13 +41,35 @@ it.skipIf(pendingDependabotLock).each(['valid', 'unknown-lock', 'changed-patch',
         expect(await prepareReportLock(root)).toBe('already-reviewed');
         const reviewed = parse(await readFile(lock, 'utf8'));
         const ui = JSON.parse(await readFile(path.resolve(here, '../../ui/package.json'), 'utf8'));
+        const registryDependencies: Record<string, unknown> = { ...ui.dependencies };
+        const lockedRegistryDependencies = { ...reviewed.importers.ui.dependencies };
         for (const [name, specifier] of Object.entries(ui.dependencies)) {
           const entry = reviewed.importers.ui.dependencies[name];
-          expect(entry.specifier).toBe(specifier);
-          if (entry.version.startsWith('link:')) continue;
+          if (entry.version.startsWith('link:')) {
+            expect(entry.specifier).toBe(specifier);
+            delete registryDependencies[name];
+            delete lockedRegistryDependencies[name];
+            continue;
+          }
           expect(reviewed.packages, name).toHaveProperty(`${name}@${entry.version.split('(')[0]}`);
           expect(reviewed.snapshots, name).toHaveProperty(`${name}@${entry.version}`);
         }
+        // Validate registry specifiers with pnpm's override handling. Workspace links
+        // were checked above, so this fixture needs only the UI's registry importer.
+        const { packageManager } = JSON.parse(await readFile(path.resolve(here, '../../package.json'), 'utf8'));
+        const { lockfileVersion, settings, overrides, packages, snapshots } = reviewed;
+        await writeFile(path.join(root, 'package.json'), JSON.stringify({
+          packageManager, dependencies: registryDependencies, pnpm: { overrides },
+        }));
+        await writeFile(lock, stringify({
+          lockfileVersion, settings, overrides, importers: { '.': { dependencies: lockedRegistryDependencies } },
+          packages, snapshots,
+        }));
+        execFileSync('pnpm', [
+          'install', '--lockfile-only', '--frozen-lockfile', '--offline', '--ignore-scripts',
+          `--config.auto-install-peers=${settings.autoInstallPeers}`,
+          `--config.exclude-links-from-lockfile=${settings.excludeLinksFromLockfile}`,
+        ], { cwd: root, timeout: 10_000 });
       } else {
         await expect(prepareReportLock(root)).rejects.toThrow();
         expect(await readFile(lock)).toEqual(variant === 'unknown-lock' ? Buffer.from('unknown\n') : input);
