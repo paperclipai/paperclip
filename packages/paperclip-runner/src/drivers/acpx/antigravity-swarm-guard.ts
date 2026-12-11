@@ -303,8 +303,7 @@ export interface AntigravityRefusal {
 }
 
 const MAX_REFUSAL_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60;
-const TRAILING_WARNING_WINDOW_CHARS = 4_000;
-const MAX_WARNING_BLOCK_CHARS = 1_000;
+const MAX_WARNING_LINE_CHARS = 1_000;
 const RESET_IN_DURATION_RE = /\b(?:resets?|retry)\s+in\s+((?:\d+(?:\.\d+)?\s*(?:ms|d|h|m|s)\s*)+)/i;
 const DURATION_PART_RE = /(\d+(?:\.\d+)?)\s*(ms|d|h|m|s)/gi;
 
@@ -327,30 +326,12 @@ function parseAntigravityResetInSeconds(text: string): { seconds: number; displa
   };
 }
 
-/**
- * Extracts a trailing CLI `⚠` warning block at the end of a turn transcript.
- * Anchoring to the trailing warning catches late-turn refusals on long turns
- * (>4,000 chars) without false-positiving on ordinary prose that quotes an
- * error earlier in the response and continues normally.
- */
 function trailingAntigravityWarning(text: string): string | null {
   const trimmed = text.trimEnd();
   if (!trimmed) return null;
-  const startOffset = Math.max(0, trimmed.length - TRAILING_WARNING_WINDOW_CHARS);
-  const tail = trimmed.slice(startOffset);
-  const startsAtLineBoundary = startOffset === 0 || trimmed[startOffset - 1] === "\n";
-  let lastWarningIndex = -1;
-  for (const match of tail.matchAll(/(?:^|\n)[ \t]*⚠/g)) {
-    const precededByNewline = match[0].startsWith("\n");
-    if (match.index === 0 && !precededByNewline && !startsAtLineBoundary) continue;
-    lastWarningIndex = match.index + (precededByNewline ? 1 : 0);
-  }
-  if (lastWarningIndex < 0) return null;
-  const block = tail.slice(lastWarningIndex).trim();
-  if (!block || block.length > MAX_WARNING_BLOCK_CHARS) return null;
-  // Normal prose continuing after a blank line means the warning was quoted mid-turn.
-  if (/\n[ \t]*\n/.test(block)) return null;
-  return block;
+  const lastLine = trimmed.slice(trimmed.lastIndexOf("\n") + 1).trim();
+  if (!lastLine.startsWith("⚠") || lastLine.length > MAX_WARNING_LINE_CHARS) return null;
+  return lastLine;
 }
 
 /**
