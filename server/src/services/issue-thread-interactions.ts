@@ -5572,7 +5572,11 @@ export function issueThreadInteractionService(
             const delivered = deliveredContinuationCommentIds(sourceRunContext);
             if (delivered.known) {
               const newerHumanComments = await tx
-                .select({ id: issueComments.id })
+                .select({
+                  id: issueComments.id,
+                  createdAt: issueComments.createdAt,
+                  authorUserId: issueComments.authorUserId,
+                })
                 .from(issueComments)
                 .where(
                   and(
@@ -5591,11 +5595,24 @@ export function issueThreadInteractionService(
                 (comment) => !delivered.ids.has(comment.id),
               );
               if (undelivered.length > 0) {
+                const ordered = [...undelivered].sort(
+                  (a, b) =>
+                    a.createdAt.getTime() - b.createdAt.getTime() ||
+                    a.id.localeCompare(b.id),
+                );
                 throw conflict(
                   "New user comments arrived after this run's context; continue after queued comments are delivered",
                   {
                     reason: "newer_comment_not_delivered",
                     commentIds: undelivered.map((comment) => comment.id),
+                    comments: ordered.map((comment) => ({
+                      id: comment.id,
+                      createdAt: comment.createdAt.toISOString(),
+                      authorUserId: comment.authorUserId,
+                    })),
+                    retryable: true,
+                    retryHint:
+                      "End this run now; the next wake delivers these comments, then ask the question again if still needed.",
                   },
                 );
               }
