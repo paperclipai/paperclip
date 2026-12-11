@@ -21,7 +21,7 @@ permissions:
 jobs:
   gate:
     name: Select trusted runner
-    runs-on: ${{ vars.AWS_CI_ENABLED == 'true' && vars.AWS_CI_ROUTING_USER_IDS_SOURCE != '' && vars.AWS_CI_TRUSTED_USER_IDS == vars.AWS_CI_ROUTING_USER_IDS_SOURCE && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && ((github.event_name == 'pull_request' && contains(vars.AWS_CI_ROUTING_USER_IDS, format('|{0}|', github.event.pull_request.user.id)) && contains(vars.AWS_CI_ROUTING_USER_IDS, format('|{0}|', github.event.sender.id))) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && contains(vars.AWS_CI_ROUTING_USER_IDS, format('|{0}|', github.actor_id)))) && 'runs-on/fleet=paperclip-ci-routing-x64/env=public-ci' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.AWS_CI_ENABLED == 'true' && vars.AWS_CI_ROUTING_USER_IDS_SOURCE != '' && vars.AWS_CI_TRUSTED_USER_IDS == vars.AWS_CI_ROUTING_USER_IDS_SOURCE && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && ((github.event_name == 'pull_request' && contains(vars.AWS_CI_ROUTING_USER_IDS, format('|{0}|', github.event.pull_request.user.id)) && contains(vars.AWS_CI_ROUTING_USER_IDS, format('|{0}|', github.event.sender.id))) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && contains(vars.AWS_CI_ROUTING_USER_IDS, format('|{0}|', github.actor_id))) || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/master' && github.event.merge_group.head_ref == github.ref && contains(github.ref, 'refs/heads/gh-readonly-queue/master/pr-'))) && 'runs-on/fleet=paperclip-ci-routing-x64/env=public-ci' || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
@@ -50,6 +50,11 @@ jobs:
           EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           EVENT_MERGE_SHA: ${{ github.sha }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_MERGE_GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
+          EVENT_MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          EVENT_MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          EVENT_MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
@@ -80,9 +85,86 @@ jobs:
           }
 
           [[ "$AWS_CI_ENABLED" == 'true' ]] || fail_closed 'AWS_CI_ENABLED is not true'
-          [[ "$EVENT_NAME" == 'pull_request' ]] || fail_closed 'event is not pull_request'
           [[ "$EVENT_REPOSITORY" == 'paperclipai/paperclip' ]] || fail_closed 'unexpected repository'
           [[ "$EVENT_REPOSITORY_ID" == '1170821064' ]] || fail_closed 'unexpected repository ID'
+
+          if [[ "$EVENT_NAME" == 'merge_group' ]]; then
+            [[ "${EVENT_ACTION:-}" == 'checks_requested' ]] || fail_closed 'unsupported merge_group action'
+            [[ "${EVENT_MERGE_GROUP_BASE_REF:-}" == 'refs/heads/master' ]] || fail_closed 'merge_group base is not master'
+            [[ "${EVENT_MERGE_GROUP_HEAD_REF:-}" =~ ^refs/heads/gh-readonly-queue/master/pr-[1-9][0-9]*-[0-9a-f]{40}$ ]] || fail_closed 'unexpected merge_group head_ref'
+            [[ "${EVENT_REF:-}" == "$EVENT_MERGE_GROUP_HEAD_REF" ]] || fail_closed 'workflow ref does not match merge_group head_ref'
+            is_commit_sha "${EVENT_MERGE_GROUP_BASE_SHA:-}" || fail_closed 'event contains a malformed merge_group base SHA'
+            is_commit_sha "${EVENT_MERGE_GROUP_HEAD_SHA:-}" || fail_closed 'event contains a malformed merge_group head SHA'
+            is_commit_sha "${EVENT_MERGE_SHA:-}" || fail_closed 'event contains a malformed workflow SHA'
+            [[ "$EVENT_MERGE_GROUP_HEAD_SHA" == "$EVENT_MERGE_SHA" ]] || fail_closed 'merge_group head SHA does not match workflow SHA'
+
+            queue_ref_json="$(gh api \
+              -H 'Accept: application/vnd.github+json' \
+              -H 'X-GitHub-Api-Version: 2022-11-28' \
+              "/repos/paperclipai/paperclip/git/ref/${EVENT_MERGE_GROUP_HEAD_REF#refs/}" 2>/dev/null)" \
+              || fail_closed 'could not inspect live merge_group ref'
+            jq -e \
+              --arg expected_ref "$EVENT_MERGE_GROUP_HEAD_REF" \
+              --arg expected_sha "$EVENT_MERGE_SHA" '
+                .ref == $expected_ref and
+                .object.sha == $expected_sha
+              ' <<< "$queue_ref_json" >/dev/null 2>&1 \
+              || fail_closed 'live merge_group ref was replaced or does not match triggering SHA'
+
+            master_ref_json="$(gh api \
+              -H 'Accept: application/vnd.github+json' \
+              -H 'X-GitHub-Api-Version: 2022-11-28' \
+              "/repos/paperclipai/paperclip/git/ref/heads/master" 2>/dev/null)" \
+              || fail_closed 'could not inspect live master branch'
+            live_master_sha="$(jq -r '.object.sha // empty' <<< "$master_ref_json")"
+            is_commit_sha "$live_master_sha" || fail_closed 'live master branch has no valid commit SHA'
+
+            candidate_comparison="$(gh api \
+              -H 'Accept: application/vnd.github+json' \
+              -H 'X-GitHub-Api-Version: 2022-11-28' \
+              "/repos/paperclipai/paperclip/compare/$EVENT_MERGE_GROUP_BASE_SHA...$EVENT_MERGE_SHA" 2>/dev/null)" \
+              || fail_closed 'could not compare merge_group base and head'
+            jq -e \
+              --arg base "$EVENT_MERGE_GROUP_BASE_SHA" '
+                .merge_base_commit.sha == $base and
+                .status == "ahead"
+              ' <<< "$candidate_comparison" >/dev/null 2>&1 \
+              || fail_closed 'merge_group head does not descend from merge_group base'
+
+            if [[ "$live_master_sha" != "$EVENT_MERGE_GROUP_BASE_SHA" ]]; then
+              candidate_prefix="$(gh api \
+                -H 'Accept: application/vnd.github+json' \
+                -H 'X-GitHub-Api-Version: 2022-11-28' \
+                "/repos/paperclipai/paperclip/compare/$live_master_sha...$EVENT_MERGE_SHA" 2>/dev/null)" \
+                || fail_closed 'could not compare live master with merge_group head'
+              jq -e --arg master "$live_master_sha" '
+                .merge_base_commit.sha == $master and (.status == "ahead" or .status == "identical")
+              ' <<< "$candidate_prefix" >/dev/null 2>&1 \
+                || fail_closed 'live master moved outside this merge_group candidate'
+            fi
+
+            is_positive_integer "${RUN_ID:-}" || fail_closed 'invalid workflow run ID'
+            is_positive_integer "${RUN_ATTEMPT:-}" || fail_closed 'invalid workflow run attempt'
+            run_json="$(gh api \
+              -H 'Accept: application/vnd.github+json' \
+              -H 'X-GitHub-Api-Version: 2022-11-28' \
+              "/repos/paperclipai/paperclip/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT" 2>/dev/null)" \
+              || fail_closed 'could not refresh workflow run state'
+            jq -e \
+              --argjson repository_id 1170821064 \
+              --argjson run_attempt "$RUN_ATTEMPT" '
+                .repository.id == $repository_id and
+                .run_attempt == $run_attempt and
+                .event == "merge_group"
+              ' <<< "$run_json" >/dev/null 2>&1 \
+              || fail_closed 'current workflow run does not match the expected merge_group event'
+
+            echo "runner=$aws_runner" >> "$GITHUB_OUTPUT"
+            echo '::notice title=AWS CI routing::Using an ephemeral RunsOn Fleet runner for validated master merge_group'
+            exit 0
+          fi
+
+          [[ "$EVENT_NAME" == 'pull_request' ]] || fail_closed 'event is not pull_request'
           [[ "$EVENT_BASE_REPOSITORY_ID" == '1170821064' ]] || fail_closed 'unexpected base repository ID'
           [[ -n "$EVENT_BASE_REF" ]] || fail_closed 'missing base branch'
           [[ "$EVENT_ACTION" =~ ^(opened|reopened|synchronize|labeled)$ ]] || fail_closed 'unsupported pull_request action'
@@ -284,8 +366,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          EVENT_HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
           PROFILE_CI: ${{ steps.profile.outputs.profile_ci }}
           FORCE_FULL_CI: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           CI_INCREMENTAL_MODE: ${{ vars.CI_INCREMENTAL_MODE || 'enabled' }}
@@ -295,7 +377,7 @@ jobs:
           set -euo pipefail
 
           full_ci='true'
-          reason='ordinary pull request'
+          reason="$([[ "${EVENT_NAME:-}" == 'merge_group' ]] && echo 'merge queue group' || echo 'ordinary pull request')"
           # True when the PR's own diff is everything it adds to the stack's
           # base branch: no stack, or the lowest unmerged PR in one. Above
           # that, the diff omits lower PRs' code that this run must still test.
@@ -307,14 +389,15 @@ jobs:
           # decision for this run. Any lookup failure keeps full CI.
           release_notes_only() {
             [[ "${EVENT_NAME:-}" == 'pull_request' ]] || return 1
-            [[ "${EVENT_BASE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || return 1
+            local compare_base="${EVENT_BASE_SHA:-}"
+            [[ "$compare_base" =~ ^[0-9a-f]{40}$ ]] || return 1
             [[ "${EVENT_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || return 1
 
             local comparison
             comparison="$(gh api \
               -H 'Accept: application/vnd.github+json' \
               -H 'X-GitHub-Api-Version: 2022-11-28' \
-              "/repos/paperclipai/paperclip/compare/$EVENT_BASE_SHA...$EVENT_HEAD_SHA" 2>/dev/null)" \
+              "/repos/paperclipai/paperclip/compare/$compare_base...$EVENT_HEAD_SHA" 2>/dev/null)" \
               || return 1
 
             # The compare API lists at most 300 files, so a full page may be
@@ -378,13 +461,18 @@ jobs:
           FORCE_FULL_CI: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           CI_INCREMENTAL_MODE: ${{ vars.CI_INCREMENTAL_MODE || 'enabled' }}
           STACK_JSON: ${{ toJSON(github.event.pull_request.stack) }}
-          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          EVENT_HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
           EVENT_MERGE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           fallback() { echo 'plan=' >> "$GITHUB_OUTPUT"; exit 0; }
           [[ "$FULL_CI" == 'true' ]] || fallback
           [[ "$EVENT_HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$EVENT_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] || fallback
+          if [[ "${EVENT_NAME:-}" == 'merge_group' ]]; then
+            [[ "${EVENT_BASE_SHA:-}" =~ ^[0-9a-f]{40}$ && "$EVENT_HEAD_SHA" == "$EVENT_MERGE_SHA" ]] || fallback
+          fi
           trusted="$(gh api /repos/paperclipai/paperclip/git/ref/heads/master --jq .object.sha)" || fallback
           [[ "$trusted" =~ ^[0-9a-f]{40}$ ]] || fallback
           directory="$(mktemp -d)"
@@ -394,11 +482,31 @@ jobs:
               "/repos/paperclipai/paperclip/contents/$file?ref=$trusted" \
               > "$directory/${file##*/}" || fallback
           done
-          # Read the exact tested merge and both parents. The event's base SHA can
-          # lag behind its actual first parent. A bare tree diff has no API file cap.
+          # Read the exact tested merge and base trees. A bare tree diff has no API file cap,
+          # and fetching both endpoints directly supports multi-PR squash merge groups.
           git init --bare "$directory/repository.git" >/dev/null || fallback
-          git -C "$directory/repository.git" fetch --quiet --no-tags --filter=blob:none --depth=2 \
-            https://github.com/paperclipai/paperclip.git "$EVENT_MERGE_SHA" || fallback
+          if [[ "${EVENT_NAME:-}" == 'merge_group' ]]; then
+            mkdir -p "$directory/trusted/scripts/ci" "$directory/trusted/.github/scripts" || fallback
+            for file in \
+              scripts/ci/merge-queue-health.mjs \
+              scripts/cloud-source-verification.mjs \
+              scripts/github-actions-reader.mjs \
+              scripts/cloud-release-admission.mjs \
+              scripts/cloud-readiness-runner-loss.mjs \
+              .github/scripts/runner-loss-rerun.mjs; do
+              gh api -H 'Accept: application/vnd.github.raw+json' \
+                "/repos/paperclipai/paperclip/contents/$file?ref=$trusted" \
+                > "$directory/trusted/$file" || fallback
+            done
+            verified_base="$(GITHUB_TOKEN="$GH_TOKEN" node "$directory/trusted/scripts/ci/merge-queue-health.mjs" --print-verified-base)" || fallback
+            [[ "$verified_base" =~ ^[0-9a-f]{40}$ ]] || fallback
+            export EVENT_BASE_SHA="$verified_base"
+            git -C "$directory/repository.git" fetch --quiet --no-tags --filter=blob:none --depth=1 \
+              https://github.com/paperclipai/paperclip.git "$EVENT_BASE_SHA" "$EVENT_MERGE_SHA" || fallback
+          else
+            git -C "$directory/repository.git" fetch --quiet --no-tags --filter=blob:none --depth=2 \
+              https://github.com/paperclipai/paperclip.git "$EVENT_MERGE_SHA" || fallback
+          fi
           if [[ "$PROFILE_CI" == 'true' || "$FORCE_FULL_CI" == 'true' ]]; then
             export CI_FORCE_REASON='Full suite requested by label'
           elif [[ "$STACK_JSON" != 'null' && -n "$STACK_JSON" ]]; then

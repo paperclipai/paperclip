@@ -35,6 +35,7 @@ import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compa
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { LOW_TRUST_QUARANTINED_BODY, buildLowTrustSourceTrust, buildPromotedSourceTrust, sanitizeQuarantinedCommentForHigherTrust } from "../services/source-trust.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
 import { documentService } from "../services/documents.js";
 import { assertNoExternalOverlap, withExternalAdmissionGuard } from "../modules/external-agents/index.js";
 import { digestPaperclipSemanticContent, externalOperationDigest, parseNativeExecutionInput, canonicalNativeRuntimeContextDigest, nativeRuntimePromptDigest, NATIVE_RUNTIME_ASSET_SCHEMA, PAPERCLIP_EXECUTION_PROMPT, PAPERCLIP_EXECUTION_PROMPT_REVISION, type ExternalProviderOperation } from "../vendor/paperclip-runner/index.js";
@@ -709,6 +710,36 @@ describe("personal Muse control plane",()=>{
       expect((await db.select().from(issues).where(eq(issues.id,target.id)))[0]).toMatchObject({assigneeAgentId:null,assigneeUserId:f.operatorId,statusVersion:1});
       expect(assertBridgeAuthority).not.toHaveBeenCalled();
     }finally{release();await Promise.allSettled([holder,native]);await f.detach();}
+  });
+  it("lets the native Muse profile save the human request required to report a blocker", async () => {
+    const f = await active(await oauthFixture(true));
+    await ensureHumanRoleDefaultGrants(db, { companyId: f.company.id, principalId: f.operatorId, membershipRole: "owner", grantedByUserId: f.operatorId });
+    try {
+      await f.broker.act(f.subject, { version: 1, command: "accept", assignmentId: f.assignment.id, requestId: randomUUID() });
+      const execution = { binding: { companyId: f.company.id, agentId: f.agent.id, runId: f.runId }, provider: { binding: f.ref } };
+      const authority = new PaperclipRunnerToolAuthority(db, { ...execution.binding, issueId: f.issue.id,
+        museRuntime: true, externalAuthorizingUserId: f.operatorId,
+        assertBridgeAuthority: (database = db) => f.broker.assertRunAuthority(execution, database) });
+      const result = { schema: "paperclip.run_result.v1" as const, reportedWorkDisposition: "blocked" as const,
+        summary: "Choose the release path.", completionClaim: { contractRevision: "test", objectiveSatisfied: false, criteria: [], remainingWork: [] },
+        evidence: [], verification: [], artifacts: [], attentionRequests: [],
+        blocker: { owner: { kind: "user" as const, name: f.operatorId }, scope: "task_wide" as const,
+          reasonCode: "product_decision_required", unblockAction: "Choose upgrade or defer" } };
+      await expect(nativeCompletionFeedback(db, f.runId, result)).rejects.toThrow("request_human_input");
+      const names = authority.definitions().map(tool => tool.name);
+      expect(names).toContain("request_human_input");
+      expect(names).not.toContain("call_api");
+      expect(names).not.toContain("prepare_repository");
+      const call = { tool: "request_human_input", callId: randomUUID(), arguments: { idempotencyKey: "release-path",
+        interactionKind: "questions", title: "Choose release path", prompt: "Upgrade changes the deployment. Defer keeps the current version.",
+        resolverPolicy: "human_only", continuationPolicy: "wake_assignee", payload: { questionSet: { schema: "paperclip.question_set.v1",
+          questions: [{ id: "path", prompt: "Which release path should I use?", answerMode: "single_select", required: true,
+            options: [{ id: "upgrade", label: "Upgrade" }, { id: "defer", label: "Defer" }] }] } } } };
+      const saved = await authority.execute(call) as { interaction: { id: string } };
+      await expect(nativeCompletionFeedback(db, f.runId, { ...result, evidence: [{ ref: `interaction:${saved.interaction.id}` }] }))
+        .resolves.toContain(`Pending request: ${saved.interaction.id}`);
+      await expect(authority.execute({ ...call, callId: randomUUID() })).resolves.toMatchObject({ interaction: { id: saved.interaction.id } });
+    } finally { await f.detach(); }
   });
   it("serializes native and idle child creation without a privacy-tree deadlock",async()=>{
     const f=await active(await oauthFixture(true));

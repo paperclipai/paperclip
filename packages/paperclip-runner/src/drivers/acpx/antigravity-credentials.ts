@@ -1,10 +1,22 @@
 import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { sanitizeAntigravityCredential } from "./antigravity-auth.js";
+import {
+  ANTIGRAVITY_CLI_TOKEN_DIR, ANTIGRAVITY_CLI_TOKEN_FILE,
+  antigravityCliStoredTokenFromCanonical, canonicalAntigravityCredentialFromCliToken, sanitizeAntigravityCredential,
+} from "./antigravity-auth.js";
 import { stageManagedCodexCredential, type AcpxProviderLifetimeLease } from "./codex-credentials.js";
 
 export const ANTIGRAVITY_AUTH_ENV = "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET";
+
+async function ensurePrivateSubdir(path: string): Promise<void> {
+  await mkdir(path, { recursive: true, mode: 0o700 });
+  const metadata = await lstat(path);
+  if (!metadata.isDirectory() || metadata.isSymbolicLink() || (metadata.mode & 0o077) !== 0
+    || metadata.uid !== process.getuid?.() || await realpath(path) !== path) {
+    throw new Error("Antigravity credential home is unsafe");
+  }
+}
 
 /** The controller's selected credential crosses stdio admission once, then lives
  * only in a private, fenced native home. It never enters provider environment.
@@ -20,24 +32,28 @@ export async function stageManagedAntigravityCredential(input: {
   const key = source.GEMINI_API_KEY?.trim();
   if (Boolean(inline) === Boolean(key)) throw new Error("Antigravity requires exactly one selected runtime credential");
   const canonical = inline ? sanitizeAntigravityCredential(inline) : undefined;
-  const directory = join(input.agentHomeDirectory, "antigravity-acp");
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  const metadata = await lstat(directory);
-  if (!metadata.isDirectory() || metadata.isSymbolicLink() || (metadata.mode & 0o077) !== 0
-    || metadata.uid !== process.getuid?.() || await realpath(directory) !== directory) {
-    throw new Error("Antigravity credential home is unsafe");
-  }
-  // Reuse the established crash scrub, cleanup intent, and inherited quorum.
-  // The extra native token filename is scrubbed while that quorum is held.
-  const lease = await stageManagedCodexCredential({ agentHomeDirectory: directory,
-    environment: canonical ? { PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET: canonical } : { OPENAI_API_KEY: key } });
-  const token = join(directory, "acp_token.json");
-  const refresh = join(directory, "auth-refresh.json");
+  const acpDirectory = join(input.agentHomeDirectory, "antigravity-acp");
+  const cliDirectory = join(input.agentHomeDirectory, ANTIGRAVITY_CLI_TOKEN_DIR);
+  const cliToken = join(cliDirectory, ANTIGRAVITY_CLI_TOKEN_FILE);
+  const legacyToken = join(acpDirectory, "acp_token.json");
+  const cliLog = join(input.agentHomeDirectory, "cli.log");
+  const refresh = join(acpDirectory, "auth-refresh.json");
+  await ensurePrivateSubdir(acpDirectory);
+  await ensurePrivateSubdir(cliDirectory);
+  // Reuse the established crash scrub, durable cleanup intent, crash quarantine,
+  // and inherited quorum, extending them to cover the CLI token and log paths.
+  const lease = await stageManagedCodexCredential({
+    agentHomeDirectory: acpDirectory,
+    environment: canonical ? { PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET: canonical } : { OPENAI_API_KEY: key },
+    additionalCleanupPaths: [cliToken, legacyToken, cliLog],
+  });
   try {
-    for (const filename of [token, refresh, `${refresh}.tmp`]) await rm(filename, { force: true });
-    if (canonical) await writeFile(token, canonical, { flag: "wx", mode: 0o600 });
+    for (const filename of [cliToken, legacyToken, cliLog, refresh, `${refresh}.tmp`]) await rm(filename, { force: true });
+    if (canonical) {
+      await writeFile(cliToken, antigravityCliStoredTokenFromCanonical(canonical), { flag: "wx", mode: 0o600 });
+    }
   } catch (error) {
-    await rm(token, { force: true });
+    await rm(cliToken, { force: true });
     await lease.close();
     throw error;
   }
@@ -52,7 +68,7 @@ export async function stageManagedAntigravityCredential(input: {
       if (closed) return Promise.resolve();
       return closing ??= (async () => {
         if (canonical && !tokenProcessed) {
-          const handle = await open(token, constants.O_RDONLY | constants.O_NOFOLLOW);
+          const handle = await open(cliToken, constants.O_RDONLY | constants.O_NOFOLLOW);
           try {
             const stat = await handle.stat();
             if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid?.()
@@ -66,7 +82,8 @@ export async function stageManagedAntigravityCredential(input: {
                 size += read.bytesRead;
               }
               if (size > 65_536) throw new Error("Antigravity refreshed credential exceeds its bound");
-              const refreshed = sanitizeAntigravityCredential(buffer.subarray(0, size).toString("utf8"));
+              const raw = buffer.subarray(0, size).toString("utf8");
+              const refreshed = canonicalAntigravityCredentialFromCliToken(raw, canonical).credential;
               // Failed/cancelled startup can still consume a refresh token.
               // Admission controls retaining an unchanged copy, never rotation.
               if (refreshed !== canonical || (input.retainRefresh?.() ?? true)) {
@@ -74,7 +91,7 @@ export async function stageManagedAntigravityCredential(input: {
                 const handoff = await open(`${refresh}.tmp`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
                 try { await handoff.writeFile(refreshed); await handoff.sync(); } finally { await handoff.close(); }
                 await rename(`${refresh}.tmp`, refresh);
-                const parent = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+                const parent = await open(acpDirectory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
                 try { await parent.sync(); } finally { await parent.close(); }
               }
             } finally { buffer.fill(0); await rm(`${refresh}.tmp`, { force: true }); }
@@ -83,8 +100,10 @@ export async function stageManagedAntigravityCredential(input: {
           // reopening the token removed only after this durable handoff.
           tokenProcessed = true;
         }
-        await rm(token, { force: true });
-        await rm(join(directory, "logs"), { recursive: true, force: true });
+        await rm(cliToken, { force: true });
+        await rm(legacyToken, { force: true });
+        await rm(cliLog, { force: true });
+        await rm(join(acpDirectory, "logs"), { recursive: true, force: true });
         await lease.close();
         closed = true;
       })().finally(() => { closing = undefined; });

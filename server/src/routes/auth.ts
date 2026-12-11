@@ -1,3 +1,4 @@
+import { userDisplayName } from "../services/user-display-name.js";
 import { Router } from "express";
 import { eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -14,8 +15,11 @@ import { resolveBrowserTracingConfig, warnOnce } from "../browser-tracing-config
 import { logger } from "../middleware/logger.js";
 import { loadBoardBootstrap } from "../services/board-bootstrap.js";
 import { resolveBrowserAnalyticsConfig } from "../services/cloud-posthog-browser.js";
-import { setResolvedCloudTrialInferenceEnabled } from "../services/cloud-posthog-cohort.js";
-import { instanceSettingsService } from "../services/instance-settings.js";
+import {
+  setResolvedCloudTrialInferenceEnabled,
+  setResolvedOnboardingVariant,
+} from "../services/cloud-posthog-cohort.js";
+import { getDefaultCloudTrialInferenceController } from "../services/cloud-trial-inference.js";
 
 async function loadCurrentUserProfile(db: Db, userId: string) {
   const user = await db
@@ -36,7 +40,7 @@ async function loadCurrentUserProfile(db: Db, userId: string) {
   return currentUserProfileSchema.parse({
     id: user.id,
     email: user.email ?? null,
-    name: user.name ?? null,
+    name: userDisplayName(user.id, user.name ?? null),
     image: user.image ?? null,
   });
 }
@@ -48,7 +52,7 @@ export function authRoutes(db: Db) {
 
   router.get("/get-session", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
 
     const bootstrap = (req.actor.source === "session" || req.actor.source === "cloud_tenant")
@@ -58,17 +62,21 @@ export function authRoutes(db: Db) {
         return undefined;
       })
       : Promise.resolve(undefined);
-    const [user, boardBootstrap, experimental] = await Promise.all([
+    const [user, boardBootstrap, onboardingConfig] = await Promise.all([
       loadCurrentUserProfile(db, req.actor.userId),
       bootstrap,
-      instanceSettingsService(db)
-        .getExperimental()
+      getDefaultCloudTrialInferenceController()
+        .resolveOnboardingConfig(db)
         .catch(() => null),
     ]);
     const cloudTrialInferenceEnabled =
-      experimental !== null ? experimental.enableCloudTrialInference === true : undefined;
+      onboardingConfig !== null ? onboardingConfig.trialInferenceEnabled : undefined;
+    const onboardingVariant = onboardingConfig?.onboardingVariant;
     if (typeof cloudTrialInferenceEnabled === "boolean") {
       setResolvedCloudTrialInferenceEnabled(cloudTrialInferenceEnabled);
+    }
+    if (onboardingVariant) {
+      setResolvedOnboardingVariant(onboardingVariant);
     }
     res.setHeader("Cache-Control", "private, no-store");
     const session = authSessionSchema.parse({
@@ -91,14 +99,16 @@ export function authRoutes(db: Db) {
       // null everywhere else. See `server/src/services/cloud-posthog-browser.ts`.
       browserAnalytics: resolveBrowserAnalyticsConfig(process.env, req.headers, {
         ...(typeof cloudTrialInferenceEnabled === "boolean" ? { cloudTrialInferenceEnabled } : {}),
+        ...(onboardingVariant ? { onboardingVariant } : {}),
       }),
+      ...(onboardingVariant ? { onboardingVariant } : {}),
     });
     res.json({ ...session, ...(boardBootstrap ? { boardBootstrap } : {}) });
   });
 
   router.get("/profile", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
 
     res.json(await loadCurrentUserProfile(db, req.actor.userId));
@@ -106,7 +116,7 @@ export function authRoutes(db: Db) {
 
   router.patch("/profile", validate(updateCurrentUserProfileSchema), async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
 
     const patch = updateCurrentUserProfileSchema.parse(req.body);

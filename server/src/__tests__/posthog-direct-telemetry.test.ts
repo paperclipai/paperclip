@@ -5,7 +5,7 @@ import path from "node:path";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { trackAgentTaskRun, trackCompanyImported, trackRoutineCreated, trackRoutineRun, trackPlanApproved, trackTaskBlocked, trackTaskCompleted, trackTaskCreated } from "@paperclipai/shared/telemetry";
+import { trackAgentTaskRun, trackArtifactCreated, trackCompanyImported, trackInteractionCreated, trackRoutineCreated, trackRoutineRun, trackPlanApproved, trackPlanCreated, trackTaskBlocked, trackTaskCompleted, trackTaskCreated, type TelemetryClient } from "@paperclipai/shared/telemetry";
 
 const hoisted = vi.hoisted(() => ({ instanceRoot: "", posthogNodeLoads: 0 }));
 
@@ -238,6 +238,7 @@ describe("server telemetry sender selection", () => {
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(posthog.captured.map((message) => message.event).sort()).toEqual([
+      "$groupidentify",
       "agent.task_run",
       "cloud.workspace_started",
       "company.imported",
@@ -259,6 +260,7 @@ describe("server telemetry sender selection", () => {
       agent_id: "agent-1",
       task_id: "task-raw-id",
       stack_id: "stack-123",
+      stack_url: "https://acme.paperclip.app",
       environment: "staging",
       deployment_source: "cloud",
       $groups: { workspace: "stack-123" },
@@ -277,6 +279,7 @@ describe("server telemetry sender selection", () => {
       deployment_source: "cloud",
       version: serverVersion,
       stack_id: "stack-123",
+      stack_url: "https://acme.paperclip.app",
       install_hash: installHash,
       attributed_via: "none",
       environment: "staging",
@@ -284,21 +287,33 @@ describe("server telemetry sender selection", () => {
       $process_person_profile: false,
     });
     for (const message of posthog.captured) {
-      expect(message.properties?.environment, message.event).toBe("staging");
-      if (message.event !== "$groupidentify") expect(message.properties?.attributed_via, message.event).toBe("none");
+      if (message.event !== "$groupidentify") {
+        expect(message.properties?.environment, message.event).toBe("staging");
+        expect(message.properties?.attributed_via, message.event).toBe("none");
+      }
       if (message.event !== "cloud.workspace_started") expect(message.properties).not.toHaveProperty("install_hash");
     }
-    expect(posthog.groups).toEqual([
+    const groupIdentifies = posthog.captured.filter((message) => message.event === "$groupidentify");
+    expect(groupIdentifies).toEqual([
       {
-        groupType: "workspace",
-        groupKey: "stack-123",
+        distinctId: "$groups_workspace_stack-123",
+        event: "$groupidentify",
         disableGeoip: true,
+        sendFeatureFlags: false,
         properties: {
-          stack_slug: "acme",
-          primary_host: "acme.paperclip.app",
-          environment: "staging",
-          cloud_trial_inference_enabled: false,
-          cloud_trial_inference_cohort: "control",
+          $group_type: "workspace",
+          $group_key: "stack-123",
+          $group_set: {
+            stack_slug: "acme",
+            primary_host: "acme.paperclip.app",
+            stack_url: "https://acme.paperclip.app",
+            environment: "staging",
+            cloud_trial_inference_enabled: false,
+            cloud_trial_inference_cohort: "control",
+            onboarding_variant: "baseline",
+            "$feature/onboarding-flow": "baseline",
+          },
+          $process_person_profile: false,
         },
       },
     ]);
@@ -496,6 +511,113 @@ describe("server telemetry sender selection", () => {
       .toMatchObject({ failure_cause: "provider_limit", normalized_properties: [] });
   });
 
+  const TASK_ID = "00000000-0000-4000-8000-0000000000a1";
+  const TASK_SCOPED_EVENTS = ["task.completed", "task.blocked", "plan.created", "artifact.created", "interaction.created"];
+
+  function emitTaskScopedEvents(client: TelemetryClient) {
+    trackTaskCompleted(client, { completedByKind: "agent", isSubtask: false });
+    trackTaskBlocked(client, { blockedReason: "waiting_for_person", blockedByKind: "agent" });
+    trackPlanCreated(client, { createdByKind: "agent", atTaskCreation: false });
+    trackArtifactCreated(client, { artifactType: "pull_request", provider: "github", creationFlow: "direct" });
+    trackInteractionCreated(client, { interactionKind: "ask_user_questions", usedDeprecatedResolverPolicyAlias: false });
+  }
+
+  it("self-hosted: task-scoped events in a task scope send the same collector payload as without one", async () => {
+    const client = initTelemetry({ enabled: true }, { env: {} })!;
+    const person = resolveTelemetryPerson({ taskCreatedByUserId: "user-creator" });
+    withTelemetryActor({ companyId: "company-bg", person }, () => emitTaskScopedEvents(client));
+    withTelemetryActor({ companyId: "company-bg", person, taskId: TASK_ID }, () => emitTaskScopedEvents(client));
+    const hashed = client.hashPrivateRef(TASK_ID);
+    await shutdownTelemetry();
+
+    const body = String((fetchMock.mock.calls[0]![1] as RequestInit).body);
+    const events = (JSON.parse(body).events as Array<{ name: string; dimensions: Record<string, unknown> }>)
+      .filter((event) => event.name !== "server.started");
+    expect(events.map((event) => event.name)).toEqual([...TASK_SCOPED_EVENTS, ...TASK_SCOPED_EVENTS]);
+    const withoutTask = events.slice(0, TASK_SCOPED_EVENTS.length).map((event) => event.dimensions);
+    const withTask = events.slice(TASK_SCOPED_EVENTS.length).map((event) => event.dimensions);
+    expect(withTask).toEqual(withoutTask);
+    for (const dimensions of withTask) expect(dimensions).not.toHaveProperty("task_id");
+    expect(body).not.toContain("task_id");
+    expect(body).not.toContain(TASK_ID);
+    expect(body).not.toContain(hashed);
+    expect(body).not.toContain("user-creator");
+  });
+
+  it("Cloud: task-scoped events carry the raw task id from the scope and land on the task's person", async () => {
+    const posthog = fakePostHog();
+    const client = initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory })!;
+    const person = resolveTelemetryPerson({ taskCreatedByUserId: "user-creator" });
+    withTelemetryActor({ companyId: "company-bg", person, taskId: TASK_ID }, () => emitTaskScopedEvents(client));
+    await shutdownTelemetry();
+
+    for (const event of TASK_SCOPED_EVENTS) {
+      const message = posthog.captured.find((captured) => captured.event === event)!;
+      expect(message.distinctId, event).toBe("user-creator");
+      expect(message.properties, event).toMatchObject({ task_id: TASK_ID, stack_id: "stack-123",
+        company_id: "company-bg", user_id: "user-creator", attributed_via: "task_creator" });
+      expect(message.properties, event).not.toHaveProperty("$process_person_profile");
+    }
+  });
+
+  it("Cloud: failed agent.task_run carries stack_url, raw task_id, and run_id while self-hosted omits them", async () => {
+    const RUN_ID = "5e51a0de-e718-4d57-9ad8-cb01887b075c";
+    const posthog = fakePostHog();
+    const cloudClient = initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory })!;
+    const person = resolveTelemetryPerson({ taskCreatedByUserId: "user-creator" });
+    withTelemetryActor({ companyId: "company-bg", person, runId: RUN_ID }, () => {
+      trackAgentTaskRun(cloudClient, {
+        agentId: "agent-1",
+        state: "failed",
+        taskId: TASK_ID,
+        failureCause: "platform_error",
+      });
+    });
+    await shutdownTelemetry();
+
+    const failedRun = posthog.captured.find((captured) => captured.event === "agent.task_run")!;
+    expect(failedRun.properties).toMatchObject({
+      state: "failed",
+      failure_cause: "platform_error",
+      stack_id: "stack-123",
+      stack_url: "https://acme.paperclip.app",
+      task_id: TASK_ID,
+      run_id: RUN_ID,
+      company_id: "company-bg",
+      user_id: "user-creator",
+    });
+
+    resetTelemetryForTests();
+    const ossClient = initTelemetry({ enabled: true }, { env: {} })!;
+    withTelemetryActor({ companyId: "company-bg", person, runId: RUN_ID }, () => {
+      trackAgentTaskRun(ossClient, {
+        agentId: "agent-1",
+        state: "failed",
+        taskId: TASK_ID,
+        failureCause: "platform_error",
+      });
+    });
+    await shutdownTelemetry();
+
+    const ossBody = String((fetchMock.mock.calls[0]![1] as RequestInit).body);
+    expect(ossBody).not.toContain(RUN_ID);
+    expect(ossBody).not.toContain("run_id");
+    expect(ossBody).not.toContain("stack_url");
+    expect(ossBody).not.toContain(TASK_ID);
+  });
+
+  it("Cloud: events outside a task scope carry no task_id", async () => {
+    const posthog = fakePostHog();
+    const client = initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory })!;
+    withTelemetryActor({ companyId: "company-bg" }, () => emitTaskScopedEvents(client));
+    await shutdownTelemetry();
+
+    for (const event of TASK_SCOPED_EVENTS) {
+      const message = posthog.captured.find((captured) => captured.event === event)!;
+      expect(message.properties, event).not.toHaveProperty("task_id");
+    }
+  });
+
   it("Cloud: a live request's company wins over a background company scope", async () => {
     const posthog = fakePostHog();
     initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });
@@ -632,28 +754,48 @@ describe("server telemetry sender selection", () => {
     );
     await shutdownTelemetry();
 
-    expect(posthog.groups[0]?.properties).toMatchObject({
-      cloud_trial_inference_enabled: true,
-      cloud_trial_inference_cohort: "treatment",
+    const groupIdentifies = posthog.captured.filter((message) => message.event === "$groupidentify");
+    // Once onboarding variant resolves (via Cloud config or exposure), $group_set_once is stamped.
+    const resolvedGroupIdentify = groupIdentifies.find((message) => message.properties?.$group_set_once);
+    expect(resolvedGroupIdentify?.properties).toMatchObject({
+      $group_type: "workspace",
+      $group_key: "stack-123",
+      $group_set: {
+        cloud_trial_inference_enabled: true,
+        cloud_trial_inference_cohort: "treatment",
+        onboarding_variant: "free_inference_1",
+        "$feature/onboarding-flow": "free_inference_1",
+      },
+      $group_set_once: {
+        initial_onboarding_variant: "free_inference_1",
+        onboarding_variant: "free_inference_1",
+      },
     });
 
     const routine = posthog.captured.find((message) => message.event === "routine.created")!;
     expect(routine.properties).toMatchObject({
       cloud_trial_inference_enabled: true,
       "$feature/cloud-trial-inference": "treatment",
+      onboarding_variant: "free_inference_1",
+      "$feature/onboarding-flow": "free_inference_1",
     });
 
     const exposures = posthog.captured.filter((message) => message.event === "$feature_flag_called");
     expect(exposures).toHaveLength(1);
     expect(exposures[0]!.distinctId).toBe("user-42");
     expect(exposures[0]!.properties).toMatchObject({
-      $feature_flag: "cloud-trial-inference",
-      $feature_flag_response: "treatment",
+      $feature_flag: "onboarding-flow",
+      $feature_flag_response: "free_inference_1",
       surface: "onboarding_wizard",
       company_id: "co-1",
       cloud_trial_inference_enabled: true,
       "$feature/cloud-trial-inference": "treatment",
-      $set_once: { cloud_trial_inference_cohort: "treatment" },
+      onboarding_variant: "free_inference_1",
+      "$feature/onboarding-flow": "free_inference_1",
+      $set_once: {
+        initial_onboarding_variant: "free_inference_1",
+        cloud_trial_inference_cohort: "treatment",
+      },
     });
 
     const migrated = posthog.captured.find((message) => message.event === "cloud_trial.migrated")!;
@@ -664,7 +806,38 @@ describe("server telemetry sender selection", () => {
       migrated_agent_count: 1,
       cloud_trial_inference_enabled: true,
       "$feature/cloud-trial-inference": "treatment",
+      onboarding_variant: "free_inference_1",
+      "$feature/onboarding-flow": "free_inference_1",
+      $set_once: {
+        initial_onboarding_variant: "free_inference_1",
+        cloud_trial_inference_cohort: "treatment",
+      },
     });
+  });
+
+  it("Cloud: trackCloudPostHogEvent forwards explicit occurredAt timestamps through the transport", async () => {
+    const posthog = fakePostHog();
+    initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });
+    const openedAt = "2026-12-08T12:00:00.001Z";
+    const viewedAt = "2026-12-08T12:00:00.002Z";
+    trackCloudPostHogEvent(
+      "onboarding_opened",
+      { step: "create_agent" },
+      { userId: "user-42", companyId: "co-1" },
+      { occurredAt: openedAt },
+    );
+    trackCloudPostHogEvent(
+      "onboarding_step_viewed",
+      { step: "create_agent" },
+      { userId: "user-42", companyId: "co-1" },
+      { occurredAt: viewedAt },
+    );
+    await shutdownTelemetry();
+
+    const opened = posthog.captured.find((message) => message.event === "onboarding_opened")!;
+    const viewed = posthog.captured.find((message) => message.event === "onboarding_step_viewed")!;
+    expect(opened.timestamp).toEqual(new Date(openedAt));
+    expect(viewed.timestamp).toEqual(new Date(viewedAt));
   });
 
   it("self-hosted: cloud trial PostHog helpers are no-ops and never load posthog-node", async () => {

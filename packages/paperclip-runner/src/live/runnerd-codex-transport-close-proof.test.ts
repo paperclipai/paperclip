@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { NativeSessionCloseUnrecoverableError } from "../contracts/native-session-backend.js";
-import type { DurablePrpControlPlane } from "../control-plane/durable-prp-control-plane.js";
+import { DurablePrpControlPlane } from "../control-plane/durable-prp-control-plane.js";
 import { codexSemanticToolSpecs } from "../drivers/codex/codex-app-server-driver.js";
 import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport.js";
 import { defaultCapabilityRunnerdBinary, fakeCodex, fakeCodexArgs } from "../../test/support/runnerd-transport.js";
@@ -209,3 +209,143 @@ it("suspends five adopted idle Runners whose liveness probes stall together, ins
     expect(result.settlement).toBeNull();
   }
 }, 120_000);
+
+it.each([
+  {
+    title: "suspends a connected runner when a pre-startup transport failure aborts recovery",
+    rejectSuspendQueue: false,
+    expectSuspended: true,
+  },
+  {
+    title: "does not mask a pre-startup transport failure when retirement commands cannot be queued",
+    rejectSuspendQueue: true,
+    expectSuspended: false,
+  },
+] as const)("$title", async ({ rejectSuspendQueue, expectSuspended }) => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), `runnerd-prestartup-fail-${rejectSuspendQueue ? "full" : "suspend"}-`));
+  const identity = identityFor(`prestartup-fail-${rejectSuspendQueue ? "full" : "suspend"}`);
+  const first = createCapabilityRunnerdCodexTransport({
+    runnerBinary: defaultCapabilityRunnerdBinary(),
+    codexCommand: fakeCodex,
+    codexArgs: fakeCodexArgs(stateDirectory),
+    stateDirectory,
+    closeGraceMs: 6_000,
+    lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
+    prpIdentity: identity,
+  });
+  first.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+  let second: ReturnType<typeof createCapabilityRunnerdCodexTransport> | null = null;
+  let queueSpy: ReturnType<typeof vi.spyOn> | null = null;
+  try {
+    const opened = (await first.transport.request("thread/start", { cwd: tmpdir(), dynamicTools: [] })).thread as {
+      id: string;
+      sessionId: string;
+    };
+    await expect(first.transport.close("attempt 1 finished")).resolves.toBeUndefined();
+
+    const controlPlaneStatePath = join(stateDirectory, "control-plane", "control-plane-state.json");
+    const cpState = JSON.parse(await readFile(controlPlaneStatePath, "utf8")) as {
+      committedEvents: Array<Record<string, unknown>>;
+      ackedSourceSeq: number;
+    };
+    const nextSeq = cpState.ackedSourceSeq;
+    cpState.committedEvents.push({
+      sourceEventId: `${identity.runnerInstanceId}:${identity.runId}:${nextSeq}:semantic`,
+      sourceSeq: nextSeq,
+      eventType: "semantic_tool.input",
+      priority: 1,
+      deliveryCount: 1,
+      logicalEffectCount: 1,
+      envelope: {
+        schema: "paperclip.prp.event.v1",
+        payload: {
+          schema: "paperclip.prp.event.v1",
+          schemaVersion: 1,
+          sourceInstanceId: identity.runnerInstanceId,
+          sourceEventId: `${identity.runnerInstanceId}:${identity.runId}:${nextSeq}:semantic`,
+          sourceSeq: nextSeq,
+          sourceKind: "runner",
+          runId: identity.runId,
+          normalizedSessionId: identity.normalizedSessionId,
+          turnId: identity.turnId,
+          itemId: identity.itemId,
+          eventType: "semantic_tool.input",
+          priority: 1,
+          emittedAt: new Date().toISOString(),
+          payload: {
+            semantic_tool: {
+              callId: "exec-unsettled-1",
+              operationId: "call_api",
+              input: { path: "/api/test" },
+              correlation: {
+                runId: identity.runId,
+                normalizedSessionId: identity.normalizedSessionId,
+                turnId: identity.turnId,
+                itemId: identity.itemId,
+              },
+            },
+          },
+        },
+      },
+    });
+    await writeFile(controlPlaneStatePath, `${JSON.stringify(cpState, null, 2)}\n`, { mode: 0o600 });
+
+    const runnerStatePath = join(stateDirectory, "runner", "runner-state.json");
+    if (rejectSuspendQueue) {
+      const originalQueueCommand = DurablePrpControlPlane.prototype.queueCommand;
+      queueSpy = vi.spyOn(DurablePrpControlPlane.prototype, "queueCommand").mockImplementation(function (this: DurablePrpControlPlane, ...args) {
+        if (args[0] === "runner.suspend") {
+          throw new Error("Durable PRP command journal bound exceeded: command_journal_full.");
+        }
+        return originalQueueCommand.apply(this, args);
+      });
+    }
+
+    const diagnostics: string[] = [];
+    second = createCapabilityRunnerdCodexTransport({
+      runnerBinary: defaultCapabilityRunnerdBinary(),
+      codexCommand: fakeCodex,
+      codexArgs: fakeCodexArgs(stateDirectory),
+      stateDirectory,
+      closeGraceMs: 6_000,
+      lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
+      prpIdentity: identity,
+      resumeDynamicTools: [],
+      resumeProviderSession: { driverSessionId: opened.id, providerSessionId: opened.sessionId },
+      recoverSemanticToolInput: async () => {
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          const state = JSON.parse(await readFile(runnerStatePath, "utf8")) as { lifecycle?: string };
+          if (state.lifecycle === "ready") break;
+          await pause(20);
+        }
+        throw new Error("Durable PRP command journal bound exceeded: command_journal_full.");
+      },
+      onDiagnostic: message => diagnostics.push(message),
+    });
+    second.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+
+    await expect(
+      second.transport.request("thread/read", {}),
+    ).rejects.toThrow(/command_journal_full/);
+    await expect(second.transport.close("recovery failed")).resolves.toBeUndefined();
+    expect(second.evidence().runnerExited).toBe(true);
+    expect(settlementOf(diagnostics)).toBeNull();
+
+    const runnerState = JSON.parse(await readFile(runnerStatePath, "utf8")) as {
+      lifecycle: string;
+      outbox: unknown[];
+    };
+    if (expectSuspended) {
+      expect(runnerState.lifecycle).toBe("suspended");
+      expect(runnerState.outbox).toEqual([]);
+    } else {
+      expect(runnerState.lifecycle).toBe("ready");
+    }
+  } finally {
+    queueSpy?.mockRestore();
+    await second?.transport.close().catch(() => undefined);
+    await first.transport.close().catch(() => undefined);
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+}, 30_000);

@@ -2,6 +2,121 @@
 
 How pull-request CI is routed and trusted, who owns the lockfiles, and how the typecheck and retry lanes work.
 
+## Application runtime and final merge verification
+
+`.nvmrc` pins the exact application Node patch. PR tests, release verification,
+image workflows, and the application Docker base use that version. The Docker
+base also pins the official multi-platform image digest. `pnpm check:node-version`
+rejects a floating CI version, a Docker mismatch, and changes to the separate
+Runner artifact toolchain. Metadata-only workflows can still use Node 24.
+The policy runs before dependency installation. Keep runtime setup in explicit
+block jobs and steps; aliases and flow-style setup steps fail the bootstrap check.
+The compiled Runner producer and its packaged interpreter retain their own
+reviewed pins; they are not the application runtime.
+
+Update the application runtime through a PR that changes `.nvmrc` and the Docker
+base tag and digest together. `ci-release-qualification.yml` tests changes to
+this contract before they enter master. It runs the candidate runtime, routing,
+task-planning, and merge-queue contract suites on GitHub-hosted runners with
+read-only tokens before merge.
+
+`merge-queue-checks.yml` delegates its `ci` job to
+`paperclipai/paperclip/.github/workflows/pr-trusted.yml@master`, reporting the
+required `ci / verify` and `ci / e2e` checks while preventing queued changes
+from weakening the gate that judges them. Because `pr-trusted.yml@refs/heads/master`
+and `ci-routing.yml@refs/heads/master` are authorized in the `paperclip-public-pr`
+and `paperclip-ci-routing` AWS runner groups, validated `master` merge-group runs
+execute on the 8-vCPU RunsOn fleet instead of saturating the shared GitHub-hosted
+runner pool. `ci-routing.yml` validates the canonical repository, `checks_requested`
+action, live `refs/heads/gh-readonly-queue/master/pr-*` ref and SHA, ancestry
+from `master` (including speculative predecessors), and live workflow-run identity
+before granting AWS placement, falling back to `ubuntu-latest` if any check fails.
+
+For `merge_group` runs, `ci-routing.yml` walks first-parent `master` history
+through `scripts/ci/merge-queue-health.mjs` to locate the latest commit with a
+passing `Cloud source verified v1` receipt (without blocking 15 minutes on an
+in-progress or deferred `Cloud readiness` run), fetches that verified `master`
+anchor and `head_sha` into a bare repository, and computes the complete
+cumulative multi-PR tree diff (`queueDiff`) covering every unverified commit on
+`master` plus the queued batch with no 300-file API cap. If no recent `master`
+ancestor has a completed receipt yet, `ci-routing.yml` falls back to an empty
+task plan so 100% of suites run; if any `master` commit after the latest
+verified ancestor failed `Cloud readiness`, `policy` in `pr-trusted.yml`
+executes protected `origin/master` admission code (`--verify-master-anchor`)
+and fails closed immediately so queue runs never skip a failing suite on
+`master`. It selects affected build, test, and E2E suites with `ci-plan.mjs`,
+restores `master`'s incremental TypeScript, materialized dependency, prebuilt UI,
+and Runner release-crate caches read-only, and checks cross-PR migration
+ordering against `origin/master` in `policy`. `scripts/ci/merge-queue-health.mjs`
+likewise accepts speculative candidates stacked on unmerged predecessors
+(`master -> base_sha -> head_sha`) as well as candidates whose predecessors
+already merged, while rejecting any diverged `master`. `pr-trusted.yml` isolates
+`merge_group` concurrency per queue ref so parallel speculative groups do not
+cancel each other. `Merge queue checks` shares `PR`'s single default Vitest
+contention retry (surfaced by `scripts/ci/retry-reporter.mjs`), while post-merge
+`Cloud readiness` and `Release Verify` keep zero retries and full exact-source
+coverage on `master` before npm canary or Docker image publication. When
+`CORE_RELEASE_AWS_ENABLED=true`, `docker-merge-group.yml` skips hosted prebuilds
+because `docker.yml` builds directly on the dedicated 32-vCPU AWS image builders
+without waiting for queue artifacts.
+
+`merge-queue-maintenance.yml` runs protected master code after queue workflow
+events, master pushes, ref deletion, and every five minutes. It cancels only
+canonical queue runs whose refs are absent or point to another SHA. It rechecks
+the run attempt and ref before cancelling, preserves live speculative refs,
+and leaves newly created refs two minutes to become visible. A global queue
+concurrency group must not replace this cleanup: it would cancel valid parallel
+candidates. Maintenance also admits deferred source verification of current
+master while live queue refs exist. Failed source checks are never automatically
+rerun by this admission path.
+
+The separate `Core source verification` check reports actual source evidence.
+A successful `Cloud source verified v1` receipt on the latest canonical attempt
+reports success. Admission-only completion reports **neutral / deferred**;
+unfinished verification stays pending, and failed verification reports failure.
+API errors fail the monitor job rather than publishing a healthy status. This
+check is observational and does not replace release consumers' receipt checks.
+
+### Enable and tune the merge queue
+
+Workflow support alone does not require a merge queue. A repository administrator
+configures the merge-queue rule on the default branch after these workflows are
+on master.
+
+1. Save the existing default-branch ruleset JSON outside the checkout. Keep its
+   required checks (`ci / verify`, `ci / e2e`), PR review rules, and empty
+   routine bypass list. Configure the `merge_queue` rule with `HEADGREEN`,
+   `SQUASH`, minimum merge group size `1`, zero minimum-group wait, maximum
+   merge group size `8` (`max_entries_to_merge: 8` so bursts of ready PRs merge
+   in one combined batch), build concurrency `4` (`max_entries_to_build: 4` once
+   AWS routing is active on `master`; keep `1` if `AWS_CI_ENABLED` is disabled so
+   hosted runners are not saturated), and a 120-minute status-check timeout.
+   These field names are defined in the
+   [GitHub rules API](https://docs.github.com/en/rest/repos/rules#update-a-repository-ruleset).
+2. Read the saved and proposed rulesets side by side before applying the change.
+   Read the live ruleset again afterward and confirm that only the intended
+   queue fields changed. Keep the saved JSON for rollback; removing only the
+   queue rule restores direct PR merging without changing checks or review
+   requirements. Keep strict up-to-date checks disabled.
+3. Queue a reviewed PR and confirm that `Merge queue checks` routes through
+   `pr-trusted.yml@master` on its `gh-readonly-queue/master/` commit and reports
+   `ci / verify` and `ci / e2e`.
+
+If a defect reaches `master` and `Core source verification` / `Cloud readiness`
+turns red, release publication stops automatically while repair PRs can still
+land quickly through the queue (or, if required checks themselves break, through
+an explicit, audited temporary ruleset change saved outside the checkout and
+restored immediately afterward).
+
+### Image visibility after publication
+
+The master Docker workflow pulls each freshly published platform digest before
+it runs the orphan-reaping probe. GHCR can briefly return `manifest unknown`
+after a successful push. That pull retries at most six times, with five seconds
+between attempts. Other pull failures stop immediately. The container probe runs
+once against the pulled digest with `--pull never`; a failed probe still blocks
+image publication.
+
 ## Dependency Lockfile Policy
 
 GitHub Actions owns every managed pnpm lockfile:

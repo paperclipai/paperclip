@@ -49,3 +49,28 @@ export function questionSetToAskUserQuestionsPayload(
     }),
   };
 }
+
+
+export function onboardingWelcomeQuestionPayload(): AskUserQuestionsPayload {
+  return questionSetToAskUserQuestionsPayload({
+    schema: "paperclip.question_set.v1",
+    submitLabel: "Continue",
+    questions: [{
+      id: "what_next",
+      prompt: "What would you like to do first?",
+      helpText: "If you choose the goals interview, I’ll use your signup name and email to look for public information about your work.",
+      answerMode: "single_select",
+      required: true,
+      options: [
+        { id: "interview", label: "Interview me about my goals" },
+        { id: "show_capabilities", label: "Tell me what Paperclip can do" },
+        { id: "do_task", label: "Help me accomplish a task" },
+      ],
+    }, {
+      id: "task_description",
+      prompt: "Describe the task you want help with",
+      answerMode: "text",
+      required: false,
+    }],
+  });
+}
