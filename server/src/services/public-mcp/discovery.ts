@@ -1,3 +1,4 @@
+import { DOT_RUNNER_MCP_SCOPES, PUBLIC_MCP_SCOPES } from "@paperclipai/shared";
 export type McpDiscoveryProfile = "personal-mcp" | "dot-mcp";
 export interface McpDiscovery {
   origin: string;
@@ -24,8 +25,8 @@ export function mcpDiscoveryDocuments(raw: McpDiscovery): Array<{ path: string; 
   for (const profile of input.profiles) {
     const dot = profile === "dot-mcp", endpoint = dot ? "/mcp/runner" : "/mcp/paperclip", oauthPath = dot ? "/mcp/runner/oauth" : "/mcp/oauth";
     const issuer = dot ? input.origin + oauthPath : input.origin, prefix = input.origin + oauthPath;
-    const scopes = dot ? ["paperclip:agent","offline_access"] : ["paperclip:read","paperclip:write","paperclip:configure","offline_access"];
-    const resource = { resource: input.origin + endpoint, authorization_servers: [issuer], scopes_supported: dot ? scopes : scopes.slice(0,3), bearer_methods_supported: ["header"], resource_name: dot ? "Paperclip agent" : "Paperclip" };
+    const scopes = dot ? [...DOT_RUNNER_MCP_SCOPES] : [...PUBLIC_MCP_SCOPES];
+    const resource = { resource: input.origin + endpoint, authorization_servers: [issuer], scopes_supported: scopes, bearer_methods_supported: ["header"], resource_name: dot ? "Paperclip agent" : "Paperclip" };
     if (!dot) documents.push({ path: "/.well-known/oauth-protected-resource", document: resource });
     documents.push({ path: "/.well-known/oauth-protected-resource" + endpoint, document: resource });
     documents.push({ path: "/.well-known/oauth-authorization-server" + (dot ? oauthPath : ""), document: {
