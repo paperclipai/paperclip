@@ -300,9 +300,9 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:standalone-decisions:436",
+      "id": "skill:skills/paperclip/SKILL.md:standalone-decisions:505",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md:436",
+      "sourceAnchor": "skills/paperclip/SKILL.md:505",
       "title": "Standalone Decisions",
       "expectedSemantics": "Skill guidance headed “Standalone Decisions”.",
       "primaryDisposition": "optional_agent_tool",
@@ -311,13 +311,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/SKILL.md:436"
+        "skill:skills/paperclip/SKILL.md:505"
       ]
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:mcp-tool-approval-gates:540",
+      "id": "skill:skills/paperclip/SKILL.md:mcp-tool-approval-gates:569",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md:540",
+      "sourceAnchor": "skills/paperclip/SKILL.md:569",
       "title": "MCP Tool Approval Gates",
       "expectedSemantics": "Skill guidance headed “MCP Tool Approval Gates”.",
       "primaryDisposition": "optional_agent_tool",
@@ -326,7 +326,7 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/SKILL.md:540"
+        "skill:skills/paperclip/SKILL.md:569"
       ]
     },
     {
