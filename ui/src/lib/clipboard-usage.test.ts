@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-const DIRECT_CLIPBOARD_WRITE = /navigator\.clipboard|document\.execCommand/;
+const DIRECT_CLIPBOARD_WRITE = /navigator\.clipboard|\bexecCommand\s*(?:\?\.)?\s*\((?!\s*(['"])insertText\1\s*,)/i;
 /** Any affordance that tells the reader the copy landed (or didn't). */
 const COPY_FEEDBACK =
   /useCopyAction|useCopyToast|copyWithToast|CopyValueButton|CopyDetailsButton|setCopied|pushToast|showCopyFeedback|setCopyStatus|Copied/i;
@@ -17,6 +17,22 @@ function sourceFiles(root: URL): string[] {
 }
 
 describe("clipboard usage", () => {
+  it("allows undoable editor text insertion", () => {
+    expect(DIRECT_CLIPBOARD_WRITE.test(
+      'typeof document.execCommand === "function" && document.execCommand("insertText", false, text)',
+    )).toBe(false);
+  });
+
+  it.each([
+    'document.execCommand("copy")',
+    "ownerDocument.execCommand('cut')",
+    'document.execCommand(\n  "COPY"\n)',
+    "document.execCommand(command)",
+    "navigator.clipboard.writeText(text)",
+  ])("flags direct clipboard access in %s", (source) => {
+    expect(DIRECT_CLIPBOARD_WRITE.test(source)).toBe(true);
+  });
+
   it("routes core and first-party plugin copy actions through shared helpers", () => {
     const coreSource = new URL("../", import.meta.url);
     const pluginSource = new URL("../../../packages/plugins/plugin-workspace-diff/src/ui/", import.meta.url);
