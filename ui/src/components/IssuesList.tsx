@@ -1,3 +1,4 @@
+import { useBoardColumnCounts } from "../hooks/useBoardColumnCounts";
 import { PERSONAL_ARCHIVE_QUERY_KEY } from "@/lib/inboxArchiveCache";
 import { QueryErrorState } from "./QueryView";
 import { ISSUE_SORT_FIELDS, sortIssues, type IssueSort, type IssueSortField } from "../lib/issue-sort";
@@ -1020,6 +1021,20 @@ function StreamlinedIssuesList({
       enabled: !!selectedCompanyId && viewState.viewMode === "board" && !searchWithinLoadedIssues && !pagedIssuesProvided,
       placeholderData: (previousData: Issue[] | undefined) => previousData,
     })),
+  });
+  const { columnCounts: boardColumnCounts, cappedStatuses: cappedBoardStatuses, hasError: boardCountError } = useBoardColumnCounts({
+    companyId: selectedCompanyId,
+    enabled: viewState.viewMode === "board" && !searchWithinLoadedIssues,
+    filters: {
+      ...searchFilters,
+      ...(normalizedIssueSearch.length > 0 ? { q: normalizedIssueSearch } : {}),
+      projectId,
+      ...creationRequestFilters,
+    },
+    viewState,
+    statuses: boardIssueStatuses,
+    columnPageLengths: boardIssueQueries.map((query) => query.data?.length),
+    cardLimit: ISSUE_BOARD_COLUMN_RESULT_LIMIT,
   });
   const { data: executionWorkspaces = [] } = useQuery({
     queryKey: selectedCompanyId
@@ -2164,6 +2179,9 @@ function StreamlinedIssuesList({
           Showing up to {ISSUE_SEARCH_RESULT_LIMIT} matches. Refine the search to narrow further.
         </p>
       )}
+      {boardCountError && (
+        <p className="text-xs text-destructive">Totals could not be refreshed. Columns show the last loaded total or a lower bound.</p>
+      )}
       {boardColumnLimitReached && (
         <p className="text-xs text-muted-foreground">
           Some board columns are showing up to {ISSUE_BOARD_COLUMN_RESULT_LIMIT} tasks. Refine filters or search to reveal the rest.
@@ -2182,6 +2200,8 @@ function StreamlinedIssuesList({
       {!collectionLoading && !error && !externalObjectFilterError && (viewState.viewMode === "board" ? (
         <KanbanBoard
           issues={filtered}
+          columnCounts={boardColumnCounts}
+          cappedStatuses={cappedBoardStatuses}
           agents={agents}
           projectById={projectById}
           showProjects={visibleIssueColumnSet.has("project")}

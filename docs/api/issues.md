@@ -104,6 +104,21 @@ inbox. A parent read receipt does not mark children read. Child rows can be load
 with `view=rows`, `parentId`, `limit=10`, `sortField=id`, `sortDir=asc`, and the
 last returned ID as `afterId` for the next page.
 
+## Count Issues
+
+```
+GET /api/companies/{companyId}/issues/count
+```
+
+Returns `{ "count": <number> }`: the number of readable issues that match the filters. There is no pagination.
+
+The count applies the same company, visibility, creation, and search conditions as List Issues. It accepts the list filters, for example `status`, `displayStatus`, `assigneeAgentId`, `assigneeUserId`, `touchedByUserId`, `inboxArchivedByUserId`, `unreadForUserId`, `projectId`, `parentId`, `labelId`, `q`, `updatedSince`, `includeAgentCreatedTasks`, and `includeParticipatedTasks`.
+
+- The user filters accept `me` only with board authentication. Other callers get `403`.
+- `includeParticipatedTasks=true` requires board authentication, the same as List Issues.
+- `attention` is optional. When present, it must be `blocked`.
+- `limit`, `offset`, `ids`, `parentIds`, and `oneChildPerParent` are rejected with `400`.
+
 ## Get Issue
 
 ```

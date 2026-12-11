@@ -120,6 +120,79 @@ describeEmbeddedPostgres("issue list routes assigneeAgentId filter", () => {
     });
   }
 
+  function createAgentApp(companyId: string) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as any).actor = { type: "agent", source: "agent_key", agentId: randomUUID(), companyId };
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as any, {}));
+    app.use(errorHandler);
+    return app;
+  }
+
+  it("counts past the card page with the same filters as the list", async () => {
+    const companyId = randomUUID(), otherCompanyId = randomUUID();
+    await db.insert(companies).values([
+      { id: companyId, name: "Count owner", issuePrefix: uniqueIssuePrefix() },
+      { id: otherCompanyId, name: "Other company", issuePrefix: uniqueIssuePrefix() },
+    ]);
+    await seedCloudTenantMember(companyId);
+    await db.insert(issues).values([
+      ...Array.from({ length: 258 }, (_, i) => ({ id: randomUUID(), companyId, title: `Completed task ${i}`, status: "done" })),
+      { id: randomUUID(), companyId, title: "Hidden completed task", status: "done", hiddenAt: new Date() },
+      { id: randomUUID(), companyId, title: "Open task", status: "todo" },
+      { id: randomUUID(), companyId: otherCompanyId, title: "Foreign completed task", status: "done" },
+    ]);
+    const app = createApp(companyId);
+    const path = `/api/companies/${companyId}/issues`;
+    expect((await request(app).get(path).query({ status: "done", limit: 200, view: "compact" }).expect(200)).body).toHaveLength(200);
+    expect((await request(app).get(`${path}/count`).query({ status: "done" }).expect(200)).body).toEqual({ count: 258 });
+    expect((await request(app).get(`${path}/count`).query({ displayStatus: "done" }).expect(200)).body).toEqual({ count: 258 });
+    expect((await request(app).get(`${path}/count`).query({ status: "done", q: "Completed task 257" }).expect(200)).body).toEqual({ count: 1 });
+    for (const query of [
+      { status: "done,todo" },
+      { status: "done", parentId: randomUUID() },
+      { status: "done", labelId: randomUUID() },
+      { status: "done", includeAgentCreatedTasks: "false" },
+      { status: "done", touchedByUserId: "me" },
+      { status: "done", unreadForUserId: "me" },
+      { status: "done", assigneeUserId: "me" },
+      { status: "done", updatedSince: "2099-01-01T00:00:00Z" },
+      { status: "done", updatedBefore: "2000-01-01T00:00:00Z" },
+      { status: "done", inboxArchive: "archived" },
+    ]) {
+      const listed = await request(app).get(path).query(query).expect(200);
+      const counted = await request(app).get(`${path}/count`).query(query).expect(200);
+      expect(counted.body.count, JSON.stringify(query)).toBe(listed.body.length);
+    }
+    for (const name of ["participantAgentId", "projectId", "parentId", "descendantOf", "labelId"]) {
+      expect((await request(app).get(`${path}/count`).query({ [name]: "not-a-uuid" }).expect(422)).body.error).toBe(`${name} must be a UUID`);
+    }
+    await request(app).get(`${path}/count`).query({ updatedSince: "invalid" }).expect(400);
+    await request(app).get(`${path}/count`).query({ updatedBefore: "invalid" }).expect(400);
+    await request(app).get(`${path}/count`).query({ inboxArchive: "invalid" }).expect(400);
+    await request(app).get(`${path}/count`).query({ status: "done", limit: 200 }).expect(400);
+    for (const query of [{ ids: randomUUID() }, { parentIds: randomUUID() }, { oneChildPerParent: "true" }]) {
+      expect((await request(app).get(`${path}/count`).query({ status: "done", ...query }).expect(400)).body.error)
+        .toBe("issues/count does not accept ids, parentIds or oneChildPerParent");
+    }
+    await request(app).get(`${path}/count`).query({ attention: "invalid" }).expect(400);
+  });
+
+  it("keeps agent issue counts as narrow as the list route", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Agent count owner", issuePrefix: uniqueIssuePrefix() });
+    const agentApp = createAgentApp(companyId);
+    const path = `/api/companies/${companyId}/issues`;
+    const listed = await request(agentApp).get(path).query({ includeParticipatedTasks: "true" }).expect(403);
+    expect((await request(agentApp).get(`${path}/count`).query({ includeParticipatedTasks: "true" }).expect(403)).body).toEqual(listed.body);
+    await request(agentApp).get(`${path}/count`).query({ inboxArchive: "include" }).expect(403);
+    expect((await request(agentApp).get(`${path}/count`).expect(403)).body.error)
+      .toBe("issues/count requires company read scope unless attention=blocked");
+  });
+
   it.each(["index", "rows"])("revalidates %s rows immediately after a mutation", async (view) => {
     const companyId = randomUUID(), issueId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Fresh list", issuePrefix: uniqueIssuePrefix() });
