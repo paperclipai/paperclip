@@ -1420,7 +1420,6 @@ const RUNTIME_TOOLS_SECURITY: Array<Record<string, string[]>> = [
 
 const RUNTIME_TOOLS_OPERATIONS = new Set([
   "POST /runtime-tools/github/credentials",
-  "GET /mcp/runtime-tools",
   "POST /mcp/runtime-tools",
   "POST /runtime-tools/connections/search",
   "POST /runtime-tools/connections/request",
@@ -1441,6 +1440,7 @@ const PUBLIC_OPERATIONS = new Set([
   "GET /api/ready",
   "HEAD /api/ready",
   "GET /api/openapi.json",
+  "GET /mcp/runtime-tools",
   "GET /api/board-claim/{token}",
   "POST /api/cli-auth/challenges",
   "GET /api/cli-auth/challenges/{id}",
@@ -12423,7 +12423,7 @@ registerCurrentRoute({
   path: "/mcp/runtime-tools",
   tags: ["connection-intents"],
   summary: "Reject SSE discovery because the runtime tools endpoint supports POST only",
-  responses: { 405: { description: "SSE stream is not supported" }, 401: r.unauthorized, 403: r.forbidden },
+  responses: { 405: { description: "SSE stream is not supported" } },
 });
 
 registerCurrentRoute({
