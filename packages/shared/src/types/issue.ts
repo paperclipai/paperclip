@@ -1579,6 +1579,7 @@ export interface RequestConfirmationToolActionPayload {
   argumentsHash: string;
   /** Null for ordinary human reviews; explicit action deadlines still apply. */
   expiresAt: string | null;
+  approvalId?: string | null;
 }
 
 export interface RequestConfirmationSecretProposalPayload {
