@@ -41,6 +41,7 @@ import {
 import { resolveCodexExecutionEngineForRun, testCodexAcpEnvironment } from "./acp.js";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "./auth-check.js";
 import { checkCodexCliVersionForModel, codexHelloProbeModelRejectionCheck } from "./cli-version.js";
+import { activeCodexCustomProvider, prepareCodexRuntimeConfig } from "./runtime-config.js";
 
 function summarizeStatus(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentTestResult["status"] {
   if (checks.some((check) => check.level === "error")) return "fail";
@@ -270,6 +271,24 @@ async function prepareCodexHelloProbe(input: {
   };
 }
 
+/**
+ * A temporary Codex home for the hello probe with PAPERCLIP_CODEX_PROVIDERS
+ * merged into its config.toml, seeded from the home a run would read.
+ */
+async function prepareCustomProviderProbeHome(runId: string, env: Record<string, string>): Promise<string> {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), `paperclip-codex-provider-probe-${runId}-`));
+  try {
+    const sourceHome = isNonEmpty(env.CODEX_HOME) ? env.CODEX_HOME : codexHomeDir();
+    const config = await fs.readFile(path.join(sourceHome, "config.toml"), "utf8").catch(() => null);
+    if (config !== null) await fs.writeFile(path.join(home, "config.toml"), config, "utf8");
+    await prepareCodexRuntimeConfig({ env, codexHome: home });
+    return home;
+  } catch (err) {
+    await fs.rm(home, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+}
+
 export async function testEnvironment(
   ctx: AdapterEnvironmentTestContext,
 ): Promise<AdapterEnvironmentTestResult> {
@@ -372,12 +391,32 @@ export async function testEnvironment(
   const configOpenAiKey = env.OPENAI_API_KEY;
   const hostOpenAiKey = targetIsRemote || Object.hasOwn(env, "OPENAI_API_KEY")
     ? undefined : process.env.OPENAI_API_KEY;
+  // A custom provider from PAPERCLIP_CODEX_PROVIDERS authenticates with its own
+  // env_key; a run merges it into config.toml, so the probe does the same. A
+  // caller-owned CODEX_HOME is left untouched by a run, so it is probed as is.
+  const customProvider = config.managedAiRouting || config.managedAiConnection || targetIsRemote || isNonEmpty(env.CODEX_HOME)
+    ? null : activeCodexCustomProvider(env);
   if (config.managedAiRouting) {
     checks.push({
       code: "codex_managed_provider_configured",
       level: "info",
       message: "Testing the selected connection’s provider and model.",
     });
+  } else if (customProvider) {
+    const keyPresent = !customProvider.envKey || isNonEmpty(env[customProvider.envKey] ?? process.env[customProvider.envKey]);
+    checks.push(keyPresent
+      ? {
+        code: "codex_custom_provider_configured",
+        level: "info",
+        message: `Codex uses the custom model provider "${customProvider.id}" from PAPERCLIP_CODEX_PROVIDERS.`,
+        ...(customProvider.baseUrl ? { detail: customProvider.baseUrl } : {}),
+      }
+      : {
+        code: "codex_custom_provider_key_missing",
+        level: "warn",
+        message: `${customProvider.envKey} is not set. Codex reads the key for the custom model provider "${customProvider.id}" from it.`,
+        hint: `Set ${customProvider.envKey} in adapter env or the server environment.`,
+      });
   } else if (isNonEmpty(configOpenAiKey) || isNonEmpty(hostOpenAiKey)) {
     const source = isNonEmpty(configOpenAiKey) ? "adapter config env" : "server environment";
     checks.push({
@@ -485,11 +524,16 @@ export async function testEnvironment(
       // the command line) to avoid leaking it into process listings.
       // Managed connections already contain their exact auth and provider config.
       // Replacing that home with a native-key probe would test another provider.
-      const probeApiKey = config.managedAiConnection ? null : isNonEmpty(configOpenAiKey)
+      const probeApiKey = config.managedAiConnection || customProvider ? null : isNonEmpty(configOpenAiKey)
         ? configOpenAiKey
         : isNonEmpty(hostOpenAiKey)
           ? hostOpenAiKey
           : null;
+      // The probe runs on a temporary copy of the Codex home with the custom
+      // providers merged, like a run, so it calls the configured base_url.
+      const providerProbeHome = customProvider
+        ? await prepareCustomProviderProbeHome(runId, env)
+        : null;
       const preparedProbe = await prepareCodexHelloProbe({
         managedAiConnection: Boolean(config.managedAiConnection),
         runId,
@@ -499,8 +543,11 @@ export async function testEnvironment(
         cwd,
         command,
         args,
-        env,
+        env: providerProbeHome ? { ...env, CODEX_HOME: providerProbeHome } : env,
         probeApiKey,
+      }).catch(async (err: unknown) => {
+        if (providerProbeHome) await fs.rm(providerProbeHome, { recursive: true, force: true }).catch(() => {});
+        throw err;
       });
       try {
         const probe = await runAdapterExecutionTargetProcess(
@@ -593,7 +640,11 @@ export async function testEnvironment(
           });
         }
       } finally {
-        await preparedProbe.cleanup();
+        try {
+          await preparedProbe.cleanup();
+        } finally {
+          if (providerProbeHome) await fs.rm(providerProbeHome, { recursive: true, force: true }).catch(() => {});
+        }
       }
     }
   }
