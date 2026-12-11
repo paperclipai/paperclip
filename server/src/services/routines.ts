@@ -1815,7 +1815,21 @@ export function routineService(
       ...input,
       automaticVariables,
     });
-    const allVariables = { ...getBuiltinRoutineVariableValues(), ...automaticVariables, ...resolvedVariables };
+    // Optional variables that resolve to an empty value are deliberately left out of
+    // `resolvedVariables` (nothing to store), but a placeholder the routine declares must
+    // still interpolate: leaving `{{day}}` literal in the execution issue hands the agent
+    // template syntax instead of a value. Fill them with "" for rendering only.
+    const emptyDeclaredVariables = Object.fromEntries(
+      (input.routine.variables ?? [])
+        .filter((variable) => !variable.required && !(variable.name in resolvedVariables))
+        .map((variable) => [variable.name, ""]),
+    );
+    const allVariables = {
+      ...emptyDeclaredVariables,
+      ...getBuiltinRoutineVariableValues(),
+      ...automaticVariables,
+      ...resolvedVariables,
+    };
     const title = interpolateRoutineTemplate(input.routine.title, allVariables) ?? input.routine.title;
     const baseDescription = interpolateRoutineTemplate(input.routine.description, allVariables);
     const description = [baseDescription, input.descriptionAppendix]
