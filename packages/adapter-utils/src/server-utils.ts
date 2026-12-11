@@ -3964,6 +3964,7 @@ async function resolveSpawnTarget(
       executable,
       args,
       cwd,
+      env,
       options: options.localProcessSandbox,
     });
     return { ...sandboxTarget, command: sandboxCommand };
