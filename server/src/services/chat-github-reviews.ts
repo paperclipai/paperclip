@@ -353,23 +353,23 @@ export function githubChatReviewService(
     const closed = pull.state === "closed";
     // A webhook in flight is useful context. Stopping the current run
     // requires a separate wake that has passed inbound admission.
-    const deliveries = db.select({ id: chatDeliveries.id }).from(chatDeliveries).where(and(
-      eq(chatDeliveries.companyId, source.endpoint.companyId),
-      eq(chatDeliveries.endpointId, source.endpoint.id),
-      or(eq(chatDeliveries.conversationId, source.conversation.id), isNull(chatDeliveries.conversationId)),
-      gt(chatDeliveries.createdAt, source.delivery.createdAt),
-      inArray(chatDeliveries.state, ["received", "processing", "processed", "retry"]),
-      sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'repositoryId' = ${source.repositoryId}`,
-      sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'pullNumber' = ${String(source.number)}`,
-      sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'headSha' = ${currentCommit}`,
-    ));
-    const superseded = !closed && requestedCommit !== currentCommit;
-    const wakeId = superseded ? await findIndependentInboundChatWake(db, {
+    const deliveries = closed || requestedCommit === currentCommit ? [] : await db
+      .select({ id: chatDeliveries.id }).from(chatDeliveries).where(and(
+        eq(chatDeliveries.companyId, source.endpoint.companyId),
+        eq(chatDeliveries.endpointId, source.endpoint.id),
+        or(eq(chatDeliveries.conversationId, source.conversation.id), isNull(chatDeliveries.conversationId)),
+        gt(chatDeliveries.createdAt, source.delivery.createdAt),
+        inArray(chatDeliveries.state, ["received", "processing", "processed", "retry"]),
+        sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'repositoryId' = ${source.repositoryId}`,
+        sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'pullNumber' = ${String(source.number)}`,
+        sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'headSha' = ${currentCommit}`,
+      ));
+    const wakeId = await findIndependentInboundChatWake(db, {
       companyId: source.run.companyId, agentId: source.run.agentId, issueId: source.issue.id, runId: source.run.id,
       endpointId: source.endpoint.id, conversationId: source.conversation.id,
       sessionGeneration: source.conversation.sessionGeneration,
-    }, deliveries) : null;
-    const newer = Boolean(wakeId) || (superseded && (await deliveries.limit(1)).length > 0);
+    }, deliveries.map(delivery => delivery.id));
+    const newer = deliveries.length > 0;
     if (wakeId && stopSupersededRun) {
       const stopped = await stopSupersededRun(source.run.id).then(
         result => result?.status === "cancelled",

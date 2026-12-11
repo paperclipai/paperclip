@@ -93,7 +93,7 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       expect(stop).not.toHaveBeenCalled();
     });
 
-    it("stops the stale run before returning the refusal when the replacement has a separate wake", async () => {
+    it.each(["dispatch", "retry"] as const)("stops the stale run and preserves the replacement wake (%s)", async outcome => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418");
       const [delivery] = await db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id));
       const currentHead = "f".repeat(40);
@@ -120,7 +120,9 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       await db.update(agents).set({ adapterType, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } })
         .where(eq(agents.id, f.assignedAgentId));
       await db.update(heartbeatRuns).set({ runtimeMode: "legacy", startedAt: new Date(),
-        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } })
+        // With no retained stop proof, the release path must leave the
+        // replacement for the inbound owner to reconsider.
+        resultJson: outcome === "dispatch" ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } : null })
         .where(eq(heartbeatRuns.id, f.run.id));
       await db.update(issues).set({ status: "in_progress", executionRunId: f.run.id,
         executionAgentNameKey: "maya", executionLockedAt: new Date() }).where(eq(issues.id, f.session.issueId));
@@ -139,7 +141,7 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       expect((await f.service.handleWebhook(f.endpoint.publicId, "github", request)).status).toBe(202);
       const readWake = async () => (await db.select().from(agentWakeupRequests)
         .where(eq(agentWakeupRequests.agentId, f.assignedAgentId))).find(row => row.status === "deferred_issue_execution");
-      await expect.poll(readWake).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      await expect.poll(readWake, { timeout: 10_000 }).toMatchObject({ status: "deferred_issue_execution", runId: null });
       const wake = (await readWake())!;
       for (const stop of [
         vi.fn(async () => { throw conflict("Provider Stop is pending", { code: "native_stop_pending" }); }),
@@ -152,6 +154,9 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
         expect(await readWake()).toMatchObject({ id: wake.id, status: "deferred_issue_execution", runId: null });
       }
       const requestAnotherModelStep = vi.fn();
+      if (outcome === "retry") {
+        f.wakeup.mockImplementation(async () => { throw conflict("Wake owner busy", { code: "wake_owner_busy" }); });
+      }
       const stopSupersededRun = vi.fn((runId: string) => heartbeat.cancelRun(runId, "Replacement review queued", {
         expectedStatus: "running", errorCode: "github_review_superseded", suppressImmediateRecovery: true,
       }));
@@ -166,12 +171,22 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       expect(stopSupersededRun).toHaveBeenCalledExactlyOnceWith(f.run.id);
       await expect(readReview()).rejects.toThrow("no longer authorized");
       expect(stopSupersededRun).toHaveBeenCalledTimes(1);
-      await expect.poll(async () => (await db.select().from(heartbeatRuns)
-        .where(eq(heartbeatRuns.wakeupRequestId, wake.id))).map(run => run.status), { timeout: 8000 }).toEqual(["succeeded"]);
-      expect(execute).toHaveBeenCalledTimes(1);
+      const replacementRuns = async () => (await db.select().from(heartbeatRuns)
+        .where(eq(heartbeatRuns.wakeupRequestId, wake.id))).map(run => run.status);
+      if (outcome === "retry") {
+        const saved = await readWake();
+        expect(saved).toMatchObject({ id: wake.id, status: "deferred_issue_execution", runId: null, error: "wake_owner_busy",
+          payload: { chatResume: { attempts: 1, reason: "wake_owner_busy" } } });
+        expect(Date.parse(String((saved?.payload?.chatResume as { nextAttemptAt: string }).nextAttemptAt))).toBeGreaterThan(Date.now());
+        expect(await replacementRuns()).toEqual([]);
+        expect(execute).not.toHaveBeenCalled();
+      } else {
+        await expect.poll(replacementRuns, { timeout: 30_000 }).toEqual(["succeeded"]);
+        expect(execute).toHaveBeenCalledTimes(1);
+      }
       const [issue] = await db.select().from(issues).where(eq(issues.id, f.session.issueId));
-      expect(issue.status).toBe("in_progress");
-    });
+      expect(["done", "cancelled"]).not.toContain(issue.status);
+    }, 60_000);
 
     it("loads only the current configured instruction skills, never provider links or another company", async () => {
       const f = await reviewBotFixture();

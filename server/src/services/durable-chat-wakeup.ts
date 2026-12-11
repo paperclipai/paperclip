@@ -342,7 +342,8 @@ export async function findIndependentInboundChatWake(db: Db, scope: {
   endpointId: string;
   conversationId: string;
   sessionGeneration: number;
-}, candidateDeliveries: SQLWrapper): Promise<string | null> {
+}, deliveryIds: string[]): Promise<string | null> {
+  if (!deliveryIds.length) return null;
   const [wake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
     .innerJoin(chatActions, and(
       eq(chatActions.id, agentWakeupRequests.id),
@@ -351,7 +352,7 @@ export async function findIndependentInboundChatWake(db: Db, scope: {
       eq(chatActions.conversationId, scope.conversationId),
       eq(chatActions.kind, "inbound_wakeup"),
       eq(chatActions.status, "processed"),
-      sql`${chatActions.deliveryId} in (${candidateDeliveries})`,
+      inArray(chatActions.deliveryId, deliveryIds),
       sql`${chatActions.payload}->>'sessionGeneration' = ${String(scope.sessionGeneration)}`,
       sql`${chatActions.payload}->>'commentId' = ${agentWakeupRequests.payload}->>'wakeCommentId'`,
     ))
