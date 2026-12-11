@@ -303,6 +303,20 @@ export function describeClaudeFailure(parsed: Record<string, unknown>): string |
   return parts.length > 1 ? parts.join(": ") : null;
 }
 
+function claudeResultExcludesError(parsed: Record<string, unknown>): boolean {
+  const subtype = asString(parsed.subtype, "").trim().toLowerCase();
+  const status =
+    asNumber(parsed.api_error_status, 0) || asNumber(parsed.error_status, 0);
+  const hasExplicitError =
+    asBoolean(parsed.is_error, false) ||
+    subtype.startsWith("error") ||
+    status >= 400 ||
+    Boolean(asString(parsed.error, "").trim()) ||
+    extractClaudeErrorMessages(parsed).length > 0;
+  if (hasExplicitError) return false;
+  return parsed.is_error === false || subtype === "success";
+}
+
 export function isClaudeModelNotFoundError(input: {
   parsed?: Record<string, unknown> | null;
   stdout?: string | null;
@@ -310,12 +324,24 @@ export function isClaudeModelNotFoundError(input: {
   errorMessage?: string | null;
 }): boolean {
   const parsed = input.parsed ?? null;
+  const stderrLines = (input.stderr ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const parsedMessages =
+    parsed && !claudeResultExcludesError(parsed)
+      ? [
+          asString(parsed.result, ""),
+          asString(parsed.error, ""),
+          ...extractClaudeErrorMessages(parsed),
+        ]
+      : parsed
+        ? [asString(parsed.error, ""), ...extractClaudeErrorMessages(parsed)]
+        : [];
   const messages = [
     input.errorMessage ?? "",
-    input.stdout ?? "",
-    input.stderr ?? "",
-    parsed ? asString(parsed.result, "") : "",
-    ...(parsed ? extractClaudeErrorMessages(parsed) : []),
+    ...stderrLines,
+    ...parsedMessages,
   ];
   return messages.some((message) => CLAUDE_MODEL_NOT_FOUND_RE.test(message));
 }
