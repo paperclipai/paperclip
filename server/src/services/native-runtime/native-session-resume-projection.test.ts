@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { and, eq, sql } from "drizzle-orm";
 import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -6,6 +8,8 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { createNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
+import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { DurablePrpControlPlane, captureLegacyDurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
 import { PROCESS_START_REQUESTED } from "../native-local-process-stop.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TEST_DATABASE_URL");
@@ -262,6 +266,34 @@ const supported = Boolean(externalUrl) || (await getEmbeddedPostgresTestSupport(
     const retryRun = run(20, { id: currentRunId, status: "running" });
 
     await db.insert(heartbeatRuns).values([saved, followUp, retryRun]);
+    const stateDir = mkdtempSync(`${tmpdir()}/paperclip-resume-proj-`);
+    try {
+      const controller = new DurablePrpControlPlane({
+        stateDirectory: stateDir,
+        identity: {
+          runId: saved.id,
+          normalizedSessionId,
+          runnerInstanceId,
+          environmentLeaseId: "lease-1",
+          turnId: "turn-1",
+          itemId: "item-1",
+        },
+        expectedRunnerVersion: "0.0.0",
+        expectedRunnerDigest: `sha256:${"b".repeat(64)}`,
+      });
+      const durableCheckpoint = captureLegacyDurablePrpCheckpoint(
+        JSON.stringify(controller.store.state),
+        { runId: saved.id, runnerInstanceId, normalizedSessionId },
+        { version: "0.0.0", digest: `sha256:${"b".repeat(64)}` },
+      );
+      await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, {
+        companyId,
+        issueId,
+        runId: saved.id,
+      }, durableCheckpoint));
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
     await db.insert(nativeRunFinalizations).values([
       {
         companyId,
@@ -292,7 +324,10 @@ const supported = Boolean(externalUrl) || (await getEmbeddedPostgresTestSupport(
       currentRunId,
       normalizedSessionId,
     });
-    expect(recovered.kind).not.toBe("unsupported");
+    expect(recovered.kind).toBe("recoverable");
+    if (recovered.kind === "recoverable") {
+      expect(recovered.checkpoint.runId).toBe(saved.id);
+    }
 
     await db.update(heartbeatRuns)
       .set({ errorCode: "native_pre_dispatch_failure" })

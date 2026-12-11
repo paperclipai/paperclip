@@ -21074,6 +21074,7 @@ describe("runnerd provider runtime wiring", () => {
 
   it.each([
     "retired-continuity-break",
+    "retired-continuity-break-with-durable-backup",
     "retired-non-metadata-unsupported",
     "local-reference-missing-supervisor",
     "empty-disk-unmigrated",
@@ -21097,7 +21098,7 @@ describe("runnerd provider runtime wiring", () => {
         runnerInstanceId: "sandbox-runner", environmentLeaseId: "old-lease", turnId: "old-turn", itemId: "old-item",
       };
       const scoped = await initializeScopedRunnerRoot(first, identity.runnerInstanceId);
-      if (mode === "retired-continuity-break" || mode === "retired-non-metadata-unsupported" || mode === "reattach-with-continuity-break") {
+      if (mode === "retired-continuity-break" || mode === "retired-continuity-break-with-durable-backup" || mode === "retired-non-metadata-unsupported" || mode === "reattach-with-continuity-break") {
         const archiveDir = join(scoped, "continuity-breaks", "retired-prior-owner", "control-plane");
         await mkdir(archiveDir, { recursive: true });
         await writeFile(join(archiveDir, "control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
@@ -21187,6 +21188,21 @@ describe("runnerd provider runtime wiring", () => {
         kind: "unsupported",
         reason: mode === "retired-non-metadata-unsupported" ? "supervisor_compatibility" : "metadata_format",
       });
+      const durableStorageSpy = mode === "retired-continuity-break-with-durable-backup"
+        ? vi.spyOn(harnessStorage, "durableNativeHarnessStorage").mockReturnValue({ provider: "s3" } as never)
+        : null;
+      const durableOwnerSpy = mode === "retired-continuity-break-with-durable-backup"
+        ? vi.spyOn(harnessStorage, "nativeHarnessBackupOwner").mockResolvedValue({ runId: next.binding.runId } as never)
+        : null;
+      const durableValidateSpy = mode === "retired-continuity-break-with-durable-backup"
+        ? vi.spyOn(harnessStorage, "assertNativeHarnessBackupOwner").mockResolvedValue(undefined)
+        : null;
+      const durableRestoreSpy = mode === "retired-continuity-break-with-durable-backup"
+        ? vi.spyOn(harnessStorage, "restoreDurableNativeHarnessBackup").mockImplementation(async input => {
+            await mkdir(join(input.backupRoot, "current"), { recursive: true });
+            return { restored: true, status: "current" } as never;
+          })
+        : null;
       const remoteRunner = {
         execute: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false })),
       };
@@ -21218,41 +21234,52 @@ describe("runnerd provider runtime wiring", () => {
           sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "created-sandbox" },
         } as never,
       };
-      if (mode === "empty-disk-unmigrated") {
-        await expect(executePaperclipNativeSession({ ...launch, useRunnerd: true })).rejects.toThrow(
-          "native_controller_recovery_unsupported:metadata_format",
-        );
-        expect(state.createBackend).not.toHaveBeenCalled();
-        expect(state.execute).not.toHaveBeenCalled();
-      } else if (mode === "retired-non-metadata-unsupported") {
-        await expect(executePaperclipNativeSession({ ...launch, useRunnerd: true })).rejects.toThrow(
-          "native_controller_recovery_unsupported:supervisor_compatibility",
-        );
-        expect(state.createBackend).not.toHaveBeenCalled();
-        expect(state.execute).not.toHaveBeenCalled();
-      } else if (mode === "reattach-with-continuity-break") {
-        await expect(executePaperclipNativeSession({ ...launch, useRunnerd: true })).rejects.toThrow(
-          "runner_state_identity_mismatch: durable_identity_unreadable",
-        );
-        expect(state.createBackend).not.toHaveBeenCalled();
-        expect(state.execute).not.toHaveBeenCalled();
-      } else {
-        const validated = validatePrpStructuredRunResult({
-          schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "done",
-          completionClaim: { contractRevision: next.completionContract.contract.revision, objectiveSatisfied: true, criteria: [], remainingWork: [] },
-          evidence: [], verification: [], artifacts: [], attentionRequests: [],
-        });
-        if (!validated.ok) throw new Error("Invalid completion fixture");
-        state.execute.mockResolvedValueOnce({
-          result: validated.result, terminal: { runTerminalState: "succeeded" }, turnId: "turn",
-          normalizedSessionId: next.session.normalizedSessionId, providerSessionId: "fresh-provider-session",
-          driverKind: next.session.driverKind, driverVersion: "1", nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null,
-        });
-        await expect(executePaperclipNativeSession({ ...launch, useRunnerd: true })).resolves.toBeDefined();
-        expect(state.createBackend).toHaveBeenCalledOnce();
-        expect(state.execute).toHaveBeenCalledWith(expect.objectContaining({
-          replaceAfterConfirmedProviderStateLoss: mode === "retired-continuity-break",
-        }));
+      try {
+        if (mode === "empty-disk-unmigrated") {
+          await expect(executePaperclipNativeSession({ ...launch, useRunnerd: true })).rejects.toThrow(
+            "native_controller_recovery_unsupported:metadata_format",
+          );
+          expect(state.createBackend).not.toHaveBeenCalled();
+          expect(state.execute).not.toHaveBeenCalled();
+        } else if (mode === "retired-non-metadata-unsupported") {
+          await expect(executePaperclipNativeSession({ ...launch, useRunnerd: true })).rejects.toThrow(
+            "native_controller_recovery_unsupported:supervisor_compatibility",
+          );
+          expect(state.createBackend).not.toHaveBeenCalled();
+          expect(state.execute).not.toHaveBeenCalled();
+        } else if (mode === "reattach-with-continuity-break") {
+          await expect(executePaperclipNativeSession({ ...launch, useRunnerd: true })).rejects.toThrow(
+            "runner_state_identity_mismatch: durable_identity_unreadable",
+          );
+          expect(state.createBackend).not.toHaveBeenCalled();
+          expect(state.execute).not.toHaveBeenCalled();
+        } else {
+          const validated = validatePrpStructuredRunResult({
+            schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "done",
+            completionClaim: { contractRevision: next.completionContract.contract.revision, objectiveSatisfied: true, criteria: [], remainingWork: [] },
+            evidence: [], verification: [], artifacts: [], attentionRequests: [],
+          });
+          if (!validated.ok) throw new Error("Invalid completion fixture");
+          state.execute.mockResolvedValueOnce({
+            result: validated.result, terminal: { runTerminalState: "succeeded" }, turnId: "turn",
+            normalizedSessionId: next.session.normalizedSessionId, providerSessionId: "fresh-provider-session",
+            driverKind: next.session.driverKind, driverVersion: "1", nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null,
+          });
+          await expect(executePaperclipNativeSession({ ...launch, useRunnerd: true })).resolves.toBeDefined();
+          expect(state.createBackend).toHaveBeenCalledOnce();
+          expect(state.execute).toHaveBeenCalledWith(expect.objectContaining({
+            replaceAfterConfirmedProviderStateLoss: mode === "retired-continuity-break" || mode === "retired-continuity-break-with-durable-backup",
+          }));
+          if (durableRestoreSpy) {
+            expect(durableRestoreSpy).not.toHaveBeenCalled();
+            expect(existsSync(join(scoped, "failover-backups"))).toBe(false);
+          }
+        }
+      } finally {
+        durableRestoreSpy?.mockRestore();
+        durableValidateSpy?.mockRestore();
+        durableOwnerSpy?.mockRestore();
+        durableStorageSpy?.mockRestore();
       }
     },
   );
