@@ -488,6 +488,7 @@ test("workflow runs only trusted default-branch code", () => {
 
 function fakeMergeQueueGithub(data, {
   prState = {},
+  queueRuns,
   mutateRun = (run) => run,
 } = {}) {
   const calls = [];
@@ -509,6 +510,7 @@ function fakeMergeQueueGithub(data, {
     mergeQueueEntry: null,
     autoMergeRequest: null,
     timelineItems: {
+      pageInfo: { hasPreviousPage: false },
       nodes: [
         { __typename: "PullRequestCommit", commit: { oid: headOid, committedDate: "2026-12-11T18:00:00Z" } },
         { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-11T18:59:14Z", actor: { login: "cryppadotta" } },
@@ -539,6 +541,10 @@ function fakeMergeQueueGithub(data, {
     const route = url.pathname.slice(base.length);
     if (route === `/actions/runs/${run.id}`) return json(run);
     if (route === `/actions/runs/${run.id}/attempts/1/jobs`) return json({ total_count: data.total_count, jobs: data.jobs });
+    if (route === "/actions/workflows/merge-queue-checks.yml/runs") {
+      const runs = queueRuns ?? [{ id: run.id, conclusion: "failure", head_branch: run.head_branch }];
+      return json({ total_count: runs.length, workflow_runs: runs });
+    }
     let match = route.match(/^\/check-runs\/(\d+)\/annotations$/);
     if (match) return json(data.annotations[match[1]] ?? []);
     match = route.match(/^\/actions\/jobs\/(\d+)\/logs$/);
@@ -611,6 +617,7 @@ test("merge_group: does not re-enqueue on real test failures, cancelled runs, ma
   const capped = await runQueueMain(fixture(ALL_LOST), {
     prState: {
       timelineItems: {
+        pageInfo: { hasPreviousPage: false },
         nodes: [
           { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-11T18:50:00Z", actor: { login: "cryppadotta" } },
           { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-11T18:52:00Z", reason: "failed_checks" },
@@ -624,4 +631,59 @@ test("merge_group: does not re-enqueue on real test failures, cancelled runs, ma
   });
   assert.equal(capped.decision.requeue, false);
   assert.match(capped.decision.reason, /re-enqueue limit/);
+
+  // Newer queue attempt or newer commit after this run started must not be retried by old runner-loss evidence
+  const newerEnqueue = await runQueueMain(fixture(ALL_LOST), {
+    prState: {
+      timelineItems: {
+        pageInfo: { hasPreviousPage: false },
+        nodes: [
+          { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-11T18:59:14Z", actor: { login: "cryppadotta" } },
+          { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-11T19:01:00Z", reason: "failed_checks" },
+          { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-11T19:02:00Z", actor: { login: "cryppadotta" } },
+          { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-11T19:05:00Z", reason: "failed_checks" },
+        ],
+      },
+    },
+  });
+  assert.equal(newerEnqueue.decision.requeue, false);
+  assert.match(newerEnqueue.decision.reason, /re-enqueued after run/);
+
+  const newerCommit = await runQueueMain(fixture(ALL_LOST), {
+    prState: {
+      timelineItems: {
+        pageInfo: { hasPreviousPage: false },
+        nodes: [
+          { __typename: "PullRequestCommit", commit: { oid: "f".repeat(40), committedDate: "2026-12-11T19:01:00Z" } },
+          { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-11T19:02:00Z", actor: { login: "cryppadotta" } },
+          { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-11T19:05:00Z", reason: "failed_checks" },
+        ],
+      },
+    },
+  });
+  assert.equal(newerCommit.decision.requeue, false);
+  assert.match(newerCommit.decision.reason, /newer commit or force-push/);
+
+  const newerRun = await runQueueMain(fixture(ALL_LOST), {
+    queueRuns: [
+      { id: ALL_LOST + 100, conclusion: "failure", head_branch: `gh-readonly-queue/master/pr-24542-${"f".repeat(40)}` },
+      { id: ALL_LOST, conclusion: "failure", head_branch: `gh-readonly-queue/master/pr-24542-${"e".repeat(40)}` },
+    ],
+  });
+  assert.equal(newerRun.decision.requeue, false);
+  assert.match(newerRun.decision.reason, /newer merge-queue run/);
+
+  const truncatedTimeline = await runQueueMain(fixture(ALL_LOST), {
+    prState: {
+      timelineItems: {
+        pageInfo: { hasPreviousPage: true },
+        nodes: [
+          { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-11T18:59:14Z", actor: { login: "cryppadotta" } },
+          { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-11T19:03:20Z", reason: "failed_checks" },
+        ],
+      },
+    },
+  });
+  assert.equal(truncatedTimeline.decision.requeue, false);
+  assert.match(truncatedTimeline.decision.reason, /timeline history is incomplete/);
 });

@@ -50,12 +50,13 @@ const QUEUE_PR_STATE_QUERY = `
         headRefOid
         mergeQueueEntry { id state }
         autoMergeRequest { enabledAt }
-        timelineItems(last: 25, itemTypes: [
+        timelineItems(last: 100, itemTypes: [
           ADDED_TO_MERGE_QUEUE_EVENT,
           REMOVED_FROM_MERGE_QUEUE_EVENT,
           HEAD_REF_FORCE_PUSHED_EVENT,
           PULL_REQUEST_COMMIT
         ]) {
+          pageInfo { hasPreviousPage }
           nodes {
             __typename
             ... on AddedToMergeQueueEvent { createdAt actor { login } }
@@ -240,6 +241,7 @@ export async function queueStaleReason(client, run, prNumber, {
   if (pr.autoMergeRequest) return { stale: `PR #${prNumber} already has auto-merge enabled` };
 
   const nodes = pr.timelineItems?.nodes ?? [];
+  const hasPreviousPage = pr.timelineItems?.pageInfo?.hasPreviousPage === true;
   let lastResetIndex = -1;
   for (let index = 0; index < nodes.length; index += 1) {
     const type = nodes[index]?.__typename;
@@ -247,23 +249,60 @@ export async function queueStaleReason(client, run, prNumber, {
       lastResetIndex = index;
     }
   }
+  if (lastResetIndex === -1 && hasPreviousPage) {
+    return { stale: `PR #${prNumber} timeline history is incomplete before the latest head change` };
+  }
+
+  const runCreatedAt = Date.parse(run.created_at ?? "");
+  if (!Number.isFinite(runCreatedAt)) {
+    return { stale: `run ${run.id} has an unreadable created_at timestamp` };
+  }
+
+  if (lastResetIndex >= 0) {
+    const resetNode = nodes[lastResetIndex];
+    const resetTime = Date.parse(
+      resetNode.__typename === "PullRequestCommit" ? (resetNode.commit?.committedDate ?? "") : (resetNode.createdAt ?? ""),
+    );
+    if (Number.isFinite(resetTime) && resetTime > runCreatedAt) {
+      return { stale: `PR #${prNumber} received a newer commit or force-push after run ${run.id} started` };
+    }
+  }
+
   const sinceLatestCommit = nodes.slice(lastResetIndex + 1);
   const queueEvents = sinceLatestCommit.filter((node) =>
     node?.__typename === "AddedToMergeQueueEvent" || node?.__typename === "RemovedFromMergeQueueEvent");
-  if (queueEvents.length === 0) {
-    return { stale: `PR #${prNumber} has no merge-queue events for its current head commit` };
+  if (queueEvents.length < 2) {
+    return { stale: `PR #${prNumber} has no completed merge-queue attempt for its current head commit` };
   }
   const lastQueueEvent = queueEvents[queueEvents.length - 1];
-  if (lastQueueEvent.__typename !== "RemovedFromMergeQueueEvent") {
-    return { stale: `PR #${prNumber}'s latest queue event is ${lastQueueEvent.__typename}, not an eviction` };
+  const lastAddedEvent = queueEvents[queueEvents.length - 2];
+  if (lastQueueEvent.__typename !== "RemovedFromMergeQueueEvent" || lastAddedEvent.__typename !== "AddedToMergeQueueEvent") {
+    return { stale: `PR #${prNumber}'s latest queue events are not a matching enqueue/eviction pair` };
   }
   if (lastQueueEvent.reason !== "failed_checks") {
     return { stale: `PR #${prNumber} left the merge queue with reason ${lastQueueEvent.reason}, not failed_checks` };
   }
-  const runCreatedAt = Date.parse(run.created_at ?? "");
+  const addedAt = Date.parse(lastAddedEvent.createdAt ?? "");
   const removedAt = Date.parse(lastQueueEvent.createdAt ?? "");
-  if (Number.isFinite(runCreatedAt) && Number.isFinite(removedAt) && removedAt < runCreatedAt) {
+  if (!Number.isFinite(addedAt) || !Number.isFinite(removedAt)) {
+    return { stale: `PR #${prNumber} has unreadable merge-queue event timestamps` };
+  }
+  if (removedAt < runCreatedAt) {
     return { stale: `PR #${prNumber}'s latest queue eviction predates run ${run.id}` };
+  }
+  if (addedAt > runCreatedAt) {
+    return { stale: `PR #${prNumber} was re-enqueued after run ${run.id} started` };
+  }
+
+  // Also ensure no newer Merge queue checks run exists for this PR.
+  const queueRunsPage = await client.json(
+    `/repos/${REPOSITORY}/actions/workflows/merge-queue-checks.yml/runs?event=merge_group&per_page=100`,
+  );
+  const queueRuns = Array.isArray(queueRunsPage?.workflow_runs) ? queueRunsPage.workflow_runs : [];
+  const newerQueueRun = queueRuns.find((candidate) =>
+    candidate.id > run.id && candidate.conclusion !== "skipped" && mergeQueuePrNumber(candidate.head_branch) === prNumber);
+  if (newerQueueRun) {
+    return { stale: `a newer merge-queue run (${newerQueueRun.id}) exists for PR #${prNumber}` };
   }
 
   const autoReenqueues = queueEvents.filter((event) =>
