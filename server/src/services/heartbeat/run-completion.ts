@@ -1334,6 +1334,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const providerFailure = providerFailureFromError(err);
     let preserveFailedWorkspace = false;
     let runnerRevisionWaitOutcome: string | undefined;
+    let runtimeUpdateWaitScheduled = false;
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const redactFailureText = (text: string) =>
       redactCurrentUserText(identityRedactor.redact(text), currentUserRedactionOptions);
@@ -1541,7 +1542,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         Boolean(nonRetryablePreflightFailureCode(err)) ||
         Boolean(permanentWorkspaceProviderCode) ||
         isWorkspaceSyncConflictFailure(thrownMessage) ||
-        runnerRevisionWaitOutcome === "scheduled",
+        runnerRevisionWaitOutcome === "scheduled" ||
+        runtimeUpdateWaitScheduled,
     });
     try {
       await setWakeupStatus(run.wakeupRequestId, "failed", {
@@ -1612,6 +1614,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               return null;
             })
             : null;
+        runtimeUpdateWaitScheduled =
+          livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE &&
+          workspaceStorageWait?.outcome === "scheduled";
         const nativePreDispatchRetry = storageWait !== null || runnerRevisionWait !== null || workspaceStorageWait !== null ? null
           : !stoppedDuringFailure && predecessorRetirementFallback
             ? await schedulePredecessorRetirementFallbackRetry(livenessRun, agent, predecessorRetirementFallback)
