@@ -188,8 +188,38 @@ describe("runDatabaseBackup", () => {
     // No time limit: the partial carries no deadline.
     const partialNames = fs.readFileSync(partialNamesFile, "utf8").split("\n").filter((name) => name.endsWith(".partial"));
     expect(partialNames).toHaveLength(1);
-    expect(partialNames[0]).toMatch(/^paperclip-.*\.sql\.gz\.partial$/);
+    expect(partialNames[0]).toMatch(/^paperclip-.*\.sql\.gz\.[0-9a-f-]{36}\.partial$/);
     expect(partialNames[0]).not.toContain(".until-");
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("gives backups that start together separate partial files", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-concurrent-partials-");
+    const namesDir = createTempDir("paperclip-db-concurrent-partials-names-");
+    // Each dump waits until both partials exist (or about 5 s pass), then
+    // records the partial names it sees.
+    const script = [
+      "#!/bin/sh",
+      "i=0",
+      `while [ "$(ls '${backupDir}' | grep -c '\\.partial$')" -lt 2 ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done`,
+      `ls '${backupDir}' > '${namesDir}'/names.$$`,
+      "printf 'SELECT 1;\\n-- PostgreSQL database dump complete\\n'",
+      "",
+    ].join("\n");
+    await withBackupLimitEnv({}, () => withPgDumpFixture(backupDir, script, async () => {
+      const backup = () => runDatabaseBackup({
+        connectionString,
+        backupDir,
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+        backupEngine: "pg_dump",
+      });
+      const results = await Promise.all([backup(), backup()]);
+      for (const result of results) expect(fs.existsSync(result.backupFile)).toBe(true);
+    }));
+    const partialNames = new Set(fs.readdirSync(namesDir).flatMap((file) => (
+      fs.readFileSync(path.join(namesDir, file), "utf8").split("\n").filter((name) => name.endsWith(".partial"))
+    )));
+    expect(partialNames.size).toBe(2);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("touches a partial without a deadline so other backups do not treat it as abandoned", async () => {
@@ -541,12 +571,17 @@ describe("runDatabaseBackup", () => {
     // The owner's deadline is in the name. A partial with a passed deadline has
     // no owner, whatever its age. A partial with a future deadline can wait on
     // a lock without writes for longer than this caller's own limit.
-    const expired = partial(`paperclip-20200101-000000.sql.gz.until-${Date.now() - 2 * hourMs}.partial`, 2 * hourMs);
-    const live = partial(`paperclip-20200101-000001.sql.gz.until-${Date.now() + 2 * hourMs}.partial`, 2 * hourMs);
-    // Partials from builds that did not record a deadline expire after a day.
-    const legacyOld = partial("paperclip-20200101-000002.sql.gz.partial", 25 * hourMs);
-    const legacyRecent = partial("paperclip-20200101-000003.sql.gz.partial", 2 * hourMs);
-    const otherPrefix = partial(`other-20200101-000000.sql.gz.until-${Date.now() - 2 * hourMs}.partial`, 2 * hourMs);
+    const runId = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    const expired = partial(`paperclip-20200101-000000.sql.gz.${runId}.until-${Date.now() - 2 * hourMs}.partial`, 2 * hourMs);
+    const live = partial(`paperclip-20200101-000001.sql.gz.${runId}.until-${Date.now() + 2 * hourMs}.partial`, 2 * hourMs);
+    // A partial without a deadline expires after a day without a write.
+    const noDeadlineOld = partial(`paperclip-20200101-000002.sql.gz.${runId}.partial`, 25 * hourMs);
+    const noDeadlineRecent = partial(`paperclip-20200101-000003.sql.gz.${runId}.partial`, 2 * hourMs);
+    // Older builds named partials without a run id.
+    const olderExpired = partial(`paperclip-20200101-000004.sql.gz.until-${Date.now() - 2 * hourMs}.partial`, 2 * hourMs);
+    const legacyOld = partial("paperclip-20200101-000005.sql.gz.partial", 25 * hourMs);
+    const legacyRecent = partial("paperclip-20200101-000006.sql.gz.partial", 2 * hourMs);
+    const otherPrefix = partial(`other-20200101-000000.sql.gz.${runId}.until-${Date.now() - 2 * hourMs}.partial`, 2 * hourMs);
 
     const result = await runDatabaseBackup({
       connectionString,
@@ -562,8 +597,11 @@ describe("runDatabaseBackup", () => {
     });
 
     expect(fs.existsSync(expired)).toBe(false);
+    expect(fs.existsSync(noDeadlineOld)).toBe(false);
+    expect(fs.existsSync(olderExpired)).toBe(false);
     expect(fs.existsSync(legacyOld)).toBe(false);
     expect(fs.existsSync(live)).toBe(true);
+    expect(fs.existsSync(noDeadlineRecent)).toBe(true);
     expect(fs.existsSync(legacyRecent)).toBe(true);
     expect(fs.existsSync(otherPrefix)).toBe(true);
     expect(fs.existsSync(result.backupFile)).toBe(true);

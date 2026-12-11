@@ -111,7 +111,10 @@ const BACKUP_FORCE_KILL_GRACE_MS = 5_000;
 const BACKUP_SIZE_PROBE_INTERVAL_MS = 250;
 const ABANDONED_PARTIAL_GRACE_MS = 10 * 60 * 1000;
 const LEGACY_PARTIAL_STALE_MS = 24 * 60 * 60 * 1000;
-const PARTIAL_DEADLINE_PATTERN = /\.sql\.gz\.until-(\d+)\.partial$/;
+// Each run's partial carries a random run id, and its deadline when it has a
+// time limit. Names without a run id come from older builds.
+const PARTIAL_DEADLINE_PATTERN = /\.sql\.gz\.(?:[0-9a-f-]{36}\.)?until-(\d+)\.partial$/;
+const PARTIAL_NO_DEADLINE_PATTERN = /\.sql\.gz\.(?:[0-9a-f-]{36}\.)?partial$/;
 const BACKUP_VERIFY_TAIL_BYTES = 8 * 1024;
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 const PG_DUMP_COMPLETION_MARKER = "-- PostgreSQL database dump complete";
@@ -258,7 +261,7 @@ function removeAbandonedPartialBackups(backupDir: string, filenamePrefix: string
     if (!name.startsWith(`${filenamePrefix}-`)) continue;
     const deadline = PARTIAL_DEADLINE_PATTERN.exec(name);
     // A partial without a deadline comes from a backup without a time limit.
-    if (!deadline && !name.endsWith(".sql.gz.partial")) continue;
+    if (!deadline && !PARTIAL_NO_DEADLINE_PATTERN.test(name)) continue;
     const fullPath = resolve(backupDir, name);
     try {
       const abandoned = deadline
@@ -1093,11 +1096,14 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   const startedAtMs = Date.now();
   // Never write directly to the published filename. A killed dump leaves only
   // a .partial file, which retention can identify without inspecting contents.
-  // With a time limit, the name carries this backup's deadline, so another
-  // backup can tell when the partial has no owner (see
-  // removeAbandonedPartialBackups).
+  // A random run id keeps backups that start in the same second (a CLI run
+  // and a server run, say) from writing to one file. With a time limit, the
+  // name also carries this backup's deadline, so another backup can tell when
+  // the partial has no owner (see removeAbandonedPartialBackups).
   const deadlineMs = backupDeadlineMs(startedAtMs, guard);
-  const partialFile = deadlineMs === null ? `${backupFile}.partial` : `${backupFile}.until-${deadlineMs}.partial`;
+  const partialFile = deadlineMs === null
+    ? `${backupFile}.${randomUUID()}.partial`
+    : `${backupFile}.${randomUUID()}.until-${deadlineMs}.partial`;
   let writer: BufferedTextWriter | null = null;
   let gzipPipeline: Promise<void> | null = null;
   let watchdog: BackupWatchdog | null = null;
