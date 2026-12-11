@@ -10,6 +10,49 @@ export type OAuthProviderResponseBody =
 
 export type OAuthProviderResponseContentType = "json" | "html" | "text" | "other" | "none";
 
+/**
+ * Allowlisted labels for a successful registration whose client metadata
+ * Paperclip cannot use. Only fixed enum values are recorded: never the
+ * provider's redirect URIs, client material or other free-form text.
+ */
+export type OAuthDcrInvalidField =
+  | "client_id"
+  | "client_secret"
+  | "redirect_uris"
+  | "grant_types"
+  | "response_types"
+  | "token_endpoint_auth_method"
+  | "client_id_issued_at"
+  | "client_secret_expires_at"
+  | "other";
+
+export type OAuthDcrInvalidReason =
+  | "missing"
+  | "invalid_string"
+  | "invalid_array"
+  | "registered_value_mismatch"
+  | "invalid_timestamp"
+  | "client_secret_missing"
+  | "other";
+
+export type OAuthDcrAuthMethodLabel =
+  | "none"
+  | "client_secret_basic"
+  | "client_secret_post"
+  | "private_key_jwt"
+  | "client_secret_jwt"
+  | "tls_client_auth"
+  | "self_signed_tls_client_auth"
+  | "omitted"
+  | "other";
+
+export interface OAuthDcrResponseInvalidDiagnostics {
+  field: OAuthDcrInvalidField;
+  reason: OAuthDcrInvalidReason;
+  requestedAuthMethod: OAuthDcrAuthMethodLabel;
+  registeredAuthMethod: OAuthDcrAuthMethodLabel;
+}
+
 export interface OAuthProviderFailureDiagnostics {
   operation: OAuthProviderFailureOperation;
   httpStatus: number;
@@ -17,12 +60,73 @@ export interface OAuthProviderFailureDiagnostics {
   responseBody?: OAuthProviderResponseBody;
   responseContentType?: OAuthProviderResponseContentType;
   connector?: string;
+  dcrResponseInvalid?: OAuthDcrResponseInvalidDiagnostics;
+}
+
+const DCR_INVALID_FIELDS: ReadonlySet<string> = new Set<OAuthDcrInvalidField>([
+  "client_id",
+  "client_secret",
+  "redirect_uris",
+  "grant_types",
+  "response_types",
+  "token_endpoint_auth_method",
+  "client_id_issued_at",
+  "client_secret_expires_at",
+]);
+
+const DCR_INVALID_REASONS: ReadonlySet<string> = new Set<OAuthDcrInvalidReason>([
+  "missing",
+  "invalid_string",
+  "invalid_array",
+  "registered_value_mismatch",
+  "invalid_timestamp",
+  "client_secret_missing",
+]);
+
+const DCR_AUTH_METHODS: ReadonlySet<string> = new Set<OAuthDcrAuthMethodLabel>([
+  "none",
+  "client_secret_basic",
+  "client_secret_post",
+  "private_key_jwt",
+  "client_secret_jwt",
+  "tls_client_auth",
+  "self_signed_tls_client_auth",
+]);
+
+export function oauthDcrAuthMethodLabel(value: unknown): OAuthDcrAuthMethodLabel {
+  if (value === undefined || value === null) return "omitted";
+  return typeof value === "string" && DCR_AUTH_METHODS.has(value)
+    ? (value as OAuthDcrAuthMethodLabel)
+    : "other";
+}
+
+export function oauthDcrResponseInvalidDiagnostics(input: {
+  field: unknown;
+  reason: unknown;
+  requestedAuthMethod: unknown;
+  registeredAuthMethod: unknown;
+}): OAuthDcrResponseInvalidDiagnostics {
+  return {
+    field: typeof input.field === "string" && DCR_INVALID_FIELDS.has(input.field)
+      ? (input.field as OAuthDcrInvalidField)
+      : "other",
+    reason: typeof input.reason === "string" && DCR_INVALID_REASONS.has(input.reason)
+      ? (input.reason as OAuthDcrInvalidReason)
+      : "other",
+    requestedAuthMethod: oauthDcrAuthMethodLabel(input.requestedAuthMethod),
+    registeredAuthMethod: oauthDcrAuthMethodLabel(input.registeredAuthMethod),
+  };
 }
 
 const recorded = new WeakMap<Error, Readonly<OAuthProviderFailureDiagnostics>>();
 
 export function recordOAuthProviderFailure<T extends Error>(error: T, diagnostics: OAuthProviderFailureDiagnostics): T {
-  recorded.set(error, Object.freeze({ ...diagnostics }));
+  recorded.set(error, Object.freeze({
+    ...diagnostics,
+    ...(diagnostics.dcrResponseInvalid
+      ? { dcrResponseInvalid: Object.freeze({ ...diagnostics.dcrResponseInvalid }) }
+      : {}),
+  }));
   return error;
 }
 
