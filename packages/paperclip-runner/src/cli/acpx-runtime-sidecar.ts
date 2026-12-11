@@ -1612,8 +1612,34 @@ function safeRateLimit(event: unknown): Record<string, unknown> {
     ? Math.min(info.utilization, 10)
     : null;
   const resetsAt = safeNonNegativeNumber(info.resetsAt);
-  if (status === null && utilization === null) return {};
-  return { rateLimit: { status, rateLimitType, utilization, resetsAt } };
+  const unifiedWindows = record(info.unifiedWindows);
+  const sanitizedUnified: Record<string, Record<string, unknown>> = {};
+  for (const [key, entry] of Object.entries(unifiedWindows)) {
+    if (!/^[a-z0-9_]{1,64}$/.test(key)) continue;
+    const bucket = record(entry);
+    if (Object.keys(bucket).length === 0) continue;
+    const bucketUtilization = typeof bucket.utilization === "number" && Number.isFinite(bucket.utilization) && bucket.utilization >= 0
+      ? Math.min(bucket.utilization, 10)
+      : null;
+    const bucketResetsAt = safeNonNegativeNumber(bucket.resetsAt);
+    const bucketStatus = ["allowed", "allowed_warning", "rejected"].includes(String(bucket.status)) ? bucket.status : null;
+    sanitizedUnified[key] = {
+      ...(bucketUtilization !== null ? { utilization: bucketUtilization } : {}),
+      ...(bucketResetsAt !== null ? { resetsAt: bucketResetsAt } : {}),
+      ...(bucketStatus ? { status: bucketStatus } : {}),
+    };
+  }
+  const hasUnified = Object.keys(sanitizedUnified).length > 0;
+  if (status === null && utilization === null && !hasUnified && resetsAt === null) return {};
+  return {
+    rateLimit: {
+      status,
+      rateLimitType,
+      utilization,
+      resetsAt,
+      ...(hasUnified ? { unifiedWindows: sanitizedUnified } : {}),
+    },
+  };
 }
 
 function safeUsage(cost: unknown, breakdown: unknown): Record<string, unknown> {

@@ -10,7 +10,7 @@ import type { CanonicalProviderEvent } from "../provider-events.js";
  * - Codex app-server `account/rateLimits/updated` (sparse RateLimitSnapshot:
  *   primary/secondary windows, credits, rateLimitReachedType).
  * - Claude `usage_update._meta["_claude/rateLimit"]` (SDK rate_limit_event:
- *   one window per event, utilization 0..1, status).
+ *   utilization 0..1 per `unifiedWindows` bucket, or legacy top-level utilization).
  */
 export const PROVIDER_RATE_LIMITS_CATEGORY = "provider.rate_limits";
 export const PROVIDER_RATE_LIMITS_SCHEMA = "paperclip.provider.rate_limits.v1";
@@ -73,6 +73,27 @@ export function windowLabels(minutes: number | null): { label: string; shortLabe
   return { label: `${minutes}-minute window`, shortLabel: `${minutes}m` };
 }
 
+function mergeRateLimitWindow(
+  prior: ProviderRateLimitWindow,
+  window: ProviderRateLimitWindow,
+): ProviderRateLimitWindow {
+  const incomingResetsAt = window.resetsAt;
+  const priorResetsAt = prior.resetsAt;
+  const resetAdvanced = incomingResetsAt !== null
+    && (priorResetsAt === null || Date.parse(incomingResetsAt) > Date.parse(priorResetsAt));
+  let usedPercent = window.usedPercent;
+  if (usedPercent === null) {
+    usedPercent = resetAdvanced ? null : prior.usedPercent;
+  }
+  return {
+    ...window,
+    usedPercent,
+    resetsAt: incomingResetsAt ?? priorResetsAt,
+    windowMinutes: window.windowMinutes ?? prior.windowMinutes,
+    status: window.status ?? prior.status,
+  };
+}
+
 /** Merge a sparse update: windows by id, null fields never clear a known value. */
 export function mergeRateLimitSnapshot(
   previous: ProviderRateLimitSnapshot | null,
@@ -82,13 +103,7 @@ export function mergeRateLimitSnapshot(
   const windows = new Map(previous.windows.map((window) => [window.id, window]));
   for (const window of next.windows) {
     const prior = windows.get(window.id);
-    windows.set(window.id, prior ? {
-      ...window,
-      usedPercent: window.usedPercent ?? prior.usedPercent,
-      resetsAt: window.resetsAt ?? prior.resetsAt,
-      windowMinutes: window.windowMinutes ?? prior.windowMinutes,
-      status: window.status ?? prior.status,
-    } : window);
+    windows.set(window.id, prior ? mergeRateLimitWindow(prior, window) : window);
   }
   return {
     ...next,
@@ -164,6 +179,53 @@ const CLAUDE_WINDOWS: Record<string, { label: string; shortLabel: string; minute
   overage: { label: "Extra usage", shortLabel: "Extra", minutes: null },
 };
 
+function claudeRateLimitStatus(raw: unknown): ProviderRateLimitWindow["status"] {
+  const rawStatus = str(raw);
+  return rawStatus === "allowed" ? "allowed" : rawStatus === "allowed_warning" ? "warning" : rawStatus === "rejected" ? "rejected" : null;
+}
+
+function claudeLegacyUtilizationPercent(
+  utilization: number | null,
+  status: ProviderRateLimitWindow["status"],
+): number | null {
+  if (status === "rejected" && utilization === null) return 100;
+  if (utilization === null) return null;
+  return percent(utilization * 100);
+}
+
+function claudeBucketUtilizationPercent(
+  utilization: number | null,
+  status: ProviderRateLimitWindow["status"],
+): number | null {
+  if (status === "rejected" && utilization === null) return 100;
+  if (utilization === null) return null;
+  return percent(utilization <= 1 ? utilization * 100 : utilization);
+}
+
+function claudeWindowFromBucket(
+  type: string,
+  bucket: Obj,
+  rateLimitType: string | null,
+  topLevel: Obj,
+): ProviderRateLimitWindow | null {
+  const known = CLAUDE_WINDOWS[type] ?? { label: type.replaceAll("_", " "), shortLabel: type, minutes: null };
+  const useTopLevel = rateLimitType === type;
+  const status = claudeRateLimitStatus(
+    bucket.status !== undefined ? bucket.status : useTopLevel ? topLevel.status : undefined,
+  );
+  const utilization = num(bucket.utilization);
+  const resetsAtRaw = bucket.resetsAt !== undefined ? bucket.resetsAt : useTopLevel ? topLevel.resetsAt : undefined;
+  return {
+    id: `claude.${type}`,
+    label: known.label,
+    shortLabel: known.shortLabel,
+    windowMinutes: known.minutes,
+    usedPercent: claudeBucketUtilizationPercent(utilization, status),
+    resetsAt: epochSecondsIso(resetsAtRaw),
+    status,
+  };
+}
+
 /** Normalize Claude's `_claude/rateLimit` (SDK rate_limit_info), merged into the previous snapshot. */
 export function claudeRateLimitSnapshot(
   meta: unknown,
@@ -172,24 +234,54 @@ export function claudeRateLimitSnapshot(
 ): ProviderRateLimitSnapshot | null {
   const info = obj(obj(meta)?.["_claude/rateLimit"]);
   if (!info) return null;
-  const type = str(info.rateLimitType) ?? "five_hour";
-  const known = CLAUDE_WINDOWS[type] ?? { label: type.replaceAll("_", " "), shortLabel: type, minutes: null };
-  const rawStatus = str(info.status);
-  const status = rawStatus === "allowed" ? "allowed" : rawStatus === "allowed_warning" ? "warning" : rawStatus === "rejected" ? "rejected" : null;
-  const utilization = num(info.utilization);
-  const window: ProviderRateLimitWindow = {
-    id: `claude.${type}`,
-    label: known.label,
-    shortLabel: known.shortLabel,
-    windowMinutes: known.minutes,
-    usedPercent: status === "rejected" && utilization === null ? 100 : percent(utilization === null ? null : utilization * 100),
-    resetsAt: epochSecondsIso(info.resetsAt),
-    status,
-  };
+  const unified = obj(info.unifiedWindows);
+  const rateLimitType = str(info.rateLimitType);
+  const windows: ProviderRateLimitWindow[] = [];
+  if (unified) {
+    for (const [type, raw] of Object.entries(unified)) {
+      const bucket = obj(raw);
+      if (!bucket) continue;
+      const window = claudeWindowFromBucket(type, bucket, rateLimitType, info);
+      if (window) windows.push(window);
+    }
+  }
+  if (windows.length === 0) {
+    const type = str(info.rateLimitType) ?? "five_hour";
+    const known = CLAUDE_WINDOWS[type] ?? { label: type.replaceAll("_", " "), shortLabel: type, minutes: null };
+    const status = claudeRateLimitStatus(info.status);
+    const utilization = num(info.utilization);
+    windows.push({
+      id: `claude.${type}`,
+      label: known.label,
+      shortLabel: known.shortLabel,
+      windowMinutes: known.minutes,
+      usedPercent: claudeLegacyUtilizationPercent(utilization, status),
+      resetsAt: epochSecondsIso(info.resetsAt),
+      status,
+    });
+  } else {
+    const type = str(info.rateLimitType);
+    if (type && !windows.some((window) => window.id === `claude.${type}`)) {
+      const utilization = num(info.utilization);
+      const status = claudeRateLimitStatus(info.status);
+      if (utilization !== null || status === "rejected" || info.resetsAt != null) {
+        const known = CLAUDE_WINDOWS[type] ?? { label: type.replaceAll("_", " "), shortLabel: type, minutes: null };
+        windows.push({
+          id: `claude.${type}`,
+          label: known.label,
+          shortLabel: known.shortLabel,
+          windowMinutes: known.minutes,
+          usedPercent: claudeLegacyUtilizationPercent(utilization, status),
+          resetsAt: epochSecondsIso(info.resetsAt),
+          status,
+        });
+      }
+    }
+  }
   const merged = mergeRateLimitSnapshot(previous, {
     schema: PROVIDER_RATE_LIMITS_SCHEMA,
     provider: "anthropic",
-    windows: [window],
+    windows,
     credits: null,
     limitReached: null,
     observedAt,

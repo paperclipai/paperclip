@@ -1853,9 +1853,13 @@ class CodexAcpxSession implements HarnessSession {
     }
   }
 
-  /** Claude reports `rate_limit_event` as `usage_update._meta["_claude/rateLimit"]`. */
-  #observeRateLimits(event: { _meta?: unknown }, turnId: string): void {
-    const next = claudeRateLimitSnapshot(event._meta, this.#rateLimits, this.#now().toISOString());
+  #observeRateLimits(event: { _meta?: unknown; rateLimit?: unknown }, turnId: string): void {
+    const raw = event as Record<string, unknown>;
+    const sanitized = raw.rateLimit;
+    const meta = sanitized !== undefined && sanitized !== null
+      ? { "_claude/rateLimit": sanitized }
+      : event._meta;
+    const next = claudeRateLimitSnapshot(meta, this.#rateLimits, this.#now().toISOString());
     if (!next) return;
     if (rateLimitSnapshotChanged(this.#rateLimits, next)) {
       const itemId = `${turnId}:rate-limits:${++this.#rateLimitNoticeSequence}`;
