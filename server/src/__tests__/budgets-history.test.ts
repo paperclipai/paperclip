@@ -31,7 +31,7 @@ describe.skipIf(!support.supported)("budget history for deleted scopes", () => {
     return { companyId, agentId, policy: policy! };
   }
 
-  it("reads exposure in batches for a company with many budget policies", async () => {
+  it("reads exposure and scope details in batches for a company with many budget policies", async () => {
     const { companyId } = await fixture();
     const fixtures = Array.from({ length: 24 }, (_, index) => ({
       id: randomUUID(), companyId, name: `Budget agent ${index}`, role: "engineer",
@@ -57,7 +57,7 @@ describe.skipIf(!support.supported)("budget history for deleted scopes", () => {
         windowKind: index % 2 === 0 ? "calendar_month_utc" : "lifetime",
       });
     }
-    expect(statementCount).toBeLessThanOrEqual(overview.policies.length + 8);
+    expect(statementCount).toBeLessThanOrEqual(12);
   });
 
   it.each(["agent", "project"] as const)("keeps current budgets and deleted %s policy/incident history readable without changing stored rows", async scopeType => {

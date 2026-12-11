@@ -8,7 +8,7 @@ import { notifyExternalObjectRefresh } from "./external-object-refresh-notificat
 import { notifyApprovalWork } from "./approval-work-notifications.js";
 import { notifyAttentionRetentionWork, notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { addCents, compareCents, normalizeCents } from "@paperclipai/shared";
-import { and, desc, eq, inArray, sql, or, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, notInArray, sql, or, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 
 import {
@@ -112,69 +112,57 @@ function normalizeScopeName(scopeType: BudgetScopeType, name: string) {
   return name.trim().length > 0 ? name : scopeType;
 }
 
-async function resolveScopeRecord(db: Db, scopeType: BudgetScopeType, scopeId: string): Promise<ScopeRecord> {
-  if (scopeType === "company") {
-    const row = await db
-      .select({
-        companyId: companies.id,
-        name: companies.name,
-        status: companies.status,
-        pauseReason: companies.pauseReason,
-        pausedAt: companies.pausedAt,
-      })
-      .from(companies)
-      .where(eq(companies.id, scopeId))
-      .then((rows) => rows[0] ?? null);
-    if (!row) throw notFound("Company not found");
-    return {
-      companyId: row.companyId,
-      name: row.name,
-      paused: row.status === "paused" || Boolean(row.pausedAt),
-      pauseReason: (row.pauseReason as ScopeRecord["pauseReason"]) ?? null,
-      budgetHeld: row.pauseReason === "budget",
-    };
-  }
+const companyScopeFields = {
+  companyId: companies.id, name: companies.name, status: companies.status,
+  pauseReason: companies.pauseReason, pausedAt: companies.pausedAt,
+};
+const agentScopeFields = {
+  companyId: agents.companyId, name: agents.name, status: agents.status,
+  pauseReason: agents.pauseReason, lifecycleHolds: agents.lifecycleHolds,
+};
+const projectScopeFields = {
+  companyId: projects.companyId, name: projects.name,
+  pauseReason: projects.pauseReason, pausedAt: projects.pausedAt,
+};
 
-  if (scopeType === "agent") {
-    const row = await db
-      .select({
-        companyId: agents.companyId,
-        name: agents.name,
-        status: agents.status,
-        pauseReason: agents.pauseReason,
-        lifecycleHolds: agents.lifecycleHolds,
-      })
-      .from(agents)
-      .where(eq(agents.id, scopeId))
-      .then((rows) => rows[0] ?? null);
-    if (!row) throw notFound("Agent not found");
-    return {
-      companyId: row.companyId,
-      name: row.name,
-      paused: row.status === "paused",
-      pauseReason: (row.pauseReason as ScopeRecord["pauseReason"]) ?? null,
-      budgetHeld: row.lifecycleHolds.includes("budget"),
-    };
-  }
-
-  const row = await db
-    .select({
-      companyId: projects.companyId,
-      name: projects.name,
-      pauseReason: projects.pauseReason,
-      pausedAt: projects.pausedAt,
-    })
-    .from(projects)
-    .where(eq(projects.id, scopeId))
-    .then((rows) => rows[0] ?? null);
-  if (!row) throw notFound("Project not found");
+function scopeRecord(row: {
+  companyId: string;
+  name: string;
+  status?: string;
+  pausedAt?: Date | null;
+  pauseReason: string | null;
+  lifecycleHolds?: readonly string[];
+}): ScopeRecord {
   return {
     companyId: row.companyId,
     name: row.name,
-    paused: Boolean(row.pausedAt),
+    paused: row.status === "paused" || Boolean(row.pausedAt),
     pauseReason: (row.pauseReason as ScopeRecord["pauseReason"]) ?? null,
-    budgetHeld: row.pauseReason === "budget",
+    budgetHeld: row.lifecycleHolds?.includes("budget") ?? row.pauseReason === "budget",
   };
+}
+
+async function resolveScopeRecord(db: Db, scopeType: BudgetScopeType, scopeId: string): Promise<ScopeRecord> {
+  if (scopeType === "company") {
+    const [row] = await db.select(companyScopeFields).from(companies).where(eq(companies.id, scopeId));
+    if (!row) throw notFound("Company not found");
+    return scopeRecord(row);
+  }
+
+  if (scopeType === "agent") {
+    const [row] = await db.select(agentScopeFields).from(agents).where(eq(agents.id, scopeId));
+    if (!row) throw notFound("Agent not found");
+    return scopeRecord(row);
+  }
+
+  const [row] = await db.select(projectScopeFields).from(projects).where(eq(projects.id, scopeId));
+  if (!row) throw notFound("Project not found");
+  return scopeRecord(row);
+}
+
+function deletedScopeRecord(companyId: string, scopeType: "agent" | "project"): ScopeRecord {
+  return { companyId, name: scopeType === "agent" ? "Deleted agent" : "Deleted project",
+    paused: false, pauseReason: null, budgetHeld: false };
 }
 
 async function resolveSummaryScopeRecord(db: Db, companyId: string, scopeType: BudgetScopeType, scopeId: string): Promise<ScopeRecord> {
@@ -183,8 +171,7 @@ async function resolveSummaryScopeRecord(db: Db, companyId: string, scopeType: B
     scope = await resolveScopeRecord(db, scopeType, scopeId);
   } catch (error) {
     if (!(error instanceof HttpError) || error.status !== 404 || (scopeType !== "agent" && scopeType !== "project")) throw error;
-    return { companyId, name: scopeType === "agent" ? "Deleted agent" : "Deleted project",
-      paused: false, pauseReason: null, budgetHeld: false };
+    return deletedScopeRecord(companyId, scopeType);
   }
   if (scope.companyId !== companyId) throw notFound("Budget scope not found");
   return scope;
@@ -493,9 +480,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       .orderBy(desc(budgetPolicies.updatedAt));
   }
 
-  async function buildPolicySummary(policy: PolicyRow, precomputedSpend?: ObservedSpend): Promise<BudgetPolicySummary> {
-    const scope = await resolveSummaryScopeRecord(db, policy.companyId, policy.scopeType as BudgetScopeType, policy.scopeId);
-    const observed = precomputedSpend ?? await computeObservedSpend(db, policy, now);
+  function buildPolicySummary(policy: PolicyRow, scope: ScopeRecord, observed: ObservedSpend): BudgetPolicySummary {
     const { total: observedAmount, totalExact: observedAmountExact, unpricedEventCount, pendingRunCount } = observed;
     const { windowStart: start, windowEnd: end } = observed;
     const amount = policy.isActive ? policy.amount : 0;
@@ -994,17 +979,36 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         },
       });
 
-      return buildPolicySummary(row);
+      const savedScope = await resolveSummaryScopeRecord(db, companyId, row.scopeType as BudgetScopeType, row.scopeId);
+      return buildPolicySummary(row, savedScope, await computeObservedSpend(db, row, now));
     },
 
     /** The `activeIncidents` of `overview`, without the spend of every policy. */
     openIncidents: listOpenIncidents,
 
     overview: async (companyId: string): Promise<BudgetOverview> => {
-      const rows = await listPolicyRows(companyId);
-      const spend = await computeObservedSpends(db, rows, now, overviewExposureBatchSize);
-      const summaries = rows.map((policy, index) => ({ policy, spend: spend[index] }));
-      const policies = await mapBudgetReads(summaries, ({ policy, spend }) => buildPolicySummary(policy, spend));
+      const rows = await db.select({
+        policy: budgetPolicies, company: companyScopeFields, agent: agentScopeFields, project: projectScopeFields,
+      })
+        .from(budgetPolicies)
+        // Join by scope identity so a missing scope and a foreign scope remain distinguishable.
+        .leftJoin(companies, and(eq(budgetPolicies.scopeType, "company"), eq(budgetPolicies.scopeId, companies.id)))
+        .leftJoin(agents, and(eq(budgetPolicies.scopeType, "agent"), eq(budgetPolicies.scopeId, agents.id)))
+        .leftJoin(projects, and(notInArray(budgetPolicies.scopeType, ["company", "agent"]), eq(budgetPolicies.scopeId, projects.id)))
+        .where(eq(budgetPolicies.companyId, companyId))
+        .orderBy(desc(budgetPolicies.updatedAt));
+      const scopes = rows.map(({ policy, company, agent, project }) => {
+        const scopeType = policy.scopeType as BudgetScopeType;
+        const row = company ?? agent ?? project;
+        if (row) {
+          if (row.companyId !== companyId) throw notFound("Budget scope not found");
+          return scopeRecord(row);
+        }
+        if (scopeType === "agent" || scopeType === "project") return deletedScopeRecord(companyId, scopeType);
+        throw notFound(scopeType === "company" ? "Company not found" : "Project not found");
+      });
+      const spend = await computeObservedSpends(db, rows.map(({ policy }) => policy), now, overviewExposureBatchSize);
+      const policies = rows.map(({ policy }, index) => buildPolicySummary(policy, scopes[index], spend[index]));
       const activeIncidents = await listOpenIncidents(companyId);
       return {
         companyId,
