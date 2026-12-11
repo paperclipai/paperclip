@@ -1264,11 +1264,21 @@ function StreamlinedIssuesList({
     selectedCompanyId,
     issueIdsForExternalObjectSummaries,
   );
+  const { data: labels } = useQuery({
+    queryKey: queryKeys.issues.labels(selectedCompanyId!),
+    queryFn: () => issuesApi.listLabels(selectedCompanyId!),
+    enabled: !!selectedCompanyId,
+  });
+  const labelCatalogById = useMemo(
+    () => new Map((labels ?? []).map((label) => [label.id, label])),
+    [labels],
+  );
   const issueFilterContext = useMemo(() => ({
     ...issueFilterWorkspaceContext,
     externalObjectSummaryByIssueId,
     externalObjectSummariesReady: externalObjectSummariesReady && !externalObjectSummariesLoading,
-  }), [externalObjectSummariesLoading, externalObjectSummariesReady, externalObjectSummaryByIssueId, issueFilterWorkspaceContext]);
+    labelCatalogById,
+  }), [externalObjectSummariesLoading, externalObjectSummariesReady, externalObjectSummaryByIssueId, issueFilterWorkspaceContext, labelCatalogById]);
   const externalObjectFilterLoading = hasExternalObjectStatusFilters
     && externalObjectSummariesLoading
     && !externalObjectSummariesReady;
@@ -1355,12 +1365,6 @@ function StreamlinedIssuesList({
       currentStepIssueId: currentStepIssue?.id ?? null,
     };
   }, [checklistAffordanceEnabled, filtered, issueById, viewState.nestingEnabled]);
-
-  const { data: labels } = useQuery({
-    queryKey: queryKeys.issues.labels(selectedCompanyId!),
-    queryFn: () => issuesApi.listLabels(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
-  });
 
   const activeFilterCount = countActiveIssueFilters(viewState, enableAgentCreatedVisibilityFilter);
   const boardHighVolume = viewState.viewMode === "board" && filtered.length > KANBAN_BOARD_HIGH_VOLUME_THRESHOLD;
@@ -2054,7 +2058,7 @@ function StreamlinedIssuesList({
             agents={agents}
             creators={creatorOptions}
             projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
-            labels={labels?.map((label) => ({ id: label.id, name: label.name, color: label.color }))}
+            labels={labels}
             currentUserId={currentUserId}
             enableExternalObjectFilters={externalObjectsEnabled}
             enableAgentCreatedVisibilityFilter={enableAgentCreatedVisibilityFilter}

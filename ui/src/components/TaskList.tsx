@@ -12,6 +12,7 @@ import { IssueGroupHeader } from "./IssueGroupHeader";
 import { TaskListColumnHeader, TaskListColumnSettings, TaskListViewport } from "./TaskListColumns";
 import { TaskRowGroup } from "./TaskRowGroup";
 import { UnifiedRowLabelsCell } from "./UnifiedLabels";
+import { useOptionalCompanyLabelCatalog } from "../hooks/useOptionalCompanyLabelCatalog";
 import { Button } from "./ui/button";
 import { useTaskRowBudget } from "../hooks/useTaskRowBudget";
 import { AgentAvatar, type AvatarAgent } from "./AgentAvatar";
@@ -107,6 +108,8 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
   const [localCollapsed, setLocalCollapsed] = useState<ReadonlySet<string>>(new Set());
   const collapsed = collapsedIds ?? localCollapsed;
   const setCollapsed = onCollapsedIdsChange ?? setLocalCollapsed;
+  const catalogCompanyId = preloadCompanyId ?? items[0]?.issue.companyId ?? null;
+  const companyLabelCatalog = useOptionalCompanyLabelCatalog(catalogCompanyId);
   const byId = new Map(allItems.map(item => [item.issue.id, item]));
   const visibleById = new Map(items.map(item => [item.issue.id, item]));
   const ordered = sortIssues(items.map(item => item.issue), taskListOrderToIssueSort(sort ?? defaultTaskListSort), issue => {
@@ -163,7 +166,7 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
             ) : null,
             project: issue.project?.name,
             parentTask: parent ? <span><span className="font-mono">{parent.identifier}</span> {parent.title}</span> : undefined,
-            tags: <UnifiedRowLabelsCell issue={issue} />,
+            tags: <UnifiedRowLabelsCell issue={issue} catalog={companyLabelCatalog} />,
             worktree: branch ? <span className="inline-flex items-center gap-1.5"><GitBranch className="size-3 shrink-0" aria-hidden />{branch}</span> : undefined,
             lastUpdated: timeAgo(issueUpdatedTime(issue)),
           }}

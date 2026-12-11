@@ -452,6 +452,38 @@ export function PropertiesPaneStatesScene() {
     "paperclip.source": "sentry",
   });
 
+  const [storyCatalog, setStoryCatalog] = useState<IssueLabel[]>(INITIAL_STORY_CATALOG);
+  const handleStorySaveColor = (input: {
+    existing?: IssueLabel;
+    labelKey: string;
+    labelValue: string | null;
+    name: string;
+    color: string;
+  }): IssueLabel => {
+    const saved: IssueLabel = input.existing
+      ? { ...input.existing, color: input.color, updatedAt: new Date() }
+      : {
+          id: `story-${input.labelKey}-${input.labelValue ?? "tag"}`,
+          companyId: STORY_COMPANY_ID,
+          name: input.name,
+          labelKey: input.labelKey,
+          labelValue: input.labelValue,
+          color: input.color,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
+    setStoryCatalog((prev) => {
+      const idx = prev.findIndex((item) => item.id === saved.id);
+      if (idx !== -1) {
+        const next = [...prev];
+        next[idx] = saved;
+        return next;
+      }
+      return [...prev, saved];
+    });
+    return saved;
+  };
+
   return (
     <StoryShell
       title="3 · Properties pane states (Empty, Dense, Read-only)"
@@ -467,7 +499,8 @@ export function PropertiesPaneStatesScene() {
               <IssueUnifiedLabelsRow
                 issue={{ id: "empty-issue", kvLabels: emptyKv, labels: [], labelIds: [] }}
                 companyId={STORY_COMPANY_ID}
-                catalog={INITIAL_STORY_CATALOG}
+                catalog={storyCatalog}
+                onSaveLabelColor={handleStorySaveColor}
                 onUpdateKvLabels={(p) => {
                   const next = applyStoryKvMutation(emptyKv, p);
                   setEmptyKv(next);
@@ -487,7 +520,8 @@ export function PropertiesPaneStatesScene() {
               <IssueUnifiedLabelsRow
                 issue={{ id: "dense-issue", kvLabels: denseKv, labels: [], labelIds: [] }}
                 companyId={STORY_COMPANY_ID}
-                catalog={INITIAL_STORY_CATALOG}
+                catalog={storyCatalog}
+                onSaveLabelColor={handleStorySaveColor}
                 onUpdateKvLabels={(p) => {
                   const next = applyStoryKvMutation(denseKv, p);
                   setDenseKv(next);

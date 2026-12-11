@@ -15,6 +15,7 @@ import {
   type BoardEventView,
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
+import { sqlEffectiveLabelKey } from "./issue-visibility.js";
 import { publishLiveEvent } from "./live-events.js";
 
 export type DbOrTx = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -250,9 +251,10 @@ export async function appendBoardEvents(
 
     let payloadExpr: SQL = sql`${payloadJson}::jsonb`;
     if (issueIdVal && (!hasExplicitIssueKv || !hasExplicitTagLabels)) {
+      const effectiveKeySql = sqlEffectiveLabelKey();
       const kvSelectSql = sql`coalesce((
         select coalesce((
-          select jsonb_object_agg(coalesce(l.label_key, l.name), '')
+          select jsonb_object_agg(${effectiveKeySql}, '')
           from ${issueLabels} il
           inner join ${labels} l on l.id = il.label_id
           where il.issue_id = i.id and il.company_id = i.company_id
@@ -269,13 +271,13 @@ export async function appendBoardEvents(
           where i.id = ${issueIdVal}::uuid and i.company_id = ${input.companyId}::uuid
             and e.val = '' and e.key not like 'paperclip.%'
           union
-          select coalesce(l.label_key, l.name) as tag_name
+          select ${effectiveKeySql} as tag_name
           from ${issueLabels} il
           inner join ${labels} l on l.id = il.label_id
           inner join ${issues} i on i.id = il.issue_id
           where il.issue_id = ${issueIdVal}::uuid and il.company_id = ${input.companyId}::uuid
             and (l.label_value is null or l.label_value = '')
-            and not jsonb_exists(i.kv_labels, coalesce(l.label_key, l.name))
+            and not jsonb_exists(i.kv_labels, ${effectiveKeySql})
         ) unified_tags
       ), '[]'::jsonb)`;
       if (!hasExplicitIssueKv && !hasExplicitTagLabels) {

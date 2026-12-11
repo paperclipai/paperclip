@@ -275,6 +275,9 @@ export function resolveAsanaLabelSwatch(
 
 export function resolveLabelColorHex(colorOrId: string): string | null {
   const trimmed = colorOrId.trim();
+  if (trimmed.toLowerCase() === "none") {
+    return "none";
+  }
   if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
     return trimmed.toLowerCase();
   }

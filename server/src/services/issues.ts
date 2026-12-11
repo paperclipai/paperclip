@@ -3490,10 +3490,16 @@ async function withIssueLabels(
 ): Promise<IssueWithLabels[]> {
   if (rows.length === 0) return [];
   const issueIds = rows.map((row) => row.id);
-  const companyIds = rows.map((row) => row.companyId);
+  const companyIdsNeedingCatalog = rows
+    .filter((row) =>
+      Object.values(row.kvLabels ?? {}).some((value) => value === ""),
+    )
+    .map((row) => row.companyId);
   const [labelsByIssueId, catalogByCompanyId, watchdogByIssueId] = await Promise.all([
     labelMapForIssues(dbOrTx, issueIds),
-    companyLabelCatalogMap(dbOrTx, companyIds),
+    companyIdsNeedingCatalog.length > 0
+      ? companyLabelCatalogMap(dbOrTx, companyIdsNeedingCatalog)
+      : Promise.resolve(new Map<string, IssueLabelRow[]>()),
     options?.omitWatchdog
       ? Promise.resolve(new Map<string, IssueWatchdogSummary>())
       : watchdogMapForIssues(dbOrTx, rows),
@@ -13670,73 +13676,92 @@ export function issueService(db: Db) {
     createLabel: async (
       companyId: string,
       data: CreateIssueLabel,
-    ) => {
-      const labelValue =
-        data.labelValue !== undefined &&
-        data.labelValue !== null &&
-        data.labelValue.trim().length > 0
-          ? data.labelValue.trim()
-          : null;
-      const labelKey =
-        data.labelKey ?? normalizeLabelNameToKvKey(data.name ?? "label");
-      const name =
-        data.name?.trim() ||
-        (labelValue ? `${labelKey}=${labelValue}` : labelKey);
+    ) =>
+      db.transaction(async (tx) => {
+        const labelValue =
+          data.labelValue !== undefined &&
+          data.labelValue !== null &&
+          data.labelValue.trim().length > 0
+            ? data.labelValue.trim()
+            : null;
+        const labelKey =
+          data.labelKey ?? normalizeLabelNameToKvKey(data.name ?? "label");
+        const name =
+          data.name?.trim() ||
+          (labelValue ? `${labelKey}=${labelValue}` : labelKey);
 
-      const existingRows = await db
-        .select()
-        .from(labels)
-        .where(eq(labels.companyId, companyId));
-      const matchingExisting = existingRows.find((row) => {
-        if (row.name === name) return true;
-        const rowVal =
-          row.labelValue && row.labelValue.length > 0 ? row.labelValue : null;
-        return (
-          effectiveLabelCatalogKey(row) === labelKey && rowVal === labelValue
+        const existingRows = await tx
+          .select()
+          .from(labels)
+          .where(eq(labels.companyId, companyId));
+
+        const matchingKeyVal = existingRows.find((row) => {
+          const rowVal =
+            row.labelValue && row.labelValue.length > 0 ? row.labelValue : null;
+          return (
+            effectiveLabelCatalogKey(row) === labelKey && rowVal === labelValue
+          );
+        });
+
+        const conflictingByName = existingRows.find(
+          (row) => row.name === name && row.id !== matchingKeyVal?.id,
         );
-      });
+        if (conflictingByName) {
+          throw conflict(
+            `A label named "${name}" already exists for a different key or value`,
+          );
+        }
 
-      if (matchingExisting) {
-        const [updated] = await db
-          .update(labels)
-          .set({
+        if (matchingKeyVal) {
+          const [updated] = await tx
+            .update(labels)
+            .set({
+              name,
+              labelKey,
+              labelValue,
+              color: data.color,
+              updatedAt: new Date(),
+            })
+            .where(eq(labels.id, matchingKeyVal.id))
+            .returning();
+          return updated;
+        }
+
+        const [created] = await tx
+          .insert(labels)
+          .values({
+            companyId,
             name,
             labelKey,
             labelValue,
             color: data.color,
-            updatedAt: new Date(),
           })
-          .where(eq(labels.id, matchingExisting.id))
           .returning();
-        return updated;
-      }
+        return created;
+      }),
 
-      const [created] = await db
-        .insert(labels)
-        .values({
-          companyId,
-          name,
-          labelKey,
-          labelValue,
-          color: data.color,
-        })
-        .returning();
-      return created;
-    },
-
-    updateLabel: async (id: string, data: UpdateIssueLabel) => {
-      const patch: Partial<typeof labels.$inferInsert> = {
-        updatedAt: new Date(),
-      };
-      if (data.name !== undefined) patch.name = data.name.trim();
-      if (data.color !== undefined) patch.color = data.color;
-      const [updated] = await db
-        .update(labels)
-        .set(patch)
-        .where(eq(labels.id, id))
-        .returning();
-      return updated ?? null;
-    },
+    updateLabel: async (id: string, data: UpdateIssueLabel) =>
+      db.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(labels)
+          .where(eq(labels.id, id));
+        if (!existing) return null;
+        const patch: Partial<typeof labels.$inferInsert> = {
+          updatedAt: new Date(),
+        };
+        if (data.name !== undefined) patch.name = data.name.trim();
+        if (data.color !== undefined) patch.color = data.color;
+        if (!existing.labelKey) {
+          patch.labelKey = effectiveLabelCatalogKey(existing);
+        }
+        const [updated] = await tx
+          .update(labels)
+          .set(patch)
+          .where(eq(labels.id, id))
+          .returning();
+        return updated ?? null;
+      }),
 
     deleteLabel: async (id: string) => db.transaction(async tx => {
       const [label] = await tx.select({ companyId: labels.companyId }).from(labels).where(eq(labels.id, id));

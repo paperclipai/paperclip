@@ -2365,7 +2365,7 @@ export function IssueProperties({
         <IssueUnifiedLabelsRow
           issue={issue}
           companyId={companyId}
-          catalog={labels ?? []}
+          catalog={labels}
           canEdit={canEditKvLabels}
           onUpdateKvLabels={onUpdateKvLabels}
           onUpdateLegacyIssue={onUpdate}

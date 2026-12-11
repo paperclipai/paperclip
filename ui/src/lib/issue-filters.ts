@@ -10,9 +10,6 @@ import {
 export function filterTokenForCatalogLabel(
   label: Pick<IssueLabel, "id" | "name" | "labelKey" | "labelValue">,
 ): string {
-  if (label.labelValue != null && label.labelValue !== "") {
-    return `${effectiveLabelCatalogKey(label)}=${label.labelValue}`;
-  }
   return label.id;
 }
 
@@ -35,6 +32,7 @@ export type IssueFilterWorkspaceContext = {
   defaultProjectWorkspaceIdByProjectId?: ReadonlyMap<string, string>;
   externalObjectSummaryByIssueId?: ReadonlyMap<string, ExternalObjectSummary>;
   externalObjectSummariesReady?: boolean;
+  labelCatalogById?: ReadonlyMap<string, IssueLabel>;
 };
 
 export type IssueFilterState = {
@@ -458,7 +456,9 @@ export function applyIssueFilters(
   }
   if (state.labels.length > 0) {
     result = result.filter((issue) =>
-      state.labels.some((token) => matchesUnifiedIssueLabelFilter(issue, token)),
+      state.labels.some((token) =>
+        matchesUnifiedIssueLabelFilter(issue, token, workspaceContext.labelCatalogById),
+      ),
     );
   }
   if (state.projects.length > 0) {

@@ -4,6 +4,8 @@ import type { IssueLabel } from "@paperclipai/shared";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import type { CompanyUserProfile } from "../lib/company-members";
+import { useOptionalCompanyLabelCatalog } from "../hooks/useOptionalCompanyLabelCatalog";
+import { useCompany } from "../context/CompanyContext";
 import { cn } from "../lib/utils";
 import { UnifiedLabelPill } from "./UnifiedLabels";
 
@@ -102,12 +104,24 @@ export const ActorProfileIdentity = memo(function ActorProfileIdentity({
 export const CommentKvLabelsBar = memo(function CommentKvLabelsBar({
   kvLabels,
   catalog,
+  companyId,
   className,
 }: {
   kvLabels?: Record<string, string> | null;
   catalog?: readonly IssueLabel[];
+  companyId?: string | null;
   className?: string;
 }) {
+  let contextCompanyId: string | null = null;
+  try {
+    contextCompanyId = useCompany().selectedCompanyId;
+  } catch {
+    contextCompanyId = null;
+  }
+  const effectiveCatalog = useOptionalCompanyLabelCatalog(
+    companyId ?? contextCompanyId,
+    catalog,
+  );
   const entries = useMemo(() => {
     if (!kvLabels) return [];
     return Object.entries(kvLabels).filter(
@@ -127,7 +141,7 @@ export const CommentKvLabelsBar = memo(function CommentKvLabelsBar({
           key={key}
           labelKey={key}
           value={value}
-          catalog={catalog}
+          catalog={effectiveCatalog}
         />
       ))}
     </div>

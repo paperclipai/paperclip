@@ -3,6 +3,7 @@ import { includeTaskListAncestors, type TaskListItem } from "@/components/TaskLi
 import { applyIssueFilters, countActiveIssueFilters, defaultIssueFilterState, type IssueFilterState } from "@/lib/issue-filters";
 import { loadTaskListView, matchesTaskListView, saveTaskListView, type TaskListView } from "@/lib/task-list-views";
 import { useIssueUpdatedFilterNow } from "./useIssueUpdatedFilterNow";
+import { useOptionalCompanyLabelCatalog } from "./useOptionalCompanyLabelCatalog";
 
 type CreatorOption = { id: string; label: string; kind: "agent" | "user" };
 const expanded: ReadonlySet<string> = new Set();
@@ -49,7 +50,12 @@ export function useTaskListCollection({ items, companyId, userId, viewStorageKey
     const id = `${kind}:${rawId}`;
     creatorsById.set(id, { id, kind, label: item.createdBy || rawId });
   }
-  const filteredIds = new Set(applyIssueFilters(companyIssues, filters, userId, false, liveIssueIds, undefined, updatedFilterNow).map(issue => issue.id));
+  const companyLabelCatalog = useOptionalCompanyLabelCatalog(companyId);
+  const labelCatalogById = useMemo(
+    () => new Map(companyLabelCatalog.map((label) => [label.id, label])),
+    [companyLabelCatalog],
+  );
+  const filteredIds = new Set(applyIssueFilters(companyIssues, filters, userId, false, liveIssueIds, { labelCatalogById }, updatedFilterNow).map(issue => issue.id));
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const matchingItems = companyItems.filter(item => filteredIds.has(item.issue.id)
     && matchesTaskListView(view, item.issue, Boolean(item.unread), userId)
