@@ -12,7 +12,7 @@ export const QUERY_CACHE_MAX_AGE = 24 * 60 * 60 * 1000;
 export const QUERY_CACHE_MAX_ISSUES = 20;
 const MAX_LINK_PREVIEWS = 100;
 const MAX_RECORD_BYTES = 2 * 1024 * 1024;
-const REVISION_PREFIX = "paperclip:query-cache-revision:";
+export const REVISION_PREFIX = "paperclip:query-cache-revision:";
 const controllers = new WeakMap<QueryClient, { clear: () => void; open?: (issueId: string) => void }>();
 /** Per client: each restored query's hash and the read time it was restored with. */
 const restoredReads = new WeakMap<QueryClient, Map<string, number>>();
@@ -158,10 +158,17 @@ export function recordTaskOpen(client: QueryClient, issue: { id: string }) {
  * re-save its records, and the records are removed. Use it when the server
  * reports another account, or none, than the one whose reads are saved.
  */
-export function revokeSavedReads(keepUserId: string | null, storage: CacheStorage | null = browserStorage()) {
+export function revokeSavedReads(
+  keepUserId: string | null,
+  previousOwners: Iterable<string> = [],
+  storage: CacheStorage | null = browserStorage(),
+) {
   if (!storage) return;
   try {
-    const users = new Set<string>();
+    // A tab's own session listener can remove a previous owner's records
+    // before this runs, so the caller names that owner explicitly: its
+    // revision and clear token are still published to the other tabs.
+    const users = new Set<string>(previousOwners);
     for (const key of storageKeys(storage)) {
       if (!key.startsWith(QUERY_CACHE_PREFIX) || key === QUERY_CACHE_ACTIVE) continue;
       const encoded = key.slice(QUERY_CACHE_PREFIX.length).split(":")[0];

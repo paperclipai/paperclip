@@ -50,6 +50,16 @@ describe("deleteStagedIssueFileStore", () => {
     expect(await store.readStagedIssueFiles("draft-b")).toHaveLength(1);
   });
 
+  it("records the pending marker before its first await, so a page closed right after still deletes", async () => {
+    const store = await import("./staged-issue-files");
+    await store.writeStagedIssueFiles("draft-a", [stagedFile("one")], []);
+
+    const deleting = store.deleteStagedIssueFileStore();
+    expect(localStorage.getItem(store.STAGED_FILES_PENDING_DELETE_KEY)).not.toBeNull();
+    await expect(deleting).resolves.toBe(true);
+    expect(localStorage.getItem(store.STAGED_FILES_PENDING_DELETE_KEY)).toBeNull();
+  });
+
   it("finishes the delete once another tab closes its connection", async () => {
     const store = await import("./staged-issue-files");
     await store.writeStagedIssueFiles("draft-a", [stagedFile("one")], []);

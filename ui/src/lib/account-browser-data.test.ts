@@ -109,6 +109,17 @@ describe("account browser data", () => {
     expectDeviceSettingsKept();
   });
 
+  it("publishes the previous owner's revocation even when its saved pages are already gone", async () => {
+    setOwners("alice", "alice");
+    // The saved-page cache's own session listener removed alice's records first.
+    localStorage.setItem(QUERY_CACHE_ACTIVE, "alice");
+
+    await reconcileBrowserDataOwner("bob");
+
+    expect(JSON.parse(localStorage.getItem(QUERY_CACHE_CLEARED) ?? "null")).toMatchObject({ userId: "alice" });
+    expect(localStorage.getItem("paperclip:query-cache-revision:alice")).not.toBeNull();
+  });
+
   it("clears the data when the server reports that no account is signed in", async () => {
     setOwners("alice", "alice");
     seedAccountData("alice");

@@ -92,6 +92,9 @@ export async function writeStagedIssueFiles(key: string, files: StagedIssueFile[
  * marker makes the next open finish it first.
  */
 export async function deleteStagedIssueFileStore(): Promise<boolean> {
+  // Written before the first await: callers record the new owner right after
+  // calling this, and a page closed in between must still delete the store.
+  if (typeof indexedDB !== "undefined") setPendingDelete(true);
   const open = database;
   database = undefined;
   try { (await open)?.close(); } catch { /* The store never opened. */ }

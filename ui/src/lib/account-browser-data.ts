@@ -1,6 +1,7 @@
 import { hashKey, type QueryClient } from "@tanstack/react-query";
 import { queryKeys } from "./queryKeys";
-import { revokeSavedReads } from "./persisted-query-cache";
+import { DEVICE_STORAGE_KEYS } from "./device-storage";
+import { QUERY_CACHE_CLEARED, QUERY_CACHE_PREFIX, REVISION_PREFIX, revokeSavedReads } from "./persisted-query-cache";
 import { STAGED_FILES_PENDING_DELETE_KEY, deleteStagedIssueFileStore } from "./staged-issue-files";
 
 /**
@@ -27,34 +28,18 @@ export const BROWSER_DATA_OWNER_KEY = "paperclip:browser-data-owner";
 export const SIGNED_OUT_OWNER = "signed-out";
 
 /**
- * Keys that describe this device or a sign-in in progress, not an account's
- * data. Everything else is cleared. The saved page cache is listed because it
- * has its own revocation protocol, which `revokeSavedReads` follows.
+ * Keys that are kept: the device keys each owner module registers in
+ * `device-storage.ts`, and this module's own bookkeeping. Everything else is
+ * cleared. The saved page cache is listed because it has its own revocation
+ * protocol, which `revokeSavedReads` follows.
  */
 export const DEVICE_STORAGE_KEY_PREFIXES: readonly string[] = [
+  ...Object.values(DEVICE_STORAGE_KEYS),
   BROWSER_DATA_OWNER_KEY,
   STAGED_FILES_PENDING_DELETE_KEY,
-  "paperclip:query-cache",
-  // Kept across sign-in so an invite opened while signed out can be accepted.
-  "paperclip:pending-invite-token",
-  "paperclip.cloud-sign-in-attempt",
-  // Build reload guard and cross-tab poll coordination.
-  "paperclip:chunk-load-reload",
-  "paperclip:shared-poll:",
-  // Device display preferences and consent.
-  "paperclip.theme",
-  "paperclip.analyticsConsent",
-  "paperclip.sidebar.",
-  "paperclip:panel-visible",
-  "paperclip.skills.folderRail.",
-  "paperclip.artifacts.layout",
-  "paperclip.coordinator.sidebar-width",
-  "paperclip.design-proposal",
-  "skillStudio.paneSizes",
-  "taskChatRedesign.taskDetailPropertiesPaneWidth",
-  // Developer switches.
-  "paperclipSimulateOutage",
-  "paperclipDebugSelection",
+  QUERY_CACHE_PREFIX,
+  QUERY_CACHE_CLEARED,
+  REVISION_PREFIX,
 ];
 
 type StorageName = "localStorage" | "sessionStorage";
@@ -94,13 +79,14 @@ function write(name: StorageName, key: string, value: string | null) {
 
 /**
  * Clears the data every tab shares, keeping the saved pages of `keepUserId`.
- * Web Storage is cleared before this returns. The staged-file store is
- * deleted afterwards; an unconfirmed deletion is finished by the store's next
+ * Web Storage is cleared, and the staged-file store's pending-delete marker
+ * written, before the first await, so callers can record the new owner right
+ * after calling this. An unconfirmed deletion is finished by the store's next
  * open, before anything reads it.
  */
-async function clearSharedAccountData(keepUserId: string | null): Promise<void> {
+async function clearSharedAccountData(keepUserId: string | null, previousOwner: string | null): Promise<void> {
   clearAccountKeys("localStorage");
-  revokeSavedReads(keepUserId);
+  revokeSavedReads(keepUserId, previousOwner && previousOwner !== SIGNED_OUT_OWNER ? [previousOwner] : []);
   await deleteStagedIssueFileStore();
 }
 
@@ -108,7 +94,7 @@ async function clearSharedAccountData(keepUserId: string | null): Promise<void> 
 export async function clearBrowserDataForSignOut(): Promise<void> {
   clearAccountKeys("sessionStorage");
   write("sessionStorage", BROWSER_DATA_OWNER_KEY, SIGNED_OUT_OWNER);
-  const deleting = clearSharedAccountData(null);
+  const deleting = clearSharedAccountData(null, read("localStorage", BROWSER_DATA_OWNER_KEY));
   write("localStorage", BROWSER_DATA_OWNER_KEY, SIGNED_OUT_OWNER);
   await deleting;
 }
@@ -133,7 +119,7 @@ export async function reconcileBrowserDataOwner(userId: string | null): Promise<
     write("localStorage", BROWSER_DATA_OWNER_KEY, next);
     return;
   }
-  const deleting = clearSharedAccountData(userId);
+  const deleting = clearSharedAccountData(userId, shared);
   write("localStorage", BROWSER_DATA_OWNER_KEY, next);
   await deleting;
 }
