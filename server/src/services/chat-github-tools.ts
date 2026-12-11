@@ -298,31 +298,40 @@ export async function githubBotToolsForSession(
     }).onConflictDoNothing().returning();
     if (entry) rows.push({ ...row, entry });
   }
-  return rows
-    .filter(
-      (row) =>
-        row.configuration.toolsEnabled &&
-        ["active", "verifying"].includes(row.endpoint.status) &&
-        GITHUB_BOT_TOOLS.some(
-          (tool) => row.entry.name === `github_bot:${tool.name}`,
-        ),
-    )
-    .map(({ endpoint, connection, entry }) => ({
-      name: `github-bot.${endpoint.id}:${entry.toolName}`,
-      displayName: entry.title ?? entry.toolName,
-      description: entry.description ?? "",
-      parametersSchema: entry.inputSchema,
-      pluginId: `github-bot:${endpoint.id}`,
-      providerType: "paperclip_github_chat",
-      risk: entry.riskLevel === "read" ? "read" : "write",
-      applicationId: connection.applicationId,
-      applicationKey: "github-chat",
-      applicationDisplayName: "GitHub bot",
-      connectionId: connection.id,
-      catalogEntryId: entry.id,
-      upstreamToolName: entry.toolName,
-      providerMetadata: { endpointId: endpoint.id },
-    }));
+  // Serve canonical in-code titles, descriptions, and schemas for active
+  // builtin tools so existing bots pick up updated guidance and schema bounds
+  // without re-saving bot config or mutating saved permissions/quarantine.
+  const builtinByName = new Map<string, (typeof GITHUB_BOT_TOOLS)[number]>(
+    GITHUB_BOT_TOOLS.map((tool) => [`github_bot:${tool.name}`, tool] as const),
+  );
+  return rows.flatMap(({ endpoint, connection, entry, configuration }) => {
+    const builtin = builtinByName.get(entry.name);
+    if (
+      !builtin ||
+      !configuration.toolsEnabled ||
+      !["active", "verifying"].includes(endpoint.status)
+    ) {
+      return [];
+    }
+    return [
+      {
+        name: `github-bot.${endpoint.id}:${entry.toolName}`,
+        displayName: builtin.title,
+        description: builtin.description,
+        parametersSchema: builtin.schema,
+        pluginId: `github-bot:${endpoint.id}`,
+        providerType: "paperclip_github_chat" as const,
+        risk: entry.riskLevel === "read" ? ("read" as const) : ("write" as const),
+        applicationId: connection.applicationId,
+        applicationKey: "github-chat",
+        applicationDisplayName: "GitHub bot",
+        connectionId: connection.id,
+        catalogEntryId: entry.id,
+        upstreamToolName: entry.toolName,
+        providerMetadata: { endpointId: endpoint.id },
+      },
+    ];
+  });
 }
 
 /** Only a run on the endpoint's bound task may realize its channel tools. */

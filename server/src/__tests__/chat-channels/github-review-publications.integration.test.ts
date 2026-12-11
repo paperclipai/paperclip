@@ -12,6 +12,7 @@ import {
   heartbeatRuns,
   issueComments,
   issues,
+  toolCatalogEntries,
   toolInvocations,
   toolPolicies,
 } from "@paperclipai/db";
@@ -464,6 +465,61 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
         status: "completed",
         result: { data: { status: "processed", score: 3 } },
       });
+    });
+
+    it("serves updated canonical submit_review guidance during discovery for pre-existing catalog entries without mutating permissions or quarantine", async () => {
+      const f = await publicationRetryFixture();
+      const [existing] = await db
+        .select()
+        .from(toolCatalogEntries)
+        .where(
+          and(
+            eq(toolCatalogEntries.connectionId, f.endpoint.connectionId),
+            eq(toolCatalogEntries.name, "github_bot:submit_review"),
+          ),
+        );
+      expect(existing).toBeDefined();
+
+      // Simulate an already-configured bot whose stored catalog entry predates this change.
+      await db
+        .update(toolCatalogEntries)
+        .set({
+          description: "Legacy submit_review description without complete: true guidance.",
+          inputSchema: { type: "object", properties: {} },
+        })
+        .where(eq(toolCatalogEntries.id, existing!.id));
+
+      const discovered = (await githubBotToolsForSession(db, f.session)).find(
+        (tool) => tool.upstreamToolName === "submit_review",
+      );
+      expect(discovered).toBeDefined();
+      expect(discovered!.catalogEntryId).toBe(existing!.id);
+      expect(discovered!.description).toContain("complete: true");
+      expect(discovered!.description).toContain("coverage.omittedPaths must be empty");
+      expect(discovered!.description).toContain("complete: false");
+      expect(discovered!.parametersSchema).toMatchObject({
+        properties: {
+          coverage: { properties: { limitations: { items: { maxLength: 256 } } } },
+        },
+      });
+
+      // Discovery must remain read-only on the catalog entry and respect quarantine.
+      const [afterDiscovery] = await db
+        .select()
+        .from(toolCatalogEntries)
+        .where(eq(toolCatalogEntries.id, existing!.id));
+      expect(afterDiscovery!.status).toBe(existing!.status);
+      expect(afterDiscovery!.reviewedByUserId).toBe(existing!.reviewedByUserId);
+      expect(afterDiscovery!.quarantinedAt).toBeNull();
+
+      await db
+        .update(toolCatalogEntries)
+        .set({ quarantinedAt: new Date() })
+        .where(eq(toolCatalogEntries.id, existing!.id));
+      const quarantinedDiscovery = (await githubBotToolsForSession(db, f.session)).find(
+        (tool) => tool.upstreamToolName === "submit_review",
+      );
+      expect(quarantinedDiscovery).toBeUndefined();
     });
 
     it.each(["same_head", "new_head"] as const)("reuses one main GitHub PR comment across review requests: %s", async headCase => {
