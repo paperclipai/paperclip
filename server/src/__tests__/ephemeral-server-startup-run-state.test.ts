@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { agents, companies, createDb } from "@paperclipai/db";
+import { agentFileRoots, agents, companies, createDb } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { assertEphemeralServerData } from "../services/ephemeral-server-contract.js";
 import { hasLocalNativeHarnessObligations } from "../services/native-runtime/native-harness-backup-migration.js";
@@ -59,4 +59,34 @@ it("does not consult the owner marker when harness backups are settled", async (
   vi.mocked(hasLocalNativeHarnessObligations).mockResolvedValue(false);
   await expect(assertEphemeralServerData(db)).resolves.toBeUndefined();
   expect(volumeFreeControllerStateOwned).not.toHaveBeenCalled();
+});
+
+// Production, 2026-12-11: headless agents created before their creation path
+// committed a durable file root made every later volume-free start refuse.
+// They never held files, and an owned volume-free filesystem has no volume.
+it("gives headless agents their missing durable file root on a filesystem with the owner marker", async () => {
+  vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true"); vi.stubEnv("PAPERCLIP_DURABLE_AGENT_FILES", "true");
+  vi.mocked(hasLocalNativeHarnessObligations).mockResolvedValue(false);
+  const companyId = randomUUID();
+  await db.insert(companies).values({ id: companyId, name: "Headless roots", issuePrefix: "HROT" });
+  const [headless] = await db.insert(agents).values({ companyId, name: "pc-cli", adapterType: "headless" }).returning();
+  try {
+    vi.mocked(volumeFreeControllerStateOwned).mockResolvedValue(false);
+    await expect(assertEphemeralServerData(db)).rejects.toThrow("agent_files_require_migration");
+    expect(await db.select().from(agentFileRoots).where(eq(agentFileRoots.agentId, headless.id))).toEqual([]);
+
+    vi.mocked(volumeFreeControllerStateOwned).mockResolvedValue(true);
+    const [legacy] = await db.insert(agents).values({ companyId, name: "Legacy files", adapterType: "process" }).returning();
+    await expect(assertEphemeralServerData(db)).rejects.toThrow("agent_files_require_migration");
+    expect(await db.select().from(agentFileRoots).where(eq(agentFileRoots.agentId, legacy.id))).toEqual([]);
+    await db.delete(agents).where(eq(agents.id, legacy.id));
+
+    await expect(assertEphemeralServerData(db)).resolves.toBeUndefined();
+    expect(await db.select({ entries: agentFileRoots.entries }).from(agentFileRoots)
+      .where(eq(agentFileRoots.agentId, headless.id))).toEqual([{ entries: [] }]);
+  } finally {
+    await db.delete(agentFileRoots).where(eq(agentFileRoots.companyId, companyId));
+    await db.delete(agents).where(eq(agents.companyId, companyId));
+    await db.delete(companies).where(eq(companies.id, companyId));
+  }
 });

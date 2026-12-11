@@ -9,6 +9,7 @@ import { findLocalNativeControllerObligation } from "./native-runtime/native-con
 import { hasUnsettledLocalInstructionCopies } from "./agent-instruction-copy-preservation.js";
 import { hasLocalRuntimeSkillObligations, preserveLocalRuntimeSkillObligations } from "./native-runtime/runtime-skill-preservation.js";
 import { localWorkspaceDependencyWhere } from "./local-workspace-dependencies.js";
+import { initializeDurableAgentFiles } from "./agent-file-durability.js";
 
 import { ephemeralServerEnabled } from "./ephemeral-server-mode.js";
 import { volumeFreeControllerStateOwned } from "./native-runtime/volume-free-controller-state.js";
@@ -87,9 +88,37 @@ async function settleRuntimeSkillObligations(db: Db, owned: () => Promise<boolea
   return true;
 }
 
+export const AGENT_FILES_BLOCKER = "agent_files_require_migration";
+
+const agentsWithoutFileRoot = (db: Db, adapterType?: string) => db.select({ id: agents.id, companyId: agents.companyId })
+  .from(agents).leftJoin(agentFileRoots, and(eq(agentFileRoots.companyId, agents.companyId), eq(agentFileRoots.agentId, agents.id)))
+  .where(and(isNull(agentFileRoots.agentId), adapterType === undefined ? undefined : eq(agents.adapterType, adapterType)));
+
+/** Headless agents created before their creation path initialized durable
+ * files (Dec 2026) have no file root. They hold no files to adopt: the
+ * headless adapter has no instructions bundle, and a volume-free server
+ * requires durable agent files, so any file write would have created the root.
+ * On a filesystem with the volume-free owner marker there is also no volume
+ * that could hold their files. Give them the empty root their creation should
+ * have committed, instead of refusing every restart (production,
+ * 2026-12-11). Any other agent without a root still needs the agent-files
+ * migration. */
+async function settleHeadlessAgentFileRoots(db: Db) {
+  try {
+    const missing = await agentsWithoutFileRoot(db, "headless");
+    for (const agent of missing) await initializeDurableAgentFiles(db, agent);
+    if (missing.length) logger.info({ agents: missing.length }, "Volume-free server gave headless agents their empty durable file root");
+    return (await agentsWithoutFileRoot(db).limit(1)).length === 0;
+  } catch (error) {
+    logger.warn({ err: error }, "Volume-free server could not give headless agents their durable file root");
+    return false;
+  }
+}
+
 /** A readiness gate, not a periodic scan. Existing volume data is adopted by
- * the owning maintenance commands before removal; the one copy it makes
- * itself is of retained runtime skill bundles still on this filesystem. */
+ * the owning maintenance commands before removal. It copies only retained
+ * runtime skill bundles still on this filesystem, and it writes only the empty
+ * file roots that headless agents were created without. */
 export async function assertEphemeralServerData(db: Db) {
   if (!ephemeralServerEnabled()) return;
   const eligibility = await readEphemeralServerDataEligibility(db, { purpose: "startup" });
@@ -99,6 +128,9 @@ export async function assertEphemeralServerData(db: Db) {
   const owned = () => ownedMarker ??= volumeFreeControllerStateOwned();
   if (blockers.includes(RUNTIME_SKILL_ASSETS_BLOCKER) && await settleRuntimeSkillObligations(db, owned)) {
     blockers = blockers.filter(blocker => blocker !== RUNTIME_SKILL_ASSETS_BLOCKER);
+  }
+  if (blockers.includes(AGENT_FILES_BLOCKER) && await owned() && await settleHeadlessAgentFileRoots(db)) {
+    blockers = blockers.filter(blocker => blocker !== AGENT_FILES_BLOCKER);
   }
   // Run state that never reached durable storage needs migration only while
   // it can still be on a volume. Once this filesystem carries the volume-free
@@ -138,10 +170,8 @@ export async function readEphemeralServerDataEligibility(db: Db, options: { purp
       blockers.push(`${area}_check_failed${failedCheckCode(error)}`);
     }
   };
-  await check("agent_files", "agent_files_require_migration", async () => {
-    const [missingFiles] = await db.select({ id: agents.id }).from(agents).leftJoin(agentFileRoots,
-      and(eq(agentFileRoots.companyId, agents.companyId), eq(agentFileRoots.agentId, agents.id)))
-      .where(isNull(agentFileRoots.agentId)).limit(1);
+  await check("agent_files", AGENT_FILES_BLOCKER, async () => {
+    const [missingFiles] = await agentsWithoutFileRoot(db).limit(1);
     return Boolean(missingFiles);
   });
   await check("local_instruction_copies", "local_instruction_copies_require_settlement", () => hasUnsettledLocalInstructionCopies(db));
