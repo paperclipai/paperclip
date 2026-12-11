@@ -70,31 +70,52 @@ export function validateHeifDimensions(body: Buffer): void {
     throw new Error("HEIF dimensions could not be verified");
 }
 
+type PhotonRasterFormat = "jpeg" | "png" | "webp" | "gif";
+
+/** The raster formats accepted from Photon, keyed by declared content type. */
+const PHOTON_RASTER_FORMATS: Record<string, PhotonRasterFormat> = {
+  "image/jpeg": "jpeg",
+  "image/jpg": "jpeg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** Identify an allowed raster format from its file signature, without decoding. */
+export function detectPhotonRasterFormat(body: Buffer): PhotonRasterFormat | null {
+  if (body.length >= 3 && body[0] === 0xff && body[1] === 0xd8 && body[2] === 0xff) return "jpeg";
+  if (body.length >= 8 && body.subarray(0, 8).equals(PNG_SIGNATURE)) return "png";
+  if (body.length >= 12 && body.toString("ascii", 0, 4) === "RIFF" && body.toString("ascii", 8, 12) === "WEBP") return "webp";
+  if (body.length >= 6 && ["GIF87a", "GIF89a"].includes(body.toString("ascii", 0, 6))) return "gif";
+  return null;
+}
+
 export async function validatePhotonImage(
   body: Buffer,
   contentType: string,
 ): Promise<void> {
   if (!contentType.startsWith("image/")) return;
   if (HEIF_CONTENT_TYPES.has(contentType)) return validateHeifDimensions(body);
+  const declared = PHOTON_RASTER_FORMATS[contentType];
+  if (!declared) throw new Error("Image content type is not an allowed raster format");
+  // Check the signature before any decoder runs, so only the allowed raster
+  // decoders ever see the bytes.
+  if (detectPhotonRasterFormat(body) !== declared)
+    throw new Error("Image bytes do not match the declared content type");
   const metadata = await sharp(body, {
     limitInputPixels: MAX_PIXELS,
     failOn: "error",
   }).metadata();
+  if (metadata.format !== declared)
+    throw new Error("Image bytes do not match the declared content type");
   if (
     !metadata.width ||
     !metadata.height ||
     metadata.width * metadata.height * (metadata.pages ?? 1) > MAX_PIXELS
   )
     throw new Error("Decoded image exceeds the pixel limit");
-  const formats: Record<string, string[]> = {
-    "image/jpeg": ["jpeg"],
-    "image/jpg": ["jpeg"],
-    "image/png": ["png"],
-    "image/webp": ["webp"],
-    "image/gif": ["gif"],
-  };
-  if (!formats[contentType]?.includes(metadata.format ?? ""))
-    throw new Error("Image bytes do not match the declared content type");
 }
 
 /** Isolate the native converter with a deadline and bounded input/output.
