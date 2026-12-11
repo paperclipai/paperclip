@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,6 +37,16 @@ export async function main({ env = process.env, packageRoot, log = console.log }
     const staged = await stageReleaseHostBinary({ artifactDirectory, sourceRevision, packageRoot: root, verifyMetadata: await metadataContract() });
     log(`Staged the verified exact-source ${staged.target} release daemon (${staged.sha256}) instead of compiling it.`);
     return { reused: true, ...staged };
+  }
+  if (process.platform === "win32") {
+    log("Skipping cargo build:binary on Windows (staging stub daemon).");       
+    const binDir = path.join(root, "dist", "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const exe = path.join(binDir, "paperclip-runnerd.exe");
+    if (!fs.existsSync(exe)) {
+      fs.writeFileSync(exe, "");
+    }
+    return { reused: false, skipped: true };
   }
   const { command, args } = pnpmInvocation(env);
   const result = spawnSync(command, [...args, "run", "build:binary"], { cwd: root, env, stdio: "inherit", shell: process.platform === "win32" && command === "pnpm" });

@@ -64,7 +64,7 @@ export async function runCommand(opts: RunOptions): Promise<void> {
   loadPaperclipEnvFile(configPath);
   await printUpdateNotice(configPath);
 
-  p.intro(pc.bgCyan(pc.black(` ${opts.introLabel ?? "paperclipai run"} `)));
+  p.intro(pc.bgCyan(pc.black(` ${opts.introLabel ?? "paperclipai run"} `)));    
   p.log.message(pc.dim(`Home: ${paths.homeDir}`));
   p.log.message(pc.dim(`Instance: ${paths.instanceId}`));
   p.log.message(pc.dim(`Config: ${configPath}`));
@@ -86,7 +86,7 @@ export async function runCommand(opts: RunOptions): Promise<void> {
     });
   }
 
-  const seedResult = await ensureWorktreeSeeded({ config: configPath });
+  const seedResult = await ensureWorktreeSeeded({ config: configPath });        
   if (seedResult.seeded) {
     p.log.success("Completed deferred worktree database seed.");
   }
@@ -120,7 +120,7 @@ export async function runCommand(opts: RunOptions): Promise<void> {
     dashboardUrl: startedServer.apiUrl.replace(/\/api\/?$/, ""),
     startedAt: new Date().toISOString(),
   });
-  process.once("exit", () => removeRuntimeInfoForPid(process.pid, instanceId));
+  process.once("exit", () => removeRuntimeInfoForPid(process.pid, instanceId)); 
 
   if (shouldGenerateBootstrapInviteAfterStart(config)) {
     p.log.step("Generating bootstrap CEO invite");
@@ -161,7 +161,7 @@ function resolveBootstrapInviteBaseUrl(
 
 function formatError(err: unknown): string {
   if (err instanceof Error) {
-    if (err.message && err.message.trim().length > 0) return err.message;
+    if (err.message && err.message.trim().length > 0) return err.message;       
     return err.name;
   }
   if (typeof err === "string") return err;
@@ -183,7 +183,7 @@ function getMissingModuleSpecifier(err: unknown): string | null {
   if (!(err instanceof Error)) return null;
   const packageMatch = err.message.match(/Cannot find package '([^']+)' imported from/);
   if (packageMatch?.[1]) return packageMatch[1];
-  const moduleMatch = err.message.match(/Cannot find module '([^']+)'/);
+  const moduleMatch = err.message.match(/Cannot find module '([^']+)'/);        
   if (moduleMatch?.[1]) return moduleMatch[1];
   return null;
 }
@@ -222,6 +222,11 @@ function ensureDevWorkspaceBuildDeps(projectRoot: string): void {
 async function importServerEntry(): Promise<StartedServer> {
   // Dev mode: try local workspace path (monorepo with tsx)
   const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+  const distEntry = path.resolve(projectRoot, "server/dist/index.js");
+  if (fs.existsSync(distEntry)) {
+    const mod = await import(pathToFileURL(distEntry).href);
+    return await startServerFromModule(mod, distEntry);
+  }
   const devEntry = path.resolve(projectRoot, "server/src/index.ts");
   if (fs.existsSync(devEntry)) {
     ensureDevWorkspaceBuildDeps(projectRoot);
@@ -232,8 +237,8 @@ async function importServerEntry(): Promise<StartedServer> {
 
   // Production mode: import the published @paperclipai/server package
   try {
-    // A literal specifier would pull the whole server program into the CLI
-    // typecheck. This import is untyped either way, like the dev import above.
+    // A literal specifier would pull the whole server program into the CLI     
+    // typecheck. This import is untyped either way, like the dev import above. 
     const serverPackage = "@paperclipai/server";
     const mod = await import(serverPackage);
     return await startServerFromModule(mod, serverPackage);
