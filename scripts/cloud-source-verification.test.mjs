@@ -648,6 +648,7 @@ describe("release candidate admission", () => {
     const migratorRun = realJobFixture.runs["cloud-migrator-artifacts.yml"][0];
     realJobFixture.jobs[migratorRun.id].push({
       ...externalCheckRun(migratorRun),
+      id: 999,
       name: "publish",
       html_url: `https://github.com/paperclipai/paperclip/actions/runs/${migratorRun.id}/job/999`,
     });

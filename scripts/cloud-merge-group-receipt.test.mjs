@@ -33,15 +33,16 @@ function baseRun(overrides = {}) {
 }
 
 function job(run, name, overrides = {}) {
+  const id = overrides.id ?? 100;
   return {
-    id: 100,
+    id,
     run_id: run.id,
     run_attempt: run.run_attempt,
     head_sha: run.head_sha,
     name,
     status: "completed",
     conclusion: "success",
-    html_url: `https://github.com/paperclipai/paperclip/actions/runs/${run.id}/job/100`,
+    html_url: `https://github.com/paperclipai/paperclip/actions/runs/${run.id}/job/${id}`,
     labels: ["runs-on/fleet=paperclip-public-pr-x64"],
     runner_id: 42,
     steps: [{ name: "Run", status: "completed", conclusion: "success" }],
