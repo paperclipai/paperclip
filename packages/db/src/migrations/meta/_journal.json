@@ -3648,6 +3648,13 @@
       "when": 1796755018683,
       "tag": "0522_shallow_luke_cage",
       "breakpoints": true
+    },
+    {
+      "idx": 523,
+      "version": "7",
+      "when": 1796920386804,
+      "tag": "0523_dry_hellcat",
+      "breakpoints": true
     }
   ]
 }

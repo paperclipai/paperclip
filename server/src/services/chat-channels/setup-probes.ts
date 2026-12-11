@@ -1,4 +1,5 @@
 import { notifyChatConnectionHealth } from "./connection-health-notifications.js";
+import { emitChatChannelConnectedAfterCommit } from "./telemetry.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
 import type { EndpointRow, DbOrTransaction } from "./runtime-types.js";
 
@@ -373,6 +374,12 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
               action: "chat.setup_completed", entityType: "chat_endpoint", entityId: endpointId,
               details: { conversationTestOptional: true },
             }, publications);
+            emitChatChannelConnectedAfterCommit({
+              endpoint,
+              transition: "activated",
+              actorUserId: finishOptions?.optionalSlackTestForUser ?? endpoint.sponsorUserId,
+              testSkipped: optionalSlackTest,
+            });
             await credentialLease.assertOwned(tx);
           });
           return publications;

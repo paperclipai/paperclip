@@ -112,6 +112,7 @@ import { useCopyAction } from "@/lib/use-copy-action";
 import { resolveAuthorizationTarget } from "@/lib/authorizationUrl";
 import { prepareOAuthNavigation, savePendingCloudHandoff } from "@/lib/oauthHandoff";
 import { askFirstCatalogEntryIdsFor } from "./connection-defaults";
+import { oauthConnectionMatchesMethod, reusableOAuthConnection } from "./oauthDraftMatching";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { aiConnectionSourceSlug, appApplicationSourceSlug, appConnectionSourceSlug } from "@/pages/apps/app-definition-display";
 import { UnverifiedServerBadge } from "@/pages/apps/UnverifiedServerBadge";
@@ -497,45 +498,6 @@ function automaticOAuthMethod(entry: AppDefinition | null | undefined): Connecti
   const methods = availableToolConnectionMethods(entry);
   const method = methods.length === 1 ? methods[0] : null;
   return method && connectionMethodSupportsAutomaticOAuth(method) ? method : null;
-}
-
-function appSourceSlug(application: ToolApplication): string | null {
-  const metadata = application.metadata;
-  if (!metadata) return null;
-  const source = metadata.sourceTemplateKey ?? metadata.galleryKey;
-  return typeof source === "string" ? source : null;
-}
-
-function connectionSourceSlug(connection: ToolConnection): string | null {
-  const source = connection.config?.sourceTemplateKey ?? connection.transportConfig.sourceTemplateKey;
-  return typeof source === "string" ? source : null;
-}
-
-function reusableOAuthConnection(
-  sourceSlug: string | null,
-  applications: ToolApplication[],
-  connections: ToolConnection[],
-  options: { applicationId?: string; draftOnly?: boolean } = {},
-): ToolConnection | null {
-  if (!sourceSlug) return null;
-  const matchingApplicationIds = new Set(
-    applications
-      .filter((application) =>
-        application.status !== "archived" &&
-        appSourceSlug(application) === sourceSlug &&
-        (!options.applicationId || application.id === options.applicationId)
-      )
-      .map((application) => application.id),
-  );
-  return connections.find((connection) => {
-    const matchesApplication = options.applicationId
-      ? connection.applicationId === options.applicationId
-      : matchingApplicationIds.has(connection.applicationId) || connectionSourceSlug(connection) === sourceSlug;
-    return connection.status !== "archived" &&
-      (!options.draftOnly || connection.status === "draft") &&
-      connection.authKind === "oauth" &&
-      matchesApplication;
-  }) ?? null;
 }
 
 export type ConnectionSetupCompletion =
@@ -1422,16 +1384,29 @@ function StandardConnectionSetupFlow({
   });
   const applicationsView = useQueryView(applicationsQuery);
   const connectionsView = useQueryView(connectionsQuery);
+  const selectedSetupMethod = useMemo(
+    () => (entry ? availableToolConnectionMethod(entry, connectionMethodKey || null) : null),
+    [entry, connectionMethodKey],
+  );
   const existingOAuthConnection = useMemo(
     () => forceNewConnection ? null : reusableOAuthConnection(
       directOAuthSource,
       applicationsQuery.data?.applications ?? [],
       connectionsQuery.data?.connections ?? [],
-      createNewConnection
-        ? { applicationId: prefill.applicationId, draftOnly: true }
-        : {},
+      {
+        ...(createNewConnection ? { applicationId: prefill.applicationId, draftOnly: true } : {}),
+        method: selectedSetupMethod,
+      },
     ),
-    [applicationsQuery.data, connectionsQuery.data, createNewConnection, directOAuthSource, prefill.applicationId, forceNewConnection],
+    [
+      applicationsQuery.data,
+      connectionsQuery.data,
+      createNewConnection,
+      directOAuthSource,
+      prefill.applicationId,
+      forceNewConnection,
+      selectedSetupMethod,
+    ],
   );
   const reconnectConnection = useMemo(
     () => reconnectConnectionId
@@ -1511,6 +1486,27 @@ function StandardConnectionSetupFlow({
       ),
     );
   const identityConnection = resumeConnection ?? reconnectConnection;
+  const retainedManualOAuth = identityConnection
+    && identityConnection.ownership !== "dcr"
+    && identityConnection.config?.oauth
+    && typeof identityConnection.config.oauth === "object"
+    && !Array.isArray(identityConnection.config.oauth)
+    ? (identityConnection.config.oauth as {
+        clientId?: unknown;
+        clientRegistrationSource?: unknown;
+        clientRedirectUri?: unknown;
+      })
+    : null;
+  const reusingRetainedManualClient =
+    retainedManualOAuth?.clientRegistrationSource === "manual"
+    && typeof retainedManualOAuth.clientId === "string"
+    && retainedManualOAuth.clientId.trim().length > 0
+    && linkOAuthClientId.trim() === retainedManualOAuth.clientId.trim();
+  const genericMcpCallbackUrl = reusingRetainedManualClient
+    ? (typeof retainedManualOAuth.clientRedirectUri === "string" && retainedManualOAuth.clientRedirectUri.trim()
+        ? retainedManualOAuth.clientRedirectUri.trim()
+        : callbackUrlForSetup)
+    : (linkProbeResult?.oauthCallbackUrl ?? galleryQuery.data?.mcpOAuthCallbackUrl ?? callbackUrlForSetup);
   useEffect(() => {
     workspaceSelectionRef.current = null;
     setWorkspaceConsent(null);
@@ -1525,6 +1521,7 @@ function StandardConnectionSetupFlow({
       : "organization"
     : reconnectGrantKindHint;
   const resumableOAuthConnection = resumeConnection?.authKind === "oauth"
+    && (!entry || (selectedSetupMethod !== null && oauthConnectionMatchesMethod(resumeConnection, selectedSetupMethod)))
     ? resumeConnection
     : existingOAuthConnection;
   const existingOAuthGrantKind: ConnectionGrantKind | null = existingOAuthConnection
@@ -1547,9 +1544,6 @@ function StandardConnectionSetupFlow({
     [entry, visibleGalleryApps, linkUrl],
   );
 
-  const selectedSetupMethod = entry
-    ? availableToolConnectionMethod(entry, connectionMethodKey || null)
-    : null;
   // Apps with an advanced PAT option still need OAuth progress and recovery
   // screens when their selected method is managed sign-in.
   const entryAutomaticOAuthMethod = selectedSetupMethod && connectionMethodSupportsAutomaticOAuth(selectedSetupMethod)
@@ -2767,16 +2761,20 @@ function StandardConnectionSetupFlow({
       queryClient.setQueryData(queryKeys.tools.connections(selectedCompanyId!), connections);
       const refreshedResumeConnection = resumeConnectionId
         ? (connections.connections ?? []).find(
-            (candidate) => candidate.id === resumeConnectionId && candidate.authKind === "oauth",
+            (candidate) =>
+              candidate.id === resumeConnectionId
+              && candidate.authKind === "oauth"
+              && (!entry || (selectedSetupMethod !== null && oauthConnectionMatchesMethod(candidate, selectedSetupMethod))),
           ) ?? null
         : null;
       const refreshedConnection = refreshedResumeConnection ?? reusableOAuthConnection(
         directOAuthSource,
         applications.applications ?? [],
         connections.connections ?? [],
-        createNewConnection
-          ? { applicationId: prefill.applicationId, draftOnly: true }
-          : {},
+        {
+          ...(createNewConnection ? { applicationId: prefill.applicationId, draftOnly: true } : {}),
+          method: selectedSetupMethod,
+        },
       );
       if (refreshedConnection && !resumeConnectionId) {
         // Adopt the durable draft's identity before resuming it, so the
@@ -3268,7 +3266,7 @@ function StandardConnectionSetupFlow({
           onOAuthClientIdChange={setLinkOAuthClientId}
           oauthClientSecret={linkOAuthClientSecret}
           onOAuthClientSecretChange={setLinkOAuthClientSecret}
-          callbackUrl={linkProbeResult?.oauthCallbackUrl ?? callbackUrlForSetup}
+          callbackUrl={genericMcpCallbackUrl}
           advancedOpen={linkAdvancedOpen}
           onAdvancedOpenChange={setLinkAdvancedOpen}
           guidance={linkGuidance}

@@ -85,7 +85,7 @@ describe.skipIf(!support.supported)("confirming that an unidentified local run s
     const before = (await taskInterruptionPresentations(db, f.companyId, [issue!])).get(f.issueId);
     expect(before).toMatchObject({ responsibility: "user", state: "waiting_for_user", canRetry: false,
       userAction: "confirm_run_stopped", observedRunId: f.runId, retryWait: { reason: "process_identity_missing" } });
-    expect(before?.retryWait?.message).toContain("a board operator can confirm");
+    expect(before?.retryWait?.message).toContain("a user can confirm");
 
     const accountingWakes: string[] = [];
     const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.accounting, event => { accountingWakes.push(event); });
@@ -151,7 +151,7 @@ describe.skipIf(!support.supported)("confirming that an unidentified local run s
     const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     const presentation = (await taskInterruptionPresentations(db, f.companyId, [issue!])).get(f.issueId);
     expect(presentation).toMatchObject({ userAction: null, canRetry: true, retryWait: { reason: "process_identity_missing" } });
-    expect(presentation?.retryWait?.message).not.toContain("a board operator can confirm");
+    expect(presentation?.retryWait?.message).not.toContain("a user can confirm");
     const res = await request(app(board(f.companyId))).post(`/api/issues/${f.issueId}/recovery-actions/confirm-run-stopped`)
       .send({ runId: f.runId, stopEvidence: "No codex process for this task is running on the server host." });
     expect(res.status, JSON.stringify(res.body)).toBe(409);

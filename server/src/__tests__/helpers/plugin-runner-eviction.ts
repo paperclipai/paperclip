@@ -132,9 +132,7 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
     }
     const providerPidFile = join(root, "provider.pid"), codexWrapper = join(root, "codex");
     await writeFile(codexWrapper, `#!/bin/sh\necho $$ > '${providerPidFile}'\nexec '${fakeCodexAppServer}' "$@"\n`, { mode: 0o700 });
-    const probe = createTcpServer(); await new Promise<void>(done => probe.listen(0, "0.0.0.0", done));
-    const address = probe.address(); if (!address || typeof address === "string") throw new Error("Fixture listener unavailable");
-    const runnerPort = address.port; await new Promise<void>(done => probe.close(() => done()));
+    let runnerPort = 0;
     const tls = createServer(tlsIdentity);
     const sockets = new Set<WebSocket>(), websocket = new WebSocketServer({ noServer: true });
     let listenPath = "";
@@ -222,6 +220,9 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
           sessionId: prepared.operation.requirements.identity.normalizedSessionId, turnId: prepared.operation.requirements.identity.turnId,
           itemId: prepared.operation.requirements.identity.itemId });
         listenPath = `/api/runner/v1/connect/${operation.runner.runId}`;
+        const probe = createTcpServer(); await new Promise<void>(done => probe.listen(0, "0.0.0.0", done));
+        const address = probe.address(); if (!address || typeof address === "string") throw new Error("Fixture listener unavailable");
+        runnerPort = address.port; await new Promise<void>(done => probe.close(() => done()));
         handle = spawnRunner({ ...operation.launch, stateDirectory: runnerRoot(taskId), identity: prepared.operation.requirements.identity, ticket: operation.bootstrapTicket,
           runnerBinaryPath: binary, maxOutboxBytes: operation.launch.maxOutboxBytes, p0ReserveBytes: operation.launch.p0ReserveBytes,
           connection: { mode: "listen", listenAddress: "0.0.0.0", listenPort: runnerPort, listenPath }, processLauncher: host.launch,

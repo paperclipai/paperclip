@@ -62,6 +62,7 @@ export function createGenericMcpProbe({
     input: {
       link: string;
       redirectUri?: string | null;
+      clientIdMetadataDocumentUrl?: string | null;
     },
   ): Promise<GenericMcpProbeResult> {
     const endpointUrl = await assertRemoteEndpointAllowed({ url: input.link });
@@ -121,6 +122,7 @@ export function createGenericMcpProbe({
           ? await resolveOAuthClientIdMetadataDocumentUrl(
               oauthCallbackUrl,
               remoteHttpEndpointLookup,
+              input.clientIdMetadataDocumentUrl,
             )
           : null;
       const registrationMethod = cimdUrl

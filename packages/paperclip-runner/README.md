@@ -184,7 +184,7 @@ clears its index. Other active transports cannot evict its progress. Records ove
 64 KiB are skipped by the correlation index without buffering or parsing their
 full contents; the original trace file retains them. Do not restore a full
 synchronous trace scan for each pending event: it blocks event delivery and can
-leave the board showing an active run after the provider turn has already ended.
+leave the app showing an active run after the provider turn has already ended.
 
 The package also builds `paperclip-runner-acpx-sidecar`. This bounded v2
 stdin/stdout bridge admits the pinned Claude, Codex, Grok and Cursor ACPX profiles.
@@ -456,15 +456,15 @@ and both must succeed before artifact metadata and source-bound hashes are
 recorded. Run Docker and native qualification on hosted CI rather than a local
 developer machine.
 
-Pi and Claude cold provider admission have an absolute 60-second budget, and
-the runner's ACPX sidecar and the sidecar's provider session handshake bound their `session.open` at 60 seconds too. A cold
-Claude `session.open` timed out at the earlier 30-second bound on a loaded host. Warm run attachment
+Pi, Claude, and Antigravity cold provider admission have an absolute 60-second budget, and
+the runner's ACPX sidecar bounds their `session.open` at 60 seconds too (matching Pi and Claude's 60-second provider session handshake and Antigravity's 60-second runtime request timeout). Cold
+Claude and Antigravity `session.open` handshakes timed out at the earlier 30-second bound on loaded hosts. Warm run attachment
 checkpoints the old ACPX sidecar and starts a new one, so it uses that same budget
 while retaining the existing Runner authority. Live adoption and ordinary
 commands retain their 30-second bounds. Closing the transport cancels admission;
 an acknowledgement received after the admission deadline cannot revive it.
 
-The board's transcript parser coalesces consecutive identical Pi runtime-failure
+The app’s transcript parser coalesces consecutive identical Pi runtime-failure
 display rows within one run, turn and session, including the exit handler and
 its late prompt rejection. Both original PRP facts remain in the run log.
 Distinct failure details, intervening retry activity and later turns remain
