@@ -174,6 +174,7 @@ describe("instance settings service", () => {
       enableWorkspaceDirtyQuarantineRepair: false,
       enableOwnerInstanceAdmin: false,
       enableSandboxDuplexBridge: false,
+      enableFreshSessionHandoff: false,
       enableMcpTasks: false,
       enableAntigravitySwarm: false,
       enableRunnerPreviewIngress: false,
