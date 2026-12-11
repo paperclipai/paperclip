@@ -13528,6 +13528,7 @@ registerCurrentRoute({
       enrollment_id: z.string().min(1),
       approval_code: z.string().min(1),
       state: z.string().min(1),
+      continue_url: z.string().min(1).optional(),
     })
     .strict(),
 });
