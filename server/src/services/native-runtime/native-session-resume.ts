@@ -8,7 +8,12 @@ import type {
   NativeExecutionInput,
   PersistedNativeSession,
 } from "../../vendor/paperclip-runner/index.js";
-import { canonicalNativeRuntimeContextDigest, parseNativeExecutionInput, type NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
+import {
+  NativeProviderStateIncompatibleError,
+  canonicalNativeRuntimeContextDigest,
+  parseNativeExecutionInput,
+  type NativeRuntimeContextSnapshot,
+} from "../../vendor/paperclip-runner/index.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
@@ -121,6 +126,19 @@ export function isNativeProviderStateUnsaved(profile: unknown): boolean {
 /** The saved session owned a side-effecting call without a delivered result.
  * Recovery requires an explicit reconciliation of that action. */
 export const NATIVE_PROVIDER_SIDE_EFFECT_PENDING = "native_provider_side_effect_pending";
+export const RETIRED_CASE_HANDOFF_CONTINUATION_CODE = "retired_case_handoff_continuation";
+
+export function hasRetiredCaseHandoffContinuation(result: unknown): boolean {
+  return record(record(result).continuation).kind === "case_handoff";
+}
+
+export function assertNoRetiredCaseHandoffResult(result: unknown): void {
+  if (hasRetiredCaseHandoffContinuation(result)) {
+    throw new NativeProviderStateIncompatibleError(
+      `${RETIRED_CASE_HANDOFF_CONTINUATION_CODE}: saved run result uses retired continuation.kind case_handoff`,
+    );
+  }
+}
 
 function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -746,6 +764,7 @@ export function rebindNativeSessionCheckpoint(input: {
     return null;
 
   const priorSemanticResult = record(rawCheckpoint.semanticResult);
+  if (hasRetiredCaseHandoffContinuation(priorSemanticResult)) return null;
   const priorContinuation = record(priorSemanticResult.continuation);
   const rawGoal = rawCheckpoint.goal;
   const hasUnfinishedGoal =

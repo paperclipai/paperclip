@@ -18,11 +18,6 @@ import { notifyIssueAttentionRetentionWork } from "../retention-work-notificatio
 import { requiredQualityReviewSchema, type RequestCheckboxConfirmationOption } from "@paperclipai/shared";
 import { priorRecoveryApiReceipt } from "../recovery-effect-receipts.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
-import { caseHandoffService } from "../case-handoffs.js";
-import { caseIdForApiCapture, createNativeCaseSchema, executeNativeCaseTool, NATIVE_CASE_OPERATIONS } from "./native-case-tools.js";
-import { executeNativeWorkflowTool } from "./native-workflow-tools.js";
-import { assertNoCaseHandoffMutation } from "../heartbeat/case-handoff-lifecycle.js";
-import { handoffCaseSchema } from "@paperclipai/shared";
 import { skillAccessService } from "../skill-access.js";
 import { SKILL_LIBRARY_SCHEMAS, SKILL_LIBRARY_TOOL_DEFINITIONS, SkillLibraryReadCache, executeSkillLibraryTool } from "./native-skill-library-tools.js";
 import { withExternalExecutionAdmission, type ExternalAdmissionTransaction } from "../../modules/external-agents/index.js";
@@ -79,7 +74,6 @@ import { getSecretProvider } from "../../secrets/provider-registry.js";
 import { runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
 import { workspaceFileResourceService } from "../workspace-file-resources.js";
 import { badRequest, forbidden, notFound, HttpError, unprocessable } from "../../errors.js";
-import { casesDisabledError } from "../cases-disabled.js";
 import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runner-api-catalog.js";
 import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
 import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
@@ -171,13 +165,13 @@ import { logger } from "../../middleware/logger.js";
 // Stay well inside the provider MCP client's five-minute request cutoff.
 const ARTIFACT_STORAGE_READ_TIMEOUT_MS = 60_000;
 const EXTERNAL_WORKSPACE_OPERATIONS = new Set(["get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "register_deliverable"]);
-const IMPLEMENTED_OPERATIONS = new Set([
+const IMPLEMENTED_OPERATIONS = new Set<string>([
   "send_chat_message",
   "submit_complaint", "submit_suggestion",
   "read_agent_instructions", "update_agent_instructions", "get_agent_instruction_history", "restore_agent_instructions",
   "search_api", "call_api", "hire_agent",
   "get_task_context", "get_task_history", "search_tasks", "report_progress", "set_task_title", "set_task_monitor",
-  "request_human_input", "handoff_case", ...NATIVE_CASE_OPERATIONS,
+  "request_human_input",
   "get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "create_skill", "update_skill", "update_skill_details", "create_task", "reassign_task", "set_dependencies", "create_project", "list_project_repositories", "list_projects", "register_deliverable",
   "list_documents", "read_document", "list_document_revisions", "write_document",
   "list_agents", "get_agent", "list_approvals", "get_approval", "get_approval_context",
@@ -185,11 +179,11 @@ const IMPLEMENTED_OPERATIONS = new Set([
 ]);
 
 /** Closed first-party native Muse profile. No connector, generic API, credential or workspace grants. */
-export const MUSE_NATIVE_OPERATIONS = new Set([
+export const MUSE_NATIVE_OPERATIONS = new Set<string>([
   "get_identity", "list_people",
   "request_human_input",
   "submit_complaint", "submit_suggestion", "get_task_context", "get_task_history", "search_tasks", "report_progress", "set_task_title", "set_task_monitor",
-  "create_task", "handoff_case", ...NATIVE_CASE_OPERATIONS, "reassign_task", "set_dependencies", "create_project", "list_projects", "list_documents", "read_document", "list_document_revisions", "write_document",
+  "create_task", "reassign_task", "set_dependencies", "create_project", "list_projects", "list_documents", "read_document", "list_document_revisions", "write_document",
   "list_agents", "get_agent", "list_approvals", "get_approval", "get_approval_context", "read_current_wake_comments", "resolve_review",
 ]);
 
@@ -274,7 +268,6 @@ type Binding = {
   runAttachReservedBytes?: number;
   apiToolsEnabled?: boolean;
   workMode?: "standard" | "planning" | "ask" | "skill_test";
-  casesEnabled?: boolean;
   /** Instance `enableResponsibilities`, pinned when the turn opens; the routes still enforce it. */
   responsibilitiesEnabled?: boolean;
   workspaceRoot?: string;
@@ -463,7 +456,6 @@ export class PaperclipRunnerToolAuthority {
       CAPABILITY_SEMANTIC_TOOL_CATALOG.filter(
         (descriptor) =>
           IMPLEMENTED_OPERATIONS.has(descriptor.operationId) &&
-          (!(descriptor.operationId === "handoff_case" || NATIVE_CASE_OPERATIONS.has(descriptor.operationId)) || this.binding.casesEnabled === true) &&
           (!isResponsibilityTool(descriptor.operationId) || this.binding.responsibilitiesEnabled === true) &&
           (!this.binding.firstPartyOnly || !EXTERNAL_WORKSPACE_OPERATIONS.has(descriptor.operationId)) &&
           (runnerApiToolsEnabled(
@@ -554,17 +546,6 @@ export class PaperclipRunnerToolAuthority {
       }
     }
     if (RECOVERABLE_READ_OPERATIONS.has(call.tool)) return this.#recoverRead(call);
-    if (call.tool === "update_case" || call.tool === "create_workflow" || call.tool === "update_workflow") {
-      const callApi = (receiptKey: string, request: RunnerApiCall) => this.#callApi(receiptKey, request, {
-        dedicatedCaseTool: call.tool, caseId: request.pathParams?.id, receiptOnly: true,
-      });
-      const result = call.tool === "update_case"
-        ? await executeNativeCaseTool({ db: this.db, binding: this.binding, actor: this.#privacyActor(run),
-            tool: call.tool, arguments: call.arguments, callApi })
-        : await executeNativeWorkflowTool({ db: this.db, binding: this.binding,
-            tool: call.tool, arguments: call.arguments, callApi });
-      return result === undefined ? null : { result };
-    }
     const input = record(call.arguments);
     if (call.tool === "create_project") {
       const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
@@ -722,33 +703,6 @@ export class PaperclipRunnerToolAuthority {
     if (!this.binding.assignedMcpTools?.has(call.tool) && !isConnectorTool(call.tool)) {
       const variantError = toolInputVariantError(call.tool, call.arguments);
       if (variantError) throw unprocessable(variantError);
-    }
-    if ((call.tool === "handoff_case" || call.tool === "create_case") && !this.binding.nativeReview) {
-      if (this.binding.workMode && this.binding.workMode !== "standard") throw forbidden("Case tools require standard work mode");
-      const create = call.tool === "create_case" ? createNativeCaseSchema.parse(call.arguments) : null;
-      if (this.binding.casesEnabled !== true) throw casesDisabledError({ inlineRemediation: true });
-      if (this.binding.museRuntime) await this.binding.assertBridgeAuthority?.();
-      // Both operations use the principal-scoped handoff ledger. A committed
-      // receipt stays replayable after ownership moved; fresh work reauthorizes.
-      const [run] = await this.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, this.binding.runId),
-        eq(heartbeatRuns.companyId, this.binding.companyId), eq(heartbeatRuns.agentId, this.binding.agentId)));
-      if (!run) throw forbidden("Run binding unavailable");
-      assertNativeSkillTestTool(nativeRunKeyScope({ ...this.binding, contextSnapshot: run.contextSnapshot }), call.tool);
-      const request = create ? {
-        idempotencyKey: create.idempotencyKey,
-        case: { create: { caseType: create.caseType, title: create.title,
-          ...(create.summary !== undefined ? { summary: create.summary } : {}),
-          ...(create.fields !== undefined ? { fields: create.fields } : {}),
-          ...(create.projectId !== undefined ? { projectId: create.projectId } : {}),
-        } },
-        ...create.kickoff,
-        workflow_document_text: create.workflow_document_text,
-        ...(create.workflowId !== undefined ? { workflowId: create.workflowId } : {}),
-        ...(create.initialDocuments !== undefined ? { initialDocuments: create.initialDocuments } : {}),
-      } : call.arguments;
-      return caseHandoffService(this.db).handoff(this.binding.companyId, this.#privacyActor(run), handoffCaseSchema.parse(request), {
-        beforeAccept: async tx => { await this.#lockAuthorizedMutationContext(tx); },
-      });
     }
     await this.#assertToolScope(call.tool);
     if (this.binding.nativeReview && call.tool === "resolve_review") return this.#resolveReview(call.arguments);
@@ -965,19 +919,6 @@ export class PaperclipRunnerToolAuthority {
       throw new Error("paperclip_runner_tool_mode_denied");
     }
     switch (call.tool) {
-      case "list_workflows":
-      case "read_workflow":
-      case "create_workflow":
-      case "update_workflow":
-        return executeNativeWorkflowTool({ db: this.db, binding: this.binding, tool: call.tool, arguments: call.arguments,
-          callApi: (receiptKey, request) => this.#callApi(receiptKey, request, { dedicatedCaseTool: call.tool }) });
-      case "read_case":
-      case "update_case":
-        if (context.issue.workMode !== "standard") throw forbidden("Case tools require standard work mode");
-        return executeNativeCaseTool({ db: this.db, binding: this.binding, actor: this.#privacyActor(context.run),
-          tool: call.tool, arguments: call.arguments,
-          callApi: (receiptKey, request) => this.#callApi(receiptKey, request, { dedicatedCaseTool: call.tool, caseId: request.pathParams?.id }),
-        });
       case "submit_complaint":
       case "submit_suggestion":
         return this.#submitCommentary(call.tool, input);
@@ -1417,48 +1358,35 @@ export class PaperclipRunnerToolAuthority {
       this.binding.runId, context.run.responsibleUserId, this.#apiScope(context), this.binding.externalAuthorizingUserId);
   }
 
-  async #callApi(callId: string, value: unknown, options?: { dedicatedCaseTool: string; caseId?: string; receiptOnly?: true }): Promise<unknown> {
+  async #callApi(callId: string, value: unknown): Promise<unknown> {
     const bound = await this.#boundContext();
     const context = { ...this.binding, issueIdentifier: bound.issue.identifier, workMode: bound.issue.workMode };
     const { input, operation } = validateRunnerApiCall(value, context);
-    // Only the strict dedicated case adapter may use its exact mapped route when
-    // generic API discovery/calls are disabled. All route/run guards still apply.
-    const dedicatedCaseRoute = options && NATIVE_CASE_OPERATIONS.has(options.dedicatedCaseTool)
-      && operation.dedicatedTools.includes(options.dedicatedCaseTool)
-      && (options.dedicatedCaseTool.endsWith("workflow") || options.dedicatedCaseTool === "list_workflows" || input.pathParams?.id === options.caseId)
-      && this.binding.casesEnabled === true && bound.issue.workMode === "standard";
-    const assertAvailable = (workMode: string) => {
-      if (options && workMode !== "standard") throw forbidden("Case tools require standard work mode");
-      if (!dedicatedCaseRoute && !runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)) {
+    const assertAvailable = () => {
+      if (!runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)) {
         throw new Error("paperclip_runner_tool_not_advertised");
       }
     };
-    const caseCaptureId = dedicatedCaseRoute ? options!.caseId
-      : await caseIdForApiCapture(this.db, this.binding.companyId, operation.path, input.pathParams);
     if (this.binding.firstPartyOnly && /\/(?:workspaces|workspace-runtime|repositories|tool-gateway|tool-connections|tool-profiles|tools|connection-intents|connections|plugins)(?:\/|$)/.test(operation.path)) throw forbidden("Third-party tools through Paperclip are unavailable for this Grok Bot connection.");
     const sensitiveResponse = runnerApiSensitiveResponse(operation.method, operation.path);
     await this.#assertDotApiFileAccess(operation.path, input);
-    if (options?.receiptOnly) {
-      assertAvailable(bound.issue.workMode);
-      return this.#completedApiReceipt(bound.run.resultJson?.apiToolReceipts, callId, input);
-    }
     const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
     if (!apiUrl) throw new Error("Paperclip API origin is unavailable");
     const token = this.#apiToken(bound);
     if (!token) throw new Error("Paperclip run authentication is unavailable");
     const execute = async (callKey?: string) => {
       const current = await this.#boundContext();
-      assertAvailable(current.issue.workMode);
+      assertAvailable();
       const result = await executeRunnerApi(input, { ...context, workMode: current.issue.workMode }, {
         apiUrl, token, callKey,
         beforeDispatch: async () => {
           const fresh = await this.#boundContext();
-          assertAvailable(fresh.issue.workMode);
+          assertAvailable();
           validateRunnerApiCall(input, { ...context, workMode: fresh.issue.workMode });
           await this.#assertDotApiFileAccess(operation.path, input);
         },
         readFile: (file) => this.#readApiFile(file),
-        ...this.#responseCaptureIo("runner.call_api", caseCaptureId),
+        ...this.#responseCaptureIo("runner.call_api"),
       });
       await this.#assertDotApiFileAccess(operation.path, input);
       return result;
@@ -1533,7 +1461,6 @@ export class PaperclipRunnerToolAuthority {
       const freshAsset = await assetService(this.db).getById(input.artifactId);
       if (!freshAsset || freshAsset.companyId !== asset.companyId || freshAsset.objectKey !== asset.objectKey || freshAsset.byteSize !== input.byteSize || freshAsset.sha256 !== input.sha256
         || !(await canActorReadAssetContent(this.db, { ...this.#privacyActor(current.run), keyScope: this.#apiScope(current) }, freshAsset))) throw forbidden("Artifact is not available to this actor");
-      await assertNoCaseHandoffMutation(this.db, this.binding.runId, this.binding.issueId);
     };
     await authorize();
     const { bytes } = await this.#readApiFile({ artifactId: input.artifactId });
@@ -1597,7 +1524,6 @@ export class PaperclipRunnerToolAuthority {
       // #boundContext checks company and agent budgets; spending also needs the task's project.
       if (current.issue.projectId && await budgetServiceInTransaction(this.db).getInvocationBlock(this.binding.companyId, this.binding.agentId,
         { issueId: current.issue.id, projectId: current.issue.projectId })) throw forbidden("Company or budget authority unavailable");
-      await assertNoCaseHandoffMutation(this.db, this.binding.runId, this.binding.issueId);
       return current;
     };
     const current = await authorize();
@@ -1760,7 +1686,7 @@ export class PaperclipRunnerToolAuthority {
     return fitRunnerToolResultPage({ ...response, apiOperationId: operationId }, maxBytes);
   }
 
-  #responseCaptureIo(source: "runner.call_api" | "runner.assigned_tool", caseId?: string): Pick<RunnerApiIo, "reserveResponseCapture" | "saveResponse"> {
+  #responseCaptureIo(source: "runner.call_api" | "runner.assigned_tool"): Pick<RunnerApiIo, "reserveResponseCapture" | "saveResponse"> {
     let reservationId: string | undefined;
     let storageAttempted = false;
     return {
@@ -1773,7 +1699,7 @@ export class PaperclipRunnerToolAuthority {
         if (!reservationId) throw new Error("API response storage reservation is missing");
         const storage = this.binding.storage ?? getStorageService();
         storageAttempted = true;
-        const saved = await storage.putFile({ companyId: this.binding.companyId, namespace: caseId ? `cases/${caseId}/runner-api` : "runner-api", originalFilename: contentType.includes("json") ? "response.json" : "response.bin", contentType, signal: AbortSignal.timeout(RUNNER_API_RESPONSE_DEADLINE_MS), ...(Buffer.isBuffer(bytes) ? { body: bytes } : { body: createReadStream(bytes.path), byteSize: bytes.byteSize, sha256: bytes.sha256 }) });
+        const saved = await storage.putFile({ companyId: this.binding.companyId, namespace: "runner-api", originalFilename: contentType.includes("json") ? "response.json" : "response.bin", contentType, signal: AbortSignal.timeout(RUNNER_API_RESPONSE_DEADLINE_MS), ...(Buffer.isBuffer(bytes) ? { body: bytes } : { body: createReadStream(bytes.path), byteSize: bytes.byteSize, sha256: bytes.sha256 }) });
         const asset = await this.db.transaction(async tx => {
           await this.#lockApiCaptureCompany(tx as unknown as Db);
           const [held] = await tx.select({ id: runnerApiResponseReservations.id }).from(runnerApiResponseReservations).where(and(
@@ -3819,7 +3745,6 @@ export class PaperclipRunnerToolAuthority {
       if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
       await this.binding.assertBridgeAuthority?.(tx);
     }
-    await assertNoCaseHandoffMutation(tx, this.binding.runId, this.binding.issueId);
     return context;
   }
 

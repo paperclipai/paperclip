@@ -37,6 +37,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tracingInstanceHost } from "./tracing-instance-host.js";
 import { checkExactPeerVersions } from "./peer-version-check.js";
+import { withUrlScrubbingExporter } from "./telemetry-url-scrub.js";
 
 export { checkExactPeerVersions } from "./peer-version-check.js";
 
@@ -499,9 +500,9 @@ async function bootstrapOtel(endpoint: string): Promise<void> {
     // eslint-disable-next-line no-console
     console.log(`[paperclip] OpenTelemetry service.version=${serviceVersion}`);
 
-    const exporter = (protocol === "grpc"
+    const exporter = withUrlScrubbingExporter((protocol === "grpc"
       ? new OTLPTraceExporter({ url: endpoint })
-      : new OTLPTraceExporter()) as never;
+      : new OTLPTraceExporter()) as Parameters<typeof withUrlScrubbingExporter>[0]) as never;
     const sdk = new NodeSDK({
       // This integration exports traces only. NodeSDK otherwise creates
       // default OTLP metric/log exporters even when none were configured.

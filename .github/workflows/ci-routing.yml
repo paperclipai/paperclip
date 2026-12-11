@@ -388,11 +388,8 @@ jobs:
           # event's base and head SHAs, so a later push cannot change the
           # decision for this run. Any lookup failure keeps full CI.
           release_notes_only() {
-            [[ "${EVENT_NAME:-}" =~ ^(pull_request|merge_group)$ ]] || return 1
+            [[ "${EVENT_NAME:-}" == 'pull_request' ]] || return 1
             local compare_base="${EVENT_BASE_SHA:-}"
-            if [[ "${EVENT_NAME:-}" == 'merge_group' ]]; then
-              compare_base="$(gh api /repos/paperclipai/paperclip/git/ref/heads/master --jq .object.sha 2>/dev/null)" || return 1
-            fi
             [[ "$compare_base" =~ ^[0-9a-f]{40}$ ]] || return 1
             [[ "${EVENT_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || return 1
 
@@ -489,7 +486,21 @@ jobs:
           # and fetching both endpoints directly supports multi-PR squash merge groups.
           git init --bare "$directory/repository.git" >/dev/null || fallback
           if [[ "${EVENT_NAME:-}" == 'merge_group' ]]; then
-            export EVENT_BASE_SHA="$trusted"
+            mkdir -p "$directory/trusted/scripts/ci" "$directory/trusted/.github/scripts" || fallback
+            for file in \
+              scripts/ci/merge-queue-health.mjs \
+              scripts/cloud-source-verification.mjs \
+              scripts/github-actions-reader.mjs \
+              scripts/cloud-release-admission.mjs \
+              scripts/cloud-readiness-runner-loss.mjs \
+              .github/scripts/runner-loss-rerun.mjs; do
+              gh api -H 'Accept: application/vnd.github.raw+json' \
+                "/repos/paperclipai/paperclip/contents/$file?ref=$trusted" \
+                > "$directory/trusted/$file" || fallback
+            done
+            verified_base="$(GITHUB_TOKEN="$GH_TOKEN" node "$directory/trusted/scripts/ci/merge-queue-health.mjs" --print-verified-base)" || fallback
+            [[ "$verified_base" =~ ^[0-9a-f]{40}$ ]] || fallback
+            export EVENT_BASE_SHA="$verified_base"
             git -C "$directory/repository.git" fetch --quiet --no-tags --filter=blob:none --depth=1 \
               https://github.com/paperclipai/paperclip.git "$EVENT_BASE_SHA" "$EVENT_MERGE_SHA" || fallback
           else
