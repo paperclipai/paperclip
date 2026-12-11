@@ -38,6 +38,7 @@ export class PublicMcpDisabledError extends McpOAuthError {
 const invalidGrant = () => new McpOAuthError("invalid_grant", "Authorization is expired, revoked, or invalid.");
 
 export function publicMcpConfig(env: NodeJS.ProcessEnv = process.env, authPublicBaseUrl?: string) {
+  if (env.PAPERCLIP_PUBLIC_MCP_ENABLED === "false") return null;
   const origin = env.PAPERCLIP_PUBLIC_URL ?? authPublicBaseUrl;
   if (!origin) return null;
   const basePath = normalizeDeploymentBasePath(env.PAPERCLIP_BASE_PATH);

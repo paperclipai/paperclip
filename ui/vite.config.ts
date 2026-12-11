@@ -10,11 +10,11 @@ import { preloadIssueDetail } from "./src/lib/vite-issue-detail-preload";
 
 import { normalizeDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 
-const base = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH) + "/";
-const apiProxy = createApiProxy(undefined, base.slice(0, -1));
+const devBase = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH) + "/";
+const apiProxy = createApiProxy(undefined, devBase.slice(0, -1));
 
-export default defineConfig(({ mode }) => ({
-  base,
+export default defineConfig(({ command, mode }) => ({
+  base: command === "build" ? "./" : devBase,
   define: {
     __PAPERCLIP_BUILD_COMMIT__: JSON.stringify(
       readBrowserBuildCommit(__dirname),

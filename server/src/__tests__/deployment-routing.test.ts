@@ -3,8 +3,8 @@ import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import express from "express";
 import { afterEach, expect, it, vi } from "vitest";
-import { createPaperclipHttpServer } from "./server.js";
-import { deploymentRedirect } from "./deployment-redirect.js";
+import { createPaperclipHttpServer } from "../http/server.js";
+import { deploymentRedirect } from "../http/deployment-redirect.js";
 
 afterEach(() => vi.unstubAllEnvs());
 

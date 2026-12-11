@@ -79,20 +79,19 @@ Build the standalone control-plane image from the repository root:
 
 ```sh
 docker buildx build --load -f Dockerfile.control-plane \
-  --build-arg PAPERCLIP_BASE_PATH=/tools/paperclip \
   --build-arg 'PAPERCLIP_BUNDLED_PLUGINS=kubernetes' \
   -t paperclip-control-plane .
 ```
 
-The base path is embedded in the browser bundle and becomes the server's
-default at runtime. Rebuild to change it. Route the prefix and WebSocket
-upgrades to Paperclip, preserving the request path. The root remains the
-default for builds without a prefix. For authenticated deployments, set
-`PAPERCLIP_AUTH_PUBLIC_BASE_URL` to the external URL including the prefix,
-for example `https://board.example.com/tools/paperclip`. Paperclip uses its
-origin to validate browser writes when the reverse proxy rewrites `Host`.
+Set `PAPERCLIP_BASE_PATH=/tools/paperclip` on the running container or in the
+Kubernetes Deployment. The same image also serves at the root when the setting
+is empty. Preserve the request path and forward WebSocket upgrades to Paperclip.
+NGINX can terminate TLS and forward to the Paperclip Service over HTTP. Set
+`PAPERCLIP_AUTH_PUBLIC_BASE_URL=https://board.example.com/tools/paperclip`
+to record the browser-facing URL.
 
-For personal Public MCP, use an HTTPS public URL. With the example prefix,
+For personal Public MCP, use an HTTPS public URL. Set
+`PAPERCLIP_PUBLIC_MCP_ENABLED=false` to disable Public MCP explicitly. With the example prefix,
 the resource is `/tools/paperclip/mcp/paperclip`. Forward the standard OAuth
 discovery paths `/.well-known/oauth-authorization-server/tools/paperclip`
 and `/.well-known/oauth-protected-resource/tools/paperclip/mcp/paperclip`

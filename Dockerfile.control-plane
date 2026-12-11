@@ -35,7 +35,6 @@ node scripts/record-build-inputs.mjs --finish
 SH
 
 ARG PAPERCLIP_BUILD_COMMIT
-ARG PAPERCLIP_BASE_PATH=""
 RUN pnpm --filter @paperclipai/ui build \
   && pnpm --filter @paperclipai/plugin-sdk build \
   && PAPERCLIP_RUNNER_VENDOR_REQUIRE_CURRENT=1 PAPERCLIP_TSC_EMIT_ONLY=1 pnpm --filter @paperclipai/server build \
@@ -114,9 +113,7 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/* \
   && install -d -o node -g node /paperclip
 COPY --from=build --chown=node:node /app /app
-ARG PAPERCLIP_BASE_PATH=""
 ENV NODE_ENV=production \
-    PAPERCLIP_BASE_PATH=${PAPERCLIP_BASE_PATH} \
     HOME=/paperclip \
     PAPERCLIP_HOME=/paperclip \
     PAPERCLIP_INSTANCE_ID=default \

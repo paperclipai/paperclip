@@ -7,11 +7,9 @@ import {
 import { ORGANIZATION_SCOPED_PARAMS, TASK_VIEW_PARAM } from "./task-views";
 
 export function preloadIssueDetail(): Plugin {
-  let base = "/";
   return {
     name: "paperclip-preload-issue-detail",
     apply: "build",
-    configResolved(config) { base = config.base; },
     transformIndexHtml(_html, { bundle }) {
       const issueDetail = Object.values(bundle ?? {}).find((chunk) =>
         chunk.type === "chunk" && chunk.moduleIds.some((id) => id.endsWith("/src/pages/IssueDetail.tsx")),
@@ -35,7 +33,7 @@ export function preloadIssueDetail(): Plugin {
           for (const imported of chunks.get(fileName)?.imports ?? []) visit(imported);
         };
         visit(rootFileName);
-        return [...deps].map(fileName => `${base}${fileName}`);
+        return [...deps].map(fileName => `/${fileName}`);
       };
       const issueDependencies = collectDependencies(issueDetail.fileName);
       const chatDependencies = agentChat
@@ -47,7 +45,7 @@ export function preloadIssueDetail(): Plugin {
         tag: "script",
         injectTo: "head-prepend",
         children: `(() => {
-          const basePath = ${JSON.stringify(base.slice(0, -1))};
+          const basePath = document.querySelector('meta[name="paperclip-base-path"]')?.content ?? "";
           const routePath = pathname => basePath && pathname.startsWith(basePath + "/") ? pathname.slice(basePath.length) : pathname;
           const detailRoute = pathname => {
             const parts = routePath(pathname).split("/").filter(Boolean);
@@ -90,7 +88,7 @@ export function preloadIssueDetail(): Plugin {
           const append = href => {
             const link = document.createElement("link");
             link.rel = "modulepreload";
-            link.href = href;
+            link.href = basePath + href;
             link.crossOrigin = "";
             document.head.appendChild(link);
           };
@@ -99,9 +97,9 @@ export function preloadIssueDetail(): Plugin {
             if (requested) return;
             requested = true;
             if (speculative) {
-              void fetch(${JSON.stringify(`${base}${issueDetail.fileName}`)}, { credentials: "same-origin", cache: "force-cache", priority: "low" }).then(async response => {
+              void fetch(basePath + ${JSON.stringify(`/${issueDetail.fileName}`)}, { credentials: "same-origin", cache: "force-cache", priority: "low" }).then(async response => {
                 await response.arrayBuffer();
-                if (response.ok && response.headers.get("cache-control")?.split(",").some(value => value.trim().toLowerCase() === "immutable")) append(${JSON.stringify(`${base}${issueDetail.fileName}`)});
+                if (response.ok && response.headers.get("cache-control")?.split(",").some(value => value.trim().toLowerCase() === "immutable")) append(${JSON.stringify(`/${issueDetail.fileName}`)});
               }).catch(() => {});
               return;
             }

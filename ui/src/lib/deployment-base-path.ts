@@ -1,6 +1,12 @@
-import { withDeploymentBasePath, stripDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
+import { normalizeDeploymentBasePath, withDeploymentBasePath, stripDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 
-export const deploymentBasePath = import.meta.env.BASE_URL.replace(/\/$/, "");
+const runtimeBasePath = typeof document === "undefined"
+  ? undefined
+  : document.querySelector<HTMLMetaElement>('meta[name="paperclip-base-path"]')?.content;
+const viteBasePath = import.meta.env.BASE_URL;
+export const deploymentBasePath = normalizeDeploymentBasePath(
+  runtimeBasePath ?? (viteBasePath === "./" ? "" : viteBasePath),
+);
 
 export function appPath(path: string): string {
   return withDeploymentBasePath(path, deploymentBasePath);
