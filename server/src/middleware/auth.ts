@@ -1,6 +1,7 @@
 import { finishCloudBootstrapDiagnostics, measureCloudBootstrapPhase } from "../services/cloud-bootstrap-diagnostics.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { idleApiActivity } from "../services/idle-api-activity.js";
+import { assertWatchdogServiceRequest } from "./watchdog-service-request.js";
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { Request, RequestHandler } from "express";
 import { and, eq, exists, isNull, sql, type Placeholder } from "drizzle-orm";
@@ -42,6 +43,7 @@ export {
   isTransientDbConnectionError,
   retryIdempotentDatabaseOperation as retryOnTransientDbConnectionError,
 } from "../database-retry.js";
+import { assertFixedProcessKeyRequest } from "./fixed-process-key.js";
 
 import { syncCloudTenantWrites } from "./cloud-tenant-sync.js";
 import { resolveOwnerInstanceAdmin } from "../services/cloud-tenant-authority.js";
@@ -75,9 +77,20 @@ function invalidAgentTokenMessage(token: string) {
 }
 
 const agentAuthenticationFields = {
+  id: agents.id,
   companyId: agents.companyId,
   status: agents.status,
   lifecycleHolds: agents.lifecycleHolds,
+  adapterType: agents.adapterType,
+  adapterConfig: sql<Record<string, unknown>>`case
+    when (${agents.adapterConfig} -> 'watchdogService') is not null then jsonb_build_object(
+      'fixedCommand', ${agents.adapterConfig}->'fixedCommand',
+      'watchdogService', true
+    )
+    else jsonb_build_object(
+      'fixedCommand', ${agents.adapterConfig}->'fixedCommand'
+    )
+  end`,
 };
 
 type Bound<Value> = Value | Placeholder;
@@ -538,6 +551,9 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         onBehalfOfMemberships,
         source: "agent_jwt",
       };
+      if (Object.prototype.hasOwnProperty.call(agentRecord.adapterConfig ?? {}, "watchdogService")) {
+        await assertWatchdogServiceRequest(db, req);
+      }
       next();
       return;
     }
@@ -565,6 +581,8 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       next(unauthorized("Agent is pending approval and cannot authenticate"));
       return;
     }
+
+    assertFixedProcessKeyRequest(agentRecord, req);
 
     const responsibleUserId = normalizeOptionalString(key.responsibleUserId);
     if (!responsibleUserId) {
