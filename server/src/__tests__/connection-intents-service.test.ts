@@ -1134,6 +1134,33 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     return { companyId, userId, agent: agent!, issueId, runId, connection: connection! };
   }
 
+  it("completes a legacy Anthropic AI request with a Bedrock-routed account", async () => {
+    const companyId = claims.company_id;
+    const userId = claims.responsible_user_id!;
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: "Claude Bedrock Agent", adapterType: "claude_local",
+      adapterConfig: { model: "global.amazon.ergo-1.0" },
+      runtimeConfig: { aiConnection: { provider: "anthropic", method: "api_key", mode: "responsible_user" } } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Claude Bedrock authentication", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", responsibleUserId: userId, contextSnapshot: { issueId } });
+    const [application] = await db.insert(toolApplications).values({ companyId, applicationKey: `app-gallery:bedrock:${randomUUID()}`, name: "Amazon Bedrock", type: "mcp_http", metadata: { sourceTemplateKey: "bedrock" } }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id, name: "Amazon Bedrock", uid: `ai-${randomUUID()}`, connectionPurpose: "ai", transport: "runtime_auth", authKind: "api_key", credentialPolicy: "per_user", healthStatus: "ok", status: "active", enabled: true,
+      config: { sourceTemplateKey: "bedrock", ai: { provider: "anthropic", method: "api_key", routing: { kind: "bedrock", protocol: "bedrock", auth: "bearer", region: "us-east-1", models: [] } } } }).returning();
+    const [grant] = await db.insert(connectionGrants).values({ companyId, connectionId: connection!.id, kind: "user", subjectUserId: userId, createdByUserId: userId }).returning();
+    await db.delete(aiProviderDefaults).where(and(eq(aiProviderDefaults.companyId, companyId), eq(aiProviderDefaults.userId, userId), eq(aiProviderDefaults.provider, "anthropic")));
+    await db.insert(aiProviderDefaults).values({ companyId, userId, provider: "anthropic", grantId: grant!.id });
+    const card = await issueThreadInteractionService(db).createConnectionIntent({ id: issueId, companyId }, {
+      payload: { version: 1, serviceSlug: "anthropic", serviceName: "Anthropic", serviceLogoUrl: null, requestingAgentId: agentId,
+        requestingAgentName: "Claude Bedrock Agent", phase: "requested", purpose: "ai" },
+      sourceRunId: runId,
+      addresseeUserId: userId,
+      idempotencyKey: `connection-intent:${runId}:${userId}:anthropic:ai`,
+    });
+    await expect(connectionIntentService(db).complete(card.id, connection!.id, userId)).resolves.toMatchObject({ status: "accepted" });
+  });
+
   it("completes a Copilot request saved before the connector split with an older Copilot account", async () => {
     const f = await copilotAccountFixture({ aiConnection: { provider: "github", method: "api_key", mode: "responsible_user" } }, { status: "running" });
     const card = await issueThreadInteractionService(db).createConnectionIntent({ id: f.issueId, companyId: f.companyId }, {
