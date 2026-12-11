@@ -99,6 +99,11 @@ export const TOOL_INPUT_CORRECTION_EXAMPLES: readonly { tool: string; argument: 
 ]);
 
 function requestHumanInput(input: Input): string[] {
+  if (input.interactionKind === "project_git_authorization") {
+    const projectId = record(input.payload)?.projectId;
+    return typeof projectId === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(projectId)
+      ? [] : ["project_git_authorization requires payload.projectId, the project's UUID."];
+  }
   if (input.interactionKind !== "questions") return [];
   const payload = record(input.payload);
   if (payload && (has(payload, "questionSet") || has(payload, "questions"))) return [];

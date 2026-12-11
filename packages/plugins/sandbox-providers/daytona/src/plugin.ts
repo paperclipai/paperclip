@@ -9,7 +9,7 @@ import type {
   Resources,
   Sandbox,
 } from "@daytonaio/sdk";
-import { decodeChannelBytes, definePlugin, NOOP_PLUGIN_TRACER, PluginEnvironmentCreationCleanupError, PluginEnvironmentRunnerIngressError, PluginEnvironmentStopError, readEnvironmentCreationCleanupError, withEnvironmentSyncTransferStep, preserveEnvironmentSyncErrorDiagnostic } from "@paperclipai/plugin-sdk";
+import { decodeChannelBytes, definePlugin, NOOP_PLUGIN_TRACER, PluginEnvironmentAcquisitionError, PluginEnvironmentCreationCleanupError, PluginEnvironmentRunnerIngressError, PluginEnvironmentStopError, readEnvironmentCreationCleanupError, withEnvironmentSyncTransferStep, preserveEnvironmentSyncErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import type {
   PluginContext,
   PluginEnvironmentCreationCleanup,
@@ -537,6 +537,22 @@ function creationHttpStatus(error: unknown): number | undefined {
   } catch { return undefined; }
 }
 
+const DAYTONA_TRANSPORT_FAILURES = new Set(["DaytonaConnectionError", "DaytonaConnectionTimeoutError"]);
+
+class DaytonaTransportFailure extends Error {
+  readonly code: "ETIMEDOUT" | "CONNECTION_FAILED";
+
+  constructor(cause: Error) {
+    super(cause.message, { cause });
+    this.name = "DaytonaTransportFailure";
+    this.code = cause.name === "DaytonaConnectionTimeoutError" ? "ETIMEDOUT" : "CONNECTION_FAILED";
+  }
+}
+
+function withTransportFailureCode(error: unknown): unknown {
+  return error instanceof Error && DAYTONA_TRANSPORT_FAILURES.has(error.name) ? new DaytonaTransportFailure(error) : error;
+}
+
 async function acquireRunnerIngress<T>(phase: PluginEnvironmentRunnerIngressFailure["phase"], operation: () => Promise<T>): Promise<T> {
   try { return await operation(); }
   catch (error) {
@@ -575,6 +591,8 @@ function isValidUrl(value: string): boolean {
 // The message names the operation and the bound so an operator sees at once
 // that the sandbox connection is unresponsive, not that the operation is slow.
 class SandboxLivenessTimeoutError extends Error {
+  readonly code = "ETIMEDOUT";
+
   constructor(operation: string, timeoutMs: number) {
     super(
       `Daytona sandbox liveness call "${operation}" did not respond within ${timeoutMs} ms; `
@@ -1283,15 +1301,27 @@ async function createSandbox(
     if (options.claimCleanup && !options.claimCleanup()) throw createError;
     // Observe the create failure before compensating deletion can stall or fail.
     const diagnostic = options.onCreateFailure?.();
+    let removedState: PluginEnvironmentAcquisitionProviderState;
     try {
       // A not-found lookup after an uncertain create is not a deletion receipt:
       // the provider may still materialize the request. Keep the name in the
       // error so cleanup can be reconciled rather than declaring success.
-      await destroyFailedCreation(config, cleanup, params.driverKey);
+      removedState = await destroyFailedCreation(config, cleanup, params.driverKey);
     } catch (cleanupError) {
       const status = creationHttpStatus(createError);
       throw new PluginEnvironmentCreationCleanupError([createError, cleanupError],
         `Daytona sandbox creation failed${status === undefined ? "" : ` (HTTP ${status})`}; cleanup could not be confirmed for ${name}`, cleanup, diagnostic);
+    }
+    if (
+      !NON_TRANSIENT_REMOVED_CREATE_STATES.has(removedState) &&
+      diagnostic &&
+      creationHttpStatus(createError) === undefined
+    ) {
+      throw new PluginEnvironmentAcquisitionError(
+        "Daytona could not start the sandbox; it was removed.",
+        { ...diagnostic, providerState: removedState },
+        withTransportFailureCode(createError),
+      );
     }
     throw createError;
   }
@@ -1315,7 +1345,7 @@ async function destroyFailedCreation(
   config: DaytonaDriverConfig, cleanup: PluginEnvironmentCreationCleanup,
   driverKey: string,
   requireDurableObservation = false,
-): Promise<void> {
+): Promise<PluginEnvironmentAcquisitionProviderState> {
   if (cleanup.providerLeaseId !== `paperclip-create-${cleanup.attemptId}` ||
       cleanup.accountFingerprint !== sandboxAccountDiscriminator(config) ||
       cleanup.labels["paperclip-provider"] !== "daytona" ||
@@ -1342,7 +1372,7 @@ async function destroyFailedCreation(
     // observed with exact ownership cannot materialize as a new allocation.
     if (cleanup.observedProviderLeaseId && error instanceof DaytonaNotFoundError) {
       idleActivity.confirm(observationProof, true);
-      return;
+      return "absent";
     }
     throw error;
   }
@@ -1359,14 +1389,23 @@ async function destroyFailedCreation(
   }
   idleActivity.observe(allocation, providerActivityKey(identity, config, orphan.id));
   const deletionProof = idleActivity.proof(providerActivityKey(identity, config, orphan.id));
+  const observedState: PluginEnvironmentAcquisitionProviderState =
+    typeof orphan.state === "string" && REPORTED_CREATE_STATES.has(orphan.state)
+      ? orphan.state as PluginEnvironmentAcquisitionProviderState : "other";
   await withLivenessTimeout("sandbox.failedCreateDelete", 15_000, () => orphan.delete(10, true));
   idleActivity.confirm(deletionProof);
+  return observedState;
 }
 
 // Daytona states reported as-is after a create deadline; any other is `other`.
 const REPORTED_CREATE_STATES = new Set<string>([
   "creating", "pending_build", "building_snapshot", "pulling_snapshot", "starting", "started", "error", "build_failed",
 ] satisfies PluginEnvironmentAcquisitionProviderState[]);
+
+const NON_TRANSIENT_REMOVED_CREATE_STATES = new Set<PluginEnvironmentAcquisitionProviderState>([
+  "build_failed",
+  "started",
+]);
 
 // One read-only lookup of the provisional creation name, so a create deadline
 // records where the provider left the allocation. It neither deletes nor
@@ -3150,7 +3189,8 @@ const plugin = definePlugin(trackDaytonaHooks({
       return await Promise.race([
         // After the deadline only the timer settles the call: a late create
         // rejection cannot replace the timeout's ownership and observation.
-        idleActivity.track(acquire).catch((error: unknown) => timedOut ? new Promise<never>(() => undefined) : Promise.reject(error)),
+        idleActivity.track(acquire).catch((error: unknown) => timedOut ? new Promise<never>(() => undefined)
+          : Promise.reject(withTransportFailureCode(error))),
         new Promise<never>((_resolve, reject) => {
           timer = setTimeout(() => { timedOut = true; void deadlineFailure().then(reject); }, budgetMs);
         }),

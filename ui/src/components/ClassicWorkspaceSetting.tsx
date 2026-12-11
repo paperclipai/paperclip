@@ -20,7 +20,7 @@ export function ClassicWorkspaceSetting() {
             Off by default. Turn it off to return to Coordinator. Your work and your teammates’ settings stay the same.
           </p>
           {workspace.userId === "local-board" && (
-            <p className="text-xs text-muted-foreground">This local instance uses the shared Local Board identity.</p>
+            <p className="text-xs text-muted-foreground">This local instance uses the shared Local user identity.</p>
           )}
         </div>
         <ToggleSwitch

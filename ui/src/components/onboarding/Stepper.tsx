@@ -108,7 +108,7 @@ export function Stepper({
   onJumpToStep?: (target: number) => void;
 }) {
   return (
-    <div className="mb-11 flex items-center justify-center gap-2">
+    <div className="mb-11 flex items-center justify-center">
       {Array.from({ length: total }, (_, index) => index + 1).map((segment) => {
         const jumpable = Boolean(canJumpToStep?.(segment) && onJumpToStep);
         return (
@@ -120,16 +120,18 @@ export function Stepper({
             disabled={!jumpable}
             onClick={() => jumpable && onJumpToStep?.(segment)}
             className={cn(
-              // Dots, not bars: three of them, keeping the bar strip's gap so
-              // the rhythm is unchanged. A full-width bar implied a continuous
-              // quantity — how much of the arc is done — which three discrete
-              // steps do not have. At 6px they carry the row on their own now
-              // that no label sits under them.
-              "size-1.5 shrink-0 rounded-full transition-colors",
-              segment <= step ? "bg-foreground" : "bg-border",
+              "grid h-1.5 w-3.5 shrink-0 place-items-center rounded-full",
               jumpable ? "cursor-pointer" : "cursor-default",
             )}
-          />
+          >
+            <span
+              aria-hidden="true"
+              className={cn(
+                "size-1.5 rounded-full transition-colors",
+                segment <= step ? "bg-foreground" : "bg-border",
+              )}
+            />
+          </button>
         );
       })}
       {/* Out of flow, so it neither takes a row nor picks up the gap. */}

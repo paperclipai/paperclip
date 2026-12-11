@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { ChildProcess, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { startLocalBrowserLogin } from "./local-ai-browser-login.js";
 import { resolveCodexCommand } from "../vendor/paperclip-runner/index.js";
@@ -59,6 +59,20 @@ function resolveFixtureCodexCommand(home: string): string {
   if (typeof result.command !== "string") throw new Error("Fixture resolver returned no executable");
   return result.command;
 }
+
+describe("Windows browser subscription login", () => {
+  it.each(["anthropic", "openai"] as const)("rejects %s sign-in immediately with supported-host guidance", (provider) => {
+    targetPlatform("win32", "x64");
+    const login = startLocalBrowserLogin(provider, os.tmpdir());
+    expect(login.outcome).toBe("failure");
+    expect(login.error).toBe("Subscription browser sign-in is not supported on native Windows because it requires a Unix terminal. Run Paperclip in WSL, Docker, or on a Linux or macOS host, then start sign-in again.");
+    expect(login.authorizationUrl).toBeUndefined();
+    expect(login.code).toBeUndefined();
+    expect(login.submitCode).toBeUndefined();
+    expect(resolveCodexCommand).not.toHaveBeenCalled();
+    expect(() => login.abort()).not.toThrow();
+  });
+});
 
 describe.skipIf(process.platform === "win32")("local browser subscription login", () => {
   it.each(["native", "arm32", "musl", "glibc-2.38", "glibc-3.0", "unknown"])("uses the selected Codex command with its credential home and ambient HOME/cwd (%s)", async platform => {
@@ -170,6 +184,7 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     const login = startLocalBrowserLogin("openai", home);
     await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });
     expect(login.error).toMatch(/requires Python 3.*Install Python 3/);
+    await expect(login.abort()).resolves.toBeUndefined();
     expect(JSON.stringify(login)).not.toContain(process.env.PATH);
   });
 
@@ -212,14 +227,37 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     expect((await stat(path.join(home, ".credentials.json"))).mode & 0o777).toBe(0o600);
   });
 
+  it("reports a rejected Claude code while the CLI waits for a terminal retry", async () => {
+    const url = "https://claude.com/cai/oauth/authorize?client_id=cid&code=abcdefgh&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&response_type=code&scope=user&state=0123456789abcdef";
+    const home = await fakeCli("claude", [
+      'printf "Welcome to Claude Code\\nOpening browser to sign in…\\nBrowser didn\x27t open? Use the url below to sign in (c to copy)\\n"',
+      `printf '%s\\n' '${url}'`,
+      'printf "Paste code here if prompted >\\n"',
+      'read -r entered',
+      'printf "OAuth error: Invalid code. Press Enter to retry.\\n"',
+      'exec sleep 60',
+    ].join("\n"));
+    const login = startLocalBrowserLogin("anthropic", home);
+    try {
+      await vi.waitFor(() => expect(login.authorizationUrl).toBe(url), { timeout: 5000 });
+      login.submitCode?.("fixture-code");
+      await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });
+      expect(login.error).toContain("Claude could not finish sign-in");
+      expect(login.error).not.toContain("fixture-code");
+      await expect(readFile(path.join(home, ".credentials.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally { login.abort(); }
+  });
+
   it("terminates the local provider process when sign-in is cancelled", async () => {
     const home = await fakeCli("codex", 'echo $$ > "$CODEX_HOME/login.pid"\nexec sleep 60');
     const login = startLocalBrowserLogin("openai", home);
     let pid = 0;
     await vi.waitFor(async () => { pid = Number(await readFile(path.join(home, "login.pid"), "utf8")); expect(pid).toBeGreaterThan(0); });
-    login.abort();
+    vi.spyOn(ChildProcess.prototype, "kill").mockImplementationOnce(function (this: ChildProcess) { this.emit("error", new Error("kill EPERM")); return false; });
+    await expect(login.abort()).rejects.toThrow("kill EPERM");
+    await login.abort();
+    expect(() => process.kill(pid, 0)).toThrow();
     await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });
-    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5000 });
   });
 
   it("cancels Claude while waiting for its browser code and terminates the provider", async () => {
@@ -233,9 +271,9 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     const login = startLocalBrowserLogin("anthropic", home);
     await vi.waitFor(() => expect(login.authorizationUrl).toBeDefined());
     const pid = Number(await readFile(path.join(home, "login.pid"), "utf8"));
-    login.abort();
+    await login.abort();
+    expect(() => process.kill(pid, 0)).toThrow();
     await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });
-    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5000 });
     await expect(readFile(path.join(home, ".credentials.json"))).rejects.toThrow();
   });
 
