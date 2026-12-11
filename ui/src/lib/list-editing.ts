@@ -406,6 +406,18 @@ export const orderedListStartExportVisitor: LexicalVisitor = {
 
 type ListMdastImportVisitor = Exclude<(typeof addImportVisitor$)["valType"], readonly unknown[]>;
 
+function getLastPseudoParentChild(parent: unknown): LexicalNode | null {
+  if (!parent || typeof parent !== "object" || !("children" in parent)) {
+    return null;
+  }
+  const { children } = parent as { children?: unknown };
+  if (!Array.isArray(children) || children.length === 0) {
+    return null;
+  }
+  const last = children[children.length - 1];
+  return last && typeof last === "object" ? (last as LexicalNode) : null;
+}
+
 export const orderedListStartImportVisitor: ListMdastImportVisitor = {
   priority: 1,
   testNode: "list",
@@ -426,6 +438,8 @@ export const orderedListStartImportVisitor: ListMdastImportVisitor = {
       }
     } else if ($isElementNode(lexicalParent)) {
       createdList = lexicalParent.getLastChild();
+    } else {
+      createdList = getLastPseudoParentChild(lexicalParent);
     }
 
     if (isListNode(createdList) && getListType(createdList) === "number") {

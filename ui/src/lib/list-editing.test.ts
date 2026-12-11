@@ -967,4 +967,35 @@ describe("ordered list start preservation (real MDXEditor)", () => {
       await harness.cleanup();
     }
   });
+
+  it("preserves non-1 ordered list start when inserting markdown (e.g. plain-text paste)", async () => {
+    const harness = await mountMdxListEditor("");
+    try {
+      const editable = harness.container.querySelector('[contenteditable="true"]') as
+        | (HTMLElement & { __lexicalEditor?: LexicalEditor })
+        | null;
+      const lexicalEditor = editable?.__lexicalEditor;
+      expect(lexicalEditor).toBeDefined();
+
+      await act(async () => {
+        lexicalEditor!.update(
+          () => {
+            const rootNode = $getRoot();
+            const first = rootNode.getFirstChild();
+            if ($isParagraphNode(first)) {
+              first.select(0, 0);
+            }
+          },
+          { discrete: true },
+        );
+        harness.editorRef.current?.insertMarkdown("3. option");
+        await Promise.resolve();
+      });
+
+      expect(harness.container.querySelector("ol")?.getAttribute("start")).toBe("3");
+      expect(harness.editorRef.current?.getMarkdown().trim()).toBe("3. option");
+    } finally {
+      await harness.cleanup();
+    }
+  });
 });
