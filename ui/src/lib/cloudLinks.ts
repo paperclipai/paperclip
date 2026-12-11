@@ -33,9 +33,15 @@ export function cloudStackCreateUrl(cloudBaseUrl: string | null | undefined): st
 /** Keep auth return targets inside the tenant, and never return to the login form. */
 export function tenantSignInReturnPath(path: string): string {
   if (!path.startsWith("/") || path.startsWith("//") || /[\\\x00-\x20]/.test(path)) return "/";
-  const url = new URL(path, "https://tenant.invalid");
+  const base = "https://tenant.invalid";
+  const url = new URL(path, base);
+  if (url.origin !== base) return "/";
+  // Dot segments can collapse to a leading `//`, which a browser reads as
+  // another host. Check the normalized result, not just the input.
+  if (url.pathname.startsWith("//")) return "/";
   if (url.pathname.replace(/\/+$/, "") === "/auth") return "/";
-  return `${url.pathname}${url.search}${url.hash}`;
+  const normalized = `${url.pathname}${url.search}${url.hash}`;
+  return new URL(normalized, base).origin === base ? normalized : "/";
 }
 
 /** Cloud renews a tenant session here, or starts its own sign-in flow. */
