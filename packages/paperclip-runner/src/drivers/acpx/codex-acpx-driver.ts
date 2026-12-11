@@ -1788,7 +1788,7 @@ class CodexAcpxSession implements HarnessSession {
         kind: "agentMessage",
         channel: "progress",
         providerPhase: "commentary",
-        text: boundedText(progressText, 4_000),
+        text: progressText,
       },
       { turnId, itemId },
     );
@@ -1863,8 +1863,8 @@ class CodexAcpxSession implements HarnessSession {
           `${this.#assistantText}${output}`,
           256 * 1024,
         );
-        if (output && this.#progressText.length < 16 * 1024) {
-          this.#progressText = boundedText(`${this.#progressText}${output}`, 16 * 1024);
+        if (output && this.#progressText.length < 256 * 1024) {
+          this.#progressText = boundedText(`${this.#progressText}${output}`, 256 * 1024);
           this.#progressItemId = this.#assistantItemId(turnId, messageId);
         }
       }

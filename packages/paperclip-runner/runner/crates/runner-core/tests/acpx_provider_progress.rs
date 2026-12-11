@@ -1,6 +1,9 @@
 use paperclip_runner_core::acpx_provider_state::{AcpxProviderState, AcpxProviderStateEvent};
 use paperclip_runner_core::acpx_sidecar_transport::AcpxSidecarEvent;
 use paperclip_runner_core::generated_acpx_sidecar_contract::GeneratedAcpxSidecarEventType;
+use paperclip_runner_core::provider_events::{
+    project_acpx_state_event, AcpxEventProjectionContext,
+};
 use serde_json::{json, Value};
 
 fn event(
@@ -174,4 +177,78 @@ fn flushes_mid_turn_progress_agent_messages_at_tool_and_message_boundaries() {
         &terminal[0],
         AcpxProviderStateEvent::AssistantMessage { text, .. } if text == "All checks pass."
     ));
+}
+
+#[test]
+fn projects_progress_completion_with_matching_assistant_item_id_and_preserves_long_text() {
+    let mut state = AcpxProviderState::new("run-1").unwrap();
+    state.begin_turn("turn-1").unwrap();
+    let chunk_1 = format!("Intro: {}", "a".repeat(2_500));
+    let chunk_2 = "b".repeat(2_500);
+    let long_segment = format!("{chunk_1}{chunk_2}");
+    let delta_events = state
+        .accept_event(&event(
+            1,
+            GeneratedAcpxSidecarEventType::RuntimeEvent,
+            Some("turn-1"),
+            json!({"type":"text_delta","messageId":"msg-1","text":chunk_1}),
+        ))
+        .unwrap();
+    let _delta_events_2 = state
+        .accept_event(&event(
+            2,
+            GeneratedAcpxSidecarEventType::RuntimeEvent,
+            Some("turn-1"),
+            json!({"type":"text_delta","messageId":"msg-1","text":chunk_2}),
+        ))
+        .unwrap();
+    let tool_events = state
+        .accept_event(&event(
+            3,
+            GeneratedAcpxSidecarEventType::RuntimeEvent,
+            Some("turn-1"),
+            json!({"type":"tool_call","tag":"tool_call","toolCallId":"tc-1","title":"Bash","kind":"execute","status":"in_progress"}),
+        ))
+        .unwrap();
+    let final_delta_events = state
+        .accept_event(&event(
+            4,
+            GeneratedAcpxSidecarEventType::RuntimeEvent,
+            Some("turn-1"),
+            json!({"type":"text_delta","messageId":"msg-2","text":"Final answer."}),
+        ))
+        .unwrap();
+    let terminal_events = state
+        .accept_event(&event(
+            5,
+            GeneratedAcpxSidecarEventType::RuntimeTurnTerminal,
+            Some("turn-1"),
+            json!({"status":"completed"}),
+        ))
+        .unwrap();
+
+    let context = AcpxEventProjectionContext {
+        run_id: "run-1".to_owned(),
+        normalized_session_id: "session-1".to_owned(),
+        turn_id: "turn-1".to_owned(),
+        provider_turn_id: Some("turn-1".to_owned()),
+        item_id: "item-1".to_owned(),
+    };
+    let projected_delta = project_acpx_state_event(&context, &delta_events[0]).unwrap();
+    let projected_progress = project_acpx_state_event(&context, &tool_events[0]).unwrap();
+    let projected_final_delta = project_acpx_state_event(&context, &final_delta_events[0]).unwrap();
+    let projected_final = project_acpx_state_event(&context, &terminal_events[0]).unwrap();
+
+    let assistant_id = projected_final[0].payload["itemId"].as_str().unwrap();
+    assert!(assistant_id.starts_with("acpx-assistant-"));
+    assert_eq!(projected_delta[0].payload["itemId"], assistant_id);
+    assert_eq!(projected_progress[0].payload["itemId"], assistant_id);
+    assert_eq!(projected_final_delta[0].payload["itemId"], assistant_id);
+    assert_eq!(
+        projected_progress[0].payload["providerItemId"],
+        projected_delta[0].payload["providerItemId"]
+    );
+    assert_eq!(projected_progress[0].event_type, "item.completed");
+    assert_eq!(projected_progress[0].payload["channel"], "progress");
+    assert_eq!(projected_progress[0].payload["text"], long_segment);
 }

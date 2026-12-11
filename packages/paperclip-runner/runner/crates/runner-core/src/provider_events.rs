@@ -149,13 +149,16 @@ pub fn project_acpx_state_event(
     match event {
         AcpxProviderStateEvent::Activity(event) => {
             let mut event = event.clone();
-            if event.event_type == "item.delta"
+            let is_agent_delta = event.event_type == "item.delta"
+                && event.payload.get("kind").and_then(Value::as_str) == Some("agentMessage");
+            let is_progress_completion = event.event_type == "item.completed"
                 && event.payload.get("kind").and_then(Value::as_str) == Some("agentMessage")
-            {
+                && event.payload.get("channel").and_then(Value::as_str) == Some("progress");
+            if is_agent_delta || is_progress_completion {
                 let payload = event
                     .payload
                     .as_object_mut()
-                    .expect("normalized ACPX item delta has an object payload");
+                    .expect("normalized ACPX agent message event has an object payload");
                 if let Some(provider_item_id) = payload
                     .get("itemId")
                     .and_then(Value::as_str)
@@ -1587,7 +1590,7 @@ pub(crate) fn normalize_acpx_progress_message(
             "status": "completed",
             "channel": "progress",
             "providerPhase": "commentary",
-            "text": bounded_text(text.trim(), MAX_TEXT_CHARS),
+            "text": final_agent_message_text(text),
         }),
     }
 }

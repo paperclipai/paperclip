@@ -508,7 +508,29 @@ describe("Codex ACPX harness driver", () => {
       providerPhase: "commentary",
       text: "I've cloned the repository. Checking UI dependencies next.",
     });
+    const firstDeltas = events.filter(e => e.eventType === "item.delta" && e.payload.kind === "agentMessage").slice(0, 2);
+    expect(progress[0]!.itemId).toBe(firstDeltas[0]!.itemId);
     await session.close({ reason: "mid-turn progress verified" });
+  });
+
+  it("preserves mid-turn progress segments longer than 4,000 characters without truncating saved transcripts", async () => {
+    const longSegment = `Summary: ${"x".repeat(4_500)}`;
+    const fixture = driverFixture({ agent: "claude", model: "claude-sonnet-5" }, {
+      runtimeEvents: [
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: longSegment },
+        { type: "tool_call", tag: "tool_call", toolCallId: "tc-1", title: "Bash", kind: "execute", status: "in_progress", text: "Bash (in_progress)" } as AcpRuntimeEvent,
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Done." },
+      ],
+    });
+    const session = await fixture.driver.openSession({ runId: "run-claude-long-progress", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Check it" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    for (const event of events) validatePrpEvent(event);
+    const progress = events.filter(e => e.eventType === "item.completed" && e.payload.kind === "agentMessage" && e.payload.channel === "progress");
+    expect(progress).toHaveLength(1);
+    expect(progress[0]!.payload.text).toBe(longSegment);
+    await session.close({ reason: "long progress preserved" });
   });
 
   it("opens the qualified Claude profile through the shared driver", async () => {

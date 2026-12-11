@@ -17,7 +17,7 @@ use crate::provider_events::{
 use crate::stable_identity::project_acpx_runtime_request_id;
 
 const MAX_ASSISTANT_TEXT_BYTES: usize = 1024 * 1024;
-const MAX_PROGRESS_TEXT_BYTES: usize = 16 * 1024;
+const MAX_PROGRESS_TEXT_BYTES: usize = 128 * 1024;
 const MAX_PENDING_TOOLS: usize = 4_096;
 const MAX_PENDING_TOOL_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PENDING_RUNTIME_REQUESTS: usize = 1_024;

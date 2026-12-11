@@ -12,7 +12,7 @@ import { SAFE_NATIVE_CHAT_PROGRESS_EVENT_TYPES, safeNativeChatProgressForEvent }
 import { columnPlaceholder, preparedStatements } from "./prepared-statements.js";
 
 import { runSecretRedactionVersionSql } from "./run-secret-redaction.js";
-import { nativeChatProgressPolicy, nativeProgressBaseEligible, nativeProgressEventEligible } from "./chat-native-progress-policy.js";
+import { NATIVE_PUBLIC_PROGRESS_PHASE, nativeChatProgressPolicy, nativeProgressBaseEligible, nativeProgressEventEligible } from "./chat-native-progress-policy.js";
 import { publicChatTaskUrl } from "./chat-task-url.js";
 
 type SafeNativeChatProgressCandidate = {
@@ -330,7 +330,7 @@ export async function reconcileNativeChatProgress(db: Db, options: NativeProgres
         }
         const publicNote = policy.latestPublicNote ? publicNotes.get(noteKey) ?? null : null;
         const publicText = publicNote?.text ?? null;
-        const progress = publicText ? { phase: "public", text: publicText } : safeNativeChatProgressForEvent(
+        const progress = publicText ? { phase: NATIVE_PUBLIC_PROGRESS_PHASE, text: publicText } : safeNativeChatProgressForEvent(
           currentEvent.eventType,
           row.agentName,
           currentEvent.payload,
