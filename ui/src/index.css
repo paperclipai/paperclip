@@ -934,6 +934,7 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
 
   button,
   [role="button"],
+  :where(a[data-slot="button"]:not([data-variant="link"])),
   input,
   select,
   textarea,

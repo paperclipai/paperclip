@@ -255,7 +255,7 @@ export async function loginBoardCli(params: {
     : challenge.approvalUrl ?? `${apiBase}${challenge.approvalPath}`;
 
   if (params.print !== false) {
-    console.error(pc.bold("Board authentication required"));
+    console.error(pc.bold("User authentication required"));
     console.error(`Open this URL in your browser to approve CLI access:\n${approvalUrl}`);
   }
 

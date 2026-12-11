@@ -34,6 +34,7 @@ Existing tiers already in index.css (~80+ tokens) — extraction maps to these o
 6. **Machine values look machine-made.** IDs, costs, token counts, timestamps, and log output use the monospace token and consistent formatting helpers. Never format these ad hoc per screen.
 7. **Words are part of the system.** One name per concept across the entire UI — the canonical term is *task* (never *issue* or *ticket* in copy, labels, or empty states). Buttons name the action ("Approve hire," not "Submit"). Errors say what happened and what to do. Empty states say what to do first. **Note:** enforcing the task rename is a visible change and is explicitly OUT of the zero-visual-change extraction run; it happens in its own follow-up run.
 8. **Agent-modifiable by design.** The system must be changeable via instructions: single token source, lint rules that enforce it, and this document kept current. A correct change should be expressible as "edit tokens + run checks," not "visit 40 files."
+9. **Use links for destinations and buttons for actions.** When a control takes someone to a URL, render an anchor with a real `href`, even if it looks like a button. Use the app’s `Link` for internal routes and `<a href="…">` for external URLs. Preserve browser actions such as copying the link and opening it in a new tab. When a control performs an action without a navigation destination, such as saving a form or copying a code, render a `<button>`.
 
 ## Form and wizard footers
 

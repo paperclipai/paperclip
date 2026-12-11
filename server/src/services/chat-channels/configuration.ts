@@ -1,10 +1,15 @@
+import { isLeasedChatEndpoint } from "./runtime/receiver-policy.js";
 import { notifyChatEndpointConfiguration } from "./configuration-work-notifications.js";
 import { notifyChatConnectionHealth } from "./connection-health-notifications.js";
+import {
+  emitChatChannelConnectedAfterCommit,
+  emitChatChannelDisconnectedAfterCommit,
+} from "./telemetry.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
 import { CHAT_HUMAN_CREDENTIAL_FIELDS } from "./credentials.js";
 import { preparePhotonConfiguration, createPhotonConfiguration } from "./imessage-photon/setup.js";
 import { slackRuntimeConfig } from "./slack/setup.js";
-import { createTelegramSetup } from "./telegram/setup.js";
+import { createTelegramSetup, resolveTelegramTransportMode } from "./telegram/setup.js";
 import { createGitHubSetup } from "./github/setup.js";
 import { createSpekoSetup } from "./speko/setup.js";
 import { createGitHubAppSetup } from "./github/app-setup.js";
@@ -103,9 +108,9 @@ type ChatConfigurationOptions = Pick<ReturnType<typeof createChatCredentials>, "
   stageConfigurationEffects?: (transaction: Db, endpointId: string, actorUserId: string | null | undefined) => Promise<void>;
 };
 export function createChatConfiguration(db: Db, options: ChatConfigurationOptions) {
-  const { endpointRecord, get, withCredentialMutationLease, getWebhookPublicBaseUrl, invalidateRuntime, nativeBotIdentityMatches, assertNativeBotIdentityAvailable, isNativeBotIdentityUniqueViolation, nativeBotIdentityConflict, legacyGitHubLabelsMatchVerifiedCredentials, normalizedCredentials, verifyCredentials, persistCredentials, clearCredentials, resolveCredentials, prepareProviderInventory, reconcileProviderResourceRows, reconcileDiscordCommands, runtimeFor, runtimeContextForRecord, stageTelegramMaintenance, processTelegramMaintenance, recordTelegramStopSubscription, fetchImpl, redactError, runtimeGeneration, leasedChatProvider, PROVIDER_LABELS, SUPPLIED_CREDENTIAL_KEYS, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS, isSupportedTelegramWebhookBaseUrl } = options;
+  const { endpointRecord, get, withCredentialMutationLease, getWebhookPublicBaseUrl, invalidateRuntime, nativeBotIdentityMatches, assertNativeBotIdentityAvailable, isNativeBotIdentityUniqueViolation, nativeBotIdentityConflict, legacyGitHubLabelsMatchVerifiedCredentials, normalizedCredentials, verifyCredentials, persistCredentials, clearCredentials, resolveCredentials, prepareProviderInventory, reconcileProviderResourceRows, reconcileDiscordCommands, runtimeFor, runtimeContextForRecord, stageTelegramMaintenance, processTelegramMaintenance, recordTelegramStopSubscription, fetchImpl, redactError, runtimeGeneration, PROVIDER_LABELS, SUPPLIED_CREDENTIAL_KEYS, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS, isSupportedTelegramWebhookBaseUrl } = options;
   const { persistPhotonConfiguration } = createPhotonConfiguration(db, { invalidateRuntime });
-  const { registerTelegramWebhook } = createTelegramSetup(db, { fetchImpl, getWebhookPublicBaseUrl, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS, runtimeContextForRecord, recordTelegramStopSubscription, stageTelegramMaintenance, processTelegramMaintenance });
+  const { registerTelegramWebhook, configureTelegramPolling } = createTelegramSetup(db, { fetchImpl, getWebhookPublicBaseUrl, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS, runtimeContextForRecord, recordTelegramStopSubscription, stageTelegramMaintenance, processTelegramMaintenance });
   const { repairGitHubCloudSetup, repairGitHubWebhookSetup } = createGitHubSetup(db, { fetchImpl, getWebhookPublicBaseUrl, get githubWizard() { return options.githubWizard; } });
   const { installSpekoVoiceTools, configureSpekoTools } = createSpekoSetup(db, { fetchImpl, getWebhookPublicBaseUrl, get allowLocalVoiceBoard() { return options.allowLocalVoiceBoard; } });
 
@@ -242,6 +247,12 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
             ),
           );
         await credentialLease.assertOwned(tx);
+        emitChatChannelDisconnectedAfterCommit({
+          endpoint,
+          reason: "paused",
+          previousStatus: current.status,
+          actorUserId,
+        });
       });
       await invalidateRuntime(endpoint.id);
       await logActivity(db, {
@@ -384,8 +395,8 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         if (activatedEndpoint.provider === "discord")
           await reconcileDiscordCommands(endpoint.id, credentialLease, true);
         await runtimeFor(activatedEndpoint, {
-          requireDiscordOwnership: leasedChatProvider(activatedEndpoint.provider),
-          waitForDiscordOwnership: leasedChatProvider(activatedEndpoint.provider),
+          requireDiscordOwnership: isLeasedChatEndpoint(activatedEndpoint),
+          waitForDiscordOwnership: isLeasedChatEndpoint(activatedEndpoint),
         });
       } catch (error) {
         await invalidateRuntime(endpoint.id).catch(() => undefined);
@@ -446,6 +457,11 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         }
         throw error;
       }
+      emitChatChannelConnectedAfterCommit({
+        endpoint: activatedEndpoint,
+        transition: "resumed",
+        actorUserId,
+      });
       await logActivity(db, {
         companyId: endpoint.companyId,
         ...(managementContext?.audit ?? { actorType: "user" as const, actorId: actorUserId ?? "board" }),
@@ -547,6 +563,12 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
             .where(eq(toolApplications.id, record.applicationId));
         }
         await credentialLease.assertOwned(tx);
+        emitChatChannelDisconnectedAfterCommit({
+          endpoint,
+          reason: "removed",
+          previousStatus: current.status,
+          actorUserId,
+        });
       });
       if (endpoint.provider === "slack") await options.slackRegistration.cleanup(endpoint.id, credentialLease);
       await invalidateRuntime(endpoint.id).catch(() => undefined);
@@ -571,15 +593,22 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
     ) {
       throw unprocessable("Unsupported chat endpoint setup action");
     }
-    if (!getWebhookPublicBaseUrl() && endpoint.provider !== "discord" && endpoint.provider !== "imessage-photon" && !(endpoint.provider === "github" && endpoint.setup.github?.cloudRegistrationId)) {
+    if (!getWebhookPublicBaseUrl() && endpoint.provider !== "discord" && endpoint.provider !== "imessage-photon" && endpoint.provider !== "telegram" && !(endpoint.provider === "github" && endpoint.setup.github?.cloudRegistrationId)) {
       throw unprocessable(
         `A public HTTPS Paperclip URL is required before connecting ${PROVIDER_LABELS[endpoint.provider]}`,
       );
     }
+    const telegramTransportMode =
+      endpoint.provider === "telegram"
+        ? resolveTelegramTransportMode(
+            getWebhookPublicBaseUrl(),
+            isSupportedTelegramWebhookBaseUrl,
+          )
+        : null;
     if (
       endpoint.provider === "telegram" &&
       (input.action === "configure" || input.action === "reconnect") &&
-      !isSupportedTelegramWebhookBaseUrl(getWebhookPublicBaseUrl())
+      telegramTransportMode === "unsupported_webhook_url"
     ) {
       throw unprocessable(
         "Telegram webhooks require PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL to use HTTPS on port 443, 80, 88, or 8443",
@@ -844,7 +873,17 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
                 : updatedAt.toISOString(),
               webhookVerifiedAt: waitingForSlackConfiguration
                 ? preserveSlackVerification ? (current.setup.webhookVerifiedAt ?? null) : null
-                : (current.setup.webhookVerifiedAt ?? null),
+                : endpoint.provider === "telegram"
+                  ? null
+                  : (current.setup.webhookVerifiedAt ?? null),
+              ...(endpoint.provider === "telegram"
+                ? {
+                    telegramTransport:
+                      telegramTransportMode === "long_polling"
+                        ? ("long_polling" as const)
+                        : ("webhook" as const),
+                  }
+                : {}),
               runtimeGeneration: runtimeGeneration(current.setup) + 1,
             } as InternalSetupState,
             updatedAt,
@@ -889,12 +928,19 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       }
       if (next.endpoint.provider === "discord")
         await reconcileDiscordCommands(endpoint.id, credentialLease, true);
-      await runtimeFor(next.endpoint, {
-        requireDiscordOwnership: next.endpoint.provider === "discord",
-        waitForDiscordOwnership: next.endpoint.provider === "discord",
+      if (endpoint.provider === "telegram" && telegramTransportMode === "long_polling") {
+        await configureTelegramPolling(endpoint, input, credentials, credentialLease, next);
+      }
+      const runtimeRecord =
+        endpoint.provider === "telegram" && telegramTransportMode === "long_polling"
+          ? (await endpointRecord(endpoint.id)) ?? next
+          : next;
+      await runtimeFor(runtimeRecord.endpoint, {
+        requireDiscordOwnership: isLeasedChatEndpoint(runtimeRecord.endpoint),
+        waitForDiscordOwnership: isLeasedChatEndpoint(runtimeRecord.endpoint),
       });
 
-      if (endpoint.provider === "telegram" && getWebhookPublicBaseUrl()) {
+      if (endpoint.provider === "telegram" && telegramTransportMode === "webhook") {
         await registerTelegramWebhook(endpoint, input, credentials, credentialLease, next);
       }
     } catch (error) {
@@ -967,6 +1013,10 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         provider: "telegram",
         userName,
         maxDownloadBytes: MAX_ATTACHMENT_BYTES,
+        transport:
+          endpoint.setup.telegramTransport === "long_polling"
+            ? "long_polling"
+            : "webhook",
         credentials: {
           botToken: credentials.botToken,
           secretToken: credentials.webhookSecret,

@@ -67,7 +67,7 @@ import { slackToolsForSession } from "./connectors/slack-catalog.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { executeSlackTool } from "./connectors/slack.js";
 import { githubGuestBotConnectionForSession, githubBotToolsForSession } from "./chat-github-tools.js";
-import { githubChatReviewService } from "./chat-github-reviews.js";
+import { githubChatReviewService, type StopSupersededGitHubReviewRun } from "./chat-github-reviews.js";
 import { runIdentityContexts } from "@paperclipai/db";
 import { executeSpekoVoiceTool, spekoToolsForSession } from "./voice/speko-agent-tools.js";
 import { captureRunIdentity } from "./run-identity.js";
@@ -652,6 +652,7 @@ type ConnectedToolErrorDetails = { toolCode?: string; retryable?: true; papercli
 
 type RemoteHttpExecutionResult = {
   result: unknown;
+  sourceTemplateKey?: string | null;
   errorDetails?: ConnectedToolErrorDetails;
   failureInstructions?: string;
   headerSummary?: HeaderPolicySummary;
@@ -1122,6 +1123,26 @@ function sessionTtlMs(value: number | undefined) {
   );
 }
 
+function isNotionFileUploadTool(
+  tool: {
+    name?: string | null;
+    upstreamToolName?: string | null;
+  },
+  sourceTemplateKey?: string | null,
+): boolean {
+  if (sourceTemplateKey !== "notion") return false;
+  const candidate = (tool.upstreamToolName ?? tool.name ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[:._]+/g, "-");
+  return (
+    candidate === "notion-create-file-upload" ||
+    candidate.endsWith("-notion-create-file-upload") ||
+    candidate === "notion-create-attachment" ||
+    candidate.endsWith("-notion-create-attachment")
+  );
+}
+
 function summarizeResult(result: unknown): Record<string, unknown> {
   const record = asRecord(result);
   if (!record) return { type: typeof result };
@@ -1477,6 +1498,7 @@ export function createToolGatewayService(
     runtimeSupervisor?: ToolRuntimeSupervisorOptions;
     toolActionSigningSecret?: string;
     onToolActionSettled?: (actionRequestId: string) => Promise<unknown>;
+    stopSupersededGitHubReviewRun?: StopSupersededGitHubReviewRun;
     /** Test seam for deterministic remote MCP protocol fixtures. */
     remoteHttpRequest?: (url: string, init: RequestInit) => Promise<Response>;
     /** Test seam for refreshing personal Gmail grants. */
@@ -3255,7 +3277,7 @@ export function createToolGatewayService(
           requestedByAgentId: input.session.originatingAgentId ?? input.session.agentId,
           payload: {
             title: `Approve high-risk tool action: ${input.tool.name}`,
-            summary: `${input.tool.name} is classified as ${input.tool.risk} and requires formal board approval before execution.`,
+            summary: `${input.tool.name} is classified as ${input.tool.risk} and requires formal approval before execution.`,
             recommendedAction:
               "Approve only if the reviewed arguments match the intended operation.",
             risks: [
@@ -3934,7 +3956,8 @@ export function createToolGatewayService(
     }
     if (tool.providerType === "paperclip_github_chat") {
       try {
-        const data = await githubChatReviewService(db).execute(session, tool.upstreamToolName ?? "", parameters, invocationId);
+        const data = await githubChatReviewService(db, fetch, options.stopSupersededGitHubReviewRun)
+          .execute(session, tool.upstreamToolName ?? "", parameters, invocationId);
         return { content: JSON.stringify(data), data };
       } catch (error) {
         // Complete request identities can reach the publication owner through
@@ -7602,7 +7625,7 @@ export function createToolGatewayService(
     const meta = result && typeof result === "object" ? mcpResultMetaByResult.get(result) : undefined;
     if (!meta) return undefined;
     const validation = await validateToolContent({ value: meta, direction: "result", sensitiveMode: "redact", promptInjectionMode: "ignore" });
-    return asRecord(validation.value) ?? undefined;
+    return asRecord(validation.auditValue) ?? undefined;
   }
 
   function normalizeMcpToolResult(
@@ -9237,7 +9260,7 @@ export function createToolGatewayService(
           "Remote MCP server responded to tools/call.",
         );
         const errorDetails = workspaceTarget?.transport === "google_mcp" && result.data.isError ? googleWorkspaceMcpErrorDetails(callResult, { readOnly: tool.risk === "read" }) : undefined;
-        return { result, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution };
+        return { result, sourceTemplateKey, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution };
       }
     } catch (error) {
       // The app never got the answers this call carried: the next identical call sends them.
@@ -10423,6 +10446,7 @@ export function createToolGatewayService(
         direction: "result",
         sensitiveMode: "redact",
         promptInjectionMode: "block", classifier: resultClassifier(args.session, args.tool, args.invocationId, { signal: args.signal, approvedAction: Boolean(args.session.approvedInvocationId) }),
+        preserveNotionUploadGrant: isNotionFileUploadTool(args.tool, connectedMcpExecution.sourceTemplateKey),
       });
       const providerResult = asRecord(resultValidation.value);
       if (providerResult?.error) {
@@ -10545,7 +10569,7 @@ export function createToolGatewayService(
         ...toolAuditMetadata(args.tool),
         durationMs: Date.now() - startedAt,
         argumentsSummary: args.argumentsSummary,
-        result: summarizeResult(resultValidation.value),
+        result: summarizeResult(resultValidation.auditValue),
         resultSummary: resultValidation.summary,
         promptInjection: resultValidation.detectorMetadata,
         headerSummary: connectedMcpExecution.headerSummary ?? undefined,
@@ -11311,6 +11335,7 @@ export function createToolGatewayService(
         direction: "result",
         sensitiveMode: "redact",
         promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocation.id, { approvedAction: true }),
+        preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
       });
       const resultRecord = asRecord(resultValidation.value);
       if (resultRecord?.error) {
@@ -13226,7 +13251,7 @@ export function createToolGatewayService(
         if (!formalApproval || formalApproval.status !== "approved") {
           throw new ToolGatewayHttpError(
             409,
-            "Tool action request requires formal board approval before execution",
+            "Tool action request requires formal approval before execution",
             "formal_approval_required",
             { approvalId: actionRequest.approvalId },
           );
@@ -13587,7 +13612,7 @@ export function createToolGatewayService(
             virtualToolName: "search_tools",
             durationMs: Date.now() - startedAt,
             argumentsSummary: argumentValidation.summary,
-            result: summarizeResult(resultValidation.value),
+            result: summarizeResult(resultValidation.auditValue),
             resultSummary: resultValidation.summary,
             promptInjection: resultValidation.detectorMetadata,
           },
@@ -13909,7 +13934,7 @@ export function createToolGatewayService(
           if (!formalApproval || formalApproval.status !== "approved") {
             throw new ToolGatewayHttpError(
               409,
-              "Tool action request requires formal board approval before execution",
+              "Tool action request requires formal approval before execution",
               "formal_approval_required",
               { approvalId: actionRequest.approvalId },
             );
@@ -14360,6 +14385,7 @@ export function createToolGatewayService(
           direction: "result",
           sensitiveMode: "redact",
           promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocationId, { approvedAction: Boolean(input.approvedActionRequestId), signal: input.signal }),
+          preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
         });
         const completedAt = new Date();
         const validatedMcpResult = connectedMcpExecution || tool.providerType === "paperclip_plugin_connection"
@@ -14453,7 +14479,7 @@ export function createToolGatewayService(
             ...toolAuditMetadata(tool),
             durationMs: Date.now() - startedAt,
             argumentsSummary: effectiveArgumentsSummary,
-            result: summarizeResult(resultValidation.value),
+            result: summarizeResult(resultValidation.auditValue),
             resultSummary: resultValidation.summary,
             promptInjection: resultValidation.detectorMetadata,
             headerSummary: connectedMcpExecution?.headerSummary ?? undefined,
@@ -14470,7 +14496,7 @@ export function createToolGatewayService(
             tool,
             invocationId,
             toolInput: argumentValidation.value,
-            result: resultValidation.value,
+            result: resultValidation.auditValue,
             resultMeta: await redactedMcpResultMeta(connectedMcpExecution.result),
           });
         }
@@ -14829,7 +14855,7 @@ export function createToolGatewayService(
             ...toolAuditMetadata(tool),
             durationMs: Date.now() - startedAt,
             result: summarizeResult(
-              (resultValidation.value as typeof result).result,
+              (resultValidation.auditValue as typeof result).result,
             ),
             resultSummary: resultValidation.summary,
             promptInjection: resultValidation.detectorMetadata,

@@ -460,7 +460,7 @@ describe("native execution input external-chat framing", () => {
         "Paperclip owns recovery navigation for unavailable GitHub attachments",
       );
       expect(input.task.prompt).toContain(
-        "after an accepted response, only when the current source remains authorized and a safe configured Board URL is available",
+        "after an accepted response, only when the current source remains authorized and a safe configured Paperclip URL is available",
       );
       expect(input.task.prompt).toContain(
         "A task URL missing from your prompt or tool results is not evidence that no task link can be provided",

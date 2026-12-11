@@ -65,6 +65,7 @@ export interface ManagedInstanceConfig {
     readonly autoInstall: readonly string[];
     readonly workerEnv?: Readonly<Record<string, readonly string[]>>;
     readonly enabledCompanies?: Readonly<Record<string, readonly string[]>>;
+    readonly uninstall?: readonly string[];
   };
   /**
    * The sandbox entry of the `environments` section: zero or one, since it
@@ -98,6 +99,7 @@ export const MANAGED_CONFIG_CAPABILITIES_SCHEMA_VERSION = 1;
 export const MANAGED_CONFIG_CAPABILITIES = [
   "pluginEnvironments",
   "pluginEnvironmentRunnerLifecycleMode",
+  "pluginUninstall",
 ] as const;
 export type ManagedConfigCapability = (typeof MANAGED_CONFIG_CAPABILITIES)[number];
 
@@ -496,8 +498,9 @@ export function parseManagedConfigEnv(env: ManagedConfigEnv): ManagedInstanceCon
     fail(`"plugins" must be an object (got ${describeJsonValue(doc.plugins)})`);
   }
   for (const key of Object.keys(doc.plugins)) {
-    if (key !== "autoInstall" && key !== "workerEnv" && key !== "enabledCompanies") {
-      fail(`"plugins" has unknown key "${key}" (allowed: autoInstall, workerEnv, enabledCompanies)`);
+    const allowed = ["autoInstall", "workerEnv", "enabledCompanies", ...(supportsCapability("pluginUninstall") ? ["uninstall"] : [])];
+    if (!allowed.includes(key)) {
+      fail(`"plugins" has unknown key "${key}" (allowed: ${allowed.join(", ")})`);
     }
   }
   const rawAutoInstall = doc.plugins.autoInstall;
@@ -576,6 +579,26 @@ export function parseManagedConfigEnv(env: ManagedConfigEnv): ManagedInstanceCon
     }
   }
 
+  let uninstall: string[] | undefined;
+  if (doc.plugins.uninstall !== undefined) {
+    if (!Array.isArray(doc.plugins.uninstall)) {
+      fail(`"plugins.uninstall" must be an array of plugin keys (got ${describeJsonValue(doc.plugins.uninstall)})`);
+    }
+    uninstall = [];
+    for (const entry of doc.plugins.uninstall) {
+      if (typeof entry !== "string" || entry.length === 0 || entry.trim() !== entry) {
+        fail(`"plugins.uninstall" entries must be non-empty strings without surrounding whitespace (got ${describeJsonValue(entry)})`);
+      }
+      if (uninstall.includes(entry)) {
+        fail(`"plugins.uninstall" has duplicate entry "${entry}"`);
+      }
+      if (autoInstall.includes(entry)) {
+        fail(`"plugins.uninstall" entry "${entry}" is also in "plugins.autoInstall"; a plugin is either provisioned or uninstalled`);
+      }
+      uninstall.push(entry);
+    }
+  }
+
   // `environments` is OPTIONAL, unlike `features` and `plugins`: documents
   // delivered before the section existed must keep booting newer builds (a
   // fleet image roll cannot be lockstepped with a config re-delivery), and
@@ -596,6 +619,7 @@ export function parseManagedConfigEnv(env: ManagedConfigEnv): ManagedInstanceCon
       autoInstall: Object.freeze(autoInstall),
       ...(workerEnv ? { workerEnv: Object.freeze(workerEnv) } : {}),
       ...(enabledCompanies ? { enabledCompanies: Object.freeze(enabledCompanies) } : {}),
+      ...(uninstall ? { uninstall: Object.freeze(uninstall) } : {}),
     }),
     environments: Object.freeze(environmentSpecs),
     pluginEnvironments: Object.freeze(pluginEnvironmentSpecs),

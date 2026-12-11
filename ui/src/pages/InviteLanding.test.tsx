@@ -593,9 +593,9 @@ describe("InviteLandingPage", () => {
 
     expect(acceptInviteMock).toHaveBeenCalledWith("pcp_invite_test", { requestType: "human" });
     expect(container.textContent).toContain("Request to join Acme Robotics");
-    expect(container.textContent).toContain("An organization admin must approve your request to join.");
+    expect(container.textContent).toContain("Your request is awaiting approval.");
     expect(container.textContent).toContain(
-      "Ask them to visit Settings → Members to approve your request.",
+      "Ask someone with permission to approve join requests to visit Settings → Members to approve your request.",
     );
     expect(container.querySelector('img[alt="Acme Robotics logo"]')).not.toBeNull();
     expect(container.textContent).not.toContain("http://localhost/company/settings/members");

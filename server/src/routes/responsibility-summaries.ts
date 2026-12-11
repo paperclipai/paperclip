@@ -39,7 +39,7 @@ export function responsibilitySummaryRoutes(db: Db, opts: { summaries?: Responsi
 
   async function assertCompanyRead(req: Request, companyId: string) {
     assertCompanyAccess(req, companyId);
-    if (req.actor.type !== "board" && req.actor.type !== "agent") throw forbidden("Board or agent access required");
+    if (req.actor.type !== "board" && req.actor.type !== "agent") throw forbidden("User or agent access required");
     if (req.actor.type !== "agent") return;
     const decision = await access.decide({
       actor: req.actor,
