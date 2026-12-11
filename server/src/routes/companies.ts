@@ -1228,6 +1228,8 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     const company = await svc.create({
       ...req.body,
       defaultResponsibleUserId: req.body.defaultResponsibleUserId ?? ownerPrincipalId,
+      defaultDecisionOwnerUserId:
+        req.actor.type === "board" && req.actor.userId ? req.actor.userId : null,
     });
     await access.ensureMembership(company.id, "user", ownerPrincipalId, "owner", "active");
     await access.ensureRoleDefaultGrants(
