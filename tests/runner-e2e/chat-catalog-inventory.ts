@@ -20,8 +20,8 @@ export const chatCatalogScenarios: readonly CatalogChatScenario[] = readdirSync(
       return { ...scenario, feature, sourceFile: `tests/runner-e2e/chat-scenarios/${name}` };
     });
   }).sort((a, b) => a.id.localeCompare(b.id));
-if (chatCatalogScenarios.length !== 244 || new Set(chatCatalogScenarios.map(row => row.id)).size !== 244)
-  throw new Error("Frozen chat catalog must contain exactly 244 unique scenarios");
+if (chatCatalogScenarios.length !== 236 || new Set(chatCatalogScenarios.map(row => row.id)).size !== 236)
+  throw new Error("Frozen chat catalog must contain exactly 236 unique scenarios");
 /** Canonical semantic digest; whitespace changes alone do not alter scenario meaning. */
 export const chatCatalogSemanticDigest = createHash("sha256").update(JSON.stringify(chatCatalogScenarios.map(
   ({ id, capabilities, context, query, expected_outcome }) => ({ id, capabilities, context, query, expected_outcome }),

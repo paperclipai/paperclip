@@ -119,6 +119,10 @@ import {
   type GitHubAttachmentCommentRequest,
 } from "./chat-github-attachments.js";
 import {
+  TelegramPollingLoop,
+  type TelegramPolledUpdate,
+} from "./chat-channels/telegram/polling.js";
+import {
   createPaperclipChatSdkState,
   type ChatSdkStatePersistence,
 } from "./chat-sdk-state.js";
@@ -200,6 +204,7 @@ export interface ResolvedMicrosoftTeamsChatConfig extends ProviderConfigBase {
 export interface ResolvedTelegramChatConfig extends ProviderConfigBase {
   provider: "telegram";
   maxDownloadBytes?: number;
+  transport?: "webhook" | "long_polling";
   credentials: {
     apiUrl?: string;
     botToken: string;
@@ -480,6 +485,9 @@ export interface ChatSdkRuntimeCallbacks {
   onPhotonCheckpoint?(sequence: number): Promise<void>;
   onPhotonFailure?(error: unknown): Promise<void>;
   onMessage(event: ChatSdkMessageCallbackEvent): Promise<void> | void;
+  onTelegramPolledUpdate?(update: TelegramPolledUpdate): Promise<boolean>;
+  onTelegramAssertOwned?(): Promise<boolean>;
+  onTelegramFatalError?(status: number, description: string): Promise<void> | void;
   onTelegramGenerationStopped?(
     event: ChatSdkCallbackEvent<TelegramGenerationStoppedProof>,
   ): Promise<void> | void;
@@ -2094,6 +2102,7 @@ export class ChatSdkEndpointRuntime {
   private initialization: Promise<void> | null = null;
   private retired = false;
   private photonReceiver?: PhotonReceiver;
+  private telegramPollingLoop?: TelegramPollingLoop;
   private readonly runtimeOptions: CreateChatSdkEndpointRuntimeOptions;
   private shutdownTask: Promise<void> | null = null;
   private shutdownCompleted = false;
@@ -2347,6 +2356,41 @@ export class ChatSdkEndpointRuntime {
     }
     if (this.provider === "discord" && this.discordGatewayEnabled) {
       this.startDiscordGateway();
+    }
+    if (
+      this.provider === "telegram" &&
+      this.runtimeOptions.providerConfig.provider === "telegram" &&
+      this.runtimeOptions.providerConfig.transport === "long_polling" &&
+      this.discordGatewayEnabled &&
+      this.runtimeOptions.callbacks.onTelegramPolledUpdate &&
+      !this.telegramPollingLoop
+    ) {
+      const config = this.runtimeOptions.providerConfig;
+      const assertOwned = this.runtimeOptions.callbacks.onTelegramAssertOwned;
+      const onFatalError = this.runtimeOptions.callbacks.onTelegramFatalError;
+      const pollingLoop = new TelegramPollingLoop({
+        apiBaseUrl: config.credentials.apiUrl,
+        botToken: config.credentials.botToken,
+        companyId: this.companyId,
+        endpointId: this.endpointId,
+        persistence: this.runtimeOptions.persistence,
+        assertOwned: async () => {
+          if (this.retired) return false;
+          return assertOwned ? await assertOwned() : true;
+        },
+        onUpdate: this.runtimeOptions.callbacks.onTelegramPolledUpdate,
+        onFatalError: async (status, description) => {
+          try {
+            await onFatalError?.(status, description);
+          } finally {
+            if (this.telegramPollingLoop === pollingLoop) {
+              this.telegramPollingLoop = undefined;
+            }
+          }
+        },
+      });
+      this.telegramPollingLoop = pollingLoop;
+      pollingLoop.start();
     }
   }
 
@@ -3206,6 +3250,7 @@ export class ChatSdkEndpointRuntime {
       await this.discordGatewayTask?.catch(() => undefined);
       this.discordGatewayAbort = null;
       await this.photonReceiver?.close();
+      await this.telegramPollingLoop?.stop();
       await this.chat.shutdown();
       this.shutdownCompleted = true;
     })();

@@ -16,7 +16,7 @@ import { TASK_ATTACHMENT_DEFINITIONS } from "./runner-task-attachments.js";
 import { READ_TOOL_RESULT_DEFINITION } from "./runner-tool-results.js";
 
 const A = "00000000-0000-4000-8000-000000000101";
-const binding = { companyId: A, agentId: A, issueId: A, runId: A, casesEnabled: true };
+const binding = { companyId: A, agentId: A, issueId: A, runId: A };
 
 describe("agent-facing tool input schemas", () => {
   it("are plain objects with named top-level properties", () => {
@@ -31,7 +31,7 @@ describe("agent-facing tool input schemas", () => {
       const issues = providerToolSchemaShapeIssues(tool.inputSchema);
       return issues.length ? [`${String(tool.name)}: ${issues.join(", ")}`] : [];
     });
-    expect(tools.length).toBeGreaterThan(70);
+    expect(tools.length).toBeGreaterThan(60);
     expect(offenders).toEqual([]);
   });
 });
@@ -40,24 +40,24 @@ describe("server-side tool input variants", () => {
   const authority = new PaperclipRunnerToolAuthority({} as Db, binding);
   const reject = (tool: string, args: unknown) => authority.execute({ tool, callId: "c", arguments: args }).then(() => null, (error: unknown) => error);
 
-  it("refuses a handoff that matches neither variant with a named 422 before any dispatch", async () => {
-    const error = await reject("handoff_case", { idempotencyKey: "k", case: { id: A }, instructions: "Next." });
+  it("refuses human-input variants missing required payload fields with a named 422 before any dispatch", async () => {
+    const error = await reject("request_human_input", { idempotencyKey: "k", interactionKind: "project_git_authorization", title: "T", prompt: "P", continuationPolicy: "wake_assignee", payload: {} });
     expect(error).toBeInstanceOf(HttpError);
     expect((error as HttpError).status).toBe(422);
-    expect((error as HttpError).message).toBe('Invalid tool input for handoff_case: An agent handoff requires toAgentId, phase. To finish an existing case instead, send to: "done" with expectedHandoffVersion and expectedIssueStatusVersion.');
+    expect((error as HttpError).message).toBe("Invalid tool input for request_human_input: project_git_authorization requires payload.projectId, the project's UUID.");
     const questions = await reject("request_human_input", { idempotencyKey: "k", interactionKind: "questions", title: "T", prompt: "P", continuationPolicy: "wake_assignee", payload: { version: 1 } });
     expect((questions as HttpError).message).toContain('interactionKind: "questions" requires payload.questionSet');
   });
 
   it("lets the repeated failure guard stop the third identical variant rejection", async () => {
     const epoch = new SessionAuthorityEpoch(A, authority);
-    const args = { idempotencyKey: "k", caseType: "receipt", title: "T", kickoff: { toAgentId: A, phase: "triage", instructions: "Go." } };
+    const args = { idempotencyKey: "k", interactionKind: "project_git_authorization", title: "T", prompt: "P", continuationPolicy: "wake_assignee", payload: {} };
     const messages: string[] = [];
     for (const callId of ["1", "2", "3"]) {
-      messages.push(await epoch.execute({ tool: "create_case", callId, arguments: args }).then(() => "ran", (error: Error) => error.message));
+      messages.push(await epoch.execute({ tool: "request_human_input", callId, arguments: args }).then(() => "ran", (error: Error) => error.message));
     }
-    expect(messages[0]).toMatch(/^Invalid tool input for create_case: create_case requires workflowId/);
+    expect(messages[0]).toMatch(/^Invalid tool input for request_human_input: project_git_authorization requires payload\.projectId/);
     expect(messages[1]).toContain("This exact call has now failed 2 times with the same arguments.");
-    expect(messages[2]).toMatch(/^This call was not run: create_case already failed 2 times/);
+    expect(messages[2]).toMatch(/^This call was not run: request_human_input already failed 2 times/);
   });
 });

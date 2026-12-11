@@ -1,4 +1,4 @@
-import { receiverLeaseKey as leaseKeyForProvider } from "./receiver-policy.js";
+import { isLeasedChatEndpoint, receiverLeaseKey as leaseKeyForProvider } from "./receiver-policy.js";
 import type { EndpointRow, DbTransaction, RuntimeContext, InboundRuntimeContext } from "../runtime-types.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, lte } from "drizzle-orm";
@@ -164,7 +164,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
         },
         ["verifying", "active", "attention"],
       );
-      if (!current || current.companyId !== ownership.companyId || !leasedChatProvider(current.provider)
+      if (!current || current.companyId !== ownership.companyId || !isLeasedChatEndpoint(current)
           || !canRenewLocalOwnership(ownership)) return false;
       const expiresAt = new Date(
         now.getTime() +

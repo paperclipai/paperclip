@@ -91,6 +91,6 @@ Storybook: Mount RoutineRunVariablesDialog through actual RoutineDetail with req
 Production: POST /routines/{id}/run must validate variables, create one attributed execution/task and obey pause/access/budget gates; inspect actual task outcome separately.
 Sources: Source: [RoutineRunVariablesDialog.tsx](../../ui/src/components/RoutineRunVariablesDialog.tsx), [RoutineDetail.tsx](../../ui/src/pages/RoutineDetail.tsx), [routines.ts](../../server/src/routes/routines.ts). Tests: [routines-service.test.ts](../../server/src/__tests__/routines-service.test.ts), [routines-e2e.test.ts](../../server/src/__tests__/routines-e2e.test.ts)
 
-### Documentation scope: Routines, cases, and status cards
+### Documentation scope: Routines and status cards
 
-All three capabilities have recipes. Trigger/provider/timezone combinations, custom case schemas and summarizer quality need deeper cases.
+Both capabilities have recipes. Trigger/provider/timezone combinations and summarizer quality need deeper cases.

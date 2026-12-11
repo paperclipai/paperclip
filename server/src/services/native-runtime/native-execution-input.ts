@@ -2,14 +2,6 @@ import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-uti
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
-import {
-  caseExecutionMarkdown,
-  caseProjectionBootstrapPrefix,
-  caseWakeWithInstructionReference,
-  projectCaseContinuation,
-  readCaseProjectionMarker,
-  type CaseExecutionContext,
-} from "../case-context.js";
 import type {
   NativeAcpxAgent,
   NativeAcpxPermissionMode,
@@ -104,8 +96,6 @@ export interface BuildNativeExecutionInput {
       continuationPrompt?: string | null;
     };
   } | null;
-  /** Fresh, authorized and redacted database context from task preparation. */
-  caseContext?: CaseExecutionContext | null;
   conversationMode?: boolean;
   agentId: string;
   agentKeyId?: string;
@@ -235,19 +225,16 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
           },
         }
       : input.wakePayload;
-  const bootstrapWakePayload = caseWakeWithInstructionReference(wakePayload, input.caseContext);
   // Build the full bootstrap through the same owner as legacy adapters.
   // Verified native resume selection stays at the existing session boundary.
-  const caseMarkdown = caseExecutionMarkdown(input.caseContext ?? null);
-  const assignmentPrompt = caseMarkdown && !input.taskPrompt.includes(caseMarkdown)
-    ? caseMarkdown + input.taskPrompt : input.taskPrompt;
+  const assignmentPrompt = input.taskPrompt;
   // The envelope copies these beside the task prompt; they get their own share.
   const interactionResponses = boundInteractionResponsesForRunnerTurn(input.interactionResponses ?? []);
   // The bounded continuation the bootstrap prompt actually renders.
   let renderedContinuation: ExecutionContinuationEnvelope | null = null;
   const { taskContextNote, wakePrompt } = selectPaperclipPromptSections({
     paperclipTaskMarkdownAssignment: assignmentPrompt,
-    paperclipWake: bootstrapWakePayload,
+    paperclipWake: wakePayload,
     conversationMode: input.conversationMode,
   }, {
     resumedSession: false,
@@ -273,7 +260,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const externalChatSkillDescription = configuredGitHubSkills.length > 0
     ? `Configured GitHub instruction skills:\n${configuredGitHubSkills.map((skill) => `/${skill.runtimeName}`).join("\n")}`
     : null;
-  const taskPrompt = caseProjectionBootstrapPrefix(input.caseContext) + [
+  const taskPrompt = [
     wakePrompt,
     // Durable task questions must survive the current provider turn.
     // Keep routing visible before deferred tool discovery; usage belongs in the tool schema.
@@ -288,16 +275,6 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const completionSources = !externalChatTurn && !input.conversationMode && input.taskPrompt.trim()
     ? verifiedCompletionSources(input.turnContext, input.completionContract.sources ?? [])
     : [];
-  const previousExecution = input.previousTurn?.nativeExecutionInput;
-  const previousCaseProjection = previousExecution && input.previousTurn && input.normalizedSessionId &&
-    previousExecution.binding.companyId === input.companyId &&
-    previousExecution.binding.agentId === input.agentId &&
-    previousExecution.binding.issueId === input.issue.id &&
-    previousExecution.binding.runId === input.previousTurn.runId &&
-    previousExecution.session.normalizedSessionId === input.normalizedSessionId
-      ? readCaseProjectionMarker(previousExecution) : null;
-  const workflowCase = input.caseContext && previousCaseProjection
-    ? projectCaseContinuation(input.caseContext, previousCaseProjection) : null;
   const prepared = {
     schema: input.grokEffort !== undefined || input.grokDisableWebSearch !== undefined ? "paperclip.native-execution-input.v10"
       : input.claudeEffort !== undefined ? "paperclip.native-execution-input.v9"
@@ -314,10 +291,6 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
         previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
         allowExternalChat: true,
         issue: input.issue,
-        // A stored paperclipCase alone does not prove that the provider ever
-        // received it. Old/unknown projections take the full bootstrap path.
-        caseContext: input.caseContext,
-        workflowCase,
       }),
     } : {}),
     executionMode,

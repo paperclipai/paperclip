@@ -13,6 +13,38 @@ import {
 import { badRequest, unprocessable } from "../errors.js";
 import { pendingUserRequestCondition } from "./issue-participation.js";
 
+/**
+ * PostgreSQL expression mirroring `effectiveLabelCatalogKey(l)` for a `labels` table aliased as `l`.
+ */
+export function sqlEffectiveLabelKey(): SQL<string> {
+  const normalized = sql`left(
+    coalesce(
+      nullif(
+        regexp_replace(
+          regexp_replace(
+            regexp_replace(lower(trim(l.name)), '[^a-z0-9_.-]+', '-', 'g'),
+            '^[^a-z0-9]+',
+            ''
+          ),
+          '-+$',
+          ''
+        ),
+        ''
+      ),
+      'label'
+    ),
+    64
+  )`;
+  return sql<string>`coalesce(
+    nullif(l.label_key, ''),
+    case
+      when ${normalized} like 'paperclip.%'
+      then left('tag-' || substr(${normalized}, 11), 64)
+      else ${normalized}
+    end
+  )`;
+}
+
 export function issueKvLabelFilterCondition(expr: LabelFilterExpr): SQL<boolean> {
   switch (expr.kind) {
     case "equals":
@@ -22,13 +54,17 @@ export function issueKvLabelFilterCondition(expr: LabelFilterExpr): SQL<boolean>
         expr.values.map((v) => sql`${v}`),
         sql`, `,
       )})`;
-    case "exists":
+    case "exists": {
+      const effectiveKey = sqlEffectiveLabelKey();
       return sql<boolean>`(jsonb_exists(${issues.kvLabels}, ${expr.key}) OR EXISTS (
         SELECT 1
         FROM ${issueLabels} il
         INNER JOIN ${labels} l ON l.id = il.label_id
-        WHERE il.issue_id = ${issues.id} AND l.name = ${expr.key}
+        WHERE il.issue_id = ${issues.id}
+          AND (l.label_value IS NULL OR l.label_value = '')
+          AND ${effectiveKey} = ${expr.key}
       ))`;
+    }
   }
 }
 
@@ -67,7 +103,11 @@ export function mergeIssueKvLabelsOrThrow(
     next[key] = value;
   }
 
-  if (Object.keys(next).length > MAX_ISSUE_KV_LABELS) {
+  const previousCount = Object.keys(current ?? {}).length;
+  if (
+    Object.keys(next).length > MAX_ISSUE_KV_LABELS &&
+    Object.keys(next).length > previousCount
+  ) {
     throw badRequest(`kvLabels may contain at most ${MAX_ISSUE_KV_LABELS} entries`, {
       error: "validation_error",
       code: "validation_error",

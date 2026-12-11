@@ -241,7 +241,6 @@ export function InstanceExperimentalSettings() {
   const enableDecisions = experimentalQuery.data?.enableDecisions === true;
   const enableResponsibilities = experimentalQuery.data?.enableResponsibilities === true;
   const enableGoalsSidebarLink = experimentalQuery.data?.enableGoalsSidebarLink === true;
-  const enableCases = experimentalQuery.data?.enableCases === true;
   const enableServerInfoDebugView = experimentalQuery.data?.enableServerInfoDebugView === true;
   const enablePaperclipDeveloperMode =
     experimentalQuery.data?.enablePaperclipDeveloperMode === true;
@@ -342,18 +341,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableBuiltInAgents"
           managed={managedKeys.enableBuiltInAgents}
           ariaLabel="Toggle built-in agents experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Cases"
-          description="Durable work products (blog posts, tweet storms…) that tasks create and iterate on. Adds the Cases tab and the agent case API."
-          footnote="Turning Cases off hides the tab and blocks the case API; existing case data is kept."
-          checked={enableCases}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableCases: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableCases"
-          managed={managedKeys.enableCases}
-          ariaLabel="Toggle cases experimental setting"
         />
 
         <ExperimentalToggleCard

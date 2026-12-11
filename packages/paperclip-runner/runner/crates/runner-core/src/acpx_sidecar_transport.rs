@@ -502,6 +502,30 @@ impl AcpxSidecarTransport {
         self.buffered_events.iter().map(|(event, _)| event)
     }
 
+    #[cfg(test)]
+    pub(crate) fn buffer_events_for_test(&mut self, count: usize) -> Result<(), LocalRunnerError> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.buffered_events.len() < count {
+            let line = self
+                .receive_stdout_line(
+                    deadline.saturating_duration_since(Instant::now()),
+                    "test event readiness",
+                )?
+                .ok_or_else(|| {
+                    LocalRunnerError::invalid("test sidecar frames were not received")
+                })?;
+            match parse_frame(&line)? {
+                ParsedFrame::Event(event) => self.buffer_event(event, line.len())?,
+                ParsedFrame::Response(_) => {
+                    return Err(LocalRunnerError::invalid(
+                        "test sidecar responded before its first request",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn request(
         &mut self,
         command: GeneratedAcpxSidecarCommand,

@@ -10,6 +10,8 @@ import {
 const DEFAULT_PORTFOLIO_CACHE_TTL_MS = 30_000;
 const CLOUD_PORTFOLIO_PATH = "/v1/tenant/portfolio";
 const RETRYABLE_FETCH_RESET_CODES = new Set(["ECONNRESET", "UND_ERR_SOCKET"]);
+const PORTFOLIO_DEADLINE_MS = 10_000;
+const DEFAULT_FIRST_ATTEMPT_TIMEOUT_MS = 5_000;
 
 const MAX_RETRY_AFTER_SECONDS = 300;
 
@@ -33,12 +35,14 @@ export function cloudRoutes(opts: {
   fetchImpl?: typeof fetch;
   now?: () => number;
   cacheTtlMs?: number;
+  firstAttemptTimeoutMs?: number;
 } = {}) {
   const router = Router();
   const runtimeEnv = opts.runtimeEnv ?? process.env;
   const fetchImpl = opts.fetchImpl ?? fetch;
   const now = opts.now ?? Date.now;
   const cacheTtlMs = opts.cacheTtlMs ?? DEFAULT_PORTFOLIO_CACHE_TTL_MS;
+  const firstAttemptTimeoutMs = opts.firstAttemptTimeoutMs ?? DEFAULT_FIRST_ATTEMPT_TIMEOUT_MS;
   const portfolioCache = new Map<string, PortfolioCacheEntry>();
 
   router.get("/stacks", async (req, res) => {
@@ -85,12 +89,16 @@ export function cloudRoutes(opts: {
     let phase: CloudPortfolioPhase = "fetch";
     let upstreamStatus: number | null = null;
     let upstreamSignal: AbortSignal | undefined;
-    const portfolioError = (kind: "upstream" | "invalid_response", error?: unknown) => {
+    const portfolioError = (
+      kind: "upstream" | "invalid_response",
+      error?: unknown,
+      deadlineExceeded = upstreamSignal?.aborted === true,
+    ) => {
       const reportableError = new CloudPortfolioError(kind, {
         phase,
         elapsedMs: performance.now() - startedAt,
         upstreamStatus,
-        deadlineExceeded: upstreamSignal?.aborted === true,
+        deadlineExceeded,
       }, error);
       // Preserve the route callsite instead of grouping by this helper frame.
       Error.captureStackTrace?.(reportableError, portfolioError);
@@ -98,9 +106,15 @@ export function cloudRoutes(opts: {
     };
 
     try {
-      upstreamSignal = AbortSignal.timeout(10_000);
+      upstreamSignal = AbortSignal.timeout(PORTFOLIO_DEADLINE_MS);
       let upstream: Response;
       for (let attempt = 1; ; attempt++) {
+        const firstAttempt = attempt === 1 ? new AbortController() : null;
+        const firstAttemptTimer = firstAttempt
+          ? setTimeout(() => firstAttempt.abort(
+            new DOMException("Paperclip Cloud portfolio first attempt timed out", "TimeoutError"),
+          ), firstAttemptTimeoutMs)
+          : null;
         try {
           upstream = await fetchImpl(portfolioUrl, {
             method: "GET",
@@ -110,16 +124,22 @@ export function cloudRoutes(opts: {
               "x-paperclip-cloud-user-id": actorUserId,
               "x-paperclip-cloud-stack-id": context.stackId,
             },
-            signal: upstreamSignal,
+            signal: firstAttempt ? AbortSignal.any([upstreamSignal, firstAttempt.signal]) : upstreamSignal,
           });
           break;
         } catch (error) {
-          const { diagnostics } = portfolioError("upstream", error);
-          if (attempt > 1 || !RETRYABLE_FETCH_RESET_CODES.has(String(diagnostics.networkCode))) throw error;
+          const stalled = firstAttempt?.signal.aborted === true && !upstreamSignal.aborted;
+          const { diagnostics } = portfolioError("upstream", error, stalled || upstreamSignal.aborted);
+          const reset = RETRYABLE_FETCH_RESET_CODES.has(String(diagnostics.networkCode));
+          if (attempt > 1 || !(stalled || reset)) throw error;
           logger.warn(
             { cloudPortfolio: diagnostics },
-            "Paperclip Cloud portfolio connection reset; retrying once",
+            stalled
+              ? "Paperclip Cloud portfolio request stalled; retrying once"
+              : "Paperclip Cloud portfolio connection reset; retrying once",
           );
+        } finally {
+          if (firstAttemptTimer) clearTimeout(firstAttemptTimer);
         }
       }
       phase = "http_response";

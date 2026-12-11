@@ -109,6 +109,17 @@ export function ChatIdentityConfirm() {
           </p>
         </div>
         {identity.provider === "slack" && <Button asChild><a href="https://app.slack.com/" target="_blank" rel="noopener noreferrer">Return to Slack</a></Button>}
+        {identity.provider === "telegram" && (
+          <Button asChild>
+            <a
+              href={identity.botUsername ? `https://t.me/${encodeURIComponent(identity.botUsername.replace(/^@/, ""))}` : "https://t.me/"}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Return to Telegram
+            </a>
+          </Button>
+        )}
       </main>
     );
   }
@@ -156,7 +167,7 @@ export function ChatIdentityConfirm() {
       {identity.canConfirm === false ? (
         <div className="space-y-3">
           <p className="text-sm">You need membership in {identity.companyName} before linking this account.</p>
-          {requestAccess.isSuccess ? <p role="status" className="text-sm">Access requested. An admin can approve it in Paperclip. After approval, return here to confirm; if this link expires, send the connect command in Slack again.</p>
+          {requestAccess.isSuccess ? <p role="status" className="text-sm">Access requested. An admin can approve it in Paperclip. After approval, return here to confirm; if this link expires, send the connect command in {providerNames[identity.provider]} again.</p>
             : <Button disabled={requestAccess.isPending || !identity.selfService} onClick={() => requestAccess.mutate()}>Request access</Button>}
           {requestAccess.error ? <p role="alert" className="text-sm text-destructive">Couldn&apos;t request access. The link may have expired. Send the connect command again and retry.</p> : null}
         </div>
