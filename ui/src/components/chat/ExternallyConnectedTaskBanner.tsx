@@ -43,6 +43,7 @@ import {
 import { LegacyBoardSendNotice } from "./LegacyBoardSendNotice";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { createUuid } from "../../lib/uuid";
 
 const providerNames: Record<ChatProvider, string> = {
   speko: "Speko",
@@ -949,7 +950,7 @@ function ConnectedTaskComposer({
                   autoResend.resendNow();
                   return;
                 }
-                idempotencyKey.current ??= crypto.randomUUID();
+                idempotencyKey.current ??= createUuid();
                 const input = retainedSend.current ?? {
                   attachmentIds: selectedAttachmentIds,
                   attachmentNames: selectedAttachmentIds.map((id) => ({
