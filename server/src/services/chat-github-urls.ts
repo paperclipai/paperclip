@@ -1,5 +1,5 @@
 import { resolveConfiguredBasePath } from "../base-path.js";
-import { paperclipCallbackUrl } from "../middleware/base-path.js";
+import { paperclipCallbackUrl, prefixBasePath } from "../middleware/base-path.js";
 
 export function githubChatHomepageUrl(origin: string, basePath = resolveConfiguredBasePath()): string {
   return `${new URL(origin).origin}${basePath}`;
@@ -14,15 +14,13 @@ export function githubChatIdentityCallbackUrl(origin: string, basePath = resolve
 }
 
 export function githubChatResumeUrl(
-  origin: string,
+  origin: string | null,
   companyPrefix: string,
   endpointId: string,
   options: { purpose?: "chat"; basePath?: string } = {},
 ): string {
   const purpose = options.purpose ? `&purpose=${options.purpose}` : "";
-  return paperclipCallbackUrl(
-    `/${companyPrefix}/apps/chat/connect?provider=github${purpose}&resume=${endpointId}`,
-    origin,
-    options.basePath ?? resolveConfiguredBasePath(),
-  );
+  const path = `/${companyPrefix}/apps/chat/connect?provider=github${purpose}&resume=${endpointId}`;
+  const basePath = options.basePath ?? resolveConfiguredBasePath();
+  return origin ? paperclipCallbackUrl(path, origin, basePath) : prefixBasePath(path, basePath);
 }

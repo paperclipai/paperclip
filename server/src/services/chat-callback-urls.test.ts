@@ -29,6 +29,11 @@ describe("chat callback URLs under a base path", () => {
       .toBe(`${origin}/_paperclip/PAP/apps/chat/connect?provider=github&purpose=chat&resume=bot-1`);
   });
 
+  it("falls back to a root-relative resume link under the base path when no origin is configured", () => {
+    expect(githubChatResumeUrl(null, "PAP", "bot-1", { purpose: "chat", basePath: "/_paperclip" }))
+      .toBe("/_paperclip/PAP/apps/chat/connect?provider=github&purpose=chat&resume=bot-1");
+  });
+
   it("builds the same GitHub registration URLs as before without a base path", () => {
     expect(githubChatHomepageUrl(origin, "")).toBe(origin);
     expect(githubChatManifestCallbackUrl(origin, "")).toBe(`${origin}/api/chat-github/manifest/callback`);
