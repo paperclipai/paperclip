@@ -7,6 +7,7 @@ import { shellQuote } from "@paperclipai/adapter-utils/ssh";
 import { buildCodexAuthInboundProvision, CODEX_AUTH_MERGE_EXTRACT_SCRIPT_NAME } from "./codex-auth-merge-scripts.js";
 import { resolvePaperclipInstanceRootForAdapter } from "@paperclipai/adapter-utils/server-utils";
 import { isCodexAuthCachePath, readSubscriptionAccountId } from "./codex-auth-cache.js";
+import { activeCodexCustomProvider } from "./runtime-config.js";
 
 const TRUTHY_ENV_RE = /^(1|true|yes|on)$/i;
 const COPIED_SHARED_FILES = ["config.json", "config.toml", "instructions.md"] as const;
@@ -910,7 +911,7 @@ export async function reconcileManagedCodexHome(
   return { status, home: resolved };
 }
 
-export type CodexCredentialAuthMode = "api" | "subscription";
+export type CodexCredentialAuthMode = "api" | "subscription" | "custom_provider";
 
 export interface CodexCredentialReadinessInput {
   env?: NodeJS.ProcessEnv;
@@ -919,6 +920,12 @@ export interface CodexCredentialReadinessInput {
   configuredCodexHome: string | null | undefined;
   /** Resolved `config.env.OPENAI_API_KEY` value (after secret resolution). */
   configuredApiKey: string | null | undefined;
+  /**
+   * Resolved adapter env (after secret resolution). When it selects a custom
+   * model provider through PAPERCLIP_CODEX_PROVIDERS, Codex authenticates with
+   * that provider's `env_key` instead of OPENAI_API_KEY or `auth.json`.
+   */
+  configuredEnv?: Record<string, unknown> | null;
 }
 
 export interface CodexCredentialReadiness {
@@ -974,6 +981,23 @@ export async function evaluateCodexCredentialReadiness(
 
   if (configuredApiKey) {
     return { managed: true, authMode: "api", ready: true, effectiveHome, sharedSourceHome };
+  }
+
+  // A run merges PAPERCLIP_CODEX_PROVIDERS into the managed home's config.toml,
+  // so a selected custom provider whose key is available needs no OpenAI login.
+  if (input.configuredEnv) {
+    const stringEnv = Object.fromEntries(
+      Object.entries(input.configuredEnv).filter(
+        (entry): entry is [string, string] => typeof entry[1] === "string",
+      ),
+    );
+    const customProvider = activeCodexCustomProvider(stringEnv);
+    if (
+      customProvider &&
+      (!customProvider.envKey || nonEmpty(stringEnv[customProvider.envKey] ?? env[customProvider.envKey]))
+    ) {
+      return { managed: true, authMode: "custom_provider", ready: true, effectiveHome, sharedSourceHome };
+    }
   }
 
   const ready =
