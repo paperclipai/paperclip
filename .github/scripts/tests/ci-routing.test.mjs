@@ -536,7 +536,7 @@ test("merge_group runner routing and placement decisions", () => {
   }), "ubuntu-latest");
   assert.equal(routingPlacement({}, { ...mgGithub, ref: "refs/heads/master" }), "ubuntu-latest");
 
-  // Scope step for merge_group: release-notes-only skips full CI; code keeps full CI
+  // Scope step for merge_group: always keeps full_ci=true so ci-plan and policy validate master's verified anchor
   assert.equal(executeStep("Select PR CI scope", {
     EVENT_NAME: "merge_group",
     EVENT_BASE_SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -544,7 +544,7 @@ test("merge_group runner routing and placement decisions", () => {
     STACK_JSON: "null",
     PR_BASE_REF: "",
     TEST_COMPARE_FILES: files("releases/v2026.1211.0.md"),
-  }).full_ci, "false");
+  }).full_ci, "true");
   assert.equal(executeStep("Select PR CI scope", {
     EVENT_NAME: "merge_group",
     EVENT_BASE_SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

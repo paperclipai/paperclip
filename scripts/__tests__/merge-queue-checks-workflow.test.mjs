@@ -57,7 +57,7 @@ test("pr-trusted isolates parallel speculative merge groups and guards PR/queue 
 
   const trustedJobs = Object.fromEntries(workflowJobBlocks(trusted));
   assert.match(trustedJobs.policy, /name: Block untrusted lockfile edits\n        id: lockfile_writer\n        if: github\.event_name == 'pull_request'/);
-  assert.match(trustedJobs.policy, /if: github\.event_name == 'merge_group'[\s\S]*merge-queue-health\.mjs --candidate-only/);
+  assert.match(trustedJobs.policy, /if: github\.event_name == 'merge_group'[\s\S]*git archive origin\/master scripts \.github\/scripts[\s\S]*merge-queue-health\.mjs" --verify-master-anchor/);
   assert.match(trustedJobs.policy, /name: Validate migration ordering against target branch\n        if: github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group'/);
   assert.match(trustedJobs.policy, /name: Verify release package bootstrap for changed manifests\n        if: github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group'/);
   assert.match(trustedJobs.typecheck_release_registry, /typecheck-incremental-v1-.*github\.event\.merge_group\.base_sha/);
