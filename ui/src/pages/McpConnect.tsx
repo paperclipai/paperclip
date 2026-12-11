@@ -1,4 +1,4 @@
-import { usePublicMcpEnabled } from "@/hooks/usePublicMcpEnabled";
+import { usePublicMcpStatus } from "@/hooks/usePublicMcpStatus";
 import { appPath } from "@/lib/deployment-base-path";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -166,7 +166,9 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
 
 export function AssistantConnectionsPage() {
   const client = useQueryClient();
-  const publicMcpEnabled = usePublicMcpEnabled();
+  const publicMcpStatus = usePublicMcpStatus();
+  const publicMcpEnabled = publicMcpStatus.data?.enabled;
+  const publicMcpStatusView = useQueryView(publicMcpStatus);
   const connections = useQuery({ enabled: publicMcpEnabled === true, queryKey: ["mcp-connections"], queryFn: () => api.get<McpConnection[]>("/mcp/connections") });
   const connectionsView = useQueryView(connections);
   const active = connections.data?.filter(connection => !connection.revokedAt);
@@ -174,6 +176,7 @@ export function AssistantConnectionsPage() {
     client.setQueryData<McpConnection[]>(["mcp-connections"], rows => rows?.filter(row => row.id !== id));
     return client.invalidateQueries({ queryKey: ["mcp-connections"] });
   } });
+  if (publicMcpStatusView.kind === "error") return <div className="mx-auto max-w-xl space-y-4 py-10"><h1 className="text-xl font-semibold">Assistant connections</h1><QueryErrorState error={publicMcpStatus.error} action="load Public MCP status" onRetry={publicMcpStatusView.retry} retrying={publicMcpStatusView.isFetching} /></div>;
   if (publicMcpEnabled === false) return <p className="text-sm text-muted-foreground">Public MCP is disabled on this instance.</p>;
   return <div className="mx-auto max-w-xl space-y-4 py-10">
     <h1 className="text-xl font-semibold">Assistant connections</h1>

@@ -1,4 +1,4 @@
-import { usePublicMcpEnabled } from "@/hooks/usePublicMcpEnabled";
+import { usePublicMcpStatus } from "@/hooks/usePublicMcpStatus";
 import { appPath } from "@/lib/deployment-base-path";
 import { useEffect, useState } from "react";
 import { assistantClientNames, mcpAuthorizationHandoffInstructions, mcpInvitation, mcpSetupSteps, type AssistantClient, type McpConnection } from "@paperclipai/shared";
@@ -35,7 +35,9 @@ function AssistantIcon({ assistant }: { assistant: Assistant }) {
 
 export function useAssistantConnections(poll = false) {
   const { selectedCompanyId } = useCompany();
-  const publicMcpEnabled = usePublicMcpEnabled();
+  const publicMcpStatus = usePublicMcpStatus();
+  const publicMcpEnabled = publicMcpStatus.data?.enabled;
+  const publicMcpStatusView = useQueryView(publicMcpStatus);
   const query = useQuery({
     queryKey: connectionsKey, queryFn: publicMcpApi.connections,
     enabled: Boolean(selectedCompanyId) && publicMcpEnabled === true, refetchInterval: poll ? 5000 : false,
@@ -44,6 +46,8 @@ export function useAssistantConnections(poll = false) {
   return {
     ...query,
     publicMcpEnabled,
+    publicMcpStatus,
+    publicMcpStatusView,
     view,
     /** Loaded rows are shown through a transient refetch failure (`stale`) as well as `ready`. */
     loaded: view.kind === "ready" || view.kind === "stale",
@@ -65,7 +69,10 @@ export function AssistantConnectionCard({ onNavigate }: { onNavigate: (href: str
       </div>
       <Button type="button" size="sm" variant="outline" onClick={() => onNavigate(ASSISTANT_CONNECTION_PATH)} aria-label={`${action} Assistant Connection (MCP)`}>{action}</Button>
     </div>
-    {(connections.isPending || connections.view.kind === "reconnecting") && <p className="border-t border-border px-4 py-3 text-xs text-muted-foreground">Checking your connection status…</p>}
+    {connections.publicMcpStatusView.kind === "error" && <div className="border-t border-border px-4 py-3"><QueryErrorState error={connections.publicMcpStatus.error} action="load Public MCP status" onRetry={connections.publicMcpStatusView.retry} retrying={connections.publicMcpStatusView.isFetching} /></div>}
+    {connections.publicMcpEnabled === false && <p className="border-t border-border px-4 py-3 text-xs text-muted-foreground">Public MCP is disabled on this instance.</p>}
+    {connections.publicMcpEnabled === undefined && connections.publicMcpStatusView.kind !== "error" && <p className="border-t border-border px-4 py-3 text-xs text-muted-foreground">Checking your connection status…</p>}
+    {connections.publicMcpEnabled === true && (connections.isPending || connections.view.kind === "reconnecting") && <p className="border-t border-border px-4 py-3 text-xs text-muted-foreground">Checking your connection status…</p>}
     {connections.view.kind === "error" && <div className="border-t border-border px-4 py-3">
       <QueryErrorState error={connections.error} action="load your connection status" onRetry={connections.view.retry} retrying={connections.view.isFetching} />
     </div>}
@@ -120,7 +127,9 @@ export function AssistantConnection({ initialAssistant = "codex" }: { initialAss
   const { setBreadcrumbs } = useBreadcrumbs();
   const client = useQueryClient();
   const [assistant, setAssistant] = useState<Assistant>(initialAssistant);
-  const publicMcpEnabled = usePublicMcpEnabled();
+  const publicMcpStatus = usePublicMcpStatus();
+  const publicMcpEnabled = publicMcpStatus.data?.enabled;
+  const publicMcpStatusView = useQueryView(publicMcpStatus);
   const setup = useQuery({ enabled: publicMcpEnabled === true, queryKey: ["mcp-setup"], queryFn: publicMcpApi.setup, refetchOnWindowFocus: "always", refetchOnMount: "always" });
   const setupView = useQueryView(setup);
   const connections = useAssistantConnections(setup.isSuccess);
@@ -133,6 +142,7 @@ export function AssistantConnection({ initialAssistant = "codex" }: { initialAss
     return () => setBreadcrumbs([]);
   }, [setBreadcrumbs]);
   if (!selectedCompanyId || !selectedCompany) return <p className="text-sm text-muted-foreground">Select an organization to connect an assistant.</p>;
+  if (publicMcpStatusView.kind === "error") return <QueryErrorState error={publicMcpStatus.error} action="load Public MCP status" onRetry={publicMcpStatusView.retry} retrying={publicMcpStatusView.isFetching} />;
   if (publicMcpEnabled === false) return <p className="text-sm text-muted-foreground">Public MCP is disabled on this instance.</p>;
   const serverUrl = setup.data?.serverUrl ?? "";
   const invitation = serverUrl ? mcpInvitation(serverUrl, { id: selectedCompanyId, name: selectedCompany.name }) : "";

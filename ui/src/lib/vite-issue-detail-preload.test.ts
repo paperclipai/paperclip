@@ -17,9 +17,6 @@ function bootstrap(
   base = "/",
 ) {
   const plugin = preloadIssueDetail();
-  const config = plugin.configResolved;
-  if (typeof config !== "function") throw new Error("Missing Vite config hook");
-  config.call({} as never, { base } as never);
   const hook = plugin.transformIndexHtml;
   if (typeof hook !== "function") throw new Error("Missing HTML transform");
   const tags = hook.call({} as never, "", { bundle: { detail: {
@@ -46,6 +43,7 @@ function bootstrap(
     },
     window: win,
     document: {
+      querySelector: (selector: string) => selector === 'meta[name="paperclip-base-path"]' && base !== "/" ? { content: base.replace(/\/$/, "") } : null,
       createElement: () => ({}),
       head: { appendChild: (link: typeof links[number]) => links.push(link) },
       addEventListener: (name: string, listener: (event: unknown) => void) => listeners.set(name, listener),
@@ -176,7 +174,7 @@ it("preloads the AgentChat chunk alongside IssueDetail on a hard load of /chats/
       location: { pathname, origin: "https://board.example" },
       fetch: () => Promise.resolve({ ok: true, headers: { get: () => "" }, json: () => Promise.resolve(null), arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) }),
       window: { addEventListener: () => {} },
-      document: { createElement: () => ({}), head: { appendChild: (link: typeof links[number]) => links.push(link) }, addEventListener: () => {} },
+      document: { querySelector: () => null, createElement: () => ({}), head: { appendChild: (link: typeof links[number]) => links.push(link) }, addEventListener: () => {} },
     });
     return links.map((link) => link.href);
   };
@@ -202,7 +200,7 @@ it("preloads the Issues and Inbox collection chunks on hard loads without preloa
       location: { pathname, origin: "https://board.example" },
       fetch: () => Promise.resolve({ ok: true, headers: { get: () => "" }, json: () => Promise.resolve(null), arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) }),
       window: { addEventListener: () => {} },
-      document: { createElement: () => ({}), head: { appendChild: (link: typeof links[number]) => links.push(link) }, addEventListener: () => {} },
+      document: { querySelector: () => null, createElement: () => ({}), head: { appendChild: (link: typeof links[number]) => links.push(link) }, addEventListener: () => {} },
     });
     return links.map((link) => link.href);
   };
