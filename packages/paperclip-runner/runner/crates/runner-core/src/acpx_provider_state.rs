@@ -119,6 +119,7 @@ pub struct AcpxProviderState {
     assistant_text: String,
     assistant_text_segment: u64,
     progress_text: String,
+    progress_text_truncated: bool,
     progress_item_id: Option<String>,
     progress_segment_count: u64,
     last_flushed_message_id: Option<String>,
@@ -148,6 +149,7 @@ impl AcpxProviderState {
             assistant_text: String::new(),
             assistant_text_segment: 0,
             progress_text: String::new(),
+            progress_text_truncated: false,
             progress_item_id: None,
             progress_segment_count: 0,
             last_flushed_message_id: None,
@@ -244,6 +246,7 @@ impl AcpxProviderState {
         self.assistant_text.clear();
         self.assistant_text_segment = 0;
         self.progress_text.clear();
+        self.progress_text_truncated = false;
         self.progress_item_id = None;
         self.progress_segment_count = 0;
         self.last_flushed_message_id = None;
@@ -457,6 +460,7 @@ impl AcpxProviderState {
                 }
                 self.assistant_text_segment = 0;
                 self.progress_text.clear();
+                self.progress_text_truncated = false;
                 self.progress_segment_count = 0;
                 self.assistant_message_id = None;
                 self.native_assistant_message = None;
@@ -800,25 +804,27 @@ impl AcpxProviderState {
     }
 
     fn append_progress_text(&mut self, text: &str) {
-        if text.is_empty() || self.progress_text.len() >= MAX_PROGRESS_TEXT_BYTES {
+        if text.is_empty() {
+            return;
+        }
+        if self.progress_text_truncated || self.progress_text.len() >= MAX_PROGRESS_TEXT_BYTES {
+            self.progress_text_truncated = true;
             return;
         }
         let remaining = MAX_PROGRESS_TEXT_BYTES - self.progress_text.len();
         if text.len() <= remaining {
             self.progress_text.push_str(text);
         } else {
-            let mut end = remaining;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            self.progress_text.push_str(&text[..end]);
+            self.progress_text_truncated = true;
+            self.progress_text.clear();
         }
     }
 
     fn flush_progress_text(&mut self, turn_id: &str) -> Option<AcpxProviderStateEvent> {
         let text = std::mem::take(&mut self.progress_text);
+        let truncated = std::mem::take(&mut self.progress_text_truncated);
         let item_id = self.progress_item_id.take();
-        if text.trim().is_empty() {
+        if !truncated && text.trim().is_empty() {
             return None;
         }
         let segment = self.progress_segment_count;
@@ -832,7 +838,10 @@ impl AcpxProviderState {
         });
         self.last_flushed_message_id = self.assistant_message_id.clone();
         self.progress_segment_count = self.progress_segment_count.saturating_add(1);
-        let mut progress_event = normalize_acpx_progress_message(&item_id, &text);
+        if truncated {
+            return None;
+        }
+        let mut progress_event = normalize_acpx_progress_message(&item_id, &text)?;
         if segment > 0 {
             if let Some(obj) = progress_event.payload.as_object_mut() {
                 obj.insert("progressSegment".to_owned(), Value::from(segment));

@@ -315,3 +315,157 @@ fn projects_tool_only_turn_final_with_same_segment_item_id_as_flushed_progress()
     assert_eq!(final_id, progress_id);
     assert_eq!(projected_final[0].payload["text"], "Checking the config.");
 }
+
+#[test]
+fn omits_truncated_progress_snapshot_past_32k_chars_and_128k_bytes_while_advancing_segments() {
+    let mut state = AcpxProviderState::new("run-1").unwrap();
+    state.begin_turn("turn-1").unwrap();
+    let mut seq = 1u64;
+    let mut next_seq = || {
+        let current = seq;
+        seq += 1;
+        current
+    };
+
+    // Segment 0: exactly 32,000 chars across 4,000-char deltas fits completely
+    // in the progress snapshot without truncation.
+    let mut seg0_item_id = String::new();
+    for index in 0..8 {
+        let ch = if index < 4 { "a" } else { "b" };
+        let delta = state
+            .accept_event(&event(
+                next_seq(),
+                GeneratedAcpxSidecarEventType::RuntimeEvent,
+                Some("turn-1"),
+                json!({"type":"text_delta","messageId":"msg-1","text":ch.repeat(4_000)}),
+            ))
+            .unwrap();
+        if index == 0 {
+            seg0_item_id = activity_item_id(&delta[0]).to_owned();
+        }
+    }
+    let on_tool_1 = state
+        .accept_event(&event(
+            next_seq(),
+            GeneratedAcpxSidecarEventType::RuntimeEvent,
+            Some("turn-1"),
+            json!({"type":"tool_call","tag":"tool_call","toolCallId":"tc-1","title":"Read","kind":"read","status":"in_progress"}),
+        ))
+        .unwrap();
+    assert_eq!(on_tool_1.len(), 2);
+    let AcpxProviderStateEvent::Activity(ev) = &on_tool_1[0] else {
+        panic!("expected Activity event, got {:?}", on_tool_1[0]);
+    };
+    assert_eq!(ev.event_type, "item.completed");
+    assert_eq!(ev.payload["itemId"], seg0_item_id);
+    assert_eq!(ev.payload["channel"], "progress");
+    let seg0_text = ev.payload["text"].as_str().expect("progress text string");
+    assert_eq!(seg0_text.len(), 32_000);
+    assert!(!seg0_text.ends_with("…[truncated]"));
+
+    // Segment 1: 32,001 chars (between 32k snapshot cap and 128 KiB buffer)
+    // must NOT emit a truncated progress snapshot that would cause saved
+    // transcript deduplication to drop the remaining deltas.
+    let mut seg1_item_id = String::new();
+    for index in 0..8 {
+        let delta = state
+            .accept_event(&event(
+                next_seq(),
+                GeneratedAcpxSidecarEventType::RuntimeEvent,
+                Some("turn-1"),
+                json!({"type":"text_delta","messageId":"msg-2","text":"c".repeat(4_000)}),
+            ))
+            .unwrap();
+        if index == 0 {
+            seg1_item_id = activity_item_id(&delta[0]).to_owned();
+        }
+    }
+    let _seg1_tail = state
+        .accept_event(&event(
+            next_seq(),
+            GeneratedAcpxSidecarEventType::RuntimeEvent,
+            Some("turn-1"),
+            json!({"type":"text_delta","messageId":"msg-2","text":"d"}),
+        ))
+        .unwrap();
+    assert_ne!(seg1_item_id, seg0_item_id);
+    let on_tool_2 = state
+        .accept_event(&event(
+            next_seq(),
+            GeneratedAcpxSidecarEventType::RuntimeEvent,
+            Some("turn-1"),
+            json!({"type":"tool_call","tag":"tool_call","toolCallId":"tc-2","title":"Read","kind":"read","status":"in_progress"}),
+        ))
+        .unwrap();
+    assert_eq!(
+        on_tool_2.len(),
+        1,
+        "truncated >32k progress segment must not emit a lossy item.completed snapshot"
+    );
+    assert!(matches!(
+        &on_tool_2[0],
+        AcpxProviderStateEvent::Activity(ev) if ev.event_type == "tool.execution.started"
+    ));
+
+    // Segment 2: >128 KiB (33 * 4,000 = 132,000 bytes, exceeding
+    // MAX_PROGRESS_TEXT_BYTES) must also omit the truncated snapshot and still
+    // advance segment identity.
+    let mut seg2_item_id = String::new();
+    for index in 0..33 {
+        let delta = state
+            .accept_event(&event(
+                next_seq(),
+                GeneratedAcpxSidecarEventType::RuntimeEvent,
+                Some("turn-1"),
+                json!({"type":"text_delta","text":"e".repeat(4_000)}),
+            ))
+            .unwrap();
+        if index == 0 {
+            seg2_item_id = activity_item_id(&delta[0]).to_owned();
+        }
+    }
+    assert_ne!(seg2_item_id, seg1_item_id);
+    let on_tool_3 = state
+        .accept_event(&event(
+            next_seq(),
+            GeneratedAcpxSidecarEventType::RuntimeEvent,
+            Some("turn-1"),
+            json!({"type":"tool_call","tag":"tool_call","toolCallId":"tc-3","title":"Read","kind":"read","status":"in_progress"}),
+        ))
+        .unwrap();
+    assert_eq!(
+        on_tool_3.len(),
+        1,
+        "truncated >128 KiB progress segment must not emit a lossy item.completed snapshot"
+    );
+
+    // Segment 3: short follow-up paragraph still gets a fresh segment itemId
+    // and emits its normal progress completion.
+    let seg3_delta = state
+        .accept_event(&event(
+            next_seq(),
+            GeneratedAcpxSidecarEventType::RuntimeEvent,
+            Some("turn-1"),
+            json!({"type":"text_delta","text":"Short follow-up milestone."}),
+        ))
+        .unwrap();
+    let seg3_item_id = activity_item_id(&seg3_delta[0]).to_owned();
+    assert_ne!(seg3_item_id, seg2_item_id);
+    let on_tool_4 = state
+        .accept_event(&event(
+            next_seq(),
+            GeneratedAcpxSidecarEventType::RuntimeEvent,
+            Some("turn-1"),
+            json!({"type":"tool_call","tag":"tool_call","toolCallId":"tc-4","title":"Read","kind":"read","status":"in_progress"}),
+        ))
+        .unwrap();
+    assert_eq!(on_tool_4.len(), 2);
+    assert!(matches!(
+        &on_tool_4[0],
+        AcpxProviderStateEvent::Activity(ev)
+            if ev.event_type == "item.completed"
+                && ev.payload["itemId"] == seg3_item_id
+                && ev.payload["channel"] == "progress"
+                && ev.payload["text"] == "Short follow-up milestone."
+    ));
+}

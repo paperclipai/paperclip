@@ -1600,11 +1600,18 @@ pub fn normalize_codex_notification_in(
 /// Converts a flushed mid-turn ACPX narration segment into a completed progress
 /// agent message reusing the exact `item_id` streamed by its preceding deltas so
 /// transcript readers deduplicate them cleanly.
+///
+/// Returns `None` when the redacted text exceeds `MAX_FINAL_AGENT_MESSAGE_CHARS`
+/// so a truncated progress snapshot is never emitted over full saved deltas.
 pub(crate) fn normalize_acpx_progress_message(
     item_id: &str,
     text: &str,
-) -> NormalizedProviderEvent {
-    NormalizedProviderEvent {
+) -> Option<NormalizedProviderEvent> {
+    let redacted = redact_sensitive_text_values(text);
+    if redacted.chars().count() > MAX_FINAL_AGENT_MESSAGE_CHARS {
+        return None;
+    }
+    Some(NormalizedProviderEvent {
         event_type: "item.completed".to_owned(),
         priority: EventPriority::P1,
         payload: json!({
@@ -1614,9 +1621,9 @@ pub(crate) fn normalize_acpx_progress_message(
             "status": "completed",
             "channel": "progress",
             "providerPhase": "commentary",
-            "text": final_agent_message_text(text),
+            "text": redacted,
         }),
-    }
+    })
 }
 
 pub(crate) fn acpx_assistant_item_id(

@@ -1597,3 +1597,85 @@ describe("an OpenCode reply settled from an answer and a closing line", () => {
     expect(JSON.stringify(timeline)).not.toContain("Two inbox items need you");
   });
 });
+
+describe("truncated progress completion snapshots", () => {
+  it("retains full saved item.delta text instead of dropping it for a truncated progress snapshot", () => {
+    const part1 = "A".repeat(20_000);
+    const part2 = "B".repeat(15_000);
+    const truncatedSnapshot = `${part1}${"B".repeat(11_988)}…[truncated]`;
+    const transcript = nativeRunEventsToTranscript([
+      itemEvent(1, "item.delta", "acpx-seg-0", { kind: "agentMessage", channel: "unknown", text: part1 }),
+      itemEvent(2, "item.delta", "acpx-seg-0", { kind: "agentMessage", channel: "unknown", text: part2 }),
+      itemEvent(3, "item.completed", "acpx-seg-0", {
+        kind: "agentMessage",
+        channel: "progress",
+        providerPhase: "commentary",
+        text: truncatedSnapshot,
+      }),
+      itemEvent(4, "item.completed", "acpx-seg-1", {
+        kind: "agentMessage",
+        channel: "final",
+        text: "Final answer.",
+      }),
+    ]);
+
+    const seg0Entries = transcript.filter(
+      (entry): entry is Extract<typeof entry, { kind: "assistant" }> =>
+        entry.kind === "assistant" && entry.itemId === "acpx-seg-0",
+    );
+    expect(seg0Entries.map((entry) => entry.text).join("")).toBe(`${part1}${part2}`);
+    expect(seg0Entries.some((entry) => entry.text.endsWith("…[truncated]"))).toBe(false);
+    expect(
+      transcript.find(
+        (entry): entry is Extract<typeof entry, { kind: "assistant" }> =>
+          entry.kind === "assistant" && entry.itemId === "acpx-seg-1",
+      )?.text,
+    ).toBe("Final answer.");
+  });
+
+  it("prefers a later untruncated final completion over both deltas and an earlier truncated progress snapshot with the same itemId", () => {
+    const part1 = "X".repeat(3_000);
+    const part2 = "Y".repeat(3_000);
+    const fullText = `${part1}${part2}`;
+    const truncatedProgress = `${fullText.slice(0, 4_096)}…[truncated]`;
+    const transcript = nativeRunEventsToTranscript([
+      itemEvent(1, "item.delta", "acpx-seg-0", { kind: "agentMessage", channel: "unknown", text: part1 }),
+      itemEvent(2, "item.delta", "acpx-seg-0", { kind: "agentMessage", channel: "unknown", text: part2 }),
+      itemEvent(3, "item.completed", "acpx-seg-0", {
+        kind: "agentMessage",
+        channel: "progress",
+        providerPhase: "commentary",
+        text: truncatedProgress,
+      }),
+      itemEvent(4, "item.completed", "acpx-seg-0", {
+        kind: "agentMessage",
+        channel: "final",
+        text: fullText,
+      }),
+    ]);
+
+    const assistantEntries = transcript.filter(
+      (entry): entry is Extract<typeof entry, { kind: "assistant" }> => entry.kind === "assistant",
+    );
+    expect(assistantEntries).toHaveLength(1);
+    expect(assistantEntries[0]?.channel).toBe("final");
+    expect(assistantEntries[0]?.text).toBe(fullText);
+  });
+
+  it("still renders a standalone truncated completion when no saved deltas exist", () => {
+    const truncatedOnly = `${"Z".repeat(4_096)}…[truncated]`;
+    const transcript = nativeRunEventsToTranscript([
+      itemEvent(1, "item.completed", "standalone-1", {
+        kind: "agentMessage",
+        channel: "progress",
+        text: truncatedOnly,
+      }),
+    ]);
+
+    const assistantEntries = transcript.filter(
+      (entry): entry is Extract<typeof entry, { kind: "assistant" }> => entry.kind === "assistant",
+    );
+    expect(assistantEntries).toHaveLength(1);
+    expect(assistantEntries[0]?.text).toBe(truncatedOnly);
+  });
+});

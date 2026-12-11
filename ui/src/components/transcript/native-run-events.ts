@@ -767,6 +767,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     }
   >();
   const completedAgentMessageIds = new Set<string>();
+  const assistantDeltaItemIds = new Set<string>();
   const completedReasoningIds = new Set<string>();
   const completionItemIdentityById = new Map<string, ItemIdentity>();
   const nativeToolItemsById = new Map<string, NativeToolItemDetails>();
@@ -839,12 +840,24 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       completionItemIdentityById.get(itemId),
     );
     if (identity.kind) completionItemIdentityById.set(itemId, identity);
-    if (event.eventType !== "item.completed") continue;
     const kind = identity.kind;
-    if (isAssistantItemKind(kind) && itemId && normalizedItemText(payload)) {
+    if (event.eventType === "item.delta") {
+      if (isAssistantItemKind(kind) && itemId && normalizedItemText(payload)) {
+        assistantDeltaItemIds.add(itemId);
+      }
+      continue;
+    }
+    if (event.eventType !== "item.completed") continue;
+    const completedText = normalizedItemText(payload);
+    if (
+      isAssistantItemKind(kind)
+      && itemId
+      && completedText
+      && !(payload.truncated === true || completedText.endsWith("…[truncated]"))
+    ) {
       completedAgentMessageIds.add(itemId);
     }
-    if (kind === "reasoning" && itemId && normalizedItemText(payload)) {
+    if (kind === "reasoning" && itemId && completedText) {
       completedReasoningIds.add(itemId);
     }
   }
@@ -955,6 +968,14 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (event.eventType === "item.completed" && isAssistantItemKind(itemKind)) {
       // A `<proposed_plan>` block is shown by its plan proposal card instead.
       const raw = normalizedItemText(payload) ?? "";
+      const isTruncatedSnapshot = payload.truncated === true || raw.endsWith("…[truncated]");
+      if (
+        isTruncatedSnapshot
+        && itemId
+        && (assistantDeltaItemIds.has(itemId) || completedAgentMessageIds.has(itemId))
+      ) {
+        continue;
+      }
       const value = itemId && proposedMessageIds.has(itemId) ? withoutProposedPlanBlock(raw) : raw;
       if (!value) continue;
       const channel = itemIdentity.assistantChannel;
