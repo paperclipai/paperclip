@@ -20,7 +20,9 @@ this contract before they enter master. It runs the candidate runtime, routing,
 task-planning, and merge-queue contract suites on GitHub-hosted runners with
 read-only tokens before merge.
 
-`merge-queue-checks.yml` delegates its `ci` job to
+Once `pr-trusted.yml` and `ci-routing.yml` include `merge_group` support on
+`master` (two-step rollout so a queued PR never calls an older PR-only
+`pr-trusted.yml@master`), `merge-queue-checks.yml` delegates its `ci` job to
 `paperclipai/paperclip/.github/workflows/pr-trusted.yml@master`, reporting the
 required `ci / verify` and `ci / e2e` checks while preventing queued changes
 from weakening the gate that judges them. Because `pr-trusted.yml@refs/heads/master`

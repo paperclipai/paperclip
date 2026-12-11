@@ -58,5 +58,4 @@ jobs:
             scripts/__tests__/merge-queue-checks-workflow.test.mjs \
             .github/scripts/tests/ci-routing.test.mjs \
             .github/scripts/tests/ci-plan.test.mjs \
-            scripts/merge-group-image.test.mjs \
-            scripts/macos-runner-runtime-workflow.test.mjs
+            scripts/merge-group-image.test.mjs

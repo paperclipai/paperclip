@@ -241,6 +241,7 @@ jobs:
         run: node scripts/ci/merge-queue-health.mjs --candidate-only
 
       - name: Validate migration ordering against target branch
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         run: >-
           node .github/scripts/check-pr-migration-order.mjs
           "${{ needs.gate.outputs.plan != '' && fromJSON(needs.gate.outputs.plan).diff.base || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha) }}"
@@ -324,6 +325,7 @@ jobs:
         run: node ./scripts/release-package-map.mjs check
 
       - name: Verify release package bootstrap for changed manifests
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
           BOOTSTRAP_BASE_SHA: ${{ needs.gate.outputs.plan != '' && fromJSON(needs.gate.outputs.plan).diff.base || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha) }}
           BOOTSTRAP_HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
