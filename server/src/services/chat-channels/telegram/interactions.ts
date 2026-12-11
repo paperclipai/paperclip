@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import type { ActionEvent, Author } from "chat";
 import type { Db } from "@paperclipai/db";
 import {
@@ -512,60 +512,79 @@ export function createTelegramInteractions(
       .then((rows) => rows[0] ?? null);
     if (processedDedupe) return true;
 
-    const conversation = await db
-      .select()
+    // Resolve the target publication and its bound conversation together using
+    // indexed lookups so supergroup migrations (which can leave multiple
+    // historical generations active on the same thread) always match the
+    // conversation that owns the replied-to question card or "Other…" prompt:
+    // 1) chat_message_links_provider_message_uq for replies to the question card
+    // 2) chat_actions_provider_action_uq for replies to an "Other…" prompt
+    const outboundMatch = await db
+      .select({
+        conversation: chatConversations,
+        publicationId: chatMessageLinks.publicationId,
+      })
       .from(chatConversations)
+      .innerJoin(
+        chatMessageLinks,
+        and(
+          eq(chatMessageLinks.companyId, chatConversations.companyId),
+          eq(chatMessageLinks.endpointId, chatConversations.endpointId),
+          eq(chatMessageLinks.conversationId, chatConversations.id),
+          eq(chatMessageLinks.providerMessageId, replyToId),
+          eq(chatMessageLinks.direction, "outbound"),
+        ),
+      )
       .where(
         and(
           eq(chatConversations.companyId, endpoint.companyId),
           eq(chatConversations.endpointId, endpoint.id),
           eq(chatConversations.externalThreadId, event.thread.id),
           inArray(chatConversations.state, ["active", "waiting"]),
+          isNotNull(chatMessageLinks.publicationId),
         ),
       )
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
-    if (!conversation) return false;
-
-    // Resolve the target publication using existing unique indexes:
-    // 1) chat_message_links_provider_message_uq for replies to the question card, or
-    // 2) chat_actions_provider_action_uq for replies to an "Other…" prompt message.
-    const outboundLink = await db
-      .select({ publicationId: chatMessageLinks.publicationId })
-      .from(chatMessageLinks)
-      .where(
-        and(
-          eq(chatMessageLinks.companyId, endpoint.companyId),
-          eq(chatMessageLinks.endpointId, endpoint.id),
-          eq(chatMessageLinks.conversationId, conversation.id),
-          eq(chatMessageLinks.providerMessageId, replyToId),
-          eq(chatMessageLinks.direction, "outbound"),
-        ),
-      )
+      .orderBy(desc(chatConversations.sessionGeneration))
       .limit(1)
       .then((rows) => rows[0] ?? null);
 
-    let targetPublicationId = outboundLink?.publicationId ?? null;
-    if (!targetPublicationId) {
-      const promptLookup = await db
-        .select({ payload: chatActions.payload })
+    let conversation = outboundMatch?.conversation ?? null;
+    let targetPublicationId = outboundMatch?.publicationId ?? null;
+    if (!conversation || !targetPublicationId) {
+      const promptMatch = await db
+        .select({
+          conversation: chatConversations,
+          payload: chatActions.payload,
+        })
         .from(chatActions)
+        .innerJoin(
+          chatConversations,
+          and(
+            eq(chatConversations.id, chatActions.conversationId),
+            eq(chatConversations.companyId, chatActions.companyId),
+            eq(chatConversations.endpointId, chatActions.endpointId),
+          ),
+        )
         .where(
           and(
             eq(chatActions.companyId, endpoint.companyId),
             eq(chatActions.endpointId, endpoint.id),
-            eq(chatActions.conversationId, conversation.id),
             eq(chatActions.providerActionId, `telegram_reply_prompt:${replyToId}`),
             eq(chatActions.status, "issued"),
+            eq(chatConversations.externalThreadId, event.thread.id),
+            inArray(chatConversations.state, ["active", "waiting"]),
           ),
         )
         .limit(1)
         .then((rows) => rows[0] ?? null);
-      if (typeof promptLookup?.payload.publicationId === "string") {
-        targetPublicationId = promptLookup.payload.publicationId;
+      if (
+        promptMatch &&
+        typeof promptMatch.payload.publicationId === "string"
+      ) {
+        conversation = promptMatch.conversation;
+        targetPublicationId = promptMatch.payload.publicationId;
       }
     }
-    if (!targetPublicationId) return false;
+    if (!conversation || !targetPublicationId) return false;
 
     const matched = await db
       .select()

@@ -69,7 +69,7 @@ type InboundAdmissionOptions = {
   DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS: number;
 };
 export function createInboundAdmission(db: Db, options: InboundAdmissionOptions) {
-  const { runtimeGeneration, credentialFingerprint, leasedChatProvider, renewDiscordGatewayOwnershipForMessageAdmission, ensureResource, DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS } = options;
+  const { runtimeGeneration, credentialFingerprint, renewDiscordGatewayOwnershipForMessageAdmission, ensureResource, DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS } = options;
   const { admitTeamsDestination } = createTeamsDestinationAdmission({ ensureResource });
   const { admitTelegramDestination } = createTelegramDestinationAdmission({ ensureResource });
   const { admitPhotonDestination } = createPhotonDestinationAdmission({ ensureResource });

@@ -4,6 +4,7 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
   authUsers,
   chatActions,
+  chatConversations,
   chatEndpointLeases,
   chatEndpoints,
   chatExternalPrincipals,
@@ -109,6 +110,11 @@ describeEmbeddedPostgres("chat channels: telegram parity and Q01-Q11 interaction
       isDM: true,
       name: "Telegram Parity DM",
     });
+    let nextThreadPostMessageId = 200;
+    dm.post.mockImplementation(async () => ({
+      id: `${externalUserId}:${nextThreadPostMessageId++}`,
+      threadId: dm.thread.id,
+    }));
 
     await deliverMessage({
       callbacks,
@@ -864,8 +870,23 @@ describeEmbeddedPostgres("chat channels: telegram parity and Q01-Q11 interaction
     );
     expect(otherAction).toBeTruthy();
     await ctx.sendAction(otherAction!.providerActionId, q05Pub!.providerMessageId!);
+    const [q05PromptAction] = await db
+      .select()
+      .from(chatActions)
+      .where(
+        and(
+          eq(chatActions.endpointId, ctx.endpoint.id),
+          eq(chatActions.kind, "telegram_reply_prompt"),
+        ),
+      );
+    expect(q05PromptAction).toBeTruthy();
+    const q05PromptMessageId = q05PromptAction!.providerActionId.replace(
+      /^telegram_reply_prompt:/,
+      "",
+    );
+    expect(q05PromptMessageId).not.toBe(q05Pub!.providerMessageId);
     ctx.wakeup.mockClear();
-    await ctx.replyToCard(q05Pub!.providerMessageId!, "DuckDB", 40);
+    await ctx.replyToCard(q05PromptMessageId, "DuckDB", 40);
     await ctx.service.processPendingPublications();
     const [q05Resolved] = await db
       .select()
@@ -1136,5 +1157,174 @@ describeEmbeddedPostgres("chat channels: telegram parity and Q01-Q11 interaction
     expect(q11ResolutionPub?.payload.card?.body).toContain(
       "Declined: GitHub. No access was granted.",
     );
+  });
+
+  it("resolves Telegram card and Other-prompt replies when multiple active generations share a migrated thread", async () => {
+    const ctx = await seedLinkedTelegramConversation();
+
+    // Simulate a supergroup migration that leaves an older generation
+    // (ctx.conversation, inserted first) marked active alongside a newer
+    // generation on the same externalThreadId.
+    const [newerIssue] = await db
+      .insert(issues)
+      .values({
+        companyId: ctx.fixture.companyId,
+        title: "Migrated supergroup generation 2",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: ctx.fixture.assignedAgentId,
+      })
+      .returning();
+    expect(newerIssue).toBeTruthy();
+    const [newerConversation] = await db
+      .insert(chatConversations)
+      .values({
+        companyId: ctx.fixture.companyId,
+        endpointId: ctx.endpoint.id,
+        resourceId: ctx.conversation.resourceId,
+        issueId: newerIssue!.id,
+        externalConversationId: ctx.conversation.externalConversationId,
+        externalThreadId: ctx.conversation.externalThreadId,
+        sessionGeneration: ctx.conversation.sessionGeneration + 1,
+        isDirectMessage: ctx.conversation.isDirectMessage,
+        externalLabel: ctx.conversation.externalLabel,
+        state: "active",
+      })
+      .returning();
+    expect(newerConversation).toBeTruthy();
+
+    // 1) Reply directly to a Q01 question card bound to the newer generation.
+    const q01 = await issueThreadInteractionService(db).create(
+      { id: newerIssue!.id, companyId: ctx.fixture.companyId },
+      {
+        kind: "ask_user_questions",
+        continuationPolicy: "wake_assignee",
+        title: "Post-migration note",
+        payload: {
+          version: 1,
+          questionSet: {
+            schema: "paperclip.question_set.v1",
+            questions: [
+              {
+                id: "note",
+                prompt: "What should we include in the release summary?",
+                required: true,
+                answerMode: "text",
+              },
+            ],
+          },
+        },
+      },
+      { agentId: ctx.fixture.assignedAgentId },
+    );
+    await ctx.service.processPendingPublications();
+    const [q01Pub] = await db
+      .select()
+      .from(chatPublications)
+      .where(
+        and(
+          eq(chatPublications.endpointId, ctx.endpoint.id),
+          eq(chatPublications.idempotencyKey, `interaction:${q01.id}:${ctx.endpoint.id}`),
+        ),
+      );
+    expect(q01Pub?.state).toBe("published");
+    expect(q01Pub?.conversationId).toBe(newerConversation!.id);
+
+    ctx.wakeup.mockClear();
+    await ctx.replyToCard(q01Pub!.providerMessageId!, "Include Telegram parity", 51);
+    await ctx.service.processPendingPublications();
+
+    const [q01Resolved] = await db
+      .select()
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, q01.id));
+    expect(q01Resolved?.status).toBe("answered");
+    expect(q01Resolved?.result).toMatchObject({
+      answers: [{ questionId: "note", otherText: "Include Telegram parity" }],
+    });
+    expect(ctx.wakeup).toHaveBeenCalledTimes(1);
+
+    // 2) Reply to a Q05 "Other…" prompt bound to the newer generation.
+    const q05 = await issueThreadInteractionService(db).create(
+      { id: newerIssue!.id, companyId: ctx.fixture.companyId },
+      {
+        kind: "ask_user_questions",
+        continuationPolicy: "wake_assignee",
+        title: "Post-migration target",
+        payload: {
+          version: 1,
+          questionSet: {
+            schema: "paperclip.question_set.v1",
+            questions: [
+              {
+                id: "target",
+                prompt: "Which target should we deploy?",
+                required: true,
+                answerMode: "single_select",
+                options: [{ id: "staging", label: "Staging" }],
+                customAnswer: { enabled: true, label: "Other…" },
+              },
+            ],
+          },
+        },
+      },
+      { agentId: ctx.fixture.assignedAgentId },
+    );
+    await ctx.service.processPendingPublications();
+    const [q05Pub] = await db
+      .select()
+      .from(chatPublications)
+      .where(
+        and(
+          eq(chatPublications.endpointId, ctx.endpoint.id),
+          eq(chatPublications.idempotencyKey, `interaction:${q05.id}:${ctx.endpoint.id}`),
+        ),
+      );
+    expect(q05Pub?.state).toBe("published");
+    expect(q05Pub?.conversationId).toBe(newerConversation!.id);
+
+    const q05Controls = await db
+      .select()
+      .from(chatActions)
+      .where(
+        and(
+          eq(chatActions.endpointId, ctx.endpoint.id),
+          eq(chatActions.kind, "telegram_card_control"),
+        ),
+      );
+    const otherAction = q05Controls.find(
+      (a) => a.payload.interactionId === q05.id && a.payload.control === "custom_answer",
+    );
+    expect(otherAction).toBeTruthy();
+    await ctx.sendAction(otherAction!.providerActionId, q05Pub!.providerMessageId!);
+
+    const [promptAction] = await db
+      .select()
+      .from(chatActions)
+      .where(
+        and(
+          eq(chatActions.endpointId, ctx.endpoint.id),
+          eq(chatActions.kind, "telegram_reply_prompt"),
+        ),
+      );
+    expect(promptAction).toBeTruthy();
+    const promptMessageId = promptAction!.providerActionId.replace(
+      /^telegram_reply_prompt:/,
+      "",
+    );
+
+    ctx.wakeup.mockClear();
+    await ctx.replyToCard(promptMessageId, "Canary cluster", 52);
+    await ctx.service.processPendingPublications();
+
+    const [q05Resolved] = await db
+      .select()
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, q05.id));
+    expect(q05Resolved?.status).toBe("answered");
+    expect(q05Resolved?.result).toMatchObject({
+      answers: [{ questionId: "target", otherText: "Canary cluster" }],
+    });
+    expect(ctx.wakeup).toHaveBeenCalledTimes(1);
   });
 });
