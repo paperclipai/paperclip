@@ -6,6 +6,15 @@ import path from "node:path";
 import test from "node:test";
 import { parseArguments, PLUGIN_SDK_BUILD_MARKERS, pluginSdkBuildStep, preflight } from "../agent-preflight.mjs";
 
+// Stand-in for `pnpm install`: records its arguments, then writes the
+// .modules.yaml and virtual store lockfile pnpm leaves behind, honoring a
+// relocated virtual store the way pnpm does.
+const FAKE_PNPM_INSTALL = `echo "$*" > pnpm-args; "$NODE" -e '
+const fs = require("node:fs"); const path = require("node:path");
+const store = path.resolve(process.env.npm_config_virtual_store_dir || "node_modules/.pnpm");
+fs.mkdirSync(store, { recursive: true }); fs.writeFileSync(path.join(store, "lock.yaml"), "");
+fs.writeFileSync("node_modules/.modules.yaml", "layoutVersion: 5\\nvirtualStoreDir: " + path.relative("node_modules", store) + "\\n");'`;
+
 // A worktree with the real ensure-plugin-build-deps script and a stand-in
 // compiler that emits dist/index.js next to the tsconfig it is given.
 function worktree(t) {
@@ -85,8 +94,9 @@ test("dependency-only setup uses PATH or the pinned mise pnpm and never probes R
   mkdirSync(managed);
   const script = (dir, name, body) => writeFileSync(path.join(dir, name), `#!/bin/sh\nset -eu\n${body}\n`, { mode: 0o755 });
   for (const tool of ["rustc", "cargo"]) script(bin, tool, 'echo probed > "$PROBE"');
-  const pnpm = 'case "$*" in --version) echo 9.15.4;; "install --frozen-lockfile --prefer-offline") echo installed > node_modules/.modules.yaml;; *) exit 2;; esac';
-  const env = { ...process.env, PATH: bin, PROBE: path.join(root, "rust-probe"), MANAGED: managed };
+  const pnpm = `case "$*" in --version) echo 9.15.4;; "install --frozen-lockfile --prefer-offline --config.confirm-modules-purge=false")
+  ${FAKE_PNPM_INSTALL};; *) exit 2;; esac`;
+  const env = { ...process.env, PATH: bin, PROBE: path.join(root, "rust-probe"), MANAGED: managed, NODE: process.execPath };
   const run = () => preflight({ root, options: parseArguments(["--deps-only"]), env }).results;
   assert.throws(run, /Install pnpm@9.15.4 or make mise available/);
 
@@ -107,6 +117,42 @@ esac`);
   assert.equal(run()[0].action, "skipped");
   rmSync(path.join(root, "node_modules/.modules.yaml"));
   assert.equal(run()[0].action, "ran");
+  assert.equal(readFileSync(path.join(root, "pnpm-args"), "utf8").trim(),
+    "install --frozen-lockfile --prefer-offline --config.confirm-modules-purge=false");
   assert.equal(existsSync(env.PROBE), false);
   assert.equal(existsSync(path.join(root, "packages/paperclip-runner/runner/target")), false);
+});
+
+test("a missing or relocated pnpm virtual store reinstalls", { skip: process.platform === "win32" }, t => {
+  const { root } = worktree(t);
+  execFileSync("git", ["init", "--quiet"], { cwd: root });
+  writeFileSync(path.join(root, "package.json"), JSON.stringify({ packageManager: "pnpm@9.15.4" }));
+  const bin = path.join(root, "bin");
+  mkdirSync(bin);
+  writeFileSync(path.join(bin, "pnpm"), `#!/bin/sh
+set -eu
+case "$*" in --version) echo 9.15.4;; "install --frozen-lockfile --prefer-offline --config.confirm-modules-purge=false")
+  ${FAKE_PNPM_INSTALL};; *) exit 2;; esac
+`, { mode: 0o755 });
+  const base = { ...process.env, PATH: bin, NODE: process.execPath };
+  delete base.npm_config_virtual_store_dir;
+  delete base.pnpm_config_virtual_store_dir;
+  const run = env => preflight({ root, options: parseArguments(["--deps-only"]), env }).results[0].action;
+
+  const local = path.join(root, "local-disk/virtual-store");
+  const relocated = { ...base, npm_config_virtual_store_dir: local };
+  assert.equal(run(relocated), "ran");
+  assert.equal(existsSync(path.join(local, "lock.yaml")), true);
+  assert.equal(run(relocated), "skipped");
+
+  // A task that moves to another computer keeps node_modules but not a
+  // virtual store kept on that computer's local disk.
+  rmSync(path.join(root, "local-disk"), { recursive: true });
+  assert.equal(run(relocated), "ran");
+  assert.equal(run(relocated), "skipped");
+
+  // Moving the virtual store back into the worktree relinks it.
+  assert.equal(run(base), "ran");
+  assert.equal(existsSync(path.join(root, "node_modules/.pnpm/lock.yaml")), true);
+  assert.equal(run(base), "skipped");
 });

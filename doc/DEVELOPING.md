@@ -500,8 +500,9 @@ The full command does what `pnpm install --frozen-lockfile`, the plugin SDK's `e
 the Runner's `ensure:eval-build-deps`, `build:rust`, `build` and
 `build:runner-binaries` did, and skips work whose inputs are unchanged:
 
-- **install** is skipped when the lockfile, every `package.json`, `patches/`, Node
-  and pnpm match this worktree's last install.
+- **install** is skipped when the lockfile, every `package.json`, `patches/`, Node,
+  pnpm and the requested pnpm virtual store location match this worktree's last
+  install, and that install's virtual store still exists.
 - **plugin SDK build** runs `scripts/ensure-plugin-build-deps.mjs`, which builds
   `@paperclipai/plugin-sdk` and its `@paperclipai/shared` dependency and skips
   them when their content fingerprints match the last build. Like the Runner and
@@ -533,6 +534,22 @@ Do not share `CARGO_TARGET_DIR` between worktrees: cargo serializes builds on it
 lock, and the Runner crate's absolute-path dependency records would make one
 worktree's freshness check read another's files. The preflight disables the cache
 when `CARGO_TARGET_DIR` is set.
+
+When a worktree is on a slow network filesystem, point pnpm's virtual store at a
+local disk on the same filesystem as the pnpm store, using a directory unique to
+the worktree:
+
+```sh
+export npm_config_virtual_store_dir="$HOME/.cache/pnpm-virtual-stores/<worktree-id>"
+```
+
+The worktree's `node_modules` then holds only symlinks, and the package files
+are hardlinked from the store instead of copied through the network
+filesystem. The repository's `node_modules` has about 105,000 files, so this
+matters most on filesystems with a high per-file write cost. Set the variable
+for every shell that runs pnpm: a plain `pnpm install` without it stops at a
+prompt to purge `node_modules`. When the virtual store is lost, as when the
+task moves to another computer, the preflight reinstalls.
 
 ### Incremental local verification
 

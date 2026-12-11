@@ -108,26 +108,48 @@ function resolvePnpm(root, env) {
   return { version: pnpmVersion, run: args => exec("pnpm", args, root, env) };
 }
 
-export function installKey(root, pnpm) {
+// pnpm reads its virtual store location (node_modules/.pnpm by default) from
+// these variables. A deployment whose worktrees sit on a slow network
+// filesystem can point it at a local disk: the worktree then holds only
+// symlinks, and the store's files are hardlinked on the local disk.
+function requestedVirtualStoreDir(env) {
+  return env.npm_config_virtual_store_dir || env.pnpm_config_virtual_store_dir || null;
+}
+
+// The virtual store this worktree's last install linked, or null when its
+// lockfile is gone, as when a store on a computer's local disk did not
+// follow the task to another computer.
+function installedVirtualStore(root) {
+  const modulesDirectory = path.join(root, "node_modules");
+  let modules;
+  try { modules = readFileSync(path.join(modulesDirectory, ".modules.yaml"), "utf8"); } catch { return null; }
+  const match = /^virtualStoreDir: *["']?(.+?)["']? *$/m.exec(modules);
+  const directory = path.resolve(modulesDirectory, match ? match[1] : ".pnpm");
+  return existsSync(path.join(directory, "lock.yaml")) ? directory : null;
+}
+
+export function installKey(root, pnpm, env = process.env) {
   // Untracked, non-ignored manifests count too: a new workspace package needs an install.
   const tracked = spawnSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc",
     ":(glob)**/package.json", "patches"], { cwd: root, encoding: "utf8" });
   if (tracked.status !== 0) return null;
   const files = tracked.stdout.split("\0").filter(Boolean);
   return hashFiles(root, files).update(JSON.stringify({ node: process.version, platform: process.platform,
-    arch: process.arch, pnpm })).digest("hex");
+    arch: process.arch, pnpm, virtualStoreDir: requestedVirtualStoreDir(env) })).digest("hex");
 }
 
-function installStep(root, options, pnpm) {
+function installStep(root, options, pnpm, env) {
   const stampFile = path.join(stateDirectory(root), "install.json");
-  const key = installKey(root, pnpm.version);
+  const key = installKey(root, pnpm.version, env);
   const modules = path.join(root, "node_modules", ".modules.yaml");
   const stamp = readJson(stampFile);
   if (!options.forceInstall && key && existsSync(modules) && stamp?.key === key
-    && stamp.modulesMtimeMs === statSync(modules).mtimeMs) {
+    && stamp.modulesMtimeMs === statSync(modules).mtimeMs && installedVirtualStore(root)) {
     return { step: "install", action: "skipped", reason: "lockfile, manifests and toolchain unchanged" };
   }
-  const seconds = pnpm.run(["install", "--frozen-lockfile", "--prefer-offline"]);
+  // A changed virtual store location makes pnpm purge and relink node_modules.
+  // It asks first, and without a terminal it exits 0 having installed nothing.
+  const seconds = pnpm.run(["install", "--frozen-lockfile", "--prefer-offline", "--config.confirm-modules-purge=false"]);
   if (key) writeJson(stampFile, { key, modulesMtimeMs: statSync(modules).mtimeMs });
   return { step: "install", action: "ran", seconds };
 }
@@ -356,7 +378,7 @@ export function preflight({ root, options, env = process.env }) {
     }
   };
   const pnpm = resolvePnpm(root, env);
-  record(installStep(root, options, pnpm));
+  record(installStep(root, options, pnpm, env));
   record(pluginSdkBuildStep(root));
 
   let cache = null;
