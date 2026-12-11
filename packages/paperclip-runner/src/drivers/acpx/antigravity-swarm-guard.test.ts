@@ -144,7 +144,23 @@ describe("Antigravity CLI swarm guard (replaces the registry admission receipt)"
       .toMatchObject({ kind: "quota_exhausted", httpStatus: 402 });
     expect(classifyAntigravityRefusalText("\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n"))
       .toMatchObject({ kind: "rate_limit", httpStatus: 429 });
+    expect(classifyAntigravityRefusalText("\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 19m41s.\n"))
+      .toMatchObject({ kind: "quota_exhausted", retryAfterSeconds: 19 * 60 + 41 });
+    expect(classifyAntigravityRefusalText("\n⚠ Individual quota reached. Resets in 1h2m3s.\n"))
+      .toMatchObject({ kind: "quota_exhausted", retryAfterSeconds: 3723 });
+    expect(classifyAntigravityRefusalText("\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits.\n"))
+      .toMatchObject({ kind: "quota_exhausted" });
+    expect(classifyAntigravityRefusalText("\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits.\n")?.retryAfterSeconds)
+      .toBeUndefined();
+    // Late-turn refusal appended after >4,000 chars of normal assistant output.
+    const longPrefix = "Progress update: verified tests.\n".repeat(200);
+    expect(classifyAntigravityRefusalText(`${longPrefix}\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 25m30s.\n`))
+      .toMatchObject({ kind: "quota_exhausted", retryAfterSeconds: 25 * 60 + 30 });
+    // Negative safety cases: normal prose quoting a refusal must not fail a succeeded turn.
     expect(classifyAntigravityRefusalText("Both files are written.")).toBeNull();
+    expect(classifyAntigravityRefusalText("Root cause: agy emitted:\n⚠ Individual quota reached. Resets in 19m41s.\n\nI fixed the parser and all tests pass.\n"))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("I fixed the bug where Error 429 was unhandled in the client.")).toBeNull();
   });
 
   it("carries its plain message to the user as a typed provider failure, without a code", () => {
