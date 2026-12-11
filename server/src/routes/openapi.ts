@@ -10983,7 +10983,7 @@ registry.registerPath({
 const linkPreviewResultSchema = z.object({
   preview: z.object({
     target: z.object({ provider: z.string(), kind: z.string(), canonicalUrl: z.string(), label: z.string() }),
-    title: z.string(), state: z.enum(["unknown", "open", "draft", "merged", "closed", "conflicts"]),
+    title: z.string(), state: z.enum(["unknown", "open", "draft", "queued", "merged", "closed", "conflicts"]),
     author: z.string().nullable(), updatedAt: z.string().nullable(),
   }).nullable(),
   maxAgeMs: z.number(),

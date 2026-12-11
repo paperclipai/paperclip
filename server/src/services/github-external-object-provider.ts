@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import type { ExternalObjectCanonicalUrl } from "@paperclipai/shared";
 import { DEFAULT_GITHUB_TOKEN_SECRET_NAMES, resolveGitHubApiCredential, type GitHubApiCredential } from "./git-credentials.js";
-import { ghFetch, gitHubApiBase } from "./github-fetch.js";
+import { ghFetch, gitHubApiBase, gitHubGraphqlUrl } from "./github-fetch.js";
 import type {
   ExternalObjectDetection,
   ExternalObjectDetector,
@@ -279,11 +279,68 @@ async function probeRepoVisibility(
   }
 }
 
-function pullRequestSnapshot(identity: GitHubObjectIdentity, body: Record<string, unknown>, etag: string | null): ExternalObjectResolverSnapshot {
+const PULL_REQUEST_MERGE_QUEUE_QUERY = `
+query ($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      mergeQueueEntry {
+        state
+      }
+    }
+  }
+}
+`.trim();
+
+type PullRequestMergeQueueStatus = {
+  inMergeQueue: boolean;
+  state: string | null;
+};
+
+async function fetchPullRequestMergeQueueStatus(
+  identity: GitHubObjectIdentity,
+  opts: { fetch: FetchLike; headers: Record<string, string>; signal?: AbortSignal },
+): Promise<PullRequestMergeQueueStatus> {
+  try {
+    const response = await opts.fetch(gitHubGraphqlUrl(identity.host), {
+      method: "POST",
+      headers: {
+        ...opts.headers,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        query: PULL_REQUEST_MERGE_QUEUE_QUERY,
+        variables: {
+          owner: identity.owner,
+          repo: identity.repo,
+          number: identity.number,
+        },
+      }),
+      signal: opts.signal,
+    });
+    if (!response.ok) return { inMergeQueue: false, state: null };
+    const payload = await safeJson(response);
+    const data = asRecord(payload?.data);
+    const repository = asRecord(data?.repository);
+    const pullRequest = asRecord(repository?.pullRequest);
+    const entry = asRecord(pullRequest?.mergeQueueEntry);
+    if (!entry) return { inMergeQueue: false, state: null };
+    return { inMergeQueue: true, state: asString(entry.state) };
+  } catch {
+    return { inMergeQueue: false, state: null };
+  }
+}
+
+function pullRequestSnapshot(
+  identity: GitHubObjectIdentity,
+  body: Record<string, unknown>,
+  etag: string | null,
+  mergeQueue: PullRequestMergeQueueStatus = { inMergeQueue: false, state: null },
+): ExternalObjectResolverSnapshot {
   const title = asString(body.title);
   const state = asString(body.state) ?? "unknown";
   const draft = asBoolean(body.draft) ?? false;
   const merged = (asBoolean(body.merged) ?? false) || Boolean(asString(body.merged_at));
+  const inMergeQueue = state === "open" && !draft && !merged && mergeQueue.inMergeQueue;
   const authorLogin = asNestedString(body, "user", "login");
   const headRef = asNestedString(body, "head", "ref");
   const headSha = asNestedString(body, "head", "sha");
@@ -316,6 +373,11 @@ function pullRequestSnapshot(identity: GitHubObjectIdentity, body: Record<string
     statusLabel = "Draft";
     statusCategory = "waiting";
     statusTone = "warning";
+  } else if (inMergeQueue) {
+    statusKey = "queued";
+    statusLabel = "Queued";
+    statusCategory = "waiting";
+    statusTone = "warning";
   }
 
   return {
@@ -330,6 +392,8 @@ function pullRequestSnapshot(identity: GitHubObjectIdentity, body: Record<string
       ? "x-circle"
       : draft
       ? "clock"
+      : inMergeQueue
+      ? "git-merge-queue"
       : "git-pull-request",
     statusCategory,
     statusTone,
@@ -347,6 +411,7 @@ function pullRequestSnapshot(identity: GitHubObjectIdentity, body: Record<string
       draft,
       title,
       mergeable: asBoolean(body.mergeable),
+      ...(inMergeQueue ? { inMergeQueue: true, ...(mergeQueue.state ? { mergeQueueState: mergeQueue.state } : {}) } : {}),
       ...(authorLogin ? { authorLogin } : {}),
       ...(headRef ? { headRef } : {}),
       ...(headSha ? { headSha } : {}),
@@ -635,11 +700,22 @@ export function createGitHubExternalObjectProvider(
           };
         }
 
+        if (objectType === "pull_request") {
+          const state = asString(body.state);
+          const draft = asBoolean(body.draft) ?? false;
+          const merged = (asBoolean(body.merged) ?? false) || Boolean(asString(body.merged_at));
+          const mergeQueue = authenticated && state === "open" && !draft && !merged
+            ? await fetchPullRequestMergeQueueStatus(identity, { fetch: fetchImpl, headers, signal })
+            : { inMergeQueue: false, state: null };
+          return {
+            ok: true,
+            snapshot: pullRequestSnapshot(identity, body, etag, mergeQueue),
+          };
+        }
+
         return {
           ok: true,
-          snapshot: objectType === "pull_request"
-            ? pullRequestSnapshot(identity, body, etag)
-            : issueSnapshot(identity, body, etag),
+          snapshot: issueSnapshot(identity, body, etag),
         };
       },
     };

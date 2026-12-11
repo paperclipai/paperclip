@@ -40,6 +40,7 @@ export function createGitHubLinkPreviewProvider(db: Db, options?: GitHubExternal
         : data.state === "closed" ? "closed"
         : data.state !== "open" ? "unknown"
         : data.draft === true ? "draft"
+        : data.inMergeQueue === true ? "queued"
         : data.mergeable === false ? "conflicts" : "open";
       return {
         preview: {

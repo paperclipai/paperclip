@@ -2851,6 +2851,7 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
 /* Optional link enrichment uses the same semantic status vocabulary in each theme. */
 :root {
   --link-preview-open: var(--status-task-icon-done);
+  --link-preview-queued: var(--status-task-icon-todo);
   --link-preview-merged: var(--status-task-icon-in_review);
   --link-preview-conflicts: var(--color-orange-600);
   --link-preview-width: 22rem;
@@ -2859,11 +2860,13 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
 }
 .dark { --link-preview-conflicts: var(--color-orange-400); }
 .link-preview-status[data-state="open"] { color: var(--link-preview-open); }
+.link-preview-status[data-state="queued"] { color: var(--link-preview-queued); }
 .link-preview-status[data-state="merged"] { color: var(--link-preview-merged); }
 .link-preview-status[data-state="conflicts"] { color: var(--link-preview-conflicts); }
 .link-preview-status:is([data-state="unknown"], [data-state="draft"], [data-state="closed"]) { color: var(--muted-foreground); }
 .paperclip-markdown a.link-preview-status:is([data-state="unknown"], [data-state="draft"], [data-state="closed"]) { color: var(--muted-foreground); }
 .paperclip-markdown a.link-preview-status[data-state="open"] { color: var(--link-preview-open); }
+.paperclip-markdown a.link-preview-status[data-state="queued"] { color: var(--link-preview-queued); }
 .paperclip-markdown a.link-preview-status[data-state="merged"] { color: var(--link-preview-merged); }
 .paperclip-markdown a.link-preview-status[data-state="conflicts"] { color: var(--link-preview-conflicts); }
 .link-preview-card {
