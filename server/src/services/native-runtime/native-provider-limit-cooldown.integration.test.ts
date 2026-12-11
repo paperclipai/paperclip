@@ -90,6 +90,13 @@ describe("native provider limit cooldown", () => {
     expect(await agentProviderLimitCooldown(db, { companyId, agentId, credential: HOST, now: new Date() })).toBeNull();
   });
 
+  it("ignores a Claude quota after switching to OpenCode", async () => {
+    const agentId = await limitedAgent(new Date(Date.now() + HOUR_MS));
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { adapterDispatch: { adapterType: "claude_local" } } }).where(eq(heartbeatRuns.agentId, agentId));
+    await db.update(agents).set({ adapterType: "opencode_local" }).where(eq(agents.id, agentId));
+    expect(await agentProviderLimitCooldown(db, { companyId, agentId, credential: HOST, now: new Date() })).toBeNull();
+  });
+
   it("keeps the default cooldown for a rate limit without a reset", async () => {
     const agentId = await limitedAgent(new Date(Date.now() + HOUR_MS));
     await db.update(heartbeatRuns).set({ resultJson: { providerFailure: {
