@@ -1,5 +1,6 @@
 import { PrimaryAgentIndicator } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AgentBulkRoster } from "@/components/agents/AgentBulkRoster";
+import { AgentProviderLimitBadge } from "@/components/agents/AgentProviderLimit";
 import { AgentRosterFilters, useAgentRosterFilters } from "@/components/agents/AgentRosterFilters";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { useState, useEffect, useMemo, lazy, Suspense } from "react";
@@ -413,6 +414,7 @@ export function Agents() {
           liveCount={liveRunByAgent.get(agent.id)!.liveCount}
         />
       )}
+      <AgentProviderLimitBadge agent={agent} />
       <AgentStatusBadge status={agent.status} />
     </div>
   );
@@ -623,6 +625,7 @@ function OrgTreeNode({
                 />
               </div>
             )}
+            <AgentProviderLimitBadge agent={agent} />
             <span className="w-20 flex justify-end">
               <AgentStatusBadge status={node.status} />
             </span>

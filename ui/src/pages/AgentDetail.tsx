@@ -50,6 +50,7 @@ import { MarkdownEditor } from "../components/MarkdownEditor";
 import { assetsApi } from "../api/assets";
 import { StatusBadge } from "../components/StatusBadge";
 import { AgentPausePill, AgentLifecycleStatus, useAgentLifecycleStatus } from "../components/AgentLifecycleStatus";
+import { AgentProviderLimitStatus } from "@/components/agents/AgentProviderLimit";
 import { MarkdownBody } from "../components/MarkdownBody";
 import { CopyText } from "../components/CopyText";
 import { IssueRow } from "../components/IssueRow";
@@ -919,6 +920,7 @@ export function AgentDetail() {
             onRetry={() => agentAction.mutate("retryLifecycle")}
             retryPending={agentAction.isPending}
           />
+          <AgentProviderLimitStatus agent={agent} />
         </div>
         {previewPause ? (
           <Button
