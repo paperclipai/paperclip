@@ -465,8 +465,9 @@ sessions keep their skills trees. The retry can then rematerialize the same
 assigned snapshot instead of failing the fresh-destination guard.
 
 The retry waits for its own `run.prepare` and `session.open` command IDs rather
-than the first commands of those types. Its prepare command explicitly marks
-the proven rejection for reconciliation. Runner retires that startup fence only
+than the first commands of those types. Its prepare command sets
+`reconcileRejectedSessionOpen` to mark the proven rejection for reconciliation.
+Runner retires that startup fence only
 for a pre-open `thread_open` rejection with no provider identity or work and a
 retired provider process. Opened or resumed sessions, no-reply timeouts and all
 other startup outcomes keep the existing fence.
