@@ -376,8 +376,10 @@ describe("provider rate-limit reset evidence", () => {
     observedAt: "2026-01-10T03:00:00.000Z",
     ...overrides,
   });
-  const notice = (snapshot: Record<string, unknown>, turnId: string | null = "turn", sourceSeq = 2): PrpEvent => ({
-    ...event,
+  const notice = (snapshot: Record<string, unknown>, turnId: string | null = "turn", sourceSeq = 2): PrpEvent => {
+    const { turnId: _fixtureTurn, ...unbound } = event;
+    return {
+    ...unbound,
     sourceEventId: `notice-${sourceSeq}`,
     sourceSeq,
     ...(turnId ? { turnId } : {}),
@@ -393,7 +395,8 @@ describe("provider rate-limit reset evidence", () => {
       summary: "Codex rate limit reached",
       details: [{ name: "rateLimits", value: JSON.stringify(snapshot) }],
     },
-  });
+  };
+  };
 
   it("fills a missing retryAt from the same turn's structured reset, not the clock text", () => {
     const observed = observation();
@@ -424,14 +427,16 @@ describe("provider rate-limit reset evidence", () => {
   });
 
   it("uses an unbound account notice and the latest exhausted window's reset", () => {
-    const observed = observation();
-    observed.observe(notice(rateLimitSnapshot({
+    const unbound = notice(rateLimitSnapshot({
       windows: [
         { id: "codex.primary", label: "5-hour window", shortLabel: "5h", windowMinutes: 300, usedPercent: 100, resetsAt: "2026-01-10T04:30:00.000Z", status: null },
         { id: "codex.secondary", label: "Weekly", shortLabel: "7d", windowMinutes: 10080, usedPercent: 100, resetsAt: "2026-01-12T00:00:00.000Z", status: null },
       ],
       limitReached: { windowId: "codex.secondary", reason: "rate_limit_reached", resetsAt: "2026-01-12T00:00:00.000Z" },
-    }), null));
+    }), null);
+    expect(unbound).not.toHaveProperty("turnId");
+    const observed = observation();
+    observed.observe(unbound);
     observed.observe(failedTurn);
     expect(observed.providerFailureForTerminal("turn", terminal)).toMatchObject({ retryAt: "2026-01-12T00:00:00.000Z" });
   });
