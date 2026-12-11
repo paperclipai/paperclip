@@ -40,12 +40,14 @@ export const slackNativeProgressPolicy = {
     and(eq(base.state, "cancelled"), eq(base.redactedError, CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT)),
   acceptsBase: (base, hasPublicNote) => ["pending", "retry", "streaming", "published"].includes(base.state) ||
     (hasPublicNote && base.state === "cancelled" && base.redactedError === CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT),
-  nextDelivery: ({ base, previous, now }) => {
+  nextDelivery: ({ base, previous, now, hasPublicNote }) => {
     if (previous.some(row => ["pending", "retry", "streaming", "delivery_unknown"].includes(row.state)) ||
       !["published", "cancelled"].includes(base.state)) return { ready: false };
+    const hasPreviousPublic = previous.some(row => row.idempotencyKey?.includes(":native:public:"));
+    if (hasPublicNote && !hasPreviousPublic) return { ready: true };
     const lastProgressAt = Math.max(base.createdAt.getTime(), ...previous.map(row =>
       Math.max(row.createdAt.getTime(), row.publishedAt?.getTime() ?? 0)));
-    const dueAt = previous.length ? lastProgressAt + 30_000 : base.createdAt.getTime() + 10_000;
+    const dueAt = previous.length ? lastProgressAt + 15_000 : base.createdAt.getTime() + 5_000;
     return now < dueAt ? { ready: false, dueAt } : { ready: true };
   },
 } satisfies NativeProgressPolicy & { additionalBaseEligibility: (base: { state: SQLWrapper; redactedError: SQLWrapper }) => SQLWrapper | undefined };

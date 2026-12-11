@@ -73,10 +73,22 @@ export function slackSessionStatusForPublication(
   return "active";
 }
 
+export function slackAssistantThreadStatusText(
+  payload: Pick<SafeChatPublicationPayload, "text" | "progressState">,
+  sessionStatus: SlackSessionStatus,
+): string {
+  if (sessionStatus !== "processing") return "";
+  const firstParagraph = (payload.text ?? "").split("\n\n")[0] ?? "";
+  const normalized = firstParagraph.replace(/\s+/g, " ").trim();
+  if (!normalized) return "Working…";
+  return normalized.length <= 120 ? normalized : `${normalized.slice(0, 119).trimEnd()}…`;
+}
+
 const SAFE_SLACK_SESSION_ERRORS = new Set([
   "feature_disabled",
   "unknown_method",
   "method_not_supported_for_channel_type",
+  "not_allowed_token_type",
   "missing_scope",
   "not_authed",
   "invalid_auth",
@@ -174,6 +186,97 @@ export async function setSlackSessionStatus(input: {
     new Error(`Slack session status failed (${providerCode})`),
     {
       code: "chat_slack_session_status_failed",
+      status: response.status,
+      data: { error: providerCode },
+      ...(Number.isFinite(retryAfter) && retryAfter > 0 ? { retryAfter } : {}),
+    },
+  );
+}
+
+/**
+ * Best-effort companion to `agents.sessions.setStatus` that updates Slack's
+ * subtle thread status indicator (`assistant.threads.setStatus`, requires
+ * `assistant:write` which is already in the app manifest). Pass `status: ""`
+ * to clear the indicator when the run stops processing.
+ */
+export async function setSlackAssistantThreadStatus(input: {
+  botToken: string;
+  threadId: string;
+  status: string;
+  fetch?: typeof globalThis.fetch;
+}): Promise<"updated" | "unavailable"> {
+  const [, channelId, threadTs, extra] = input.threadId.split(":");
+  const status = input.status.replace(/\s+/g, " ").trim().slice(0, 120);
+  if (
+    !input.threadId.startsWith("slack:") ||
+    !channelId ||
+    !SLACK_CHANNEL_ID.test(channelId) ||
+    !threadTs ||
+    !SLACK_TIMESTAMP.test(threadTs) ||
+    extra !== undefined
+  ) {
+    throw Object.assign(
+      new Error("Invalid Slack assistant thread destination"),
+      {
+        code: "CHAT_PROVIDER_PRETRANSPORT_REJECTED",
+      },
+    );
+  }
+  let response: Response;
+  try {
+    response = await (input.fetch ?? globalThis.fetch)(
+      "https://slack.com/api/assistant.threads.setStatus",
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${input.botToken}`,
+          "content-type": "application/json; charset=utf-8",
+        },
+        body: JSON.stringify({
+          channel_id: channelId,
+          thread_ts: threadTs,
+          status,
+        }),
+        redirect: "error",
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+  } catch {
+    throw Object.assign(
+      new Error("Slack assistant thread status could not be confirmed"),
+      {
+        code: "chat_slack_assistant_status_transport_failed",
+      },
+    );
+  }
+  let body: Record<string, unknown> | null = null;
+  try {
+    body = record(await response.json());
+  } catch {
+    // Non-JSON responses are classified by status code below.
+  }
+  if (response.ok && body?.ok === true) return "updated";
+  const providerCode =
+    typeof body?.error === "string" && SAFE_SLACK_SESSION_ERRORS.has(body.error)
+      ? body.error
+      : "unrecognized_error";
+  if (
+    response.ok &&
+    [
+      "feature_disabled",
+      "unknown_method",
+      "method_not_supported_for_channel_type",
+      "not_allowed_token_type",
+      "missing_scope",
+    ].includes(providerCode)
+  ) {
+    return "unavailable";
+  }
+  const retryAfter = Number(response.headers.get("retry-after"));
+  throw Object.assign(
+    new Error(`Slack assistant thread status failed (${providerCode})`),
+    {
+      code: "chat_slack_assistant_status_failed",
       status: response.status,
       data: { error: providerCode },
       ...(Number.isFinite(retryAfter) && retryAfter > 0 ? { retryAfter } : {}),

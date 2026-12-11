@@ -1576,6 +1576,31 @@ pub fn normalize_codex_notification_in(
 /// ACP thought deltas are provider-authored display summaries. Preserve each
 /// bounded delta on a stable reasoning identity rather than dropping the text
 /// or collapsing the stream to an empty start marker.
+pub(crate) fn normalize_acpx_progress_message(
+    turn_id: &str,
+    segment: u64,
+    text: &str,
+) -> NormalizedProviderEvent {
+    let item_id = acpx_message_item_id(
+        "",
+        &format!("{turn_id}:progress:{segment}"),
+        "assistant-progress",
+    );
+    NormalizedProviderEvent {
+        event_type: "item.completed".to_owned(),
+        priority: EventPriority::P1,
+        payload: json!({
+            "provider": "acpx",
+            "itemId": item_id,
+            "kind": "agentMessage",
+            "status": "completed",
+            "channel": "progress",
+            "providerPhase": "commentary",
+            "text": bounded_text(text.trim(), MAX_TEXT_CHARS),
+        }),
+    }
+}
+
 pub fn normalize_acpx_runtime_event(
     kind: AcpxRuntimeEventKind,
     payload: &Value,

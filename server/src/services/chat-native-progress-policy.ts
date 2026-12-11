@@ -3,11 +3,11 @@ import type { Db } from "@paperclipai/db";
 import { slackNativeProgressPolicy } from "./chat-channels/slack/native-progress.js";
 
 export type NativeProgressBase = { createdAt: Date; state: string; redactedError: string | null };
-export type NativeProgressHistory = { createdAt: Date; publishedAt: Date | null; state: string };
+export type NativeProgressHistory = { createdAt: Date; publishedAt: Date | null; state: string; idempotencyKey?: string };
 export type NativeProgressPolicy = {
   latestPublicNote?: (db: Pick<Db, "select">, scope: { companyId: string; runId: string }, signal?: AbortSignal) => Promise<{ seq: number; text: string } | null>;
   acceptsBase: (base: NativeProgressBase, hasPublicNote: boolean) => boolean;
-  nextDelivery: (input: { base: NativeProgressBase; previous: NativeProgressHistory[]; eventCreatedAt: Date; now: number }) => { ready: boolean; dueAt?: number };
+  nextDelivery: (input: { base: NativeProgressBase; previous: NativeProgressHistory[]; eventCreatedAt: Date; now: number; hasPublicNote?: boolean }) => { ready: boolean; dueAt?: number };
 };
 
 const defaultPolicy: NativeProgressPolicy = {
