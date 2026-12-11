@@ -686,7 +686,7 @@ describe("HTTP logger redaction", () => {
   });
 
   it.each([400, 403, 409, 422, 500])("keeps issue text out of %i logs", async status => {
-    const canaries = ["issue-title-canary", "issue-description-canary", "comment-body-canary", "document-body-canary"];
+    const canaries = ["issue-title-canary", "issue-description-canary", "comment-body-canary", "document-body-canary", "quoted-text-canary"];
     const chunks: string[] = [];
     const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk.toString()); callback(); } });
     const app = express();
@@ -703,6 +703,9 @@ describe("HTTP logger redaction", () => {
       ["put", "/api/issues/issue-1/title"],
       ["post", "/api/issues/issue-1/comments"],
       ["put", "/api/issues/issue-1/documents/plan"],
+      ["patch", "/api/issues/issue-1/queued-comments/comment-1"],
+      ["post", "/api/issues/issue-1/documents/plan/annotations"],
+      ["post", "/api/issues/issue-1/documents/plan/annotations/thread-1/comments"],
       ["post", "/API/Issues/issue-1/Comments/"],
     ] as const;
     for (const [method, path] of requests) {
@@ -711,6 +714,7 @@ describe("HTTP logger redaction", () => {
         description: canaries[1],
         body: canaries[2],
         document: { body: canaries[3] },
+        selector: { quote: { exact: canaries[4] } },
       });
       expect(response.status).toBe(status);
     }

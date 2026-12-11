@@ -99,6 +99,9 @@ const ISSUE_CONTENT_HTTP_ROUTES: ReadonlyArray<readonly [string, RegExp]> = [
   ["PUT", /^\/api\/issues\/[^/]+\/title\/?$/i],
   ["POST", /^\/api\/issues\/[^/]+\/comments\/?$/i],
   ["PUT", /^\/api\/issues\/[^/]+\/documents\/[^/]+\/?$/i],
+  ["PATCH", /^\/api\/issues\/[^/]+\/queued-comments\/[^/]+\/?$/i],
+  ["POST", /^\/api\/issues\/[^/]+\/documents\/[^/]+\/annotations\/?$/i],
+  ["POST", /^\/api\/issues\/[^/]+\/documents\/[^/]+\/annotations\/[^/]+\/comments\/?$/i],
 ];
 
 export function isPrivateIssueContentHttpRequest(
