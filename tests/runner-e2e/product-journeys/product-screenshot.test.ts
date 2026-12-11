@@ -42,6 +42,14 @@ describe("product screenshot boundary", () => {
     await expect(captureProductScreenshot(f.page, origin, "shot.png")).rejects.toThrow("product_screen_unavailable");
     expect(f.screenshot).not.toHaveBeenCalled();
   });
+  it("reports capture failure separately from product readiness without leaking the browser error", async () => {
+    const f = fixture();
+    f.screenshot.mockRejectedValueOnce(new Error("browser error with private URL"));
+    await expect(captureProductScreenshot(f.page, origin, "shot.png")).rejects.toMatchObject({
+      message: "product_screenshot_capture_failed",
+      code: "product_screenshot_capture_failed",
+    });
+  });
   it.each([`${origin}/login`, "https://other.example.test/QA/issues/QA-1"])("excludes a redirect during readiness to %s", async redirect => {
     const f = fixture({ redirect });
     await expect(captureProductScreenshot(f.page, origin, "shot.png")).rejects.toThrow("product_screen_unavailable");

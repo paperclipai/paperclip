@@ -20,5 +20,11 @@ export async function captureProductScreenshot(page: Page, origin: string, file:
   try { await product.waitFor({ state: "visible", timeout: timeout(10_000) }); }
   catch { throw new JourneyError("failed", "product_screen_unavailable"); }
   if (!permitted() || !await product.isVisible() || deadlineAt <= Date.now()) throw new JourneyError("failed", "product_screen_unavailable");
-  await product.screenshot({ path: file, timeout: timeout(2000) });
+  // Playwright waits for web fonts during capture, after Layout is visible.
+  const captureTimeout = timeout(10_000);
+  try {
+    await product.screenshot({ path: file, timeout: captureTimeout });
+  } catch {
+    throw new JourneyError("failed", "product_screenshot_capture_failed");
+  }
 }

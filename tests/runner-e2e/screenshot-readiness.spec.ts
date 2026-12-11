@@ -1,11 +1,30 @@
 import { expect, test } from "@playwright/test";
 import { captureLoadedContinuation, waitForTaskIdentity, waitForTaskChatRendered } from "./continuation-screenshot.js";
+import { captureProductScreenshot } from "./product-journeys/product-screenshot.js";
 
 const shell = (busy: boolean, title = "Continuation example") => `
   <main data-testid="task-chat-thread"><div aria-busy="${busy}">
     <div data-testid="issue-detail-header"><h2>${title}</h2></div>
     ${busy ? '<div data-testid="task-chat-history-loading">Loading conversation</div>' : '<p>Saved note is ready</p>'}
   </div></main>`;
+
+test("captures the product checkpoint when a font needs more than two seconds", async ({ page }, info) => {
+  const origin = "https://fixture.invalid";
+  await page.route(`${origin}/late.woff2`, async route => {
+    await new Promise(resolve => setTimeout(resolve, 2500));
+    await route.abort();
+  });
+  await page.route(`${origin}/QA/issues/QA-1`, route => route.fulfill({
+    contentType: "text/html",
+    body: `<style>@font-face { font-family: Late; src: url('/late.woff2'); }
+      main { font-family: Late, sans-serif; }</style>
+      <main id="main-content">What reference should the welcome note include?</main>`,
+  }));
+  await page.goto(`${origin}/QA/issues/QA-1`, { waitUntil: "domcontentloaded" });
+  expect(await page.evaluate(() => document.fonts.status)).toBe("loading");
+  const file = info.outputPath("clarification-answered.png");
+  await captureProductScreenshot(page, origin, file);
+});
 
 test("capture waits through app loading and conversation loading", async ({ page }) => {
   await page.setContent(`<p>App loading</p><script>

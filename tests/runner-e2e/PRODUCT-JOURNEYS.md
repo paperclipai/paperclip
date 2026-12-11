@@ -417,6 +417,10 @@ The shared Plan story additionally retains draft and revised task screenshots pr
 retained only after tenant setup; authentication pages are excluded. Browser state, login codes, raw
 errors, credentials, request headers, and auth screenshots are excluded. All
 Cloud evidence is private; the public history publisher rejects these bundles.
+Once the authenticated product area is visible, screenshot capture has up to
+ten seconds within the campaign deadline to wait for fonts and render the image.
+A capture failure reports `product_screenshot_capture_failed`. A product area
+that never becomes visible reports `product_screen_unavailable`.
 The private provider uses conditional S3 identity/stack leases and intent/receipt
 ownership manifests. An expired lease permits cleanup recovery, not reuse.
 
