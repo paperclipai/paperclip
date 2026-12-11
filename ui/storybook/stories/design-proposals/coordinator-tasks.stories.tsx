@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { CoordinatorSidebar } from "@/components/CoordinatorSidebar";
+import { PluginLauncherProvider } from "@/plugins/launchers";
 import { CoordinatorTasks } from "@/pages/CoordinatorTasks";
 import { DesignPageShell } from "@/components/DesignPageShell";
 import { SidebarAccountMenu } from "@/components/SidebarAccountMenu";
@@ -12,7 +13,7 @@ import { storybookIssueLabels } from "../../fixtures/paperclipData";
 
 function CoordinatorTasksPreview() {
   return <DesignProposalAccess><div className="coordinator-workspace"><DesignPageShell title="Tasks"
-    sidebar={<><CoordinatorSidebar /><SidebarConnectApps /><div className="design-sidebar-account"><SidebarAccountMenu /></div></>}
+    sidebar={<><PluginLauncherProvider><CoordinatorSidebar /></PluginLauncherProvider><SidebarConnectApps /><div className="design-sidebar-account"><SidebarAccountMenu /></div></>}
     sidebarStorageKey="paperclip.storybook.coordinator-sidebar-width"><CoordinatorTasks /></DesignPageShell><NewIssueDialog /></div></DesignProposalAccess>;
 }
 
