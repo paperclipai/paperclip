@@ -60,12 +60,18 @@ describe("describeUnansweredToolInputs", () => {
     expect(described).not.toContain("c1");
   });
 
+  it("reports an unknown name that looks like a Paperclip operation as other", () => {
+    const described = describeUnansweredToolInputs([toolInput("e1", "paperclip_private_customer_name", "c1")], []);
+    expect(described).toBe("semantic.other.no_result");
+    expect(described).not.toContain("customer");
+  });
+
   it("bounds the list and reports unknown statuses as other", () => {
-    const events = ["paperclip_a", "paperclip_b", "paperclip_c", "paperclip_d", "paperclip_e"]
+    const events = ["paperclip_finish", "paperclip_block", "report_progress", "request_human_input", "set_task_monitor"]
       .map((operation, index) => toolInput(`e${index}`, operation, `c${index}`));
     expect(describeUnansweredToolInputs(events, [result("e0", "c0", "weird")])).toBe(
-      "semantic.paperclip_a.result_other,semantic.paperclip_b.no_result,semantic.paperclip_c.no_result,"
-      + "semantic.paperclip_d.no_result,+1",
+      "semantic.paperclip_block.no_result,semantic.paperclip_finish.result_other,semantic.report_progress.no_result,"
+      + "semantic.request_human_input.no_result,+1",
     );
   });
 

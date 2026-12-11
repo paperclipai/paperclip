@@ -11,9 +11,16 @@ const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 const TOOL_INPUT_EVENT_TYPES = new Set(["semantic_tool.input", "mcp_app.tool_input"]);
-// Paperclip's own semantic operations have fixed names. Connector and app tool
-// names are reported as "other".
-const PAPERCLIP_OPERATION = /^paperclip_[a-z][a-z_]{0,47}$/;
+// Only these fixed Paperclip lifecycle and core tool names are reported.
+// Every other name, including connector, app and unknown `paperclip_*` names,
+// is reported as "other".
+const REPORTABLE_OPERATIONS: ReadonlySet<string> = new Set([
+  "paperclip_finish", "paperclip_block",
+  "paperclip_call_assigned_tool", "paperclip_search_assigned_tools", "call_assigned_tool", "search_assigned_tools",
+  "request_human_input", "report_progress", "comment_on_task", "set_task_monitor", "set_dependencies",
+  "register_deliverable", "read_tool_result", "call_api", "search_api", "connections_search", "connection_request",
+  "get_task_context", "get_task_history",
+]);
 const RESULT_COMMAND_STATUSES = new Set(["pending", "completed", "failed", "rejected", "indeterminate"]);
 const MAX_DESCRIBED = 4;
 
@@ -57,7 +64,7 @@ export function describeUnansweredToolInputs(
   return describeList(events.map(event => {
     const kind = event.eventType === "mcp_app.tool_input" ? "mcp_app" : "semantic";
     const operationId = semanticToolOf(event).operationId;
-    const operation = typeof operationId === "string" && PAPERCLIP_OPERATION.test(operationId) ? operationId : "other";
+    const operation = typeof operationId === "string" && REPORTABLE_OPERATIONS.has(operationId) ? operationId : "other";
     return `${kind}.${operation}.${describeAnswer(event, commands)}`;
   }));
 }
