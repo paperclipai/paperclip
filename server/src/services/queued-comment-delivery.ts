@@ -1,5 +1,6 @@
-import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
-import { heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { activityLog, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 
 /** The wake reason an inbound chat message records (see chat inbound wakeups). */
@@ -37,15 +38,69 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
         and (delivered_run.native_issue_id = ${issueId} or delivered_run.context_snapshot->>'issueId' = ${issueId})
         and delivered_run.started_at > ${issueComments.createdAt}
         and delivered_run.started_at >= ${issueComments.updatedAt}
+        and ${swarmRunDeliversOnlyItsRequest(sql`delivered_run`)}
         and (coalesce(delivered_run.context_snapshot->'wakeCommentIds', '[]'::jsonb) ? ${issueComments.id}::text
           or (delivered_run.retry_of_run_id is not null and jsonb_path_exists(delivered_run.context_snapshot, '$.executionContinuation.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text))
+            /* A native turn bounds its history and keeps the complete envelope
+               on the run. Only a message its sent prompt delivered whole counts. */
+            and (jsonb_typeof(delivered_run.runner_profile_json->'nativeDeliveredContinuationMessages') is distinct from 'object'
+              or delivered_run.runner_profile_json->'nativeDeliveredContinuationMessages' ? ${issueComments.id}::text
+              /* A failed resume submits the bootstrap envelope instead of the compact delta. */
+              or (delivered_run.runner_profile_json->'nativeBootstrapDeliveredContinuationMessages' ? ${issueComments.id}::text
+                and exists (select 1 from ${heartbeatRunEvents} submitted
+                  where submitted.company_id = ${companyId} and submitted.run_id = delivered_run.id
+                    and submitted.event_type = 'turn.submitted'
+                    and position('"schema":"paperclip.native-continuation.v1"' in left(coalesce(submitted.payload #>> '{prpEvent,payload,text}', ''), 200)) = 0
+                    /* Recovery turns replace the task prompt with short instructions; only a
+                       turn that carries the continuation section delivered the bootstrap history. */
+                    and position('## Current request and continuation context' in coalesce(submitted.payload #>> '{prpEvent,payload,text}', '')) > 0)))
           or jsonb_path_exists(delivered_run.context_snapshot, '$.paperclipWake.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text)))))
     or ${firstTurnDeliveredSql(companyId, issueId, input.agentId)}
-    or ${historyReadDeliveredSql(companyId, issueId, input.agentId)})`,
+    or ${historyReadDeliveredSql(companyId, issueId, input.agentId)}
+    or ${replacedSwarmRequestSql(companyId)})`,
   ));
   return new Set(rows.map(row => row.id));
+}
+
+/**
+ * A trusted /swarm run (services/antigravity-swarm.ts) sends the provider only
+ * its recorded request comment. Other comments merged into its wake stay
+ * undelivered and wait for an ordinary run.
+ */
+function swarmRunDeliversOnlyItsRequest(run: SQL) {
+  return sql`(${run}.context_snapshot->>'antigravitySwarmCommentId' is null
+    or ${run}.context_snapshot->>'antigravitySwarmCommentId' = ${issueComments.id}::text)`;
+}
+
+/**
+ * SQL: the comment row `comment` (an `issue_comments` reference or alias) is a
+ * signed-in user's recorded /swarm request on its task: the user wrote it and
+ * the server recorded the request for that user (services/antigravity-swarm.ts).
+ */
+export function recordedSwarmRequestSql(companyId: string, comment: SQL) {
+  return sql`(${comment}.author_user_id is not null and ${comment}.author_agent_id is null
+    and exists (select 1 from ${activityLog} swarm_record
+      where swarm_record.company_id = ${companyId} and swarm_record.action = ${ANTIGRAVITY_SWARM_REQUESTED_ACTION}
+        and swarm_record.entity_id = ${comment}.issue_id::text and swarm_record.actor_type = 'user'
+        and swarm_record.actor_id = ${comment}.author_user_id
+        and swarm_record.details->>'commentId' = ${comment}.id::text))`;
+}
+
+/**
+ * A later user /swarm replaces an earlier one: once a newer recorded request
+ * exists on the task, the earlier request is handled. It never runs, neither
+ * as a swarm nor as ordinary work, and no backstop replays it.
+ */
+function replacedSwarmRequestSql(companyId: string) {
+  const newer = sql.raw("newer_swarm_request");
+  return sql`(${recordedSwarmRequestSql(companyId, sql`${issueComments}`)}
+    and exists (select 1 from ${issueComments} ${newer}
+      where ${newer}.company_id = ${companyId} and ${newer}.issue_id = ${issueComments.issueId}
+        and ${newer}.deleted_at is null
+        and (${newer}.created_at, ${newer}.id) > (${issueComments.createdAt}, ${issueComments.id})
+        and ${recordedSwarmRequestSql(companyId, newer)}))`;
 }
 
 export const TASK_HISTORY_READ_EVENT = "task_history.read";
@@ -57,6 +112,30 @@ export async function recordTaskHistoryRead(db: Db, input: {
   await appendHeartbeatRunEvent(db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId,
     eventType: TASK_HISTORY_READ_EVENT, stream: "system", level: "info",
     payload: { comments: Object.fromEntries(input.comments.map(comment => [comment.id, comment.updatedAt.toISOString()])) } });
+}
+
+const FULL_CONTEXT_PROGRESS_EVENT = "task_context.full_read_progress";
+
+/** Saves how far a run has read its full context in order, so a restart can continue it. */
+export async function recordFullContextProgress(db: Db, input: {
+  companyId: string; agentId: string; runId: string; contextDigest: string; nextOffset: number;
+}): Promise<void> {
+  await appendHeartbeatRunEvent(db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId,
+    eventType: FULL_CONTEXT_PROGRESS_EVENT, stream: "system", level: "info",
+    payload: { contextDigest: input.contextDigest, nextOffset: input.nextOffset } });
+}
+
+/** The next unread offset a run reached for this context digest, or null. */
+export async function readFullContextProgress(db: Pick<Db, "select">, input: {
+  companyId: string; runId: string; contextDigest: string;
+}): Promise<number | null> {
+  const [row] = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
+    .where(and(eq(heartbeatRunEvents.companyId, input.companyId), eq(heartbeatRunEvents.runId, input.runId),
+      eq(heartbeatRunEvents.eventType, FULL_CONTEXT_PROGRESS_EVENT),
+      sql`${heartbeatRunEvents.payload}->>'contextDigest' = ${input.contextDigest}`))
+    .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  const nextOffset = row?.payload?.nextOffset;
+  return typeof nextOffset === "number" && Number.isSafeInteger(nextOffset) ? nextOffset : null;
 }
 
 export async function taskHistoryReadsForRun(db: Pick<Db, "select">, input: { companyId: string; runId: string }): Promise<Array<{

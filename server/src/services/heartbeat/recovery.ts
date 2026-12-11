@@ -1760,8 +1760,16 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       if (scoped.length < ORPHANED_RUN_LEASE_PAGE_SIZE) orphanRunLeaseCursors.delete(cursorKey);
       else orphanRunLeaseCursors.set(cursorKey, scoped[scoped.length - 1]!.lease.id);
     }
+    const LOCAL_EXECUTION_LEASE_RETRY_MS = 5_000;
     for (const { lease } of scoped) {
-      if (lease.heartbeatRunId && !localRuns.has(lease.heartbeatRunId)
+      if (lease.heartbeatRunId && localRuns.has(lease.heartbeatRunId)) {
+        // The run is already terminal, but this process's executor is still
+        // unwinding. Schedule a short re-check so any lease that survives
+        // teardown is settled once the executor leaves `localRuns`.
+        opts.onDeferredDeadline?.(Date.now() + LOCAL_EXECUTION_LEASE_RETRY_MS);
+        continue;
+      }
+      if (lease.heartbeatRunId
         && await nativeWorkspaceExportPendingForLease(db, lease)
         && await preserveOrphanedNativeWorkspace(db, lease, { onDeferredDeadline: opts.onDeferredDeadline })) recovered += 1;
     }

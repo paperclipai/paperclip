@@ -58,7 +58,7 @@ describe("board-only denial", () => {
     ["patch", "/api/instance/settings/experimental", "[Open Experimental settings](/<prefix>/company/settings/instance/experimental)"],
   ] as const)("tells an agent %s %s is final and names the board page", async (method, path, link) => {
     const res = await request(createApp(agentActor))[method](path).expect(403);
-    expect(res.body.error).toBe("Board access required");
+    expect(res.body.error).toBe("User access required");
     expect(res.body.code).toBe(BOARD_ACCESS_REQUIRED_CODE);
     expect(res.body.remediation).toContain("this denial is final");
     expect(res.body.remediation).toContain("do not search for one");
@@ -72,7 +72,7 @@ describe("board-only denial", () => {
     // searching the catalog for an agent route to them.
     for (const path of ["/api/plugins", `/api/plugins/${AGENT_ID}/config`]) {
       const res = await request(createApp(agentActor)).get(path).expect(403);
-      expect(res.body.remediation).toContain("Plugin management is board-only throughout");
+      expect(res.body.remediation).toContain("Plugin management is user-only throughout");
       expect(res.body.remediation).toContain("configuring (including choosing a secret for a plugin setting)");
     }
     const other = await request(createApp(agentActor)).post(`/api/companies/${COMPANY_ID}/secrets`).expect(403);
@@ -132,7 +132,7 @@ describe("board-only denial", () => {
 
   it("tells an agent denied an environment route that testing and changing computers are board-only too", async () => {
     const res = await request(createApp(agentActor, assertBoardOrgAccess)).get(`/api/companies/${COMPANY_ID}/environments/capabilities`).expect(403);
-    expect(res.body.remediation).toContain("Execution environments are board-only throughout");
+    expect(res.body.remediation).toContain("Execution environments are user-only throughout");
     expect(res.body.remediation).toContain("testing (probing) them");
     const other = await request(createApp(agentActor)).get(`/api/companies/${COMPANY_ID}/project-environments`).expect(403);
     expect(other.body.remediation).not.toContain("Execution environments");
@@ -173,12 +173,12 @@ describe("board-only denial", () => {
 
   it("keeps the plain denial for actors that are not agents", async () => {
     const res = await request(createApp({ type: "none", source: "none" })).post(`/api/companies/${COMPANY_ID}/archive`).expect(403);
-    expect(res.body).toEqual({ error: "Board access required" });
+    expect(res.body).toEqual({ error: "User access required" });
     await request(createApp(boardActor)).post(`/api/companies/${COMPANY_ID}/archive`).expect(200);
   });
 
   it("chat guidance treats a board-only operation as final", () => {
-    expect(AGENT_CHAT_DIRECTIVE).toContain("its API catalog authorization actor is board, or a call returns 403 \"Board access required\"");
+    expect(AGENT_CHAT_DIRECTIVE).toContain("its API catalog authorization actor is board, or a call returns 403 \"User access required\"");
     expect(AGENT_CHAT_DIRECTIVE).toContain("that boundary is final");
     expect(AGENT_CHAT_DIRECTIVE).toContain("so stop searching for one");
     expect(AGENT_CHAT_DIRECTIVE).toContain("tell the person which control in the Paperclip web app to use, link its page when you know the route");
@@ -197,7 +197,7 @@ describe("board-only denial", () => {
   it("says in the API catalog who sets up a Claude Managed Agent profile", () => {
     const post = buildOpenApiDocument().paths["/api/companies/{companyId}/managed-agent-profiles"].post;
     expect(post["x-paperclip-authorization"]).toEqual({ actor: "board" });
-    expect(post.description).toContain("Board only: agent credentials get 403");
+    expect(post.description).toContain("Users only: agent credentials get 403");
     expect(post.description).toContain("explicitly acknowledges stateful retention");
   });
 });
