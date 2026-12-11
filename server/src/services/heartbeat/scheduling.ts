@@ -875,7 +875,9 @@ export function createHeartbeatScheduling(
           const blockerCause = executionDeferredCause &&
             ([...EXECUTION_RECONCILIATION_CAUSES, "execution_owner_active"] as readonly string[]).includes(executionDeferredCause)
             ? executionDeferredCause : undefined;
-          const reason = executionDeferredCause ? "execution_reconciliation_required" : "monitor_dispatch_deferred";
+          const reason = blockerCause === "execution_owner_active"
+            ? "previous_run_settling"
+            : executionDeferredCause ? "execution_reconciliation_required" : "monitor_dispatch_deferred";
           await releaseIssueMonitorWithDiagnostic(claimed, input, {
             action: "issue.monitor_deferred",
             reason,

@@ -1435,7 +1435,7 @@ describe("issue execution policy routes", () => {
     expect(refused.body.error).toBe("The check could not start because the task changed. Refresh the task to see its current state.");
   });
 
-  it.each(["execution_reconciliation_required", "monitor_dispatch_deferred", "monitor_replaced"])("does not claim success for a skipped monitor check: %s", async (reason) => {
+  it.each(["previous_run_settling", "execution_reconciliation_required", "monitor_dispatch_deferred", "monitor_replaced"])("does not claim success for a skipped monitor check: %s", async (reason) => {
     mockIssueService.getById.mockResolvedValue({
       id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", companyId: "company-1", status: "blocked",
       assigneeAgentId: "33333333-3333-4333-8333-333333333333", assigneeUserId: null,
@@ -1445,6 +1445,8 @@ describe("issue execution policy routes", () => {
       .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/monitor/check-now").send({});
     expect(res.status).toBe(409);
     expect(res.body).toMatchObject({ details: { code: "issue_monitor_check_deferred", reason } });
+    if (reason === "previous_run_settling") expect(res.body.error).toContain("releasing its workspace");
+    if (reason === "execution_reconciliation_required") expect(res.body.error).toContain("recovery details");
     if (reason === "monitor_replaced") expect(res.body.error).toContain("monitor changed");
     expect(res.body.ok).toBeUndefined();
   });

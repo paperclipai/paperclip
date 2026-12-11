@@ -1,4 +1,4 @@
-import { hasPendingRunCleanup } from "../execution-blocker.js";
+import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
@@ -2061,6 +2061,21 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           outcome: "already_promoted" as const,
           message: "Scheduled retry was already promoted",
           scheduledRetry: summarizeIssueScheduledRetryRun(alreadyPromoted),
+        };
+      }
+      const blocker = await getExecutionBlocker(db, issue.companyId, issue.id);
+      if (blocker?.cause === "execution_owner_active") {
+        return {
+          outcome: "waiting" as const,
+          message: blocker.nextAction,
+          scheduledRetry: null,
+        };
+      }
+      if (blocker) {
+        return {
+          outcome: "gate_suppressed" as const,
+          message: blocker.nextAction,
+          scheduledRetry: null,
         };
       }
       return {

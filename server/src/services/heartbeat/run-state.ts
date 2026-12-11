@@ -1,3 +1,4 @@
+import { undispatchedCancellationPredicate, undispatchedExecutionRecovery } from "../pre-dispatch-execution-evidence.js";
 import { notifyExternalConversationSettlement } from "../external-conversation-settlement-notifications.js";
 import { preservedAccountRuntimeState } from "../agent-provider-rate-limits.js";
 import { readRuntimeAccountingTotals } from "../runtime-accounting-totals.js";
@@ -220,6 +221,9 @@ function boundedRunDiagnosticText(field: "title" | "details", maxBytes: number) 
       || E'\\n[truncated for run retrieval; full text in run error/transcript]' end`;
 }
 
+const undispatchedRunResult = sql<Record<string, unknown> | null>`case when ${undispatchedCancellationPredicate()}
+  then ${JSON.stringify({ executionRecovery: undispatchedExecutionRecovery })}::jsonb end`;
+
 const heartbeatRunSafeResultJsonColumn = sql<Record<string, unknown> | null>`
   case
     when ${heartbeatRuns.resultJson} is null then null
@@ -227,6 +231,7 @@ const heartbeatRunSafeResultJsonColumn = sql<Record<string, unknown> | null>`
       then ${heartbeatRuns.resultJson}
     else jsonb_strip_nulls(
       jsonb_build_object(
+        'executionRecovery', ${undispatchedRunResult}->'executionRecovery',
         'summary', left(${heartbeatRuns.resultJson} ->> 'summary', ${HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS}),
         'result', left(${heartbeatRuns.resultJson} ->> 'result', ${HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS}),
         'message', left(${heartbeatRuns.resultJson} ->> 'message', ${HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS}),
@@ -339,7 +344,8 @@ const heartbeatRunExecutionEvidenceColumn = sql<Record<string, unknown> | null>`
     'workspaceRestoreRecovery', ${heartbeatRuns.resultJson} -> 'workspaceRestoreRecovery',
     'executionRecovery', jsonb_build_object(
       'kind', ${heartbeatRuns.resultJson} #> '{executionRecovery,kind}',
-      'providerWorkStarted', ${heartbeatRuns.resultJson} #> '{executionRecovery,providerWorkStarted}'),
+      'providerWorkStarted', ${heartbeatRuns.resultJson} #> '{executionRecovery,providerWorkStarted}',
+      'dispatchOutcome', ${undispatchedRunResult} #> '{executionRecovery,dispatchOutcome}'),
     'executionCancellation', ${heartbeatRuns.resultJson} -> 'executionCancellation',
     'nativeCancellation', ${heartbeatRuns.resultJson} -> 'nativeCancellation',
     'cancelledByActorType', ${heartbeatRuns.resultJson} -> 'cancelledByActorType',

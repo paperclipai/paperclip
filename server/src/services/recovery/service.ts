@@ -159,6 +159,8 @@ import { issueRecoveryActionService, SOURCE_TERMINAL_RESOLUTION } from "../issue
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import { isProviderQuotaActionRequired, parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../native-runtime/native-workspace-finalization-recovery-state.js";
+import { hasPendingRunCleanup } from "../execution-blocker.js";
+import { undispatchedCancellationPredicate } from "../pre-dispatch-execution-evidence.js";
 import {
   legacyExecutionNeedsReconciliationWithEvidence,
   legacyReconciliationRunFields,
@@ -7387,8 +7389,12 @@ export function recoveryService(
           .from(issues).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
         if (!locked || locked.checkoutRunId !== issue.checkoutRunId || locked.executionRunId !== issue.executionRunId) return null;
         for (const runId of new Set([locked.checkoutRunId, locked.executionRunId])) {
-          if (runId && await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
+          if (!runId) continue;
+          if (await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
             { companyId: issue.companyId, runId, issueId: issue.id })) return null;
+          const [undispatched] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+            .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, runId), undispatchedCancellationPredicate()));
+          if (undispatched && await hasPendingRunCleanup(tx as unknown as Db, issue.companyId, runId)) return null;
         }
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
         await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });

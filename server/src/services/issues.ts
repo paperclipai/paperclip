@@ -1,3 +1,5 @@
+import { hasPendingRunCleanup } from "./execution-blocker.js";
+import { isUndispatchedCancellation } from "./pre-dispatch-execution-evidence.js";
 import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
@@ -7878,6 +7880,9 @@ export function issueService(db: Db) {
       ]);
       const stale =
         !existingRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(existingRun.status);
+      if (existingRun && isUndispatchedCancellation(existingRun) && await hasPendingRunCleanup(tx as unknown as Db, lockedIssue.companyId, existingRun.id)) {
+        return { adopted: null, latest: lockedIssue };
+      }
       if (isExplicitContinuationRetryClaim(lockedIssue, existingRun) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
         { companyId: lockedIssue.companyId, runId: input.expectedCheckoutRunId, issueId: input.issueId })) {
         return { adopted: null, latest: lockedIssue };
@@ -7886,6 +7891,9 @@ export function issueService(db: Db) {
         const executionRun = await tx.select().from(heartbeatRuns)
           .where(eq(heartbeatRuns.id, lockedIssue.executionRunId)).for("update")
           .then(rows => rows[0] ?? null);
+        if (executionRun && isUndispatchedCancellation(executionRun) && await hasPendingRunCleanup(tx as unknown as Db, lockedIssue.companyId, executionRun.id)) {
+          return { adopted: null, latest: lockedIssue };
+        }
         if (isExplicitContinuationRetryClaim(lockedIssue, executionRun) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
           { companyId: lockedIssue.companyId, runId: lockedIssue.executionRunId, issueId: input.issueId })) {
           return { adopted: null, latest: lockedIssue };
@@ -8023,6 +8031,7 @@ export function issueService(db: Db) {
         .where(eq(heartbeatRuns.id, issue.executionRunId))
         .then((rows) => rows[0] ?? null);
       if (run && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return false;
+      if (run && isUndispatchedCancellation(run) && await hasPendingRunCleanup(tx as unknown as Db, issue.companyId, run.id)) return false;
       if (isExplicitContinuationRetryClaim(issue, run) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
         { companyId: issue.companyId, runId: issue.executionRunId, issueId })) return false;
 
@@ -8079,6 +8088,7 @@ export function issueService(db: Db) {
         .where(eq(heartbeatRuns.id, issue.checkoutRunId))
         .then((rows) => rows[0] ?? null);
       if (run && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return false;
+      if (run && isUndispatchedCancellation(run) && await hasPendingRunCleanup(tx as unknown as Db, issue.companyId, run.id)) return false;
       if (isExplicitContinuationRetryClaim(issue, run) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
         { companyId: issue.companyId, runId: issue.checkoutRunId, issueId })) return false;
 
@@ -8099,6 +8109,7 @@ export function issueService(db: Db) {
           !TERMINAL_HEARTBEAT_RUN_STATUSES.has(executionRun.status)
         )
           return false;
+        if (executionRun && isUndispatchedCancellation(executionRun) && await hasPendingRunCleanup(tx as unknown as Db, issue.companyId, executionRun.id)) return false;
         if (isExplicitContinuationRetryClaim(issue, executionRun) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
           { companyId: issue.companyId, runId: issue.executionRunId, issueId })) return false;
       }
@@ -13139,6 +13150,11 @@ export function issueService(db: Db) {
           const adopted = await db.transaction(async tx => {
             await tx.execute(sql`select ${issues.id} from ${issues} where ${issues.id} = ${id}
               and ${issues.companyId} = ${issueCompany.companyId} for update`);
+            const [lockedRun] = await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson })
+              .from(heartbeatRuns)
+              .where(and(eq(heartbeatRuns.companyId, issueCompany.companyId), eq(heartbeatRuns.id, staleExecutionRunId)))
+              .for("update");
+            if (lockedRun && isUndispatchedCancellation(lockedRun) && await hasPendingRunCleanup(tx as unknown as Db, issueCompany.companyId, staleExecutionRunId)) return null;
             if (await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
               { companyId: issueCompany.companyId, runId: staleExecutionRunId, issueId: id })) return null;
             await notifyStatusCardIssueChange(tx, issueCompany.companyId);
@@ -13384,8 +13400,16 @@ export function issueService(db: Db) {
             existing.checkoutRunId,
             tx,
           );
-          if (!stale || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
-            { companyId: existing.companyId, runId: existing.checkoutRunId, issueId: id })) {
+          const [lockedCheckoutRun] = stale
+            ? await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson })
+              .from(heartbeatRuns)
+              .where(and(eq(heartbeatRuns.companyId, existing.companyId), eq(heartbeatRuns.id, existing.checkoutRunId)))
+              .for("update")
+            : [];
+          if (!stale
+            || (lockedCheckoutRun && isUndispatchedCancellation(lockedCheckoutRun) && await hasPendingRunCleanup(tx as unknown as Db, existing.companyId, existing.checkoutRunId))
+            || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
+              { companyId: existing.companyId, runId: existing.checkoutRunId, issueId: id })) {
             throw conflict("Only checkout run can release issue", {
               issueId: existing.id,
               assigneeAgentId: existing.assigneeAgentId,

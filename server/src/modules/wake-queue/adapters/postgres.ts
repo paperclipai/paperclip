@@ -18,6 +18,7 @@ import { withRunRedactionHistory } from "../../../services/run-secret-redaction.
 import { CHAT_COMPLETION_WAKE_REASON, isCompletedOnboardingHandoffWake, settleReportedChatCompletions } from "../../../services/chat-completion-delivery.js";
 import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-outcome-report.js";
 import { currentConversationCommentCondition, isConversation, isConversationReset } from "../../../services/agent-conversations.js";
+import { isUndispatchedCancellation } from "../../../services/pre-dispatch-execution-evidence.js";
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
@@ -1403,7 +1404,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
                 const [recovery] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
                   .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId))).limit(1);
                 if (!recovery) return {
-                  blocker: await getExecutionOwnershipBlocker(tx as unknown as Db, companyId, issueId),
+                  blocker: await getExecutionOwnershipBlocker(tx as unknown as Db, companyId, issueId, issue),
                   verifiedReset,
                 };
               }
@@ -1495,7 +1496,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         if (!isolatedReplacement && await nativeManualAdmissionHoldsExecution(tx, { companyId: input.companyId, runId: run.id })) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
-        if (input.resumeStrandedQueue && !isolatedReplacement && await hasPendingRunCleanup(tx, input.companyId, run.id)) {
+        if ((input.resumeStrandedQueue || isUndispatchedCancellation(run)) && !isolatedReplacement && await hasPendingRunCleanup(tx, input.companyId, run.id)) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 

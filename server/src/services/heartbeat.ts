@@ -336,6 +336,11 @@ import {
 import {
   claimedAdapterType,
 } from "./conversation-continuation.js";
+import {
+  isUndispatchedCancellation,
+  legacyAdapterNotEnteredPredicate,
+  undispatchedExecutionRecovery,
+} from "./pre-dispatch-execution-evidence.js";
 
 import {
   settleInterruptedNativeBootstrap,
@@ -2280,6 +2285,38 @@ export function heartbeatService(
         ? await db.select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId })
           .from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, dispatchIssueId))).then(rows => rows[0] ?? null)
         : null;
+      const cancelBeforeAdapter = async (input: {
+        error: string;
+        errorCode: string;
+        wakeStatus?: "skipped" | "cancelled";
+        resultJson?: Record<string, unknown>;
+      }) => {
+        const proof = run.runtimeMode === "legacy" && !legacyAdapterEntered && !nativeDispatchStarted
+          && !dispatchGateEntered && !nativeOwnershipHeld && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery;
+        const cancelled = await setRunStatusFromLive(
+          run.id,
+          "cancelled",
+          ["running"],
+          {
+            finishedAt: new Date(),
+            error: input.error,
+            errorCode: input.errorCode,
+            resultJson: {
+              ...input.resultJson,
+              ...(proof ? { executionRecovery: undispatchedExecutionRecovery } : {}),
+            },
+          },
+          undefined,
+          proof ? legacyAdapterNotEnteredPredicate() : undefined,
+        );
+        if (cancelled.updated) {
+          await setWakeupStatus(run.wakeupRequestId, input.wakeStatus ?? "skipped", {
+            finishedAt: new Date(),
+            error: input.error,
+          });
+          await finalizeAgentStatus(run.agentId, "cancelled");
+        }
+      };
       if (await deferRunForProviderLimit(run, agent, {
         resumingAdmittedRun: !!runOptions.nativeLeaseOwner,
         conversation: isConversation(conversationIdentity),
@@ -3184,15 +3221,10 @@ export function heartbeatService(
           return { dispatched: false };
         const repairBlock = await recovery.legacyRepairDispatchBlock(run.id);
         if (repairBlock) {
-          const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
-            finishedAt: new Date(), errorCode: "legacy_disposition_repair_suppressed",
+          await cancelBeforeAdapter({
+            errorCode: "legacy_disposition_repair_suppressed",
             error: `Disposition repair suppressed: ${repairBlock}`,
           });
-          if (cancelled.updated) {
-            await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: new Date(), error: repairBlock });
-            await releaseIssueExecutionAndPromote(cancelled.run!, { suppressImmediateRecovery: true });
-            await finalizeAgentStatus(run.agentId, "cancelled");
-          }
           return { dispatched: false };
         }
         const enforceContinuationOwnership = Boolean(issueId && (isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
@@ -3536,9 +3568,9 @@ export function heartbeatService(
           );
           const abortReason =
             "Cancelled: agent not invokable at execution-start";
-          await setRunStatus(run.id, "cancelled", {
-            finishedAt: new Date(),
+          await cancelBeforeAdapter({
             error: abortReason,
+            wakeStatus: "cancelled",
             errorCode: "agent_not_invokable",
             ...(agent
               ? {
@@ -3550,11 +3582,6 @@ export function heartbeatService(
                 }
               : {}),
           });
-          await setWakeupStatus(run.wakeupRequestId, "cancelled", {
-            finishedAt: new Date(),
-            error: abortReason,
-          });
-          await releaseIssueExecutionAndPromote(run);
           return;
         }
 
@@ -4205,7 +4232,7 @@ export function heartbeatService(
       await instructionWorkingCopy?.nativeInstructionReservation?.release().catch(error => logger.warn({ runId: run.id, err: error }, "Managed warm session preparation cleanup failed"));
       if (managedAiRuntime) await managedAiRuntime.cleanup().catch(() => logger.warn({ runId: run.id }, "AI connection refresh or cleanup failed"));
       if (cloudTrialRuntimeCleanup) await cloudTrialRuntimeCleanup().catch(() => logger.warn({ runId: run.id }, "Cloud trial inference proxy cleanup failed"));
-      let latestRun = await getRun(run.id).catch(() => null);
+      let latestRun = await getRun(run.id, { includeExecutionEvidence: true }).catch(() => null);
       if (preparationHandedOff() && (!latestRun || latestRun.status === "running")) nativeSessionResumeScheduled = true;
       try {
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
@@ -4450,7 +4477,7 @@ export function heartbeatService(
           eq(heartbeatRuns.controllerBootId, legacyControllerBootId),
           inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"])));
 
-        latestRun = await getRun(run.id).catch(() => null);
+        latestRun = await getRun(run.id, { includeExecutionEvidence: true }).catch(() => null);
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status) && !isNativeRunnerOwnershipHeld(latestRun)) {
           await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: "task.run.measured",
             payload: { phase: "task.run.measured", durationMs: Date.now() - (latestRun.startedAt ?? latestRun.createdAt).getTime(),
@@ -4511,7 +4538,13 @@ export function heartbeatService(
           logger.error({ err, runId: run.id }, "failed to settle explicit continuation after cleanup");
         });
       }
-      if (latestRun?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(latestRun.status)) {
+      if (latestRun && isUndispatchedCancellation(latestRun)) {
+        if (caseHandoffCleanupSettled) {
+          await releaseIssueExecutionAndPromote(latestRun, { suppressImmediateRecovery: true }).catch(err => {
+            logger.error({ err, runId: run.id }, "failed to release undispatched execution after cleanup");
+          });
+        }
+      } else if (latestRun?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(latestRun.status)) {
         const [pending] = await db.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
           eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
           eq(agentWakeupRequests.status, "deferred_issue_execution"),

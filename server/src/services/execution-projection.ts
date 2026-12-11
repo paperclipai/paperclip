@@ -20,6 +20,7 @@ import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
 import { readTaskDrain } from "./task-admission.js";
 import { getStartupRecoveryState, startupQueuedRunPassOutstanding } from "../startup-recovery-state.js";
+import { isUndispatchedCancellation } from "./pre-dispatch-execution-evidence.js";
 import { pendingRunCleanupRunIds } from "./execution-blocker.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
@@ -345,6 +346,11 @@ export async function executionProjectionsForRuns(
     ].filter((id): id is string => !!id && id !== run.id))]);
   }
   const distinctPredecessors = [...new Set([...candidatesByRun.values()].flat())];
+  const cancellationIds = runs.filter(isUndispatchedCancellation).map((run) => run.id);
+  const cleanupCheckIds = [...new Set([
+    ...(distinctPredecessors.length <= MAX_PREDECESSOR_CLEANUP_CHECKS ? distinctPredecessors : []),
+    ...cancellationIds,
+  ])];
 
   // Wave 2: overlap full-agent queue line computation with batched predecessor cleanup.
   const [agentQueueByRun, pendingPredecessorIds] = await Promise.all([
@@ -356,8 +362,8 @@ export async function executionProjectionsForRuns(
         })))
       : Promise.resolve(new Map<string, NonNullable<ExecutionProjection["agentQueue"]>>()),
     // A label is not worth an unbounded fan-out on large list reads.
-    distinctPredecessors.length > 0 && distinctPredecessors.length <= MAX_PREDECESSOR_CLEANUP_CHECKS
-      ? timePhase("predecessor_cleanup", () => read(() => pendingRunCleanupRunIds(db, companyId, distinctPredecessors)))
+    cleanupCheckIds.length > 0
+      ? timePhase("predecessor_cleanup", () => read(() => pendingRunCleanupRunIds(db, companyId, cleanupCheckIds)))
       : Promise.resolve(new Set<string>()),
   ]);
 
@@ -365,6 +371,7 @@ export async function executionProjectionsForRuns(
   for (const [runId, candidates] of candidatesByRun) {
     if (candidates.some((id) => pendingPredecessorIds.has(id))) settlingPredecessorKeys.add(runId);
   }
+  const pendingCancellationIds = new Set(cancellationIds.filter((id) => pendingPredecessorIds.has(id)));
 
   const coordinatorByRun = new Map(coordinators.map((row) => [row.runId, row]));
   const responseWaitIssueById = new Map(responseWaitIssues.map((row) => [row.id, row]));
@@ -392,7 +399,7 @@ export async function executionProjectionsForRuns(
         action,
         now,
         waitingByRun.get(run.id),
-        settlingPredecessorKeys.has(run.id),
+        settlingPredecessorKeys.has(run.id) || pendingCancellationIds.has(run.id),
         setupByAgent.get(run.agentId),
         currentResponseWait(run),
         agentQueueByRun.get(run.id),
@@ -604,6 +611,13 @@ export function projectExecution(
     }
     projection.permittedActions.push("inspect_recovery");
     return set("recovery_needed", "Recovery needed");
+  }
+  if (isUndispatchedCancellation(run)) {
+    projection.nextAction = waitingForPredecessor ? "Waiting for the workspace to be released." : null;
+    return set(
+      waitingForPredecessor ? "finishing" : "failed",
+      waitingForPredecessor ? "Releasing workspace" : "Cancelled before dispatch",
+    );
   }
   if (run.status === "succeeded") {
     if (pending.length)
