@@ -4,6 +4,10 @@ export function projectPinKey(project: { companyId: string; id: string }) {
   return `project:${project.companyId}:${project.id}`;
 }
 
+export function pluginPagePinKey(pluginKey: string, slotId: string) {
+  return `plugin-page:${pluginKey}:${slotId}`;
+}
+
 const UPDATED = "paperclip:pinned-navigation-updated";
 const EMPTY = "[]";
 const DEFAULT_PINS = JSON.stringify(["/apps"]);
