@@ -2951,13 +2951,19 @@ function OnboardingWizardInner({
     const companyIdAtStart = createdCompanyIdRef.current;
     try {
       const company = await companiesApi.create({ name: companyName.trim() });
-      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
       // Nothing was in hand when this started, so "unchanged" means still
       // nothing. A route that supplied a company while the request was open has
       // taken over the wizard, and adopting the company just created would
       // fight it — and would leave the customer on a company they never
       // navigated to.
       if (!canCommitCreatedCompany(companyIdAtStart, company.id)) return;
+
+      // Refresh the account-scoped company list before selecting the new
+      // company. Otherwise CompanyContext can see the selected id is missing
+      // from its stale list and immediately bootstrap back to the old company.
+      await queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+      if (!canCommitCreatedCompany(companyIdAtStart, company.id)) return;
+
       setCreatedCompanyId(company.id);
       // Keep the mirror current rather than waiting for the next render:
       // anything downstream that asks `stillTheSameCompany` in this tick would
