@@ -229,5 +229,16 @@ describe("Slack agent sessions", () => {
         fetch: unavailableFetch,
       }),
     ).resolves.toBe("unavailable");
+
+    const rejectedFetch = vi.fn<typeof globalThis.fetch>();
+    await expect(
+      setSlackAssistantThreadStatus({
+        botToken: "synthetic-canary",
+        threadId: "slack:C123456:1788790000.1:extra",
+        status: "Working…",
+        fetch: rejectedFetch,
+      }),
+    ).rejects.toThrow("Invalid Slack assistant thread destination");
+    expect(rejectedFetch).not.toHaveBeenCalled();
   });
 });

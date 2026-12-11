@@ -75,9 +75,28 @@ describe("safe native chat progress", () => {
     [{ schema: "paperclip.tool.execution.v1", transport: "builtin", operation: "execute" }, "running_commands", "Maya is running commands…"],
     [{ schema: "paperclip.tool.execution.v1", transport: "mcp", operation: "unknown", namespace: "github" }, "checking_github", "Maya is checking GitHub…"],
     [{ schema: "paperclip.tool.execution.v1", transport: "mcp", operation: "execute", namespace: "paperclip" }, "updating_paperclip", "Maya is updating Paperclip…"],
-    [{ prpEvent: { schema: "paperclip.prp.event.v1", payload: { schema: "paperclip.tool.execution.v1", transport: "mcp", operation: "read", namespace: "slack" } } }, "checking_slack", "Maya is checking Slack…"],
+    [{ prpEvent: { schema: "paperclip.prp.event.v1", eventType: "tool.execution.started", runId: "run-1", payload: { schema: "paperclip.tool.execution.v1", transport: "mcp", operation: "read", namespace: "slack" } } }, "checking_slack", "Maya is checking Slack…"],
   ])("maps closed tool.execution.v1 operation and allowlisted MCP namespace to safe phases", (payload, phase, text) => {
-    expect(safeNativeChatProgressForEvent("tool.execution.started", "Maya", payload)).toEqual({ phase, text });
+    expect(safeNativeChatProgressForEvent("tool.execution.started", "Maya", payload, "run-1")).toEqual({ phase, text });
+  });
+
+  it("ignores mismatched prpEvent envelopes and falls back to generic tool phase", () => {
+    const wrapped = {
+      prpEvent: {
+        schema: "paperclip.prp.event.v1",
+        eventType: "tool.execution.completed",
+        runId: "run-1",
+        payload: { schema: "paperclip.tool.execution.v1", transport: "builtin", operation: "edit" },
+      },
+    };
+    expect(safeNativeChatProgressForEvent("tool.execution.started", "Maya", wrapped, "run-1")).toEqual({
+      phase: "using_tools",
+      text: "Maya is using tools…",
+    });
+    expect(safeNativeChatProgressForEvent("tool.execution.completed", "Maya", wrapped, "other-run")).toEqual({
+      phase: "using_tools",
+      text: "Maya is using tools…",
+    });
   });
 
   it("never projects arbitrary tool names, paths, outputs, or unknown MCP namespaces", () => {

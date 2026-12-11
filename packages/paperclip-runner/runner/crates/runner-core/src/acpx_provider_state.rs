@@ -11,7 +11,8 @@ use crate::acpx_sidecar_transport::AcpxSidecarEvent;
 use crate::local_runner::LocalRunnerError;
 use crate::provider_bridge::ToolResult;
 use crate::provider_events::{
-    normalize_acpx_progress_message, normalize_acpx_runtime_event, NormalizedProviderEvent,
+    acpx_assistant_item_id, normalize_acpx_progress_message, normalize_acpx_runtime_event,
+    NormalizedProviderEvent,
 };
 use crate::stable_identity::project_acpx_runtime_request_id;
 
@@ -116,7 +117,9 @@ pub struct AcpxProviderState {
     plan_revision: u64,
     assistant_text: String,
     progress_text: String,
+    progress_item_id: Option<String>,
     progress_segment_count: u64,
+    last_flushed_message_id: Option<String>,
     assistant_message_id: Option<String>,
     native_assistant_message: Option<String>,
     native_assistant_message_ids: BTreeSet<String>,
@@ -142,7 +145,9 @@ impl AcpxProviderState {
             plan_revision: 0,
             assistant_text: String::new(),
             progress_text: String::new(),
+            progress_item_id: None,
             progress_segment_count: 0,
+            last_flushed_message_id: None,
             assistant_message_id: None,
             native_assistant_message: None,
             native_assistant_message_ids: BTreeSet::new(),
@@ -235,7 +240,9 @@ impl AcpxProviderState {
         self.plan_revision = 0;
         self.assistant_text.clear();
         self.progress_text.clear();
+        self.progress_item_id = None;
         self.progress_segment_count = 0;
+        self.last_flushed_message_id = None;
         self.assistant_message_id = None;
         self.native_assistant_message = None;
         self.native_assistant_message_ids.clear();
@@ -569,6 +576,7 @@ impl AcpxProviderState {
             None
         };
         let mut flushed_progress = Vec::new();
+        let mut assistant_delta_item_id: Option<String> = None;
         if kind == AcpxRuntimeEventKind::TextDelta
             && payload.get("piMessageHistory").and_then(Value::as_bool) != Some(true)
             && payload
@@ -678,7 +686,24 @@ impl AcpxProviderState {
                 ));
             }
             self.assistant_text.push_str(raw_text);
-            self.append_progress_text(raw_text);
+            if let Some(turn_id) = event.turn_id.as_deref() {
+                let message_id_str = provider_message_id.as_deref().unwrap_or_default();
+                let reuse_message_id = !message_id_str.is_empty()
+                    && self.last_flushed_message_id.as_deref() == Some(message_id_str);
+                let item_id = acpx_assistant_item_id(
+                    message_id_str,
+                    turn_id,
+                    self.progress_segment_count,
+                    reuse_message_id,
+                );
+                if !raw_text.is_empty() {
+                    self.append_progress_text(raw_text);
+                    self.progress_item_id = Some(item_id.clone());
+                }
+                assistant_delta_item_id = Some(item_id);
+            } else {
+                self.append_progress_text(raw_text);
+            }
             if provider_message_id.is_some() {
                 self.assistant_message_id = provider_message_id;
             }
@@ -734,7 +759,7 @@ impl AcpxProviderState {
             .as_deref()
             .expect("a decoded runtime event has a turn binding");
         let fallback_item_id = format!("acpx-event-{}", event.sequence);
-        let events = normalize_acpx_runtime_event(
+        let mut events = normalize_acpx_runtime_event(
             kind,
             &payload,
             tool_operation,
@@ -742,6 +767,15 @@ impl AcpxProviderState {
             turn_id,
             self.provider_requests,
         );
+        if let Some(item_id) = assistant_delta_item_id {
+            for normalized in &mut events {
+                if normalized.event_type == "item.delta" {
+                    if let Some(obj) = normalized.payload.as_object_mut() {
+                        obj.insert("itemId".to_owned(), Value::String(item_id.clone()));
+                    }
+                }
+            }
+        }
         if let Some(revision) = next_plan_revision {
             self.plan_revision = revision;
         }
@@ -767,12 +801,22 @@ impl AcpxProviderState {
 
     fn flush_progress_text(&mut self, turn_id: &str) -> Option<AcpxProviderStateEvent> {
         let text = std::mem::take(&mut self.progress_text);
+        let item_id = self.progress_item_id.take();
         if text.trim().is_empty() {
             return None;
         }
+        let item_id = item_id.unwrap_or_else(|| {
+            acpx_assistant_item_id(
+                self.assistant_message_id.as_deref().unwrap_or_default(),
+                turn_id,
+                self.progress_segment_count,
+                false,
+            )
+        });
+        self.last_flushed_message_id = self.assistant_message_id.clone();
         self.progress_segment_count = self.progress_segment_count.saturating_add(1);
         Some(AcpxProviderStateEvent::Activity(
-            normalize_acpx_progress_message(turn_id, self.progress_segment_count, &text),
+            normalize_acpx_progress_message(&item_id, &text),
         ))
     }
 

@@ -144,18 +144,37 @@ function recordObject(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function safeToolExecutionPhase(
+function unwrapPrpEventPayload(
   payload: Record<string, unknown> | null | undefined,
-): SafeNativeChatProgressPhase | null {
+  expected: { eventType: string; runId?: string },
+): Record<string, unknown> | null {
   const root = recordObject(payload);
   if (!root) return null;
   const prpEvent = recordObject(root.prpEvent);
+  if (
+    !prpEvent ||
+    prpEvent.schema !== "paperclip.prp.event.v1" ||
+    prpEvent.eventType !== expected.eventType ||
+    (expected.runId !== undefined && prpEvent.runId !== expected.runId)
+  ) {
+    return null;
+  }
+  return recordObject(prpEvent.payload);
+}
+
+function safeToolExecutionPhase(
+  eventType: string,
+  payload: Record<string, unknown> | null | undefined,
+  runId?: string,
+): SafeNativeChatProgressPhase | null {
+  const root = recordObject(payload);
+  if (!root) return null;
+  const unwrapped = unwrapPrpEventPayload(root, { eventType, runId });
   const candidate =
-    root.schema === "paperclip.tool.execution.v1"
-      ? root
-      : prpEvent?.schema === "paperclip.prp.event.v1" &&
-          recordObject(prpEvent.payload)?.schema === "paperclip.tool.execution.v1"
-        ? recordObject(prpEvent.payload)
+    unwrapped?.schema === "paperclip.tool.execution.v1"
+      ? unwrapped
+      : root.prpEvent === undefined && root.schema === "paperclip.tool.execution.v1"
+        ? root
         : null;
   if (!candidate) return null;
   if (candidate.transport === "mcp" && typeof candidate.namespace === "string") {
@@ -180,11 +199,13 @@ export function safeNativeChatProgressForEvent(
   eventType: string,
   agentName: string,
   payload?: Record<string, unknown> | null,
+  runId?: string,
 ): { phase: SafeNativeChatProgressPhase; text: string } | null {
   if (!isSafeNativeChatProgressEventType(eventType)) return null;
   const phase =
-    (eventType.startsWith("tool.execution.") ? safeToolExecutionPhase(payload) : null) ??
-    SAFE_NATIVE_CHAT_PROGRESS_PHASES[eventType];
+    (eventType.startsWith("tool.execution.")
+      ? safeToolExecutionPhase(eventType, payload, runId)
+      : null) ?? SAFE_NATIVE_CHAT_PROGRESS_PHASES[eventType];
   return { phase, text: SAFE_NATIVE_CHAT_PROGRESS_TEXT[phase](agentName) };
 }
 
@@ -194,9 +215,7 @@ export function publicNativeChatProgressText(
   runId: string,
 ): string | null {
   if (eventType !== "item.completed") return null;
-  const event = payload?.prpEvent as Record<string, unknown> | undefined;
-  if (!event || event.schema !== "paperclip.prp.event.v1" || event.eventType !== eventType || event.runId !== runId) return null;
-  const item = event.payload as Record<string, unknown> | undefined;
+  const item = unwrapPrpEventPayload(payload, { eventType, runId });
   if (!item || item.kind !== "agentMessage" || item.channel !== "progress" || typeof item.text !== "string" || item.text.length > 16_000) return null;
   const text = projectSafeChatPublicationText(item.text).replace(/\s+/g, " ").trim();
   if (!text || text === "Update available in Paperclip.") return null;

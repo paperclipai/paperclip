@@ -1570,22 +1570,13 @@ pub fn normalize_codex_notification_in(
     events
 }
 
-/// Converts an already scope-checked and payload-validated ACPX runtime event
-/// into provider-neutral PRP activity. Operational events such as semantic
-/// results and turn completion remain owned by the stateful provider adapter.
-/// ACP thought deltas are provider-authored display summaries. Preserve each
-/// bounded delta on a stable reasoning identity rather than dropping the text
-/// or collapsing the stream to an empty start marker.
+/// Converts a flushed mid-turn ACPX narration segment into a completed progress
+/// agent message reusing the exact `item_id` streamed by its preceding deltas so
+/// transcript readers deduplicate them cleanly.
 pub(crate) fn normalize_acpx_progress_message(
-    turn_id: &str,
-    segment: u64,
+    item_id: &str,
     text: &str,
 ) -> NormalizedProviderEvent {
-    let item_id = acpx_message_item_id(
-        "",
-        &format!("{turn_id}:progress:{segment}"),
-        "assistant-progress",
-    );
     NormalizedProviderEvent {
         event_type: "item.completed".to_owned(),
         priority: EventPriority::P1,
@@ -1601,6 +1592,31 @@ pub(crate) fn normalize_acpx_progress_message(
     }
 }
 
+pub(crate) fn acpx_assistant_item_id(
+    message_id: &str,
+    turn_id: &str,
+    segment: u64,
+    reuse_message_id: bool,
+) -> String {
+    if !message_id.is_empty() && !reuse_message_id {
+        return acpx_message_item_id(message_id, turn_id, "assistant-message");
+    }
+    if segment == 0 {
+        return acpx_message_item_id(message_id, turn_id, "assistant-message");
+    }
+    acpx_message_item_id(
+        "",
+        &format!("{turn_id}:segment:{segment}"),
+        "assistant-message",
+    )
+}
+
+/// Converts an already scope-checked and payload-validated ACPX runtime event
+/// into provider-neutral PRP activity. Operational events such as semantic
+/// results and turn completion remain owned by the stateful provider adapter.
+/// ACP thought deltas are provider-authored display summaries. Preserve each
+/// bounded delta on a stable reasoning identity rather than dropping the text
+/// or collapsing the stream to an empty start marker.
 pub fn normalize_acpx_runtime_event(
     kind: AcpxRuntimeEventKind,
     payload: &Value,

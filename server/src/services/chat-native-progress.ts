@@ -334,6 +334,7 @@ export async function reconcileNativeChatProgress(db: Db, options: NativeProgres
           currentEvent.eventType,
           row.agentName,
           currentEvent.payload,
+          row.runId,
         );
         if (!progress) return 0;
 

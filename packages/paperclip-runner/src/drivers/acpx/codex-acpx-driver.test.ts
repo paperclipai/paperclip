@@ -216,8 +216,12 @@ describe("Codex ACPX harness driver", () => {
     await session.startTurn({ message: { role: "user", text: "Answer exactly" } });
     fixture.finishTurn({ status: scenario === "cancelled" ? "cancelled" : "completed" });
     const events = await collectUntil(session.events(), scenario === "missing-end" ? "turn.failed" : scenario === "cancelled" ? "turn.interrupted" : "turn.completed");
-    expect(events.some(event => event.eventType === "item.delta" && event.payload.text === "Calling finish.")).toBe(true);
-    const final = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage");
+    const progressDelta = events.find(event => event.eventType === "item.delta" && event.payload.text === "Calling finish.");
+    expect(progressDelta).toBeDefined();
+    const progress = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "progress");
+    expect(progress.map(event => event.payload.text)).toEqual(["Calling finish."]);
+    expect(progress[0]?.itemId).toBe(progressDelta?.itemId);
+    const final = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "final");
     expect(final.map(event => event.payload.text)).toEqual(scenario === "exact-final" ? ["EXACT_MARKER"] : []);
     await session.close({ reason: "native attribution verified" });
   });
@@ -611,8 +615,8 @@ describe("Codex ACPX harness driver", () => {
     expect(assistantEvents).toHaveLength(3);
     expect(assistantEvents.map((event) => event.itemId)).toEqual([
       `${turnId}:assistant-message`,
-      `${turnId}:assistant-progress:1`,
       `${turnId}:assistant-message`,
+      `${turnId}:assistant-message:segment:1`,
     ]);
     expect(assistantEvents.map((event) => event.payload.channel)).toEqual([
       "unknown",

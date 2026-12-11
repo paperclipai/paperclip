@@ -812,7 +812,9 @@ class CodexAcpxSession implements HarnessSession {
   #rateLimitNoticeSequence = 0;
   #assistantText = "";
   #progressText = "";
+  #progressItemId: string | null = null;
   #progressSegmentCount = 0;
+  #lastFlushedMessageId: string | null = null;
   /** Claude compaction banners in this session; pairs start and end notices. */
   #compactionCount = 0;
   #assistantMessageId: string | null = null;
@@ -950,7 +952,9 @@ class CodexAcpxSession implements HarnessSession {
     this.#turnControls.begin(turnId);
     this.#assistantText = "";
     this.#progressText = "";
+    this.#progressItemId = null;
     this.#progressSegmentCount = 0;
+    this.#lastFlushedMessageId = null;
     this.#assistantMessageId = null;
     this.#emit("turn.submitted", { text: input.message.text }, { turnId });
     this.#emit("turn.accepted", { turnId }, { turnId });
@@ -1754,8 +1758,40 @@ class CodexAcpxSession implements HarnessSession {
   }
 
   #assistantItemId(turnId: string, messageId: string | null): string {
-    if (this.#agent !== "copilot" && this.#agent !== "kimi") return `${turnId}:assistant-message`;
-    return messageId ? `${turnId}:assistant-message:${messageId}` : `${turnId}:assistant-activity`;
+    if (this.#agent !== "copilot" && this.#agent !== "kimi") {
+      return this.#progressSegmentCount > 0
+        ? `${turnId}:assistant-message:segment:${this.#progressSegmentCount}`
+        : `${turnId}:assistant-message`;
+    }
+    if (messageId) {
+      return this.#lastFlushedMessageId === messageId && this.#progressSegmentCount > 0
+        ? `${turnId}:assistant-message:${messageId}:segment:${this.#progressSegmentCount}`
+        : `${turnId}:assistant-message:${messageId}`;
+    }
+    return this.#progressSegmentCount > 0
+      ? `${turnId}:assistant-activity:segment:${this.#progressSegmentCount}`
+      : `${turnId}:assistant-activity`;
+  }
+
+  #flushProgress(turnId: string): void {
+    const progressText = this.#progressText.trim();
+    const itemId =
+      this.#progressItemId ?? this.#assistantItemId(turnId, this.#assistantMessageId);
+    this.#progressText = "";
+    this.#progressItemId = null;
+    if (!progressText) return;
+    this.#lastFlushedMessageId = this.#assistantMessageId;
+    this.#progressSegmentCount += 1;
+    this.#emit(
+      "item.completed",
+      {
+        kind: "agentMessage",
+        channel: "progress",
+        providerPhase: "commentary",
+        text: boundedText(progressText, 4_000),
+      },
+      { turnId, itemId },
+    );
   }
 
   #mapRuntimeEvent(
@@ -1805,9 +1841,13 @@ class CodexAcpxSession implements HarnessSession {
         if (kimiClears && this.#assistantText) {
           kimiCommentary = { text: this.#assistantText, itemId: this.#assistantItemId(turnId, this.#assistantMessageId) };
         }
-        if (piBoundaryClearsFinal(event) || kimiClears) {
+        if (kimiClears) {
           this.#assistantText = "";
           this.#progressText = "";
+          this.#progressItemId = null;
+        } else if (piBoundaryClearsFinal(event)) {
+          this.#flushProgress(turnId);
+          this.#assistantText = "";
         }
         if (messageId && this.#assistantMessageId && messageId !== this.#assistantMessageId) {
           if (this.#agent === "copilot" && this.#assistantText) {
@@ -1816,6 +1856,7 @@ class CodexAcpxSession implements HarnessSession {
           }
           this.#assistantText = "";
           this.#progressText = "";
+          this.#progressItemId = null;
         }
         if (messageId) this.#assistantMessageId = messageId;
         this.#assistantText = boundedText(
@@ -1824,6 +1865,7 @@ class CodexAcpxSession implements HarnessSession {
         );
         if (output && this.#progressText.length < 16 * 1024) {
           this.#progressText = boundedText(`${this.#progressText}${output}`, 16 * 1024);
+          this.#progressItemId = this.#assistantItemId(turnId, messageId);
         }
       }
       this.#emit(
@@ -1843,20 +1885,8 @@ class CodexAcpxSession implements HarnessSession {
       if (kimiCommentary) this.#emit("item.completed", { kind: "agentMessage", channel: "progress", providerPhase: "commentary", text: kimiCommentary.text },
         { turnId, itemId: kimiCommentary.itemId });
     }
-    if (event.type === "tool_call" && this.#progressText.trim()) {
-      const progressText = this.#progressText.trim();
-      this.#progressText = "";
-      this.#progressSegmentCount += 1;
-      this.#emit(
-        "item.completed",
-        {
-          kind: "agentMessage",
-          channel: "progress",
-          providerPhase: "commentary",
-          text: boundedText(progressText, 4_000),
-        },
-        { turnId, itemId: `${turnId}:assistant-progress:${this.#progressSegmentCount}` },
-      );
+    if (event.type === "tool_call") {
+      this.#flushProgress(turnId);
     }
     if (event.type === "status" && event.tag === "usage_update") {
       this.#usage = boundedRecord({
