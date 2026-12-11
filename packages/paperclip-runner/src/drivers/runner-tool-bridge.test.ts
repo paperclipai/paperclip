@@ -775,16 +775,16 @@ describe("runner bridge repeated identical input rejections", () => {
   it("corrects the second identical rejection and stops the third", async () => {
     const handler = vi.fn(async () => ({ ok: true }));
     const bridge = await startRunnerToolBridge({
-      tools: [{ name: "update_case", inputSchema: { type: "object", additionalProperties: false, required: ["idempotencyKey"], properties: { idempotencyKey: { type: "string" }, title: { type: "string" } } } }],
+      tools: [{ name: "update_task", inputSchema: { type: "object", additionalProperties: false, required: ["idempotencyKey"], properties: { idempotencyKey: { type: "string" }, title: { type: "string" } } } }],
       handler,
     });
     bridges.push(bridge);
-    const text = async (id: number) => ((await (await rpc(bridge, { id, method: "tools/call", params: { name: "update_case", arguments: {} } })).json()) as {
+    const text = async (id: number) => ((await (await rpc(bridge, { id, method: "tools/call", params: { name: "update_task", arguments: {} } })).json()) as {
       result: { content: Array<{ text: string }> };
     }).result.content[0]!.text;
     expect(await text(1)).not.toContain("rejected");
     expect(await text(2)).toContain("Expected properties: required idempotencyKey; optional title.");
-    expect(await text(3)).toMatch(/^This call was not accepted: update_case was already rejected 2 times/);
+    expect(await text(3)).toMatch(/^This call was not accepted: update_task was already rejected 2 times/);
     expect(handler).not.toHaveBeenCalled();
   });
 });
@@ -794,20 +794,20 @@ describe("runner bridge input coercion", () => {
     const handler = vi.fn(async () => ({ ok: true }));
     const diagnostics: string[] = [];
     const bridge = await startRunnerToolBridge({
-      tools: [{ name: "update_case", inputSchema: { type: "object", additionalProperties: false, required: ["title", "patch"], properties: {
+      tools: [{ name: "update_task", inputSchema: { type: "object", additionalProperties: false, required: ["title", "patch"], properties: {
         title: { type: "string" }, patch: { type: ["object", "null"], required: ["status"], properties: { status: { type: "string" } } },
       } } }],
       handler,
       onDiagnostic: message => diagnostics.push(message),
     });
     bridges.push(bridge);
-    const send = async (id: number, args: unknown) => ((await (await rpc(bridge, { id, method: "tools/call", params: { name: "update_case", arguments: args } })).json()) as {
+    const send = async (id: number, args: unknown) => ((await (await rpc(bridge, { id, method: "tools/call", params: { name: "update_task", arguments: args } })).json()) as {
       result: { isError?: boolean; content: Array<{ text: string }> };
     }).result;
     expect((await send(1, { title: '{"a":1}', patch: '{"status":"done"}' })).isError).not.toBe(true);
     expect(handler).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ arguments: { title: '{"a":1}', patch: { status: "done" } } }));
     expect(diagnostics.map(message => JSON.parse(message))).toEqual([
-      expect.objectContaining({ schema: "paperclip.runner.tool-input-coerced/v1", tool: "update_case", paths: ["/patch"] }),
+      expect.objectContaining({ schema: "paperclip.runner.tool-input-coerced/v1", tool: "update_task", paths: ["/patch"] }),
     ]);
     expect((await send(2, { title: "t", patch: "done" })).isError).toBe(true);
     expect(handler).toHaveBeenCalledOnce();

@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import {
+  agentWakeupRequests,
   agents,
   companies,
   completionContracts,
@@ -24,6 +25,8 @@ import {
   nativeHarnessBackups,
   nativeRunFinalizations,
   nativeRunResults,
+  statusDecisions,
+  workspaceOperations,
 } from "@paperclipai/db";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -52,8 +55,17 @@ import {
 import {
   appendRetainedNativeCleanupEvent,
   createRunnerdBackend,
+  nativeSessionFailureDisposition,
+  nativeSessionFailureSourceCode,
   retainedNativeCleanupJournalMatches,
 } from "./native-session-executor.js";
+import { NativeRunCoordinatorStore } from "./native-run-coordinator-store.js";
+import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
+import {
+  CONTROL_PLANE_CONFORMANCE_OPEN,
+  CONTROL_PLANE_CONFORMANCE_RESULT,
+  CONTROL_PLANE_CONFORMANCE_TERMINAL,
+} from "../../vendor/paperclip-runner/testing.js";
 import * as publicationSignals from "../chat-publication-reconciliation.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import {
@@ -312,6 +324,367 @@ describe("a source whose saved provider session the runner proved incompatible",
     expect(result.execution.binding.executionWorkspaceId).toBe(current.binding.executionWorkspaceId);
     expect(result.execution.workspace).toEqual(current.workspace);
   });
+
+  it("upgrades an in-flight previous-release case_handoff run through real result and recovery paths without retrying", async () => {
+    const database = await startEmbeddedPostgresTestDatabase("paperclip-native-retired-case-handoff-cutover-");
+    const db = createDb(database.connectionString);
+    try {
+      const contractId = "73000000-0000-4000-8000-000000000004";
+      const inFlightPortRunId = "73000000-0000-4000-8000-000000000005";
+      const inFlightRecoveryRunId = "73000000-0000-4000-8000-000000000006";
+      const followUpRunId = "73000000-0000-4000-8000-000000000007";
+      const at = (second: number) => new Date(Date.UTC(2026, 11, 11, 16, 0, second));
+      const baseSource = previousRun();
+      const retiredResult = {
+        ...CONTROL_PLANE_CONFORMANCE_RESULT,
+        reportedWorkDisposition: "yielded" as const,
+        summary: "Handed off in previous release",
+        continuation: {
+          kind: "case_handoff",
+          summary: "Transfer case ownership",
+          idempotencyKey: "case-handoff:cutover-1",
+          handoffId: "73000000-0000-4000-8000-000000000099",
+        },
+      };
+      const yieldedTerminal = {
+        ...CONTROL_PLANE_CONFORMANCE_TERMINAL,
+        reportedWorkDisposition: "yielded" as const,
+      };
+      const savedWorkspaceId = "73000000-0000-4000-8000-000000000088";
+      const runExecution = (runId: string) =>
+        execution(runId, "/workspace", "standard", { id: savedWorkspaceId });
+      const savedWorkspace = runExecution(inFlightRecoveryRunId).workspace;
+      const savedCheckpointFor = (runId: string) => ({
+        ...(baseSource.runnerProfileJson.sessionCheckpoint as Record<string, unknown>),
+        identity: {
+          ...((baseSource.runnerProfileJson.sessionCheckpoint as { identity: Record<string, unknown> }).identity),
+          runId,
+        },
+        semanticResult: retiredResult,
+      });
+
+      await db.insert(companies).values({ id: companyId, name: "Case cutover", issuePrefix: "CUT" });
+      await db.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "Cutover agent",
+        adapterType: "codex_local",
+        status: "running",
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Upgrade in-flight case_handoff run",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+        workMode: "standard",
+      });
+      await db.insert(completionContracts).values({
+        id: contractId,
+        companyId,
+        issueId,
+        revision: 1,
+        schemaVersion: "paperclip.completion-contract.v1",
+        policyVersion: "phase6-v1",
+        risk: "standard",
+        completionAuthority: "server_arbiter",
+        incompleteCriteriaPolicy: "preserve_non_terminal",
+        contractJson: {
+          revision: CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision,
+          objective: "Upgrade in-flight case_handoff run",
+          criteria: CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.criteria.map((criterion) => ({
+            id: criterion.criterionId,
+            requirement: criterion.summary ?? "Satisfy criterion",
+          })),
+        },
+        canonicalSha256: "cutover-contract-sha",
+        createdByActorType: "system",
+        createdByActorId: "test",
+      });
+
+      // 1. Deploy lands mid-run before result acceptance: an in-flight runner
+      // submitting a previous-release case_handoff result through the real
+      // control-plane port is refused permanently and keeps its checkpoint & workspace.
+      const portCheckpoint = savedCheckpointFor(inFlightPortRunId);
+      await db.insert(heartbeatRuns).values({
+        ...baseSource,
+        id: inFlightPortRunId,
+        status: "running",
+        errorCode: null,
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        nativeSessionId: normalizedSessionId,
+        runnerInstanceId: contractId,
+        completionContractId: contractId,
+        completionContractSha256: "cutover-contract-sha",
+        contextSnapshot: { issueId },
+        createdAt: at(1),
+        runnerProfileJson: {
+          ...baseSource.runnerProfileJson,
+          nativeExecutionInput: runExecution(inFlightPortRunId),
+          sessionCheckpoint: portCheckpoint,
+        },
+      });
+      const port = new PaperclipControlPlanePort(db, {
+        companyId,
+        issueId,
+        runId: inFlightPortRunId,
+        agentId,
+        sessionId: normalizedSessionId,
+        completionContractId: contractId,
+        completionContractSha256: "cutover-contract-sha",
+        sourceInstanceId: contractId,
+        controlPlaneSourceInstanceId: "cutover-port",
+      });
+      await port.openRun({
+        ...CONTROL_PLANE_CONFORMANCE_OPEN,
+        identity: { companyId, issueId, runId: inFlightPortRunId, agentId, sessionId: normalizedSessionId },
+        sourceInstanceId: contractId,
+      });
+      let portRefusal: unknown;
+      try {
+        await port.completeRun({
+          result: retiredResult as unknown as typeof CONTROL_PLANE_CONFORMANCE_RESULT,
+          terminal: yieldedTerminal,
+          callerResultId: "in-flight-retired-result",
+        });
+      } catch (error) {
+        portRefusal = error;
+      }
+      const portCode = nativeSessionFailureSourceCode(portRefusal);
+      expect(portCode).toBe(NATIVE_PROVIDER_STATE_INCOMPATIBLE);
+      expect(portCode).not.toBe("native_session_interrupted");
+      expect(nativeSessionFailureDisposition(1, at(2), portCode)).toMatchObject({
+        phase: "terminal_failure",
+        failureCode: NATIVE_PROVIDER_STATE_INCOMPATIBLE,
+        nextAttemptAt: null,
+      });
+      await expect(db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, inFlightPortRunId)))
+        .resolves.toHaveLength(0);
+      const [portRunAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, inFlightPortRunId));
+      const portExecutionAfter = (portRunAfter?.runnerProfileJson as { nativeExecutionInput: NativeExecutionInput }).nativeExecutionInput;
+      expect(portExecutionAfter.binding.executionWorkspaceId).toBe(savedWorkspaceId);
+      expect(portExecutionAfter.workspace).toEqual(savedWorkspace);
+      expect((portRunAfter?.runnerProfileJson as Record<string, unknown>)?.sessionCheckpoint).toEqual(portCheckpoint);
+      // Retire this first fixture run as terminal so the second in-flight run owns finalization.
+      await db.update(heartbeatRuns).set({
+        status: "failed",
+        errorCode: NATIVE_PROVIDER_STATE_INCOMPATIBLE,
+        nativePhase: "terminal_failure",
+        finishedAt: at(2),
+      }).where(eq(heartbeatRuns.id, inFlightPortRunId));
+      await db.update(nativeRunFinalizations).set({
+        phase: "terminal_failure",
+        failureCode: NATIVE_PROVIDER_STATE_INCOMPATIBLE,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        nextAttemptAt: null,
+      }).where(eq(nativeRunFinalizations.runId, inFlightPortRunId));
+
+      // 2. Deploy/restart lands mid-run AFTER the previous release persisted an
+      // accepted case_handoff result while the run was still running and unfinalized.
+      const recoveryCheckpoint = savedCheckpointFor(inFlightRecoveryRunId);
+      await db.insert(heartbeatRuns).values({
+        ...baseSource,
+        id: inFlightRecoveryRunId,
+        status: "running",
+        errorCode: null,
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        nativeSessionId: normalizedSessionId,
+        runnerInstanceId: contractId,
+        completionContractId: contractId,
+        completionContractSha256: "cutover-contract-sha",
+        contextSnapshot: { issueId },
+        createdAt: at(5),
+        runnerProfileJson: {
+          ...baseSource.runnerProfileJson,
+          nativeExecutionInput: runExecution(inFlightRecoveryRunId),
+          sessionCheckpoint: recoveryCheckpoint,
+        },
+      });
+      await db.update(issues).set({
+        checkoutRunId: inFlightRecoveryRunId,
+        executionRunId: inFlightRecoveryRunId,
+      }).where(eq(issues.id, issueId));
+      const recoveryPort = new PaperclipControlPlanePort(db, {
+        companyId,
+        issueId,
+        runId: inFlightRecoveryRunId,
+        agentId,
+        sessionId: normalizedSessionId,
+        completionContractId: contractId,
+        completionContractSha256: "cutover-contract-sha",
+        sourceInstanceId: contractId,
+        controlPlaneSourceInstanceId: "cutover-recovery",
+      });
+      await recoveryPort.openRun({
+        ...CONTROL_PLANE_CONFORMANCE_OPEN,
+        identity: { companyId, issueId, runId: inFlightRecoveryRunId, agentId, sessionId: normalizedSessionId },
+        sourceInstanceId: contractId,
+      });
+      await recoveryPort.completeRun({
+        result: CONTROL_PLANE_CONFORMANCE_RESULT,
+        terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
+        callerResultId: "previous-release-accepted-result",
+      });
+      // Rewrite the stored accepted row into the exact previous-release case_handoff shape.
+      const [acceptedRow] = await db.select().from(nativeRunResults)
+        .where(eq(nativeRunResults.runId, inFlightRecoveryRunId));
+      await db.update(nativeRunResults).set({
+        resultJson: {
+          ...(acceptedRow!.resultJson as Record<string, unknown>),
+          result: retiredResult,
+          terminal: yieldedTerminal,
+        },
+      }).where(eq(nativeRunResults.id, acceptedRow!.id));
+      await db.insert(workspaceOperations).values({
+        companyId,
+        heartbeatRunId: inFlightRecoveryRunId,
+        issueId,
+        phase: "workspace_finalize",
+        status: "succeeded",
+      });
+
+      // Coordinator reattachment to the stored result refuses permanently by name.
+      const coordinatorStore = new NativeRunCoordinatorStore(db, {
+        companyId,
+        issueId,
+        agentId,
+        runId: inFlightRecoveryRunId,
+        runnerSourceInstanceId: contractId,
+        normalizedSessionId,
+        completionContractId: contractId,
+        completionContractSha256: "cutover-contract-sha",
+        completionContractRevision: CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision,
+        completionContractCriterionIds: CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.criteria.map(
+          (criterion) => criterion.criterionId,
+        ),
+      });
+      let storeRefusal: unknown;
+      try {
+        await coordinatorStore.readCompletedRun();
+      } catch (error) {
+        storeRefusal = error;
+      }
+      expect(nativeSessionFailureSourceCode(storeRefusal)).toBe(NATIVE_PROVIDER_STATE_INCOMPATIBLE);
+
+      // Resuming the in-flight run through the real finalization recovery path
+      // records the permanent refusal once, preserves checkpoint & workspace, and never retries.
+      await expect(reconcileNativeFinalizations(db, [inFlightRecoveryRunId])).resolves.toEqual([
+        expect.objectContaining({ phase: "committed" }),
+      ]);
+      const [finalizationAfter] = await db.select().from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, inFlightRecoveryRunId));
+      expect(finalizationAfter).toMatchObject({
+        phase: "committed",
+        failureCode: null,
+        nextAttemptAt: null,
+      });
+      const [decisionAfter] = await db.select().from(statusDecisions)
+        .where(eq(statusDecisions.runId, inFlightRecoveryRunId));
+      expect(decisionAfter).toMatchObject({
+        toStatus: "blocked",
+        reasonCode: "retired_case_handoff_continuation",
+        applicationState: "applied",
+      });
+      const [issueAfter] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issueAfter).toMatchObject({
+        status: "blocked",
+        checkoutRunId: null,
+        executionRunId: null,
+        unblockDescriptor: {
+          owner: "board",
+          action: expect.stringContaining("Cases and case handoffs were retired"),
+        },
+      });
+      // No retry wake is queued, and subsequent recovery sweeps keep the single committed decision without retrying.
+      await expect(db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)))
+        .resolves.toHaveLength(0);
+      for (const sweep of [
+        () => reconcileNativeFinalizations(db),
+        () => reconcileNativeFinalizations(db, [inFlightRecoveryRunId]),
+      ]) {
+        await expect(sweep()).resolves.toEqual([
+          expect.objectContaining({
+            runId: inFlightRecoveryRunId,
+            phase: "committed",
+            attempt: 1,
+            decisionId: decisionAfter!.id,
+            nextAttemptAt: null,
+            failureCode: null,
+          }),
+        ]);
+      }
+      await expect(db.select().from(statusDecisions).where(eq(statusDecisions.runId, inFlightRecoveryRunId)))
+        .resolves.toHaveLength(1);
+      await expect(db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)))
+        .resolves.toHaveLength(0);
+
+      // Saved checkpoint and workspace remain intact on the upgraded run.
+      const [recoveredRun] = await db.select().from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, inFlightRecoveryRunId));
+      expect(recoveredRun).toMatchObject({
+        status: "succeeded",
+        nativePhase: "committed",
+        resultJson: expect.objectContaining({
+          finalizationPhase: "committed",
+          finalizationReasonCode: "retired_case_handoff_continuation",
+        }),
+      });
+      const recoveredExecution = (recoveredRun!.runnerProfileJson as { nativeExecutionInput: NativeExecutionInput }).nativeExecutionInput;
+      expect(recoveredExecution.binding.executionWorkspaceId).toBe(savedWorkspaceId);
+      expect(recoveredExecution.workspace).toEqual(savedWorkspace);
+      expect((recoveredRun!.runnerProfileJson as Record<string, unknown>).sessionCheckpoint)
+        .toEqual(recoveryCheckpoint);
+      await expect(db.select().from(workspaceOperations)
+        .where(eq(workspaceOperations.heartbeatRunId, inFlightRecoveryRunId)))
+        .resolves.toEqual([expect.objectContaining({ phase: "workspace_finalize", status: "succeeded" })]);
+
+      // An explicit follow-up run selects the upgraded run from Postgres, refuses to
+      // rebind its retired checkpoint, and starts fresh in the preserved workspace.
+      await db.insert(heartbeatRuns).values({
+        id: followUpRunId,
+        companyId,
+        agentId,
+        status: "running",
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        nativeSessionId: normalizedSessionId,
+        createdAt: at(10),
+        runnerProfileJson: {},
+      });
+      const selected = await findNativeSessionResumeRun(db, {
+        companyId,
+        agentId,
+        issueId,
+        normalizedSessionId,
+        currentRunId: followUpRunId,
+        beforeCreatedAt: at(10),
+      });
+      expect(selected?.id).toBe(inFlightRecoveryRunId);
+      const current = runExecution(followUpRunId);
+      expect(rebindNativeSessionCheckpoint({ previousRun: selected!, currentExecution: current })).toBeNull();
+      const rebuilt = buildNativeExecutionWithCheckpoint({
+        previousRun: selected,
+        normalizedSessionId,
+        buildExecution: ({ normalizedSessionId: sessionId, resumedSession }) => {
+          const built = runExecution(followUpRunId);
+          built.session.normalizedSessionId = sessionId;
+          built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+          return built;
+        },
+      });
+      expect(rebuilt.checkpoint).toBeNull();
+      expect(rebuilt.normalizedSessionId).not.toBe(normalizedSessionId);
+      expect(rebuilt.execution.task.prompt).toContain("complete handoff");
+      expect(rebuilt.execution.binding.executionWorkspaceId).toBe(savedWorkspaceId);
+      expect(rebuilt.execution.workspace).toEqual(current.workspace);
+    } finally {
+      await db.$client.end({ timeout: 1 });
+      await database.cleanup();
+    }
+  }, 60_000);
 });
 
 describe("a source whose provider session ended with a failed terminal", () => {
