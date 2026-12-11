@@ -1380,7 +1380,6 @@ type IssueDetailChatTabProps = {
   onTryAgainNoLiveExecutionPath?: () => Promise<void> | void;
   tryAgainNoLiveExecutionPathPending?: boolean;
   externalReferences?: MarkdownExternalReferenceMap;
-  linkCaseReferences?: boolean;
 };
 
 const DesignSandboxTaskThread = lazy(() => import("../components/design-sandbox/DesignSandboxTaskThread"));
@@ -1497,7 +1496,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onTryAgainNoLiveExecutionPath,
   tryAgainNoLiveExecutionPathPending,
   externalReferences,
-  linkCaseReferences,
 }: IssueDetailChatTabProps) {
   const welcome = useContext(OnboardingWelcomeContext);
   const welcomeChoice = welcome ? interactions.find(isOnboardingWelcomeChoice) : undefined;
@@ -2900,7 +2898,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               {footer}
             </> : footer}
             externalReferences={externalReferences}
-            linkCaseReferences={linkCaseReferences}
           />
           </TaskTranscriptAgents.Provider>
           </EmailThreadProvider>
@@ -3959,8 +3956,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     enabled: !!issueId,
   });
   const cloudTrial = useCloudTrialStatus(issue?.companyId ?? selectedCompanyId);
-  // Experimental Cases: linkify `PAP-C7` chips in this issue's comment bodies.
-  const casesChipsEnabled = instanceExperimentalSettings?.enableCases === true;
   const feedbackDataSharingPreference =
     instanceGeneralSettings?.feedbackDataSharingPreference ?? "prompt";
   const showPlanDecompositionsSection =
@@ -9216,7 +9211,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                       ? externalObjectsState.markdownReferences
                       : undefined
                   }
-                  linkCaseReferences={casesChipsEnabled}
                 />
                 </DispositionRecoveryProvider>
                 </WorkspaceBaseRefRecoveryProvider>

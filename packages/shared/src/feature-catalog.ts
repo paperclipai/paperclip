@@ -198,14 +198,6 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: true,
     selfHostedDefault: true,
   },
-  enableCases: {
-    title: "Cases",
-    description:
-      "Durable work products that tasks create and iterate on. Adds the Cases tab and the agent case API.",
-    tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
-  },
   enableAgentChat: {
     title: "Agent Chat (compatibility)",
     description: "Deprecated compatibility key. Agent Chat is always enabled; stored and managed values are ignored.",
