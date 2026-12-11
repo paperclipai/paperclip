@@ -1165,6 +1165,18 @@ describe("plugin task workspace file transfer", () => {
       await expect(owner.writeWorkspaceFile({...file,mode:"verify"})).rejects.toThrow("integrity");
       reply={kind:"file_write",taskId:"task",outcome:"conflict"};
       await expect(owner.writeWorkspaceFile(file)).resolves.toBe("conflict");
+      // A verify never overtakes a create still in flight for the same path.
+      let publish!:()=>void; const published=new Promise<void>(resolve=>{publish=resolve;});
+      const modes:string[]=[];
+      reply={kind:"file_write",taskId:"task",outcome:"created",byteSize:bytes.length,sha256};
+      afterWrite=async()=>{const mode=task.mock.calls.at(-1)![0].mode;modes.push(`start:${mode}`);if(mode==="create")await published;modes.push(`end:${mode}`);};
+      const creating=owner.writeWorkspaceFile(file);
+      const verifying=owner.writeWorkspaceFile({...file,mode:"verify"}).catch(error=>error);
+      await new Promise(resolve=>setTimeout(resolve,10));
+      expect(modes).toEqual(["start:create"]);
+      publish(); await creating; await verifying;
+      expect(modes).toEqual(["start:create","end:create","start:verify","end:verify"]);
+      reply={kind:"file_write",taskId:"task",outcome:"conflict"};
       afterWrite=()=>registration.release();
       await expect(owner.writeWorkspaceFile(file)).rejects.toThrow("unavailable");
     } finally {await registration.release();await registration.checkpoint("unsettled");await handle.completion;}

@@ -627,11 +627,21 @@ export function createPluginRunnerTaskOwner(input: {
    * Create one verified file through the plugin's task-scoped workspace channel. The
    * outcome is returned as reported; callers map conflicts and unknown outcomes.
    */
+  // One write per path at a time from this owner: a verify must not overtake a create
+  // still in flight here. The provider contract fences writes that outlive their call.
+  const pathWrites = new Map<string, Promise<unknown>>();
   const writeWorkspaceFile = async (file: { path: string; bytes: Buffer; byteSize: number; sha256: string; mode: "create" | "verify" }) => {
     if (!submitted || !preparedIdentity || released || stopRequested) throw new Error("Plugin Runner file access unavailable");
     if (file.bytes.length !== file.byteSize || createHash("sha256").update(file.bytes).digest("hex") !== file.sha256) {
       throw new Error("Plugin Runner file integrity check failed");
     }
+    const previous = pathWrites.get(file.path);
+    const current = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(() => sendWorkspaceFile(file));
+    pathWrites.set(file.path, current);
+    try { return await current; } finally { if (pathWrites.get(file.path) === current) pathWrites.delete(file.path); }
+  };
+  const sendWorkspaceFile = async (file: { path: string; bytes: Buffer; byteSize: number; sha256: string; mode: "create" | "verify" }) => {
+    if (!submitted || !preparedIdentity || released || stopRequested) throw new Error("Plugin Runner file access unavailable");
     const result = await call(environmentTaskOperationSchema.parse({ kind: "write_file", identity: preparedIdentity,
       projectIds: [...input.projectIds], path: file.path, mode: file.mode, base64: file.bytes.toString("base64"),
       byteSize: file.byteSize, sha256: file.sha256 }));

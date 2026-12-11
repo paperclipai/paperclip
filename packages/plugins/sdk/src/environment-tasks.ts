@@ -182,7 +182,9 @@ export const environmentTaskOperationSchema = z.discriminatedUnion("kind", [
   /**
    * Create one verified file in the active task's workspace. `create` never replaces an
    * existing file: identical bytes answer `identical`, anything else `conflict`. `verify`
-   * only compares an existing file, for a retry whose earlier outcome is unknown.
+   * only compares an existing file, for a retry whose earlier outcome is unknown. A provider
+   * answers `verify` only after every earlier `create` for the same task and path has
+   * published or can no longer publish, so `missing` is final.
    */
   z.object({ kind: z.literal("write_file"), identity: durableIdentity,
     path: workspaceFilePath, mode: z.enum(["create", "verify"]),

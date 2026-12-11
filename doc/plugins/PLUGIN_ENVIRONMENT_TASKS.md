@@ -591,7 +591,12 @@ most 10 MiB) and SHA-256 digest, and a `mode`:
   `conflict`, and leave it untouched.
 - `verify` writes nothing. Answer `identical`, `conflict`, or `missing` for the
   file now at the path. Core uses it to settle a retried call whose earlier
-  outcome is unknown.
+  outcome is unknown, so treat `missing` as final: serialize `write_file` per
+  task and path, and answer `verify` only after every earlier `create` for that
+  path has published or can no longer publish. A `create` that outlives Core's
+  call (for example after a timeout) must still be fenced this way, for example
+  by holding a per-path lock through publication or by cancelling the earlier
+  write before answering.
 
 The parent directory must already exist. Reject inactive tasks, path escapes,
 symlinks anywhere on the path, non-regular files, `.git` and Paperclip-owned
