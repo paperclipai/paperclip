@@ -66,7 +66,10 @@ try {
     return () => ({ isCloudManaged: isCloudManagedInstance(), deploymentMode: config.deploymentMode,
       storageProvider: config.storageProvider, apiActivityActive: idleApiActivity.active() });
   })() : undefined;
-  const app = server.server.listeners("request")[0] as unknown as { locals: { paperclipDb: Db } };
+  const app = server.server.listeners("request").find(listener =>
+    Boolean((listener as unknown as { locals?: { paperclipDb?: Db } }).locals?.paperclipDb),
+  ) as unknown as { locals: { paperclipDb: Db } } | undefined;
+  if (!app) throw new Error("Started server is missing its Express application request listener");
   try { incomingHttp = observeMaintenanceIncomingHttp(server.server); }
   catch (error) {
     try { await server.shutdown(); }

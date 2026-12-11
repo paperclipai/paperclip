@@ -14,11 +14,14 @@ export function createPaperclipHttpServer(
   const stripPrefix = (request: Parameters<RequestListener>[0]) => {
     if (request.url) request.url = stripDeploymentBasePath(request.url, prefix);
   };
-  const server = createServer(options.httpOptions ?? {}, (request, response) => {
-    stripPrefix(request);
-    listener(request, response);
-  });
-  if (prefix) server.prependListener("upgrade", stripPrefix);
+  const server = createServer(options.httpOptions ?? {}, listener);
+  if (prefix) {
+    // Keep the application listener registered directly on the server. Besides
+    // preserving Express metadata for diagnostics and test harnesses, the
+    // prepended listener still strips the prefix before Express handles it.
+    server.prependListener("request", stripPrefix);
+    server.prependListener("upgrade", stripPrefix);
+  }
   registerLocalRuntimeApiServer(server);
   // Native execution uses the listener even when a launcher has no browser
   // realtime connection. Register it before any run can be admitted.

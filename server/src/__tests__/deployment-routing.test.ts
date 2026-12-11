@@ -20,6 +20,7 @@ it.each(["", "/paperclip"])("routes HTTP, redirects and WebSocket upgrades with 
   app.get("/api/plugins/sample/api/socket", (req, res) => res.end(req.originalUrl));
 
   const server = createPaperclipHttpServer(app, { apiUrl: "http://127.0.0.1" });
+  expect(server.listeners("request")).toContain(app);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
