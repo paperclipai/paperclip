@@ -10,8 +10,11 @@ const shell = (busy: boolean, title = "Continuation example") => `
 
 test("captures the product checkpoint when a font needs more than two seconds", async ({ page }, info) => {
   const origin = "https://fixture.invalid";
-  await page.route(`${origin}/late.woff2`, async route => {
-    await new Promise(resolve => setTimeout(resolve, 2500));
+  const font = `${origin}/late.woff2`;
+  const requestedFont = page.waitForRequest(font);
+  const { promise: releaseFont, resolve } = Promise.withResolvers<void>();
+  await page.route(font, async route => {
+    await releaseFont;
     await route.abort();
   });
   await page.route(`${origin}/QA/issues/QA-1`, route => route.fulfill({
@@ -21,9 +24,16 @@ test("captures the product checkpoint when a font needs more than two seconds", 
       <main id="main-content">What reference should the welcome note include?</main>`,
   }));
   await page.goto(`${origin}/QA/issues/QA-1`, { waitUntil: "domcontentloaded" });
+  await requestedFont;
   expect(await page.evaluate(() => document.fonts.status)).toBe("loading");
   const file = info.outputPath("clarification-answered.png");
-  await captureProductScreenshot(page, origin, file);
+  const release = setTimeout(resolve, 2500);
+  try {
+    await captureProductScreenshot(page, origin, file);
+  } finally {
+    clearTimeout(release);
+    resolve();
+  }
 });
 
 test("capture waits through app loading and conversation loading", async ({ page }) => {

@@ -50,6 +50,15 @@ describe("product screenshot boundary", () => {
       code: "product_screenshot_capture_failed",
     });
   });
+  it("reports an exhausted campaign deadline during capture", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(1000);
+    const f = fixture();
+    f.screenshot.mockImplementationOnce(async () => {
+      now.mockReturnValue(1050);
+      throw new Error("Timeout");
+    });
+    await expect(captureProductScreenshot(f.page, origin, "shot.png", 1050)).rejects.toThrow("product_screen_unavailable");
+  });
   it.each([`${origin}/login`, "https://other.example.test/QA/issues/QA-1"])("excludes a redirect during readiness to %s", async redirect => {
     const f = fixture({ redirect });
     await expect(captureProductScreenshot(f.page, origin, "shot.png")).rejects.toThrow("product_screen_unavailable");
