@@ -48,6 +48,8 @@ overrides:
   "@lezer/common": "^1.5.2"
   # Patched floors for transitive dependencies whose parents pin an older
   # release. Remove an entry once every parent allows the patched version.
+  # Exact versions (qs, ws) are the newest releases old enough for the
+  # lockfile refresh's release-age check; widen them once newer ones qualify.
   "body-parser@>=2.0.0 <2.4.0": "^2.4.0"
   "follow-redirects@<1.16.2": "^1.16.2"
   "undici@>=6.0.0 <6.29.1": "^6.29.1"
@@ -66,4 +68,5 @@ overrides:
   "@hono/node-server@>=2.0.0 <2.1.6": "^2.1.6"
   "fast-copy@>=4.0.0 <4.1.0": "^4.1.0"
   "ip-address@>=10.0.0 <10.7.4": "^10.7.4"
-  "qs@>=6.0.0 <6.16.1": "^6.16.1"
+  "qs@>=6.0.0 <6.16.1": "6.17.1"
+  "ws@>=8.0.0 <9.0.0": "8.23.1"
