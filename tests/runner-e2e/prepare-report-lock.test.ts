@@ -1,6 +1,6 @@
 import { mkdtemp, mkdir, readFile, writeFile, copyFile, realpath, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
@@ -8,6 +8,23 @@ import { parse } from 'yaml';
 import { prepareReportLock, refreshReportLock } from './prepare-report-lock.mjs';
 
 const pendingDependabotLock = process.env.PAPERCLIP_CI_PR_AUTHOR === 'dependabot[bot]';
+
+async function checkFrozenWorkspace(source: string, root: string) {
+  const files = execFileSync('git', [
+    'ls-files', '-z', '--', '.npmrc', 'pnpm-workspace.yaml', ':(glob)**/package.json', 'patches/**',
+  ], { cwd: source, encoding: 'utf8' }).split('\0').filter(Boolean);
+  for (const file of files) {
+    const dest = path.join(root, file);
+    await mkdir(path.dirname(dest), { recursive: true });
+    await copyFile(path.join(source, file), dest);
+  }
+  const result = spawnSync('pnpm', [
+    'install', '--lockfile-only', '--frozen-lockfile', '--ignore-scripts', '--offline',
+    '--store-dir', path.join(root, 'store'),
+  ], { cwd: root, env: { ...process.env, CI: 'true' }, timeout: 25_000, encoding: 'utf8' });
+  if (result.error) throw result.error;
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+}
 
 it.skipIf(pendingDependabotLock).each(['valid', 'unknown-lock', 'changed-patch', 'wrong-output'])(
   'installs only the reviewed dependency correction: %s', async variant => {
@@ -40,25 +57,23 @@ it.skipIf(pendingDependabotLock).each(['valid', 'unknown-lock', 'changed-patch',
         expect(createHash('sha256').update(await readFile(lock)).digest('hex')).toBe(policy.outputSha256);
         expect(await prepareReportLock(root)).toBe('already-reviewed');
         const reviewed = parse(await readFile(lock, 'utf8'));
-        const ui = JSON.parse(await readFile(path.resolve(here, '../../ui/package.json'), 'utf8'));
-        const workspace = parse(await readFile(path.resolve(here, '../../pnpm-workspace.yaml'), 'utf8'));
-        const routerOverride = 'react-router-dom@>=7.0.0 <7.18.5';
-        // The prior reviewed proof can predate this override. Once the proof
-        // includes it, check the effective specifier against the workspace.
-        const reviewedRouterOverride = reviewed.overrides?.[routerOverride];
-        if (reviewedRouterOverride !== undefined) {
-          expect(reviewedRouterOverride).toBe(workspace.overrides[routerOverride]);
-        }
+        const source = path.resolve(here, '../..');
+        const ui = JSON.parse(await readFile(path.join(source, 'ui/package.json'), 'utf8'));
+        let hasRewrittenSpecifier = false;
         for (const [name, specifier] of Object.entries(ui.dependencies)) {
           const entry = reviewed.importers.ui.dependencies[name];
-          const expectedSpecifier = name === 'react-router-dom' && specifier === '^7.18.4'
-            ? reviewedRouterOverride ?? specifier
-            : specifier;
-          expect(entry.specifier, name).toBe(expectedSpecifier);
-          if (entry.version.startsWith('link:')) continue;
+          if (entry.version.startsWith('link:')) {
+            expect(entry.specifier, name).toBe(specifier);
+            continue;
+          }
+          hasRewrittenSpecifier ||= entry.specifier !== specifier;
           expect(reviewed.packages, name).toHaveProperty(`${name}@${entry.version.split('(')[0]}`);
           expect(reviewed.snapshots, name).toHaveProperty(`${name}@${entry.version}`);
         }
+        // The report proof can lag manifest-only PRs until the trusted refresh.
+        // Equal UI specifiers keep their existing coverage during that window.
+        // Any rewritten specifier must pass pnpm against the source workspace.
+        if (hasRewrittenSpecifier) await checkFrozenWorkspace(source, root);
       } else {
         await expect(prepareReportLock(root)).rejects.toThrow();
         expect(await readFile(lock)).toEqual(variant === 'unknown-lock' ? Buffer.from('unknown\n') : input);
