@@ -25,7 +25,6 @@ import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { activityService } from "../services/activity.js";
 import { listIssueNavigationState, listIssueReadAuthzRows, listIssueSummaries } from "../services/issue-summaries.js";
 import { listIssueStatusBlockerAttention } from "../services/issue-status-presentation.js";
-import { assertNoCaseHandoffMutation } from "../services/heartbeat/case-handoff-lifecycle.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { recordNativeHumanSelfHandoff } from "../services/native-runtime/native-human-self-handoff.js";
 import { recordChildTaskRead, recordChildTaskReads } from "../services/native-runtime/native-child-completion-delivery.js";
@@ -137,6 +136,7 @@ import {
   createIssueThreadInteractionSchema,
   createIssueWorkProductSchema,
   createIssueLabelSchema,
+  updateIssueLabelSchema,
   createAcceptedPlanDecompositionSchema,
   checkoutIssueSchema,
   createDocumentAnnotationCommentSchema,
@@ -3845,7 +3845,10 @@ export function issueRoutes(
   const executionWorkspacesSvc = executionWorkspaceServiceDirect(db, { pluginWorkerManager: opts.pluginWorkerManager });
   const workProductsSvc = workProductService(db);
   const activitySvc = activityService(db);
-  const issueRunPresence = issueRunPresenceService(db, { heartbeat, getAgentById: (id) => agentsSvc.getById(id) });
+  const issueRunPresence = issueRunPresenceService(db, {
+    heartbeat,
+    getAgentIdentityById: (id) => agentsSvc.getIdentityById(id),
+  });
   const documentsSvc = documentService(db);
   const artifactReviewDocumentsSvc = artifactReviewDocumentService(db, storage);
   const companySkillsSvc = companySkillService(db);
@@ -5978,7 +5981,6 @@ export function issueRoutes(
     await assertAgentInteraction(db, { companyId: issue.companyId, actorAgentId: req.actor.agentId,
       operation: "comment", issueId: issue.id,
       texts: [typeof req.body?.body === "string" ? req.body.body : "", typeof req.body?.comment === "string" ? req.body.comment : ""] });
-    if (req.actor.runId) await assertNoCaseHandoffMutation(db, req.actor.runId, issue.id);
     const actorAgentId = req.actor.agentId;
     if (!actorAgentId) {
       res.status(403).json({ error: "Agent authentication required" });
@@ -8249,11 +8251,19 @@ export function issueRoutes(
     }
   }
 
-  async function resolveIssueRouteId(rawId: string): Promise<string> {
+  async function resolveIssueRouteId(req: Request, rawId: string): Promise<string> {
     const identifier = normalizeIssueReferenceIdentifier(rawId);
     if (identifier) {
-      const issue = await svc.getByIdentifier(identifier);
+      const issue = req.method === "GET"
+        ? await memoizeIssueRead(req, identifier, () => svc.getByIdentifier(identifier))
+        : await svc.getByIdentifier(identifier);
       if (issue) {
+        // Seed the per-request memo under the resolved UUID so the route
+        // handler's `getIssueById(req, req.params.id)` does not re-read the
+        // entire issue, labels, and watchdogs a second time.
+        if (req.method === "GET") {
+          void memoizeIssueRead(req, issue.id, () => Promise.resolve(issue));
+        }
         return issue.id;
       }
     }
@@ -8445,7 +8455,7 @@ export function issueRoutes(
   // Resolve issue identifiers (e.g. "PAP-39") to UUIDs for all /issues/:id routes
   router.param("id", async (req, res, next, rawId) => {
     try {
-      req.params.id = await resolveIssueRouteId(rawId);
+      req.params.id = await resolveIssueRouteId(req, rawId);
       next();
     } catch (err) {
       next(err);
@@ -8455,7 +8465,7 @@ export function issueRoutes(
   // Resolve issue identifiers (e.g. "PAP-39") to UUIDs for company-scoped attachment routes.
   router.param("issueId", async (req, res, next, rawId) => {
     try {
-      req.params.issueId = await resolveIssueRouteId(rawId);
+      req.params.issueId = await resolveIssueRouteId(req, rawId);
       next();
     } catch (err) {
       next(err);
@@ -8811,7 +8821,8 @@ export function issueRoutes(
    */
   async function readChatBootstrapPayload(req: Request, issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>) {
     const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
-    const [issueCore, recentCommentsAndFacts, recentActivity, recentRuns, interactions, attachments, liveRuns, activeRun] = await Promise.all([
+    const presencePromise = issueRunPresence.presenceForIssue(issue);
+    const [issueCore, recentCommentsAndFacts, recentActivity, recentRuns, interactions, attachments, presence] = await Promise.all([
       readIssueCore(req, issue),
       readRecentComments(issue).then(async (recentComments) => ({
         recentComments,
@@ -8823,11 +8834,13 @@ export function issueRoutes(
         ),
       })),
       activitySvc.forIssue(issue.id, 50, issue.companyId).then(rows => activitySvc.withActorNames(rows)),
-      activitySvc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, { skipLivenessBackfill: true }),
-      issueThreadInteractionService(db).listForIssue(issue.id),
+      activitySvc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, {
+        skipLivenessBackfill: true,
+        precomputedExecutionProjections: presencePromise.then((result) => result.executionProjections),
+      }),
+      issueThreadInteractionService(db).listForIssue(issue.id, issue),
       svc.listAttachments(issue.id).then((rows) => rows.map(withContentPath)),
-      issueRunPresence.liveRuns(issue),
-      issueRunPresence.activeRun(issue),
+      presencePromise,
     ]);
     return {
       issue: issueCore,
@@ -8836,8 +8849,8 @@ export function issueRoutes(
       recentRuns,
       interactions,
       attachments,
-      liveRuns,
-      activeRun,
+      liveRuns: presence.liveRuns,
+      activeRun: presence.activeRun,
     };
   }
 
@@ -9779,6 +9792,45 @@ export function issueRoutes(
     },
   );
 
+  router.patch(
+    "/labels/:labelId",
+    validate(updateIssueLabelSchema),
+    async (req, res) => {
+      const labelId = req.params.labelId as string;
+      const existing = await getAccessibleResource(
+        req,
+        res,
+        svc.getLabelById(labelId),
+        "Label not found",
+      );
+      if (!existing) return;
+      const updated = await svc.updateLabel(labelId, req.body);
+      if (!updated) {
+        res.status(404).json({ error: "Label not found" });
+        return;
+      }
+      const actor = getActorInfo(req);
+      await logActivity(db, {
+        companyId: updated.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "label.updated",
+        entityType: "label",
+        entityId: updated.id,
+        details: {
+          name: updated.name,
+          labelKey: updated.labelKey,
+          labelValue: updated.labelValue,
+          color: updated.color,
+        },
+      });
+      res.json(updated);
+    },
+  );
+
   router.delete("/labels/:labelId", async (req, res) => {
     const labelId = req.params.labelId as string;
     const existing = await getAccessibleResource(
@@ -10329,6 +10381,7 @@ export function issueRoutes(
       currentExecutionWorkspace,
       workProducts,
       createdFrom,
+      rawStalledDependencies,
     ] = await Promise.all([
       timing.time("project_goal", () => resolveIssueProjectAndGoal(issue, { workspaceProvider: false })),
       timing.time("ancestors", () => svc.getAncestors(issue.id, { parentId: issue.parentId })),
@@ -10358,40 +10411,65 @@ export function issueRoutes(
         : Promise.resolve(null)),
       timing.time("work_products", () => workProductsSvc.listForIssue(issue.id)),
       timing.time("created_from", () => resolveVisibleIssueCreationSource(req, issue)),
+      timing.time("stalled_dependencies", () =>
+        listStalledDependencies(db, { companyId: issue.companyId, issueId: issue.id }),
+      ),
     ]);
-    const [recoveryActionsByRelationIssue, revalidatedActiveRecoveryAction, mentionedProjects, stalledDependencies] = await Promise.all([
+    // When there is no active recovery action, revalidation is a no-op, so
+    // `executionBlocker` and `interruption` can overlap directly with Wave 2.
+    const revalidatePromise = activeRecoveryAction
+      ? timing.time("revalidate_recovery", () => revalidateActiveSourceRecoveryForRead({
+          issue,
+          trigger: "read_projection",
+          actor: getActorInfo(req),
+          activeRecoveryAction,
+        }))
+      : Promise.resolve(null);
+    const executionBlockerPromise = revalidatePromise.then(() =>
+      timing.time("execution_blocker", () =>
+        getExecutionBlocker(db, issue.companyId, issue.id, { lockedIssue: issue }),
+      ),
+    );
+    const interruptionPromise = revalidatePromise.then(() =>
+      taskInterruptionPresentation(db, issue),
+    );
+    const [
+      recoveryActionsByRelationIssue,
+      revalidatedActiveRecoveryAction,
+      mentionedProjects,
+      stalledDependencies,
+      visibleReferenceSummary,
+      visibleProject,
+      executionBlocker,
+      interruption,
+    ] = await Promise.all([
       timing.time("relation_recovery", () => relationRecoveryActionMap(recoveryActionsSvc, issue.companyId, relations)),
-      timing.time("revalidate_recovery", () => revalidateActiveSourceRecoveryForRead({
-        issue,
-        trigger: "read_projection",
-        actor: getActorInfo(req),
-        activeRecoveryAction,
-      })),
+      revalidatePromise,
       timing.time("mentioned_projects", () => mentionedProjectIds.length > 0
         ? projectsSvc.listByIds(issue.companyId, mentionedProjectIds)
         : Promise.resolve([])),
       // Children and blockers stalled on the board, shown on this page so the
       // board can act without opening each one. Unreadable issues are omitted.
-      timing.time("stalled_dependencies", async () => {
-        const stalled = await listStalledDependencies(db, { companyId: issue.companyId, issueId: issue.id });
-        if (stalled.length === 0) return stalled;
-        const readable = await readableIssueIds(req, issue.companyId, stalled.map(entry => entry.stalledIssueId));
-        return stalled.filter(entry => readable.has(entry.stalledIssueId));
-      }),
+      rawStalledDependencies.length === 0
+        ? Promise.resolve(rawStalledDependencies)
+        : readableIssueIds(req, issue.companyId, rawStalledDependencies.map(entry => entry.stalledIssueId))
+            .then((readable) => rawStalledDependencies.filter(entry => readable.has(entry.stalledIssueId))),
+      redactIssueReferenceEdges(req, issue.companyId, referenceSummary),
+      visibleIssueProject(req, project),
+      executionBlockerPromise,
+      interruptionPromise,
     ]);
     const relationsWithRecoveryActions = withRecoveryActionsOnRelationSummaries(
       relations, recoveryActionsByRelationIssue,
     );
-    const [visibleRelations, visibleReferenceSummary, visibleProject, mentionedProjectVisibility] = await Promise.all([
+    const [visibleRelations, mentionedProjectVisibility] = await Promise.all([
       redactIssueRelationEdges(req, issue.companyId, relationsWithRecoveryActions),
-      redactIssueReferenceEdges(req, issue.companyId, referenceSummary),
-      visibleIssueProject(req, project),
-      Promise.all(mentionedProjects.map((mentionedProject) => canActorReadProject(req, mentionedProject))),
+      mentionedProjects.length > 0
+        ? Promise.all(mentionedProjects.map((mentionedProject) => canActorReadProject(req, mentionedProject)))
+        : Promise.resolve([] as boolean[]),
+      recordAgentChildTaskRead(db, req, issue),
     ]);
     const visibleMentionedProjects = mentionedProjects.filter((_, index) => mentionedProjectVisibility[index]);
-    // Recovery revalidation may change the blocker; read it afterwards.
-    const executionBlocker = await timing.time("execution_blocker", () => getExecutionBlocker(db, issue.companyId, issue.id));
-    await recordAgentChildTaskRead(db, req, issue);
     res.setHeader("Server-Timing", timing.header());
     res.json({
       ...stripIssueClaimTokenHash(issue),
@@ -10402,7 +10480,7 @@ export function issueRoutes(
       ...(reviewAttention ? { reviewAttention } : {}),
       successfulRunHandoff: successfulRunHandoffStates.get(issue.id) ?? null,
       executionBlocker,
-      interruption: await taskInterruptionPresentation(db, issue),
+      interruption,
       scheduledRetry,
       activeRecoveryAction: revalidatedActiveRecoveryAction,
       // Always present, so a cleared stall replaces the cached list.
@@ -18421,30 +18499,20 @@ export function issueRoutes(
     description?: string | null;
     conversationAgentId?: string | null;
   }) {
-    if (issue.conversationAgentId) {
-      const recent = await svc.listComments(issue.id, { companyId: issue.companyId, order: "desc", limit: 21 });
-      const comments = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, recent.slice(0, 20));
+    const window = await svc.listRecentCommentWindow(issue);
+    const comments = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, window.comments);
+    if (window.conversation) {
       return runRedactions.redactForIssue(issue.companyId, issue.id, {
         comments,
-        latestCommentId: comments[0]?.id ?? null,
-        oldestCommentId: comments.at(-1)?.id ?? null,
-        hasMore: recent.length > 20,
+        latestCommentId: window.latestCommentId,
+        oldestCommentId: window.oldestCommentId,
+        hasMore: window.hasMore,
       });
     }
-    const [recent, human, firstInstruction] = await Promise.all([
-      svc.listComments(issue.id, { companyId: issue.companyId, order: "desc", limit: 7 }),
-      svc.listComments(issue.id, { companyId: issue.companyId, order: "desc", limit: 1, humanOnly: true }),
-      issue.description?.trim()
-        ? Promise.resolve([])
-        : svc.listComments(issue.id, { companyId: issue.companyId, order: "asc", limit: 1, humanOnly: true }),
-    ]);
-    const comments = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id,
-      [...new Map([...firstInstruction, ...human, ...recent.slice(0, 4)].map((comment) => [comment.id, comment])).values()]);
-    const included = new Set(comments.map((comment) => comment.id));
     return runRedactions.redactForIssue(issue.companyId, issue.id, {
       comments,
-      latestCommentId: recent[0]?.id ?? null,
-      hasMore: recent.slice(4).some((comment) => !included.has(comment.id)),
+      latestCommentId: window.latestCommentId,
+      hasMore: window.hasMore,
     });
   }
 

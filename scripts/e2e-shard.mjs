@@ -31,7 +31,6 @@ export const SERIAL_SPECS = [
   "agent-configuration-revisions.spec.ts",
   "agent-configuration.spec.ts",
   "ai-personal-connection-recovery.spec.ts",
-  "cases-read-only.spec.ts",
   "classic-workspace.spec.ts",
   "composer-stop.spec.ts",
   "connection-intents.spec.ts",

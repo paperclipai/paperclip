@@ -664,6 +664,10 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       expect(observedCommands).toEqual({
         commands: [
           {
+            command: "connect",
+            description: "Link your Telegram account to Paperclip",
+          },
+          {
             command: "task",
             description: "Start or continue a Paperclip task",
           },

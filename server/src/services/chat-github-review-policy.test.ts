@@ -366,6 +366,13 @@ describe("GitHub score validation", () => {
 describe("GitHub task message guidance", () => {
   const input = () => ({ event: "mention" as const, policy: defaultGitHubReviewPolicy(), repository: "test/repo",
     thread: "github:test/repo:issue:5", sender: { id: "42", login: "octocat" }, message: "@maya u there?" });
+  it.each(["automatic", "mention", "comment"] as const)("shows the coverage note limit for %s reviews", (event) => {
+    const prompt = event === "automatic"
+      ? githubReviewConfigurationPrompt(defaultGitHubReviewPolicy(), 1)
+      : githubManualMessagePrompt({ ...input(), event });
+    expect(prompt).toContain("Each coverage.limitations entry must be at most 256 characters after trimming.");
+    expect(prompt).toContain("Check each entry before submitting");
+  });
   it("names the authorized person and makes tools own the reply without setup boilerplate", () => {
     const prompt = githubManualMessagePrompt(input());
     expect(prompt).toMatch(/^You were mentioned on GitHub\. Your task is to respond to the authorized person \(octocat\)/);

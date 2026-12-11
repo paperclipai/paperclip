@@ -57,7 +57,7 @@ PATCH /api/companies/{companyId}
 
 `issuePrefix` is optional. It must contain 1 to 10 letters. The server stores it in upper case.
 
-When the prefix changes, the server also moves the existing issue and case identifiers of the company to the new prefix. For example, `ACM-12` becomes `ROBO-12`. Links that contain the old prefix stop resolving.
+When the prefix changes, the server also moves the existing issue identifiers of the company to the new prefix. For example, `ACM-12` becomes `ROBO-12`. Links that contain the old prefix stop resolving.
 
 The server returns `409` if another company holds the prefix. It returns `422` if the prefix is the name of an app route, such as `SKILLS`. It also returns `422` on a managed instance, where the prefix follows the company name.
 

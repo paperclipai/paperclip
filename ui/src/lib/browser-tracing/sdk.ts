@@ -334,7 +334,10 @@ export function startTracingSdk(
     });
     span.end(time);
     // Vitals are usually reported as the tab hides; send them before unload.
-    if (document.visibilityState === "hidden") void provider.forceFlush();
+    // Export is best effort: an offline, blocked, or rejected ingest endpoint
+    // makes the flush reject, and nothing awaits it, so drop the failure here
+    // rather than surface it as an unhandled rejection.
+    if (document.visibilityState === "hidden") provider.forceFlush().catch(() => undefined);
   };
   onLCP(reportVital);
   onINP(reportVital);

@@ -345,9 +345,6 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     ) => {
       const budgetPublications: ActivityPublication[] = [];
       const result = await db.transaction(async (tx) => {
-        if (data.issuePrefix !== undefined) {
-          await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`paperclip:cases:${id}`}))`);
-        }
         if (data.status !== undefined || data.budgetMonthlyCents !== undefined) {
           await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, id)).for("no key update");
         }
@@ -414,7 +411,6 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           previousIssuePrefix: string;
           issuePrefix: string;
           issuesRekeyed: number;
-          casesRekeyed: number;
         } | null = null;
         if (prefixChange) {
           const rekeyed = await rekeyCompanyIssueIdentifiers(tx, {
@@ -428,7 +424,6 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             previousIssuePrefix: prefixChange.fromPrefix,
             issuePrefix: prefixChange.toPrefix,
             issuesRekeyed: rekeyed.issues,
-            casesRekeyed: rekeyed.cases,
           };
         }
 

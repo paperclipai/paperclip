@@ -26,6 +26,7 @@ import {
   validatePrpEvent,
   validatePrpStructuredRunResult,
 } from "../../vendor/paperclip-runner/index.js";
+import { assertNoRetiredCaseHandoffResult } from "./native-session-resume.js";
 
 export interface NativeRunStoreBinding {
   readonly companyId: string;
@@ -91,6 +92,7 @@ function validateBoundCompletion(
   result: unknown,
   terminal: unknown,
 ): { result: PrpStructuredRunResult; terminal: PrpTerminalState } {
+  assertNoRetiredCaseHandoffResult(result);
   const validated = validatePrpStructuredRunResult(result);
   if (!validated.ok) throw new Error("native_result_schema_invalid");
   assertTerminal(terminal);

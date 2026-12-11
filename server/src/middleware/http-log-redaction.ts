@@ -1,3 +1,5 @@
+import { isCredentialNamedKey } from "../credential-names.js";
+
 export const HTTP_LOG_REDACT_PATHS = [
   "req.headers.authorization",
   'req.headers["x-paperclip-source-run-token"]',
@@ -21,6 +23,8 @@ export const HTTP_LOG_REDACT_PATHS = [
   // Runtime GitHub capabilities authorize credential acquisition for a live run.
   'req.headers["x-paperclip-github-capability"]',
   'req.headers["x-paperclip-runner-scope-token"]',
+  'req.headers["x-paperclip-tool-gateway-token"]',
+  'req.headers["x-paperclip-claim-token"]',
   // Telegram's optional webhook verification header is a reusable bearer
   // secret sent on every provider callback.
   'req.headers["x-telegram-bot-api-secret-token"]',
@@ -39,3 +43,20 @@ export const HTTP_LOG_REDACT_PATHS = [
   "reqBody.redirectUrl",
   "errorContext.details.credentials",
 ] as const;
+
+export const REDACTED_HEADER_VALUE = "[Redacted]";
+
+export function isCredentialHeaderName(name: string): boolean {
+  return isCredentialNamedKey(name);
+}
+
+export function redactCredentialHeaders(
+  headers: Record<string, unknown>,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(headers).map(([name, value]) => [
+      name,
+      value !== undefined && isCredentialHeaderName(name) ? REDACTED_HEADER_VALUE : value,
+    ]),
+  );
+}

@@ -1029,6 +1029,7 @@ describe.each(["legacy", "native"] as const)("%s task history readiness", (runti
     const onAdd = async () => {};
     const indexSpy = vi.spyOn(runAnswerVisibility, "indexVisibleAgentCommentIdsByRun");
     const lookupSpy = vi.spyOn(runAnswerVisibility, "hasIndexedVisibleRunAnswer");
+    vi.useFakeTimers();
     try {
       const props = {
         issueId: "bulk-saved-chat",
@@ -1039,7 +1040,10 @@ describe.each(["legacy", "native"] as const)("%s task history readiness", (runti
         comments,
       };
       render(<TaskChatThread {...props} />);
-      await settleThreadLayout();
+      for (let frame = 0; frame < 3; frame++) {
+        await act(async () => { vi.advanceTimersToNextFrame(); });
+      }
+      expect(container.querySelector('[data-testid="task-chat-thread"] > [aria-busy="false"]')).not.toBeNull();
       expect(transcriptHookRuns.native.at(-1)).toEqual([]);
       expect(transcriptHookRuns.legacy.at(-1)).toEqual([]);
       expect(indexSpy).toHaveBeenCalledTimes(1);
@@ -1052,6 +1056,7 @@ describe.each(["legacy", "native"] as const)("%s task history readiness", (runti
     } finally {
       indexSpy.mockRestore();
       lookupSpy.mockRestore();
+      vi.useRealTimers();
     }
   });
 
