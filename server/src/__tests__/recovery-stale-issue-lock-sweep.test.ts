@@ -1,5 +1,5 @@
 import { persistHeartbeatRunProcessMetadata } from "../services/heartbeat/run-lifecycle.js";
-import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
+import { currentLegacyProcessSpaces, currentProcessSpaceHash } from "../services/controller-process-identity.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
@@ -1279,6 +1279,21 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
       .from(heartbeatRuns).where(eq(heartbeatRuns.id, runningRunId));
     expect(run).toEqual({ status: "running", errorCode: "process_detached" });
   });
+
+  it.skipIf(process.platform !== "darwin")(
+    "settles a legacy run recorded under this boot's earlier PID-space name",
+    async () => {
+      const { runningRunId } = await seed();
+      const [legacyName] = currentLegacyProcessSpaces().slice(1, 2);
+      expect(legacyName).toBeDefined();
+      await db.update(heartbeatRuns).set({ processPid: 2_000_000_000, processHostHash: legacyName,
+        updatedAt: new Date(Date.now() - 10 * 60_000) }).where(eq(heartbeatRuns.id, runningRunId));
+      await heartbeatService(db).reapOrphanedRuns({ staleThresholdMs: 5 * 60_000 });
+      const [run] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+        .from(heartbeatRuns).where(eq(heartbeatRuns.id, runningRunId));
+      expect(run).toEqual({ status: "failed", errorCode: "process_lost" });
+    },
+  );
 
   it("never releases a legacy run whose child is unprovable, and names Stop as the way out", async () => {
     const { runningRunId } = await seed();
