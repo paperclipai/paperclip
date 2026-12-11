@@ -99,6 +99,16 @@ it for the router, for `fetch`, for WebSocket connections, for the service worke
 plugin frames and for asset links. Agents receive a runtime API URL that already
 carries the base path.
 
+The URLs that Paperclip gives to other services carry the base path too: the tool
+OAuth callback, the Slack search callback, the Paperclip Cloud enrollment callback,
+the Slack chat OAuth callbacks, and the GitHub chat App manifest (homepage, setup,
+redirect and identity callback URLs). A redirect to a root-relative path keeps the
+base path when the request arrived under it.
+
+Chat webhook URLs (Slack events, GitHub App webhooks, Telegram) do not add the base
+path. A request that reaches the host root still works, so expose
+`/api/chat-webhooks/` at the host root, the same way as the MCP endpoints.
+
 ```
 PAPERCLIP_BASE_PATH=/_paperclip
 ```

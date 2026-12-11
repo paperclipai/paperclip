@@ -58,6 +58,7 @@ import {
 } from "../activity-log.js";
 
 import type { EndpointRecord } from "./runtime-types.js";
+import { slackChatOAuthCallbackUrl } from "../connectors/slack/setup/callback-urls.js";
 type ChatEndpointsOptions = {
   endpointRecord: (endpointId: string) => Promise<EndpointRecord | null>;
   CAPABILITIES: Record<ChatProvider, ChatAdapterCapabilities>;
@@ -240,7 +241,7 @@ function providerSetupState(
       const [registration] = await db.select().from(chatSlackRegistrations).where(eq(chatSlackRegistrations.endpointId, endpointId));
       result.setup.slackRegistration = registration ? slackRegistrationProjection(registration) : undefined;
       const publicOrigin = getPublicBaseUrl();
-      result.setup.slackOAuthCallbackUri = publicOrigin ? `${publicOrigin}/api/chat-slack/oauth/callback` : null;
+      result.setup.slackOAuthCallbackUri = publicOrigin ? slackChatOAuthCallbackUrl(publicOrigin) : null;
     }
     return result;
   }
