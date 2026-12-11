@@ -417,6 +417,8 @@ The shared Plan story additionally retains draft and revised task screenshots pr
 retained only after tenant setup; authentication pages are excluded. Browser state, login codes, raw
 errors, credentials, request headers, and auth screenshots are excluded. All
 Cloud evidence is private; the public history publisher rejects these bundles.
+After the product region appears, element capture has up to five seconds within
+the campaign deadline. A capture timeout is reported as `product_screenshot_timeout`.
 The private provider uses conditional S3 identity/stack leases and intent/receipt
 ownership manifests. An expired lease permits cleanup recovery, not reuse.
 

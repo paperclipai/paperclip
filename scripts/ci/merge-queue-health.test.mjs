@@ -58,10 +58,25 @@ test("missing proof is bounded and a moved base invalidates a previously healthy
   await assert.rejects(waitForHealthyMaster(fixture({ moved: true })), /Master moved/);
 });
 
-test("a speculative candidate survives its predecessor merging and qualifies the new master", async () => {
+test("a speculative candidate survives both before and after its predecessor merges", async () => {
   const f = fixture({ speculative: true });
   assert.equal(await currentQueueBase(f), "c".repeat(40));
   assert.deepEqual(await waitForHealthyMaster(f), { sha: "c".repeat(40), runId: 12, attempt: 2, jobId: 20 });
+
+  const masterSha = "0".repeat(40);
+  const stackedOnUnmergedPredecessor = {
+    baseSha,
+    headSha,
+    headRef: ref,
+    api: async path => {
+      if (path.endsWith(`/git/ref/${ref.slice(5)}`)) return { ref, object: { sha: headSha } };
+      if (path.endsWith("/git/ref/heads/master")) return { ref: "refs/heads/master", object: { sha: masterSha } };
+      if (path.endsWith(`/compare/${baseSha}...${masterSha}`)) return { status: "behind" };
+      if (path.endsWith(`/compare/${masterSha}...${headSha}`)) return { status: "ahead" };
+      assert.fail(`Unexpected API path ${path}`);
+    },
+  };
+  assert.equal(await currentQueueBase(stackedOnUnmergedPredecessor), masterSha);
 });
 
 test("a replaced queue candidate cannot start or finish verification", async () => {

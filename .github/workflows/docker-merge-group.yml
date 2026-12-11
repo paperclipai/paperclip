@@ -23,6 +23,7 @@ concurrency:
 
 jobs:
   macos_runner_runtime:
+    if: vars.CORE_RELEASE_AWS_ENABLED != 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event.merge_group.base_ref == 'refs/heads/master'
     uses: ./.github/workflows/macos-runner-runtime.yml
     permissions:
       contents: read
@@ -30,7 +31,7 @@ jobs:
 
   runner_image:
     name: Resolve the Runner image of this commit
-    if: vars.RUNNER_IMAGE_CONSUME_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event.merge_group.base_ref == 'refs/heads/master'
+    if: vars.CORE_RELEASE_AWS_ENABLED != 'true' && vars.RUNNER_IMAGE_CONSUME_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event.merge_group.base_ref == 'refs/heads/master'
     continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -109,7 +110,7 @@ jobs:
 
   build:
     needs: [macos_runner_runtime, runner_image]
-    if: ${{ !cancelled() && needs.macos_runner_runtime.result == 'success' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event.merge_group.base_ref == 'refs/heads/master' }}
+    if: ${{ !cancelled() && vars.CORE_RELEASE_AWS_ENABLED != 'true' && needs.macos_runner_runtime.result == 'success' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event.merge_group.base_ref == 'refs/heads/master' }}
     strategy:
       fail-fast: false
       matrix:

@@ -645,6 +645,7 @@ const support = await getEmbeddedPostgresTestSupport();
         .from(executionWorkspaces)
         .where(eq(executionWorkspaces.id, workspace!.id));
       expect(failed.status).toBe("cleanup_failed");
+      expect(failed.cleanupReason).toMatch(/^issue_terminal \| /);
       expect(failed.metadata?.workspaceProviderRemoval).toBeUndefined();
       expect(failed.metadata?.terminalCleanupRetry).toMatchObject({ failures: 1, failure: { kind: "transport" },
         retryAt: new Date(clock + 300_000).toISOString() });
@@ -657,7 +658,26 @@ const support = await getEmbeddedPostgresTestSupport();
         .where(eq(executionWorkspaces.id, workspace!.id));
       expect(removed.metadata?.workspaceProviderRemoved).toBe(true);
       expect(removed.status).toBe("archived");
+      // The settled row still says the terminal reaper closed it. Reopening
+      // the task relies on this to restore the workspace before preparation.
+      expect(removed.cleanupReason).toBe("issue_terminal");
       expect(removed.metadata).not.toHaveProperty("terminalCleanupRetry");
+    });
+    it("settles a manually closed workspace's retried removal without marking it terminal-reaped", async () => {
+      const f = await fixture();
+      const workspace = await preparePluginWorkspace(db, f.workers, f.input);
+      f.loseRemoval();
+      await db
+        .update(executionWorkspaces)
+        .set({ status: "cleanup_failed", closedAt: new Date(), cleanupReason: "storage provider timed out" })
+        .where(eq(executionWorkspaces.id, workspace!.id));
+      await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, f.runId));
+      const [closed] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace!.id));
+      await expect(removePluginWorkspace(db, f.workers, closed!, "a".repeat(40))).rejects.toThrow("incomplete");
+      const [pending] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace!.id));
+      await removePluginWorkspace(db, f.workers, pending!, "a".repeat(40));
+      const [row] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace!.id));
+      expect(row).toMatchObject({ status: "archived", cleanupReason: null, metadata: { workspaceProviderRemoved: true } });
     });
     it("prepares a durable reference without a local checkout or agent allocation", async () => {
       const f = await fixture();
