@@ -56,7 +56,7 @@ import { proveOwnerGone } from "../owner-proof.js";
 import { preparingControllerOwnerStamp } from "../native-runtime/native-owner-stamps.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { readEnvironmentStopFailure, type PluginEnvironmentStopFailure } from "@paperclipai/plugin-sdk";
-import { runUsedConversationAdapter } from "../conversation-continuation.js";
+import { historicalAdapterType, isLocalConversationAdapter, runUsedConversationAdapter } from "../conversation-continuation.js";
 import { legacyExecutionNeedsReconciliationWithEvidence, terminalizeLegacyExecution } from "../legacy-execution-recovery.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { randomUUID } from "node:crypto";
@@ -2539,6 +2539,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     return settlement ?? null;
   }
 
+  async function launchedAsSessionedLocalAgent(run: Pick<HeartbeatRun, "id" | "companyId" | "runnerProfileJson">,
+    dispatchAdapterType: string | null) {
+    const launchAdapterType = dispatchAdapterType ?? await historicalAdapterType(db, run);
+    return launchAdapterType !== null && isLocalConversationAdapter(launchAdapterType);
+  }
+
   async function recoverActiveExecutions(scope: RecoveryScope = {}, options: {
     staleThresholdMs?: number; resumedRunIds?: Set<string>;
   } = {}) {
@@ -2550,6 +2556,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       .select({
         run: activeRecoveryRunColumns,
         adapterType: agents.adapterType,
+        dispatchAdapterType: sql<string | null>`${heartbeatRuns.runnerProfileJson} #>> '{adapterDispatch,adapterType}'`,
         nativeCoordinatorPhase: nativeRunFinalizations.phase,
         nativeRecoveryState: nativeRunFinalizations.recoveryState,
         nativeControllerBootId: nativeRunFinalizations.controllerBootId,
@@ -2650,6 +2657,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     for (const {
       run,
       adapterType,
+      dispatchAdapterType,
       nativeCoordinatorPhase,
       nativeRecoveryState,
       nativeControllerBootId,
@@ -2813,7 +2821,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // by the orphan sweep (for example the `process` adapter) must never be
       // released while its child may still work.
       const legacyProcessProof = !nativeRun && (checksPersistedChildLiveness || run.processPid != null || run.processGroupId != null)
-        ? await proveRunProcessGone(run, "legacy_run_process") : null;
+        ? await proveRunProcessGone(run, "legacy_run_process", undefined,
+          { sessionedLocalAgent: await launchedAsSessionedLocalAgent(run, dispatchAdapterType) }) : null;
+      if (legacyProcessProof?.reason === "previous_server_exiting") {
+        scope.onDeferredDeadline?.(Date.now() + 30_000);
+        continue;
+      }
       // Apply staleness threshold to avoid false positives
       if (staleThresholdMs > 0 && !priorBootSetupExpired && !legacyControllerGone && legacyProcessProof?.verdict !== "gone") {
         const refTime = run.updatedAt ? new Date(run.updatedAt).getTime() : 0;
