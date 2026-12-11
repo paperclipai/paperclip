@@ -1,7 +1,7 @@
 import { TaskVoiceLauncher } from "@/components/voice/TaskVoiceLauncher";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ExternalLink, Paperclip } from "lucide-react";
+import { ExternalLink, Paperclip, Settings } from "lucide-react";
 import type {
   ChatPublicationState,
   ChatFileTransferPhase,
@@ -553,8 +553,8 @@ function ConnectedTaskComposer({
       aria-label="External conversation"
       className={cn("task-context-notice space-y-3", className)}
     >
-      <div className="flex flex-wrap items-center gap-3">
-        <div className="flex min-w-0 flex-1 basis-64 items-center gap-3">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-2.5 sm:gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-3 sm:basis-64">
           <AppLogo
             name={providerNames[binding.provider]}
             brandKey={binding.provider}
@@ -573,9 +573,14 @@ function ConnectedTaskComposer({
             </p>
           </div>
         </div>
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <Button asChild size="icon-sm" variant="ghost" className="shrink-0 text-muted-foreground hover:text-foreground sm:order-3">
+          <Link to={`/apps/chat/${binding.endpointId}/conversations`} aria-label="Connection settings" title="Connection settings">
+            <Settings className="size-4" aria-hidden="true" />
+          </Link>
+        </Button>
+        <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:order-2 sm:w-auto">
           {binding.externalUrl && (
-            <Button asChild size="sm" variant="outline">
+            <Button asChild size="sm" variant="outline" className="flex-1 sm:flex-initial">
               <a href={binding.externalUrl} target="_blank" rel="noreferrer">
                 Open {providerNames[binding.provider]} <ExternalLink />
               </a>
@@ -584,14 +589,10 @@ function ConnectedTaskComposer({
           <Button
             size="sm"
             variant="outline"
+            className="flex-1 sm:flex-initial"
             onClick={() => setComposing((value) => !value)}
           >
             Send to channel
-          </Button>
-          <Button asChild size="sm" variant="ghost">
-            <Link to={`/apps/chat/${binding.endpointId}/conversations`}>
-              Connection
-            </Link>
           </Button>
         </div>
       </div>

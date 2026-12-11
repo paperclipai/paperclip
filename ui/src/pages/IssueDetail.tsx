@@ -8495,8 +8495,21 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     </>
   );
 
+  const externallyConnectedBanner = (
+    <ExternallyConnectedTaskBanner
+      className={cn(shellSectionClass, !(taskChatShellEnabled && isMobile) && "mt-3")}
+      key={issue.id}
+      assigneeAgentId={issue.assigneeAgentId}
+      attachments={attachments ?? []}
+      companyId={issue.companyId}
+      issueId={issue.id}
+      issueCacheRefs={issueCacheRefs}
+    />
+  );
+
   const taskChatThreadHeader = taskChatShellEnabled ? (
     <>
+      {isMobile ? externallyConnectedBanner : null}
       {ancestorsNav}
       {createdFromNote}
       {issueHeaderBlock}
@@ -8533,15 +8546,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           {taskChatShellEnabled ? null : ancestorsNav}
           {taskChatShellEnabled ? null : createdFromNote}
 
-          <ExternallyConnectedTaskBanner
-            className={cn(shellSectionClass, "mt-3")}
-            key={issue.id}
-            assigneeAgentId={issue.assigneeAgentId}
-            attachments={attachments ?? []}
-            companyId={issue.companyId}
-            issueId={issue.id}
-            issueCacheRefs={issueCacheRefs}
-          />
+          {taskChatShellEnabled && isMobile ? null : externallyConnectedBanner}
 
           {resolvedDetailTab === "chat" && (
             <WorkspaceExportRecovery key={`workspace-export:${issue.activeRecoveryAction?.id ?? issue.id}`}

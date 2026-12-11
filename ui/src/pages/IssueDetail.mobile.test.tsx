@@ -105,6 +105,7 @@ const CHAT_ISSUE: Issue = {
 const testState = vi.hoisted(() => ({
   issue: null as Issue | null,
   issuesByRef: {} as Record<string, Issue>,
+  chatBinding: null as Record<string, unknown> | null,
   onPostComment: null as ((pathname: string, init?: RequestInit) => Promise<Response> | Response) | null,
   onPatchIssue: null as ((pathname: string, init?: RequestInit) => Promise<Response> | Response) | null,
 }));
@@ -257,7 +258,7 @@ function installMockFetch() {
       return json({ session: { id: "session-1", userId: "user-1" }, user: { id: "user-1", email: "riley@example.com", name: "Riley Board", image: null }, sentryDsn: null });
     }
     if (pathname === "/api/instance/settings/experimental") {
-      return json({ enableStreamlinedUi: true, enableAgentChat: true });
+      return json({ enableStreamlinedUi: true, enableAgentChat: true, enableChatConnectors: true });
     }
     if (pathname === "/api/workspace-preferences/me") {
       return json({ userId: "user-1", coordinatorWorkspaceEnabled: false, updatedAt: null });
@@ -320,6 +321,9 @@ function installMockFetch() {
         headers: { "Content-Type": "application/json" },
       });
     }
+    if (/^\/api\/issues\/[^/]+\/chat-binding$/.test(pathname)) {
+      return json(testState.chatBinding);
+    }
     if (/^\/api\/issues\/[^/]+\/(active-run|runner-goal)$/.test(pathname)) {
       return json(null);
     }
@@ -346,6 +350,7 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     resetRecentTasksForTests();
     testState.issue = BASE_ISSUE;
     testState.issuesByRef = {};
+    testState.chatBinding = null;
     testState.onPostComment = null;
     testState.onPatchIssue = null;
     restoreFetch = installMockFetch();
@@ -899,5 +904,36 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     });
     await flush();
     expect(document.activeElement).toBe(note);
+  });
+
+  it("renders the external connection banner inside the scrollable thread header on mobile", async () => {
+    testState.chatBinding = {
+      endpointId: "endpoint-gh",
+      provider: "github",
+      botLabel: "Paperclip",
+      externalLabel: "paperclipai/paperclip",
+      externalUrl: "https://github.com/paperclipai/paperclip/pull/24464",
+      conversationId: "conv-gh",
+      publicationState: null,
+      assignedAgentLocked: true,
+    };
+
+    await act(async () => {
+      root.render(
+        <Harness initialEntry="/PAP/issues/PAP-6794">
+          <BreadcrumbBar showPropertiesToggle={false} />
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+
+    const banner = container.querySelector('section[aria-label="External conversation"]');
+    const threadHeader = container.querySelector('[data-testid="task-chat-thread-header"]');
+    expect(banner).not.toBeNull();
+    expect(threadHeader).not.toBeNull();
+    expect(threadHeader?.contains(banner)).toBe(true);
   });
 });
