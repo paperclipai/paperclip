@@ -314,7 +314,7 @@
     "packages/shared/src/leading-user-command.test.ts": "3990464c95e6f7e1de078b817f3a296a50e53f78",
     "packages/shared/src/leading-user-command.ts": "d4bea3d1d76fcbf721f846f5adb47a58004a0497",
     "packages/shared/src/link-preview.test.ts": "136041c928343ad6272f43701b39cf95be255f3e",
-    "packages/shared/src/link-preview.ts": "b7431d4c30a12067e80e6806728b3ae7c7541f8f",
+    "packages/shared/src/link-preview.ts": "fa77787cb4024860a769c518612703286f981800",
     "packages/shared/src/linkedin-connectors.ts": "017f160d724d5a982d5e38b5a061dbc7f09e9df0",
     "packages/shared/src/markdown-work-products.test.ts": "7293d14ad45ec2b11b5deaab4ce070c36f7c9010",
     "packages/shared/src/markdown-work-products.ts": "16a88cfb717f325c247a516e78b47d53871b52ed",
