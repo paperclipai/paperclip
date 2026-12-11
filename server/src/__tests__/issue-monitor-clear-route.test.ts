@@ -34,7 +34,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const policy = normalizeIssueExecutionPolicy({ stages: [], monitor: {
       nextCheckAt: "2099-01-01T00:00:00.000Z", maxAttempts: 5, notes: "Check external result",
     } })!;
-    const initial = { status: "in_review", assigneeAgentId: agent!.id, executionPolicy: policy,
+    const initial = { status: "in_review", assigneeAgentId: agent!.id, executionPolicy: { ...policy },
       ...buildInitialIssueMonitorFields({ policy, status: "in_review", assigneeAgentId: agent!.id }), monitorAttemptCount: 4 };
     const monitorFields = kind === "residual"
       ? buildIssueMonitorTriggeredPatch({ issue: initial, policy, triggeredAt: new Date("2026-01-01T00:00:00Z") })
