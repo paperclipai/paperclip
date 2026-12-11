@@ -1,3 +1,4 @@
+import { slackActivityDiagnostic } from "../../lib/staff-slack-activity.js";
 import { connectionManagementService, type ConnectionManagementContext } from "../connection-management.js";
 import { providerEffectPayload } from "./provider-effects.js";
 
@@ -163,6 +164,8 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
   }
 
   async function readActivity(endpointId: string, page?: { limit: number; before?: { createdAt: string; id: string } }, managementContext?: ConnectionManagementContext) {
+    const record = await endpointRecord(endpointId);
+    if (!record) throw notFound("Chat endpoint not found");
     const limit = page ? page.limit + 1 : 100;
     // Match the millisecond precision of the public timestamp and use a UUID
     // tie-breaker so equal timestamps never skip records between pages.
@@ -395,6 +398,7 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
           status: row.state,
           summary: `${label} ${outcome}${duplicateCount ? ` · ${duplicateCount} duplicate${duplicateCount === 1 ? "" : "s"} ignored` : ""}`,
           detail: row.redactedError,
+          ...(record.endpoint.provider === "slack" ? slackActivityDiagnostic("delivery", row.redactedError) : {}),
           createdAt: row.createdAt.toISOString(),
           replayable:
             row.state === "failed" &&
@@ -421,6 +425,7 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
           status: projected.state,
           summary,
           detail: projected.redactedError ?? null,
+          ...(record.endpoint.provider === "slack" ? slackActivityDiagnostic("publication", projected.redactedError) : {}),
           createdAt: row.createdAt.toISOString(),
           replayable: !transfer && row.state === "failed",
           ...(projected.fileTransfer
