@@ -10,6 +10,8 @@ vi.mock("../../src/kube-client.js", async (importOriginal) => ({
   makeKubeClients: vi.fn(() => h.clients),
 }));
 
+vi.mock("../../src/tenant-orchestrator.js", () => ({ ensureTenant: vi.fn() }));
+
 import plugin from "../../src/plugin.js";
 
 const CONFIG = { inCluster: true, backend: "sandbox-cr" };
@@ -309,4 +311,40 @@ describe("onEnvironmentDestroyLease", () => {
     );
     expect(deleteCr).not.toHaveBeenCalled();
   });
+});
+
+it.each([
+  { environmentVersion: undefined, expectedVersion: "v1alpha1" },
+  { environmentVersion: "v1beta1", expectedVersion: "v1beta1" },
+])("acquires a Sandbox using $expectedVersion", async ({ environmentVersion, expectedVersion }) => {
+  await plugin.definition.setup!({
+    config: { get: vi.fn().mockResolvedValue({ sandboxApiVersion: "v1alpha1" }) },
+    logger: { info: vi.fn() },
+  } as never);
+  const createSandbox = vi.fn().mockResolvedValue({ metadata: { uid: "uid-1" } });
+  const readSandbox = vi.fn().mockResolvedValue(readySandboxCr("test-pod"));
+  const createSecret = vi.fn().mockResolvedValue({});
+  h.clients = {
+    custom: { createNamespacedCustomObject: createSandbox, getNamespacedCustomObject: readSandbox },
+    core: { createNamespacedSecret: createSecret },
+  };
+
+  const lease = await plugin.definition.onEnvironmentAcquireLease!({
+    driverKey: "kubernetes",
+    companyId: "acme",
+    environmentId: "env-1",
+    runId: "run-1",
+    config: { ...CONFIG, sandboxApiVersion: environmentVersion },
+  });
+  const apiVersion = `agents.x-k8s.io/${expectedVersion}`;
+  expect(createSandbox).toHaveBeenCalledWith(expect.objectContaining({
+    version: expectedVersion, body: expect.objectContaining({ apiVersion }),
+  }));
+  expect(readSandbox).toHaveBeenCalledWith(expect.objectContaining({ version: expectedVersion }));
+  expect(createSecret).toHaveBeenCalledWith(expect.objectContaining({
+    body: expect.objectContaining({
+      metadata: expect.objectContaining({ ownerReferences: [expect.objectContaining({ apiVersion, uid: "uid-1" })] }),
+    }),
+  }));
+  expect(lease.metadata).toMatchObject({ sandboxApiVersion: expectedVersion, podName: "test-pod" });
 });

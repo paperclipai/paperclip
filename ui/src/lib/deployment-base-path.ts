@@ -1,4 +1,4 @@
-import { withDeploymentBasePath, stripDeploymentBasePath } from "../../../packages/shared/src/deployment-base-path";
+import { withDeploymentBasePath, stripDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 
 export const deploymentBasePath = import.meta.env.BASE_URL.replace(/\/$/, "");
 

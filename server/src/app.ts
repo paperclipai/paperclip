@@ -1,4 +1,5 @@
-import { normalizeDeploymentBasePath, withDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
+import { deploymentRedirect } from "./http/deployment-redirect.js";
+import { normalizeDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 import { authorizationReadScope } from "./services/authorization-read-scope.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { startMcpClientMirrorSync } from "./services/public-mcp/client-mirror-sync.js";
@@ -541,13 +542,7 @@ export async function createApp(
 ) {
   const app = express();
   const deploymentPrefix = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH);
-  if (deploymentPrefix) {
-    app.use((_req, res, next) => {
-      const location = res.location.bind(res);
-      res.location = (target: string) => location(withDeploymentBasePath(target, deploymentPrefix));
-      next();
-    });
-  }
+  app.use(deploymentRedirect(deploymentPrefix));
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
   if (serverMetrics) app.use("/api", serverMetricsArrival());
   // First, so the reported server time includes admission and database waits.
