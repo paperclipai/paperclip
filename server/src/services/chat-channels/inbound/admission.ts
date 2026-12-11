@@ -118,11 +118,10 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         !staleActivation;
       if (
         endpointAccepting &&
-        (leasedChatProvider(endpoint.provider) ||
-          isLeasedChatEndpoint({
-            provider: endpoint.provider,
-            setup: currentEndpoint.setup,
-          })) &&
+        isLeasedChatEndpoint({
+          provider: endpoint.provider,
+          setup: currentEndpoint.setup,
+        }) &&
         runtimeContext &&
         !admittedDeliveryId
       ) {

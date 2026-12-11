@@ -7,7 +7,7 @@ import { currentSlackFormOwnerBinding, withSlackFormSubmissionEvidence } from ".
 import { githubReviewCheckService } from "./chat-github-checks.js";
 import { createSlackCloudEventIngress } from "./chat-channels/slack/cloud-ingress.js";
 import { createSlackCloudEnrollment, stageSlackCloudEnrollmentIntent, registerSlackCloudEnrollmentOwner } from "./chat-channels/slack/cloud-enrollment.js";
-import { isLeasedChatEndpoint, leasedChatProvider } from "./chat-channels/runtime/receiver-policy.js";
+import { isLeasedChatEndpoint, leasedChatProvider, receiverEligibleWhere } from "./chat-channels/runtime/receiver-policy.js";
 import { chatReceiverSchedule } from "./chat-channels/runtime/receiver-schedule.js";
 import { registerChatReceiverWork } from "./chat-channels/runtime/receiver-work.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
@@ -103,6 +103,7 @@ import { createTelegramInteractions } from "./chat-channels/telegram/interaction
 import {
   createTelegramPolledUpdateHandler,
   handleTelegramPollingFatalError,
+  processAcceptedTelegramUpdate,
 } from "./chat-channels/telegram/polling.js";
 import { createOutboundAttachments } from "./chat-channels/outbound-attachments.js";
 export { hydrateOutboundAttachment } from "./chat-channels/outbound-attachments.js";
@@ -135,7 +136,7 @@ import {
   MAX_INBOUND_TEXT,
   stableExternalPrincipalId,
 } from "./chat-channels/message-lifecycle.js";
-import { telegramLifecycleEventFromPayload, telegramIgnoresInboundMessage } from "./chat-channels/telegram/messages.js";
+import { telegramIgnoresInboundMessage } from "./chat-channels/telegram/messages.js";
 
 import {
   teamsWebhookLifecycleEventFromPayload, teamsRootMentionCanEnableSetupDestination, teamsOrphanFollowUp, teamsAttachmentReferenceText,
@@ -509,6 +510,29 @@ function absoluteBaseUrl(value: string | null | undefined): string | null {
   }
 }
 
+export function matchesExpectedRuntimeContext(
+  current: {
+    endpointRuntime: unknown;
+    version: string | undefined;
+    ownershipContext: RuntimeContext | undefined;
+  },
+  expected: RuntimeContext,
+): boolean {
+  if (
+    expected.endpointRuntime !== undefined &&
+    current.endpointRuntime !== expected.endpointRuntime
+  ) {
+    return false;
+  }
+  if (current.version !== undefined && current.version !== expected.version) {
+    return false;
+  }
+  if (current.ownershipContext && current.ownershipContext !== expected) {
+    return false;
+  }
+  return true;
+}
+
 export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const runtime = options.runtime ?? createChatRuntime();
   const githubManualMessages = new WeakMap<object, { policy: GitHubReviewPolicy; revision: number; event: "mention" | "comment" }>();
@@ -618,21 +642,18 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     endpointId: string,
     expectedContext?: RuntimeContext,
   ): Promise<boolean> {
-    if (expectedContext) {
-      if (
-        expectedContext.endpointRuntime !== undefined &&
-        runtime.get(endpointId) !== expectedContext.endpointRuntime
-      ) {
-        return false;
-      }
-      const currentVersion = runtimeVersions.get(endpointId);
-      if (currentVersion !== undefined && currentVersion !== expectedContext.version) {
-        return false;
-      }
-      const currentOwnership = discordGatewayOwnerships.get(endpointId);
-      if (currentOwnership && currentOwnership.context !== expectedContext) {
-        return false;
-      }
+    if (
+      expectedContext &&
+      !matchesExpectedRuntimeContext(
+        {
+          endpointRuntime: runtime.get(endpointId),
+          version: runtimeVersions.get(endpointId),
+          ownershipContext: discordGatewayOwnerships.get(endpointId)?.context,
+        },
+        expectedContext,
+      )
+    ) {
+      return false;
     }
     discardPhotonInboundMessages(liveInboundMessages, () => runtime.get(endpointId));
     runtimeLocalEpochs.set(endpointId, localRuntimeEpoch(endpointId) + 1);
@@ -1295,21 +1316,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           eq(toolConnections.companyId, chatEndpoints.companyId),
         ),
       )
-      .where(
-        and(
-          or(
-            inArray(chatEndpoints.provider, ["discord", "imessage-photon"]),
-            and(
-              eq(chatEndpoints.provider, "telegram"),
-              sql`${chatEndpoints.setup}->>'telegramTransport' = 'long_polling'`,
-            ),
-          ),
-          inArray(chatEndpoints.status, ["verifying", "active", "attention"]),
-          eq(toolConnections.status, "active"),
-          eq(toolConnections.enabled, true),
-          or(ne(chatEndpoints.status, "attention"), ne(toolConnections.healthStatus, "failed")),
-        ),
-      );
+      .where(receiverEligibleWhere());
     const eligibleIds = new Set(eligibleRows.map((row) => row.endpointId));
     await Promise.all(
       [...discordGatewayOwnerships.values()]
@@ -3162,7 +3169,19 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         // envelopes such as Slack slash commands.
       }
     }
-    if (
+    if (provider === "telegram" && response.ok && lifecyclePayload) {
+      await processAcceptedTelegramUpdate({
+        endpoint,
+        headers: lifecycleInspection.headers,
+        payload: lifecyclePayload,
+        acceptsProviderScope: (payload) =>
+          endpointRuntime.acceptsProviderScope(payload),
+        applyProviderLifecycleEffects: (ep, effects) =>
+          applyProviderLifecycleEffects(ep, effects, runtimeContext),
+        recordLifecycleDelivery: (input) =>
+          recordLifecycleDelivery(input, runtimeContext),
+      });
+    } else if (
       response.ok &&
       lifecyclePayload &&
       endpointRuntime.acceptsProviderScope(lifecyclePayload)
@@ -3204,14 +3223,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         )
         .catch(() => undefined);
     }
-    if (response.ok) {
+    if (response.ok && provider !== "telegram") {
       const lifecycle = githubInspection
         ? await githubSupplementalLifecycleFromRequest(githubInspection)
-        : provider === "telegram" && lifecyclePayload
-          ? telegramLifecycleEventFromPayload(lifecyclePayload)
-          : provider === "microsoft-teams"
-            ? teamsWebhookLifecycleEventFromPayload(lifecyclePayload, endpointRuntime)
-            : null;
+        : provider === "microsoft-teams"
+          ? teamsWebhookLifecycleEventFromPayload(lifecyclePayload, endpointRuntime)
+          : null;
       if (lifecycle) {
         await recordLifecycleDelivery(
           {

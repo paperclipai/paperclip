@@ -14,6 +14,7 @@ import { SlackSetupAdvanced } from "./SlackAppDetails";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { SlackToolsSettings, SlackSearchAccess } from "./SlackToolSettings";
 import { TelegramAvatarSettings } from "./telegram/TelegramAvatarStep";
+import { TelegramInviteDialog, TelegramSettingsSection } from "./telegram/TelegramEndpointSections";
 import { telegramBotLink } from "./telegram/setup-state";
 import { ChatCommunicationInstructions } from "./ChatCommunicationInstructions";
 import { ChatExecutionDefaults } from "./ChatExecutionDefaults";
@@ -512,8 +513,6 @@ function Settings({
 }) {
   const queryClient = useQueryClient();
   const { pushToast } = useToast();
-  const [telegramLinkCopied, setTelegramLinkCopied] = useState(false);
-  const [telegramCommandCopied, setTelegramCommandCopied] = useState(false);
   const resourcesQuery = useQuery({
     queryKey: queryKeys.chatEndpoints.resources(endpointId),
     queryFn: () => chatEndpointsApi.listResources(endpointId),
@@ -561,72 +560,12 @@ function Settings({
   return (
     <section className="max-w-3xl space-y-7">
       {endpoint.provider === "imessage-photon" && <p className="text-sm text-muted-foreground">{endpoint.photonAllocation === "shared" ? "Shared Photon project · direct messages only. Enroll senders in Photon and link their Messages identities in Access. Groups cannot be enabled." : "Enable each group individually. Agent replies are visible to everyone in that group; only authorized senders can start work."}</p>}
-      {endpoint.provider === "telegram" && (() => {
-        const cleanUsername = endpoint.botUsername?.replace(/^@/, "") ?? "bot_username";
-        const dmUrl = telegramBotLink(endpoint.botUsername);
-        const groupCommand = `/task@${cleanUsername} <request>`;
-        return (
-          <div className="space-y-3">
-            <h2 className="text-lg font-semibold">Start a conversation in Telegram</h2>
-            <div className="space-y-3 rounded-lg border border-border p-3 text-sm">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="text-xs font-medium text-muted-foreground">Direct message link</p>
-                  <a
-                    href={dmUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="break-all font-mono text-sm underline underline-offset-4"
-                  >
-                    {dmUrl}
-                  </a>
-                </div>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => {
-                    void copyTextToClipboard(dmUrl).then(
-                      () => setTelegramLinkCopied(true),
-                      () => pushToast({ title: "Couldn't copy link", tone: "error" }),
-                    );
-                  }}
-                >
-                  {telegramLinkCopied ? <Check className="size-4" /> : <Copy className="size-4" />}
-                  {telegramLinkCopied ? "Copied" : "Copy link"}
-                </Button>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
-                <div className="min-w-0">
-                  <p className="text-xs font-medium text-muted-foreground">Group or forum trigger</p>
-                  <code className="font-mono text-sm">{groupCommand}</code>
-                </div>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => {
-                    void copyTextToClipboard(groupCommand).then(
-                      () => setTelegramCommandCopied(true),
-                      () => pushToast({ title: "Couldn't copy command", tone: "error" }),
-                    );
-                  }}
-                >
-                  {telegramCommandCopied ? <Check className="size-4" /> : <Copy className="size-4" />}
-                  {telegramCommandCopied ? "Copied" : "Copy command"}
-                </Button>
-              </div>
-              <p className="text-xs text-muted-foreground">
-                Telegram&apos;s default privacy mode does not deliver ordinary
-                mentions in groups. Start or continue group work with{" "}
-                <code className="font-mono">/task@{cleanUsername}</code> or reply
-                directly to a bot message.
-                {endpoint.setup?.telegramTransport === "long_polling"
-                  ? " Connected via local long-polling."
-                  : ""}
-              </p>
-            </div>
-          </div>
-        );
-      })()}
+      {endpoint.provider === "telegram" && (
+        <TelegramSettingsSection
+          botUsername={endpoint.botUsername}
+          telegramTransport={endpoint.setup?.telegramTransport}
+        />
+      )}
       <div className="space-y-2">
         <h3 className="text-sm font-semibold">
           {endpoint.provider === "slack"
@@ -843,61 +782,12 @@ function Access({
     <section className="max-w-3xl space-y-7">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-lg font-semibold">People</h2>
-        {endpoint.provider === "telegram" && (() => {
-          const cleanUsername = endpoint.botUsername?.replace(/^@/, "") ?? "your_bot";
-          const connectDeepLink = telegramBotLink(endpoint.botUsername, "connect");
-          const inviteText = `Talk to ${endpoint.assignedAgentName} in Telegram: ${connectDeepLink}\nTap Start (or send /connect in a direct message with @${cleanUsername}), then open the bot's private link and sign in to Paperclip to confirm your account. If you're new to the organization, request access for an admin to approve.`;
-          return (
-            <Dialog>
-              <DialogTrigger asChild><Button>Invite people</Button></DialogTrigger>
-              <DialogContent className={ANALYTICS_MASK_CLASS}>
-                <DialogHeader>
-                  <DialogTitle>Invite people to talk to {endpoint.assignedAgentName}</DialogTitle>
-                  <DialogDescription>Share these instructions with someone on Telegram.</DialogDescription>
-                </DialogHeader>
-                <div className="space-y-4 text-sm">
-                  <ol className="list-decimal space-y-3 pl-5">
-                    <li>
-                      Open{" "}
-                      <a
-                        href={connectDeepLink}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="break-all font-mono underline underline-offset-4"
-                      >
-                        {connectDeepLink}
-                      </a>{" "}
-                      and tap <strong>Start</strong> (or send <code className="font-mono">/connect</code> in a direct message with <code className="font-mono">@{cleanUsername}</code>).
-                    </li>
-                    <li>Open the bot&apos;s private link and sign in to Paperclip to confirm your Telegram account.</li>
-                    <li>If you&apos;re new to this organization, request access and wait for an admin to approve.</li>
-                  </ol>
-                  <p className="text-muted-foreground">The confirmation link is personal and expires after 15 minutes.</p>
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <Button variant="ghost" onClick={() => {
-                      void copyTextToClipboard(connectDeepLink).then(
-                        () => setJoinCommandCopied(true),
-                        () => pushToast({ title: "Couldn't copy link", tone: "error" }),
-                      );
-                    }}>
-                      {joinCommandCopied ? <Check className="size-4" /> : <Copy className="size-4" />}
-                      {joinCommandCopied ? "Copied" : "Copy link"}
-                    </Button>
-                    <Button onClick={() => {
-                      void copyTextToClipboard(inviteText).then(
-                        () => setInviteCopied(true),
-                        () => pushToast({ title: "Couldn't copy invitation", tone: "error" }),
-                      );
-                    }}>
-                      {inviteCopied ? <Check className="size-4" /> : <Copy className="size-4" />}
-                      {inviteCopied ? "Invitation copied" : "Copy invitation"}
-                    </Button>
-                  </div>
-                </div>
-              </DialogContent>
-            </Dialog>
-          );
-        })()}
+        {endpoint.provider === "telegram" && (
+          <TelegramInviteDialog
+            assignedAgentName={endpoint.assignedAgentName}
+            botUsername={endpoint.botUsername}
+          />
+        )}
         {endpoint.provider === "slack" && <Dialog>
           <DialogTrigger asChild><Button>Invite people</Button></DialogTrigger>
           <DialogContent className={ANALYTICS_MASK_CLASS}>

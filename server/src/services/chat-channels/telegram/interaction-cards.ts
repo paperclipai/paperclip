@@ -6,6 +6,7 @@ import type {
   IssueThreadInteraction,
   SafeChatPublicationPayload,
 } from "@paperclipai/shared";
+import { parseQuestionInteractionAnswers } from "../../question-interaction-answers.js";
 
 export const TELEGRAM_INLINE_PAGE_SIZE = 6;
 export const TELEGRAM_UNPAGINATED_MAX_OPTIONS = 8;
@@ -67,11 +68,11 @@ export function telegramTextQuestionInstructions(
   return parts.join("\n\n");
 }
 
-export function validateTelegramQuestionTextAnswer(
+export async function validateTelegramQuestionTextAnswer(
   interaction: AskUserQuestionsInteraction,
   question: AskUserQuestionsQuestion,
   rawText: string,
-): { ok: true; value: string } | { ok: false; error: string } {
+): Promise<{ ok: true; value: string } | { ok: false; error: string }> {
   const value = rawText.trim();
   const source = interaction.payload.questionSet?.questions.find(
     (item) => item.id === question.id,
@@ -83,61 +84,23 @@ export function validateTelegramQuestionTextAnswer(
     }
     return { ok: true, value: "" };
   }
-  const validation = source?.textValidation;
-  if (!validation) return { ok: true, value };
-  if (validation.minLength !== undefined && value.length < validation.minLength) {
+  if (!interaction.payload.questionSet) return { ok: true, value };
+  try {
+    await parseQuestionInteractionAnswers(
+      interaction.payload.questionSet,
+      [{ questionId: question.id, optionIds: [], otherText: value }],
+      interaction.payload.questions,
+    );
+    return { ok: true, value };
+  } catch (error) {
     return {
       ok: false,
-      error: `Answer must be at least ${validation.minLength} characters.`,
+      error:
+        error instanceof Error && error.message.trim()
+          ? error.message.trim()
+          : "Invalid answer.",
     };
   }
-  if (validation.maxLength !== undefined && value.length > validation.maxLength) {
-    return {
-      ok: false,
-      error: `Answer must be at most ${validation.maxLength} characters.`,
-    };
-  }
-  if (validation.inputType === "number" || validation.inputType === "integer") {
-    const parsed = Number(value);
-    if (!Number.isFinite(parsed)) {
-      return {
-        ok: false,
-        error:
-          validation.inputType === "integer"
-            ? "Answer must be a whole number."
-            : "Answer must be a valid number.",
-      };
-    }
-    if (validation.inputType === "integer" && !Number.isInteger(parsed)) {
-      return { ok: false, error: "Answer must be a whole number." };
-    }
-    if (validation.minimum !== undefined && parsed < validation.minimum) {
-      return {
-        ok: false,
-        error: `Answer must be at least ${validation.minimum}.`,
-      };
-    }
-    if (validation.maximum !== undefined && parsed > validation.maximum) {
-      return {
-        ok: false,
-        error: `Answer must be at most ${validation.maximum}.`,
-      };
-    }
-  }
-  if (validation.pattern) {
-    try {
-      const regex = new RegExp(validation.pattern);
-      if (!regex.test(value)) {
-        return {
-          ok: false,
-          error: `Answer does not match the required format (${validation.pattern}).`,
-        };
-      }
-    } catch {
-      // Invalid regex from source: fail open to server-side canonical check.
-    }
-  }
-  return { ok: true, value };
 }
 
 /**

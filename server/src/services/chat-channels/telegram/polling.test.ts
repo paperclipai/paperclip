@@ -4,6 +4,12 @@ import {
   type ChatSdkStatePersistence,
   type ChatSdkStateRecord,
 } from "../../chat-sdk-state.js";
+import { matchesExpectedRuntimeContext } from "../../chat-channels.js";
+import {
+  isLeasedChatEndpoint,
+  leasedChatProvider,
+  receiverLeaseKey,
+} from "../runtime/receiver-policy.js";
 import {
   createTelegramPolledUpdateHandler,
   handleTelegramPollingFatalError,
@@ -286,5 +292,78 @@ describe("TelegramPollingLoop", () => {
     expect(updates).toHaveLength(2);
     expect(invalidateRuntime).toHaveBeenCalledTimes(1);
     expect(invalidateRuntime).toHaveBeenCalledWith("ep-active", currentContext);
+  });
+
+  it("refuses to invalidate a replacement runtime when context A races behind runtime B", () => {
+    const runtimeA = { id: "runtime-a" } as never;
+    const runtimeB = { id: "runtime-b" } as never;
+    const contextA = {
+      credentialFingerprint: "fp-a",
+      generation: 1,
+      localEpoch: 1,
+      version: "1:fp-a:1",
+      endpointRuntime: runtimeA,
+    };
+    const contextB = {
+      credentialFingerprint: "fp-b",
+      generation: 2,
+      localEpoch: 2,
+      version: "2:fp-b:2",
+      endpointRuntime: runtimeB,
+    };
+
+    // Runtime B replaced runtime A after context A's DB check: every identity
+    // dimension independently blocks stale invalidation.
+    expect(
+      matchesExpectedRuntimeContext(
+        {
+          endpointRuntime: runtimeB,
+          version: contextA.version,
+          ownershipContext: contextA,
+        },
+        contextA,
+      ),
+    ).toBe(false);
+    expect(
+      matchesExpectedRuntimeContext(
+        {
+          endpointRuntime: runtimeA,
+          version: contextB.version,
+          ownershipContext: contextA,
+        },
+        contextA,
+      ),
+    ).toBe(false);
+    expect(
+      matchesExpectedRuntimeContext(
+        {
+          endpointRuntime: runtimeA,
+          version: contextA.version,
+          ownershipContext: contextB,
+        },
+        contextA,
+      ),
+    ).toBe(false);
+
+    // Current context B matches and is allowed to invalidate.
+    expect(
+      matchesExpectedRuntimeContext(
+        {
+          endpointRuntime: runtimeB,
+          version: contextB.version,
+          ownershipContext: contextB,
+        },
+        contextB,
+      ),
+    ).toBe(true);
+  });
+
+  it("derives leased receiver predicates from one coherent transport policy", () => {
+    expect(receiverLeaseKey("telegram")).toBe("telegram_polling_runtime");
+    expect(leasedChatProvider("discord")).toBe(true);
+    expect(leasedChatProvider("imessage-photon")).toBe(true);
+    expect(leasedChatProvider("telegram")).toBe(false);
+    expect(isLeasedChatEndpoint({ provider: "telegram", setup: { telegramTransport: "webhook" } })).toBe(false);
+    expect(isLeasedChatEndpoint({ provider: "telegram", setup: { telegramTransport: "long_polling" } })).toBe(true);
   });
 });

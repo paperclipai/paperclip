@@ -154,34 +154,49 @@ export function createTelegramCommands(db: Db, options: TelegramCommandsOptions)
       let notice =
         "Your Telegram account is already connected to Paperclip. You can message the agent here.";
       if (currentLink?.status !== "linked") {
-        const token = randomBytes(32).toString("base64url");
-        const tokenHash = createHash("sha256").update(token).digest("hex");
-        const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
-        await tx
-          .insert(chatIdentityLinks)
-          .values({
-            companyId: record.endpoint.companyId,
-            endpointId: event.endpointId,
-            principalId: principal.principal.id,
-            status: "pending",
-            confirmationTokenHash: tokenHash,
-            expiresAt,
-          })
-          .onConflictDoUpdate({
-            target: [
-              chatIdentityLinks.endpointId,
-              chatIdentityLinks.principalId,
-            ],
-            set: {
-              paperclipUserId: null,
+        const hasReusablePendingToken =
+          !thread.isDM &&
+          currentLink?.status === "pending" &&
+          typeof currentLink.confirmationTokenHash === "string" &&
+          currentLink.confirmationTokenHash.length > 0 &&
+          currentLink.expiresAt instanceof Date &&
+          currentLink.expiresAt.getTime() > Date.now();
+        const token = hasReusablePendingToken
+          ? null
+          : randomBytes(32).toString("base64url");
+        const tokenHash = hasReusablePendingToken
+          ? currentLink.confirmationTokenHash!
+          : createHash("sha256").update(token!).digest("hex");
+        const expiresAt = hasReusablePendingToken
+          ? currentLink.expiresAt!
+          : new Date(Date.now() + 15 * 60 * 1000);
+        if (!hasReusablePendingToken) {
+          await tx
+            .insert(chatIdentityLinks)
+            .values({
+              companyId: record.endpoint.companyId,
+              endpointId: event.endpointId,
+              principalId: principal.principal.id,
               status: "pending",
               confirmationTokenHash: tokenHash,
               expiresAt,
-              confirmedAt: null,
-              revokedAt: null,
-              updatedAt: new Date(),
-            },
-          });
+            })
+            .onConflictDoUpdate({
+              target: [
+                chatIdentityLinks.endpointId,
+                chatIdentityLinks.principalId,
+              ],
+              set: {
+                paperclipUserId: null,
+                status: "pending",
+                confirmationTokenHash: tokenHash,
+                expiresAt,
+                confirmedAt: null,
+                revokedAt: null,
+                updatedAt: new Date(),
+              },
+            });
+        }
         await tx
           .update(chatActions)
           .set({
@@ -202,7 +217,7 @@ export function createTelegramCommands(db: Db, options: TelegramCommandsOptions)
             : "To keep your personal confirmation link private, send /connect in a direct message with this bot.";
         } else {
           const publicBaseUrl = getPublicBaseUrl();
-          notice = publicBaseUrl
+          notice = publicBaseUrl && token
             ? `Connect your Paperclip account: ${publicBaseUrl}/chat-identity/confirm?token=${encodeURIComponent(token)}\n\nSign in and confirm this Telegram identity. This private link expires in 15 minutes and works once. You can also confirm in the Paperclip setup wizard. No agent work has started.`
             : "Return to the Paperclip setup wizard to confirm your Telegram account. No agent work has started.";
         }

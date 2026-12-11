@@ -385,12 +385,8 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         if (activatedEndpoint.provider === "discord")
           await reconcileDiscordCommands(endpoint.id, credentialLease, true);
         await runtimeFor(activatedEndpoint, {
-          requireDiscordOwnership:
-            leasedChatProvider(activatedEndpoint.provider) ||
-            isLeasedChatEndpoint(activatedEndpoint),
-          waitForDiscordOwnership:
-            leasedChatProvider(activatedEndpoint.provider) ||
-            isLeasedChatEndpoint(activatedEndpoint),
+          requireDiscordOwnership: isLeasedChatEndpoint(activatedEndpoint),
+          waitForDiscordOwnership: isLeasedChatEndpoint(activatedEndpoint),
         });
       } catch (error) {
         await invalidateRuntime(endpoint.id).catch(() => undefined);
@@ -919,12 +915,8 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
           ? (await endpointRecord(endpoint.id)) ?? next
           : next;
       await runtimeFor(runtimeRecord.endpoint, {
-        requireDiscordOwnership:
-          runtimeRecord.endpoint.provider === "discord" ||
-          isLeasedChatEndpoint(runtimeRecord.endpoint),
-        waitForDiscordOwnership:
-          runtimeRecord.endpoint.provider === "discord" ||
-          isLeasedChatEndpoint(runtimeRecord.endpoint),
+        requireDiscordOwnership: isLeasedChatEndpoint(runtimeRecord.endpoint),
+        waitForDiscordOwnership: isLeasedChatEndpoint(runtimeRecord.endpoint),
       });
 
       if (endpoint.provider === "telegram" && telegramTransportMode === "webhook") {

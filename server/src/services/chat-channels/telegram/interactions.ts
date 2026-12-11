@@ -451,6 +451,23 @@ export function createTelegramInteractions(
             })
             .onConflictDoNothing();
         }
+        await tx
+          .insert(chatActions)
+          .values({
+            companyId: record.endpoint.companyId,
+            endpointId: record.endpoint.id,
+            conversationId: conversation.id,
+            kind: "telegram_reply_prompt",
+            providerActionId: `telegram_reply_prompt:${sent.id}`,
+            payload: {
+              version: 1,
+              publicationId: publication.id,
+              interactionId: interaction.id,
+              expiresAt: tokenPayload.expiresAt,
+            },
+            status: "issued",
+          })
+          .onConflictDoNothing();
       });
       void runtimeContext;
       return;
@@ -475,78 +492,25 @@ export function createTelegramInteractions(
     const replyToId = telegramReplyToMessageId(event.message.raw);
     if (!replyToId) return false;
 
-    const candidates = await db
-      .select()
+    // Recognize Telegram webhook/polling retries of a reply message that
+    // already resolved a question via an O(1) unique-index point lookup so
+    // retries never fall through to ordinary message intake.
+    const processedDedupe = await db
+      .select({ id: chatActions.id })
       .from(chatActions)
       .where(
         and(
           eq(chatActions.companyId, endpoint.companyId),
           eq(chatActions.endpointId, endpoint.id),
-          eq(chatActions.kind, "telegram_reply_question"),
-          inArray(chatActions.status, ["issued", "processed"]),
+          eq(
+            chatActions.providerActionId,
+            `telegram_reply_processed:${event.message.id}`,
+          ),
         ),
-      );
-    if (!candidates.length) return false;
-
-    // Recognize Telegram webhook/polling retries of a reply message that
-    // already resolved a question so the retry never falls through to ordinary
-    // message intake and creates a duplicate comment or agent wake.
-    if (
-      candidates.some(
-        (row) =>
-          row.status === "processed" &&
-          row.payload.replyMessageId === event.message.id,
       )
-    ) {
-      return true;
-    }
-
-    const issuedCandidates = candidates.filter((row) => row.status === "issued");
-    if (!issuedCandidates.length) return false;
-
-    const publicationIds = issuedCandidates
-      .map((row) =>
-        typeof row.payload.publicationId === "string"
-          ? row.payload.publicationId
-          : null,
-      )
-      .filter((id): id is string => Boolean(id));
-    const outboundLinks = publicationIds.length
-      ? await db
-          .select({
-            publicationId: chatMessageLinks.publicationId,
-            providerMessageId: chatMessageLinks.providerMessageId,
-          })
-          .from(chatMessageLinks)
-          .where(
-            and(
-              eq(chatMessageLinks.companyId, endpoint.companyId),
-              eq(chatMessageLinks.endpointId, endpoint.id),
-              eq(chatMessageLinks.direction, "outbound"),
-              inArray(chatMessageLinks.publicationId, publicationIds),
-            ),
-          )
-      : [];
-    const pubIdByMessageId = new Map(
-      outboundLinks.map((link) => [link.providerMessageId, link.publicationId]),
-    );
-
-    const matched = issuedCandidates.find((row) => {
-      const pubId =
-        typeof row.payload.publicationId === "string"
-          ? row.payload.publicationId
-          : null;
-      if (pubId && pubIdByMessageId.get(replyToId) === pubId) return true;
-      const promptIds = row.payload.promptMessageIds;
-      return Array.isArray(promptIds) && promptIds.includes(replyToId);
-    });
-    if (!matched || !matched.conversationId) return false;
-
-    const expiresAt =
-      typeof matched.payload.expiresAt === "string"
-        ? Date.parse(matched.payload.expiresAt)
-        : Number.NaN;
-    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return false;
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (processedDedupe) return true;
 
     const conversation = await db
       .select()
@@ -555,17 +519,76 @@ export function createTelegramInteractions(
         and(
           eq(chatConversations.companyId, endpoint.companyId),
           eq(chatConversations.endpointId, endpoint.id),
-          eq(chatConversations.id, matched.conversationId),
+          eq(chatConversations.externalThreadId, event.thread.id),
           inArray(chatConversations.state, ["active", "waiting"]),
         ),
       )
+      .limit(1)
       .then((rows) => rows[0] ?? null);
-    if (
-      !conversation ||
-      conversation.externalThreadId !== event.thread.id
-    ) {
-      return false;
+    if (!conversation) return false;
+
+    // Resolve the target publication using existing unique indexes:
+    // 1) chat_message_links_provider_message_uq for replies to the question card, or
+    // 2) chat_actions_provider_action_uq for replies to an "Other…" prompt message.
+    const outboundLink = await db
+      .select({ publicationId: chatMessageLinks.publicationId })
+      .from(chatMessageLinks)
+      .where(
+        and(
+          eq(chatMessageLinks.companyId, endpoint.companyId),
+          eq(chatMessageLinks.endpointId, endpoint.id),
+          eq(chatMessageLinks.conversationId, conversation.id),
+          eq(chatMessageLinks.providerMessageId, replyToId),
+          eq(chatMessageLinks.direction, "outbound"),
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+
+    let targetPublicationId = outboundLink?.publicationId ?? null;
+    if (!targetPublicationId) {
+      const promptLookup = await db
+        .select({ payload: chatActions.payload })
+        .from(chatActions)
+        .where(
+          and(
+            eq(chatActions.companyId, endpoint.companyId),
+            eq(chatActions.endpointId, endpoint.id),
+            eq(chatActions.conversationId, conversation.id),
+            eq(chatActions.providerActionId, `telegram_reply_prompt:${replyToId}`),
+            eq(chatActions.status, "issued"),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (typeof promptLookup?.payload.publicationId === "string") {
+        targetPublicationId = promptLookup.payload.publicationId;
+      }
     }
+    if (!targetPublicationId) return false;
+
+    const matched = await db
+      .select()
+      .from(chatActions)
+      .where(
+        and(
+          eq(chatActions.companyId, endpoint.companyId),
+          eq(chatActions.endpointId, endpoint.id),
+          eq(chatActions.conversationId, conversation.id),
+          eq(chatActions.providerActionId, `telegram_reply:${targetPublicationId}`),
+          eq(chatActions.kind, "telegram_reply_question"),
+          eq(chatActions.status, "issued"),
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (!matched) return false;
+
+    const expiresAt =
+      typeof matched.payload.expiresAt === "string"
+        ? Date.parse(matched.payload.expiresAt)
+        : Number.NaN;
+    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return false;
 
     const interactionId =
       typeof matched.payload.interactionId === "string"
@@ -650,7 +673,7 @@ export function createTelegramInteractions(
       return true;
     }
 
-    const validation = validateTelegramQuestionTextAnswer(
+    const validation = await validateTelegramQuestionTextAnswer(
       interaction,
       question,
       event.message.text,
@@ -730,6 +753,28 @@ export function createTelegramInteractions(
                 ),
               );
             await tx
+              .insert(chatActions)
+              .values({
+                companyId: issue.companyId,
+                endpointId: endpoint.id,
+                conversationId: conversation.id,
+                principalId: principal.principal.id,
+                kind: "telegram_reply_question_dedupe",
+                providerActionId: `telegram_reply_processed:${event.message.id}`,
+                payload: {
+                  version: 1,
+                  interactionId: resolved.id,
+                  publicationId: matched.payload.publicationId ?? null,
+                  replyMessageId: event.message.id,
+                },
+                status: "processed",
+                result: {
+                  interactionId: resolved.id,
+                  interactionStatus: resolved.status,
+                },
+              })
+              .onConflictDoNothing();
+            await tx
               .update(chatActions)
               .set({
                 status: "expired",
@@ -745,6 +790,7 @@ export function createTelegramInteractions(
                     "question_answer",
                     "telegram_card_control",
                     "telegram_reply_question",
+                    "telegram_reply_prompt",
                   ]),
                   eq(chatActions.status, "issued"),
                   ne(chatActions.id, matched.id),

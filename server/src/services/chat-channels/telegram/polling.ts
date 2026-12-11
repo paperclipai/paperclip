@@ -297,6 +297,41 @@ export interface TelegramPolledUpdateHandlerOptions {
 }
 
 /**
+ * Canonical post-acceptance lifecycle and delivery pipeline shared by both
+ * HTTPS webhook ingress and long-polling updates so ordering cannot diverge.
+ */
+export async function processAcceptedTelegramUpdate(input: {
+  endpoint: EndpointRow;
+  headers: Headers;
+  payload: unknown;
+  acceptsProviderScope: (payload: unknown) => boolean;
+  applyProviderLifecycleEffects: (
+    endpoint: EndpointRow,
+    effects: ChatProviderLifecycleEffect[],
+  ) => Promise<void>;
+  recordLifecycleDelivery: (
+    input: TelegramLifecycleDeliveryInput,
+  ) => Promise<unknown>;
+}): Promise<void> {
+  if (input.acceptsProviderScope(input.payload)) {
+    const effects = parseChatProviderLifecycle({
+      provider: "telegram",
+      headers: input.headers,
+      payload: input.payload,
+      botExternalId: input.endpoint.botExternalId,
+    });
+    await input.applyProviderLifecycleEffects(input.endpoint, effects);
+  }
+  const lifecycle = telegramLifecycleEventFromPayload(input.payload);
+  if (lifecycle) {
+    await input.recordLifecycleDelivery({
+      endpointId: input.endpoint.id,
+      ...lifecycle,
+    });
+  }
+}
+
+/**
  * Feeds a Telegram getUpdates payload through the exact same webhook
  * verification, adapter normalization, and provider-lifecycle pipeline as
  * HTTPS webhook ingress, keeping Telegram protocol details inside `telegram/`.
@@ -326,22 +361,14 @@ export function createTelegramPolledUpdateHandler(
       Date.now(),
     );
     if (!response.ok) return false;
-    if (currentRuntime.acceptsProviderScope(update)) {
-      const effects = parseChatProviderLifecycle({
-        provider: "telegram",
-        headers: request.headers,
-        payload: update,
-        botExternalId: options.endpoint.botExternalId,
-      });
-      await options.applyProviderLifecycleEffects(options.endpoint, effects);
-    }
-    const lifecycle = telegramLifecycleEventFromPayload(update);
-    if (lifecycle) {
-      await options.recordLifecycleDelivery({
-        endpointId: options.endpoint.id,
-        ...lifecycle,
-      });
-    }
+    await processAcceptedTelegramUpdate({
+      endpoint: options.endpoint,
+      headers: request.headers,
+      payload: update,
+      acceptsProviderScope: (payload) => currentRuntime.acceptsProviderScope(payload),
+      applyProviderLifecycleEffects: options.applyProviderLifecycleEffects,
+      recordLifecycleDelivery: options.recordLifecycleDelivery,
+    });
     return true;
   };
 }

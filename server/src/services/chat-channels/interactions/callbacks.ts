@@ -1345,6 +1345,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
                     "question_answer",
                     "telegram_card_control",
                     "telegram_reply_question",
+                    "telegram_reply_prompt",
                   ]),
                   eq(chatActions.status, "issued"),
                   ne(chatActions.id, action.id),

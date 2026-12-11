@@ -105,26 +105,17 @@ describe("Telegram Q01-Q11 interaction rendering and validation", () => {
     expect(instructions).toContain("Reply directly to this message in Telegram");
   });
 
-  it("validates Q01/Q06 text replies against integer, range, length, and pattern constraints", () => {
+  it("validates Q01/Q06 text replies against integer, range, length, and bounded pattern constraints", async () => {
     const intInteraction = makeTextInteraction();
     const intQuestion = intInteraction.payload.questions[0]!;
-    expect(validateTelegramQuestionTextAnswer(intInteraction, intQuestion, "")).toEqual({
+    expect(await validateTelegramQuestionTextAnswer(intInteraction, intQuestion, "")).toEqual({
       ok: false,
       error: "An answer is required.",
     });
-    expect(validateTelegramQuestionTextAnswer(intInteraction, intQuestion, "abc")).toEqual({
-      ok: false,
-      error: "Answer must be a whole number.",
-    });
-    expect(validateTelegramQuestionTextAnswer(intInteraction, intQuestion, "44.5")).toEqual({
-      ok: false,
-      error: "Answer must be a whole number.",
-    });
-    expect(validateTelegramQuestionTextAnswer(intInteraction, intQuestion, "70000")).toEqual({
-      ok: false,
-      error: "Answer must be at most 65535.",
-    });
-    expect(validateTelegramQuestionTextAnswer(intInteraction, intQuestion, " 8443 ")).toEqual({
+    expect((await validateTelegramQuestionTextAnswer(intInteraction, intQuestion, "abc")).ok).toBe(false);
+    expect((await validateTelegramQuestionTextAnswer(intInteraction, intQuestion, "44.5")).ok).toBe(false);
+    expect((await validateTelegramQuestionTextAnswer(intInteraction, intQuestion, "70000")).ok).toBe(false);
+    expect(await validateTelegramQuestionTextAnswer(intInteraction, intQuestion, " 8443 ")).toEqual({
       ok: true,
       value: "8443",
     });
@@ -149,9 +140,9 @@ describe("Telegram Q01-Q11 interaction rendering and validation", () => {
       },
     });
     const patternQuestion = patternInteraction.payload.questions[0]!;
-    expect(validateTelegramQuestionTextAnswer(patternInteraction, patternQuestion, "v1").ok).toBe(false);
-    expect(validateTelegramQuestionTextAnswer(patternInteraction, patternQuestion, "bad-tag").ok).toBe(false);
-    expect(validateTelegramQuestionTextAnswer(patternInteraction, patternQuestion, "v2.14")).toEqual({
+    expect((await validateTelegramQuestionTextAnswer(patternInteraction, patternQuestion, "v1")).ok).toBe(false);
+    expect((await validateTelegramQuestionTextAnswer(patternInteraction, patternQuestion, "bad-tag")).ok).toBe(false);
+    expect(await validateTelegramQuestionTextAnswer(patternInteraction, patternQuestion, "v2.14")).toEqual({
       ok: true,
       value: "v2.14",
     });

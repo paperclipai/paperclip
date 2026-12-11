@@ -150,6 +150,13 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
     const decision = tokenPayload.decision;
     if (interaction.kind === "connection_intent" && decision !== "reject") return deny(safelyKnown);
     let selectedOptionIds: string[] | undefined;
+    const sendSelectionValidationNotice = async (notice: string) => {
+      if (event.provider === "telegram" && options.sendTelegramCallbackAlert) {
+        await options.sendTelegramCallbackAlert(record.endpoint, event, notice);
+      } else {
+        await event.event.thread?.postEphemeral(event.event.user, { markdown: notice }, { fallbackToDM: false });
+      }
+    };
     if (interaction.kind === "request_checkbox_confirmation" && decision === "accept") {
       const mappings = tokenPayload.selectionOptions as Array<{ value: string; optionId: string }> | undefined;
       const values = event.selectionValues;
@@ -159,12 +166,9 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
       const minimum = interaction.payload.minSelected ?? 0;
       const maximum = interaction.payload.maxSelected ?? interaction.payload.options.length;
       if (values.length < minimum || values.length > maximum) {
-        const notice = `That selection was not saved. ${minimum === maximum ? `Select exactly ${minimum}` : `Select between ${minimum} and ${maximum}`} checks, then save.`;
-        if (event.provider === "telegram" && options.sendTelegramCallbackAlert) {
-          await options.sendTelegramCallbackAlert(record.endpoint, event, notice);
-        } else {
-          await event.event.thread?.postEphemeral(event.event.user, { markdown: notice }, { fallbackToDM: false });
-        }
+        await sendSelectionValidationNotice(
+          `That selection was not saved. ${minimum === maximum ? `Select exactly ${minimum}` : `Select between ${minimum} and ${maximum}`} checks, then save.`,
+        );
         return;
       }
     }
@@ -175,12 +179,9 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
       const values = mappings.length === 1 ? [mappings[0].value] : event.selectionValues;
       if (!values || new Set(values).size !== values.length || values.some(value => !mappings.some(item => item.value === value))) return deny(safelyKnown);
       if (!values.length) {
-        const notice = "No tasks were created. Select at least one task, then choose Create selected.";
-        if (event.provider === "telegram" && options.sendTelegramCallbackAlert) {
-          await options.sendTelegramCallbackAlert(record.endpoint, event, notice);
-        } else {
-          await event.event.thread?.postEphemeral(event.event.user, { markdown: notice }, { fallbackToDM: false });
-        }
+        await sendSelectionValidationNotice(
+          "No tasks were created. Select at least one task, then choose Create selected.",
+        );
         return;
       }
       selectedClientKeys = values.map(value => mappings.find(item => item.value === value)!.optionId);

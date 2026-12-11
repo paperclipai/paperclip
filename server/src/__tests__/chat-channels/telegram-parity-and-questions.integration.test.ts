@@ -476,6 +476,36 @@ describeEmbeddedPostgres("chat channels: telegram parity and Q01-Q11 interaction
     const linkMatch = dmText.match(/token=([a-zA-Z0-9._-]+)/);
     expect(linkMatch?.[1]).toBeTruthy();
 
+    // A follow-up group /connect must not rotate or invalidate the unexpired DM confirmation token.
+    await callbacks.onSlashCommand({
+      endpointId: endpoint.id,
+      provider: "telegram",
+      event: {
+        channel: {
+          id: "telegram:-100999888",
+          name: "Team Group",
+          isDM: false,
+          post: vi.fn(),
+        } as never,
+        command: "/connect",
+        text: "",
+        user: {
+          userId: "555001",
+          userName: "teammate",
+          fullName: "Teammate",
+          isBot: false,
+          isMe: false,
+          isSystem: false,
+        },
+        raw: {
+          message_id: 12,
+          chat: { id: -100999888, type: "supergroup", title: "Team Group" },
+        },
+        adapter: {} as never,
+        openModal: async () => undefined,
+      },
+    });
+
     const preview = await service.previewIdentityLink(linkMatch![1]!, userId);
     expect(preview).toMatchObject({
       provider: "telegram",
