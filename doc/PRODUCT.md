@@ -584,7 +584,8 @@ The assignee filter can show all accessible
 assignees, a particular person, ownerless requests, or company alerts. Cards
 show what to do and who asked on the left, and **For you**, **For [name]**, or
 **No owner yet** alongside the timestamp when applicable. Company-wide notices
-are distinct from ownerless requests. Routing validates who may reassign a request
+are distinct from ownerless requests. On mobile, ownership, time, and the menu
+come before the action and requester. Routing validates who may reassign a request
 and whether its recipient may answer it.
 
 Decision, problem, and update cards use the compact Paper design. Each type keeps

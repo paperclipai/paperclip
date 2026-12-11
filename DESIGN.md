@@ -128,6 +128,9 @@ context panel, and 32px actions, expressed through the existing tokens. The
 header groups the action and requester on the left, and the recipient, time, and
 menu on the right. Use the same header type style for the recipient: “For you,”
 “For [name],” or “No owner yet.” Do not label a company notice as unassigned.
+On mobile, start with ownership, with time and the menu on the right. Put the
+action and requester together on the next row. Keep claim or assignment controls
+available and let them wrap if needed. Give the menu a 44px touch target.
 Keep the task status icon and link at the footer's left and the primary action at
 its far right. Keep 20px above, below, and to the right of the primary
 action, including on cards with nested forms. Decisions stay neutral; problem

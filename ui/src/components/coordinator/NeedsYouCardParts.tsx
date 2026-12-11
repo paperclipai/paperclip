@@ -53,12 +53,13 @@ export function NeedsYouTypeLabel({ item }: { item: AttentionItem }) {
   </span>;
 }
 
-export function NeedsYouAudience({ item, currentUserId, userLabelMap, onClaim, claiming = false }: {
+export function NeedsYouAudience({ item, currentUserId, userLabelMap, onClaim, claiming = false, compact = false }: {
   item: AttentionItem;
   currentUserId: string | null | undefined;
   userLabelMap?: ReadonlyMap<string, string> | null;
   onClaim?: (item: AttentionItem) => void;
   claiming?: boolean;
+  compact?: boolean;
 }) {
   if (!currentUserId) return null;
   const description = describeAttentionAudience(item, currentUserId);
@@ -78,14 +79,14 @@ export function NeedsYouAudience({ item, currentUserId, userLabelMap, onClaim, c
   if (description.kind === "company" && !description.claimable) return null;
   const responders = attentionResponderText(item, description, userLabelMap);
   const alternative = onClaim ? attentionClaimAlternative(item) : null;
-  return <div className="flex shrink-0 items-center gap-2 text-xs leading-4.5 text-muted-foreground" data-attention-audience={description.kind} title={responders ?? undefined}>
+  return <div className={cn("flex items-center gap-x-2 text-xs leading-4.5 text-muted-foreground", compact ? "min-w-0 flex-wrap gap-y-1" : "shrink-0")} data-attention-audience={description.kind} title={responders ?? undefined}>
     {description.claimable && onClaim ? <Button type="button" variant="outline" size="xs" disabled={claiming} onClick={(event) => { event.stopPropagation(); onClaim(item); }}>
       <Hand className="h-3 w-3" />{claiming ? "Claiming…" : "Claim"}
     </Button> : null}
     {alternative?.kind === "assign" ? <Button asChild variant="outline" size="xs">
       <Link to={alternative.href} disableIssueQuicklook data-attention-open-to-assign onClick={(event) => event.stopPropagation()}>Open to assign</Link>
     </Button> : null}
-    {description.kind === "pool" ? <span className="whitespace-nowrap">No owner yet</span> : null}
+    {description.kind === "pool" ? <span className={cn("whitespace-nowrap", compact && "order-first")}>No owner yet</span> : null}
     {alternative?.kind === "none" ? <span data-attention-no-claim className="sr-only">{ATTENTION_NO_CLAIM_TEXT}</span> : null}
   </div>;
 }
