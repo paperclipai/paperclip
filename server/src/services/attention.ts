@@ -65,6 +65,7 @@ import { humanCreatedIssueCondition } from "./issue-participation.js";
 import { attentionAlreadyClosedError } from "./attention-already-closed.js";
 import { inboxDismissalService } from "./inbox-dismissals.js";
 import { assertInteractionRoutingRecipientAllowed, issueThreadInteractionService } from "./issue-thread-interactions.js";
+import { presentReviewQuestion } from "./question-interaction-answers.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
@@ -2736,7 +2737,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       );
       return feed.items.map((item) => {
         const interaction = interactionById.get(item.subject.id);
-        return interaction ? { ...item, interaction } : item;
+        return interaction ? { ...item, interaction: presentReviewQuestion(interaction) } : item;
       });
     },
     summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing"> = {}): Promise<AttentionSummary> => {

@@ -509,6 +509,7 @@ type ActionableIssueThreadInteraction =
 type ResolveRecoveryActionOutcome =
   "restored" | "false_positive" | "blocked" | "cancelled";
 type IssueDetailComment = (IssueComment | OptimisticIssueComment) & {
+  questionReceipt?: AskUserQuestionsInteraction;
   runId?: string | null;
   runAgentId?: string | null;
   interruptedRunId?: string | null;
@@ -2188,6 +2189,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           return [
             {
               id: `interaction-response:${interaction.id}`,
+              ...(interaction.kind === "ask_user_questions" ? { questionReceipt: interaction } : {}),
               companyId: interaction.companyId,
               issueId: interaction.issueId,
               authorType: interaction.resolvedByAgentId ? "agent" : "user",
