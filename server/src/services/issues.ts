@@ -177,18 +177,25 @@ import type {
   LowTrustBoundary,
   SchemaBlock,
   SuccessfulRunHandoffState,
+  CreateIssueLabel,
+  UpdateIssueLabel,
 } from "@paperclipai/shared";
 import {
   clampIssueRequestDepth,
   deriveDefaultIssueScope,
+  effectiveLabelCatalogKey,
   extractAgentMentionIds,
   extractProjectMentionIds,
+  isReservedKvLabelKey,
   issueCommentAuthorTypeSchema,
   issueCommentMetadataSchema,
   issueCommentPresentationSchema,
   isAgentCreatedIssue,
   isUuidLike,
+  mergeLegacyLabelsIntoKvLabels,
   normalizeIssueIdentifier as normalizeIssueReferenceIdentifier,
+  normalizeLabelNameToKvKey,
+  projectIssueTagLabelsFromCatalog,
 } from "@paperclipai/shared";
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { isForeignKeyViolation } from "../db-errors.js";
@@ -3425,20 +3432,52 @@ async function labelMapForIssues(
   return map;
 }
 
+async function companyLabelCatalogMap(
+  dbOrTx: any,
+  companyIds: string[],
+): Promise<Map<string, IssueLabelRow[]>> {
+  const uniqueCompanyIds = [...new Set(companyIds.filter(Boolean))];
+  const map = new Map<string, IssueLabelRow[]>();
+  if (uniqueCompanyIds.length === 0) return map;
+  const rows: IssueLabelRow[] = await dbOrTx
+    .select()
+    .from(labels)
+    .where(inArray(labels.companyId, uniqueCompanyIds))
+    .orderBy(asc(labels.name), asc(labels.id));
+  for (const row of rows) {
+    const existing = map.get(row.companyId);
+    if (existing) existing.push(row);
+    else map.set(row.companyId, [row]);
+  }
+  return map;
+}
+
 function attachIssueLabels(
   rows: IssueRow[],
   labelsByIssueId: Map<string, IssueLabelRow[]>,
   watchdogByIssueId?: Map<string, IssueWatchdogSummary>,
+  catalogByCompanyId?: Map<string, IssueLabelRow[]>,
 ): IssueWithLabels[] {
   return rows.map((row) => {
-    const issueLabels = labelsByIssueId.get(row.id) ?? [];
+    const legacyIssueLabels = labelsByIssueId.get(row.id) ?? [];
+    const companyCatalog = catalogByCompanyId?.get(row.companyId) ?? legacyIssueLabels;
+    const unifiedKvLabels = mergeLegacyLabelsIntoKvLabels(
+      row.kvLabels ?? {},
+      legacyIssueLabels,
+    );
+    const projectedLabels = projectIssueTagLabelsFromCatalog(
+      unifiedKvLabels,
+      companyCatalog,
+      legacyIssueLabels,
+    );
     const { claimTokenHash: _claimTokenHash, ...safeRow } = row as IssueRow & {
       claimTokenHash?: unknown;
     };
     return {
       ...safeRow,
-      labels: issueLabels,
-      labelIds: issueLabels.map((label) => label.id),
+      kvLabels: unifiedKvLabels,
+      labels: projectedLabels,
+      labelIds: projectedLabels.map((label) => label.id),
       watchdog: watchdogByIssueId?.get(row.id) ?? null,
     } as unknown as IssueWithLabels;
   });
@@ -3451,13 +3490,15 @@ async function withIssueLabels(
 ): Promise<IssueWithLabels[]> {
   if (rows.length === 0) return [];
   const issueIds = rows.map((row) => row.id);
-  const [labelsByIssueId, watchdogByIssueId] = await Promise.all([
+  const companyIds = rows.map((row) => row.companyId);
+  const [labelsByIssueId, catalogByCompanyId, watchdogByIssueId] = await Promise.all([
     labelMapForIssues(dbOrTx, issueIds),
+    companyLabelCatalogMap(dbOrTx, companyIds),
     options?.omitWatchdog
       ? Promise.resolve(new Map<string, IssueWatchdogSummary>())
       : watchdogMapForIssues(dbOrTx, rows),
   ]);
-  return attachIssueLabels(rows, labelsByIssueId, watchdogByIssueId);
+  return attachIssueLabels(rows, labelsByIssueId, watchdogByIssueId, catalogByCompanyId);
 }
 
 async function watchdogMapForIssues(
@@ -6461,23 +6502,31 @@ async function blockedInboxIssueConditions(
   if (!shouldIncludePluginOperationIssues(filters))
     conditions.push(nonPluginOperationIssueCondition());
   if (filters?.labelId) {
-    const labeledIssueIds = await dbOrTx
-      .select({ issueId: issueLabels.issueId })
-      .from(issueLabels)
+    const [targetLabel] = await dbOrTx
+      .select()
+      .from(labels)
       .where(
-        and(
-          eq(issueLabels.companyId, companyId),
-          eq(issueLabels.labelId, filters.labelId),
-        ),
+        and(eq(labels.companyId, companyId), eq(labels.id, filters.labelId)),
       );
-    if (labeledIssueIds.length === 0)
+    if (!targetLabel) {
       return { conditions: [sql<boolean>`false`], contextUserId };
-    conditions.push(
-      inArray(
-        issues.id,
-        labeledIssueIds.map((row: { issueId: string }) => row.issueId),
-      ),
-    );
+    }
+    const key = effectiveLabelCatalogKey(targetLabel);
+    if (targetLabel.labelValue != null && targetLabel.labelValue !== "") {
+      conditions.push(
+        sql<boolean>`${issues.kvLabels}->>${key} = ${targetLabel.labelValue}`,
+      );
+    } else {
+      conditions.push(
+        sql<boolean>`(jsonb_exists(${issues.kvLabels}, ${key}) OR EXISTS (
+          SELECT 1
+          FROM ${issueLabels} il
+          WHERE il.issue_id = ${issues.id}
+            AND il.company_id = ${companyId}
+            AND il.label_id = ${filters.labelId}
+        ))`,
+      );
+    }
   }
   if (filters?.updatedSince) {
     const since = new Date(filters.updatedSince);
@@ -7507,10 +7556,10 @@ export function issueService(db: Db) {
     companyId: string,
     labelIds: string[],
     dbOrTx: any = db,
-  ) {
-    if (labelIds.length === 0) return;
-    const existing = await dbOrTx
-      .select({ id: labels.id })
+  ): Promise<IssueLabelRow[]> {
+    if (labelIds.length === 0) return [];
+    const existing: IssueLabelRow[] = await dbOrTx
+      .select()
       .from(labels)
       .where(
         and(eq(labels.companyId, companyId), inArray(labels.id, labelIds)),
@@ -7518,6 +7567,7 @@ export function issueService(db: Db) {
     if (existing.length !== new Set(labelIds).size) {
       throw unprocessable("One or more labels are invalid for this company");
     }
+    return existing;
   }
 
   async function syncIssueLabels(
@@ -7525,18 +7575,93 @@ export function issueService(db: Db) {
     companyId: string,
     labelIds: string[],
     dbOrTx: any = db,
-  ) {
+    options?: {
+      currentKvLabels?: Record<string, string> | null;
+      preserveExistingEmptyTags?: boolean;
+    },
+  ): Promise<Record<string, string>> {
     const deduped = [...new Set(labelIds)];
-    await assertValidLabelIds(companyId, deduped, dbOrTx);
+    const selectedLabels = await assertValidLabelIds(companyId, deduped, dbOrTx);
+
+    let baseKv = options?.currentKvLabels;
+    if (!baseKv) {
+      const [row] = await dbOrTx
+        .select({ kvLabels: issues.kvLabels })
+        .from(issues)
+        .where(eq(issues.id, issueId));
+      baseKv = (row?.kvLabels ?? {}) as Record<string, string>;
+    }
+
+    const nextKv: Record<string, string> = {};
+    for (const [k, v] of Object.entries(baseKv)) {
+      if (isReservedKvLabelKey(k) || v !== "" || options?.preserveExistingEmptyTags) {
+        nextKv[k] = v;
+      }
+    }
+    for (const label of selectedLabels) {
+      if (label.labelValue != null && label.labelValue !== "") {
+        nextKv[effectiveLabelCatalogKey(label)] = label.labelValue;
+      } else {
+        const key = effectiveLabelCatalogKey(label);
+        if (!Object.prototype.hasOwnProperty.call(nextKv, key)) {
+          nextKv[key] = "";
+        }
+      }
+    }
+
+    await dbOrTx
+      .update(issues)
+      .set({ kvLabels: nextKv })
+      .where(eq(issues.id, issueId));
+
     await dbOrTx.delete(issueLabels).where(eq(issueLabels.issueId, issueId));
-    if (deduped.length === 0) return;
-    await dbOrTx.insert(issueLabels).values(
-      deduped.map((labelId) => ({
-        issueId,
-        labelId,
-        companyId,
-      })),
+    const tagOnlyIds = selectedLabels
+      .filter((l) => l.labelValue == null || l.labelValue === "")
+      .map((l) => l.id);
+    if (tagOnlyIds.length > 0) {
+      await dbOrTx.insert(issueLabels).values(
+        tagOnlyIds.map((labelId) => ({
+          issueId,
+          labelId,
+          companyId,
+        })),
+      );
+    }
+    return nextKv;
+  }
+
+  async function syncLegacyIssueLabelsFromKv(
+    issueId: string,
+    companyId: string,
+    kvLabels: Record<string, string>,
+    dbOrTx: any = db,
+  ) {
+    const companyCatalog: IssueLabelRow[] = await dbOrTx
+      .select()
+      .from(labels)
+      .where(eq(labels.companyId, companyId));
+    const tagKeys = new Set(
+      Object.entries(kvLabels)
+        .filter(([k, v]) => !isReservedKvLabelKey(k) && v === "")
+        .map(([k]) => k),
     );
+    const matchedTagLabelIds: string[] = [];
+    for (const row of companyCatalog) {
+      if (row.labelValue != null && row.labelValue !== "") continue;
+      if (tagKeys.has(effectiveLabelCatalogKey(row))) {
+        matchedTagLabelIds.push(row.id);
+      }
+    }
+    await dbOrTx.delete(issueLabels).where(eq(issueLabels.issueId, issueId));
+    if (matchedTagLabelIds.length > 0) {
+      await dbOrTx.insert(issueLabels).values(
+        matchedTagLabelIds.map((labelId) => ({
+          issueId,
+          labelId,
+          companyId,
+        })),
+      );
+    }
   }
 
   async function getIssueRelationSummaryMap(
@@ -8501,22 +8626,32 @@ export function issueService(db: Db) {
         );
       }
       if (filters?.labelId) {
-        const labeledIssueIds = await db
-          .select({ issueId: issueLabels.issueId })
-          .from(issueLabels)
+        const [targetLabel] = await db
+          .select()
+          .from(labels)
           .where(
             and(
-              eq(issueLabels.companyId, companyId),
-              eq(issueLabels.labelId, filters.labelId),
+              eq(labels.companyId, companyId),
+              eq(labels.id, filters.labelId),
             ),
           );
-        if (labeledIssueIds.length === 0) return [];
-        conditions.push(
-          inArray(
-            issues.id,
-            labeledIssueIds.map((row) => row.issueId),
-          ),
-        );
+        if (!targetLabel) return [];
+        const key = effectiveLabelCatalogKey(targetLabel);
+        if (targetLabel.labelValue != null && targetLabel.labelValue !== "") {
+          conditions.push(
+            sql<boolean>`${issues.kvLabels}->>${key} = ${targetLabel.labelValue}`,
+          );
+        } else {
+          conditions.push(
+            sql<boolean>`(jsonb_exists(${issues.kvLabels}, ${key}) OR EXISTS (
+              SELECT 1
+              FROM ${issueLabels} il
+              WHERE il.issue_id = ${issues.id}
+                AND il.company_id = ${companyId}
+                AND il.label_id = ${filters.labelId}
+            ))`,
+          );
+        }
       }
       if (filters?.updatedSince) {
         const since = new Date(filters.updatedSince);
@@ -8544,7 +8679,7 @@ export function issueService(db: Db) {
         ...issueListSelect,
         description: isCompactProjection ? sql<string | null>`NULL` : issueListSelect.description,
         descriptionTruncated: isCompactProjection ? sql<boolean>`false` : issueListSelect.descriptionTruncated,
-        kvLabels: isCompactProjection ? sql<IssueRow["kvLabels"]>`'{}'::jsonb` : issueListSelect.kvLabels,
+        kvLabels: issueListSelect.kvLabels,
         schemaBlocks: isCompactProjection ? sql<IssueRow["schemaBlocks"]>`'[]'::jsonb` : issueListSelect.schemaBlocks,
         resultSchemaRef: isCompactProjection ? sql<IssueRow["resultSchemaRef"]>`null` : issueListSelect.resultSchemaRef,
         assigneeAdapterOverrides: isCompactProjection ? sql<IssueRow["assigneeAdapterOverrides"]>`null` : issueListSelect.assigneeAdapterOverrides,
@@ -8699,7 +8834,12 @@ export function issueService(db: Db) {
       }
 
       const overlappedLabelsPromise = overlapPageQueryWithWave3
-        ? timePhase("labels", () => labelMapForIssues(db, pageIds))
+        ? timePhase("labels", () =>
+            Promise.all([
+              labelMapForIssues(db, pageIds),
+              companyLabelCatalogMap(db, [companyId]),
+            ]),
+          )
         : null;
       const overlappedWave3Promise = overlapPageQueryWithWave3
         ? startIdOnlyWave3(pageIds)
@@ -8755,7 +8895,9 @@ export function issueService(db: Db) {
         ],
       ] = await Promise.all([
         overlappedLabelsPromise
-          ? overlappedLabelsPromise.then((labelsByIssueId) => attachIssueLabels(rows, labelsByIssueId))
+          ? overlappedLabelsPromise.then(([labelsByIssueId, catalogByCompanyId]) =>
+              attachIssueLabels(rows, labelsByIssueId, undefined, catalogByCompanyId),
+            )
           : timePhase("labels", () => withIssueLabels(db, rows, { omitWatchdog: isCompactProjection })),
         filters?.listProjection === "index"
           ? Promise.resolve(new Map<string, IssueActiveRunRow>())
@@ -11228,7 +11370,16 @@ export function issueService(db: Db) {
           });
         }
         if (inputLabelIds) {
-          await syncIssueLabels(issue.id, companyId, inputLabelIds, tx);
+          issue.kvLabels = await syncIssueLabels(
+            issue.id,
+            companyId,
+            inputLabelIds,
+            tx,
+            {
+              currentKvLabels: issue.kvLabels ?? {},
+              preserveExistingEmptyTags: true,
+            },
+          );
         }
         if (blockedByIssueIds !== undefined) {
           await syncBlockedByIssueIds(
@@ -12073,8 +12224,13 @@ export function issueService(db: Db) {
           });
         }
         if (kvLabelsPatch !== undefined) {
-          patch.kvLabels = mergeIssueKvLabelsOrThrow(
+          const existingLegacyMap = await labelMapForIssues(tx, [id]);
+          const mergedBase = mergeLegacyLabelsIntoKvLabels(
             receiptExisting.kvLabels ?? {},
+            existingLegacyMap.get(id) ?? [],
+          );
+          patch.kvLabels = mergeIssueKvLabelsOrThrow(
+            mergedBase,
             kvLabelsPatch,
           );
         }
@@ -12248,10 +12404,10 @@ export function issueService(db: Db) {
           if (review) throw conflict("This task is waiting for a connection review. Finish unrelated work, then yield in_review without retrying the governed call.", { code: "tool_review_pending", actionRequestId: review.id });
         }
 
-        const [previousLabelsByIssueId, previousRelationSummaries] = await Promise.all([
+        const [previousEnrichedForLabels, previousRelationSummaries] = await Promise.all([
           nextLabelIds !== undefined
-            ? labelMapForIssues(tx, [id])
-            : Promise.resolve(new Map<string, IssueLabelRow[]>()),
+            ? withIssueLabels(tx, [receiptExisting], { omitWatchdog: true })
+            : Promise.resolve([] as IssueWithLabels[]),
           blockedByIssueIds !== undefined
             ? getIssueRelationSummaryMap(existing.companyId, [id], tx)
             : Promise.resolve(new Map<string, IssueRelationSummaryMap>()),
@@ -12582,10 +12738,18 @@ export function issueService(db: Db) {
           }
         }
         if (nextLabelIds !== undefined) {
-          await syncIssueLabels(
+          updated.kvLabels = await syncIssueLabels(
             updated.id,
             existing.companyId,
             nextLabelIds,
+            tx,
+            { currentKvLabels: updated.kvLabels ?? {} },
+          );
+        } else if (kvLabelsPatch !== undefined) {
+          await syncLegacyIssueLabelsFromKv(
+            updated.id,
+            existing.companyId,
+            updated.kvLabels ?? {},
             tx,
           );
         }
@@ -12666,9 +12830,7 @@ export function issueService(db: Db) {
             ...(nextLabelIds !== undefined
               ? {
                   labelIds: {
-                    from: (previousLabelsByIssueId.get(id) ?? []).map(
-                      (label) => label.id,
-                    ),
+                    from: previousEnrichedForLabels[0]?.labelIds ?? [],
                     to: enriched.labelIds,
                   },
                 }
@@ -13507,17 +13669,73 @@ export function issueService(db: Db) {
 
     createLabel: async (
       companyId: string,
-      data: Pick<typeof labels.$inferInsert, "name" | "color">,
+      data: CreateIssueLabel,
     ) => {
+      const labelValue =
+        data.labelValue !== undefined &&
+        data.labelValue !== null &&
+        data.labelValue.trim().length > 0
+          ? data.labelValue.trim()
+          : null;
+      const labelKey =
+        data.labelKey ?? normalizeLabelNameToKvKey(data.name ?? "label");
+      const name =
+        data.name?.trim() ||
+        (labelValue ? `${labelKey}=${labelValue}` : labelKey);
+
+      const existingRows = await db
+        .select()
+        .from(labels)
+        .where(eq(labels.companyId, companyId));
+      const matchingExisting = existingRows.find((row) => {
+        if (row.name === name) return true;
+        const rowVal =
+          row.labelValue && row.labelValue.length > 0 ? row.labelValue : null;
+        return (
+          effectiveLabelCatalogKey(row) === labelKey && rowVal === labelValue
+        );
+      });
+
+      if (matchingExisting) {
+        const [updated] = await db
+          .update(labels)
+          .set({
+            name,
+            labelKey,
+            labelValue,
+            color: data.color,
+            updatedAt: new Date(),
+          })
+          .where(eq(labels.id, matchingExisting.id))
+          .returning();
+        return updated;
+      }
+
       const [created] = await db
         .insert(labels)
         .values({
           companyId,
-          name: data.name.trim(),
+          name,
+          labelKey,
+          labelValue,
           color: data.color,
         })
         .returning();
       return created;
+    },
+
+    updateLabel: async (id: string, data: UpdateIssueLabel) => {
+      const patch: Partial<typeof labels.$inferInsert> = {
+        updatedAt: new Date(),
+      };
+      if (data.name !== undefined) patch.name = data.name.trim();
+      if (data.color !== undefined) patch.color = data.color;
+      const [updated] = await db
+        .update(labels)
+        .set(patch)
+        .where(eq(labels.id, id))
+        .returning();
+      return updated ?? null;
     },
 
     deleteLabel: async (id: string) => db.transaction(async tx => {

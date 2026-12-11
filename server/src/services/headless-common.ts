@@ -17,8 +17,10 @@ import {
   clientScopesSchema,
   deriveAgentUrlKey,
   deriveProjectUrlKey,
+  extractTagLabelsFromKvLabels,
   formatEventCursor,
   isUuidLike,
+  mergeLegacyLabelsIntoKvLabels,
   normalizeChannelPath,
   normalizeIssueIdentifier,
   type AgentApiKeyScope,
@@ -793,7 +795,7 @@ export function buildSqlIssueLabelFilterCondition(expr: LabelFilterExpr): SQL<bo
         SELECT 1
         FROM ${issueLabels} il
         INNER JOIN ${labels} l ON l.id = il.label_id
-        WHERE il.issue_id = ${issues.id} AND l.name = ${expr.key}
+        WHERE il.issue_id = ${issues.id} AND (l.label_key = ${expr.key} OR l.name = ${expr.key})
       ))`;
   }
 }
@@ -1116,6 +1118,12 @@ function mapHeadlessIssueRowToView(
     !row.assigneeAgentId &&
     !row.assigneeUserId;
 
+  const unifiedKvLabels = mergeLegacyLabelsIntoKvLabels(
+    (row.kvLabels ?? {}) as Record<string, string>,
+    extra.tagLabels.map((name) => ({ name })),
+  );
+  const projectedTagLabels = extractTagLabelsFromKvLabels(unifiedKvLabels);
+
   return {
     id: row.id,
     companyId: row.companyId,
@@ -1131,8 +1139,8 @@ function mapHeadlessIssueRowToView(
     assigneeAgentId: row.assigneeAgentId ?? null,
     assigneeUserId: row.assigneeUserId ?? null,
     actorProfile: row.createdByProfile ?? null,
-    kvLabels: (row.kvLabels ?? {}) as Record<string, string>,
-    tagLabels: extra.tagLabels,
+    kvLabels: unifiedKvLabels,
+    tagLabels: projectedTagLabels,
     blocks: (row.schemaBlocks ?? []) as SchemaBlock[],
     resultSchemaRef: row.resultSchemaRef ?? null,
     blockedByIssueIds: extra.blockedByIssueIds,

@@ -11,7 +11,7 @@ import { IssueRow, type IssueRowArchiveAction, type IssueRowDensity } from "./Is
 import { IssueGroupHeader } from "./IssueGroupHeader";
 import { TaskListColumnHeader, TaskListColumnSettings, TaskListViewport } from "./TaskListColumns";
 import { TaskRowGroup } from "./TaskRowGroup";
-import { Badge } from "./ui/badge";
+import { UnifiedRowLabelsCell } from "./UnifiedLabels";
 import { Button } from "./ui/button";
 import { useTaskRowBudget } from "../hooks/useTaskRowBudget";
 import { AgentAvatar, type AvatarAgent } from "./AgentAvatar";
@@ -163,7 +163,7 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
             ) : null,
             project: issue.project?.name,
             parentTask: parent ? <span><span className="font-mono">{parent.identifier}</span> {parent.title}</span> : undefined,
-            tags: issue.labels?.length ? <span className="inline-flex items-center gap-1">{issue.labels.map(label => <Badge key={label.id} variant="secondary" className="shrink-0 px-1.5 py-0">{label.name}</Badge>)}</span> : undefined,
+            tags: <UnifiedRowLabelsCell issue={issue} />,
             worktree: branch ? <span className="inline-flex items-center gap-1.5"><GitBranch className="size-3 shrink-0" aria-hidden />{branch}</span> : undefined,
             lastUpdated: timeAgo(issueUpdatedTime(issue)),
           }}

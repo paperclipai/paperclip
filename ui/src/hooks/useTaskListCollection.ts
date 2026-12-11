@@ -54,7 +54,8 @@ export function useTaskListCollection({ items, companyId, userId, viewStorageKey
   const matchingItems = companyItems.filter(item => filteredIds.has(item.issue.id)
     && matchesTaskListView(view, item.issue, Boolean(item.unread), userId)
     && (searchMode === "server" || [item.issue.title, item.issue.identifier, item.issue.description, item.createdBy, item.assignee, item.issue.project?.name,
-      ...(item.issue.labels ?? []).map(label => label.name)].some(value => value?.toLocaleLowerCase().includes(normalizedQuery))));
+      ...(item.issue.labels ?? []).map(label => label.name),
+      ...Object.entries(item.issue.kvLabels ?? {}).flatMap(([k, v]) => v === "" ? [k] : [k, v, `${k}=${v}`])].some(value => value?.toLocaleLowerCase().includes(normalizedQuery))));
   const visibleItems = includeTaskListAncestors(companyItems, matchingItems);
   const parentIds = new Set(companyItems.flatMap(item => item.issue.parentId ? [item.issue.parentId] : []));
   const allExpanded = ![...parentIds].some(id => collapsedIds.has(id));

@@ -1,9 +1,11 @@
 import { memo, useMemo } from "react";
 import { Terminal } from "lucide-react";
+import type { IssueLabel } from "@paperclipai/shared";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import type { CompanyUserProfile } from "../lib/company-members";
 import { cn } from "../lib/utils";
+import { UnifiedLabelPill } from "./UnifiedLabels";
 
 export function initialsForProfile(profile: string): string {
   const parts = profile.trim().split(/[\s_-]+/).filter(Boolean);
@@ -99,9 +101,11 @@ export const ActorProfileIdentity = memo(function ActorProfileIdentity({
 
 export const CommentKvLabelsBar = memo(function CommentKvLabelsBar({
   kvLabels,
+  catalog,
   className,
 }: {
   kvLabels?: Record<string, string> | null;
+  catalog?: readonly IssueLabel[];
   className?: string;
 }) {
   const entries = useMemo(() => {
@@ -119,15 +123,12 @@ export const CommentKvLabelsBar = memo(function CommentKvLabelsBar({
       className={cn("mt-2 flex flex-wrap items-center gap-1.5", className)}
     >
       {entries.map(([key, value]) => (
-        <span
+        <UnifiedLabelPill
           key={key}
-          className="inline-flex max-w-full flex-wrap items-baseline gap-0.5 rounded-sm border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-xs"
-          title={`${key}=${value}`}
-        >
-          <span className="break-all text-muted-foreground">{key}</span>
-          <span className="text-muted-foreground/70">=</span>
-          <span className="break-all font-medium text-foreground">{value}</span>
-        </span>
+          labelKey={key}
+          value={value}
+          catalog={catalog}
+        />
       ))}
     </div>
   );
