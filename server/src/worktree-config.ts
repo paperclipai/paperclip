@@ -366,10 +366,13 @@ function needsWorktreeConfigRepair(
   config: PaperclipConfig,
   context: WorktreeRuntimeContext,
 ): boolean {
+  // BTCAAAAA-41890: an operator-declared `backup.enabled` is intent, not a
+  // defect. Legacy worktree configs used to be repaired (and backups forced
+  // off) whenever the flag was true; that silently killed hourly SQL dumps on
+  // deployments which deliberately keep them on their own instance storage.
+  // Path checks below still enforce isolation for anything pointing outside
+  // this worktree's instance root.
   if (config.database.mode === "embedded-postgres") {
-    if (config.database.backup.enabled) {
-      return true;
-    }
     if (!isPathInside(config.database.embeddedPostgresDataDir, context.instanceRoot)) {
       return true;
     }
@@ -543,18 +546,28 @@ export function maybeRepairLegacyWorktreeConfigAndEnvFiles(): {
     nonEmpty(existingEnvEntries.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET) ??
     randomBytes(32).toString("hex");
 
+  // BTCAAAAA-41890: only apply the off-by-default backup flag when nobody
+  // declared intent — in the process environment or the persisted env file.
+  // A declared value (e.g. "true" on the golden instance) is preserved, so
+  // hourly server-side SQL dumps survive worktree-config repair cycles.
+  const operatorDeclaredBackupFlag =
+    nonEmpty(process.env.PAPERCLIP_DB_BACKUP_ENABLED) ??
+    nonEmpty(existingEnvEntries.PAPERCLIP_DB_BACKUP_ENABLED);
+
   const managedEnvEntries: Record<string, string> = {
     PAPERCLIP_HOME: context.homeDir,
     PAPERCLIP_INSTANCE_ID: context.instanceId,
     PAPERCLIP_CONFIG: context.configPath,
     PAPERCLIP_CONTEXT: context.contextPath,
     PAPERCLIP_IN_WORKTREE: "true",
-    PAPERCLIP_DB_BACKUP_ENABLED: "false",
+    ...(operatorDeclaredBackupFlag === null ? { PAPERCLIP_DB_BACKUP_ENABLED: "false" } : {}),
     PAPERCLIP_WORKTREE_NAME: context.worktreeName,
     PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: toolActionSigningSecret,
   };
 
-  process.env.PAPERCLIP_DB_BACKUP_ENABLED = "false";
+  if (operatorDeclaredBackupFlag === null) {
+    process.env.PAPERCLIP_DB_BACKUP_ENABLED = "false";
+  }
   process.env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET = toolActionSigningSecret;
   const repairedContents = updateEnvFileContents(
     existingContents ?? emptyWorktreeEnvFileContents(),
