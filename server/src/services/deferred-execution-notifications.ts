@@ -21,6 +21,20 @@ export function isAssignmentWakePayload(payload: Record<string, unknown> | null 
     && (context as Record<string, unknown>).wakeReason === ASSIGNMENT_WAKE_REASON;
 }
 
+/** An execution-policy stage handoff (review, approval or changes requested).
+ * Its producer sends it once, so a saved copy must resume when the hold clears. */
+export const executionStageWakePayloadSql =
+  sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,executionStage,wakeRole}' is not null`;
+
+export function isExecutionStageWakePayload(payload: Record<string, unknown> | null | undefined): boolean {
+  const context = payload?._paperclipWakeContext;
+  if (context === null || typeof context !== "object" || Array.isArray(context)) return false;
+  const stage = (context as Record<string, unknown>).executionStage;
+  if (stage === null || typeof stage !== "object" || Array.isArray(stage)) return false;
+  const role = (stage as Record<string, unknown>).wakeRole;
+  return typeof role === "string" && role.trim().length > 0;
+}
+
 function hint(scope: DeferredExecutionScope) {
   return JSON.stringify({ companyId: scope.companyId, requestId: scope.requestId });
 }
