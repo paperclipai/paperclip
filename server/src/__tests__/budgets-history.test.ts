@@ -37,9 +37,15 @@ describe.skipIf(!support.supported)("budget history for deleted scopes", () => {
       id: randomUUID(), companyId, name: `Budget agent ${index}`, role: "engineer",
     }));
     await db.insert(agents).values(fixtures);
-    await db.insert(budgetPolicies).values(fixtures.map(({ id }, index) => ({
+    const savedPolicies = await db.insert(budgetPolicies).values(fixtures.map(({ id }, index) => ({
       companyId, scopeType: "agent", scopeId: id, metric: "billed_cents",
       windowKind: index % 2 === 0 ? "calendar_month_utc" : "lifetime", amount: 300,
+    }))).returning();
+    await db.insert(budgetIncidents).values(savedPolicies.map(policy => ({
+      companyId, policyId: policy.id, scopeType: policy.scopeType, scopeId: policy.scopeId,
+      metric: policy.metric, windowKind: policy.windowKind,
+      windowStart: new Date("2020-01-01"), windowEnd: new Date("2020-02-01"),
+      thresholdType: "soft", amountLimit: 300, amountObserved: 250,
     })));
     await db.insert(costEvents).values(fixtures.map(({ id }, index) => ({
       companyId, agentId: id, provider: "openai", model: "history-fixture",
@@ -50,12 +56,15 @@ describe.skipIf(!support.supported)("budget history for deleted scopes", () => {
     const overview = await budgetService(db).overview(companyId);
     const statementCount = databaseStatementCount() - before;
     expect(overview.policies).toHaveLength(fixtures.length + 1);
+    expect(overview.activeIncidents).toHaveLength(fixtures.length);
     const policies = new Map(overview.policies.map(policy => [policy.scopeId, policy]));
+    const incidents = new Map(overview.activeIncidents.map(incident => [incident.scopeId, incident]));
     for (const [index, agent] of fixtures.entries()) {
       expect(policies.get(agent.id)).toMatchObject({
         companyId, scopeName: agent.name, amount: 300, observedAmount: index + 1,
         windowKind: index % 2 === 0 ? "calendar_month_utc" : "lifetime",
       });
+      expect(incidents.get(agent.id)).toMatchObject({ companyId, scopeName: agent.name, status: "open" });
     }
     expect(statementCount).toBeLessThanOrEqual(12);
   });
