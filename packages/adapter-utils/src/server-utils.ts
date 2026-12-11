@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
 import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
-import { isDeniedAgentAmbientEnvKey } from "./agent-env-isolation.js";
+import { sanitizeAgentAmbientEnv } from "./agent-env-isolation.js";
 import {
   buildLocalProcessSandboxSpawnTarget,
   type LocalProcessSandboxOptions,
@@ -3788,13 +3788,9 @@ export function refreshPaperclipWorkspaceEnvForExecution(input: {
 export function sanitizeInheritedPaperclipEnv(
   baseEnv: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  const env = sanitizeAgentAmbientEnv(baseEnv);
   delete env.PAPERCLIPAI_CMD;
   for (const key of Object.keys(env)) {
-    if (isDeniedAgentAmbientEnvKey(key)) {
-      delete env[key];
-      continue;
-    }
     if (AGENT_IDENTITY_ENV_KEYS.includes(key.toUpperCase())) {
       delete env[key];
       continue;

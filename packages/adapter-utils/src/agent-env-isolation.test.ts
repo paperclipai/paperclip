@@ -3,12 +3,22 @@ import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 import {
   buildPosixAgentAmbientEnvSanitizer,
+  sanitizeAgentAmbientEnv,
   wrapPosixCommandWithAgentEnvIsolation,
 } from "./agent-env-isolation.js";
 
 const execFile = promisify(execFileCallback);
 
 describe("agent ambient environment isolation", () => {
+  /** covers: AC-1 (spec: SOL-20046 §Acceptance) */
+  it("AC_1 removes every case variant of ambient LANGFUSE names", () => {
+    expect(sanitizeAgentAmbientEnv({
+      LANGFUSE_SECRET_KEY: "ambient-secret",
+      Langfuse_Host: "ambient-host",
+      SAFE_VALUE: "visible",
+    })).toEqual({ SAFE_VALUE: "visible" });
+  });
+
   /** covers: AC-2 (spec: SOL-20046 §Acceptance) */
   it("AC_2 preserves only explicit scoped LANGFUSE grants", async () => {
     const wrapped = wrapPosixCommandWithAgentEnvIsolation({

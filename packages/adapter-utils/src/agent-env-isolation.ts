@@ -5,6 +5,16 @@ export function isDeniedAgentAmbientEnvKey(key: string): boolean {
   return AGENT_AMBIENT_ENV_DENY_PREFIXES.some((prefix) => normalized.startsWith(prefix));
 }
 
+export function sanitizeAgentAmbientEnv(
+  baseEnv: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  const env = { ...baseEnv };
+  for (const key of Object.keys(env)) {
+    if (isDeniedAgentAmbientEnvKey(key)) delete env[key];
+  }
+  return env;
+}
+
 /**
  * Build a POSIX-shell fragment that removes host/profile-provided agent
  * credentials. Explicit run-scoped values may be restored by name after the

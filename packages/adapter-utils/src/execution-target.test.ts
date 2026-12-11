@@ -307,7 +307,12 @@ describe("runAdapterExecutionTargetProcess", () => {
       onLog, onProcessStopped: stopped, ...(useSession === undefined ? {} : { useSession }),
     });
     const call = execute.mock.calls[0]![0];
-    expect(call).toMatchObject({ command: "opencode", args: ["run"], cwd: "/workspace", timeoutMs: 14400000 });
+    expect(call).toMatchObject({
+      command: "sh",
+      args: expect.arrayContaining(["paperclip-agent-env", "opencode", "run"]),
+      cwd: "/workspace",
+      timeoutMs: 14400000,
+    });
     if (useSession === undefined) expect(call).not.toHaveProperty("useSession");
     else expect(call).toHaveProperty("useSession", useSession);
     if (useSession === true) expect(call).toHaveProperty("commandTimeoutMs", 14400000);
@@ -400,7 +405,12 @@ describe("ensureAdapterExecutionTargetRuntimeCommandInstalled", () => {
 
     expect(runner.execute).toHaveBeenCalledWith(expect.objectContaining({
       command: "sh",
-      args: ["-c", "npm install -g @google/gemini-cli"],
+      args: expect.arrayContaining([
+        "paperclip-agent-env",
+        "sh",
+        "-c",
+        "npm install -g @google/gemini-cli",
+      ]),
       cwd: "/remote/workspace",
       env: { PATH: "/usr/bin" },
       timeoutMs: 30_000,
