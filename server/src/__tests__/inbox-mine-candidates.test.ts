@@ -1511,41 +1511,63 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       name: "Agent Plan Co",
       issuePrefix: `P${companyId.slice(0, 6).toUpperCase()}`,
     });
-    const [targetAgent, noiseAgent] = await ctx.db.insert(agents).values([
+    // Generic plans estimate for any agent. Keep agent participation selective
+    // even when recently inserted pages still need heap visibility checks.
+    const [targetAgent, ...noiseAgents] = await ctx.db.insert(agents).values([
       { companyId, name: "Target Plan Agent", adapterType: "process", status: "active" },
-      { companyId, name: "Noise Plan Agent", adapterType: "process", status: "active" },
+      ...Array.from({ length: 64 }, (_, index) => ({
+        companyId,
+        name: `Noise Plan Agent ${index}`,
+        adapterType: "process",
+        status: "active",
+      })),
     ]).returning();
+
+    const noiseAgentIds = noiseAgents.map((agent) => agent.id);
 
     await ctx.db.$client.unsafe(
       `insert into issues(id, company_id, title, status, created_by_agent_id, assignee_agent_id, created_at, updated_at)
        select gen_random_uuid(), $1::uuid, 'Noise ' || n, 'done',
-              case when n <= 5 then $2::uuid else $3::uuid end,
-              case when n between 6 and 10 then $2::uuid else $3::uuid end,
+              case when n <= 5 then $2::uuid else noise.agent_id end,
+              case when n between 6 and 10 then $2::uuid else noise.agent_id end,
               '2026-01-01'::timestamptz + n * interval '1 second',
               '2026-01-01'::timestamptz + n * interval '1 second'
-       from generate_series(1, 2500) n`,
-      [companyId, targetAgent!.id, noiseAgent!.id],
+       from generate_series(1, 2500) n
+       cross join lateral (
+         select ($3::uuid[])[1 + ((n - 1) % cardinality($3::uuid[]))] as agent_id
+       ) noise`,
+      [companyId, targetAgent!.id, noiseAgentIds],
     );
     await ctx.db.$client.unsafe(
       `insert into issue_comments(company_id, issue_id, author_agent_id, body, created_at)
        select $1::uuid, i.id,
-              case when rn <= 5 then $2::uuid else $3::uuid end,
+              case when rn <= 5 then $2::uuid else ($3::uuid[])[1 + ((rn - 1) % cardinality($3::uuid[]))] end,
               'Comment body ' || rn,
               '2026-02-01'::timestamptz + rn * interval '1 second'
        from (select id, row_number() over (order by id) rn from issues where company_id = $1) i
        cross join generate_series(1, 2) g`,
-      [companyId, targetAgent!.id, noiseAgent!.id],
+      [companyId, targetAgent!.id, noiseAgentIds],
     );
     await ctx.db.$client.unsafe(
       `insert into activity_log(company_id, entity_type, entity_id, actor_type, actor_id, agent_id, action, details, created_at)
        select $1::uuid, 'issue', i.id::text, 'agent',
-              (case when rn <= 5 then $2::uuid else $3::uuid end)::text,
-              case when rn <= 5 then $2::uuid else $3::uuid end,
+              actor.agent_id::text, actor.agent_id,
               'issue.updated', '{}'::jsonb,
               '2026-02-02'::timestamptz + rn * interval '1 second'
        from (select id, row_number() over (order by id) rn from issues where company_id = $1) i
+       cross join lateral (
+         select case when rn <= 5 then $2::uuid
+           else ($3::uuid[])[1 + ((rn - 1) % cardinality($3::uuid[]))] end as agent_id
+       ) actor
        cross join generate_series(1, 2) g`,
-      [companyId, targetAgent!.id, noiseAgent!.id],
+      [companyId, targetAgent!.id, noiseAgentIds],
+    );
+    // The general agent activity index also contains non-issue events.
+    await ctx.db.$client.unsafe(
+      `insert into activity_log(company_id, entity_type, entity_id, actor_type, actor_id, agent_id, action)
+       select $1::uuid, 'heartbeat_run', gen_random_uuid()::text, 'agent', noise.id::text, noise.id, 'heartbeat_run.started'
+       from unnest($2::uuid[]) noise(id) cross join generate_series(1, 160)`,
+      [companyId, noiseAgentIds],
     );
     await ctx.db.$client.unsafe("VACUUM ANALYZE issues, issue_comments, activity_log");
 
