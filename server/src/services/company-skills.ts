@@ -6471,9 +6471,28 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       const incomingOwner = asString(incomingMeta.owner);
       const incomingRepo = asString(incomingMeta.repo);
       const incomingKind = asString(incomingMeta.sourceKind);
-      if (existing?.currentVersionId && incomingKind === "paperclip_bundled") {
-        out.push(existing);
-        continue;
+      const bundledVersions = existing?.currentVersionId && incomingKind === "paperclip_bundled"
+        ? await database.select({
+          id: companySkillVersions.id,
+          revisionNumber: companySkillVersions.revisionNumber,
+          releaseId: companySkillVersions.releaseId,
+          authorAgentId: companySkillVersions.authorAgentId,
+          authorUserId: companySkillVersions.authorUserId,
+          packageSnapshotId: companySkillVersions.packageSnapshotId,
+        }).from(companySkillVersions).where(and(
+          eq(companySkillVersions.companyId, companyId),
+          eq(companySkillVersions.companySkillId, existing.id),
+        ))
+        : null;
+      if (bundledVersions && existing) {
+        const head = bundledVersions.find(version => version.id === existing.currentVersionId);
+        const newestShippedRevision = Math.max(0, ...bundledVersions.filter(version => version.releaseId === null)
+          .map(version => version.revisionNumber));
+        if (!head || head.releaseId !== null || head.authorUserId || head.authorAgentId
+          || head.revisionNumber < newestShippedRevision) {
+          out.push(existing);
+          continue;
+        }
       }
       if (
         existing
@@ -6533,6 +6552,22 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         ? await collectVersionFileInventoryFromDirectory(normalizeSourceLocatorDirectory(skill.sourceLocator)!) : undefined);
       if (files) {
         const candidate = await managedContent.prepare(companyId, files);
+        if (bundledVersions) {
+          let contentExists = candidate.packageSnapshotId !== null
+            && bundledVersions.some(version => version.packageSnapshotId === candidate.packageSnapshotId);
+          if (!contentExists && bundledVersions.some(version => version.packageSnapshotId === null)) {
+            const [stored] = await database.select({ id: companySkillVersions.id })
+              .from(companySkillVersions).where(and(
+                eq(companySkillVersions.companySkillId, existing!.id),
+                sql`${companySkillVersions.fileInventory} = ${JSON.stringify(candidate.files)}::jsonb`,
+              )).limit(1);
+            contentExists = Boolean(stored);
+          }
+          if (contentExists) {
+            out.push(existing!);
+            continue;
+          }
+        }
         const publish = (database: DbOrTransaction, base: CompanySkill | null) => {
           const content = database === db ? managedContent : managedSkillContent(database as Db, packageDb);
           return base
