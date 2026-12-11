@@ -116,7 +116,7 @@ export class QueryStateConflictError extends Error {
 
 /**
  * Query errors worth a Sentry event: not outages, not denials or missing
- * items, and not a remote MCP app's own failure answer relayed by Paperclip.
+ * items, and not a remote MCP app's own outage relayed by Paperclip.
  */
 export function shouldReportQueryError(error: unknown): boolean {
   return !(error instanceof QueryNotReadyError)

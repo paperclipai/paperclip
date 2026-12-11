@@ -203,21 +203,8 @@ function isRetryableUpstreamBadGateway(err: unknown): boolean {
   });
 }
 
-/**
- * Remote MCP answers that reflect the remote app or the saved connection, not
- * Paperclip: rejected credentials (401, 403) and a saved URL that is not an MCP
- * endpoint (404, 405; MCP Streamable HTTP always accepts POST). The server
- * classifies the same statuses as expected in `mcp-connection-failure.ts`.
- */
 const REMOTE_MCP_APP_CONNECTION_STATUSES: ReadonlySet<number> = new Set([401, 403, 404, 405]);
 
-/**
- * A remote MCP app answered Paperclip with its own failure status, which
- * Paperclip relays as a structured 502: an outage or rate limit (5xx, 408, 425
- * or 429), rejected credentials, or a URL that is not an MCP endpoint. The
- * server already treats these as expected connection failures, not Paperclip
- * faults; the UI still shows the message.
- */
 export function isExpectedRemoteMcpAppError(err: unknown): boolean {
   if (!isStructuredUpstreamBadGateway(err)) return false;
   if (!structuredApplicationCodes(err).includes("mcp_remote_http_error")) return false;

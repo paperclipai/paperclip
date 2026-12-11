@@ -77,12 +77,9 @@ describe("retry policy", () => {
       error: `Remote app returned HTTP ${status}`,
       details: { code: "mcp_remote_http_error", status },
     });
-    // Outage or rate limit at the remote app.
     for (const status of [500, 502, 503, 504, 408, 425, 429]) {
       expect(shouldReportQueryError(remoteFailure(status))).toBe(false);
     }
-    // The remote app rejected the saved credentials, or the saved URL is not an
-    // MCP endpoint (MCP Streamable HTTP always accepts POST, so 405 means that).
     for (const status of [401, 403, 404, 405]) {
       expect(shouldReportQueryError(remoteFailure(status))).toBe(false);
     }
