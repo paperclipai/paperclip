@@ -276,6 +276,14 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
     expect(settingsLink?.getAttribute("href")).toBe("/apps/chat/endpoint-1/conversations");
     expect(settingsLink?.getAttribute("data-size")).toBe("icon-sm");
     expect(settingsLink?.textContent?.trim()).toBe("");
+
+    // Keep DOM/keyboard focus order aligned with desktop visual order while
+    // pushing the action row below the title + settings row on mobile.
+    const focusables = [...container.querySelectorAll<HTMLElement>("a[href], button")];
+    expect(focusables).toEqual([openLink, sendButton, settingsLink]);
+    expect(settingsLink?.className).not.toMatch(/(^|[\s:])order-/);
+    expect(openLink?.parentElement?.className).toContain("order-1");
+    expect(openLink?.parentElement?.className).toContain("md:order-none");
     client.clear();
   });
 

@@ -573,12 +573,7 @@ function ConnectedTaskComposer({
             </p>
           </div>
         </div>
-        <Button asChild size="icon-sm" variant="ghost" className="shrink-0 text-muted-foreground hover:text-foreground md:order-3">
-          <Link to={`/apps/chat/${binding.endpointId}/conversations`} aria-label="Connection settings" title="Connection settings">
-            <Settings className="size-4" aria-hidden="true" />
-          </Link>
-        </Button>
-        <div className="flex w-full min-w-0 flex-wrap items-center gap-2 md:order-2 md:w-auto">
+        <div className="order-1 flex w-full min-w-0 flex-wrap items-center gap-2 md:order-none md:w-auto">
           {binding.externalUrl && (
             <Button asChild size="sm" variant="outline" className="flex-1 md:flex-initial">
               <a href={binding.externalUrl} target="_blank" rel="noreferrer">
@@ -595,6 +590,11 @@ function ConnectedTaskComposer({
             Send to channel
           </Button>
         </div>
+        <Button asChild size="icon-sm" variant="ghost" className="shrink-0 text-muted-foreground hover:text-foreground">
+          <Link to={`/apps/chat/${binding.endpointId}/conversations`} aria-label="Connection settings" title="Connection settings">
+            <Settings className="size-4" aria-hidden="true" />
+          </Link>
+        </Button>
       </div>
       {composing && (
         <div className="space-y-2 border-t border-border pt-3">
