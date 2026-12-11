@@ -335,9 +335,9 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
         ref={ref}
         onScroll={handleScroll}
         onPointerDown={() => { pendingHashTarget.current = null; }}
-        tabIndex={scrollingHistory ? 0 : undefined}
-        role={scrollingHistory ? "region" : undefined}
-        aria-label={scrollingHistory ? "Conversation messages" : undefined}
+        tabIndex={0}
+        role="region"
+        aria-label="Conversation messages"
         onKeyDown={event => {
           if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(event.key)) pendingHashTarget.current = null;
           if (["ArrowUp", "PageUp", "Home"].includes(event.key) && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
