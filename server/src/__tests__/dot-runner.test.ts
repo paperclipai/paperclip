@@ -1252,11 +1252,16 @@ describe("durable Dot Runner integration", () => {
       const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.id, boundRun!.completionContractId!));
       const runtimeContext = nativeRuntimeContextFixture();
       const agentInstructions = "Use Paperclip tools to save the report.";
-      await writeFile(join(root, "AGENTS.md"), provider === "openai_dot" ? `${agentInstructions}\n`.repeat(130) : agentInstructions);
+      const lastInstruction = "File the report on the current task.";
+      const longInstructions = `${agentInstructions}\n`.repeat(130) + lastInstruction;
+      await writeFile(join(root, "AGENTS.md"), provider === "openai_dot" ? longInstructions : agentInstructions);
+      const taskPrompt = provider === "openai_dot"
+        ? `${"Earlier synthetic context. ".repeat(180)}\n\n${issue!.description}`
+        : issue!.description!;
       runtimeContext.instructions.bundle.rootPath = root;
       runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
       const execution = buildNativeExecutionInput({ companyId: f.company.id, agentId: f.agent.id, runId: run!.id, issue: issue!,
-        taskPrompt: issue!.description!, normalizedSessionId: prepared.normalizedSessionId, provider, dotBinding: f.snapshot,
+        taskPrompt, normalizedSessionId: prepared.normalizedSessionId, provider, dotBinding: f.snapshot,
         workspace: { id: randomUUID(), cwd: root, repoUrl: null, repoRef: null, branchName: null }, runtimeContext,
         completionContract: { id: contract!.id, sha256: contract!.canonicalSha256,
           schemaVersion: contract!.schemaVersion, contract: contract!.contractJson as unknown as StrictCompletionContractInput } });
@@ -1300,7 +1305,8 @@ describe("durable Dot Runner integration", () => {
         expect(work.accounting).toEqual({ usage: null, cost: null });
         if (provider === "openai_dot") {
           expect(work).toMatchObject({
-            instructions: expect.stringContaining("…[truncated]"),
+            instructions: expect.stringContaining(lastInstruction),
+            text: expect.stringContaining(issue!.description!),
             completionInstructions: expect.stringMatching(/paperclip_dot_tool.*paperclip_finish.*paperclip_block.*paperclip_dot_finish/),
           });
         }
