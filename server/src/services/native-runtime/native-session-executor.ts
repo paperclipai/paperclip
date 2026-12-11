@@ -7935,10 +7935,84 @@ function idleWarmNativeSessionOwnerRunId(input: {
   if (input.execution.session.lifecyclePolicy.mode !== "warm") return undefined;
   const entry = warmNativeSessions.get(nativeSessionScopeKey(input.execution));
   if (!entry || (entry.busy && entry.instructionPreparationRunId !== input.execution.binding.runId)) return undefined;
+  if (!entry.released && isDifferentSandboxTarget(entry, input.runnerExecutionTarget)) return undefined;
   const environmentId = input.runnerExecutionTarget?.environmentId ?? null;
   return entry.companyId === input.execution.binding.companyId && entry.environmentId === environmentId
     ? entry.runId
     : undefined;
+}
+
+async function assertPreClaimRunAdmissible(input: {
+  db: Db;
+  execution: NativeExecutionInput;
+  leaseOwner?: string;
+  cleanupOnly: boolean;
+  restartRecovery?: NativeRestartRecoveryClaim;
+}): Promise<void> {
+  const [coordinator] = await input.db
+    .select()
+    .from(nativeRunFinalizations)
+    .where(
+      and(
+        eq(nativeRunFinalizations.runId, input.execution.binding.runId),
+        eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
+        eq(nativeRunFinalizations.issueId, input.execution.binding.issueId),
+      ),
+    )
+    .limit(1);
+  if (!coordinator) throw new Error("native_finalization_coordinator_missing");
+  if (coordinator.resultId) throw new NativeResultPendingFinalizationError();
+  const [boundRun] = await input.db
+    .select({
+      agentId: heartbeatRuns.agentId,
+      companyId: heartbeatRuns.companyId,
+      nativeIssueId: heartbeatRuns.nativeIssueId,
+      resultJson: heartbeatRuns.resultJson,
+      runtimeMode: heartbeatRuns.runtimeMode,
+      status: heartbeatRuns.status,
+    })
+    .from(heartbeatRuns)
+    .where(eq(heartbeatRuns.id, input.execution.binding.runId))
+    .limit(1);
+  if (
+    !boundRun ||
+    boundRun.runtimeMode !== "native" ||
+    boundRun.companyId !== input.execution.binding.companyId ||
+    boundRun.agentId !== input.execution.binding.agentId ||
+    boundRun.nativeIssueId !== input.execution.binding.issueId
+  ) {
+    throw new Error("native_execution_binding_changed");
+  }
+  const stopRecovery = input.restartRecovery?.kind === "reattach_remote_runner"
+    && Boolean(input.leaseOwner)
+    && await readClaimedNativeStopRecovery(input.db, { ...boundRun, id: input.execution.binding.runId }, input.leaseOwner!);
+  if ((input.cleanupOnly && !stopRecovery) || boundRun.status !== "running"
+    || (boundRun.resultJson?.startupCancellation && !stopRecovery)
+    || coordinator.phase === "terminal_failure") {
+    throw new NativeCancellationPendingRecoveryError();
+  }
+  const cancellationIntent = record(record(boundRun.resultJson).nativeCancellation);
+  if (
+    cancellationIntent.scope === "run" &&
+    (cancellationIntent.dispatchState === "pending" || cancellationIntent.dispatchState === "acknowledged")
+  ) {
+    const intentMatchesBinding =
+      cancellationIntent.schema === "paperclip.native-cancellation.v1" &&
+      cancellationIntent.companyId === input.execution.binding.companyId &&
+      cancellationIntent.runId === input.execution.binding.runId &&
+      cancellationIntent.issueId === input.execution.binding.issueId;
+    if (!intentMatchesBinding) throw new Error("native_cancellation_intent_conflict");
+    if (input.restartRecovery?.kind !== "reattach_remote_runner"
+      || cancellationIntent.dispatchState !== "pending" || !stopRecovery) {
+      throw new NativeCancellationPendingRecoveryError();
+    }
+  }
+  if (["committed", "applied"].includes(coordinator.phase)) {
+    throw new Error("native_run_already_committed");
+  }
+  if (coordinator.leaseOwner && coordinator.leaseOwner !== input.leaseOwner) {
+    throw new NativeControllerDetachedForRestartError();
+  }
 }
 
 async function restorePerTurnRunnerdController(input: {
@@ -11434,12 +11508,24 @@ async function executePaperclipNativeSessionAttempt(
   }
   const replayPortablePreparation = portablePreparationLeaseId !== undefined;
   const canRecoverWarmOwner = !input.restartRecovery || replayPortablePreparation;
-  if (canRecoverWarmOwner && input.execution.session.lifecyclePolicy.mode === "warm") {
+  if (canRecoverWarmOwner && input.useRunnerd && input.runnerExecutionTarget?.kind === "remote"
+    && input.execution.session.lifecyclePolicy.mode === "warm") {
     const warmScope = nativeSessionScopeKey(input.execution);
     let priorOtherSandbox = warmNativeSessions.get(warmScope);
     if (priorOtherSandbox && !priorOtherSandbox.released
-      && !forgetUnretiredOwnerOnOtherSandbox(warmScope, priorOtherSandbox, input.runnerExecutionTarget)
-      && isDifferentSandboxTarget(priorOtherSandbox, input.runnerExecutionTarget)) {
+      && isDifferentSandboxTarget(priorOtherSandbox, input.runnerExecutionTarget)
+      && !(await priorRemoteSandboxLeasesEnded(input.db, {
+        companyId: input.execution.binding.companyId,
+        runId: priorOtherSandbox.runId,
+        currentProviderLeaseId: sandboxProviderLeaseId(input.runnerExecutionTarget) ?? undefined,
+      }))) {
+      await assertPreClaimRunAdmissible({
+        db: input.db,
+        execution: input.execution,
+        leaseOwner: input.leaseOwner,
+        cleanupOnly,
+        restartRecovery: input.restartRecovery,
+      });
       if ((priorOtherSandbox.busy && priorOtherSandbox.instructionPreparationRunId !== input.execution.binding.runId)
         || settlingNativeSessionScopes.has(warmScope) || closingWarmNativeSessions.has(warmScope)) {
         await waitForWarmNativeSessionSettled(warmScope);
@@ -11468,7 +11554,7 @@ async function executePaperclipNativeSessionAttempt(
           priorOtherSandbox.busy = false;
         }
         if (preparedCopy) throw new Error("native_instruction_preparation_configuration_changed");
-        if (retirementOutcome === "retired" && input.useRunnerd && input.runnerExecutionTarget?.kind === "remote") {
+        if (retirementOutcome === "retired") {
           await refreshRetiredWarmOwnerProjection(controllerProjectionInput(input, {
             runId: priorOtherSandbox.runId,
             issueId: priorOtherSandbox.issueId,
