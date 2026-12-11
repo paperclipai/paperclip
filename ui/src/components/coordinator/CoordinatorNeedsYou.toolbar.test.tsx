@@ -175,8 +175,11 @@ describe("Needs You keeps its toolbar between visits", () => {
     expect(label("pool")?.textContent).toContain("No owner yet");
     expect(label("company")).toBeNull();
     expect(row("theirs").querySelector("[data-attention-type-label]")?.textContent).not.toContain("Dotta");
-    expect(row("theirs").querySelector("[data-attention-requester]")?.closest("[data-attention-context]")).toBeNull();
-    expect(label("theirs")?.closest("[data-attention-context]")?.querySelector("time")).not.toBeNull();
+    const requester = row("theirs").querySelector("[data-attention-requester]");
+    expect(requester?.textContent).toContain("from Paperclip QA");
+    expect(requester?.closest("[data-attention-context]")).toBeNull();
+    const recipientContext = label("theirs")?.closest("[data-attention-context]");
+    expect(recipientContext?.querySelector("time")).toBeTruthy();
   });
 
   it("reopens one person's cards, and a link's own view wins without replacing the kept choice", async () => {
