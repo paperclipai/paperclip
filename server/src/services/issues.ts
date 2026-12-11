@@ -7583,6 +7583,7 @@ export function issueService(db: Db) {
     options?: {
       currentKvLabels?: Record<string, string> | null;
       preserveExistingEmptyTags?: boolean;
+      preserveTagKeys?: ReadonlySet<string>;
     },
   ): Promise<Record<string, string>> {
     const deduped = [...new Set(labelIds)];
@@ -7599,7 +7600,12 @@ export function issueService(db: Db) {
 
     const nextKv: Record<string, string> = {};
     for (const [k, v] of Object.entries(baseKv)) {
-      if (isReservedKvLabelKey(k) || v !== "" || options?.preserveExistingEmptyTags) {
+      if (
+        isReservedKvLabelKey(k) ||
+        v !== "" ||
+        options?.preserveExistingEmptyTags ||
+        options?.preserveTagKeys?.has(k)
+      ) {
         nextKv[k] = v;
       }
     }
@@ -12754,13 +12760,31 @@ export function issueService(db: Db) {
           }
         }
         if (nextLabelIds !== undefined) {
+          const explicitTagKeys = kvLabelsPatch
+            ? new Set(
+                Object.entries(kvLabelsPatch)
+                  .filter(([, value]) => value === "")
+                  .map(([key]) => key),
+              )
+            : undefined;
           updated.kvLabels = await syncIssueLabels(
             updated.id,
             existing.companyId,
             nextLabelIds,
             tx,
-            { currentKvLabels: updated.kvLabels ?? {} },
+            {
+              currentKvLabels: updated.kvLabels ?? {},
+              preserveTagKeys: explicitTagKeys,
+            },
           );
+          if (explicitTagKeys && explicitTagKeys.size > 0) {
+            await syncLegacyIssueLabelsFromKv(
+              updated.id,
+              existing.companyId,
+              updated.kvLabels ?? {},
+              tx,
+            );
+          }
         } else if (kvLabelsPatch !== undefined) {
           await syncLegacyIssueLabelsFromKv(
             updated.id,
