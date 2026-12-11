@@ -25,6 +25,9 @@ function seedAccountData(userId: string) {
   localStorage.setItem(`${QUERY_CACHE_PREFIX}${userId}:root`, `${userId} saved pages`);
   localStorage.setItem(`${QUERY_CACHE_PREFIX}${userId}:company-a`, `${userId} saved tasks`);
   localStorage.setItem(QUERY_CACHE_ACTIVE, userId);
+  sessionStorage.setItem(`paperclip.skill-source-draft:company-a`, `${userId} repository`);
+  sessionStorage.setItem(`paperclip.agentmail-setup:company-a`, `${userId} mailbox`);
+  localStorage.setItem(`paperclip.boardChat.draft.company-a`, `${userId} board chat`);
 }
 
 const draftKeys = () => [...Object.keys(localStorage), ...Object.keys(sessionStorage)]
@@ -123,6 +126,36 @@ describe("account browser data", () => {
     } finally {
       stop();
       client.clear();
+    }
+  });
+  it("clears this tab's drafts when another tab already moved the shared owner", async () => {
+    localStorage.setItem(BROWSER_DATA_OWNER_KEY, "alice");
+    sessionStorage.setItem(BROWSER_DATA_OWNER_KEY, "alice");
+    seedAccountData("alice");
+    // Another tab signed out: the shared owner is already "signed-out", and
+    // that tab cleared the shared data, but it cannot reach this tab's drafts.
+    localStorage.setItem(BROWSER_DATA_OWNER_KEY, SIGNED_OUT_OWNER);
+
+    await reconcileBrowserDataOwner(null);
+
+    expect(Object.keys(sessionStorage).filter(key => key !== BROWSER_DATA_OWNER_KEY)).toEqual([]);
+    expect(sessionStorage.getItem(BROWSER_DATA_OWNER_KEY)).toBe(SIGNED_OUT_OWNER);
+  });
+
+  it("clears this tab's drafts as soon as another tab records a different owner", () => {
+    localStorage.setItem(BROWSER_DATA_OWNER_KEY, "alice");
+    sessionStorage.setItem(BROWSER_DATA_OWNER_KEY, "alice");
+    sessionStorage.setItem("paperclip:agent-chat-draft:company-a:alice:agent-1", "alice chat");
+    sessionStorage.setItem("paperclip:panel-visible", "true");
+    const client = new QueryClient();
+    const stop = startBrowserDataOwnerGuard(client, window);
+    try {
+      window.dispatchEvent(new StorageEvent("storage", { key: BROWSER_DATA_OWNER_KEY, newValue: "bob" }));
+      expect(sessionStorage.getItem("paperclip:agent-chat-draft:company-a:alice:agent-1")).toBeNull();
+      expect(sessionStorage.getItem("paperclip:panel-visible")).toBe("true");
+      expect(sessionStorage.getItem(BROWSER_DATA_OWNER_KEY)).toBe("bob");
+    } finally {
+      stop();
     }
   });
 });
