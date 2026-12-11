@@ -1,8 +1,9 @@
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { createContext, useCallback, useContext, useLayoutEffect, useState, type ReactNode } from "react";
 import type { SidePanelContentMode } from "@/components/side-panel";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
-const STORAGE_KEY = "paperclip:panel-visible";
+const STORAGE_KEY = DEVICE_STORAGE_KEYS.panelVisible;
 
 interface PanelContextValue {
   panelContent: ReactNode | null;
