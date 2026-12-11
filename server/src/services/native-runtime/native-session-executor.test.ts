@@ -21074,6 +21074,7 @@ describe("runnerd provider runtime wiring", () => {
 
   it.each([
     "retired-continuity-break",
+    "retired-non-metadata-unsupported",
     "local-reference-missing-supervisor",
     "empty-disk-unmigrated",
     "reattach-with-continuity-break",
@@ -21096,7 +21097,7 @@ describe("runnerd provider runtime wiring", () => {
         runnerInstanceId: "sandbox-runner", environmentLeaseId: "old-lease", turnId: "old-turn", itemId: "old-item",
       };
       const scoped = await initializeScopedRunnerRoot(first, identity.runnerInstanceId);
-      if (mode === "retired-continuity-break" || mode === "reattach-with-continuity-break") {
+      if (mode === "retired-continuity-break" || mode === "retired-non-metadata-unsupported" || mode === "reattach-with-continuity-break") {
         const archiveDir = join(scoped, "continuity-breaks", "retired-prior-owner", "control-plane");
         await mkdir(archiveDir, { recursive: true });
         await writeFile(join(archiveDir, "control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
@@ -21184,7 +21185,7 @@ describe("runnerd provider runtime wiring", () => {
 
       vi.mocked(controllerRecovery.resolveNativeControllerRecovery).mockResolvedValueOnce({
         kind: "unsupported",
-        reason: "metadata_format",
+        reason: mode === "retired-non-metadata-unsupported" ? "supervisor_compatibility" : "metadata_format",
       });
       const remoteRunner = {
         execute: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false })),
@@ -21220,6 +21221,12 @@ describe("runnerd provider runtime wiring", () => {
       if (mode === "empty-disk-unmigrated") {
         await expect(executePaperclipNativeSession({ ...launch, useRunnerd: true })).rejects.toThrow(
           "native_controller_recovery_unsupported:metadata_format",
+        );
+        expect(state.createBackend).not.toHaveBeenCalled();
+        expect(state.execute).not.toHaveBeenCalled();
+      } else if (mode === "retired-non-metadata-unsupported") {
+        await expect(executePaperclipNativeSession({ ...launch, useRunnerd: true })).rejects.toThrow(
+          "native_controller_recovery_unsupported:supervisor_compatibility",
         );
         expect(state.createBackend).not.toHaveBeenCalled();
         expect(state.execute).not.toHaveBeenCalled();

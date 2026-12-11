@@ -107,7 +107,7 @@ import {
 } from "./remote-runner-disk-reserve.js";
 import {
   NATIVE_CONTINUITY_ARCHIVE_ENTRY, NATIVE_CONTINUITY_STATE_ENTRIES, NATIVE_SESSION_ROOT_HELD_ENTRIES,
-  NATIVE_SESSION_ROOT_LAUNCH_ENTRIES, describeUnexpectedNativeSessionRootEntries,
+  NATIVE_SESSION_ROOT_RETIRED_ENTRIES, describeUnexpectedNativeSessionRootEntries,
   isKnownNativeSessionRootEntry,
 } from "./native-session-root-entries.js";
 import { createRunPreparationTiming } from "../execution-preparation-timing.js";
@@ -8132,11 +8132,6 @@ function controllerProjectionInput(input: { db: Db; execution: NativeExecutionIn
   };
 }
 
-const RETIRED_CONTINUITY_ALLOWED_ROOT_ENTRIES = new Set<string>([
-  NATIVE_CONTINUITY_ARCHIVE_ENTRY,
-  ...NATIVE_SESSION_ROOT_LAUNCH_ENTRIES,
-]);
-
 /**
  * Returns true only when `root` holds no active/held/unexpected entries and
  * contains a `continuity-breaks/<archive>` entry for a retired prior run of
@@ -8154,10 +8149,10 @@ function hasRetiredSessionContinuityBreak(
     return false;
   }
   if (!rootEntries.includes(NATIVE_CONTINUITY_ARCHIVE_ENTRY) ||
-      rootEntries.some(entry => !RETIRED_CONTINUITY_ALLOWED_ROOT_ENTRIES.has(entry))) {
+      rootEntries.some(entry => !NATIVE_SESSION_ROOT_RETIRED_ENTRIES.includes(entry))) {
     return false;
   }
-  const archiveRoot = resolve(root, NATIVE_CONTINUITY_ARCHIVE_ENTRY);
+  const archiveRoot = resolve(root, "continuity-breaks");
   if (!isSafeNativeStateDirectory(archiveRoot)) return false;
   let archiveEntries: string[];
   try {
@@ -8242,7 +8237,9 @@ async function restoreNativeControllerProjections(
   if (recovered.kind === "waiting_for_owner") {
     throw new NativeControllerRecoveryWaitingError(recovered.deadline);
   }
-  if (recovered.kind === "unsupported" && options.allowLocalUnsupportedFallback) {
+  if (recovered.kind === "unsupported" &&
+      recovered.reason === "metadata_format" &&
+      options.allowLocalUnsupportedFallback) {
     return false;
   }
   if (recovered.kind !== "recoverable") throw new Error(`native_controller_recovery_${recovered.kind}:${recovered.reason}`, { cause: recovered.cause });
