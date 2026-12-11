@@ -9301,7 +9301,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(sourceAttemptSix).toHaveLength(0);
   });
 
-  it("routes a non-invokable source owner to recovery without reassigning the source", async () => {
+  it("holds a paused source owner, then recovers its deliberate wait after resume", async () => {
     const { companyId, agentId, issueId } = await seedStrandedIssueFixture({
       status: "in_progress",
       runStatus: "cancelled",
@@ -9313,12 +9313,21 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       .set({ status: "paused" })
       .where(eq(agents.id, agentId));
 
-    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
-    expect(result.escalated).toBe(1);
+    const heartbeat = heartbeatService(db);
+    const held = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(held.escalated).toBe(0);
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.status).toBe("in_progress");
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toHaveLength(0);
+
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
+    const result = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(result.escalated).toBe(0);
+    expect(result.continuationRequeued).toBe(1);
+    expect(result.dispositionRepairRequeued).toBe(1);
 
     const sourceIssue = await selectRecoveryIssueById(issueId);
     expect(sourceIssue).toMatchObject({
-      status: "blocked",
+      status: "in_progress",
       assigneeAgentId: agentId,
     });
 
@@ -9326,13 +9335,8 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(action).toMatchObject({
       kind: "deliberate_wait_without_target",
       status: "active",
-      ownerType: "board",
-      ownerAgentId: null,
-      previousOwnerAgentId: agentId,
-      returnOwnerAgentId: agentId,
-      attemptCount: 0,
-      maxAttempts: null,
-      resolutionNote: "owner_not_invokable",
+      ownerType: "agent",
+      ownerAgentId: agentId,
     });
   });
 
@@ -11309,7 +11313,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     }
   });
 
-  it("routes paused assigned work to the board without waking available executives", async () => {
+  it("holds assigned work during an agent pause and dispatches it after resume", async () => {
     const { companyId, agentId, issueId } = await seedAssignedTodoNoRunFixture({
       agentStatus: "paused",
     });
@@ -11333,13 +11337,13 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(result.assignmentDispatched).toBe(0);
     expect(result.dispatchRequeued).toBe(0);
     expect(result.continuationRequeued).toBe(0);
-    expect(result.escalated).toBe(1);
-    expect(result.skipped).toBe(0);
-    expect(result.issueIds).toEqual([issueId]);
+    expect(result.escalated).toBe(0);
+    expect(result.skipped).toBe(1);
+    expect(result.issueIds).toEqual([]);
 
     const issue = await selectRecoveryIssueById(issueId);
     expect(issue).toMatchObject({
-      status: "blocked",
+      status: "todo",
       assigneeAgentId: agentId,
     });
     const action = await db
@@ -11347,12 +11351,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       .from(issueRecoveryActions)
       .where(eq(issueRecoveryActions.sourceIssueId, issueId))
       .then((rows) => rows[0] ?? null);
-    expect(action).toMatchObject({
-      ownerType: "board",
-      ownerAgentId: null,
-      returnOwnerAgentId: agentId,
-      wakePolicy: expect.objectContaining({ type: "board_escalation" }),
-    });
+    expect(action).toBeNull();
     const runs = await db
       .select()
       .from(heartbeatRuns)
@@ -11363,6 +11362,12 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       .from(agentWakeupRequests)
       .where(inArray(agentWakeupRequests.agentId, executiveIds));
     expect(wakes).toHaveLength(0);
+
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
+    const resumed = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(resumed.assignmentDispatched).toBe(1);
+    expect(resumed.escalated).toBe(0);
+    expect(resumed.issueIds).toEqual([issueId]);
   });
 
   it("re-enqueues assigned todo work when the last issue run died and no wake remains", async () => {
@@ -11515,7 +11520,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     ).not.toHaveProperty("modelProfile");
   });
 
-  it("escalates an execution-review participant whose interrupted run has spent its transient retry budget", async () => {
+  it("holds an interrupted review participant during pause and recovers after resume", async () => {
     const { companyId, agentId, issueId, runId, wakeupRequestId } =
       await seedInReviewParticipantRunFixture();
     const finishedAt = new Date("2026-03-19T00:05:00.000Z");
@@ -11547,7 +11552,16 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       .set({ status: "cancelled", finishedAt, updatedAt: finishedAt })
       .where(eq(agentWakeupRequests.id, wakeupRequestId));
 
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
     const heartbeat = heartbeatService(db);
+    const held = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(held.escalated).toBe(0);
+    expect(held.reviewParticipantRequeued).toBe(0);
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.status).toBe("in_review");
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toHaveLength(0);
+
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
+
     const result = await heartbeat.reconcileStrandedAssignedIssues();
     expect(result.escalated).toBe(1);
     expect(result.reviewParticipantRequeued).toBe(0);
@@ -16463,7 +16477,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       "pending_interaction",
       "pending_approval",
     ] as const)(
-      "keeps ordinary escalation when a paused chat wait is not current (%s)",
+      "holds paused chat work even when its old wait is not current (%s)",
       async (mode) => {
         const f = await seedPassive("chat");
         if (mode === "uncommitted")
@@ -16571,12 +16585,13 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         }
         const result =
           await heartbeatService(db).reconcileStrandedAssignedIssues();
-        expect(result.escalated).toBe(1);
+        const terminated = mode === "terminated_agent";
+        expect(result.escalated).toBe(terminated ? 1 : 0);
         expect(result.continuationRequeued).toBe(0);
         expect(
           (await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]
             ?.status,
-        ).toBe("blocked");
+        ).toBe(terminated ? "blocked" : "in_progress");
         expect(
           await db
             .select({ id: heartbeatRuns.id })
@@ -16606,7 +16621,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     });
 
     it.each(["edited_source", "newer_request"] as const)(
-      "does not use an obsolete Board wait to suppress paused recovery (%s)",
+      "does not turn an obsolete Board wait into a blocker during pause (%s)",
       async (mode) => {
         const f = await seedPassive("board");
         if (mode === "edited_source")
@@ -16626,12 +16641,12 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
             });
         const result =
           await heartbeatService(db).reconcileStrandedAssignedIssues();
-        expect(result.escalated).toBe(1);
+        expect(result.escalated).toBe(0);
         expect(result.continuationRequeued).toBe(0);
         expect(
           (await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]
             ?.status,
-        ).toBe("blocked");
+        ).toBe("in_progress");
         expect(mockAdapterExecute).not.toHaveBeenCalled();
         expect(mockExecutePaperclipNativeSession).not.toHaveBeenCalled();
       },
