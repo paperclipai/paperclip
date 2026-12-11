@@ -50,6 +50,8 @@ type ProbeDependencies = {
     firstPartyOrigin?: string | null,
   ) => Promise<OAuthProviderEndpoints | null>;
   remoteHttpEndpointLookup?: RemoteHttpEndpointLookup;
+  /** Hard deadline for reading a failed response body; defaults to the reader's own. */
+  errorBodyTimeoutMs?: number;
 };
 
 export function createGenericMcpProbe({
@@ -57,6 +59,7 @@ export function createGenericMcpProbe({
   requestRemoteHttpEndpoint,
   discoverOAuthEndpoints,
   remoteHttpEndpointLookup,
+  errorBodyTimeoutMs,
 }: ProbeDependencies) {
   return async function probeGenericMcpEndpoint(
     companyId: string,
@@ -205,7 +208,7 @@ export function createGenericMcpProbe({
         await response.body?.cancel().catch(() => undefined);
         return mcpDiscoveryHttpFailure(response, `Remote app returned HTTP ${response.status}`);
       }
-      if (await readMcpModernErrorResponse(response)) {
+      if (await readMcpModernErrorResponse(response, { timeoutMs: errorBodyTimeoutMs })) {
         return mcpDiscoveryHttpFailure(response, `Remote app returned HTTP ${response.status}`);
       }
       return invalidMcpEndpointError(`HTTP ${response.status}`);

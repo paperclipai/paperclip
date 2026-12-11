@@ -23,6 +23,8 @@ function probeAgainst(answer: RemoteAnswer) {
       return answer({ method, version: new Headers(init.headers).get("mcp-protocol-version") });
     },
     discoverOAuthEndpoints: async () => null,
+    // A short deadline keeps the slow-body test under the real-clock budget.
+    errorBodyTimeoutMs: 100,
   });
   return { seen, run: () => probe("company-1", { link: ENDPOINT }) };
 }
@@ -116,7 +118,7 @@ describe("custom MCP probe of a URL that answers HTTP 400", () => {
     const started = Date.now();
     const error = await failureOf(run);
 
-    expect(Date.now() - started).toBeLessThan(4_000);
+    expect(Date.now() - started).toBeLessThan(1_000);
     expect(error.status).toBe(422);
     expect(error.details).toMatchObject({ code: "mcp_endpoint_invalid" });
     expect(cancelled).toBe(true);
