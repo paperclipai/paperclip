@@ -359,21 +359,24 @@ export async function handleTelegramPollingFatalError(
       context: RuntimeContext,
       allowedStatuses: Array<EndpointRow["status"]>,
     ) => Promise<EndpointRow | null>;
-    invalidateRuntime: (endpointId: string) => Promise<boolean>;
+    invalidateRuntime: (
+      endpointId: string,
+      expectedContext?: RuntimeContext,
+    ) => Promise<boolean>;
   },
 ): Promise<void> {
   const message =
     input.status === 401
       ? "Telegram rejected the bot token during long-polling. Reconnect this bot with a valid BotFather token."
       : `Telegram long-polling failed (${input.status}): ${input.description}. Reconnect this bot in Settings.`;
-  await db.transaction(async (tx) => {
+  const shouldInvalidate = await db.transaction(async (tx) => {
     const endpoint = await input.runtimeCallbackEndpoint(
       tx,
       input.endpointId,
       input.context,
       ["verifying", "active", "attention"],
     );
-    if (!endpoint) return;
+    if (!endpoint) return false;
     await notifyChatReceiver(tx, endpoint);
     await tx
       .update(chatEndpoints)
@@ -392,7 +395,10 @@ export async function handleTelegramPollingFatalError(
         healthMessage: message,
       })
       .where(eq(toolConnections.id, endpoint.connectionId));
+    return true;
   });
-  // Retire outside the polling callback to avoid self-joining stop().
-  void input.invalidateRuntime(input.endpointId).catch(() => undefined);
+  if (!shouldInvalidate) return;
+  // Retire outside the polling callback to avoid self-joining stop(), and only
+  // invalidate the exact runtime context that reported the fatal failure.
+  void input.invalidateRuntime(input.endpointId, input.context).catch(() => undefined);
 }

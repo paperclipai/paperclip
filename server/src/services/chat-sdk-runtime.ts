@@ -2342,10 +2342,13 @@ export class ChatSdkEndpointRuntime {
         },
         onUpdate: this.runtimeOptions.callbacks.onTelegramPolledUpdate,
         onFatalError: async (status, description) => {
-          if (this.telegramPollingLoop === pollingLoop) {
-            this.telegramPollingLoop = undefined;
+          try {
+            await onFatalError?.(status, description);
+          } finally {
+            if (this.telegramPollingLoop === pollingLoop) {
+              this.telegramPollingLoop = undefined;
+            }
           }
-          await onFatalError?.(status, description);
         },
       });
       this.telegramPollingLoop = pollingLoop;

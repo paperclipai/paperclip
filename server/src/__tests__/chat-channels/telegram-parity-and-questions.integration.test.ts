@@ -46,7 +46,7 @@ describeEmbeddedPostgres("chat channels: telegram parity and Q01-Q11 interaction
   async function seedLinkedTelegramConversation() {
     const fixture = await seedCompany();
     const calls: Array<{ url: string; body: Record<string, unknown> | null }> = [];
-    const baseFetch = fakeTelegramFetch(919293);
+    const baseFetch = fakeTelegramFetch();
     const wrappedFetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       let body: Record<string, unknown> | null = null;
@@ -70,9 +70,29 @@ describeEmbeddedPostgres("chat channels: telegram parity and Q01-Q11 interaction
       return baseFetch(input);
     }) as typeof globalThis.fetch;
 
-    const { callbacks, endpoint, runtime, service, wakeup } =
-      await configuredTelegramEndpoint(fixture, { fetchImpl: wrappedFetch });
-    if (!callbacks.onAction) {
+    const { runtime, service, wakeup } = createService(
+      new FakeChatSdkRuntime(),
+      wrappedFetch,
+    );
+    const endpoint = await service.create(
+      fixture.companyId,
+      {
+        provider: "telegram",
+        assignedAgentId: fixture.assignedAgentId,
+        name: "Maya in Telegram",
+      },
+      "owner-user",
+    );
+    await service.configure(
+      endpoint.id,
+      {
+        action: "configure",
+        credentials: { botToken: "123456:telegram-interaction-test" },
+      },
+      "owner-user",
+    );
+    const callbacks = runtime.configurations.get(endpoint.id)?.callbacks;
+    if (!callbacks?.onAction) {
       throw new Error("Telegram action callback was not registered");
     }
 

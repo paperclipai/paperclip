@@ -6,6 +6,7 @@ import {
 } from "../../chat-sdk-state.js";
 import {
   createTelegramPolledUpdateHandler,
+  handleTelegramPollingFatalError,
   TELEGRAM_ALLOWED_UPDATES,
   TELEGRAM_POLLING_OFFSET_KEY,
   TelegramPollingLoop,
@@ -219,5 +220,71 @@ describe("TelegramPollingLoop", () => {
     expect(accepted).toBe(true);
     expect(handleWebhook).toHaveBeenCalledTimes(1);
     expect(applyProviderLifecycleEffects).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips runtime invalidation when a fatal polling callback has a stale context", async () => {
+    const invalidateRuntime = vi.fn(async () => true);
+    const fakeDb = {
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn({}),
+    };
+    const staleContext = {
+      credentialFingerprint: "old-fp",
+      generation: 1,
+      localEpoch: 1,
+      version: "1:old-fp:1",
+    };
+
+    await handleTelegramPollingFatalError(fakeDb as never, {
+      endpointId: "ep-reconnected",
+      status: 401,
+      description: "Unauthorized",
+      context: staleContext as never,
+      runtimeCallbackEndpoint: async () => null,
+      invalidateRuntime,
+    });
+
+    expect(invalidateRuntime).not.toHaveBeenCalled();
+  });
+
+  it("passes the failing runtime context to invalidateRuntime when the fatal callback is still current", async () => {
+    const invalidateRuntime = vi.fn(async () => true);
+    const updates: Array<Record<string, unknown>> = [];
+    const fakeTx = {
+      execute: vi.fn(async () => undefined),
+      update: () => ({
+        set: (values: Record<string, unknown>) => ({
+          where: async () => {
+            updates.push(values);
+          },
+        }),
+      }),
+    };
+    const fakeDb = {
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(fakeTx),
+    };
+    const currentContext = {
+      credentialFingerprint: "fp-current",
+      generation: 2,
+      localEpoch: 1,
+      version: "2:fp-current:1",
+    };
+
+    await handleTelegramPollingFatalError(fakeDb as never, {
+      endpointId: "ep-active",
+      status: 401,
+      description: "Unauthorized",
+      context: currentContext as never,
+      runtimeCallbackEndpoint: async () =>
+        ({
+          id: "ep-active",
+          companyId: "company-1",
+          connectionId: "conn-1",
+        }) as never,
+      invalidateRuntime,
+    });
+
+    expect(updates).toHaveLength(2);
+    expect(invalidateRuntime).toHaveBeenCalledTimes(1);
+    expect(invalidateRuntime).toHaveBeenCalledWith("ep-active", currentContext);
   });
 });

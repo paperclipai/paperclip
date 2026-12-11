@@ -42,8 +42,12 @@ function makeTextInteraction(overrides?: Partial<AskUserQuestionsInteraction["pa
     title: "Provide deployment details",
     summary: null,
     continuationPolicy: "wake_assignee",
+    resolverPolicy: "human_only",
     requestedResolverPolicy: "human_only",
     effectiveResolverPolicy: "human_only",
+    resolverPolicyProvenance: "explicit",
+    effectiveResolverPolicySource: "requested",
+    legacyResolverPolicyAliases: { requested: null, effective: null },
     createdByAgentId: "agent-1",
     createdByUserId: null,
     sourceCommentId: null,
@@ -55,6 +59,7 @@ function makeTextInteraction(overrides?: Partial<AskUserQuestionsInteraction["pa
     updatedAt: new Date(),
     result: null,
     payload: {
+      version: 1,
       title: "Provide deployment details",
       questions: [
         {

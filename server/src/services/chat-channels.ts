@@ -614,7 +614,26 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     };
   }
 
-  async function invalidateRuntime(endpointId: string): Promise<boolean> {
+  async function invalidateRuntime(
+    endpointId: string,
+    expectedContext?: RuntimeContext,
+  ): Promise<boolean> {
+    if (expectedContext) {
+      if (
+        expectedContext.endpointRuntime !== undefined &&
+        runtime.get(endpointId) !== expectedContext.endpointRuntime
+      ) {
+        return false;
+      }
+      const currentVersion = runtimeVersions.get(endpointId);
+      if (currentVersion !== undefined && currentVersion !== expectedContext.version) {
+        return false;
+      }
+      const currentOwnership = discordGatewayOwnerships.get(endpointId);
+      if (currentOwnership && currentOwnership.context !== expectedContext) {
+        return false;
+      }
+    }
     discardPhotonInboundMessages(liveInboundMessages, () => runtime.get(endpointId));
     runtimeLocalEpochs.set(endpointId, localRuntimeEpoch(endpointId) + 1);
     runtimeVersions.delete(endpointId);
