@@ -56,6 +56,11 @@ interface SecretBindingPickerProps {
    * Pass null to disable the filter and show every secret in the company.
    */
   statusFilter?: Array<CompanySecret["status"]> | null;
+  /**
+   * Secrets whose name or key contains this text (case-insensitive) are
+   * listed first under "Suggested"; the rest under "Other secrets".
+   */
+  nameMatch?: string;
 }
 
 const VERSION_LATEST: SecretVersionSelector = "latest";
@@ -93,6 +98,7 @@ export function SecretBindingPicker({
   className,
   disabled,
   statusFilter = ["active"],
+  nameMatch,
 }: SecretBindingPickerProps) {
   const queryClient = useQueryClient();
   const { selectedCompanyId } = useCompany();
@@ -115,6 +121,13 @@ export function SecretBindingPicker({
     if (statusFilter === null) return all;
     return all.filter((secret) => statusFilter.includes(secret.status));
   }, [secretsQuery.data, statusFilter]);
+
+  const [suggestedSecrets, otherSecrets] = useMemo(() => {
+    const term = nameMatch?.trim().toLowerCase();
+    if (!term) return [[], filteredSecrets] as const;
+    const matches = (secret: CompanySecret) => `${secret.name} ${secret.key ?? ""}`.toLowerCase().includes(term);
+    return [filteredSecrets.filter(matches), filteredSecrets.filter((secret) => !matches(secret))] as const;
+  }, [filteredSecrets, nameMatch]);
 
   const selectedSecret = useMemo(() => {
     if (!value) return null;
@@ -203,7 +216,24 @@ export function SecretBindingPicker({
                     : `Missing secret (${value.secretId.slice(0, 8)}…)`}
               </option>
             ) : null}
-            {filteredSecrets.map((secret) => (
+            {suggestedSecrets.length > 0 ? (
+              <>
+                <optgroup label="Suggested">
+                  {suggestedSecrets.map((secret) => (
+                    <option key={secret.id} value={secret.id}>
+                      {secret.id === value?.secretId ? "✓ " : ""}{secret.name} — {describeSecret(secret)}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Other secrets">
+                  {otherSecrets.map((secret) => (
+                    <option key={secret.id} value={secret.id}>
+                      {secret.id === value?.secretId ? "✓ " : ""}{secret.name} — {describeSecret(secret)}
+                    </option>
+                  ))}
+                </optgroup>
+              </>
+            ) : otherSecrets.map((secret) => (
               <option key={secret.id} value={secret.id}>
                 {secret.name} — {describeSecret(secret)}
               </option>

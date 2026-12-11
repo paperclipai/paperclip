@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -22,6 +22,22 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { SecretBindingPicker, type SecretBindingValue } from "./SecretBindingPicker";
+import { ConfigRefPicker, useRefNameResolver } from "./ConfigRefPicker";
+import {
+  isFieldShown,
+  migrateDeprecatedValues,
+  refKindOf,
+  refKindsInTemplate,
+  renderSummary,
+  renderTemplate,
+  resolveSuggestions,
+  sectionsOf,
+  summarySegmentsOf,
+  withDefaults,
+  type RefKind,
+} from "./json-schema-form-extensions";
+
+export { migrateDeprecatedValues };
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -89,6 +105,41 @@ export interface JsonSchemaNode {
    * `x-paperclip-advanced` is not true.
    */
   "x-paperclip-group"?: string;
+  /**
+   * Sections of an object, in order: `[{ id, title, description?, collapsed? }]`.
+   * Properties join one with `x-paperclip-section`; the rest render first.
+   */
+  "x-paperclip-sections"?: Array<{ id: string; title: string; description?: string; collapsed?: boolean }>;
+  /** The `x-paperclip-sections` id this property renders under. */
+  "x-paperclip-section"?: string;
+  /**
+   * Render the field only when the condition(s) hold, e.g.
+   * `{ field: "authMode", equals: "connection" }`. A path starting with "/"
+   * reads the root config; otherwise the current object. Hidden fields keep
+   * their value and are not validated.
+   */
+  "x-paperclip-show-when"?: unknown;
+  /** Never render the field; its saved value is kept. */
+  "x-paperclip-hidden"?: boolean;
+  /**
+   * A legacy field: never rendered, value kept. With `{ replacedBy: "key" }`
+   * its value is copied into the sibling `key` on load when that is empty.
+   */
+  "x-paperclip-deprecated"?: boolean | { replacedBy?: string };
+  /** "agent-picker" | "project-picker" | "goal-picker" | "connection-picker": a searchable picker storing the ID. */
+  "x-paperclip-widget"?: string;
+  /** Array of objects: header template of each item, e.g. "{kind} = {match} → {agentId|agent}". */
+  "x-paperclip-item-title"?: string;
+  /** Object: "row" lays the fields out on one line without per-field descriptions. */
+  "x-paperclip-layout"?: string;
+  /** Object: render its fields in place, without the collapsible box. */
+  "x-paperclip-flat"?: boolean;
+  /** String: suggested values (a datalist), fixed or read from other fields. */
+  "x-paperclip-suggestions"?: unknown;
+  /** Root object: summary segments shown above the form, `{path|filter}` placeholders. */
+  "x-paperclip-summary"?: unknown;
+  /** Secret-ref: secrets whose name contains this text are listed first. */
+  "x-paperclip-secret-match"?: string;
 
   // Allow extra keys
   [key: string]: unknown;
@@ -120,6 +171,8 @@ export function resolveType(schema: JsonSchemaNode): string {
   if (schema.enum) return "enum";
   if (schema.const !== undefined) return "const";
   if (schema.format === "secret-ref") return "secret-ref";
+  const refKind = refKindOf(schema);
+  if (refKind) return `${refKind}-ref`;
   if (Array.isArray(schema.type)) {
     // Use the first non-null type
     return schema.type.find((t) => t !== "null") ?? "string";
@@ -152,6 +205,10 @@ export function getDefaultForSchema(schema: JsonSchemaNode): unknown {
   switch (type) {
     case "string":
     case "secret-ref":
+    case "agent-ref":
+    case "project-ref":
+    case "goal-ref":
+    case "connection-ref":
     case "number":
     case "integer":
       return undefined;
@@ -213,7 +270,7 @@ export function validateField(
     return "Enter a valid JSON object";
   }
 
-  if (type === "string" || type === "secret-ref") {
+  if (type === "string" || type === "secret-ref" || type.endsWith("-ref")) {
     const str = String(value);
     if (schema.minLength != null && str.length < schema.minLength) {
       return `Must be at least ${schema.minLength} characters`;
@@ -279,12 +336,17 @@ export function validateJsonSchemaForm(
   schema: JsonSchemaNode,
   values: Record<string, unknown>,
   path: string[] = [],
+  root?: Record<string, unknown>,
 ): Record<string, string> {
   const errors: Record<string, string> = {};
   const properties = schema.properties ?? {};
   const requiredFields = new Set(schema.required ?? []);
+  const scope = withDefaults(schema, values);
+  const rootScope = root ?? scope;
 
   for (const [key, propSchema] of Object.entries(properties)) {
+    // Hidden, conditional-off, and deprecated fields keep their value unchecked.
+    if (!isFieldShown(propSchema, scope, rootScope)) continue;
     const fieldPath = [...path, key];
     const errorKey = `/${fieldPath.join("/")}`;
     const value = values[key];
@@ -306,7 +368,7 @@ export function validateJsonSchemaForm(
     ) {
       Object.assign(
         errors,
-        validateJsonSchemaForm(propSchema, value as Record<string, unknown>, fieldPath),
+        validateJsonSchemaForm(propSchema, value as Record<string, unknown>, fieldPath, rootScope),
       );
     }
 
@@ -326,6 +388,7 @@ export function validateJsonSchemaForm(
               itemSchema,
               item as Record<string, unknown>,
               itemPath,
+              rootScope,
             ),
           );
         } else {
@@ -368,6 +431,11 @@ export function getDefaultValues(schema: JsonSchemaNode): Record<string, unknown
 // Internal Components
 // ---------------------------------------------------------------------------
 
+/** Root config values (defaults applied), read by conditional fields, suggestions, and titles. */
+const FormRootContext = createContext<Record<string, unknown> | null>(null);
+/** True inside a "row" layout: fields drop their descriptions (kept as a tooltip). */
+const CompactContext = createContext(false);
+
 interface FieldWrapperProps {
   label: string;
   description?: string;
@@ -388,8 +456,9 @@ const FieldWrapper = React.memo(({
   disabled,
   children,
 }: FieldWrapperProps) => {
+  const compact = useContext(CompactContext);
   return (
-    <div className={cn("space-y-2", disabled && "opacity-60")}>
+    <div className={cn(compact ? "min-w-0 space-y-1" : "space-y-2", disabled && "opacity-60")} title={compact ? description : undefined}>
       <div className="flex items-center justify-between">
         {label && (
           <Label className="text-sm font-medium">
@@ -399,7 +468,7 @@ const FieldWrapper = React.memo(({
         )}
       </div>
       {children}
-      {description && (
+      {description && !compact && (
         <p className="text-xs text-muted-foreground leading-relaxed">
           {description}
         </p>
@@ -423,6 +492,8 @@ interface FormFieldProps {
   isRequired?: boolean;
   errors: Record<string, string>; // needed for recursion
   path: string; // needed for recursion error filtering
+  /** Values of the object holding this field, for conditions and suggestions. */
+  scope?: Record<string, unknown>;
 }
 
 /**
@@ -446,8 +517,10 @@ const BooleanField = React.memo(({
   isRequired?: boolean;
   description?: string;
   error?: string;
-}) => (
-  <div className="flex items-start space-x-3 space-y-0">
+}) => {
+  const compact = useContext(CompactContext);
+  return (
+  <div className={cn("flex items-start space-x-3 space-y-0", compact && "items-center pt-6")} title={compact ? description : undefined}>
     <Checkbox
       id={id}
       checked={!!value}
@@ -464,7 +537,7 @@ const BooleanField = React.memo(({
           {isRequired && <span className="ml-1 text-destructive">*</span>}
         </Label>
       )}
-      {description && (
+      {description && !compact && (
         <p className="text-xs text-muted-foreground">{description}</p>
       )}
       {error && (
@@ -472,7 +545,8 @@ const BooleanField = React.memo(({
       )}
     </div>
   </div>
-));
+  );
+});
 
 BooleanField.displayName = "BooleanField";
 
@@ -590,6 +664,7 @@ const SecretField = React.memo(({
   error,
   defaultValue,
   maxLength,
+  secretMatch,
 }: {
   value: unknown;
   onChange: (val: unknown) => void;
@@ -600,6 +675,7 @@ const SecretField = React.memo(({
   error?: string;
   defaultValue?: unknown;
   maxLength?: number;
+  secretMatch?: string;
 }) => {
   const [isVisible, setIsVisible] = useState(false);
   const isTextArea = maxLength != null && maxLength > TEXTAREA_THRESHOLD;
@@ -748,6 +824,7 @@ const SecretField = React.memo(({
           allowVersionSelector={false}
           emptyHint="No active secrets yet. Create one or paste a raw value below."
           disabled={disabled}
+          nameMatch={secretMatch}
         />
         {!isBoundToSecret ? (
           showRawInput ? (
@@ -873,6 +950,7 @@ const StringField = React.memo(({
   defaultValue,
   format,
   maxLength,
+  suggestions,
 }: {
   value: unknown;
   onChange: (val: unknown) => void;
@@ -884,8 +962,11 @@ const StringField = React.memo(({
   defaultValue?: unknown;
   format?: string;
   maxLength?: number;
+  suggestions?: string[];
 }) => {
   const isTextArea = format === "textarea" || (maxLength && maxLength > TEXTAREA_THRESHOLD);
+  const listId = `jsf-suggest-${React.useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const hasSuggestions = !isTextArea && Array.isArray(suggestions) && suggestions.length > 0;
   return (
     <FieldWrapper
       label={label}
@@ -910,6 +991,7 @@ const StringField = React.memo(({
           aria-label={label}
           aria-required={isRequired}
           type="text"
+          list={hasSuggestions ? listId : undefined}
           value={String(value ?? "")}
           onChange={(e) => onChange(e.target.value)}
           placeholder={String(defaultValue ?? "")}
@@ -917,6 +999,13 @@ const StringField = React.memo(({
           aria-invalid={!!error}
         />
       )}
+      {hasSuggestions ? (
+        <datalist id={listId} data-testid="jsf-suggestions">
+          {suggestions!.map((suggestion) => (
+            <option key={suggestion} value={suggestion} />
+          ))}
+        </datalist>
+      ) : null}
     </FieldWrapper>
   );
 });
@@ -935,6 +1024,7 @@ const ArrayField = React.memo(({
   label,
   errors,
   path,
+  scope,
 }: {
   propSchema: JsonSchemaNode;
   value: unknown;
@@ -944,10 +1034,18 @@ const ArrayField = React.memo(({
   label: string;
   errors: Record<string, string>;
   path: string;
+  scope?: Record<string, unknown>;
 }) => {
   const items = Array.isArray(value) ? value : [];
   const itemSchema = propSchema.items as JsonSchemaNode;
   const isComplex = resolveType(itemSchema) === "object";
+  const isRow = isComplex && itemSchema["x-paperclip-layout"] === "row";
+  const itemTitle = typeof propSchema["x-paperclip-item-title"] === "string" ? propSchema["x-paperclip-item-title"] : null;
+  const itemErrors = (index: number) => Object.fromEntries(
+    Object.entries(errors)
+      .filter(([errPath]) => errPath.startsWith(`${path}/${index}/`))
+      .map(([errPath, err]) => [errPath.slice(`${path}/${index}`.length), err]),
+  );
 
   return (
     <div className="space-y-4">
@@ -985,23 +1083,40 @@ const ArrayField = React.memo(({
             key={index}
             className="group relative flex items-start space-x-2 rounded-lg border p-3"
           >
-            <div className="flex-1">
-              <div className="mb-2 text-xs font-medium text-muted-foreground">
-                Item {index + 1}
-              </div>
-              <FormField
-                propSchema={itemSchema}
-                value={item}
-                label=""
-                path={`${path}/${index}`}
-                onChange={(newVal) => {
-                  const newItems = [...items];
-                  newItems[index] = newVal;
-                  onChange(newItems);
-                }}
-                disabled={disabled}
-                errors={errors}
-              />
+            <div className="min-w-0 flex-1">
+              {isComplex ? (
+                <ArrayItemTitle template={itemTitle} item={item} index={index} />
+              ) : null}
+              {isRow ? (
+                <CompactContext.Provider value>
+                  <JsonSchemaForm
+                    schema={itemSchema}
+                    values={(item as Record<string, unknown>) ?? {}}
+                    onChange={(newVal) => {
+                      const newItems = [...items];
+                      newItems[index] = newVal;
+                      onChange(newItems);
+                    }}
+                    disabled={disabled}
+                    errors={itemErrors(index)}
+                  />
+                </CompactContext.Provider>
+              ) : (
+                <FormField
+                  propSchema={itemSchema}
+                  value={item}
+                  label=""
+                  path={`${path}/${index}`}
+                  onChange={(newVal) => {
+                    const newItems = [...items];
+                    newItems[index] = newVal;
+                    onChange(newItems);
+                  }}
+                  disabled={disabled}
+                  errors={errors}
+                  scope={scope}
+                />
+              )}
             </div>
             <Button
               type="button"
@@ -1038,6 +1153,31 @@ const ArrayField = React.memo(({
 });
 
 ArrayField.displayName = "ArrayField";
+
+/** Header of an array item: its `x-paperclip-item-title` template filled with the item's values, else "Item N". */
+function ArrayItemTitle({ template, item, index }: { template: string | null; item: unknown; index: number }) {
+  if (!template) {
+    return (
+      <div className="mb-2 truncate text-xs font-medium text-muted-foreground" data-testid="jsf-item-title">
+        Item {index + 1}
+      </div>
+    );
+  }
+  return <TemplatedItemTitle template={template} item={item} index={index} />;
+}
+
+function TemplatedItemTitle({ template, item, index }: { template: string; item: unknown; index: number }) {
+  const root = useContext(FormRootContext) ?? undefined;
+  const kinds = useMemo(() => refKindsInTemplate(template), [template]);
+  const resolveName = useRefNameResolver(kinds);
+  const scope = item && typeof item === "object" && !Array.isArray(item) ? (item as Record<string, unknown>) : undefined;
+  const text = renderTemplate(template, scope, root, resolveName);
+  return (
+    <div className="mb-2 truncate text-xs font-medium text-muted-foreground" data-testid="jsf-item-title">
+      {text || `Item ${index + 1}`}
+    </div>
+  );
+}
 
 /** MCP execution tools often accept an arbitrary object rather than fixed fields. */
 function JsonObjectField({ value, onChange, disabled, label, error }: {
@@ -1091,6 +1231,23 @@ const ObjectField = React.memo(({
   const handleObjectChange = (newVal: Record<string, unknown>) => {
     onChange(newVal);
   };
+  const nestedErrors = Object.fromEntries(
+    Object.entries(errors)
+      .filter(([errPath]) => errPath.startsWith(`${path}/`))
+      .map(([errPath, err]) => [errPath.slice(path.length), err]),
+  );
+
+  if (propSchema["x-paperclip-flat"] === true && Object.keys(propSchema.properties ?? {}).length > 0) {
+    return (
+      <JsonSchemaForm
+        schema={propSchema}
+        values={(value as Record<string, unknown>) ?? {}}
+        onChange={handleObjectChange}
+        disabled={disabled}
+        errors={nestedErrors}
+      />
+    );
+  }
 
   return (
     <div className="space-y-3 rounded-lg border p-4">
@@ -1125,11 +1282,7 @@ const ObjectField = React.memo(({
             values={(value as Record<string, unknown>) ?? {}}
             onChange={handleObjectChange}
             disabled={disabled}
-            errors={Object.fromEntries(
-              Object.entries(errors)
-                .filter(([errPath]) => errPath.startsWith(`${path}/`))
-                .map(([errPath, err]) => [errPath.replace(path, ""), err]),
-            )}
+            errors={nestedErrors}
           />}
         </div>
       )}
@@ -1152,9 +1305,11 @@ const FormField = React.memo(({
   isRequired,
   errors,
   path,
+  scope,
 }: FormFieldProps) => {
   const type = resolveType(propSchema);
   const isReadOnly = disabled || propSchema.readOnly === true;
+  const root = useContext(FormRootContext) ?? undefined;
 
   switch (type) {
     case "boolean":
@@ -1185,6 +1340,29 @@ const FormField = React.memo(({
         />
       );
 
+    case "agent-ref":
+    case "project-ref":
+    case "goal-ref":
+    case "connection-ref":
+      return (
+        <FieldWrapper
+          label={label}
+          description={propSchema.description}
+          required={isRequired}
+          error={error}
+          disabled={isReadOnly}
+        >
+          <ConfigRefPicker
+            kind={type.slice(0, -"-ref".length) as RefKind}
+            value={typeof value === "string" ? value : null}
+            onChange={onChange}
+            disabled={isReadOnly}
+            label={label}
+            isRequired={isRequired}
+          />
+        </FieldWrapper>
+      );
+
     case "secret-ref":
       return (
         <SecretField
@@ -1197,6 +1375,7 @@ const FormField = React.memo(({
           error={error}
           defaultValue={propSchema.default}
           maxLength={typeof propSchema.maxLength === "number" ? propSchema.maxLength : undefined}
+          secretMatch={typeof propSchema["x-paperclip-secret-match"] === "string" ? propSchema["x-paperclip-secret-match"] : undefined}
         />
       );
 
@@ -1231,6 +1410,7 @@ const FormField = React.memo(({
           label={label}
           errors={errors}
           path={path}
+          scope={scope}
         />
       );
 
@@ -1260,6 +1440,7 @@ const FormField = React.memo(({
           defaultValue={propSchema.default}
           format={propSchema.format}
           maxLength={propSchema.maxLength}
+          suggestions={resolveSuggestions(propSchema, scope, root)}
         />
       );
   }
@@ -1286,6 +1467,9 @@ export function JsonSchemaForm({
   advancedLabel = "Advanced options",
 }: JsonSchemaFormProps) {
   const type = resolveType(schema);
+  // The outermost form owns the root values; nested forms (objects, row items)
+  // read conditions and suggestions against the same root.
+  const parentRoot = useContext(FormRootContext);
 
   const handleRootScalarChange = useCallback((newVal: unknown) => {
     // If root is a scalar, values IS the value
@@ -1309,12 +1493,18 @@ export function JsonSchemaForm({
     );
   }
 
+  const isRoot = parentRoot === null;
+  const scope = useMemo(() => withDefaults(schema, values), [schema, values]);
+  const root = parentRoot ?? scope;
+
   // Memoize to avoid re-renders when parent provides new object references
   const properties = useMemo(() => schema.properties ?? {}, [schema.properties]);
   const requiredFields = useMemo(
     () => new Set(schema.required ?? []),
     [schema.required],
   );
+  const sections = useMemo(() => sectionsOf(schema), [schema]);
+  const isRow = schema["x-paperclip-layout"] === "row" && !isRoot;
 
   const handleFieldChange = useCallback(
     (key: string, value: unknown) => {
@@ -1323,17 +1513,25 @@ export function JsonSchemaForm({
     [onChange, values],
   );
 
-  const { essentials, advancedGroups, advancedKeys } = useMemo(() => {
+  const { essentials, sectionFields, advancedGroups, advancedKeys, keySection } = useMemo(() => {
     const essentials: Array<[string, JsonSchemaNode]> = [];
     // Preserve original key order while bucketing into groups.
     const groupOrder: string[] = [];
     const groups = new Map<string, Array<[string, JsonSchemaNode]>>();
     const advancedKeys = new Set<string>();
+    const sectionIds = new Set(sections.map((s) => s.id));
+    const sectionFields = new Map<string, Array<[string, JsonSchemaNode]>>();
+    const keySection = new Map<string, string>();
     const DEFAULT_GROUP = "More options";
 
     for (const entry of Object.entries(properties)) {
       const [key, propSchema] = entry;
-      if (propSchema["x-paperclip-advanced"] === true) {
+      const section = propSchema["x-paperclip-section"];
+      if (typeof section === "string" && sectionIds.has(section)) {
+        if (!sectionFields.has(section)) sectionFields.set(section, []);
+        sectionFields.get(section)!.push(entry);
+        keySection.set(key, section);
+      } else if (propSchema["x-paperclip-advanced"] === true) {
         advancedKeys.add(key);
         const rawGroup = propSchema["x-paperclip-group"];
         const group = typeof rawGroup === "string" && rawGroup.length > 0
@@ -1351,28 +1549,40 @@ export function JsonSchemaForm({
 
     return {
       essentials,
+      sectionFields,
+      keySection,
       advancedGroups: groupOrder.map((group) => ({
         group,
         fields: groups.get(group)!,
       })),
       advancedKeys,
     };
-  }, [properties]);
+  }, [properties, sections]);
 
-  const hasAdvanced = advancedGroups.length > 0;
+  const shown = useCallback(
+    ([, propSchema]: [string, JsonSchemaNode]) => isFieldShown(propSchema, scope, root),
+    [scope, root],
+  );
 
-  const hasAdvancedError = useMemo(() => {
-    if (!hasAdvanced) return false;
+  const hasAdvanced = advancedGroups.some(({ fields }) => fields.some(shown));
+
+  const topKeysWithErrors = useMemo(() => {
+    const keys = new Set<string>();
     for (const errorKey of Object.keys(errors)) {
       // Top-level errors arrive as "/<key>" or "/<key>/<...>".
       const stripped = errorKey.startsWith("/") ? errorKey.slice(1) : errorKey;
-      const topKey = stripped.split("/")[0];
-      if (advancedKeys.has(topKey)) return true;
+      keys.add(stripped.split("/")[0]!);
     }
-    return false;
-  }, [errors, advancedKeys, hasAdvanced]);
+    return keys;
+  }, [errors]);
+
+  const hasAdvancedError = useMemo(
+    () => hasAdvanced && [...topKeysWithErrors].some((key) => advancedKeys.has(key)),
+    [topKeysWithErrors, advancedKeys, hasAdvanced],
+  );
 
   const [isAdvancedOpen, setIsAdvancedOpen] = useState(false);
+  const [openSections, setOpenSections] = useState<Record<string, boolean>>({});
 
   // Force the disclosure open when a validation error lands on a hidden field
   // so the user can see and fix it. Never auto-close — once open, the user
@@ -1380,79 +1590,169 @@ export function JsonSchemaForm({
   useEffect(() => {
     if (hasAdvancedError) setIsAdvancedOpen(true);
   }, [hasAdvancedError]);
+  useEffect(() => {
+    const withErrors = [...topKeysWithErrors].map((key) => keySection.get(key)).filter((id): id is string => Boolean(id));
+    if (withErrors.length > 0) {
+      setOpenSections((current) => ({ ...current, ...Object.fromEntries(withErrors.map((id) => [id, true])) }));
+    }
+  }, [topKeysWithErrors, keySection]);
 
-  if (Object.keys(properties).length === 0) {
+  const content = (() => {
+    if (Object.keys(properties).length === 0) {
+      return (
+        <div
+          className={cn(
+            "py-4 text-center text-sm text-muted-foreground",
+            className,
+          )}
+        >
+          No configuration options available.
+        </div>
+      );
+    }
+
+    const renderField = ([key, propSchema]: [string, JsonSchemaNode]) => {
+      const value = values[key];
+      const isRequired = requiredFields.has(key);
+      const error = errors[`/${key}`];
+      const label = labelFromKey(key, propSchema);
+      const path = `/${key}`;
+
+      return (
+        <FormField
+          key={key}
+          propSchema={propSchema}
+          value={value}
+          onChange={(val) => handleFieldChange(key, val)}
+          error={error}
+          disabled={disabled}
+          label={label}
+          isRequired={isRequired}
+          errors={errors}
+          path={path}
+          scope={scope}
+        />
+      );
+    };
+
+    if (isRow) {
+      const fields = Object.entries(properties).filter(shown);
+      return (
+        <div
+          className={cn("grid items-start gap-3", className)}
+          style={{ gridTemplateColumns: fields.map(([, p]) => (resolveType(p) === "boolean" ? "auto" : "minmax(0, 1fr)")).join(" ") }}
+        >
+          {fields.map(renderField)}
+        </div>
+      );
+    }
+
     return (
-      <div
-        className={cn(
-          "py-4 text-center text-sm text-muted-foreground",
-          className,
+      <div className={cn("space-y-6", className)}>
+        {isRoot ? <ConfigSummary schema={schema} values={values} /> : null}
+
+        {essentials.filter(shown).map(renderField)}
+
+        {sections.map((section) => {
+          const fields = (sectionFields.get(section.id) ?? []).filter(shown);
+          if (fields.length === 0) return null;
+          const collapsible = section.collapsed === true;
+          const open = !collapsible || openSections[section.id] === true;
+          return (
+            <section key={section.id} className="space-y-4 rounded-lg border p-4" data-testid={`jsf-section-${section.id}`}>
+              <button
+                type="button"
+                className={cn("flex w-full items-start justify-between text-left", !collapsible && "cursor-default")}
+                onClick={collapsible ? () => setOpenSections((current) => ({ ...current, [section.id]: !open })) : undefined}
+                aria-expanded={collapsible ? open : undefined}
+                tabIndex={collapsible ? 0 : -1}
+              >
+                <div>
+                  <h3 className="text-sm font-semibold">{section.title}</h3>
+                  {section.description ? (
+                    <p className="text-xs text-muted-foreground">{section.description}</p>
+                  ) : null}
+                </div>
+                {collapsible ? (
+                  open ? (
+                    <ChevronDown className="h-4 w-4 text-muted-foreground" />
+                  ) : (
+                    <ChevronRight className="h-4 w-4 text-muted-foreground" />
+                  )
+                ) : null}
+              </button>
+              {open ? <div className="space-y-6">{fields.map(renderField)}</div> : null}
+            </section>
+          );
+        })}
+
+        {hasAdvanced && (
+          <div className="space-y-3 rounded-lg border border-dashed">
+            <button
+              type="button"
+              className="flex w-full items-center justify-between px-4 py-3 text-left"
+              onClick={() => setIsAdvancedOpen((open) => !open)}
+              aria-expanded={isAdvancedOpen}
+            >
+              <span className="text-sm font-medium">{advancedLabel}</span>
+              {isAdvancedOpen ? (
+                <ChevronDown className="h-4 w-4 text-muted-foreground" />
+              ) : (
+                <ChevronRight className="h-4 w-4 text-muted-foreground" />
+              )}
+            </button>
+
+            {isAdvancedOpen && (
+              <div className="space-y-6 px-4 pb-4">
+                {advancedGroups.map(({ group, fields }) => {
+                  const visible = fields.filter(shown);
+                  if (visible.length === 0) return null;
+                  return (
+                    <div key={group} className="space-y-4">
+                      <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                        {group}
+                      </div>
+                      <div className="space-y-6">
+                        {visible.map(renderField)}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         )}
-      >
-        No configuration options available.
       </div>
     );
-  }
+  })();
 
-  const renderField = ([key, propSchema]: [string, JsonSchemaNode]) => {
-    const value = values[key];
-    const isRequired = requiredFields.has(key);
-    const error = errors[`/${key}`];
-    const label = labelFromKey(key, propSchema);
-    const path = `/${key}`;
+  return isRoot ? (
+    <FormRootContext.Provider value={root}>
+      <CompactContext.Provider value={false}>{content}</CompactContext.Provider>
+    </FormRootContext.Provider>
+  ) : content;
+}
 
-    return (
-      <FormField
-        key={key}
-        propSchema={propSchema}
-        value={value}
-        onChange={(val) => handleFieldChange(key, val)}
-        error={error}
-        disabled={disabled}
-        label={label}
-        isRequired={isRequired}
-        errors={errors}
-        path={path}
-      />
-    );
-  };
+/** The root schema's `x-paperclip-summary`, filled with the current values. */
+function ConfigSummary({ schema, values }: { schema: JsonSchemaNode; values: Record<string, unknown> }) {
+  // Only schemas with a summary load names (and need the company context).
+  if (summarySegmentsOf(schema).length === 0) return null;
+  return <ConfigSummaryLines schema={schema} values={values} />;
+}
 
+function ConfigSummaryLines({ schema, values }: { schema: JsonSchemaNode; values: Record<string, unknown> }) {
+  const segments = useMemo(() => summarySegmentsOf(schema), [schema]);
+  const kinds = useMemo(
+    () => [...new Set(segments.flatMap((segment) => refKindsInTemplate(segment.text)))],
+    [segments],
+  );
+  const resolveName = useRefNameResolver(kinds);
+  if (segments.length === 0) return null;
+  const lines = renderSummary(schema, values, resolveName);
+  if (lines.length === 0) return null;
   return (
-    <div className={cn("space-y-6", className)}>
-      {essentials.map(renderField)}
-
-      {hasAdvanced && (
-        <div className="space-y-3 rounded-lg border border-dashed">
-          <button
-            type="button"
-            className="flex w-full items-center justify-between px-4 py-3 text-left"
-            onClick={() => setIsAdvancedOpen((open) => !open)}
-            aria-expanded={isAdvancedOpen}
-          >
-            <span className="text-sm font-medium">{advancedLabel}</span>
-            {isAdvancedOpen ? (
-              <ChevronDown className="h-4 w-4 text-muted-foreground" />
-            ) : (
-              <ChevronRight className="h-4 w-4 text-muted-foreground" />
-            )}
-          </button>
-
-          {isAdvancedOpen && (
-            <div className="space-y-6 px-4 pb-4">
-              {advancedGroups.map(({ group, fields }) => (
-                <div key={group} className="space-y-4">
-                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                    {group}
-                  </div>
-                  <div className="space-y-6">
-                    {fields.map(renderField)}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+    <div className="rounded-lg border bg-muted/40 px-4 py-3 text-sm" data-testid="jsf-summary">
+      {lines.join("; ")}.
     </div>
   );
 }

@@ -24,6 +24,7 @@ import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { PageTabBar } from "@/components/PageTabBar";
 import {
   JsonSchemaForm,
+  migrateDeprecatedValues,
   validateJsonSchemaForm,
   getDefaultValues,
   type JsonSchemaNode,
@@ -977,11 +978,16 @@ interface PluginConfigFormProps {
 function PluginConfigForm({ pluginId, companyId, schema, initialValues, needsInitialSave, isLoading, pluginStatus, supportsConfigTest }: PluginConfigFormProps) {
   const queryClient = useQueryClient();
 
-  // Form values: start with saved values, fall back to schema defaults
-  const [values, setValues] = useState<Record<string, unknown>>(() => ({
-    ...getDefaultValues(schema),
-    ...(initialValues ?? {}),
-  }));
+  // Form values: start with saved values, fall back to schema defaults.
+  // Deprecated fields with a replacement are copied into it (and kept).
+  const loadValues = useCallback(
+    (saved: Record<string, unknown> | undefined) => migrateDeprecatedValues(schema, {
+      ...getDefaultValues(schema),
+      ...(saved ?? {}),
+    }),
+    [schema],
+  );
+  const [values, setValues] = useState<Record<string, unknown>>(() => loadValues(initialValues));
 
   // Sync when saved config loads asynchronously — only on first load so we
   // don't overwrite in-progress user edits if the query refetches (e.g. on
@@ -995,22 +1001,16 @@ function PluginConfigForm({ pluginId, companyId, schema, initialValues, needsIni
   useEffect(() => {
     if (initialValues && !hasHydratedRef.current) {
       hasHydratedRef.current = true;
-      setValues({
-        ...getDefaultValues(schema),
-        ...initialValues,
-      });
+      setValues(loadValues(initialValues));
     }
-  }, [initialValues, schema]);
+  }, [initialValues, loadValues]);
 
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saveMessage, setSaveMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [testResult, setTestResult] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   // Dirty tracking: compare against initial values
-  const isDirty = JSON.stringify(values) !== JSON.stringify({
-    ...getDefaultValues(schema),
-    ...(initialValues ?? {}),
-  });
+  const isDirty = JSON.stringify(values) !== JSON.stringify(loadValues(initialValues));
 
   // Save mutation
   const saveMutation = useMutation({
