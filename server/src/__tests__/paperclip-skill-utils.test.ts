@@ -322,9 +322,9 @@ describe("paperclip skill utils", () => {
   });
 
   it("keeps the external-chat shortcut behind the server-verified harness boundary", async () => {
-    const skillBody = await fs.readFile(path.resolve("skills/paperclip/SKILL.md"), "utf8");
-    const shortcut = skillBody.match(
-      /## Server-Verified External Chat Turns(?<body>[\s\S]*?)\n## The Heartbeat Procedure/,
+    const extendedBody = await fs.readFile(path.resolve("skills/paperclip/references/extended.md"), "utf8");
+    const shortcut = extendedBody.match(
+      /## Server-Verified External Chat Turns(?<body>[\s\S]*?)\n#{2,3} /,
     )?.groups?.body;
 
     expect(shortcut).toBeTruthy();
@@ -341,10 +341,21 @@ describe("paperclip skill utils", () => {
       "For non-native adapters, invoke `bash scripts/paperclip-upload-artifact.sh`",
     );
     expect(normalizedShortcut).toContain("fails or has an ambiguous result");
-    expect(normalizedShortcut).toContain("use the full heartbeat procedure below");
+    expect(normalizedShortcut).toContain("use the full heartbeat procedure in `SKILL.md`");
     expect(normalizedShortcut).toContain(
       "recovery, governed-action, issue-thread-interaction, hold",
     );
+  });
+
+  it("keeps SKILL.md small and points to every section moved to references/extended.md", async () => {
+    const skillBody = await fs.readFile(path.resolve("skills/paperclip/SKILL.md"), "utf8");
+    const extendedBody = await fs.readFile(path.resolve("skills/paperclip/references/extended.md"), "utf8");
+    const pointers = skillBody.match(/## Less Common Workflows(?<body>[\s\S]*?)\n## /)?.groups?.body;
+    const movedHeadings = [...extendedBody.replace(/```[\s\S]*?```/g, "").matchAll(/^#{2,3} (.+)$/gm)].map((m) => m[1]);
+
+    expect(skillBody.length).toBeLessThanOrEqual(55_000);
+    expect(movedHeadings.length).toBeGreaterThan(20);
+    for (const heading of movedHeadings) expect(pointers, heading).toContain(`**${heading}**`);
   });
 
   it("recovers a committed upload after its response is lost without uploading the file twice", async () => {
