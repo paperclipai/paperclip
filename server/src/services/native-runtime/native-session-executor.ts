@@ -5691,6 +5691,13 @@ async function verifyPriorRunnerdStateForSessionScope(input: {
   }
 }
 
+function isWarmTransitionSchema(state: Record<string, unknown> | null): boolean {
+  return state !== null && (
+    state.schema === "paperclip.runner.durable.control-plane-state.warm-transition.v1" ||
+    state.schema === "paperclip.runner.durable.state.warm-transition.v1"
+  );
+}
+
 function hasRetainedWarmTransitionEvidence(root: string): boolean {
   for (const [directory, filename, maximum] of [
     [
@@ -5718,9 +5725,7 @@ function hasRetainedWarmTransitionEvidence(root: string): boolean {
       const state = record(JSON.parse(bytes));
       if (
         Object.prototype.hasOwnProperty.call(state, "warmTransition") ||
-        state.schema ===
-          "paperclip.runner.durable.control-plane-state.warm-transition.v1" ||
-        state.schema === "paperclip.runner.durable.state.warm-transition.v1"
+        isWarmTransitionSchema(state)
       )
         return true;
     } catch {
@@ -7598,22 +7603,8 @@ async function stopRemoteRunnerForReplacement(input: {
   if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) return "no_prior_runner";
   if (!target.sandboxLeaseAcquisition?.providerLeaseId) return "no_prior_runner";
 
-  let latestControlPlane: Record<string, unknown> | null = null;
-  try {
-    const controlPath = resolve(input.root, "control-plane", "control-plane-state.json");
-    if (existsSync(controlPath)) {
-      latestControlPlane = record(JSON.parse(readBoundedNativeFile(
-        controlPath,
-        NATIVE_CONTROL_PLANE_STATE_MAX_BYTES,
-        "runner_durable_identity_too_large",
-      ).toString("utf8")));
-    }
-  } catch {
-    return "stop_unproven";
-  }
-
-  const latestIdentity = readRunnerdDurableIdentity(input.root) ?? input.durableIdentity;
   if (!input.stagedRecovery) {
+    const latestIdentity = readRunnerdDurableIdentity(input.root) ?? input.durableIdentity;
     return stopStaleRemoteRunnerBeforeBootstrap({
       execution: input.execution,
       runnerExecutionTarget: target,
@@ -7622,9 +7613,18 @@ async function stopRemoteRunnerForReplacement(input: {
     });
   }
 
+  let latestControlPlane: Record<string, unknown> | null;
+  try {
+    latestControlPlane = readSafeRunnerdControlPlaneState(input.root);
+  } catch {
+    return "stop_unproven";
+  }
+
   const staged = input.stagedRecovery;
   const matchesIdentity = (candidate: Record<string, unknown> | null, expected: DurableRecoveryIdentity) =>
-    candidate !== null && Object.entries(expected).every(([key, value]) => candidate[key] === value);
+    candidate !== null && REMOTE_RUNNER_IDENTITY_FIELDS.every(
+      field => typeof candidate[field] === "string" && candidate[field].length > 0 && candidate[field] === expected[field],
+    );
 
   let runnerState: Record<string, unknown>;
   try {
@@ -7645,13 +7645,9 @@ async function stopRemoteRunnerForReplacement(input: {
         expectedRunnerDigest: staged.runnerDigest,
       })
     : null;
-  const hasWarmTransitionEvidence = (state: Record<string, unknown> | null) =>
-    state !== null && (
-      state.warmTransition != null ||
-      state.schema === "paperclip.runner.durable.control-plane-state.warm-transition.v1" ||
-      state.schema === "paperclip.runner.durable.state.warm-transition.v1"
-    );
-  if (!warm && (hasWarmTransitionEvidence(latestControlPlane) || hasWarmTransitionEvidence(runnerState))) {
+  const hasWarmEvidence = (state: Record<string, unknown> | null) =>
+    state !== null && (state.warmTransition != null || isWarmTransitionSchema(state));
+  if (!warm && (hasWarmEvidence(latestControlPlane) || hasWarmEvidence(runnerState))) {
     return "stop_unproven";
   }
 
@@ -7734,25 +7730,21 @@ function readRunnerdControllerAckedSourceSeq(root: string): number | null {
   }
 }
 
+function readSafeRunnerdControlPlaneState(root: string): Record<string, unknown> | null {
+  if (!isSafeNativeStateDirectory(root)) return null;
+  const controlPlaneRoot = resolve(root, "control-plane");
+  if (!isSafeNativeStateDirectory(controlPlaneRoot)) return null;
+  if (!existsSync(resolve(controlPlaneRoot, "control-plane-state.json"))) return null;
+  return readRunnerdControlPlaneState(root);
+}
+
 function readRunnerdDurableIdentity(
   root: string,
   allowExternal = false,
 ): Record<string, unknown> | null {
-  if (!isSafeNativeStateDirectory(root)) return null;
-  const controlPlaneRoot = resolve(root, "control-plane");
-  if (!isSafeNativeStateDirectory(controlPlaneRoot)) return null;
-  const statePath = resolve(controlPlaneRoot, "control-plane-state.json");
-  if (!existsSync(statePath)) return null;
   try {
-    const state = record(
-      JSON.parse(
-        readBoundedNativeFile(
-          statePath,
-          NATIVE_CONTROL_PLANE_STATE_MAX_BYTES,
-          "runner_durable_identity_too_large",
-        ).toString("utf8"),
-      ),
-    );
+    const state = readSafeRunnerdControlPlaneState(root);
+    if (!state) return null;
     if (state.schema === "paperclip.runner.durable.control-plane-state.staged-attachment.v1") {
       const staged = inspectStagedRunAttachment(state);
       if (!staged) throw new Error("native_runner_staged_attachment_binding_mismatch");
@@ -19287,9 +19279,14 @@ async function createRunnerdBackendWithinSessionClaim(
       };
   const archiveContinuityState = async (
     previous?: PersistedNativeSession,
-    options?: { allowVerifiedRemoteStagedTransition?: boolean },
+    options?: {
+      verifiedRemoteStagedStop?: Awaited<ReturnType<typeof stopRemoteRunnerForReplacement>> | null;
+    },
   ) => {
-    if (!options?.allowVerifiedRemoteStagedTransition && hasRetainedWarmTransitionEvidence(root)) {
+    const provenRemoteStagedStop = options?.verifiedRemoteStagedStop === "absent_confirmed"
+      || options?.verifiedRemoteStagedStop === "stopped"
+      || options?.verifiedRemoteStagedStop === "killed";
+    if (!provenRemoteStagedStop && hasRetainedWarmTransitionEvidence(root)) {
       throw new Error("native_runner_warm_transition_recovery_unproven");
     }
     const archivedAt = Date.now();
@@ -19904,8 +19901,9 @@ async function createRunnerdBackendWithinSessionClaim(
       if (!reattachClaim && input.remoteWarmRecovery) {
         throw new Error("native_runner_replacement_requires_fresh_launch");
       }
+      let verifiedStagedStop: Awaited<ReturnType<typeof stopRemoteRunnerForReplacement>> | null = null;
       if (reattachClaim) {
-        const stopped = await stopRemoteRunnerForReplacement({
+        verifiedStagedStop = await stopRemoteRunnerForReplacement({
           execution: input.execution,
           runnerExecutionTarget: input.runnerExecutionTarget,
           root,
@@ -19913,15 +19911,15 @@ async function createRunnerdBackendWithinSessionClaim(
           stagedRecovery,
           onLog: input.onLog,
         });
-        if (stopped === "stop_failed" || stopped === "stop_unproven") {
-          throw new Error(`native_runner_replacement_${stopped}`);
+        if (verifiedStagedStop === "stop_failed" || verifiedStagedStop === "stop_unproven") {
+          throw new Error(`native_runner_replacement_${verifiedStagedStop}`);
         }
       }
       await measureNativeRunnerSpan(
         input.trace,
         "provider.session.archive_before_replacement",
         () => archiveContinuityState(previous, {
-          allowVerifiedRemoteStagedTransition: Boolean(reattachClaim && stagedRecovery),
+          verifiedRemoteStagedStop: stagedRecovery ? verifiedStagedStop : null,
         }),
         { parentName: "native.session.execute" },
       );
