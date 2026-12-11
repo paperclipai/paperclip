@@ -70,7 +70,9 @@ for name in $PAPERCLIP_BUNDLED_PLUGINS; do
   node --input-type=module -e 'import { linkSdkInto } from "./scripts/link-plugin-dev-sdk.mjs"; linkSdkInto(process.argv[1]);' "$dir"
   test -f "$dir/node_modules/@paperclipai/plugin-sdk/dist/index.js"
 done
-rm -rf cli server/provider-assets server/dist/vendor/paperclip-runner/bin \
+# pnpm may use a workspace-local store when the workspace and cache are on
+# different filesystems. All runtime dependencies are installed at this point.
+rm -rf .pnpm-store cli server/provider-assets server/dist/vendor/paperclip-runner/bin \
   packages/paperclip-runner/provider-assets packages/paperclip-runner/dist/bin \
   packages/paperclip-runner/runner/target docker/remote-runtimes
 node --input-type=module <<'JS'
