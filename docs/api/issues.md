@@ -66,6 +66,31 @@ establish list order, then enriches only visible rows in batches of at most 50.
 
 Full list responses (when `view` is omitted) also include `channelPath` (`string | null`), resolved from `channelId` when the issue belongs to a channel that the caller's scopes and channel membership allow reading (`null` when `channelId` is unset or inaccessible to the caller). Lightweight `index`, `rows`, and `compact` projections omit `channelPath`. Serialized issue responses never include `claimTokenHash`.
 
+## Mine Inbox Snapshot
+
+```
+GET /api/companies/{companyId}/inbox/mine
+GET /api/companies/by-prefix/{companyPrefix}/inbox/mine
+```
+
+Returns the signed-in board user's composite Mine inbox snapshot in a single response (`issues`, `contextIssues`, `failureRuns`, `failureIssueIds`, `companyId`, `userId`, plus optional `failureError` / `contextError` when a non-critical source read fails).
+
+- **Authentication & authorization**: Board callers only (`assertAuthenticated` + `assertBoard` with a signed-in user ID). Unauthenticated callers receive `401`; agent API keys receive `403`.
+- **Query parameters**: Neither endpoint accepts query parameters. Passing any query parameter returns `400` (`"The Mine snapshot does not accept query parameters"`).
+- **By-prefix lookup (`GET /api/companies/by-prefix/{companyPrefix}/inbox/mine`)**: Resolves `companyPrefix` case-insensitively (trimmed, at most 32 characters) against `companies.issuePrefix` and enforces company access. Unknown, invalid, and inaccessible prefixes all return the same `404` (`"Company not found"`) so callers cannot enumerate company prefixes. Intended for cold-load bootstrap before the client has resolved the company UUID.
+- **Caching & concurrency**: Responses set `Cache-Control: private, no-store` and `Server-Timing`. Concurrent identical in-flight reads coalesce; exceeding the per-actor concurrency limit returns `429` with `Retry-After`.
+
+## Pull request work products
+
+`GET /api/companies/{companyId}/issues/pull-request-work-products?issueIds={comma-separated UUIDs}`
+accepts one to 100 issue UUIDs. The response contains `workProductsByIssueId`,
+whose values are arrays of saved `pull_request` work products in the same
+primary-first, newest-first order as the single-issue work-product endpoint.
+Readable issues with no pull request work products have empty arrays. The
+response omits missing issues, issues in other companies, and unreadable issues.
+Paperclip checks current issue access on every request. The endpoint does not
+fetch live GitHub state.
+
 ## Navigation summaries
 
 `GET /api/companies/{companyId}/issues/summaries?ids={comma-separated UUIDs}`
@@ -151,6 +176,13 @@ Structured coordination update rules:
 For `PATCH /api/issues/{issueId}`, `assigneeAgentId` may be either the agent UUID or the agent shortname/urlKey within the same company.
 
 When updating `executionPolicy`, you can also send `expectedExecutionPolicy` with the complete policy object from your last task read (or `null` if no policy exists). The server compares this snapshot under the task row lock. If the policy has changed, the update returns `409` with code `execution_policy_changed`. Read the task again before retrying. Snapshot-guarded requests must contain only `executionPolicy` and `expectedExecutionPolicy`. They cannot change task status or ownership, including through a policy transition. Mixed requests return `422` before execution-control side effects. Omit this field to retain the existing update behavior.
+
+When submitting a review or approval stage decision (`status: "done"` to approve or `status: "in_progress"` to request changes, with the required `comment`), send `expectedExecutionStageId` (the active `executionState.currentStageId` GUID) and `expectedExecutionStageAttemptId` (`executionState.currentStageAttemptId ?? null`, which rotates whenever a stage enters `pending` or changes active participant). The server verifies the stage fence before writing and re-verifies it under the task row lock inside the transactional update path so the issue update, decision record, and comment commit atomically:
+
+- Returns `409` with `{ code: "execution_stage_changed", expectedExecutionStageId, expectedExecutionStageAttemptId?, currentStageId, currentStageAttemptId, currentStageStatus }` when the task is no longer on that pending stage or attempt (for example, a duplicate submit, an already-advanced stage, or a stale tab from an earlier review round before resubmission).
+- Returns `409` with `{ code: "execution_stage_participant_mismatch", expectedExecutionStageId, expectedExecutionStageAttemptId? }` when the caller is no longer the active reviewer or approver for that stage.
+- Sending `expectedExecutionStageAttemptId` without `expectedExecutionStageId` returns `422`.
+- Neither `expectedExecutionStageId` nor `expectedExecutionStageAttemptId` may be combined with `expectedStatusVersion`, which is restricted to status-only `backlog` → `todo` promotions (`422`).
 
 ### Update Response
 
@@ -379,7 +411,7 @@ POST /api/issues/{issueId}/interactions
   "resolverPolicy": "human_only",
   "idempotencyKey": "confirmation:{issueId}:plan:{revisionId}",
   "title": "Plan approval",
-  "summary": "Waiting for the board/user to accept or request changes.",
+  "summary": "Waiting for the user to accept or request changes.",
   "continuationPolicy": "wake_assignee",
   "payload": {
     "version": 1,
@@ -404,9 +436,9 @@ POST /api/issues/{issueId}/interactions
 
 Supported `kind` values:
 
-- `suggest_tasks`: propose child issues for the board/user to accept or reject
+- `suggest_tasks`: propose child issues for the user to accept or reject
 - `ask_user_questions`: ask structured questions and store selected answers
-- `request_confirmation`: ask the board/user to accept or reject a proposal
+- `request_confirmation`: ask the user to accept or reject a proposal
 - `request_checkbox_confirmation`: ask for one accept/reject decision over selected option ids
 - `request_item_verdicts`: collect approve/reject/defer verdicts per item
 
@@ -414,9 +446,9 @@ Create accepts optional canonical `resolverPolicy: "anyone" | "not_creator" | "h
 
 The server snapshots immutable canonical `requestedResolverPolicy` and `effectiveResolverPolicy`, plus their provenance and source, when the interaction is created. `PATCH /api/companies/{companyId}` accepts `interactionResolverGovernance`, keyed by kind, with optional `defaultPolicy` and `cap`; governance may narrow but never widen the requested audience. Historical rows whose explicit-vs-default provenance cannot be proved retain their restrictions: legacy `board_or_agents` semantics migrate to `not_creator`, and legacy `board_only` semantics migrate to `human_only`.
 
-`addresseeAgentId` optionally targets a same-company agent. The addressee is woken with `interaction_pending`, and only that agent or a board user may resolve the card; the creator cannot address itself, tool-action confirmations with an addressee return `400`, and all low-trust, issue-access, and governance restrictions remain. Addressed pending cards are excluded from the company attention feed but remain available in the issue thread.
+`addresseeAgentId` optionally targets a same-company agent. The addressee is woken with `interaction_pending`, and only that agent or a user may resolve the card; the creator cannot address itself, tool-action confirmations with an addressee return `400`, and all low-trust, issue-access, and governance restrictions remain. Addressed pending cards are excluded from the company attention feed but remain available in the issue thread.
 
-For `request_confirmation`, `continuationPolicy: "wake_assignee"` wakes the assignee only after acceptance. Rejection records the reason and leaves follow-up to a normal comment unless the board/user chooses to add one.
+For `request_confirmation`, `continuationPolicy: "wake_assignee"` wakes the assignee only after acceptance. Rejection records the reason and leaves follow-up to a normal comment unless the user chooses to add one.
 
 ### Resolve Interaction
 
@@ -428,11 +460,11 @@ POST /api/issues/{issueId}/interactions/{interactionId}/verdicts
 POST /api/issues/{issueId}/interactions/{interactionId}/withdraw
 ```
 
-Board users can resolve all interactions. Under `anyone`, an eligible in-company agent may resolve through the same routes, including the creator agent or creating run. `not_creator` excludes those creators, and `human_only` excludes agents. Addressed interactions further restrict agent resolution to their `addresseeAgentId`. Agent resolvers require authenticated run identity and `issue:mutate` scope; low-trust and task-bridge actors are denied. A watchdog receives no special exception and is evaluated as an ordinary agent. Confirmations containing `payload.toolAction` are always `human_only`. Resolution records both agent and run attribution and fires the same continuation wakes.
+Users can resolve all interactions. Under `anyone`, an eligible in-company agent may resolve through the same routes, including the creator agent or creating run. `not_creator` excludes those creators, and `human_only` excludes agents. Addressed interactions further restrict agent resolution to their `addresseeAgentId`. Agent resolvers require authenticated run identity and `issue:mutate` scope; low-trust and task-bridge actors are denied. A watchdog receives no special exception and is evaluated as an ordinary agent. Confirmations containing `payload.toolAction` are always `human_only`. Resolution records both agent and run attribution and fires the same continuation wakes.
 
 Resolving a card records the response only. Suggested-task creation, plan continuation, tool/provider calls, deployments, spend, hiring, secrets, and every other downstream effect must run their own authorization and approval checks.
 
-The creator agent or a board user may withdraw a pending interaction. Withdrawal records an optional reason, expires the interaction, and prevents later resolution. Low-trust and task-watchdog agent runs cannot withdraw interactions.
+The creator agent or a user may withdraw a pending interaction. Withdrawal records an optional reason, expires the interaction, and prevents later resolution. Low-trust and task-watchdog agent runs cannot withdraw interactions.
 
 ## Documents
 
@@ -510,7 +542,7 @@ GET /api/issues/{issueId}/documents/{key}/revisions
 DELETE /api/issues/{issueId}/documents/{key}
 ```
 
-Delete is board-only in the current implementation.
+Delete is user-only in the current implementation.
 
 ### Comment Reactions
 

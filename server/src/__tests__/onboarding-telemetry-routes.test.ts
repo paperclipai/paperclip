@@ -75,6 +75,7 @@ describe("POST /api/onboarding/telemetry", () => {
         userId: "paperclip-id:user-1",
         companyId: COMPANY_ID,
       },
+      undefined,
     );
   });
 
@@ -112,6 +113,7 @@ describe("POST /api/onboarding/telemetry", () => {
         userId: "paperclip-id:user-1",
         companyId: null,
       },
+      undefined,
     );
   });
 
@@ -158,6 +160,7 @@ describe("POST /api/onboarding/telemetry", () => {
           is_mobile: true,
         },
         { userId: "paperclip-id:user-2", companyId: COMPANY_ID },
+        undefined,
       ],
       [
         "onboarding_oauth_progress",
@@ -168,6 +171,7 @@ describe("POST /api/onboarding/telemetry", () => {
           phase: "ready",
         },
         { userId: "paperclip-id:user-2", companyId: COMPANY_ID },
+        undefined,
       ],
     ]);
   });
@@ -303,5 +307,46 @@ describe("POST /api/onboarding/telemetry", () => {
       .send({ event: "onboarding_step_viewed", step: "connect_model" });
     expect(afterWindow.status).toBe(204);
     expect(mockTrackCloudPostHogEvent).toHaveBeenCalledTimes(3);
+  });
+
+  it("forwards occurredAt within ±5 minutes of server time and ignores skewed timestamps", async () => {
+    const serverNow = Date.parse("2026-12-08T12:00:00.000Z");
+    const app = createTestApp(
+      {
+        type: "board",
+        userId: "paperclip-id:user-1",
+        source: "cloud_tenant",
+        isInstanceAdmin: false,
+        companyIds: [COMPANY_ID],
+      },
+      { now: () => serverNow },
+    );
+
+    const inRange = "2026-12-08T11:59:59.500Z";
+    const okRes = await request(app)
+      .post("/api/onboarding/telemetry")
+      .send({ event: "onboarding_opened", step: "create_agent", occurredAt: inRange });
+    expect(okRes.status).toBe(204);
+
+    const skewed = "2026-12-08T11:00:00.000Z";
+    const skewedRes = await request(app)
+      .post("/api/onboarding/telemetry")
+      .send({ event: "onboarding_step_viewed", step: "create_agent", occurredAt: skewed });
+    expect(skewedRes.status).toBe(204);
+
+    expect(mockTrackCloudPostHogEvent.mock.calls).toEqual([
+      [
+        "onboarding_opened",
+        { step: "create_agent" },
+        { userId: "paperclip-id:user-1", companyId: null },
+        { occurredAt: inRange },
+      ],
+      [
+        "onboarding_step_viewed",
+        { step: "create_agent" },
+        { userId: "paperclip-id:user-1", companyId: null },
+        undefined,
+      ],
+    ]);
   });
 });

@@ -45,6 +45,33 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
   }, 60_000);
   afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
 
+  it("checks terminal sources before loading evidence and reuses both prepared reads", async () => {
+    const prepared = createDb(external ?? database!.connectionString, { prepare: true, maxConnections: 1 });
+    try {
+      const f = await fixture(true, { succeed: false });
+      const worker = nativeResponsePresentationWork(prepared);
+      const reads = () => prepared.$client.unsafe<{ evidence: boolean; binds: number; executions: number }[]>(
+        `select position('status_decision_effects' in statement) > 0 as evidence, cardinality(parameter_types) as binds,
+          (generic_plans + custom_plans)::int as executions from pg_prepared_statements
+          where position($1 in statement) > 0 order by evidence`, ["native_run_finalizations"], { prepare: false });
+      expect(await worker.load(f.input)).toEqual([]);
+      expect(await worker.load({ ...f.input, runId: randomUUID() })).toEqual([]);
+      expect(await reads()).toEqual([{ evidence: false, binds: 3, executions: 2 }]);
+
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+      const [found] = await worker.load(f.input);
+      expect(found?.id).toBe(f.runId);
+      expect(await worker.check(found)).toBeNull();
+      expect(await worker.load(f.input)).toEqual([]);
+      expect(await reads()).toEqual(expect.arrayContaining([
+        { evidence: false, binds: 3, executions: 4 }, { evidence: true, binds: 5, executions: 2 },
+      ]));
+      expect(await comments(f.runId)).toHaveLength(1);
+    } finally {
+      await prepared.$client.end();
+    }
+  });
+
   async function fixture(conversation = true, options: { succeed?: boolean; disposition?: "done" | "needs_review" | "yielded"; channel?: "final" | "unknown";
     beforeFinalize?: (ids: { companyId: string; issueId: string; runId: string; agentId: string }) => Promise<void>;
     reply?: string; logRef?: string } = {}) {

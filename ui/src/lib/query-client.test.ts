@@ -71,6 +71,33 @@ describe("retry policy", () => {
     expect(shouldReportQueryError(new TypeError("Failed to fetch"))).toBe(false);
     expect(shouldReportQueryError(new ApiError("Not found", 404, null))).toBe(false);
   });
+
+  it("does not report a remote MCP app's own outage or rate limit, which Paperclip relays as a structured 502", () => {
+    const remoteFailure = (status: number) => new ApiError(`Remote app returned HTTP ${status}`, 502, {
+      error: `Remote app returned HTTP ${status}`,
+      details: { code: "mcp_remote_http_error", status },
+    });
+    for (const status of [500, 502, 503, 504, 408, 425, 429]) {
+      expect(shouldReportQueryError(remoteFailure(status))).toBe(false);
+    }
+    // A remote answer that suggests Paperclip sent a bad request still reports.
+    expect(shouldReportQueryError(remoteFailure(400))).toBe(true);
+    expect(shouldReportQueryError(remoteFailure(422))).toBe(true);
+    // Without the upstream status, or from another upstream code, it still reports.
+    expect(shouldReportQueryError(new ApiError("Remote app returned HTTP 500", 502, {
+      error: "Remote app returned HTTP 500",
+      details: { code: "mcp_remote_http_error" },
+    }))).toBe(true);
+    expect(shouldReportQueryError(new ApiError("Registration failed", 502, {
+      error: "Registration failed",
+      details: { code: "oauth_dynamic_client_registration_failed", status: 500 },
+    }))).toBe(true);
+    // A forged code on a non-502 response is not an upstream relay.
+    expect(shouldReportQueryError(new ApiError("boom", 500, {
+      error: "boom",
+      details: { code: "mcp_remote_http_error", status: 500 },
+    }))).toBe(true);
+  });
 });
 
 describe("createAppQueryClient", () => {
@@ -282,6 +309,26 @@ describe("createAppQueryClient", () => {
     expect(queryFn).toHaveBeenCalledTimes(2);
     expect(reportError).toHaveBeenCalledTimes(1);
     expect(reportError).toHaveBeenCalledWith(expect.any(ApiError), ["broken"]);
+    unsubscribe();
+  });
+
+  it("keeps a remote MCP app's HTTP 500 on the failed query without a Sentry report", async () => {
+    const remote500 = new ApiError("Remote app returned HTTP 500", 502, {
+      error: "Remote app returned HTTP 500",
+      details: { code: "mcp_remote_http_error", status: 500 },
+    });
+    const observer = new QueryObserver(client, {
+      queryKey: ["tools", "connection", "conn-1"],
+      queryFn: async () => {
+        throw remote500;
+      },
+      retry: false,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(observer.getCurrentResult().error).toBe(remote500);
+    expect(reportError).not.toHaveBeenCalled();
+    expect(store.getSnapshot().status).toBe("online");
     unsubscribe();
   });
 
