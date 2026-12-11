@@ -3942,7 +3942,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   function actorStarClause(actor: SkillActor) {
     if (actor.type === "agent" && actor.agentId) return eq(companySkillStars.agentId, actor.agentId);
     if (actor.type === "user" && actor.userId) return eq(companySkillStars.userId, actor.userId);
-    throw unprocessable("Skill stars require an agent or board user actor.");
+    throw unprocessable("Skill stars require an agent or user actor.");
   }
 
   async function starSkill(companyId: string, skillId: string, actor: SkillActor) {
@@ -4028,7 +4028,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   function assertCanMutateComment(comment: CompanySkillComment, actor: SkillActor) {
     if (actor.type === "user") return;
     if (actor.type === "agent" && actor.agentId && comment.authorAgentId === actor.agentId) return;
-    throw unprocessable("Only the comment author or a board user can modify this skill comment.");
+    throw unprocessable("Only the comment author or a user can modify this skill comment.");
   }
 
   async function updateComment(

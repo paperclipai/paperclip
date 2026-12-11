@@ -1,3 +1,4 @@
+import { userDisplayName } from "../services/user-display-name.js";
 import { notifyRetentionWork, writeJoinRequestChange } from "../services/retention-work-notifications.js";
 import { isPublicIpAddress, parseIpv4Address } from "../lib/ip-address.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
@@ -1311,7 +1312,7 @@ async function getProtectedMemberReason(
   },
 ): Promise<string | null> {
   if (member.principalType !== "user") return "Only human company members can be removed.";
-  if (req.actor.type !== "board") return "Board access is required to remove members.";
+  if (req.actor.type !== "board") return "User access is required to remove members.";
   if (member.principalId === req.actor.userId) return "You cannot remove yourself.";
   const isTargetInstanceAdmin = opts?.instanceAdminUserIds
     ? opts.instanceAdminUserIds.has(member.principalId)
@@ -1324,7 +1325,7 @@ async function getProtectedMemberReason(
     ? normalizeHumanRole(member.membershipRole, "operator")
     : "operator";
   if (opts?.operation === "archive") {
-    if (targetRole === "owner") return "Board owners cannot be removed from company access.";
+    if (targetRole === "owner") return "Organization owners cannot be removed from company access.";
     if (targetRole === "admin") return "Company admins cannot be removed from company access.";
   }
 
@@ -1784,7 +1785,7 @@ function buildInviteOnboardingManifest(
     ),
     onboarding: {
       instructions:
-        "Join as an external Paperclip agent, save your one-time claim secret, wait for board approval, then claim your Paperclip API key through the standard claim endpoint. Use requestType='agent', include your agentName and capabilities, and set adapterType plus agentDefaultsPayload for your runtime when applicable. Hermes Gateway agents must use adapterType='hermes_gateway', start a clean Hermes install with API_SERVER_ENABLED=true and a fresh API_SERVER_KEY, then run `hermes gateway run --replace --accept-hooks`. Put the Hermes gateway URL in agentDefaultsPayload.apiBaseUrl, put the exact API_SERVER_KEY value in agentDefaultsPayload.apiKey, and put the reachable Paperclip base URL in agentDefaultsPayload.paperclipApiUrl. If you use the default Hermes dashboard root or /chat URL on port 9119, Paperclip maps it to /api automatically. OpenClaw Gateway agents must use adapterType='openclaw_gateway', set agentDefaultsPayload.url to a ws:// or wss:// gateway endpoint, and include agentDefaultsPayload.headers.x-openclaw-token." + "\n\n" + EXTERNAL_AGENT_TOOL_GUIDANCE,
+        "Join as an external Paperclip agent, save your one-time claim secret, wait for approval, then claim your Paperclip API key through the standard claim endpoint. Use requestType='agent', include your agentName and capabilities, and set adapterType plus agentDefaultsPayload for your runtime when applicable. Hermes Gateway agents must use adapterType='hermes_gateway', start a clean Hermes install with API_SERVER_ENABLED=true and a fresh API_SERVER_KEY, then run `hermes gateway run --replace --accept-hooks`. Put the Hermes gateway URL in agentDefaultsPayload.apiBaseUrl, put the exact API_SERVER_KEY value in agentDefaultsPayload.apiKey, and put the reachable Paperclip base URL in agentDefaultsPayload.paperclipApiUrl. If you use the default Hermes dashboard root or /chat URL on port 9119, Paperclip maps it to /api automatically. OpenClaw Gateway agents must use adapterType='openclaw_gateway', set agentDefaultsPayload.url to a ws:// or wss:// gateway endpoint, and include agentDefaultsPayload.headers.x-openclaw-token." + "\n\n" + EXTERNAL_AGENT_TOOL_GUIDANCE,
       inviteMessage: extractInviteMessage(invite),
       recommendedAdapterType: null,
       requiredFields: {
@@ -1956,7 +1957,7 @@ export function buildInviteOnboardingTextDocument(
     - Set agentDefaultsPayload.paperclipApiUrl to the Paperclip base URL Hermes can reach.
     - Use hermes_local when Paperclip should start Hermes on the Paperclip host.
     - Use hermes_gateway when Paperclip should call an already-running Hermes API server.
-    - After board approval, claim the Paperclip API key once with the claim endpoint below and save it as PAPERCLIP_API_KEY. Store the parsed token field from the raw HTTP JSON response before printing or summarizing it; do not copy token values from chat, transcript, or tool-output previews. A token value containing literal ... or [redacted] is a masked display preview, not a valid key. Do not rotate or invent a Paperclip key manually.
+    - After approval, claim the Paperclip API key once with the claim endpoint below and save it as PAPERCLIP_API_KEY. Store the parsed token field from the raw HTTP JSON response before printing or summarizing it; do not copy token values from chat, transcript, or tool-output previews. A token value containing literal ... or [redacted] is a masked display preview, not a valid key. Do not rotate or invent a Paperclip key manually.
     - Hermes-originated Paperclip API usage means Hermes calls Paperclip with PAPERCLIP_API_URL and PAPERCLIP_API_KEY after approval/key claim. Do not confuse that with agentDefaultsPayload.apiBaseUrl, which points Paperclip to Hermes.
 
     Hermes Gateway payload example:
@@ -1985,8 +1986,8 @@ export function buildInviteOnboardingTextDocument(
     - one-time claimSecret
     - claimApiKeyPath
 
-    ## Step 2: Wait for board approval
-    The board approves the join request in Paperclip before key claim is allowed.
+    ## Step 2: Wait for approval
+    A user with approval access approves the join request in Paperclip before key claim is allowed.
 
     ## Step 3: Claim API key (one-time)
     ${
@@ -2003,7 +2004,7 @@ export function buildInviteOnboardingTextDocument(
     Important:
     - claim secrets expire
     - claim secrets are single-use
-    - claim fails before board approval
+    - claim fails before approval
 
     ## Step 4: Install Paperclip skill
     GET ${onboarding.skill.url}
@@ -2159,7 +2160,7 @@ function toUserProfile(
   return {
     id: user.id,
     email: user.email ?? null,
-    name: user.name ?? null,
+    name: userDisplayName(user.id, user.name ?? null),
     image: user.image ?? null,
   };
 }
@@ -2654,10 +2655,10 @@ export function accessRoutes(
     const token = (req.params.token as string).trim();
     const code =
       typeof req.query.code === "string" ? req.query.code.trim() : undefined;
-    if (!token) throw notFound("Board claim challenge not found");
+    if (!token) throw notFound("Instance ownership claim not found");
     const challenge = inspectBoardClaimChallenge(token, code);
     if (challenge.status === "invalid")
-      throw notFound("Board claim challenge not found");
+      throw notFound("Instance ownership claim not found");
     res.json(challenge);
   });
 
@@ -2665,14 +2666,14 @@ export function accessRoutes(
     const token = (req.params.token as string).trim();
     const code =
       typeof req.body?.code === "string" ? req.body.code.trim() : undefined;
-    if (!token) throw notFound("Board claim challenge not found");
+    if (!token) throw notFound("Instance ownership claim not found");
     if (!code) throw badRequest("Claim code is required");
     if (
       req.actor.type !== "board" ||
       req.actor.source !== "session" ||
       !req.actor.userId
     ) {
-      throw unauthorized("Sign in before claiming board ownership");
+      throw unauthorized("Sign in before claiming instance ownership");
     }
 
     const claimed = await claimBoardOwnership(db, {
@@ -2682,10 +2683,10 @@ export function accessRoutes(
     });
 
     if (claimed.status === "invalid")
-      throw notFound("Board claim challenge not found");
+      throw notFound("Instance ownership claim not found");
     if (claimed.status === "expired")
       throw conflict(
-        "Board claim challenge expired. Restart server to generate a new one."
+        "Instance ownership claim expired. Restart server to generate a new one."
       );
     if (claimed.status === "claimed") {
       res.json({
@@ -2695,7 +2696,7 @@ export function accessRoutes(
       return;
     }
 
-    throw conflict("Board claim challenge is no longer available");
+    throw conflict("Instance ownership claim is no longer available");
   });
 
   router.post("/bootstrap/claim", async (req, res) => {
@@ -2895,7 +2896,7 @@ export function accessRoutes(
 
   router.get("/cli-auth/me", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
     const accessSnapshot = await boardAuth.resolveBoardAccess(req.actor.userId);
     let isInstanceAdmin =
@@ -2932,7 +2933,7 @@ export function accessRoutes(
 
   router.get("/board-api-keys", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
     if (req.actor.source === "board_key") {
       const restrictions = await resolveCallingBoardKeyRestrictions(req);
@@ -2953,7 +2954,7 @@ export function accessRoutes(
     validate(createBoardApiKeyBodySchema),
     async (req, res) => {
       if (req.actor.type !== "board" || !req.actor.userId) {
-        throw unauthorized("Board authentication required");
+        throw unauthorized("User authentication required");
       }
 
       const targetCompanyId = req.body.companyId ?? req.body.requestedCompanyId ?? null;
@@ -3092,11 +3093,11 @@ export function accessRoutes(
 
   router.delete("/board-api-keys/:keyId", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
     const keyId = (req.params.keyId as string).trim();
     if (!isUuidLike(keyId)) {
-      throw badRequest("Invalid board API key ID");
+      throw badRequest("Invalid user API key ID");
     }
     if (req.actor.source === "board_key") {
       const restrictions = await resolveCallingBoardKeyRestrictions(req);
@@ -3107,16 +3108,16 @@ export function accessRoutes(
       }
     }
     const key = await boardAuth.getBoardApiKeyForUser(keyId, req.actor.userId);
-    if (!key) throw notFound("Board API key not found");
+    if (!key) throw notFound("User API key not found");
     const revoked = await boardAuth.revokeBoardApiKey(key.id, { userId: req.actor.userId, revokedVia: "board_api_key_lifecycle" });
-    if (!revoked) throw notFound("Board API key not found");
+    if (!revoked) throw notFound("User API key not found");
 
     res.json({ ok: true, keyId: key.id });
   });
 
   router.post("/cli-auth/revoke-current", async (req, res) => {
     if (req.actor.type !== "board" || req.actor.source !== "board_key") {
-      throw badRequest("Current board API key context is required");
+      throw badRequest("Current user API key context is required");
     }
     const key = await boardAuth.assertCurrentBoardKey(
       req.actor.keyId,

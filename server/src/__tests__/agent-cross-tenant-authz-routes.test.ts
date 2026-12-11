@@ -129,7 +129,7 @@ vi.mock("../routes/authz.js", async () => {
 
   function assertBoard(req: Express.Request) {
     if (req.actor.type !== "board") {
-      throw forbidden("Board access required");
+      throw forbidden("User access required");
     }
   }
 
@@ -444,7 +444,7 @@ describe("agent cross-tenant route authorization", () => {
     );
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("Board access required");
+    expect(res.body.error).toContain("User access required");
     expect(mockAgentService.clearError).not.toHaveBeenCalled();
   });
 

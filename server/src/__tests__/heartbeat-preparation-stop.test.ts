@@ -21,7 +21,36 @@ const preparationGate = vi.hoisted(() => ({
   onRealizeForRun: undefined as
     | ((input: { runId: string; leaseId: string; signal?: AbortSignal }) => Promise<void>)
     | undefined,
+  failInstructionCleanup: false,
+  instructionCleanupFailures: 0,
 }));
+
+vi.mock("../services/agent-instruction-working-copies.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/agent-instruction-working-copies.js")>();
+  return {
+    ...actual,
+    agentInstructionWorkingCopyService: (...args: Parameters<typeof actual.agentInstructionWorkingCopyService>) => {
+      const inner = actual.agentInstructionWorkingCopyService(...args);
+      return {
+        ...inner,
+        reportUnavailable: async (...callArgs: Parameters<typeof inner.reportUnavailable>) => {
+          if (preparationGate.failInstructionCleanup) {
+            preparationGate.instructionCleanupFailures += 1;
+            throw new Error("Simulated instruction reportUnavailable failure during teardown");
+          }
+          return inner.reportUnavailable(...callArgs);
+        },
+        release: async (...callArgs: Parameters<typeof inner.release>) => {
+          if (preparationGate.failInstructionCleanup) {
+            preparationGate.instructionCleanupFailures += 1;
+            throw new Error("Simulated instruction release failure during teardown");
+          }
+          return inner.release(...callArgs);
+        },
+      };
+    },
+  };
+});
 
 vi.mock("../services/environment-run-orchestrator.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/environment-run-orchestrator.js")>();
@@ -217,6 +246,124 @@ describe.skipIf(!support.supported)("heartbeat Stop during active workspace prep
       expect(releasedLease?.status).toBe("expired");
       expect(releasedLease?.releasedAt).not.toBeNull();
     } finally {
+      preparationGate.onRealizeForRun = undefined;
+      releaseRealizeGate?.();
+      await heartbeat.drainActiveRunExecutions();
+      await closeIdleWarmNativeSessionsForRestart();
+      await db.$client.end();
+    }
+  }, 90_000);
+
+  it("still releases the acquired environment lease in executeRun teardown when instruction cleanup throws", async () => {
+    const db = createDb(fixture.current.temporary.connectionString, { maxConnections: 4 });
+    const { companyId, agentId } = fixture.current;
+    const opened: string[] = [];
+    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: nativeBackend(opened) });
+
+    let enteredRealize!: (payload: { runId: string; leaseId: string; signal?: AbortSignal }) => void;
+    const realizeEntered = new Promise<{ runId: string; leaseId: string; signal?: AbortSignal }>((resolve) => {
+      enteredRealize = resolve;
+    });
+    let observedLeaseId: string | null = null;
+    let releaseRealizeGate: (() => void) | undefined;
+
+    try {
+      preparationGate.failInstructionCleanup = true;
+      preparationGate.instructionCleanupFailures = 0;
+      const userId = randomUUID();
+      await db.insert(authUsers).values({
+        id: userId,
+        name: "Teardown test user",
+        email: `${userId}@example.invalid`,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: userId,
+        membershipRole: "owner",
+      });
+      await db
+        .update(agents)
+        .set({ status: "idle", adapterConfig: { provider: "codex" } })
+        .where(eq(agents.id, agentId));
+      await instanceSettingsService(db).updateExperimental({
+        enableAgentChat: true,
+        enableNativeRunner: true,
+      });
+
+      const [issue] = await db
+        .insert(issues)
+        .values({
+          companyId,
+          title: "Stop during workspace boot with failing instruction cleanup",
+          status: "in_progress",
+          assigneeAgentId: agentId,
+          responsibleUserId: userId,
+          conversationAgentId: agentId,
+          conversationUserId: userId,
+          conversationState: "active",
+        })
+        .returning();
+      const [message] = await db
+        .insert(issueComments)
+        .values({
+          companyId,
+          issueId: issue!.id,
+          authorType: "user",
+          authorUserId: userId,
+          body: "Message cancelled while instruction cleanup fails.",
+        })
+        .returning();
+
+      preparationGate.onRealizeForRun = ({ runId, leaseId, signal }) =>
+        new Promise<void>((_resolve, reject) => {
+          observedLeaseId = leaseId;
+          releaseRealizeGate = () => reject(new Error("Test teardown released realization gate"));
+          enteredRealize({ runId, leaseId, signal });
+          if (!signal) {
+            reject(new Error("Expected AbortSignal during workspace realization"));
+            return;
+          }
+          const onAbort = () => {
+            reject(signal.reason instanceof Error ? signal.reason : new Error("Preparation aborted"));
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+        });
+
+      const run = await heartbeat.wakeup(agentId, {
+        source: "on_demand",
+        triggerDetail: "manual",
+        reason: "issue_commented",
+        requestedByActorType: "user",
+        requestedByActorId: userId,
+        manualUserWake: true,
+        payload: { issueId: issue!.id, commentId: message!.id },
+        contextSnapshot: { issueId: issue!.id, taskKey: issue!.id, wakeCommentId: message!.id },
+      });
+      expect(run).not.toBeNull();
+
+      await realizeEntered;
+      await heartbeat.cancelRun(run!.id, "Cancelled during workspace boot", {
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: userId },
+      });
+      await waitForCondition("heartbeat executor to settle", () => heartbeat.getTaskDrainStatus().quiescent);
+
+      expect(preparationGate.instructionCleanupFailures).toBeGreaterThan(0);
+
+      const [releasedLease] = await db
+        .select()
+        .from(environmentLeases)
+        .where(eq(environmentLeases.id, observedLeaseId!));
+      expect(releasedLease?.status).toBe("expired");
+      expect(releasedLease?.releasedAt).not.toBeNull();
+    } finally {
+      preparationGate.failInstructionCleanup = false;
       preparationGate.onRealizeForRun = undefined;
       releaseRealizeGate?.();
       await heartbeat.drainActiveRunExecutions();

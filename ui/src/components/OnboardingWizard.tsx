@@ -1975,6 +1975,23 @@ function OnboardingWizardInner({
     setConnectPhase(connectCardLive ? "unwindCard" : "unwindRow");
   }
 
+  function trackAuthLinkOpened() {
+    captureOnboardingOAuthProgress({
+      stage: "auth_link_opened",
+      provider: managedProvider ?? adapterType,
+      adapterType,
+      phase: connectPhase,
+      companyId: createdCompanyId,
+    });
+  }
+
+  function openConnectAuthorization() {
+    if ((connectPhase !== "ready" && connectPhase !== "waiting") || !connectAuthUrl || retryLogin) return;
+    trackAuthLinkOpened();
+    window.open(connectAuthUrl, "_blank", "noreferrer,noopener");
+    setConnectPhase("waiting");
+  }
+
   /**
    * What the step's primary action does, for both the button and Cmd+Enter.
    *
@@ -1984,19 +2001,6 @@ function OnboardingWizardInner({
    * a check. This one would be worse: Cmd+Enter would hire before the sign-in
    * it is meant to start, against a source with no credential.
    */
-  function openConnectAuthorization() {
-    if ((connectPhase !== "ready" && connectPhase !== "waiting") || !connectAuthUrl || retryLogin) return;
-    captureOnboardingOAuthProgress({
-      stage: "auth_link_opened",
-      provider: managedProvider ?? adapterType,
-      adapterType,
-      phase: connectPhase,
-      companyId: createdCompanyId,
-    });
-    window.open(connectAuthUrl, "_blank", "noreferrer,noopener");
-    setConnectPhase("waiting");
-  }
-
   function handleConnectStepPrimary() {
     if (setupError) { setSetupError(false); setSetupAttempt(value => value + 1); setError(null); return; }
     if (browserSignInUnavailable) return;
@@ -3954,6 +3958,7 @@ function OnboardingWizardInner({
                           if (url) setConnectPhase((p) => (p === "loading" ? "ready" : p));
                         }}
                         onOpenAuthorization={openConnectAuthorization}
+                        onReopenAuthorization={trackAuthLinkOpened}
                         onRetryReady={retry => {
                           if (connectCardLive) setRetryLogin(() => retry);
                         }}
@@ -4055,16 +4060,10 @@ function OnboardingWizardInner({
                           hostedRedirect={googleHostedRedirect}
                           {...localLoginPrimary.instructionsProps}
                           authorizationOpened={Boolean(openedClaudeSessionId && openedClaudeSessionId === localLogin.sessionId)}
-                          onOpenAuthorization={adapterType === "claude_local" ? (address) => {
-                            captureOnboardingOAuthProgress({
-                              stage: "auth_link_opened",
-                              provider: managedProvider ?? adapterType,
-                              adapterType,
-                              companyId: createdCompanyId,
-                            });
-                            setOpenedClaudeSessionId(localLogin.sessionId ?? null);
-                            window.open(address, "_blank", "noopener,noreferrer");
-                          } : undefined}
+                          onAuthorizationOpened={() => {
+                            trackAuthLinkOpened();
+                            if (adapterType === "claude_local") setOpenedClaudeSessionId(localLogin.sessionId ?? null);
+                          }}
                           login={{
                             ...localLogin,
                             retry: () => {

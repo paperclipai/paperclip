@@ -201,22 +201,41 @@ describe("runner API against real HTTP routes", () => {
 import { createInterface } from 'node:readline';
 const send = value => process.stdout.write(JSON.stringify(value)+'\\n');
 let step = 0;
-const calls = [{tool:'search_api',arguments:{query:'list projects'}},{tool:'call_api',arguments:{operationId:'GET /api/companies/{companyId}/projects'}},{tool:'call_api',arguments:{operationId:'GET /api/projects/{id}',pathParams:{id:'${fixture.foreignProjectId}'}}}];
-const next = () => { const c=calls[step++]; if(c) send({id:'call-'+step,method:'item/tool/call',params:{threadId:'api-thread',turnId:'api-turn',itemId:'api-item-'+step,callId:'api-call-'+step,...c}}); else send({method:'turn/completed',params:{turn:{id:'api-turn',status:'completed'}}}); };
+const query = 'project';
+let nextCursor;
+let firstPage;
+const calls = [
+  () => ({tool:'search_api',arguments:{query,limit:12}}),
+  () => ({tool:'search_api',arguments:{query,limit:10}}),
+  () => ({tool:'search_api',arguments:{query,limit:10,cursor:nextCursor}}),
+  () => ({tool:'call_api',arguments:{operationId:'GET /api/companies/{companyId}/projects'}}),
+  () => ({tool:'call_api',arguments:{operationId:'GET /api/projects/{id}',pathParams:{id:'${fixture.foreignProjectId}'}}}),
+];
+const next = () => { const c=calls[step++]?.(); if(c) send({id:'call-'+step,method:'item/tool/call',params:{threadId:'api-thread',turnId:'api-turn',itemId:'api-item-'+step,callId:'api-call-'+step,...c}}); else send({method:'turn/completed',params:{turn:{id:'api-turn',status:'completed'}}}); };
 for await (const line of createInterface({input:process.stdin})) {
 const m=JSON.parse(line);
 if(!m.method) {if(String(m.id).startsWith('call-')) {
-  if(step > 1) {
-    const envelope=JSON.parse(m.result.contentItems[0].text);
+  const envelope=JSON.parse(m.result.contentItems[0].text);
+  const receipt=step <= 3 ? envelope : envelope.result;
+  if (step === 1) {
+    const error = envelope.error;
+    if (m.result.success !== false || error?.code !== 'invalid_tool_call' || !error.message.includes('maximum 10') || error.retryable !== false) throw new Error('Oversized search did not explain the page-size limit');
+  } else if (step === 2) {
+    if (receipt?.results.length !== 10 || !receipt.nextCursor) throw new Error('Corrected search did not return a full page and cursor');
+    nextCursor = receipt.nextCursor;
+    firstPage = new Set(receipt.results.map(row => row.operationId));
+  } else if (step === 3) {
+    if (receipt?.results.length !== 10 || receipt.results.some(row => firstPage.has(row.operationId))) throw new Error('Cursor did not return a distinct page');
+  } else {
     if(envelope.operationId!=='call_api'||envelope.callId!=='api-call-'+step) throw new Error('API receipt lost semantic call identity');
-    const receipt=envelope.result;
-    if(step===2 && (receipt.status!==200||receipt.data[0].name!=='Aurora')) throw new Error('Provider did not receive successful HTTP result');
-    if(step===3 && (receipt.status!==404||receipt.ok!==false)) throw new Error('Provider did not receive HTTP denial');
+    if(step===4 && (receipt.status!==200||receipt.data[0].name!=='Aurora')) throw new Error('Provider did not receive successful HTTP result');
+    if(step===5 && (receipt.status!==404||receipt.ok!==false)) throw new Error('Provider did not receive HTTP denial');
   }
   next();
 } continue;}
 if(m.method==='initialize') send({id:m.id,result:{userAgent:'scripted-api-provider'}});
-else if(m.method==='thread/start') send({id:m.id,result:{thread:{id:'api-thread',sessionId:'api-session'}}});
+else if(m.method==='thread/start'||m.method==='thread/resume') send({id:m.id,result:{thread:{id:'api-thread',sessionId:'api-session'}}});
+else if(m.method==='thread/read') send({id:m.id,result:{thread:{id:'api-thread',status:{type:'idle'}}}});
 else if(m.method==='turn/start') {send({id:m.id,result:{turn:{id:'api-turn',status:'inProgress'}}});send({method:'turn/started',params:{turn:{id:'api-turn'}}});next();}
 else if(m.id!==undefined) send({id:m.id,result:{}});
 }
@@ -243,7 +262,9 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     });
     try {
       await bundle.transport.request("initialize", {});
-      await bundle.transport.request("thread/start", { cwd: fixture.workspace, dynamicTools: await fixture.authority.definitions() });
+      const dynamicTools = await fixture.authority.definitions();
+      expect(dynamicTools.find(tool => tool.name === "search_api")?.description).toContain("1 to 10");
+      await bundle.transport.request("thread/start", { cwd: fixture.workspace, dynamicTools });
       await bundle.transport.request("turn/start", { input: [{ type: "text", text: "Find the project" }] });
       let timeout: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -252,9 +273,9 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
           new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error("Native provider did not continue after the API tool result")), 10_000); }),
         ]);
       } finally { clearTimeout(timeout); }
-      expect(results).toHaveLength(3);
-      expect(results[1]).toMatchObject({ status: 200, apiOperationId: "GET /api/companies/{companyId}/projects", data: [{ id: fixture.projectId, name: "Aurora" }] });
-      expect(results[2]).toMatchObject({ ok: false, status: 404 });
+      expect(results).toHaveLength(4);
+      expect(results[2]).toMatchObject({ status: 200, apiOperationId: "GET /api/companies/{companyId}/projects", data: [{ id: fixture.projectId, name: "Aurora" }] });
+      expect(results[3]).toMatchObject({ ok: false, status: 404 });
       expect(bundle.evidence().diagnostics).toContain("runnerd authenticated to the durable PRP control plane");
     } finally { await bundle.transport.close(); }
   }, 30_000);
