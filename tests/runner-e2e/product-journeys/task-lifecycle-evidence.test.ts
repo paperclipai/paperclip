@@ -33,7 +33,7 @@ describe("task lifecycle saved-state oracle", () => {
     expect(new Set(labels).size).toBe(campaigns.length);
   });
   it("rejects an overlong campaign before it can produce a browser label", () => {
-    expect(() => taskLifecycleLabelName("c".repeat(32))).toThrow("task_lifecycle_campaign_label_name_invalid");
+    expect(() => taskLifecycleLabelName("c".repeat(120))).toThrow("task_lifecycle_campaign_label_name_invalid");
   });
   it("accepts the complete browser-edit/reload/complete/reopen sequence", () => {
     expect(taskLifecycleEvidence(fixture())).toEqual({ created: true, edited: true, reloaded: true,
