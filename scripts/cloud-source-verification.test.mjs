@@ -879,6 +879,12 @@ test("external Check Runs attached to a Check Suite do not wedge deferred produc
       html_url: `https://github.com/paperclipai/paperclip/actions/runs/${migratorRun.id}/job/150124343526`,
     },
     externalCheckRun,
+    {
+      ...externalCheckRun,
+      id: 150124418515,
+      name: "External deployment check",
+      html_url: "https://github.com/paperclipai/paperclip/runs/150124418515",
+    },
   ];
   assert.equal(deferredProducer(migratorJobs, migratorRun, migratorAdmissionJob), true);
 
@@ -923,6 +929,15 @@ test("external Check Runs attached to a Check Suite do not wedge deferred produc
       status: "completed",
       conclusion: "failure",
       html_url: "https://github.com/paperclipai/paperclip/runs/150124418514",
+    },
+    {
+      ...externalCheckRun,
+      id: 150124418515,
+      run_id: 99,
+      name: "External deployment check",
+      status: "completed",
+      conclusion: "failure",
+      html_url: "https://github.com/paperclipai/paperclip/runs/150124418515",
     },
   ];
   const readinessApi = async path => {
