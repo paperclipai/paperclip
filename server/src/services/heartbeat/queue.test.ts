@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
-import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
+import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns, statusDecisions } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -1633,6 +1633,77 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(cancelled, { suppressImmediateRecovery: true });
     expect(deps.treeControlSvc.getActivePauseHoldGate).not.toHaveBeenCalled();
     expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+
+  async function insertAppliedDecision(companyId: string, issueId: string, runId: string, decisionVersion: number,
+    projectedStatusVersion: number) {
+    const id = randomUUID();
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`set local session_replication_role = replica`);
+      await tx.insert(statusDecisions).values({ id, companyId, issueId, runId, assessmentId: randomUUID(),
+        decisionVersion, policyVersion: "test", fromStatus: "in_progress", toStatus: "in_review",
+        reasonCode: "native_completion_review", decisionJson: { projectedStatusVersion }, decisionDigest: id,
+        applicationState: "applied", appliedAt: new Date() });
+    });
+    await db.update(issues).set({ lastStatusDecisionId: id }).where(eq(issues.id, issueId));
+    return id;
+  }
+
+  async function queuedNativeReview(reviewerStatus: "idle" | "paused") {
+    const [company] = await db.insert(companies).values({ name: "Native review", issuePrefix: "NR" }).returning();
+    const [worker, reviewer] = await db.insert(agents).values([
+      { companyId: company.id, name: "Worker", status: "idle", adapterType: "process", adapterConfig: {} },
+      { companyId: company.id, name: "Reviewer", status: reviewerStatus, adapterType: "process", adapterConfig: {} },
+    ]).returning();
+    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Reviewed work", status: "in_review",
+      assigneeAgentId: worker.id,
+      executionState: { status: "pending", currentStageId: randomUUID(), currentStageIndex: 0, currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: reviewer.id, userId: null },
+        returnAssignee: { type: "agent", agentId: worker.id, userId: null },
+        reviewRequest: null, completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null } }).returning();
+    const [sourceRun] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: worker.id, status: "succeeded",
+      finishedAt: new Date(), runtimeMode: "native", nativeIssueId: issue.id, contextSnapshot: { issueId: issue.id } }).returning();
+    const decisionId = await insertAppliedDecision(company.id, issue.id, sourceRun.id, 1, Number(issue.statusVersion));
+    const [interaction] = await db.insert(issueThreadInteractions).values({ companyId: company.id, issueId: issue.id,
+      kind: "request_confirmation", sourceRunId: sourceRun.id, addresseeAgentId: reviewer.id,
+      payload: { version: 1, prompt: "Review the work.",
+        target: { type: "custom", key: "native_completion_review", revisionId: decisionId } } } as typeof issueThreadInteractions.$inferInsert).returning();
+    const context = { issueId: issue.id, wakeReason: "native_completion_review",
+      nativeReviewInteractionId: interaction.id, nativeReviewDecisionId: decisionId };
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId: reviewer.id,
+      source: "automation", reason: "native_completion_review", payload: context }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: reviewer.id, status: "queued",
+      runtimeMode: "native", nativeIssueId: issue.id, responsibleUserId: "queue-test-user", wakeupRequestId: wake.id,
+      contextSnapshot: context }).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(reviewer);
+    deps.setWakeupStatus.mockImplementation(async (id, status, values) => {
+      if (id) await db.update(agentWakeupRequests).set({ ...values, status }).where(eq(agentWakeupRequests.id, id));
+    });
+    return { company, issue, sourceRun, wake, run, deps };
+  }
+
+  it("settles a queued review run once a newer status decision replaced its review decision", async () => {
+    const { company, issue, sourceRun, wake, run, deps } = await queuedNativeReview("idle");
+    await insertAppliedDecision(company.id, issue.id, sourceRun.id, 2, Number(issue.statusVersion));
+    expect(await createHeartbeatQueue(db, deps).claimQueuedRun(run)).toBeNull();
+    const [settled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(settled).toMatchObject({ status: "cancelled", errorCode: "native_review_assignment_no_longer_available" });
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0])
+      .toMatchObject({ status: "skipped", error: "native_review_assignment_no_longer_available" });
+    expect(deps.appendRunEvent).toHaveBeenCalledTimes(1);
+    expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(settled, { suppressImmediateRecovery: true });
+    expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+
+  it("keeps a paused reviewer's queued review run waiting while its assignment holds", async () => {
+    const { wake, run, deps } = await queuedNativeReview("paused");
+    expect(await createHeartbeatQueue(db, deps).claimQueuedRun(run)).toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0])
+      .toMatchObject({ status: "queued", errorCode: null });
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0])
+      .toMatchObject({ status: "queued" });
+    expect(deps.releaseIssueExecutionAndPromote).not.toHaveBeenCalled();
   });
 });
 
