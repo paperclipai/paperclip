@@ -1,4 +1,6 @@
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
+import { alias } from "drizzle-orm/pg-core";
+import { FINISHED_COORDINATOR_PHASES } from "../system-recovery-state.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyIssueReviewState } from "../issue-review-state-notifications.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
@@ -977,6 +979,7 @@ export function createHeartbeatScheduling(
   }
 
   function noActiveNativeMonitorRun() {
+    const monitorFinalization = alias(nativeRunFinalizations, "monitor_finalization");
     return sql`not exists (select 1 from ${heartbeatRuns} monitor_run
       where monitor_run.company_id = ${issues.companyId}
         and monitor_run.native_issue_id = ${issues.id}
@@ -985,7 +988,7 @@ export function createHeartbeatScheduling(
           or exists (select 1 from ${nativeRunFinalizations} monitor_finalization
             where monitor_finalization.company_id = monitor_run.company_id
               and monitor_finalization.run_id = monitor_run.id
-              and monitor_finalization.phase not in ('committed', 'terminal_failure'))))`;
+              and ${notInArray(monitorFinalization.phase, [...FINISHED_COORDINATOR_PHASES])})))`;
   }
 
   async function triggerIssueMonitor(
