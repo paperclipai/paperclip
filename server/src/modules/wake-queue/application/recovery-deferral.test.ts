@@ -39,6 +39,26 @@ describe("wake recovery deferral", () => {
     expect(f.recordWait).not.toHaveBeenCalled();
   });
 
+  // An author's done moved the task to an agent review stage while the
+  // author's cancelled run still held its environment lease. The reviewer's
+  // wake was recorded as a terminal skip and nothing ever woke the reviewer.
+  it.each([
+    ["reviewer", "execution_review_requested"],
+    ["approver", "execution_approval_requested"],
+    ["executor", "execution_changes_requested"],
+  ])("keeps a blocked %s stage wake as a durable receipt", async (wakeRole, reason) => {
+    const f = fixture();
+    const executionStage = { wakeRole, stageId: "stage", stageType: "review", allowedActions: ["approve"] };
+    const contextSnapshot = { issueId: "issue", wakeReason: reason, source: "issue.execution_stage", executionStage };
+    const stageRequest = { ...request, reason, payload: { issueId: "issue", mutation: "update", executionStage } };
+    await expect(f.defer({ ...input, request: stageRequest, contextSnapshot, coalesce: true }))
+      .resolves.toEqual({ kind: "deferred", admitted: true });
+    expect(f.insertDeferred).toHaveBeenCalledExactlyOnceWith({ ...stageRequest, payload: {
+      ...stageRequest.payload, executionWait: condition, _paperclipWakeContext: contextSnapshot,
+    } });
+    expect(f.recordWait).not.toHaveBeenCalled();
+  });
+
   it("records a diagnostic for a blocked signal without saved work", async () => {
     const f = fixture();
     await expect(f.defer({ ...input, contextSnapshot: {}, coalesce: true })).resolves.toEqual({ kind: "deferred", admitted: true });
