@@ -20,6 +20,7 @@ import { githubResponseCommentService, writeGitHubResponseComment } from "./chat
 import { and, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
+  agentWakeupRequests,
   toolInvocations,
   agents,
   chatActions,
@@ -67,7 +68,9 @@ import {
   githubPreviousAssessment,
 } from "./chat-github-events.js";
 import { logActivity } from "./activity-log.js";
+import { resumeDeferredChatWake } from "./durable-chat-wakeup.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { logger } from "../middleware/logger.js";
 
 type Session = {
   companyId: string;
@@ -135,7 +138,11 @@ const formalSchema = commentSchema
   })
   .strict();
 
-export function githubChatReviewService(db: Db, fetchImpl = fetch) {
+export function githubChatReviewService(
+  db: Db,
+  fetchImpl = fetch,
+  stopSupersededRun?: (runId: string) => Promise<unknown>,
+) {
   async function scope(session: Session, publishing = false) {
     if (!session.agentId || !session.issueId || !session.runId)
       throw forbidden(
@@ -342,8 +349,37 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
   ) {
     const currentCommit = pull.head.sha;
     const closed = pull.state === "closed";
+    // A webhook in flight is useful context, but only a separate durable wake
+    // can take over the task after we stop its current run.
+    const replacementWake = db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .innerJoin(chatActions, and(
+        eq(chatActions.id, agentWakeupRequests.id),
+        eq(chatActions.companyId, agentWakeupRequests.companyId),
+        eq(chatActions.deliveryId, chatDeliveries.id),
+        eq(chatActions.endpointId, source.endpoint.id),
+        eq(chatActions.conversationId, source.conversation.id),
+        eq(chatActions.kind, "inbound_wakeup"),
+        eq(chatActions.status, "processed"),
+        sql`${chatActions.payload}->>'sessionGeneration' = ${String(source.conversation.sessionGeneration)}`,
+        sql`${chatActions.payload}->>'commentId' = ${agentWakeupRequests.payload}->>'wakeCommentId'`,
+      ))
+      .innerJoin(issues, and(
+        eq(issues.id, source.issue.id),
+        eq(issues.companyId, agentWakeupRequests.companyId),
+        eq(issues.assigneeAgentId, agentWakeupRequests.agentId),
+        eq(issues.executionRunId, source.run.id),
+      ))
+      .where(and(
+        eq(agentWakeupRequests.companyId, source.run.companyId),
+        eq(agentWakeupRequests.agentId, source.run.agentId),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${source.issue.id}`,
+        inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
+        sql`${agentWakeupRequests.runId} is distinct from ${source.run.id}::uuid`,
+        sql`not (coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) ? 'githubSteering')`,
+      )).limit(1);
+    const replacementWakeId = sql<string | null>`(${replacementWake})`;
     const [newer] = closed || requestedCommit === currentCommit ? [] : await db
-      .select({ id: chatDeliveries.id })
+      .select({ wakeId: replacementWakeId })
       .from(chatDeliveries)
       .where(
         and(
@@ -360,18 +396,31 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
           sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'headSha' = ${currentCommit}`,
         ),
       )
+      .orderBy(sql`${replacementWakeId} asc nulls last`)
       .limit(1);
+    if (newer?.wakeId && stopSupersededRun) {
+      await stopSupersededRun(source.run.id);
+      // The normal Stop path retains deferred chat input for reauthorization.
+      // Resume only this saved input through its inbound owner.
+      await resumeDeferredChatWake(db, { requestId: newer.wakeId, companyId: source.run.companyId,
+        agentId: source.run.agentId, issueId: source.issue.id }).catch(() => {
+        logger.warn({ requestId: newer.wakeId }, "Queued GitHub review will be reconsidered by deferred wake recovery");
+      });
+    }
     const target = requestedCommit === currentCommit
       ? `This automatic review was requested for ${requestedCommit.slice(0, 7)}, and `
       : `This automatic review was requested for an older pull request head (${requestedCommit.slice(0, 7)}). ` +
         `The pull request now points to ${currentCommit.slice(0, 7)}, and `;
     const next = closed
       ? "the pull request is already merged or closed, so no review is needed. Stop this review and finish the task as done"
-      : newer
+      : newer?.wakeId
         ? "a newer automatic review for that commit is already queued on this task. Stop this run and leave the task " +
           "open for the queued review"
-        : "no newer automatic review is queued for it, so this review is no longer needed. Stop this review and finish " +
-          "the task as done";
+        : newer
+          ? "a newer automatic review request for that commit was received. Stop this run and leave the task open while " +
+            "Paperclip processes that request"
+          : "no newer automatic review is queued for it, so this review is no longer needed. Stop this review and finish " +
+            "the task as done";
     return conflict(
       `${target}${next}: do not call review tools again, do not post the review as an ordinary comment, ` +
         "and do not block the task or ask anyone to request a review.",
@@ -380,7 +429,7 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
         retryable: false,
         requestedCommit,
         currentCommit,
-        newerReviewQueued: !!newer,
+        newerReviewQueued: Boolean(newer?.wakeId),
         pullRequestClosed: closed,
       },
     );

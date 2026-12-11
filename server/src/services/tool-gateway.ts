@@ -1477,6 +1477,7 @@ export function createToolGatewayService(
     runtimeSupervisor?: ToolRuntimeSupervisorOptions;
     toolActionSigningSecret?: string;
     onToolActionSettled?: (actionRequestId: string) => Promise<unknown>;
+    stopSupersededGitHubReviewRun?: (runId: string) => Promise<unknown>;
     /** Test seam for deterministic remote MCP protocol fixtures. */
     remoteHttpRequest?: (url: string, init: RequestInit) => Promise<Response>;
     /** Test seam for refreshing personal Gmail grants. */
@@ -3934,7 +3935,8 @@ export function createToolGatewayService(
     }
     if (tool.providerType === "paperclip_github_chat") {
       try {
-        const data = await githubChatReviewService(db).execute(session, tool.upstreamToolName ?? "", parameters, invocationId);
+        const data = await githubChatReviewService(db, fetch, options.stopSupersededGitHubReviewRun)
+          .execute(session, tool.upstreamToolName ?? "", parameters, invocationId);
         return { content: JSON.stringify(data), data };
       } catch (error) {
         // Complete request identities can reach the publication owner through
