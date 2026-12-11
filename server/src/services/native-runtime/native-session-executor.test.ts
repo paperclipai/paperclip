@@ -19009,6 +19009,145 @@ describe("runnerd provider runtime wiring", () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
+  it("recomputes runner instance binding after post-claim controller state retirement when forgetting sandbox-a", async () => {
+    const first = { ...scopedNativeExecution("warm-recompute-binding-after-forget"),
+      schema: "paperclip.native-execution-input.v5" as const,
+      provider: { kind: "codex" as const, model: null, approvalPolicy: "never" as const },
+      executionMode: "default" as const, planningContext: null, runtimeContext: nativeRuntimeContextFixture() };
+    first.session.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 60_000 };
+    const next = { ...first, binding: { ...first.binding, runId: `${first.binding.runId}-next` } };
+    const environmentId = "warm-recompute-binding-after-forget";
+    const identity = { runId: first.binding.runId, normalizedSessionId: first.session.normalizedSessionId!,
+      runnerInstanceId: "runner-old", environmentLeaseId: "lease-a", turnId: "turn-first", itemId: "item-first" };
+    const root = await initializeScopedRunnerRoot(first, identity.runnerInstanceId);
+    await rm(root, { recursive: true, force: true });
+    const close = vi.fn<() => Promise<void>>(async () => {
+      throw new Error("Daytona sandbox lease sandbox-a is no longer active.");
+    });
+    const nextClose = vi.fn<() => Promise<void>>(async () => undefined);
+    const validated = validatePrpStructuredRunResult({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
+      summary: "done", completionClaim: { contractRevision: first.completionContract.contract.revision, objectiveSatisfied: true,
+        criteria: [], remainingWork: [] }, evidence: [], verification: [], artifacts: [], attentionRequests: [] });
+    if (!validated.ok) throw new Error("Invalid completion fixture");
+    const result = { result: validated.result, terminal: { runTerminalState: "succeeded" },
+      turnId: "turn", normalizedSessionId: first.session.normalizedSessionId!,
+      providerSessionId: "provider", driverKind: "test", driverVersion: "1",
+      nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+    const feedback = vi.spyOn(completionFeedback, "nativeCompletionFeedback").mockResolvedValue("accepted");
+    let openRunVerified = false;
+    state.execute.mockReset().mockImplementationOnce(async options => {
+      await options.onSession?.({ close });
+      await mkdir(join(root, "control-plane"), { recursive: true });
+      await writeFile(join(root, "control-plane/control-plane-state.json"), JSON.stringify({
+        ...durableControlPlaneState(identity),
+        commands: [{ type: "turn.start", status: "completed" }],
+        committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
+      }));
+      return result;
+    }).mockImplementationOnce(async options => {
+      await options.controlPlane.openRun({
+        identity: {
+          companyId: next.binding.companyId,
+          issueId: next.binding.issueId,
+          runId: next.binding.runId,
+          agentId: next.binding.agentId,
+          sessionId: next.session.normalizedSessionId!,
+        },
+        sourceInstanceId: "runner-new",
+      });
+      openRunVerified = true;
+      await options.onSession?.({ close: nextClose });
+      return result;
+    });
+    const { currentNativeControllerIdentity } = await import("./native-restart-recovery.js");
+    const controller = await currentNativeControllerIdentity();
+    const committedPrior = {
+      run: {
+        id: first.binding.runId, companyId: first.binding.companyId, agentId: first.binding.agentId,
+        nativeIssueId: first.binding.issueId, runtimeMode: "native", status: "succeeded",
+        resultJson: null, runnerProfileJson: { nativeExecutionInput: first },
+        processPid: null, processGroupId: null, processStartedAt: null,
+      },
+      owner: {
+        runId: first.binding.runId, companyId: first.binding.companyId, issueId: first.binding.issueId,
+        phase: "committed", resultId: "result-1", failureCode: null,
+        leaseOwner: null, recoveryState: null,
+        controllerPid: controller.pid, controllerProcessStartedAt: controller.processStartedAt,
+        controllerBootId: controller.bootId,
+      },
+    };
+    const priorActiveLease = {
+      id: "lease-a", companyId: first.binding.companyId, heartbeatRunId: first.binding.runId,
+      status: "retained", releasedAt: null, cleanupStatus: null,
+      provider: "daytona", providerLeaseId: "sandbox-a", metadata: { driver: "daytona" },
+    };
+    const dbUpdates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const nextDb = leaseDb(next, {}, {}, dbUpdates);
+    const updatedRunnerInstanceIds = () => dbUpdates
+      .filter(u => u.table === heartbeatRuns && typeof u.values.runnerInstanceId === "string")
+      .map(u => u.values.runnerInstanceId as string);
+    const ordinarySelect = nextDb.select.bind(nextDb);
+    nextDb.select = ((fields?: Record<string, unknown>) => {
+      if (fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson) {
+        return priorNativeRunDb(first, "succeeded").select(fields as never);
+      }
+      if (fields && "run" in fields && "owner" in fields) {
+        return { from: () => ({ innerJoin: () => ({ where: () => ({ limit: async () => [committedPrior] }) }) }) };
+      }
+      if (fields && "providerLeaseId" in fields && "status" in fields) {
+        return { from: () => ({ where: async () => [priorActiveLease] }) };
+      }
+      const selected = ordinarySelect(fields as never);
+      if (!fields) {
+        const originalFrom = selected.from.bind(selected);
+        return {
+          ...selected,
+          from: (table: unknown) => {
+            const query = originalFrom(table as never);
+            if (table !== heartbeatRuns) return query;
+            const currentRunnerId = updatedRunnerInstanceIds().at(-1) ?? "runner-new";
+            const wrapRows = (rowsPromise: Promise<Array<Record<string, unknown>>>) =>
+              rowsPromise.then(rows => rows.map(row => ({ ...row, runnerInstanceId: currentRunnerId })));
+            const wrappedQuery = {
+              ...query,
+              where: () => wrappedQuery,
+              orderBy: () => wrappedQuery,
+              for: () => wrappedQuery,
+              limit: () => wrappedQuery,
+              then: (onFulfilled: (rows: unknown) => unknown, onRejected?: (err: unknown) => unknown) =>
+                wrapRows(query as unknown as Promise<Array<Record<string, unknown>>>).then(onFulfilled, onRejected),
+            };
+            return wrappedQuery;
+          },
+        };
+      }
+      return selected;
+    }) as Db["select"];
+    try {
+      await executePaperclipNativeSession({ db: leaseDb(first), execution: first,
+        runnerInstanceId: identity.runnerInstanceId, useRunnerd: true,
+        runnerExecutionTarget: { kind: "remote", transport: "sandbox", environmentId, leaseId: "lease-a",
+          remoteCwd: "/home/daytona/workspace", runner: { execute: vi.fn() },
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "sandbox-a" } } as never });
+      await expect(executePaperclipNativeSession({ db: nextDb, execution: next,
+        runnerInstanceId: "runner-new", useRunnerd: true,
+        runnerExecutionTarget: { kind: "remote", transport: "sandbox", environmentId, leaseId: "lease-b",
+          remoteCwd: "/home/daytona/workspace",
+          runner: { execute: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false })) },
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "sandbox-b" } } as never }))
+        .resolves.toMatchObject({ exitCode: 0 });
+      expect(existsSync(join(root, "continuity-breaks"))).toBe(true);
+      expect(updatedRunnerInstanceIds()).toEqual(["runner-old", "runner-new"]);
+      expect(openRunVerified).toBe(true);
+    } finally {
+      feedback.mockRestore();
+      close.mockResolvedValue(undefined);
+      await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "test cleanup" }).catch(() => undefined);
+    }
+    expect(close).toHaveBeenCalledOnce();
+    expect(nextClose).toHaveBeenCalledOnce();
+  });
+
   it.each([
     ["open", "before-close"],
     ["open", "during-close"],
