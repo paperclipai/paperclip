@@ -159,6 +159,42 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.budgets.getInvocationBlock).not.toHaveBeenCalled();
   });
 
+  it("ignores taskless board probes before Runner delivery admission and preserves ordinary wakes", async () => {
+    const [user] = await db.insert(authUsers).values({ id: "board-probe-user", name: "Board probe user",
+      email: "board-probe@paperclip.test", createdAt: new Date(), updatedAt: new Date() })
+      .onConflictDoUpdate({ target: authUsers.id, set: { name: "Board probe user" } }).returning();
+    const [company] = await db.insert(companies).values({ name: "Board probe scope", issuePrefix: "BP" }).returning();
+    const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Ready for a task", status: "idle",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } }).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(agent);
+    const queue = createHeartbeatQueue(db, deps);
+    expect(await queue.enqueueWakeup(agent.id, {
+      source: "on_demand", triggerDetail: "system", reason: "Verify agent readiness",
+      requestedByActorType: "user", requestedByActorId: user.id,
+      contextSnapshot: { triggeredBy: "board", wakeSource: "on_demand" },
+    })).toBeNull();
+    expect(await db.select().from(heartbeatRuns)).toHaveLength(0);
+    expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
+    expect(deps.executeRun).not.toHaveBeenCalled();
+
+    expect(await queue.enqueueWakeup(agent.id, {
+      source: "on_demand", triggerDetail: "system", reason: "Verify agent readiness",
+      requestedByActorType: "system", contextSnapshot: { triggeredBy: "system", wakeSource: "on_demand" },
+    })).toBeNull();
+    expect(await db.select().from(agentWakeupRequests)).toMatchObject([{ status: "skipped" }]);
+    expect(await db.select().from(heartbeatRuns)).toHaveLength(0);
+
+    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Ordinary task",
+      status: "todo", assigneeAgentId: agent.id, responsibleUserId: user.id, workMode: "standard" }).returning();
+    deps.getSchedulingSuppression.mockResolvedValue({ suppressed: true, reason: "task_drain" });
+    expect(await queue.enqueueWakeup(agent.id, {
+      source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      requestedByActorType: "system", payload: { issueId: issue.id }, contextSnapshot: { issueId: issue.id },
+    })).toMatchObject({ status: "queued", issueId: issue.id });
+    expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+
   it.each(["ordinary recovery", "mismatched compaction"] as const)(
     "does not admit %s after the conversation settles between precheck and admission", async cause => {
     const [user] = await db.insert(authUsers).values({

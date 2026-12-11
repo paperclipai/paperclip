@@ -264,6 +264,10 @@ dispatch with cancellation and execution, and re-exports the existing
 public helpers and configuration-incomplete error class. Keep preparation policy
 changes in this module and its tests.
 
+Board-initiated taskless `on_demand` probes for `paperclip_runner` agents return
+before wake-request or run admission. Other unscoped Runner wakes retain the
+`heartbeat.task_required` skip, and task-bound wakes use ordinary admission.
+
 Queued-comment display reads select only wake identity, queue state, typed comment
 and interaction bindings, the displayed wait reason, and fresh-session flags.
 They read only the queued run's runtime mode. Mutation locks retain complete

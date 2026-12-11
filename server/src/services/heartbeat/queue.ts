@@ -3295,6 +3295,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       readNonEmptyString(enrichedContextSnapshot.taskId) ||
       effectiveTaskKey,
     );
+    if (source === "on_demand" && !hasTaskScope && !wakeCommentId
+      && enrichedContextSnapshot.triggeredBy === "board" && agent.adapterType === "paperclip_runner") {
+      return null;
+    }
     const genericTimerWake = source === "timer" && !hasTaskScope && !wakeCommentId;
     // Old or direct timer producers cannot create a doomed taskless Runner
     // run. Explicit session restoration above can supply a real task scope.

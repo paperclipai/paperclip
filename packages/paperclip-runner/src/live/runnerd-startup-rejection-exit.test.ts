@@ -1,8 +1,10 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
 import { createCapabilityRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "./runnerd-codex-transport.js";
+import { releaseMaterializedNativeRuntimeSkills } from "../drivers/runtime-context-materializer.js";
+import { assignedRuntimeContext } from "../../test/support/runnerd-transport.js";
 
 const REJECTION = "error creating thread: fs sandbox helper failed: bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted";
 
@@ -50,6 +52,63 @@ it.each([
   } finally {
     await bundle.transport.close().catch(() => undefined);
     if (pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* already stopped */ } }
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it("rematerializes assigned skills for a bootstrap retry after session.open rejection", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runner-startup-retry-skills-"));
+  const skillSource = join(root, "skill-source");
+  const instructionSource = join(root, "instruction-source");
+  const skillsHome = join(root, "codex-home", "skills");
+  const assignedSkill = join(skillsHome, "assigned", "SKILL.md");
+  await Promise.all([mkdir(skillSource), mkdir(instructionSource)]);
+  await Promise.all([
+    writeFile(join(skillSource, "SKILL.md"), "# Assigned\n"),
+    writeFile(join(instructionSource, "AGENTS.md"), "Instructions\n"),
+  ]);
+  const runtimeContext = assignedRuntimeContext(skillSource, instructionSource);
+  const prpIdentity = { runnerInstanceId: "runner-1", environmentLeaseId: "lease-1", runId: "run-1",
+    normalizedSessionId: "session-1", turnId: "turn-1", itemId: "item-1" };
+  const provider = resolve(import.meta.dirname, "../../runner/target/debug/fake-codex-app-server");
+  const attempt = async () => {
+    const bundle = createCapabilityRunnerdCodexTransport({
+      runnerBinary: defaultCapabilityRunnerdBinary(),
+      prpIdentity,
+      authorityRunId: prpIdentity.runId,
+      codexCommand: provider,
+      codexArgs: ["--state-file", join(root, "provider.json"), "--reject-thread-start", REJECTION],
+      stateDirectory: root,
+      runtimeContext,
+      controlPlaneRegistration: async authority => {
+        await authority.start();
+        return { release: () => undefined };
+      },
+    });
+    const failure = await bundle.transport.request("thread/start", { cwd: root })
+      .then(() => null, (error: unknown) => error);
+    const runnerPid = bundle.evidence().runnerPid;
+    await bundle.transport.close().catch(() => undefined);
+    return { failure, runnerPid };
+  };
+  try {
+    const first = await attempt();
+    expect(String(first.failure)).toContain("session.open");
+    expect(first.runnerPid).not.toBeNull();
+    await expect(readFile(assignedSkill, "utf8")).resolves.toBe("# Assigned\n");
+    const control = JSON.parse(await readFile(join(root, "control-plane", "control-plane-state.json"), "utf8"));
+    const state = control.state ?? control;
+    expect(state.bootstrapHistory.credentialsIssued).toBeGreaterThan(0);
+    expect(state.commands.find((command: { type: string }) => command.type === "session.open"))
+      .toMatchObject({ status: "failed" });
+    const second = await attempt();
+    expect(String(second.failure)).toContain("session.open");
+    expect(String(second.failure)).not.toContain("skills home must be a fresh destination");
+    expect(second.runnerPid).not.toBe(first.runnerPid);
+    expect(second.runnerPid).not.toBeNull();
+    await expect(readFile(assignedSkill, "utf8")).resolves.toBe("# Assigned\n");
+  } finally {
+    await releaseMaterializedNativeRuntimeSkills(skillsHome).catch(() => undefined);
     await rm(root, { recursive: true, force: true });
   }
 }, 30_000);

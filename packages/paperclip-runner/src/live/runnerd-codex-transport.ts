@@ -769,6 +769,27 @@ function latestProviderIdentityEventIndex(
   return -1;
 }
 
+function rejectedSessionOpenPermitsSkillsRelease(state: {
+  commands: readonly { type: string; status: string; result?: unknown }[];
+  committedEvents: readonly { eventType: string }[];
+  compactedThroughControllerSeq?: number;
+  warmTransition?: unknown;
+  completedWarmTransition?: unknown;
+  stagedRunAttachment?: unknown;
+  bootstrapHistory?: { adopted: boolean };
+}): boolean {
+  const providerSessionOpened = state.committedEvents.some(event =>
+    ["harness.ready", "session.started", "session.resumed", "session.updated",
+      "session.capabilities.updated", "session.goal.snapshot"].includes(event.eventType));
+  if (providerSessionOpened || state.compactedThroughControllerSeq !== undefined
+    || state.warmTransition || state.completedWarmTransition || state.stagedRunAttachment
+    || state.bootstrapHistory?.adopted) return false;
+  const open = state.commands.findLast(command => command.type === "session.open");
+  if (open?.status !== "failed" || record(record(open.result).result).code === "execution_indeterminate") return false;
+  return state.commands.every(command => command.type === "run.prepare" || command.type === "session.open"
+    || isRunnerRecoveryMaintenanceCommand(command.type));
+}
+
 function providerDrainStateFromSnapshot(state: Record<string, unknown>): {
   pendingEventCount: number;
   activeProviderTurnId: string | null;
@@ -6470,7 +6491,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       mkdirSync(codexHome, { recursive: true, mode: 0o700 });
     }
     if (provider === "codex" && this.options.homeMode !== "preconfigured") {
-      if (this.#core?.unclaimedBootstrapCheckpoint()) {
+      if (this.#core && (this.#core.unclaimedBootstrapCheckpoint()
+        || rejectedSessionOpenPermitsSkillsRelease(this.#core.store.state))) {
         await releaseMaterializedNativeRuntimeSkills(resolve(localCodexHome, "skills"));
       }
       await prepareIsolatedCodexHome({
@@ -10088,6 +10110,7 @@ export const runnerdRecoveryInternals = Object.freeze({
   runnerHoldsRunTerminal,
   recoveredRunAttachment,
   cutOffRunAttachmentPayload,
+  rejectedSessionOpenPermitsSkillsRelease,
   releaseRunnerProcessOwnership,
   runnerCloseDeadlines,
   runnerCloseGraceMs,

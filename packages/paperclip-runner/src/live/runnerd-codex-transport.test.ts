@@ -93,6 +93,36 @@ describe("committedEventWindowComplete", () => {
   });
 });
 
+describe("rejectedSessionOpenPermitsSkillsRelease", () => {
+  const rejected: Parameters<typeof runnerdRecoveryInternals.rejectedSessionOpenPermitsSkillsRelease>[0] = {
+    commands: [
+      { type: "run.prepare", status: "completed" },
+      { type: "session.open", status: "failed", result: { result: { code: "provider_session_open_rejected" } } },
+      { type: "runner.drain", status: "completed" },
+    ],
+    committedEvents: [{ eventType: "harness.diagnostic" }],
+    bootstrapHistory: { adopted: false },
+  };
+
+  it("accepts only a terminal rejected open with no provider evidence or later work", () => {
+    expect(runnerdRecoveryInternals.rejectedSessionOpenPermitsSkillsRelease(rejected)).toBe(true);
+  });
+
+  it.each([
+    ["an opened session", { ...rejected, committedEvents: [{ eventType: "session.started" }] }],
+    ["an indeterminate open", { ...rejected, commands: rejected.commands.map((command, index) => index === 1
+      ? { ...command, result: { result: { code: "execution_indeterminate" } } } : command) }],
+    ["a pending open", { ...rejected, commands: rejected.commands.map((command, index) => index === 1
+      ? { ...command, status: "pending", result: undefined } : command) }],
+    ["compacted history", { ...rejected, compactedThroughControllerSeq: 2 }],
+    ["provider work", { ...rejected, commands: [...rejected.commands, { type: "turn.start", status: "failed" }] }],
+    ["an adopted runner", { ...rejected, bootstrapHistory: { adopted: true } }],
+    ["no rejected open", { ...rejected, commands: [rejected.commands[0]!] }],
+  ])("preserves skills for %s", (_label, state) => {
+    expect(runnerdRecoveryInternals.rejectedSessionOpenPermitsSkillsRelease(state)).toBe(false);
+  });
+});
+
 describe("controllerAcceptedTurnStartId", () => {
   // Shapes copied from the RC-59 durable controller journal.
   const attach = { commandId: "command_prp_00000001", controllerSeq: 1, type: "run.attach", status: "completed", result: {} };

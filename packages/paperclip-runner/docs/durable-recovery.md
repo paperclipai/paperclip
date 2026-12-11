@@ -457,6 +457,13 @@ embedding owner recheck the exact revision under its execution fence. The proof
 describes provider usage only. It does not authorize replay or prove that a
 sandbox, callback bridge or other process has terminated.
 
+A terminal failed `session.open` also permits an in-place bootstrap retry to
+release its run-scoped materialized Codex skills when no provider-session event,
+compaction, adoption, warm transition or provider-work command exists. Startup
+diagnostics do not block this cleanup. Pending or indeterminate opens and opened
+sessions keep their skills trees. The retry can then rematerialize the same
+assigned snapshot instead of failing the fresh-destination guard.
+
 The optional controller persistence callback stores recovery control state, not
 an output transcript. Text deltas do not trigger callbacks; usage updates are
 coalesced into the next control checkpoint. Authentication, command intents and
