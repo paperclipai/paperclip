@@ -40,6 +40,13 @@ describe("Photon image input validation", () => {
       expect(detectPhotonRasterFormat(await raster(format))).toBe(format);
     }
     expect(detectPhotonRasterFormat(svg)).toBeNull();
+    // Signatures compare raw bytes: setting the high bit of each byte must not
+    // read as the ASCII signature.
+    const highBit = (text: string, tail: Buffer = Buffer.alloc(8)) =>
+      Buffer.concat([Buffer.from([...Buffer.from(text, "latin1")].map(byte => byte | 0x80)), tail]);
+    expect(detectPhotonRasterFormat(highBit("GIF89a"))).toBeNull();
+    expect(detectPhotonRasterFormat(highBit("GIF87a"))).toBeNull();
+    expect(detectPhotonRasterFormat(Buffer.concat([highBit("RIFF", Buffer.alloc(4)), highBit("WEBP")]))).toBeNull();
     expect(detectPhotonRasterFormat(Buffer.alloc(0))).toBeNull();
   });
 
@@ -54,9 +61,18 @@ describe("Photon image input validation", () => {
     await expect(validatePhotonImage(svg, "image/svg+xml")).rejects.toThrow(
       "allowed raster format",
     );
+    expect(sharpCalls.count).toBe(0);
     const png = await raster("png");
     await expect(validatePhotonImage(png, "image/bmp")).rejects.toThrow(
       "allowed raster format",
+    );
+    expect(sharpCalls.count).toBe(0);
+  });
+
+  it("refuses high-bit look-alike signatures before decoding", async () => {
+    const lookAlike = Buffer.concat([Buffer.from([0xc7, 0xc9, 0xc6, 0xb8, 0xb9, 0xe1]), svg]);
+    await expect(validatePhotonImage(lookAlike, "image/gif")).rejects.toThrow(
+      "declared",
     );
     expect(sharpCalls.count).toBe(0);
   });

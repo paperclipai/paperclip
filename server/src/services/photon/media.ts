@@ -81,14 +81,21 @@ const PHOTON_RASTER_FORMATS: Record<string, PhotonRasterFormat> = {
   "image/gif": "gif",
 };
 
-const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+/** File signatures of the allowed raster formats, compared byte for byte. */
+const RASTER_SIGNATURES: ReadonlyArray<{ format: PhotonRasterFormat; parts: ReadonlyArray<{ offset: number; bytes: Buffer }> }> = [
+  { format: "jpeg", parts: [{ offset: 0, bytes: Buffer.from([0xff, 0xd8, 0xff]) }] },
+  { format: "png", parts: [{ offset: 0, bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) }] },
+  { format: "webp", parts: [{ offset: 0, bytes: Buffer.from("RIFF", "latin1") }, { offset: 8, bytes: Buffer.from("WEBP", "latin1") }] },
+  { format: "gif", parts: [{ offset: 0, bytes: Buffer.from("GIF87a", "latin1") }] },
+  { format: "gif", parts: [{ offset: 0, bytes: Buffer.from("GIF89a", "latin1") }] },
+];
 
 /** Identify an allowed raster format from its file signature, without decoding. */
 export function detectPhotonRasterFormat(body: Buffer): PhotonRasterFormat | null {
-  if (body.length >= 3 && body[0] === 0xff && body[1] === 0xd8 && body[2] === 0xff) return "jpeg";
-  if (body.length >= 8 && body.subarray(0, 8).equals(PNG_SIGNATURE)) return "png";
-  if (body.length >= 12 && body.toString("ascii", 0, 4) === "RIFF" && body.toString("ascii", 8, 12) === "WEBP") return "webp";
-  if (body.length >= 6 && ["GIF87a", "GIF89a"].includes(body.toString("ascii", 0, 6))) return "gif";
+  for (const { format, parts } of RASTER_SIGNATURES) {
+    if (parts.every(({ offset, bytes }) => body.length >= offset + bytes.length
+      && body.subarray(offset, offset + bytes.length).equals(bytes))) return format;
+  }
   return null;
 }
 
