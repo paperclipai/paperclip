@@ -687,6 +687,106 @@ describe("qualified ACPX runtime sidecar", () => {
     expect(wire.shutdownReasons).toHaveLength(1);
   });
 
+  it("coalesces backed-up deltas so a reader at 7 frames/s never reaches the output limit", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const wire = loadActualSidecarWriter("queued");
+      const produced = piDeltaTurn(1_200);
+      let next = 0;
+      for (let ms = 0; next < produced.length && wire.shutdownReasons.length === 0; ms += 10) {
+        if (ms % 30 === 0) {
+          let frame;
+          do { frame = produced[next++]!; wire.emit(frame.eventType, frame.payload); } while (!frame.timed && next < produced.length);
+        }
+        if (ms % 140 === 0) wire.readOne();
+        vi.advanceTimersByTime(10);
+      }
+      for (let guard = 0; (wire.unread() > 0 || vi.getTimerCount() > 0) && guard < 1_000_000; guard++) {
+        wire.readOne();
+        vi.advanceTimersByTime(10);
+      }
+      expect(wire.shutdownReasons).toEqual([]);
+      const frames = wire.writes.map(line => JSON.parse(line));
+      expect(frames.map(frame => frame.sequence)).toEqual(frames.map((_frame, index) => index + 1));
+      expect(foldDeltas(frames)).toEqual(foldDeltas(produced.map(frame => ({ ...frame, runId: "test-run", turnId: "test-turn" }))));
+      const deltaFrames = frames.filter(frame => isPlainDelta(frame.payload));
+      expect(deltaFrames.length).toBeLessThan(produced.filter(frame => isPlainDelta(frame.payload)).length / 3);
+      expect(Math.max(...deltaFrames.map(frame => Buffer.byteLength(frame.payload.text)))).toBeLessThanOrEqual(1_536);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("writes each delta as its own frame while stdout keeps up and never merges across a non-delta frame", () => {
+    const wire = loadActualSidecarWriter();
+    const messageId = `pi-message-${"a".repeat(64)}`;
+    const delta = (text: string) => ({ type: "thinking", text, stream: "thought", tag: null, messageId });
+    wire.emit("runtime.event", delta("one"));
+    wire.emit("runtime.event", delta(" two"));
+    wire.bufferedBytes(64 * 1024);
+    wire.emit("runtime.event", delta(" three"));
+    wire.emit("runtime.event", delta(" four"));
+    wire.emit("runtime.event", { type: "tool_call", toolCallId: "tool-1", status: "pending" });
+    wire.emit("runtime.event", delta(" five"));
+    wire.emit("runtime.event", { ...delta("\uD83D"), type: "text_delta", stream: "output" });
+    wire.emit("runtime.event", { ...delta("\uDE00"), type: "text_delta", stream: "output" });
+    wire.bufferedBytes(0);
+    wire.emit("runtime.turn_terminal", { status: "completed" });
+    const frames = wire.writes.map(line => JSON.parse(line));
+    expect(frames.map(frame => frame.payload.text ?? frame.payload.type ?? frame.eventType)).toEqual(
+      ["one", " two", " three four", "tool_call", " five", "\uFFFD", "\uFFFD", "runtime.turn_terminal"]);
+    expect(frames.map(frame => frame.sequence)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+  });
+
+  it("keeps a merged multi-byte delta inside the runner's 4,096-byte redaction cut", () => {
+    const wire = loadActualSidecarWriter();
+    const messageId = `pi-message-${"c".repeat(64)}`;
+    const pieces = ["\u6587\u5b57", "\u{1F600}", "\u00fc", "\u6f22"];
+    const sent: string[] = [];
+    wire.bufferedBytes(64 * 1024);
+    for (let index = 0; index < 3_000; index++) {
+      const text = pieces[index % pieces.length]!;
+      sent.push(text);
+      wire.emit("runtime.event", { type: "thinking", text, stream: "thought", tag: null, messageId });
+    }
+    wire.bufferedBytes(0);
+    wire.emit("runtime.turn_terminal", { status: "completed" });
+    const texts = wire.writes.map(line => JSON.parse(line)).filter(frame => frame.payload.type === "thinking").map(frame => frame.payload.text as string);
+    expect(texts.length).toBeLessThan(sent.length);
+    expect(texts.join("")).toBe(sent.join(""));
+    expect(Math.max(...texts.map(text => Buffer.byteLength(text)))).toBeLessThanOrEqual(4_096);
+  });
+
+  it("keeps a merged delta inside the runner's 4,000-character bound after redaction lengthens it", () => {
+    const wire = loadActualSidecarWriter();
+    const messageId = `pi-message-${"e".repeat(64)}`;
+    const sent: string[] = [];
+    wire.bufferedBytes(64 * 1024);
+    for (let index = 0; index < 300; index++) {
+      sent.push("jwt=x ");
+      wire.emit("runtime.event", { type: "thinking", text: "jwt=x ", stream: "thought", tag: null, messageId });
+    }
+    wire.bufferedBytes(0);
+    wire.emit("runtime.turn_terminal", { status: "completed" });
+    const texts = wire.writes.map(line => JSON.parse(line)).filter(frame => frame.payload.type === "thinking").map(frame => frame.payload.text as string);
+    // The runner masks each one-byte value, so "jwt=x " becomes "jwt=[REDACTED] ".
+    const redacted = texts.map(text => text.replaceAll("jwt=x", "jwt=[REDACTED]"));
+    expect(texts.length).toBeLessThan(sent.length);
+    expect(texts.join("")).toBe(sent.join(""));
+    expect(Math.max(...redacted.map(text => text.length))).toBeLessThanOrEqual(4_000);
+  });
+
+  it("writes nothing more once releasing a held delta passes the output limit", () => {
+    const wire = loadActualSidecarWriter();
+    const limit = 4 * ACPX_SIDECAR_MAX_FRAME_BYTES;
+    wire.bufferedBytes(limit - 20_000);
+    wire.emit("runtime.event", { type: "thinking", text: "t".repeat(20_000), stream: "thought", tag: null, messageId: `pi-message-${"d".repeat(64)}` });
+    expect(wire.writes).toEqual([]);
+    wire.response(9, true, { ok: true });
+    expect(wire.shutdownReasons).toEqual(["ACPX sidecar output buffer limit exceeded"]);
+    expect(wire.writes).toEqual([]);
+  });
+
   it("stops its owned provider under real stdout backpressure and exits with failure after draining", async () => {
     const root = mkdtempSync(join(tmpdir(), "acpx-sidecar-output-pressure-"));
     const loader = join(root, "provider-loader.mjs");
@@ -2356,25 +2456,77 @@ function loadWaitForTool(input: {
   );
 }
 
+type ProducedFrame = { eventType: string; payload: Record<string, unknown>; timed: boolean };
+
+function piDeltaTurn(seconds: number): ProducedFrame[] {
+  const pieces = ["Let", " me", " check", " the", " \"queue\"", "\n", " caf\u00e9", " \u6587\u5b57", " \u{1F600}", " ok", "\\", " done."];
+  const frames: ProducedFrame[] = [];
+  const total = seconds * 33;
+  for (let produced = 0, message = 0; produced < total; message++) {
+    const messageId = `pi-message-${String(message).padStart(64, "0")}`;
+    const boundary = (phase: string) => ({ type: "text_delta", text: "", stream: "output", tag: null, piMessageBoundary: { phase }, messageId });
+    frames.push({ eventType: "runtime.event", payload: boundary("start"), timed: false });
+    for (let index = 0; index < 600 && produced < total; index++, produced++) {
+      const thinking = index < 480;
+      frames.push({ eventType: "runtime.event", timed: true, payload: { type: thinking ? "thinking" : "text_delta",
+        text: pieces[produced % pieces.length], stream: thinking ? "thought" : "output", tag: null, messageId } });
+    }
+    frames.push({ eventType: "runtime.event", payload: boundary("end"), timed: false });
+    frames.push({ eventType: "runtime.event", payload: { type: "tool_call", toolCallId: `tool-${message}`, status: "pending" }, timed: false });
+  }
+  frames.push({ eventType: "runtime.turn_terminal", payload: { status: "completed" }, timed: false });
+  return frames;
+}
+
+function isPlainDelta(payload: Record<string, unknown>): boolean {
+  return (payload.type === "thinking" || payload.type === "text_delta") && !("piMessageBoundary" in payload);
+}
+
+function foldDeltas(frames: Array<{ eventType: string; runId?: string; turnId?: string; payload: Record<string, unknown> }>): unknown[] {
+  const folded: Array<{ key: string; text?: string }> = [];
+  for (const frame of frames) {
+    const key = JSON.stringify([frame.eventType, frame.runId, frame.turnId, frame.payload.type, frame.payload.stream, frame.payload.tag, frame.payload.messageId]);
+    const last = folded.at(-1);
+    if (isPlainDelta(frame.payload) && last?.text !== undefined && last.key === key) last.text += String(frame.payload.text);
+    else if (isPlainDelta(frame.payload)) folded.push({ key, text: String(frame.payload.text) });
+    else folded.push({ key: JSON.stringify([frame.eventType, frame.payload]) });
+  }
+  return folded;
+}
+
 /** Actual producer and encoder, with only the destination stream replaced. */
-function loadActualSidecarWriter(mode: "normal" | "backpressure" | "throws" = "normal"): {
+function loadActualSidecarWriter(mode: "normal" | "backpressure" | "throws" | "queued" = "normal"): {
   emit: (eventType: string, payload: unknown) => boolean; sequence: () => number; writes: string[]; errors: string[];
-  bufferedBytes: (bytes: number) => void; shutdownReasons: string[];
+  response: (id: number, ok: boolean, result?: Record<string, unknown>) => void;
+  bufferedBytes: (bytes: number) => void; shutdownReasons: string[]; readOne: () => boolean; unread: () => number;
 } {
   const source = readFileSync(new URL("./acpx-runtime-sidecar.ts", import.meta.url), "utf8");
   const emitStart = source.indexOf("function emit("), emitEnd = source.indexOf("\nfunction diagnostic", emitStart);
-  const writeStart = source.indexOf("function writeFrame("), writeEnd = source.indexOf("\nfunction requireHost", writeStart);
+  const writeStart = source.indexOf("function response("), writeEnd = source.indexOf("\nfunction requireHost", writeStart);
   if (emitStart < 0 || emitEnd < 0 || writeStart < 0 || writeEnd < 0) throw new Error("Actual sidecar writer source not found");
   const writes: string[] = [], errors: string[] = [], shutdownReasons: string[] = [];
-  const process = { stdout: { writableLength: 0, write: (line: string) => { if (mode === "throws") throw new Error("fixture write failed"); writes.push(line); return mode !== "backpressure"; } },
+  const queued: string[] = [];
+  const process = { stdout: { writableLength: 0, write: (line: string) => {
+    if (mode === "throws") throw new Error("fixture write failed");
+    if (mode === "queued") { queued.push(line); process.stdout.writableLength += Buffer.byteLength(line); return false; }
+    writes.push(line); return mode !== "backpressure";
+  } },
     stderr: { write: (line: string) => { errors.push(line); return true; } } };
+  const readOne = () => {
+    const line = queued.shift();
+    if (line === undefined) return false;
+    process.stdout.writableLength -= Buffer.byteLength(line);
+    writes.push(line);
+    return true;
+  };
   const writer = new Function("process", "stringifyAcpxSidecarFrame", "ACPX_SIDECAR_PROTOCOL_VERSION", "ACPX_SIDECAR_MAX_FRAME_BYTES", "requestShutdown", `
     let sequence=0, outputFailed=false; const runId="test-run", turnId="test-turn", MAX_BUFFERED_OUTPUT_BYTES=4*ACPX_SIDECAR_MAX_FRAME_BYTES;
     ${stripTypeScriptTypes(source.slice(emitStart, emitEnd))}
     ${stripTypeScriptTypes(source.slice(writeStart, writeEnd))}
-    return { emit, sequence: () => sequence };
+    return { emit, response, sequence: () => sequence };
   `)(process, stringifyAcpxSidecarFrame, ACPX_SIDECAR_PROTOCOL_VERSION, ACPX_SIDECAR_MAX_FRAME_BYTES, (reason: string) => shutdownReasons.push(reason));
-  return { ...writer, writes, errors, bufferedBytes: bytes => { process.stdout.writableLength = bytes; }, shutdownReasons };
+  return { ...writer, writes, errors, bufferedBytes: bytes => { process.stdout.writableLength = bytes; }, shutdownReasons,
+    readOne, unread: () => queued.length };
 }
 
 /** Actual parsed command dispatcher; only the owned pending map/turn are supplied. */
