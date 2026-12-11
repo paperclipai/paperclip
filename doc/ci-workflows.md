@@ -2,6 +2,122 @@
 
 How pull-request CI is routed and trusted, who owns the lockfiles, and how the typecheck and retry lanes work.
 
+## Application runtime and final merge verification
+
+`.nvmrc` pins the exact application Node patch. PR tests, release verification,
+image workflows, and the application Docker base use that version. The Docker
+base also pins the official multi-platform image digest. `pnpm check:node-version`
+rejects a floating CI version, a Docker mismatch, and changes to the separate
+Runner artifact toolchain. Metadata-only workflows can still use Node 24.
+The policy runs before dependency installation. Keep runtime setup in explicit
+block jobs and steps; aliases and flow-style setup steps fail the bootstrap check.
+The compiled Runner producer and its packaged interpreter retain their own
+reviewed pins; they are not the application runtime.
+
+Update the application runtime through a PR that changes `.nvmrc` and the Docker
+base tag and digest together. `ci-release-qualification.yml` tests changes to
+this contract before they enter master. It calls the candidate copy of
+`merge-queue-checks.yml`, rather than the trusted PR workflow on master, so a
+workflow change must pass its own new configuration. These jobs have read-only
+tokens. Candidate PR and merge-group code uses GitHub-hosted runners. The
+existing trusted AWS admission policy does not change.
+
+The final queue checks keep the required names `ci / verify` and `ci / e2e`.
+They run the full `release-verify.yml` source suite and all sixteen hosted E2E
+shards on the exact merge-group commit. They do not select a subset of tests.
+Release verification forces Vitest retry zero, and merge-group execution ignores
+retry overrides. A failed, cancelled, missing, or unexpectedly skipped suite
+cannot produce a successful required check. PR feedback can retain its one
+retry; the final merge candidate must pass without it. Runner chaos evals retain
+their existing, separate non-gating status in source qualification.
+
+After both candidate suites pass, the queue checks the source qualification of
+current master. The admission script comes from the protected event base.
+It requires the current attempt of the canonical master-push source proof,
+checks that the queue ref still names this candidate, and fails closed on a failed proof or an
+unreadable API response. Pending or deferred proof gets up to 15 minutes. If it
+is still pending, requeue after source qualification passes. Image publication
+is not part of this admission check. Master may advance through predecessors
+already included in a speculative candidate. Both ancestry comparisons must
+pass, and the advanced master needs its own source proof. An unrelated master
+change or a replaced queue ref requires a new candidate.
+
+Queue policy checks use Node directly and do not install dependencies. Rust
+lanes restore dependency caches for candidates, rebuild workspace crates, and
+rerun all checks. Only the exact canonical master-push Rust lane writes the
+shared Runner cache. Candidate code retains read-only tokens on hosted runners.
+
+`merge-queue-maintenance.yml` runs protected master code after queue workflow
+events, master pushes, ref deletion, and every five minutes. It cancels only
+canonical queue runs whose refs are absent or point to another SHA. It rechecks
+the run attempt and ref before cancelling, preserves live speculative refs,
+and leaves newly created refs two minutes to become visible. A global queue
+concurrency group must not replace this cleanup: it would cancel valid parallel
+candidates. Maintenance also admits deferred source verification of current
+master while live queue refs exist. Failed source checks are never automatically
+rerun by this admission path.
+
+The separate `Core source verification` check reports actual source evidence.
+A successful `Cloud source verified v1` receipt on the latest canonical attempt
+reports success. Admission-only completion reports **neutral / deferred**;
+unfinished verification stays pending, and failed verification reports failure.
+API errors fail the monitor job rather than publishing a healthy status. This
+check is observational and does not replace release consumers' receipt checks.
+
+### Enable the queue after the workflow change lands
+
+Workflow support alone does not require a merge queue. A repository administrator
+must enable the merge-queue rule on the default branch after these workflows and
+the admission script are on master. Do not enable the rule against the older
+workflow that only echoed successful PR checks.
+
+1. Require a green `Release parity qualification` run on the final PR revision.
+   Merge the workflow change, then require green source qualification on its
+   exact master commit. Check that master contains the real source and E2E jobs
+   and `scripts/ci/merge-queue-health.mjs`.
+2. Save the existing default-branch ruleset JSON outside the checkout. Keep its
+   required checks, PR review rules, and all other rules. Do not retain routine
+   admin, role, or app bypass actors. Add
+   a `merge_queue` rule. Use `ALLGREEN`, `SQUASH`, build concurrency 1, minimum
+   and maximum merge group size 1, a zero minimum-group wait, and a 120-minute
+   status-check timeout. The timeout includes hosted-runner queue time, source
+   checks, E2E, and the master-health wait. These field names are defined in the
+   [GitHub rules API](https://docs.github.com/en/rest/repos/rules#update-a-repository-ruleset).
+3. Read the saved and proposed rulesets side by side before applying the change.
+   Read the live ruleset again afterward and confirm that only the queue rule
+   and intended bypass policy changed. Keep the saved JSON for rollback.
+   Removing only the queue rule restores direct PR merging without changing
+   checks or review requirements. Keep strict up-to-date checks disabled.
+4. Queue a reviewed PR and confirm that the real source and E2E checks run on
+   its `gh-readonly-queue/master/` commit. Confirm that current-master admission
+   passes before the two required aggregate checks pass. Do not treat a green
+   PR qualification run as proof that a real merge-group event has run.
+
+After the updated admission and cleanup code has landed, trial build concurrency
+2 with reviewed PRs. Preserve groups of one and zero batching wait. Compare
+enqueue-to-merge time, ordinary PR CI time, runner queue wait, and invalidated
+work against the serial baseline before increasing it further. More concurrency
+improves throughput; it does not remove candidate verification time.
+
+While master source qualification is red, ordinary queue merges stop. If a rerun
+does not recover it, prepare a narrowly scoped repair PR and qualify the repair
+through the same zero-retry source and E2E workflow. An administrator can then
+make an explicit, audited temporary ruleset change for that repair. Save the
+ruleset outside the checkout and record the reason and passing qualification
+on the repair PR. Restore the queue rule and empty bypass list immediately
+afterward, then verify the live settings. Do not use emergency changes to clear
+an ordinary backlog.
+Ordinary merges resume only after the repaired master qualifies.
+
+### Image visibility after publication
+
+The master Docker workflow pulls each freshly published platform digest before
+it runs the orphan-reaping probe. GHCR can briefly return `manifest unknown`
+after a successful push. That pull retries at most six times, with five seconds
+between attempts. Other pull failures stop immediately. The container probe runs
+once against the pulled digest with `--pull never`; a failed probe still blocks
+image publication.
+
 ## Dependency Lockfile Policy
 
 GitHub Actions owns every managed pnpm lockfile:

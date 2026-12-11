@@ -89,6 +89,21 @@ describe("configured environment authority", () => {
     expect(createSanitizedAcpxSpawnInput(selected, "pi").env.KIMI_API_KEY).toBe("selected-kimi-secret");
   });
 
+  it("reserves Google and Grok provider credentials from generic task projections", () => {
+    const projected = configuredEnvironmentProjection({
+      GEMINI_API_KEY: "selected-gemini-secret",
+      GOOGLE_API_KEY: "selected-google-secret",
+      GOOGLE_GENERATIVE_AI_API_KEY: "selected-google-genai-secret",
+      GROK_API_KEY: "selected-grok-secret",
+      CUSTOM_FLAG: "allowed",
+    });
+    expect(projected.GEMINI_API_KEY).toBeUndefined();
+    expect(projected.GOOGLE_API_KEY).toBeUndefined();
+    expect(projected.GOOGLE_GENERATIVE_AI_API_KEY).toBeUndefined();
+    expect(projected.GROK_API_KEY).toBeUndefined();
+    expect(JSON.parse(projected[CONFIGURED_ENVIRONMENT_KEYS]!)).toEqual(["CUSTOM_FLAG"]);
+  });
+
   it("does not accept an ambient projection in the provider or shell policy", () => {
     vi.stubEnv(CONFIGURED_ENVIRONMENT_KEYS, JSON.stringify(["PAPERCLIP_PAGE_AWS_SECRET_ACCESS_KEY"]));
     vi.stubEnv("PAPERCLIP_PAGE_AWS_SECRET_ACCESS_KEY", "ambient-secret");
@@ -98,7 +113,7 @@ describe("configured environment authority", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
-  it.each(["not-json", "[1]", '["NODE_OPTIONS"]', '["PAPERCLIP_API_KEY"]', '["PAPERCLIP_RUNNER_BOOTSTRAP_TICKET"]', '["OPENAI_API_KEY"]', '["KIMI_API_KEY"]', '["PAPERCLIP_NATIVE_MCP_NAME"]', '["PAPERCLIP_NATIVE_MCP_URL"]', '["PAPERCLIP_NATIVE_MCP_TOKEN"]', '["LD_PRELOAD"]', '["bad=name"]', '["CUSTOM","CUSTOM"]', '["MISSING"]'])
+  it.each(["not-json", "[1]", '["NODE_OPTIONS"]', '["PAPERCLIP_API_KEY"]', '["PAPERCLIP_RUNNER_BOOTSTRAP_TICKET"]', '["OPENAI_API_KEY"]', '["GOOGLE_API_KEY"]', '["GROK_API_KEY"]', '["KIMI_API_KEY"]', '["PAPERCLIP_NATIVE_MCP_NAME"]', '["PAPERCLIP_NATIVE_MCP_URL"]', '["PAPERCLIP_NATIVE_MCP_TOKEN"]', '["LD_PRELOAD"]', '["bad=name"]', '["CUSTOM","CUSTOM"]', '["MISSING"]'])
     ("rejects malformed or reserved projection %s", raw => {
       expect(() => configuredEnvironment({ [CONFIGURED_ENVIRONMENT_KEYS]: raw })).toThrow("Invalid configured environment");
     });
@@ -130,6 +145,65 @@ describe("configured environment authority", () => {
         expect(prepared.GH_TOKEN).toBeUndefined();
       }
     } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("forwards explicit OpenRouter starter proxy credentials through runner spawn and OpenCode without ambient bleed", () => {
+    const proxyEnv = {
+      PAPERCLIP_OPENROUTER_PROXY_URL: "http://127.0.0.1:3100/api/internal/cloud-inference/v1",
+      PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_test_token_value",
+    };
+    const projected = configuredEnvironmentProjection({ ...proxyEnv, CUSTOM_FLAG: "ok" });
+    expect(projected.PAPERCLIP_OPENROUTER_PROXY_URL).toBeUndefined();
+    expect(projected.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toBeUndefined();
+    expect(JSON.parse(projected[CONFIGURED_ENVIRONMENT_KEYS]!)).toEqual(["CUSTOM_FLAG"]);
+
+    let launched: NodeJS.ProcessEnv | undefined;
+    spawnRunner({
+      connection: { mode: "connect", connectUrl: "ws://127.0.0.1:43127" },
+      stateDirectory: "/tmp/runner-env-proof",
+      identity,
+      ticket: "fake-ticket",
+      maxOutboxBytes: 262144,
+      p0ReserveBytes: 65536,
+      runnerVersion: "0.3.0",
+      runnerDigest: `sha256:${"a".repeat(64)}`,
+      environment: { ...projected, ...proxyEnv, PATH: "/bin" },
+      processLauncher: (spec) => {
+        launched = spec.environment;
+        return {
+          child: { pid: 42, exitCode: null, signalCode: null, kill: () => true },
+          completion: Promise.resolve({ code: 0, signal: null, stdout: "", stderr: "" }),
+        };
+      },
+    });
+    expect(launched).toMatchObject(proxyEnv);
+
+    const prepared = createCapabilityRunnerdProviderEnvironment({
+      provider: "opencode",
+      options: { environment: { ...projected, ...proxyEnv, PATH: "/bin" } },
+      identity,
+      codexHome: "/isolated/home",
+      runtimeContextPath: "/isolated/context",
+      hasRuntimeContext: false,
+    });
+    expect(prepared).toMatchObject(proxyEnv);
+
+    vi.stubEnv("PAPERCLIP_OPENROUTER_PROXY_URL", "http://ambient.invalid");
+    vi.stubEnv("PAPERCLIP_OPENROUTER_PROXY_TOKEN", "pctrial_ambient");
+    try {
+      const ambientPrepared = createCapabilityRunnerdProviderEnvironment({
+        provider: "opencode",
+        options: { environment: {} },
+        identity,
+        codexHome: "/isolated/home",
+        runtimeContextPath: "/isolated/context",
+        hasRuntimeContext: false,
+      });
+      expect(ambientPrepared.PAPERCLIP_OPENROUTER_PROXY_URL).toBeUndefined();
+      expect(ambientPrepared.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

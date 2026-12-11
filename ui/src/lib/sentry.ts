@@ -51,6 +51,7 @@ import {
   buildBrowserErrorContext,
   buildQueryErrorContext,
   classifyRejectionReason,
+  classifyThrownValue,
   readBrowserErrorState,
   readPageLifecycle,
   startPageDiagnostics,
@@ -62,6 +63,7 @@ import {
   readFetchWrapperState,
   startFetchRejectionDiagnostics,
 } from "./fetch-rejection-origin";
+import { readChunkLoadRecoveryOutcome } from "./chunk-load-recovery";
 import { isIntentionalAbortReason } from "./intentional-abort";
 import { readPluginModuleOrigin } from "./plugin-module-origins";
 
@@ -209,6 +211,11 @@ function enqueueCapture(
   });
 }
 
+export const BROWSER_EXTENSION_SCRIPT_URLS: readonly RegExp[] = [
+  /^(?:chrome|moz|safari|safari-web|ms-browser)-extension:\/\//i,
+  /^webpack:\/\/jam-extension\//,
+];
+
 const POSTHOG_REQUEST_TIMEOUT_MESSAGE = /^PostHog request timed out(?: after \d+ms)?$/;
 
 export function isPostHogRequestTimeout(reason: unknown): boolean {
@@ -216,6 +223,48 @@ export function isPostHogRequestTimeout(reason: unknown): boolean {
     return reason instanceof Error
       && reason.name === "AbortError"
       && POSTHOG_REQUEST_TIMEOUT_MESSAGE.test(reason.message);
+  } catch {
+    return false;
+  }
+}
+
+function isGlobalOnError(event: { exception?: { values?: Array<{ mechanism?: { type?: string } }> } }) {
+  return event.exception?.values?.some((value) =>
+    value.mechanism?.type === "onerror"
+    || value.mechanism?.type === "auto.browser.global_handlers.onerror",
+  ) ?? false;
+}
+
+function isGlobalUnhandledRejection(event: { exception?: { values?: Array<{ mechanism?: { type?: string } }> } }) {
+  return event.exception?.values?.some((value) =>
+    value.mechanism?.type === "onunhandledrejection"
+    || value.mechanism?.type === "auto.browser.global_handlers.onunhandledrejection",
+  ) ?? false;
+}
+
+type StackFrameShape = { filename?: string; lineno?: number };
+type ExceptionShape = { stacktrace?: { frames?: StackFrameShape[] } };
+
+const EVALUATED_SCRIPT_FILENAME = "<anonymous>";
+
+/**
+ * Whether an uncaught error came from a script evaluated into the page with
+ * no source URL, such as a DevTools console snippet or a browser automation
+ * tool's `Runtime.evaluate` call. V8 names that script's frames
+ * `<anonymous>` and gives them line numbers. Paperclip's own code always runs
+ * from a script URL (bundle, lazy chunk or plugin `blob:` module), and the
+ * SDK attributes `eval`/`new Function` code to the URL that created it. A
+ * built-in such as `Array.map` is also named `<anonymous>`, but it has no line
+ * number, so a stack of built-ins alone still reports.
+ */
+export function isPageEvaluatedScriptError(
+  event: { exception?: { values?: ExceptionShape[] } },
+): boolean {
+  try {
+    const frames = (event.exception?.values ?? []).flatMap((value) => value.stacktrace?.frames ?? []);
+    return frames.length > 0
+      && frames.every((frame) => frame.filename === EVALUATED_SCRIPT_FILENAME)
+      && frames.some((frame) => typeof frame.lineno === "number");
   } catch {
     return false;
   }
@@ -242,14 +291,20 @@ export function buildBrowserSentryInitOptions(
     tracesSampleRate: 0,
     sendDefaultPii: false,
     ignoreErrors: ["__firefox__"],
+    denyUrls: [...BROWSER_EXTENSION_SCRIPT_URLS],
     beforeSend: (event, hint) => {
-      const isUnhandledRejection = event.exception?.values?.some((value) =>
-        value.mechanism?.type === "onunhandledrejection"
-        || value.mechanism?.type === "auto.browser.global_handlers.onunhandledrejection",
-      ) ?? false;
+      const isUnhandledRejection = isGlobalUnhandledRejection(event);
+      // A console or automation script that throws is not a Paperclip error.
+      // Only uncaught errors qualify: an error Paperclip code captures itself
+      // is reported whatever its stack holds.
+      if (isGlobalOnError(event) && isPageEvaluatedScriptError(event)) return null;
       if (
         isUnhandledRejection
-        && (isIntentionalAbortReason(hint.originalException) || isPostHogRequestTimeout(hint.originalException))
+        && (
+          isIntentionalAbortReason(hint.originalException)
+          || isPostHogRequestTimeout(hint.originalException)
+          || isPageEvaluatedScriptError(event)
+        )
       ) {
         takeRejectionEventSnapshot(classifyRejectionReason(hint.originalException));
         return null;
@@ -271,6 +326,13 @@ export function buildBrowserSentryInitOptions(
         // whose module holds the innermost such frame, never the URL.
         const pluginModule = readPluginModuleOrigin(event.exception?.values);
         if (pluginModule) event.tags.browser_plugin_module = pluginModule;
+        // A lazy chunk that failed to load normally reloads the page. Record
+        // which recovery step gave up, so a report shows why it still surfaced.
+        const chunkReload = readChunkLoadRecoveryOutcome(hint.originalException);
+        if (chunkReload) event.tags.browser_chunk_reload = chunkReload;
+        if (isGlobalOnError(event)) {
+          event.tags.browser_thrown_kind = classifyThrownValue(hint.originalException);
+        }
         if (isUnhandledRejection) {
           // The SDK supplies the rejected value directly. Classify without
           // reading object properties, coercing strings, or copying its value.

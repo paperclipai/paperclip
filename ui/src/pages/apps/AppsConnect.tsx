@@ -34,8 +34,9 @@ export function AppsConnect({ byoOnly = false, credentialSource = "paperclip_vau
   const login = useQuery({ queryKey: ["ai-login-setup", selectedCompanyId, aiLoginId],
     queryFn: () => aiConnectionsApi.loginSetup(selectedCompanyId!, aiLoginId!), enabled: Boolean(selectedCompanyId && aiLoginId) });
   const loginView = useQueryView(login);
-  const preset = aiProviderSetupPreset(source);
-  const aiReconnectRequested = Boolean(reconnectId && (preset || ["openai", "anthropic", "xai"].includes(source ?? "")));
+  const routedPreset = aiProviderSetupPreset(source);
+  const preset = routedPreset?.provider === "google" ? undefined : routedPreset;
+  const aiReconnectRequested = Boolean(reconnectId && (preset || ["openai", "anthropic", "xai", "antigravity"].includes(source ?? "")));
   const aiAccounts = useQuery({ queryKey: ["ai-connections", selectedCompanyId], queryFn: () => aiConnectionsApi.list(selectedCompanyId!), enabled: Boolean(selectedCompanyId && aiReconnectRequested) });
   const aiAccountsView = useQueryView(aiAccounts);
   const aiReconnect = aiAccounts.data?.connections.find(c => c.id === reconnectId);
@@ -57,14 +58,15 @@ export function AppsConnect({ byoOnly = false, credentialSource = "paperclip_vau
     if (hasSavedComposio) navigate(`/apps?source=composio&targetToolkit=${encodeURIComponent(toolkit!)}`, { replace: true });
   }, [hasSavedComposio, toolkit, navigate]);
   const legacyCopilotLink = source === "github" && searchParams.get("method") === "copilot-token";
+  const legacyAntigravityLink = source === "google" || source === "google-ai";
   useEffect(() => {
-    if (!legacyCopilotLink) return;
+    if (!legacyCopilotLink && !legacyAntigravityLink) return;
     const params = new URLSearchParams(searchParams);
     params.delete("appKey");
-    params.set("source", "github-copilot");
+    params.set("source", legacyCopilotLink ? "github-copilot" : "antigravity");
     navigate(`/apps/connect?${params.toString()}`, { replace: true });
-  }, [legacyCopilotLink, searchParams, navigate]);
-  if (legacyCopilotLink) return null;
+  }, [legacyCopilotLink, legacyAntigravityLink, searchParams, navigate]);
+  if (legacyCopilotLink || legacyAntigravityLink) return null;
   if (reuseComposio && selectedCompanyId && (saved.isPending || savedView.kind === "reconnecting" || hasSavedComposio)) return <p role="status" className="text-sm text-muted-foreground">Checking saved Composio accounts…</p>;
   if (reuseComposio && savedView.kind === "error") return <div className="space-y-3">
     <QueryErrorState error={saved.error} action="load your Composio accounts" onRetry={savedView.retry} retrying={savedView.isFetching} />

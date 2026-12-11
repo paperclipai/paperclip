@@ -1,14 +1,32 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import { agents as agentsTable, heartbeatRuns, type Db } from "@paperclipai/db";
 import { agentAvatarUrl, resolveAgentAppearance } from "@paperclipai/shared";
-import { executionProjectionForRun, executionProjectionsForRuns } from "./execution-projection.js";
+import { executionProjectionsForRuns, executionProjectionForRun } from "./execution-projection.js";
+import {
+  buildPreloadedExecutionProjectionRun,
+  executionProjectionExtraScalarColumns,
+  singlePassLiveRunContextSnapshotSql,
+  singlePassLiveRunResultJsonSql,
+  stripLiveRunProjectionInternals,
+} from "./live-run-projection-columns.js";
+import type { IssueLiveRunsReadTiming } from "./live-runs-timing.js";
 import type { heartbeatService } from "./heartbeat.js";
-import type { agentService } from "./agents.js";
 
 type HeartbeatReads = Pick<
   ReturnType<typeof heartbeatService>,
   "decorateActiveRunStatus" | "buildRunOutputSilence" | "getRunIssueSummary" | "getActiveRunIssueSummaryForAgent"
->;
+> & Partial<Pick<ReturnType<typeof heartbeatService>, "buildRunOutputSilences">>;
+
+type ExecutionProjection =
+  Awaited<ReturnType<typeof executionProjectionsForRuns>> extends Map<string, infer V> ? V : never;
+
+export interface IssueRunPresenceAgentIdentity {
+  id: string;
+  name: string;
+  appearance: ReturnType<typeof resolveAgentAppearance>;
+  avatarUrl: string;
+  adapterType: string;
+}
 
 export interface IssueRunPresenceIssue {
   id: string;
@@ -24,6 +42,14 @@ function asNonEmptyString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function isActiveRunStatus(status: string): boolean {
+  return status === "queued" || status === "running";
+}
+
+function shouldFallbackToAssigneeActiveRun(issue: IssueRunPresenceIssue): boolean {
+  return Boolean(issue.assigneeAgentId && issue.status === "in_progress");
+}
+
 /**
  * The run presence a task shows in its chat: queued/running runs and the active
  * run. Callers own resolving the task and authorizing the read; these builders
@@ -34,23 +60,23 @@ export function issueRunPresenceService(
   db: Db,
   deps: {
     heartbeat: HeartbeatReads;
-    getAgentById: ReturnType<typeof agentService>["getById"];
+    getAgentIdentityById: (id: string) => Promise<IssueRunPresenceAgentIdentity | null>;
   },
 ) {
-  const { heartbeat } = deps;
+  const { heartbeat, getAgentIdentityById } = deps;
 
-  async function liveRuns(issue: IssueRunPresenceIssue) {
-    const rows = await db
+  async function liveRunsWithProjections(issue: IssueRunPresenceIssue, timing?: IssueLiveRunsReadTiming) {
+    const time = <T>(phase: Parameters<IssueLiveRunsReadTiming["time"]>[0], work: () => Promise<T>) =>
+      timing ? timing.time(phase, work) : work();
+
+    const rawRows = await time("query", () => db
       .select({
         id: heartbeatRuns.id,
         runtimeMode: heartbeatRuns.runtimeMode,
         wakeupRequestId: heartbeatRuns.wakeupRequestId,
-        queuedCommentSourceWakeIds: sql<string[] | null>`${heartbeatRuns.contextSnapshot} -> 'queuedCommentSourceWakeIds'`.as("queuedCommentSourceWakeIds"),
         status: heartbeatRuns.status,
         invocationSource: heartbeatRuns.invocationSource,
         triggerDetail: heartbeatRuns.triggerDetail,
-        contextCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'commentId'`.as("contextCommentId"),
-        contextWakeCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId'`.as("contextWakeCommentId"),
         startedAt: heartbeatRuns.startedAt,
         finishedAt: heartbeatRuns.finishedAt,
         createdAt: heartbeatRuns.createdAt,
@@ -69,6 +95,9 @@ export function issueRunPresenceService(
         lastOutputStream: heartbeatRuns.lastOutputStream,
         lastOutputBytes: heartbeatRuns.lastOutputBytes,
         processStartedAt: heartbeatRuns.processStartedAt,
+        ...executionProjectionExtraScalarColumns,
+        _ctx: singlePassLiveRunContextSnapshotSql({ includeQueuedCommentSourceWakeIds: true }).as("_ctx"),
+        _result: singlePassLiveRunResultJsonSql().as("_result"),
       })
       .from(heartbeatRuns)
       .innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id))
@@ -79,31 +108,70 @@ export function issueRunPresenceService(
           eq(heartbeatRuns.issueId, issue.id),
         ),
       )
-      .orderBy(desc(heartbeatRuns.createdAt));
+      .orderBy(desc(heartbeatRuns.createdAt)));
 
-    const projections = await executionProjectionsForRuns(db, issue.companyId, rows.map(run => run.id));
-    return Promise.all(rows.map(async (run) => ({
-      ...heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id }),
-      agentAppearance: resolveAgentAppearance(run.agentAppearance, run.agentId),
-      avatarUrl: agentAvatarUrl(resolveAgentAppearance(run.agentAppearance, run.agentId), 512),
-      execution: projections.get(run.id) ?? null,
-      outputSilence: await heartbeat.buildRunOutputSilence({ ...run, companyId: issue.companyId }),
-    })));
+    if (rawRows.length === 0) {
+      return {
+        runs: [] as Array<ReturnType<typeof heartbeat.decorateActiveRunStatus> & {
+          agentAppearance: ReturnType<typeof resolveAgentAppearance>;
+          avatarUrl: string;
+          execution: ExecutionProjection | null;
+          outputSilence: Awaited<ReturnType<typeof heartbeat.buildRunOutputSilence>>;
+        }>,
+        projections: new Map<string, ExecutionProjection>(),
+      };
+    }
+
+    const rows = rawRows.map((row) => {
+      const publicFields = stripLiveRunProjectionInternals(row);
+      const ctx = row._ctx ?? {};
+      return {
+        ...publicFields,
+        queuedCommentSourceWakeIds: (ctx.queuedCommentSourceWakeIds as string[] | null | undefined) ?? null,
+        contextCommentId: typeof ctx.commentId === "string" ? ctx.commentId : null,
+        contextWakeCommentId: typeof ctx.wakeCommentId === "string" ? ctx.wakeCommentId : null,
+      };
+    });
+    const preloadedRuns = rawRows.map(buildPreloadedExecutionProjectionRun);
+    const silenceInputs = rows.map((run) => ({ ...run, companyId: issue.companyId }));
+    const [projections, silences] = await Promise.all([
+      time("projections", () => executionProjectionsForRuns(
+        db,
+        issue.companyId,
+        rows.map((run) => run.id),
+        new Date(),
+        { preloadedRuns },
+      )),
+      time("output_silence", () => heartbeat.buildRunOutputSilences
+        ? heartbeat.buildRunOutputSilences(silenceInputs)
+        : Promise.all(silenceInputs.map((run) => heartbeat.buildRunOutputSilence(run)))),
+    ]);
+    return {
+      runs: rows.map((run, index) => {
+        const appearance = resolveAgentAppearance(run.agentAppearance, run.agentId);
+        return {
+          ...heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id }),
+          agentAppearance: appearance,
+          avatarUrl: agentAvatarUrl(appearance, 512),
+          execution: projections.get(run.id) ?? null,
+          outputSilence: silences[index]!,
+        };
+      }),
+      projections,
+    };
+  }
+
+  async function liveRuns(issue: IssueRunPresenceIssue, timing?: IssueLiveRunsReadTiming) {
+    return (await liveRunsWithProjections(issue, timing)).runs;
   }
 
   async function activeRun(issue: IssueRunPresenceIssue) {
     let run = issue.executionRunId ? await heartbeat.getRunIssueSummary(issue.executionRunId) : null;
-    if (
-      run &&
-      (
-        (run.status !== "queued" && run.status !== "running") ||
-        run.issueId !== issue.id
-      )
-    ) {
+    if (run && (!isActiveRunStatus(run.status) || run.issueId !== issue.id)) {
       run = null;
     }
 
-    if (!run && issue.assigneeAgentId && issue.status === "in_progress") {
+    if (!run && shouldFallbackToAssigneeActiveRun(issue) && issue.assigneeAgentId) {
       const candidateRun = await heartbeat.getActiveRunIssueSummaryForAgent(issue.assigneeAgentId);
       const candidateIssueId = asNonEmptyString(candidateRun?.issueId);
       if (candidateRun && candidateIssueId === issue.id) {
@@ -112,21 +180,64 @@ export function issueRunPresenceService(
     }
     if (!run) return null;
 
-    const agent = await deps.getAgentById(run.agentId);
+    const [agent, execution, outputSilence] = await Promise.all([
+      getAgentIdentityById(run.agentId),
+      executionProjectionForRun(db, issue.companyId, run.id),
+      heartbeat.buildRunOutputSilence({ ...run, companyId: issue.companyId }),
+    ]);
     if (!agent) return null;
 
     const decoratedRun = heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id });
     return {
       ...decoratedRun,
-      execution: await executionProjectionForRun(db, issue.companyId, run.id),
+      execution,
       agentId: agent.id,
       agentName: agent.name,
       agentAppearance: agent.appearance,
       avatarUrl: agent.avatarUrl,
       adapterType: agent.adapterType,
-      outputSilence: await heartbeat.buildRunOutputSilence({ ...run, companyId: issue.companyId }),
+      outputSilence,
     };
   }
 
-  return { liveRuns, activeRun };
+  /**
+   * Read both liveRuns and activeRun for one issue in a single pass, reusing
+   * the live-run query, execution projection, agent identity, and output
+   * silence when the active run is already among the issue's live runs.
+   */
+  async function presenceForIssue(issue: IssueRunPresenceIssue) {
+    const { runs, projections } = await liveRunsWithProjections(issue);
+    const fromLive = (matched: (typeof runs)[number]) => ({
+      ...matched,
+      issueId: issue.id,
+    });
+    if (issue.executionRunId) {
+      const matched = runs.find((run) => run.id === issue.executionRunId);
+      if (matched) {
+        return { liveRuns: runs, activeRun: fromLive(matched), executionProjections: projections };
+      }
+    }
+    if (!issue.executionRunId && shouldFallbackToAssigneeActiveRun(issue)) {
+      const runningForAssignee = runs.find(
+        (run) => run.agentId === issue.assigneeAgentId && run.status === "running",
+      );
+      if (runningForAssignee) {
+        return { liveRuns: runs, activeRun: fromLive(runningForAssignee), executionProjections: projections };
+      }
+    }
+    // `liveRuns` already read every queued/running run in this company with
+    // `heartbeat_runs.issue_id = issue.id`. Only fall back when the issue has
+    // an executionRunId or is in_progress with an assignee (legacy runs where
+    // `issue_id` may differ or be unset).
+    if (!issue.executionRunId && !shouldFallbackToAssigneeActiveRun(issue)) {
+      return { liveRuns: runs, activeRun: null, executionProjections: projections };
+    }
+    return {
+      liveRuns: runs,
+      activeRun: await activeRun(issue),
+      executionProjections: projections,
+    };
+  }
+
+  return { liveRuns, activeRun, presenceForIssue };
 }

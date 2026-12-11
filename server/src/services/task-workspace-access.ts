@@ -200,7 +200,7 @@ export async function assertTaskWorkspaceExecutionAccess(
       project: selectedProjects.find(project => project.id === task.projectId),
       workspaceSourceProject: selectedProjects.find(project => project.id === sourceProjectId),
       run: run ? { companyId: run.companyId, executionPolicy: run.contextSnapshot?.executionPolicy } : null });
-    if (trust.kind === "denied") throw forbidden(trust.detail);
+    if (trust.kind === "denied") throw forbidden(trust.detail, { code: trust.reason });
     await measureRunPhase("workspace.access.trust", () => assertSelectedWorkspaceTrust(db, { companyId, actor, issueId: task.id,
       sourceProjectId: sourceProjectId ?? null, sourceWorkspaceId: effectiveSelection ? workspace?.id ?? null : workspace?.id }));
     return { task, workspace, source };

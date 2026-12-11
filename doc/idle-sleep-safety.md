@@ -167,6 +167,26 @@ can resolve that creation. Settled startup cancellations without a committed
 native result manifest remain conservatively blocked by native finalization;
 their cleanup marker alone is not a history exemption.
 
+A retained remote workspace can be passive when its authority has no dirty files
+or unfinished writer and names a committed archive for the same company and workspace.
+The archive must retain its object reference, hashes, size, key and completed
+save or migration operation. The key must use the supported stored encryption
+scheme with correctly shaped IV, tag and ciphertext fields. Inspection does not
+decrypt the archive. An unchanged save may reuse an older snapshot;
+the snapshot epoch must not be newer than the workspace authority.
+If the authority still names an allocation, its exact lease must be released
+with successful cleanup and a bound stop or host cleanup receipt. A status
+label, missing lease, or elapsed expiry does not establish this proof.
+An unused reservation can remain passive after an explicitly failed bootstrap:
+its run must have ended before provider work, have no retry or live controller,
+and carry no native finalization. Every allocation of that run needs exact
+release evidence. A reservation without a snapshot must also have no remote
+location or retained recovery-file references. These checks retain the source
+recipe and reservation; they do not claim that missing file contents were saved.
+Inspection does not remove archives, clear allocation references or manufacture
+receipts. Dirty files, writers, unknown providers, runtime configuration, due
+cleanup and all independent run, operation, lease and recovery checks still block.
+
 Workspace runtime inspection also reads the owner's process-local resource
 state. Startup reconstruction must succeed before that probe becomes quiet.
 Adopted/live services, provisioning/control/replacement work, live allocation
@@ -184,6 +204,16 @@ consumption. Released Muse holds require their actual settlement/attestation
 path. Dot stop holds remain unsupported because that owner has no completed
 worker-stop receipt. Grok Bot shares Dot tables but has independent routine and
 dispatch/recovery obligations; even revoked Grok bindings retain their blocker.
+
+A tenant with OpenAI Dot enabled can pass the MCP front door check once Cloud
+acknowledges the current `hosted-dot-v1` client and device mirror and the tenant
+records the cutover for the same stack, instance, and origin. The existing
+transaction-triggered mirror worker publishes and retires this profile. A missing
+or stale acknowledgement, pending legacy device authorization, or unsupported
+Grok Bot transport still blocks sleep. The cutover keeps new Dot device mints
+under Cloud admission and allows pre-cutover requests already in progress to
+finish through their original owner. Bound grants, event delivery, active
+assignments, and pending retries still pass their existing sleep checks.
 
 Action/provider variants without an established receipt proof remain blocked.
 This includes Photon notice lineage and unqualified legacy action results,

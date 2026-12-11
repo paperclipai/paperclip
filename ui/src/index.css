@@ -257,6 +257,7 @@
   --scrollbar-thumb-hover: oklch(0.6 0 0);
   --scrollbar-size: 8px;
   --scrollbar-radius: 999px;
+  --gallery-scrollbar-inset: 4px;
   --chart-1: oklch(0.87 0 0);
   --chart-2: oklch(0.556 0 0);
   --chart-3: oklch(0.439 0 0);
@@ -442,6 +443,7 @@
 
   /* State/component-scoped — grouped for the tweak panel (tunable) */
   --motion-marker-enter: var(--motion-duration-base);
+  --motion-welcome-character-interval: 28ms;
   --motion-bubble-enter: var(--motion-duration-fast);
   --motion-cot-line-stagger: 40ms;
   --motion-cot-collapse: var(--motion-duration-base);
@@ -460,7 +462,8 @@
   /* Synthetic thread playback cadence; no provider or runtime is involved. */
   --motion-sandbox-stream-tick: 40ms;
   --motion-sandbox-word-tick: 60ms;
-  --motion-conversation-word-fade: 320ms;
+  --motion-conversation-word-fade: 400ms;
+  --motion-conversation-word-stagger: 45ms;
   --conversation-word-start-opacity: 0.08;
   --motion-conversation-tool-shimmer: 2.5s;
   --motion-sandbox-playback-step: 4s;
@@ -476,10 +479,12 @@
   --motion-ease-scroll-pill-in: cubic-bezier(0.23, 1, 0.32, 1);
   --motion-ease-scroll-pill-out: cubic-bezier(0.7, 0, 0.84, 0);
   --motion-pane-glide: 320ms;           /* properties-pane maximize/restore glide */
+  --plan-pane-attention-duration: 520ms;
   --motion-pane-reveal: var(--motion-duration-slow);
   --motion-ease-pane-reveal: var(--motion-ease-out-expo);
   --motion-pane-width-reset: 200ms;
-  --motion-ease-pane-width-reset: ease-in-out;
+  --motion-ease-in-out: ease-in-out;
+  --motion-ease-pane-width-reset: var(--motion-ease-in-out);
   --motion-side-panel-tab: var(--motion-duration-fast);
 
   /* Portable side-panel geometry and hierarchy. These stay centralized so
@@ -532,21 +537,21 @@
   --artifact-grid: repeat(auto-fill, minmax(min(100%, var(--artifact-grid-min)), 1fr)); /* one column still fits a 320px phone */
   --artifact-frame-h: 254px;
   --artifact-tile-h: 370px;
+  --artifact-art-zoom: 1;
   --artifact-tile-radius: 12px;
   --artifact-tile-hover: var(--accent);
   --artifact-pill: var(--muted);
   --artifact-pill-hover: var(--border); /* the light hover fill is --muted's value, so the pill steps down while hovered */
   --artifact-pill-ink: var(--foreground);
+  --artifact-pill-active: color-mix(in oklab, var(--foreground) 14%, transparent);
   --artifact-row: var(--muted);
   --artifact-row-hover: #eeeeee;
   --artifact-row-radius: 6.4px;
   --artifact-row-gap: 12px;
-  --artifact-row-ink: #fafafa; /* the type label and glyph on the row's document icon */
-  --artifact-row-icon-label-size: 11px;
-  --artifact-row-icon-label-leading: 15px;
   --artifact-play-scrim: rgba(0, 0, 0, 0.55);
   --artifact-hover-ease: 300ms cubic-bezier(0.3, 0, 0.1, 1);
   --tc-interaction-card-max-h: 50dvh;
+  --tc-mobile-interaction-card-max-h: var(--tc-interaction-card-max-h);
   /* About 3.5 queued rows, and less on short windows so the conversation stays visible. */
   --tc-queued-list-max-h: min(calc(var(--spacing) * 40), 28dvh);
   --shadow-task-composer: 0 2px 8px -2px color-mix(in oklab, var(--foreground) 7%, transparent),
@@ -611,9 +616,12 @@
   --tc-composer-bottom: var(--sz-calc-8);
   --mobile-chat-viewport-height: 100dvh;
   --tc-composer-editor-max-height: min(var(--sz-28dvh), calc(var(--mobile-chat-viewport-height) * 0.4));
-  --tc-composer-visible-nav-offset: calc(4rem + var(--spacing) * 1.5 + var(--sz-safe-bottom));
+  --mobile-nav-height: 4rem;
+  --tc-composer-visible-nav-offset: calc(var(--mobile-nav-height) + var(--spacing) * 1.5 + var(--sz-safe-bottom));
   /* With the dock's pb-1, leave 12px below the card when the nav hides. */
   --tc-composer-hidden-nav-offset: calc(var(--sz-safe-bottom) + var(--spacing) * 2);
+  --mobile-nav-overlay-bottom: calc(var(--mobile-nav-height) + var(--spacing) * 3 + var(--sz-safe-bottom));
+  --mobile-nav-overlay-max-h: calc(100dvh - var(--mobile-nav-overlay-bottom) - var(--spacing) * 4);
 
   /* Dashboard Board (experimental Responsibilities). Every card is this one
      height whatever it says, sized to a full card: padding 1.5rem, title
@@ -926,6 +934,7 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
 
   button,
   [role="button"],
+  :where(a[data-slot="button"]:not([data-variant="link"])),
   input,
   select,
   textarea,
@@ -972,6 +981,10 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
 
 .mobile-nav-composer {
   transition: bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
+}
+
+.paperclip-app-shell {
+  --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.5);
 }
 
 html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]),
@@ -1046,6 +1059,37 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 
 .paperclip-app-shell[data-mobile="true"][data-keyboard-open="true"]:has([data-task-chat-shell]) #main-content {
   padding-bottom: 0;
+}
+
+/* Reading away from the latest message tucks the composer away with
+   the auto-hiding bottom nav so the thread takes the full height; heading back
+   toward the latest message brings both back. The shell clips the dock as it
+   slides below the main column. Typing (keyboard open) never collapses it. */
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content {
+  transition: padding-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-composer-dock"] {
+  transition:
+    margin-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo)),
+    visibility 0s;
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content[data-mobile-nav="hidden"] {
+  padding-bottom: 0;
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-composer-dock"] {
+  margin-bottom: calc(-1 * var(--task-composer-dock-height, 0px));
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    margin-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit)) var(--mobile-nav-motion-ease, var(--motion-ease-standard)),
+    visibility 0s linear var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit));
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-scroller"] ~ button {
+  bottom: calc(var(--sz-safe-bottom) + var(--spacing) * 3);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1125,6 +1169,27 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 
 .dark *::-webkit-scrollbar-thumb:hover {
   background: oklch(0.5 0 0);
+}
+
+:is([data-gallery-content], [data-gallery-content] *)::-webkit-scrollbar {
+  width: calc(var(--scrollbar-size) + var(--gallery-scrollbar-inset) * 2);
+  height: calc(var(--scrollbar-size) + var(--gallery-scrollbar-inset) * 2);
+}
+:is([data-gallery-content], [data-gallery-content] *)::-webkit-scrollbar-track {
+  background: transparent;
+}
+:is([data-gallery-content], [data-gallery-content] *)::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  background-clip: padding-box;
+  border: var(--gallery-scrollbar-inset) solid transparent;
+  border-radius: var(--scrollbar-radius);
+}
+:is([data-gallery-content], [data-gallery-content] *)::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+  background-clip: padding-box;
+}
+:is([data-gallery-content], [data-gallery-content] *)::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 /* Auto-hide scrollbar: thin, stable gutter with the thumb visible only on hover */
@@ -1328,6 +1393,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   :root {
     --motion-duration-instant: 0ms;
     --motion-duration-fast: 0ms;
+    --motion-welcome-character-interval: 0ms;
     --motion-duration-base: 0ms;
     --motion-duration-slow: 0ms;
     --motion-duration-deliberate: 0ms;
@@ -1349,6 +1415,15 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   }
 }
 
+/* Reserve two instruction lines, their gap, the control row, and the card padding. */
+.connect-account-dialog [data-login-card] {
+  min-height: calc(2 * var(--text-xs) * var(--text-xs--line-height) + 13 * var(--spacing) + var(--sz-44px));
+}
+
+.connect-account-dialog [data-login-card].flex-col {
+  justify-content: space-between;
+}
+
 /* ────────────────────────────────────────────────────────────────────────
    Chat-style task thread animation utilities (default view; classic legacy
    view sits behind enableClassicTaskInterface).
@@ -1359,6 +1434,17 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
    them live by writing the tokens on :root. Keep timing here, in tokens — the
    components only add class names.
    ──────────────────────────────────────────────────────────────────────── */
+@media (prefers-reduced-motion: no-preference) {
+  .connect-account-dialog .onboarding-subscription-reveal {
+    animation: none;
+  }
+
+  .connect-account-dialog[data-state="open"],
+  .onboarding-subscription-reveal {
+    animation: tc-fade-rise var(--onboarding-motion-card-enter) ease-out;
+  }
+}
+
 @keyframes tc-fade-rise {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: none; }
@@ -1381,6 +1467,16 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 @keyframes tc-cursor-blink {
   0%, 45% { opacity: 1; }
   55%, 100% { opacity: 0; }
+}
+@keyframes tc-onboarding-arrive {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.tc-onboarding-welcome {
+  animation: tc-onboarding-arrive var(--motion-duration-deliberate) var(--motion-ease-standard) var(--motion-duration-base) both;
+}
+.tc-onboarding-choices {
+  animation: tc-onboarding-arrive var(--motion-duration-slow) var(--motion-ease-standard) var(--motion-duration-fast) both;
 }
 .tc-enter-bubble { animation: tc-fade-rise var(--motion-bubble-enter) var(--motion-ease-out-expo) both; }
 .tc-enter-marker { animation: tc-fade-in var(--motion-marker-enter) var(--motion-ease-out) both; }
@@ -1487,6 +1583,22 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 /* Properties-pane maximize/restore glide (left animates between docked and
    sidebar-flush while the pane is position:fixed). */
 .tc-pane-glide { transition: left var(--motion-pane-glide) var(--motion-ease-standard); }
+[data-plan-pane-attention]:focus {
+  outline: var(--sz-2px) solid transparent;
+  outline-offset: calc(-1 * var(--sz-2px));
+  animation: plan-pane-attention var(--plan-pane-attention-duration) var(--motion-ease-standard) both;
+}
+@keyframes plan-pane-attention {
+  from { outline-color: var(--plan-pane-attention-start, transparent); }
+  25% { outline-color: var(--ring); }
+  to { outline-color: transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-plan-pane-attention]:focus {
+    --plan-pane-attention-start: var(--ring);
+    animation-timing-function: steps(1, end);
+  }
+}
 .properties-panel-docked {
   transition: width var(--motion-pane-reveal) var(--motion-ease-pane-reveal),
     opacity var(--motion-pane-reveal) var(--motion-ease-pane-reveal);
@@ -1551,6 +1663,8 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .tc-onboarding-welcome,
+  .tc-onboarding-choices,
   .tc-enter-bubble,
   .tc-enter-marker,
   .tc-enter-tool,
@@ -2280,18 +2394,46 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   padding-left: 1.6em;
 }
 
+.paperclip-mdxeditor-content li > ul,
+.paperclip-mdxeditor-content li > ol {
+  margin: 0.25em 0;
+}
+
 .paperclip-mdxeditor-content ul {
   list-style: disc;
+}
+
+.paperclip-mdxeditor-content ul ul {
+  list-style-type: circle;
+}
+
+.paperclip-mdxeditor-content ul ul ul {
+  list-style-type: square;
 }
 
 .paperclip-mdxeditor-content ol {
   list-style: decimal;
 }
 
+.paperclip-mdxeditor-content ol ol {
+  list-style-type: lower-alpha;
+}
+
+.paperclip-mdxeditor-content ol ol ol {
+  list-style-type: lower-roman;
+}
+
 .paperclip-mdxeditor-content li {
   display: list-item;
   margin: 0.3em 0;
   line-height: inherit;
+}
+
+.paperclip-mdxeditor-content li[class*="_nestedListItem_"],
+.paperclip-mdxeditor-content li:has(> ul:only-child),
+.paperclip-mdxeditor-content li:has(> ol:only-child) {
+  list-style-type: none;
+  margin: 0;
 }
 
 .paperclip-mdxeditor-content li::marker {
@@ -4391,13 +4533,13 @@ html:has(.design-proposal-theme) [data-conversation-typography] :is(
 [data-handoff-state="settled"] [data-testid="task-chat-bubble-attached-turn"] {
   animation: conversation-word-in var(--motion-conversation-handoff-fade) var(--motion-ease-out) both;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] .conversation-stream-word {
-  animation: conversation-word-in var(--motion-conversation-word-fade) var(--motion-ease-out) both;
+.conversation-stream-word {
+  animation: conversation-word-in var(--motion-conversation-word-fade) var(--motion-ease-in-out) both;
 }
 @media (prefers-reduced-motion: reduce) {
   .conversation-handoff-activity { transition: none; }
   [data-handoff-state="settled"] [data-testid="task-chat-bubble-attached-turn"] { animation: none; }
-  html:has(.design-proposal-theme) [data-conversation-typography] .conversation-stream-word { animation: none; }
+  .conversation-stream-word { animation: none; }
   html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-tool-running="true"] {
     animation: none;
     background-image: none;
@@ -4905,6 +5047,9 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
 .design-view-toggle .design-toolbar-button:last-child { border-start-end-radius: var(--design-page-control-radius); border-end-end-radius: var(--design-page-control-radius); }
 .design-view-toggle .design-toolbar-button:focus-visible { position: relative; z-index: var(--z-1); }
 .design-toolbar-actions { display: flex; align-items: center; gap: var(--design-page-action-gap); margin-inline-start: auto; }
+@media (width < 48rem) {
+  .design-toolbar-actions { flex-wrap: wrap; min-width: 0; max-width: 100%; }
+}
 .design-page-toolbar .design-new-task { margin-inline-start: var(--design-page-toolbar-gap); background: var(--foreground); color: var(--background); font-weight: var(--font-weight-semibold); }
 .design-page-toolbar .design-new-task:hover { background: color-mix(in oklab, var(--foreground) 90%, var(--task-list-surface)); color: var(--background); }
 .design-task-results { margin-block-end: calc(-1 * var(--design-page-toolbar-gap)); font-size: var(--design-page-type-size); line-height: var(--design-page-type-leading); color: var(--muted-foreground); }
@@ -5154,8 +5299,18 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
   background: var(--artifact-pill);
   color: var(--artifact-pill-ink);
 }
-.artifact-tile:is(:hover, :focus-visible) .artifact-pill {
+.artifact-tile:is(:hover, :has([data-artifact-tile-control]:focus-visible)) .artifact-pill {
   background: var(--artifact-pill-hover);
+}
+.artifact-tile [data-artifact-pill].artifact-pill:is(:hover, :focus-visible) {
+  background: var(--artifact-pill-active);
+}
+[data-artifact-layout="compact"] {
+  --artifact-grid-min: 180px;
+  --artifact-grid: repeat(auto-fill, minmax(min(100%, var(--artifact-grid-min)), 1fr));
+  --artifact-art-zoom: 0.7;
+  --artifact-frame-h: 178px;
+  --artifact-tile-h: 300px;
 }
 [data-artifact-rotate] {
   transform: rotate(var(--artifact-base, 0deg));
@@ -5164,13 +5319,13 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
   :is(.artifact-tile, .empty-state-artwork) :is([data-artifact-rotate][data-artifact-spread], [data-artifact-front]) {
     transition: transform var(--artifact-hover-ease);
   }
-  :is(.artifact-tile:hover, .artifact-tile:focus-visible, .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-front] {
+  :is(.artifact-tile:hover, .artifact-tile:has([data-artifact-tile-control]:focus-visible), .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-front] {
     transform: translateY(-6px);
   }
-  :is(.artifact-tile:hover, .artifact-tile:focus-visible, .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-spread="left"] {
+  :is(.artifact-tile:hover, .artifact-tile:has([data-artifact-tile-control]:focus-visible), .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-spread="left"] {
     transform: rotate(calc(var(--artifact-base, 0deg) + 5deg));
   }
-  :is(.artifact-tile:hover, .artifact-tile:focus-visible, .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-spread="right"] {
+  :is(.artifact-tile:hover, .artifact-tile:has([data-artifact-tile-control]:focus-visible), .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-spread="right"] {
     transform: rotate(calc(var(--artifact-base, 0deg) - 5deg));
   }
 }
@@ -5229,8 +5384,10 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
   background-clip: padding-box;
 }
 .coordinator-workspace .sidebar-shell-panel .coordinator-sidebar { border-inline-end: 0; }
-html:not(.dark) .coordinator-workspace [data-sidebar-account] { background: var(--primary-sidebar-background); }
-html.dark .coordinator-workspace [data-sidebar-account] { background: var(--primary-sidebar-background); }
+html:not(.dark) .coordinator-workspace [data-sidebar-account],
+html:not(.dark) .coordinator-workspace [data-sidebar-connect-apps] { background: var(--primary-sidebar-background); }
+html.dark .coordinator-workspace [data-sidebar-account],
+html.dark .coordinator-workspace [data-sidebar-connect-apps] { background: var(--primary-sidebar-background); }
 .coordinator-sidebar, .coordinator-task-list {
   --font-weight-medium: var(--font-weight-normal);
   --font-mono: var(--font-paper-mono);
@@ -5268,7 +5425,7 @@ html:not(.dark) .coordinator-sidebar {
 .coordinator-workspace [cmdk-list] { flex: none; }
 /* PAP-775 (Paper "A · Compact cards"): a 20px card with a type label, the ask,
    an inset context panel and a footer of 32px actions. */
-.coordinator-decision-card { border: 1px solid var(--border); border-radius: var(--radius-lg); padding: calc(var(--spacing) * 5); background: var(--card); box-shadow: var(--coordinator-card-shadow); }
+.coordinator-decision-card { min-inline-size: 0; overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: var(--radius-lg); padding: calc(var(--spacing) * 5); background: var(--card); box-shadow: var(--coordinator-card-shadow); }
 .coordinator-decision-card > .rounded-lg { border: 0; padding: 0; background: transparent; box-shadow: none; }
 .coordinator-decision-card [data-testid="interaction-status-badge"], .coordinator-decision-card [data-testid="interaction-addressee-badge"] { display: none; }
 .coordinator-decision-card :is(h2,h3) { font-size: var(--text-base); line-height: var(--text-base--line-height); font-weight: var(--font-weight-medium); }
@@ -5278,11 +5435,47 @@ html:not(.dark) .coordinator-sidebar {
 /* The Needs You toolbar fits one row: the search takes what the filters leave. */
 [data-canonical-toolbar="inbox"] { justify-content: space-between; }
 [data-canonical-toolbar="inbox"] .design-toolbar-actions { margin-inline-start: 0; }
-.coordinator-needs-you > :not([role="toolbar"]) { max-width: var(--container-4xl); margin-inline: auto; }
+@media (width < 48rem) {
+  [data-canonical-toolbar="inbox"] [data-toolbar-search] { width: 100%; }
+}
+.coordinator-needs-you:not([data-coordinator-decision-history]) > :not([role="toolbar"], [data-inbox-folders]) { max-width: var(--container-4xl); margin-inline: auto; }
+[data-coordinator-decision-history] > :not([data-decision-history]),
+[data-coordinator-decision-history] > [data-decision-history] > :not([role="toolbar"], [data-inbox-folders]) { max-width: var(--container-4xl); }
 .coordinator-needs-you [data-toolbar-search] input { flex: 1; width: auto; }
+.inbox-run-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: start;
+  font-size: var(--task-row-title-size);
+  line-height: var(--task-row-title-leading);
+}
+.inbox-run-table :is(th, td) {
+  height: var(--task-row-height-comfortable);
+  padding-inline: var(--task-row-gap);
+  border-bottom: var(--task-row-rule-width) solid var(--task-row-rule-color);
+  white-space: nowrap;
+}
+.inbox-run-table :is(th, td):first-child { padding-inline-start: var(--task-row-padding-inline); }
+.inbox-run-table :is(th, td):last-child { text-align: end; padding-inline-end: var(--task-row-padding-inline); }
+.inbox-run-table th { color: var(--muted-foreground); font-weight: var(--font-weight-medium); text-align: start; }
+.inbox-run-table tbody tr:is(:hover, :focus-within) { background: var(--task-row-surface-hover); }
 .coordinator-decision-card [data-needs-you-panel] :is(p, label) { font-size: var(--text-compact); line-height: calc(var(--spacing) * 5); }
 .coordinator-decision-card [data-needs-you-panel] :is(p, label, span).text-xs { font-size: var(--text-xs); line-height: calc(var(--spacing) * 4.5); }
-.coordinator-decision-card [data-decision-actions] :is(button, a):is([data-slot="button"], [data-variant]) { height: calc(var(--spacing) * 8); padding-inline: calc(var(--spacing) * 2.5); font-size: var(--text-compact); }
+[data-decision-actions] [data-wrap-label],
+.coordinator-decision-card [data-decision-actions] :is(button, a):is([data-slot="button"], [data-variant]) {
+  max-inline-size: 100%;
+  height: auto;
+  white-space: normal;
+}
+[data-decision-actions] [data-wrap-label] {
+  min-height: calc(var(--spacing) * 9);
+  padding-block: var(--spacing);
+}
+.coordinator-decision-card [data-decision-actions] :is(button, a):is([data-slot="button"], [data-variant]) {
+  min-height: calc(var(--spacing) * 8);
+  padding-inline: calc(var(--spacing) * 2.5);
+  font-size: var(--text-compact);
+}
 /* The footer owns its top spacing; nested stacks and empty live regions must
    not add margins around it. Match the card's bottom and right inset. */
 .coordinator-decision-card [data-decision-footer] { margin-block: 0; padding-block-start: calc(var(--spacing) * 5); row-gap: calc(var(--spacing) * 5); }
@@ -5450,7 +5643,31 @@ html:not(.dark) .coordinator-sidebar {
 }
 
 /* Large collection empty states share the artifact fan, with 20px rhythm. */
-.empty-state-artwork > p { margin-block: 0; }
+.empty-state[data-placement="upper"] {
+  /* Center the group in the upper 70%, allowing its contents to fit on short screens. */
+  grid-template-rows: minmax(max-content, 70%) 1fr;
+}
+.empty-state-logo {
+  display: block;
+  inline-size: var(--sz-200px);
+  block-size: var(--sz-200px);
+  background: var(--muted);
+  mask: url("/favicon.svg") center / contain no-repeat;
+}
+/* Let a page-level empty state take the space left by its own toolbar and labels. */
+#main-content:has(> .empty-state, > .empty-state-page, > :only-child > .empty-state),
+#main-content > :is(.empty-state-page, :only-child:has(> .empty-state)) {
+  display: flex;
+  flex-direction: column;
+}
+#main-content > :is(.empty-state-page, :only-child:has(> .empty-state)) { flex: 1; }
+.paperclip-app-shell[data-mobile="true"] .app-content-column:has(#main-content > .empty-state, #main-content > .empty-state-page, #main-content > :only-child > .empty-state) {
+  min-height: calc(100dvh - var(--sz-safe-top));
+}
+.paperclip-app-shell[data-mobile="true"] .app-content-row:has(#main-content > .empty-state, #main-content > .empty-state-page, #main-content > :only-child > .empty-state) {
+  display: flex;
+  flex: 1;
+}
 .empty-state-graphic { display: flex; align-items: flex-end; justify-content: center; max-width: 100%; }
 [data-canonical-toolbar] input:not([type="checkbox"], [type="radio"]) {
   height: var(--collection-toolbar-height);
@@ -5495,6 +5712,11 @@ html:not(.dark) .coordinator-sidebar {
   visibility: visible;
   transform: translate(-50%, 0);
   transition: opacity var(--selection-bar-enter) var(--selection-bar-ease-out), transform var(--selection-bar-enter) var(--selection-bar-ease-out), visibility 0s;
+}
+@media (width < 48rem) {
+  .agent-selection-bar {
+    --selection-bar-bottom: calc(var(--mobile-nav-height) + var(--spacing) * 3);
+  }
 }
 .agent-identity-chip { background: var(--agent-identity-chip-bg); color: var(--foreground); }
 /* Raised modules use the Skills chip surface to keep agent chips distinct from their tile. */
@@ -5560,11 +5782,24 @@ span.paperclip-patch-line { display: block; }
 }
 .agent-config-save-bar[data-visible="true"] { transform: translateY(0); visibility: visible; transition-timing-function: var(--motion-ease-out-expo); }
 .agent-file-copy-notice { transition: opacity var(--motion-duration-fast); }
+.agent-settings-with-save-bar { padding-bottom: calc(var(--agent-save-bar-clearance) + var(--spacing) * 4); }
+@media (width < 48rem) {
+  .agent-config-save-bar {
+    bottom: var(--tc-composer-bottom);
+    z-index: var(--z-20);
+    padding: calc(var(--spacing) * 3) calc(var(--spacing) * 4);
+    transition: transform var(--agent-save-bar-motion) var(--motion-ease-standard), visibility var(--agent-save-bar-motion), bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
+  }
+  .agent-config-save-bar:not([data-visible="true"]) {
+    transform: translateY(calc(100% + var(--tc-composer-bottom)));
+  }
+  .agent-settings-with-save-bar {
+    padding-bottom: calc(var(--agent-save-bar-clearance) + var(--tc-composer-visible-nav-offset));
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .agent-config-save-bar, .agent-file-copy-notice { transition: none; }
 }
-
-.agent-settings-with-save-bar { padding-bottom: calc(var(--agent-save-bar-clearance) + var(--spacing) * 4); }
 
 /* Identity file chrome uses the same input surface and keeps filenames on one line. */
 :root {
@@ -5599,6 +5834,31 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 
 .agent-identity-preview-title { font-weight: var(--agent-identity-preview-title-weight); }
 
+.agent-pause-status {
+  --pause-travel-duration: calc(var(--motion-duration-instant) * 3);
+  width: calc(var(--pause-label-width, 0px) + var(--spacing) * 4);
+}
+.agent-pause-status[data-visible="false"] {
+  width: calc(var(--spacing) * 6);
+  opacity: 0;
+}
+.agent-pause-label { opacity: 0; }
+.agent-pause-label[data-active="true"] { opacity: 1; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .agent-pause-status {
+    transition: width var(--pause-travel-duration) var(--motion-ease-in-out),
+      opacity var(--pause-travel-duration) linear;
+  }
+  .agent-pause-label {
+    transition: opacity calc(var(--motion-duration-instant) / 2) linear;
+  }
+  .agent-pause-label[data-active="true"] {
+    transition-duration: var(--motion-duration-instant);
+    transition-delay: var(--motion-duration-fast);
+  }
+}
+
 /* Tighten the header’s surrounding vertical space by one spacing step per edge. */
 .agent-character-header {
   margin-block-start: calc(var(--spacing) * -1);
@@ -5608,13 +5868,24 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 :root { --agent-header-character-size: 102px; }
 .agent-header-character { width: var(--agent-header-character-size); height: var(--agent-header-character-size); }
 .agent-pin-row { --agent-pin-surface: var(--background); }
-.agent-contact-pin-row:is(:hover, :focus-within) { --agent-pin-surface: color-mix(in srgb, var(--accent) 60%, var(--background)); }
+.agent-contact-pin-row:is(:hover, :focus-within, [data-menu-open="true"]) { --agent-pin-surface: color-mix(in srgb, var(--accent) 60%, var(--background)); }
 .agent-contact-pin-row[data-selected="true"] { --agent-pin-surface: var(--accent); }
 .agent-roster-pin-row:is(:hover, :focus-within) { --agent-pin-surface: color-mix(in srgb, var(--accent) 50%, var(--background)); }
-.agent-chat-pin {
+.agent-chat-pin,
+.agent-contact-actions {
   background: var(--agent-pin-surface, transparent);
 }
-.agent-pin-row:is(:hover, :focus-within) .agent-pin-text {
+.agent-contact-actions::before {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 100%;
+  width: calc(var(--spacing) * 5);
+  background: linear-gradient(to right, transparent, var(--agent-pin-surface, transparent));
+}
+.agent-pin-row:not(.agent-contact-pin-row):is(:hover, :focus-within) .agent-pin-text {
   mask-image: linear-gradient(to right, var(--foreground) calc(100% - var(--spacing) * 10), transparent calc(100% - var(--spacing) * 2));
 }
 .agent-contact-create {
@@ -5622,11 +5893,10 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 }
 :root { --agent-contact-top-radius: 50%; }
 @media (pointer: coarse) {
-  .agent-pin-row .agent-pin-text {
+  .agent-pin-row:not(.agent-contact-pin-row) .agent-pin-text {
     mask-image: linear-gradient(to right, var(--foreground) calc(100% - var(--spacing) * 10), transparent calc(100% - var(--spacing) * 2));
   }
 }
-.agent-contact-pin-row[data-has-unread="true"] .agent-pin-text { mask-image: none; }
 
 /* Only the active row reserves space for its contextual Archive action. */
 .task-row-refreshed [data-task-archive] {
@@ -5816,6 +6086,7 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 .org-task-mask-card { fill: var(--org-mask-card); }
 @media (width < 48rem) {
   .agents-org-toolbar { padding: calc(var(--spacing) * 4); }
+  .agents-org-controls-reveal:not([data-visible="true"]) { display: none; }
   .paperclip-app-shell:has(.agents-org-surface) { display: flex; flex-direction: column; height: 100dvh; min-height: 0; overflow: hidden; }
   .paperclip-app-shell:has(.agents-org-surface) :is(.app-main-row, .app-content-row) { display: flex; flex: 1; min-height: 0; overflow: hidden; }
   .paperclip-app-shell:has(.agents-org-surface) .app-content-column { flex: 1; min-height: 0; }
@@ -5843,3 +6114,357 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 }
 .routine-table { min-width: max-content; }
 .routine-table-grid { display: grid; align-items: center; gap: calc(var(--spacing) * 3); }
+
+/* Animated connecting card for managed Slack setup. */
+:root {
+  --slack-connecting-track-width: calc(var(--spacing) * 18);
+  --slack-connecting-dot-size: calc(var(--spacing) * 1.5);
+  --slack-connecting-glow-width: calc(var(--spacing) * 64);
+  --slack-connecting-glow-height: calc(var(--spacing) * 32);
+  --slack-connecting-pill-radius: 9999px;
+  --slack-connecting-ring-duration: 2.4s;
+  --slack-connecting-ring-delay: calc(var(--slack-connecting-ring-duration) * 0.5);
+  --slack-connecting-beam-duration: 1.8s;
+  --slack-connecting-dot-duration: 1.4s;
+  --slack-connecting-dot-delay-step: 0.22s;
+  --slack-connecting-ellipsis-duration: 1.5s;
+  --slack-connecting-ellipsis-delay-step: 0.25s;
+  --slack-connecting-sheen-duration: 2.6s;
+  --slack-connecting-glow-duration: 2.8s;
+  --slack-connecting-accent: color-mix(in oklab, var(--foreground) 26%, transparent);
+  --slack-connecting-glow: color-mix(in oklab, var(--foreground) 7%, transparent);
+  --slack-connecting-sheen: color-mix(in oklab, var(--foreground) 45%, transparent);
+}
+@keyframes slack-connecting-sheen {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(200%); }
+}
+@keyframes slack-connecting-glow-pulse {
+  0%, 100% { opacity: 0.45; transform: translateX(-50%) scale(0.96); }
+  50% { opacity: 1; transform: translateX(-50%) scale(1.04); }
+}
+@keyframes slack-connecting-ring {
+  0% { transform: scale(1); opacity: 0.55; }
+  75%, 100% { transform: scale(1.22); opacity: 0; }
+}
+@keyframes slack-connecting-beam {
+  0% { transform: translateX(-120%); opacity: 0; }
+  20% { opacity: 1; }
+  80% { opacity: 1; }
+  100% { transform: translateX(220%); opacity: 0; }
+}
+@keyframes slack-connecting-dot {
+  0%, 80%, 100% { opacity: 0.25; transform: scale(0.8); }
+  35% { opacity: 1; transform: scale(1.15); }
+}
+@keyframes slack-connecting-ellipsis {
+  0%, 75%, 100% { opacity: 0.2; }
+  30% { opacity: 1; }
+}
+.slack-connecting-sheen {
+  pointer-events: none;
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  height: 1px;
+  overflow: hidden;
+}
+.slack-connecting-sheen::after {
+  content: "";
+  display: block;
+  width: 50%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, var(--slack-connecting-sheen), transparent);
+  animation: slack-connecting-sheen var(--slack-connecting-sheen-duration) var(--motion-ease-standard) infinite;
+}
+.slack-connecting-glow {
+  pointer-events: none;
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: var(--slack-connecting-glow-width);
+  height: var(--slack-connecting-glow-height);
+  transform: translateX(-50%);
+  background: radial-gradient(ellipse at top, var(--slack-connecting-glow) 0%, transparent 72%);
+  animation: slack-connecting-glow-pulse var(--slack-connecting-glow-duration) var(--motion-ease-standard) infinite;
+}
+.slack-connecting-ring {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-2xl);
+  border: 1px solid var(--slack-connecting-accent);
+  animation: slack-connecting-ring var(--slack-connecting-ring-duration) var(--motion-ease-out-expo) infinite;
+}
+.slack-connecting-ring-delayed {
+  animation-delay: var(--slack-connecting-ring-delay);
+}
+.slack-connecting-track {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--slack-connecting-track-width);
+  height: calc(var(--spacing) * 6);
+  flex-shrink: 0;
+}
+.slack-connecting-rail {
+  position: absolute;
+  inset-inline: 0;
+  top: 50%;
+  height: 1px;
+  transform: translateY(-50%);
+  background: var(--border);
+}
+.slack-connecting-beam {
+  position: absolute;
+  inset-inline: 0;
+  top: 50%;
+  height: 2px;
+  transform: translateY(-50%);
+  overflow: hidden;
+  border-radius: var(--slack-connecting-pill-radius);
+}
+.slack-connecting-beam::after {
+  content: "";
+  display: block;
+  width: 45%;
+  height: 100%;
+  border-radius: var(--slack-connecting-pill-radius);
+  background: linear-gradient(90deg, transparent, var(--foreground), transparent);
+  animation: slack-connecting-beam var(--slack-connecting-beam-duration) var(--motion-ease-standard) infinite;
+}
+.slack-connecting-dot {
+  width: var(--slack-connecting-dot-size);
+  height: var(--slack-connecting-dot-size);
+  border-radius: var(--slack-connecting-pill-radius);
+  background: var(--foreground);
+  box-shadow: 0 0 0 2px var(--card);
+  animation: slack-connecting-dot var(--slack-connecting-dot-duration) var(--motion-ease-standard) infinite;
+}
+.slack-connecting-dot-2 { animation-delay: var(--slack-connecting-dot-delay-step); }
+.slack-connecting-dot-3 { animation-delay: calc(var(--slack-connecting-dot-delay-step) * 2); }
+.slack-connecting-ellipsis-dot {
+  animation: slack-connecting-ellipsis var(--slack-connecting-ellipsis-duration) var(--motion-ease-standard) infinite;
+}
+.slack-connecting-ellipsis-dot-2 { animation-delay: var(--slack-connecting-ellipsis-delay-step); }
+.slack-connecting-ellipsis-dot-3 { animation-delay: calc(var(--slack-connecting-ellipsis-delay-step) * 2); }
+@media (prefers-reduced-motion: reduce) {
+  .slack-connecting-sheen::after,
+  .slack-connecting-glow,
+  .slack-connecting-ring,
+  .slack-connecting-beam::after,
+  .slack-connecting-dot,
+  .slack-connecting-ellipsis-dot {
+    animation: none;
+  }
+  .slack-connecting-sheen::after,
+  .slack-connecting-ring,
+  .slack-connecting-beam::after {
+    opacity: 0;
+  }
+  .slack-connecting-dot {
+    opacity: 0.55;
+    transform: none;
+  }
+  .slack-connecting-ellipsis-dot {
+    opacity: 1;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Sidebar "Connect apps" pinned footer CTA
+   ---------------------------------------------------------------------------
+   Sits directly above SidebarAccountMenu so it remains visible even when the
+   Recent Tasks list scrolls. Tiles rotate with a staggered scale-blur-tilt
+   wave and fan subtly on hover/focus.
+--------------------------------------------------------------------------- */
+:root {
+  --connect-apps-surface: color-mix(in oklab, var(--background) 72%, var(--primary-sidebar-background));
+  --connect-apps-surface-hover: var(--sidebar-accent);
+  --connect-apps-border: color-mix(in oklab, var(--foreground) 10%, transparent);
+  --connect-apps-border-hover: color-mix(in oklab, var(--foreground) 20%, transparent);
+  --connect-apps-foreground: color-mix(in oklab, var(--foreground) 80%, transparent);
+  --connect-apps-foreground-hover: var(--sidebar-accent-foreground);
+  --connect-apps-tile-bg: var(--background);
+  --connect-apps-tile-border: color-mix(in oklab, var(--foreground) 12%, transparent);
+  --connect-apps-tile-ring: var(--connect-apps-surface);
+  --connect-apps-tile-size: calc(var(--spacing) * 5);
+  --connect-apps-tile-icon-size: calc(var(--spacing) * 3);
+  --connect-apps-tile-overlap: calc(var(--spacing) * -1.25);
+  --connect-apps-tile-overlap-hover: calc(var(--spacing) * -0.5);
+  --connect-apps-tile-lift-hover: calc(var(--spacing) * -0.125);
+  --motion-connect-apps-enter: 340ms;
+  --motion-connect-apps-exit: 220ms;
+  --motion-connect-apps-stagger: 90ms;
+  --motion-ease-connect-apps-in: cubic-bezier(0.22, 1.28, 0.36, 1);
+  --motion-ease-connect-apps-out: cubic-bezier(0.4, 0, 1, 1);
+}
+
+.dark {
+  --connect-apps-surface: color-mix(in oklab, var(--foreground) 4%, var(--primary-sidebar-background));
+  --connect-apps-border: color-mix(in oklab, var(--foreground) 11%, transparent);
+  --connect-apps-border-hover: color-mix(in oklab, var(--foreground) 22%, transparent);
+  --connect-apps-tile-bg: color-mix(in oklab, var(--background) 85%, var(--muted));
+  --connect-apps-tile-border: color-mix(in oklab, var(--foreground) 14%, transparent);
+}
+
+.design-sidebar [data-sidebar-connect-apps],
+.design-sidebar [data-sidebar-account] {
+  background: transparent;
+}
+
+.design-sidebar .sidebar-connect-apps-link,
+.coordinator-workspace .sidebar-connect-apps-link {
+  font-size: var(--design-sidebar-label-size);
+  line-height: var(--design-sidebar-label-leading);
+}
+
+.design-sidebar .sidebar-connect-apps-link {
+  --connect-apps-surface-hover: var(--design-sidebar-item-highlight);
+  --connect-apps-foreground: var(--design-sidebar-item-foreground);
+  --connect-apps-foreground-hover: var(--design-sidebar-item-active-foreground);
+}
+
+.sidebar-connect-apps-link {
+  border: var(--task-row-rule-width) solid var(--connect-apps-border);
+  background: var(--connect-apps-surface);
+  color: var(--connect-apps-foreground);
+  transition:
+    background-color var(--motion-duration-fast) var(--motion-ease-standard),
+    border-color var(--motion-duration-fast) var(--motion-ease-standard),
+    color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+
+.sidebar-connect-apps-link:is(:hover, :focus-visible),
+.sidebar-connect-apps-link-active {
+  border-color: var(--connect-apps-border-hover);
+  background: var(--connect-apps-surface-hover);
+  color: var(--connect-apps-foreground-hover);
+}
+
+.sidebar-connect-apps-stack {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+}
+
+.sidebar-connect-apps-tile {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--connect-apps-tile-size);
+  height: var(--connect-apps-tile-size);
+  border-radius: var(--radius-sm);
+  border: var(--task-row-rule-width) solid var(--connect-apps-tile-border);
+  background: var(--connect-apps-tile-bg);
+  box-shadow: 0 0 0 calc(var(--task-row-rule-width) * 1.5) var(--connect-apps-tile-ring);
+  overflow: hidden;
+  transition:
+    margin-inline-start var(--motion-duration-base) var(--motion-ease-out),
+    transform var(--motion-duration-base) var(--motion-ease-out),
+    box-shadow var(--motion-duration-fast) var(--motion-ease-standard);
+}
+
+.sidebar-connect-apps-tile + .sidebar-connect-apps-tile {
+  margin-inline-start: var(--connect-apps-tile-overlap);
+}
+
+.sidebar-connect-apps-tile[data-slot-index="0"] {
+  --connect-apps-slot-delay: 0ms;
+  z-index: 3;
+}
+
+.sidebar-connect-apps-tile[data-slot-index="1"] {
+  --connect-apps-slot-delay: var(--motion-connect-apps-stagger);
+  z-index: 2;
+}
+
+.sidebar-connect-apps-tile[data-slot-index="2"] {
+  --connect-apps-slot-delay: calc(var(--motion-connect-apps-stagger) * 2);
+  z-index: 1;
+}
+
+.sidebar-connect-apps-link:is(:hover, :focus-visible) .sidebar-connect-apps-tile {
+  box-shadow: 0 0 0 calc(var(--task-row-rule-width) * 1.5) var(--connect-apps-surface-hover);
+  transform: translateY(var(--connect-apps-tile-lift-hover));
+}
+
+.sidebar-connect-apps-link:is(:hover, :focus-visible) .sidebar-connect-apps-tile + .sidebar-connect-apps-tile {
+  margin-inline-start: var(--connect-apps-tile-overlap-hover);
+}
+
+.sidebar-connect-apps-glyph {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sidebar-connect-apps-mark {
+  width: var(--connect-apps-tile-icon-size);
+  height: var(--connect-apps-tile-icon-size);
+  object-fit: contain;
+}
+
+.sidebar-connect-apps-fallback {
+  align-items: center;
+  justify-content: center;
+  width: var(--connect-apps-tile-icon-size);
+  height: var(--connect-apps-tile-icon-size);
+  font-size: var(--text-nano);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1;
+  color: var(--muted-foreground);
+  user-select: none;
+}
+
+.sidebar-connect-apps-glyph-out {
+  will-change: transform, opacity, filter;
+  animation: connect-apps-logo-out var(--motion-connect-apps-exit) var(--motion-ease-connect-apps-out) var(--connect-apps-slot-delay) both;
+}
+
+.sidebar-connect-apps-glyph-in {
+  will-change: transform, opacity, filter;
+  animation: connect-apps-logo-in var(--motion-connect-apps-enter) var(--motion-ease-connect-apps-in) var(--connect-apps-slot-delay) both;
+}
+
+@keyframes connect-apps-logo-out {
+  from {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+    filter: blur(0px);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.68) rotate(-10deg);
+    filter: blur(2px);
+  }
+}
+
+@keyframes connect-apps-logo-in {
+  from {
+    opacity: 0;
+    transform: scale(0.68) rotate(10deg);
+    filter: blur(2px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+    filter: blur(0px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-connect-apps-link,
+  .sidebar-connect-apps-tile {
+    transition: none;
+  }
+  .sidebar-connect-apps-glyph-out,
+  .sidebar-connect-apps-glyph-in {
+    animation: none;
+    will-change: auto;
+  }
+}

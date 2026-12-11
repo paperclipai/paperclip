@@ -12,6 +12,7 @@ import { currentNativeControllerIdentity } from "../native-runtime/native-restar
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 import { nativeRunnerCheckpointWriter } from "../native-runtime/native-runner-checkpoint.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
+import { HttpError } from "../../errors.js";
 import { readUpgradeReadiness, summarizeUpgradeReadiness } from "./upgrade-readiness.js";
 const idle = { activeRuns: 0, pendingWakes: 0, draining: false };
 const report = (patch: Partial<Parameters<typeof summarizeUpgradeReadiness>[0]> = {}) =>
@@ -19,6 +20,19 @@ const report = (patch: Partial<Parameters<typeof summarizeUpgradeReadiness>[0]> 
     before: { ...idle, activeRuns: 1 }, after: { ...idle, activeRuns: 1 },
     activeRunIds: ["remote"], controllerBootId: "this-boot", ...patch });
 describe("upgrade readiness", () => {
+  it("reports a census that exceeds its statement budget as temporarily unavailable, not as a crash", async () => {
+    const timeout = Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+    const failedQuery = Object.assign(new Error("Failed query: select ..."), { cause: timeout });
+    const db = { transaction: async () => { throw failedQuery; } } as unknown as Db;
+    const failure = await readUpgradeReadiness(db, { activeRunIds: new Set(), counters: () => idle }).then(() => null, error => error);
+    expect(failure).toBeInstanceOf(HttpError);
+    expect(failure).toMatchObject({ status: 503, cause: failedQuery,
+      details: { code: "upgrade_readiness_census_unavailable", reason: "statement_timeout", rememberedHeaders: false } });
+    expect(Number.isFinite(failure.details.elapsedMs)).toBe(true);
+    const refused = Object.assign(new Error("Failed query: select ..."), { cause: Object.assign(new Error("relation missing"), { code: "42P01" }) });
+    const other = { transaction: async () => { throw refused; } } as unknown as Db;
+    expect(await readUpgradeReadiness(other, { activeRunIds: new Set(), counters: () => idle }).then(() => null, error => error)).toBe(refused);
+  });
   it("allows a known recoverable execution without stopping admission", () => {
     expect(report()).toMatchObject({ ready: true, activeRuns: 1, recoverableRuns: 1, blockingRuns: 0, draining: false });
   });
@@ -417,11 +431,15 @@ postgresTests("upgrade readiness persisted execution evidence", () => {
       expect(await db.execute(sql`select 1 as value`)).toMatchObject([{ value: 1 }]);
       expect(performance.now() - unrelatedStarted).toBeLessThan(1_000);
       const failure = await result;
-      expect(failure?.cause?.code ?? failure?.code).toBe("57014");
-      expect(performance.now() - started).toBeGreaterThanOrEqual(1_800);
-      expect(performance.now() - started).toBeLessThan(5_000);
+      expect(failure).toBeInstanceOf(HttpError);
+      expect(failure).toMatchObject({ status: 503, details: { code: "upgrade_readiness_census_unavailable", reason: "lock_timeout" } });
+      expect(failure.details.elapsedMs).toBeGreaterThanOrEqual(900);
+      expect(failure.cause?.cause?.code ?? failure.cause?.code).toBe("55P03");
+      expect(performance.now() - started).toBeGreaterThanOrEqual(900);
+      expect(performance.now() - started).toBeLessThan(1_800);
       // maxConnections=1 means this cannot pass if the cancelled transaction keeps its connection.
       expect(await probeDb.execute(sql`show statement_timeout`)).toMatchObject([{ statement_timeout: "0" }]);
+      expect(await probeDb.execute(sql`show lock_timeout`)).toMatchObject([{ lock_timeout: "0" }]);
       expect(await probeDb.execute(sql`select 1 as value`)).toMatchObject([{ value: 1 }]);
     } finally {
       await lock.unsafe("rollback"); lock.release(); await probeDb.$client.end();

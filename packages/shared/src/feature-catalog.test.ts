@@ -36,6 +36,11 @@ describe("INSTANCE_FEATURE_CATALOG", () => {
     });
     expect(buildFeatureCatalogArtifact("2026.1020.0").features.enablePaperclipNotebook).toEqual({ tier: "managed" });
   });
+  it("enables chat connectors by default on Cloud while keeping self-hosted opt-in", () => {
+    expect(INSTANCE_FEATURE_CATALOG.enableChatConnectors).toMatchObject({
+      tier: "managed", cloudDefault: true, selfHostedDefault: false,
+    });
+  });
   it("covers exactly the boolean flag keys of the experimental settings schema", () => {
     expect([...INSTANCE_FEATURE_KEYS]).toEqual(schemaBooleanFlagKeys());
   });

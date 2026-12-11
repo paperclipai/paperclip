@@ -47,7 +47,7 @@ import {
   type AppGalleryDisplayEntry,
 } from "./app-definition-display";
 import { useReviewCount } from "./useReviewCount";
-import { connectionNameForCredentialPolicy, connectionTypeLabel } from "./connection-identity";
+import { connectionNameForCredentialPolicy, connectionTypeLabel, isConnectionAvailableToAgents } from "./connection-identity";
 import {
   ConnectionOwnerIdentity,
   connectionDisplayNameForOwner,
@@ -62,7 +62,7 @@ const BROWSE_HREF = "/apps";
 type StatusFilter = "all" | "attention";
 
 type AppStatus = {
-  label: "Healthy" | "Needs attention" | "Paused" | "Not connected" | "Retired";
+  label: "Healthy" | "Needs attention" | "Setup incomplete" | "Paused" | "Not connected" | "Retired";
   tone: "connected" | "attention" | "paused" | "not_connected";
 };
 
@@ -89,6 +89,12 @@ function statusFor(application: ToolApplication, connections: ToolConnection[]):
   if (connections.some(isRetiredComposioConnection)) return { label: "Retired", tone: "attention" };
   if (connections.length === 0) {
     return { label: "Not connected", tone: "not_connected" };
+  }
+  if (connections.every((connection) => connection.status === "draft" && (connection.firstSignInPending === true || connection.authKind !== "oauth"))) {
+    return { label: "Setup incomplete", tone: "attention" };
+  }
+  if (connections.every((connection) => connection.status === "draft")) {
+    return { label: "Needs attention", tone: "attention" };
   }
   if (
     application.status === "disabled" ||
@@ -132,7 +138,7 @@ export function Connections() {
 
   useEffect(() => {
     setBreadcrumbs([
-      { label: "Connectors", href: "/apps" },
+      { label: "Plugins", href: "/apps" },
       { label: "Connections" },
     ]);
     return () => setBreadcrumbs([]);
@@ -202,7 +208,7 @@ export function Connections() {
       const body = target.remainingConnectionCount > 0
         ? `${target.appName} still has ${target.remainingConnectionCount} active ${target.remainingConnectionCount === 1 ? "connection" : "connections"} available to agents.`
         : `${target.appName} is no longer available to agents and its credentials are deleted. Connecting it again needs a new sign-in or key.`;
-      pushToast(connectionRemovalToast({ title: "Connection deleted", body, providerAccess: removed?.removal?.providerAccess }));
+      pushToast(connectionRemovalToast({ title: "Connection deleted", body, providerAccess: removed?.removal?.providerAccess, signInRemoval: removed?.removal?.signInRemoval }));
       setConnectionToDelete(null);
     },
     onError: (error) =>
@@ -262,9 +268,7 @@ export function Connections() {
       const logoUrl = appDefinitionLogoUrl(resolvedGalleryEntry);
       const brandKey = appSourceSlug ?? application.name;
       const darkLogoUrl = appDefinitionDarkLogoUrl(resolvedGalleryEntry);
-      const agentAvailableConnectionCount = appConnections.filter(
-        (connection) => connection.status === "active" && connection.enabled,
-      ).length;
+      const agentAvailableConnectionCount = appConnections.filter(isConnectionAvailableToAgents).length;
       if (appConnections.length === 0) {
         return [{
           application,
@@ -298,7 +302,7 @@ export function Connections() {
           remainingAgentAvailableConnectionCount: Math.max(
             0,
             agentAvailableConnectionCount -
-              (connection.status === "active" && connection.enabled ? 1 : 0),
+              (isConnectionAvailableToAgents(connection) ? 1 : 0),
           ),
           status: statusFor(application, [connection]),
           actionCount: actionCountByConnection.get(`app:${connection.id}`) ?? 0,
@@ -407,7 +411,7 @@ export function Connections() {
             </button>
           )}
 
-          <div className={cn("overflow-hidden rounded-lg border border-border", ANALYTICS_MASK_CLASS)}>
+          <div className={cn("max-w-full overflow-x-auto rounded-lg border border-border", ANALYTICS_MASK_CLASS)}>
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b border-border bg-muted/40 text-left text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">

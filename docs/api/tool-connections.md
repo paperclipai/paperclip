@@ -5,6 +5,38 @@ summary: Remove a connection or one of its grants, cancel a first sign-in, read 
 
 Removing a connection or a grant always completes in Paperclip. The response says what happened at the provider when Paperclip can ask the provider to end access.
 
+## List Tool Gallery
+
+```
+GET /api/companies/{companyId}/tools/gallery
+```
+
+The caller needs company access and `connections:read`. The `200` response returns the company's available app catalog (`apps`, `pluginApps`), setup capabilities, credential sources, and OAuth callback URLs:
+
+- `oauthCallbackUrl` (optional string) — this Paperclip instance's direct OAuth callback URL (`<origin>/api/tools/oauth/callback`), used by curated apps and direct custom MCP OAuth flows. Omitted when the request origin does not support OAuth redirects.
+- `mcpOAuthCallbackUrl` (optional string) — fixed Paperclip Cloud OAuth callback relay URL advertised by the configured Paperclip Cloud connector broker (for example `https://my.paperclip.app/v1/connector/oauth/mcp/callback`). Present only when the broker advertises the `mcpOAuthRelay` capability for this instance; omitted on self-hosted instances and whenever the relay is disabled or unavailable. When present, new custom remote MCP connections (DCR, CIMD, and newly registered manual OAuth clients) use this fixed callback URL while PKCE verifiers, client credentials, and token exchanges remain on the Paperclip instance. Existing manual custom OAuth clients that were already registered against `oauthCallbackUrl` (including legacy manual clients without a recorded `clientRedirectUri`) continue to use the direct callback.
+
+## List Connections
+
+```
+GET /api/companies/{companyId}/tools/connections
+```
+
+The caller needs company access and `connections:read`. The `200` response has
+a `connections` array containing the connections visible to the caller.
+
+For board users, the response also has `hiddenCount`, a nonnegative integer
+that counts company connections omitted from the array. This includes another
+user's draft connection and connections whose plugin is unavailable. A zero
+count means the response did not omit any connection at the time of the check.
+Agent responses do not include this field.
+
+Older servers can omit `hiddenCount`. An absent count means completeness is
+unknown; callers must not treat it as zero. In particular, the session replay
+source check keeps work content masked when the count is missing or positive.
+The count and the connection list are separate queries, so concurrent changes
+can temporarily make them differ.
+
 ## Remove a Connection
 
 ```

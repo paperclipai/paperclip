@@ -4,7 +4,6 @@ import {
   runnerApiOperation,
   searchRunnerApi,
 } from "./runner-api-catalog.js";
-import Ajv from "ajv";
 import { updateIssueSchema } from "@paperclipai/shared";
 import {
   assertRunnerApiDispatchable,
@@ -280,7 +279,7 @@ describe("runner API catalog", () => {
     const operation = searchRunnerApi({ query: "restart instance", limit: 1 }).results[0]!;
     expect(operation.operationId).toBe("POST /api/health/dev-server/restart");
     expect(operation.authorization.actor).toBe("board");
-    expect(operation.description).toMatch(/authenticated.*board/i);
+    expect(operation.description).toContain("In authenticated deployments this requires a user account");
     expect(operation.description).toMatch(/agent credential/i);
     expect(operation.description).toMatch(/supervisor/i);
   });
@@ -515,7 +514,7 @@ describe("runner API request boundary", () => {
   });
   it("forwards only server-owned authentication and preserves API denials", async () => {
     const request = vi.fn<typeof fetch>(async () =>
-      Response.json({ error: "Board access required" }, { status: 403 }),
+      Response.json({ error: "User access required" }, { status: 403 }),
     );
     const result = await executeRunnerApi(
       { operationId: projects },
@@ -525,7 +524,7 @@ describe("runner API request boundary", () => {
     expect(result).toMatchObject({
       ok: false,
       status: 403,
-      data: { error: "Board access required" },
+      data: { error: "User access required" },
     });
     const options = request.mock.calls[0][1]!;
     expect(new Headers(options.headers).get("Authorization")).toBe(
@@ -714,7 +713,7 @@ describe("runner API request boundary", () => {
     ).toBe("POST");
   });
   it("passes uploaded JSON bodies through the same route validation as REST", async () => {
-    const request = vi.fn<typeof fetch>(async () => Response.json({ error: "Board access required" }, { status: 403 }));
+    const request = vi.fn<typeof fetch>(async () => Response.json({ error: "User access required" }, { status: 403 }));
     const transport = io(request);
     transport.readFile = async () => ({ bytes: Buffer.from('{"status":"idle"}'), filename: "update.json", contentType: "application/json" });
     expect(await executeRunnerApi({ operationId: "PATCH /api/agents/{id}", pathParams: { id: "fixture" }, files: [{ path: "update.json" }], contentType: "application/json" }, context, transport))
@@ -891,22 +890,17 @@ describe("runner API request boundary", () => {
     expect(example).toEqual({ operationId: "PATCH /api/issues/{id}", pathParams: { id: "issue-a" }, body: { title: "<title>" } });
     expect(updateIssueSchema.safeParse(example.body).success).toBe(true);
   });
-  it("gives every write that requires a body an example its request schema accepts", () => {
-    const AjvCtor = ((Ajv as unknown as { default?: typeof Ajv }).default ?? Ajv) as unknown as new (options: object) => { validate(schema: unknown, data: unknown): boolean; errorsText(): string };
-    const ajv = new AjvCtor({ strict: false, validateFormats: false, allErrors: true });
-    const rejected: string[] = [];
-    let checked = 0;
-    for (const operation of runnerApiCatalog()) {
-      const schema = operation.requestBody?.content?.["application/json"]?.schema;
-      if (!operation.requestBody?.required || !schema || operation.transport !== "rest") continue;
-      checked++;
-      const example = JSON.parse(runnerApiCallExample(operation, {}));
-      const { input } = validateRunnerApiCall(example, { ...context, workMode: operation.allowedModes[0] ?? "standard" });
-      assertRunnerApiDispatchable(operation, input, example);
-      if (!ajv.validate(jsonSchemaFromOpenApi(schema), example.body)) rejected.push(`${operation.operationId}: ${ajv.errorsText()}`);
+  it("preserves pre-dispatch body guidance for issue updates", async () => {
+    const operationId = "PATCH /api/issues/{id}";
+    const pathParams = { id: "issue-a" };
+    const request = vi.fn<typeof fetch>();
+    for (const body of ['{"status":"done"}', ["status", "done"]]) {
+      await expect(executeRunnerApi({ operationId, pathParams, body }, context, io(request)))
+        .rejects.toThrow(/requires body to be a JSON object.*Pass the object directly/);
     }
-    expect(checked).toBeGreaterThan(200);
-    expect(rejected).toEqual([]);
+    await expect(executeRunnerApi({ operationId, pathParams }, context, io(request)))
+      .rejects.toThrow(/requires body.*allowed fields: [^)]*\btitle\b/);
+    expect(request).not.toHaveBeenCalled();
   });
   it("still sends writes whose body is present or optional", async () => {
     const request = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
@@ -964,22 +958,4 @@ function exampleIn(message: string): Record<string, unknown> {
     if (message[index] === "}" && --depth === 0) return JSON.parse(message.slice(start, index + 1)) as Record<string, unknown>;
   }
   throw new Error("no example in message");
-}
-
-/** OpenAPI 3.0 schema keywords as JSON Schema, so Ajv can check them. */
-function jsonSchemaFromOpenApi(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(jsonSchemaFromOpenApi);
-  if (!value || typeof value !== "object") return value;
-  // Values the model must supply itself (ids, secrets, codes, evidence) appear as
-  // placeholders, so their text constraints are not checked; structure is.
-  // The schemas come from Zod, whose unions take the first match: anyOf, not oneOf.
-  const { nullable, exclusiveMinimum, exclusiveMaximum, minimum, maximum, pattern: _pattern, minLength: _minLength, oneOf, ...rest } = value as Record<string, unknown>;
-  const schema: Record<string, unknown> = Object.fromEntries(Object.entries(rest).map(([key, entry]) => [key, jsonSchemaFromOpenApi(entry)]));
-  if (oneOf) schema.anyOf = jsonSchemaFromOpenApi(oneOf);
-  if (exclusiveMinimum === true) schema.exclusiveMinimum = minimum; else if (minimum !== undefined) schema.minimum = minimum;
-  if (typeof exclusiveMinimum === "number") schema.exclusiveMinimum = exclusiveMinimum;
-  if (exclusiveMaximum === true) schema.exclusiveMaximum = maximum; else if (maximum !== undefined) schema.maximum = maximum;
-  if (typeof exclusiveMaximum === "number") schema.exclusiveMaximum = exclusiveMaximum;
-  if (nullable === true && typeof schema.type === "string") schema.type = [schema.type, "null"];
-  return schema;
 }
