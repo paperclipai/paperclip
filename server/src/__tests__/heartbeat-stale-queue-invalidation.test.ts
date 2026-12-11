@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { setImmediate as immediate } from "node:timers/promises";
 import * as runState from "../services/heartbeat/run-state.js";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   authUsers,
   agentWakeupRequests,
+  activityLog,
   agentRuntimeState,
   companies,
   companyMemberships,
@@ -88,6 +89,18 @@ async function ensureIssueRelationsTable(db: ReturnType<typeof createDb>) {
       "updated_at" timestamptz NOT NULL DEFAULT now()
     );
   `));
+}
+
+function nextUtcMidnightIso(now = new Date()) {
+  return new Date(Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate() + 1,
+    0,
+    0,
+    0,
+    0,
+  )).toISOString();
 }
 
 async function waitForCondition(fn: () => Promise<boolean>, timeoutMs = 3_000) {
@@ -1208,13 +1221,23 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       contextSnapshot: {},
     });
 
+    const onSkip = vi.fn();
+    const expectedResetsAt = nextUtcMidnightIso();
     const run = await heartbeat.wakeup(agentId, {
       source: "on_demand",
       triggerDetail: "manual",
+      onSkip,
     });
 
     expect(run).toBeNull();
     expect(mockAdapterExecute).not.toHaveBeenCalled();
+    expect(onSkip).toHaveBeenCalledWith("heartbeat.daily_run_limit", {
+      reason: "heartbeat.daily_run_limit",
+      observed: 1,
+      limit: 1,
+      resetsAt: expectedResetsAt,
+      automaticRetry: false,
+    });
 
     const [wakeup] = await db
       .select({
@@ -1231,11 +1254,140 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     });
     expect(wakeup?.payload).toMatchObject({
       heartbeatSkip: {
+        reason: "Per-agent heartbeat daily cap reached before adapter invocation.",
         observed: 1,
         limit: 1,
+        resetsAt: expectedResetsAt,
+        automaticRetry: false,
       },
     });
+
+    const activities = await db
+      .select({
+        action: activityLog.action,
+        entityType: activityLog.entityType,
+        entityId: activityLog.entityId,
+        details: activityLog.details,
+      })
+      .from(activityLog)
+      .where(and(
+        eq(activityLog.action, "heartbeat.daily_cap_wake_skipped"),
+        eq(activityLog.entityType, "agent"),
+        eq(activityLog.entityId, agentId),
+      ));
+    expect(activities).toEqual([
+      expect.objectContaining({
+        details: expect.objectContaining({
+          reason: "heartbeat.daily_run_limit",
+          observed: 1,
+          limit: 1,
+          resetsAt: expectedResetsAt,
+          automaticRetry: false,
+        }),
+      }),
+    ]);
   });
+
+  it.each(["on_demand", "timer"] as const)(
+    "reports issue-path daily cap details and records activity for %s wakes",
+    async (source) => {
+      const { companyId, agentId } = await seedCompanyAndAgent({
+        heartbeatConfig: {
+          enabled: true,
+          maxDailyRuns: 1,
+        },
+      });
+      const issueId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Daily-cap issue",
+        status: "in_progress",
+        priority: "high",
+        assigneeAgentId: agentId,
+      });
+      await db.insert(heartbeatRuns).values({
+        id: randomUUID(),
+        companyId,
+        agentId,
+        invocationSource: "on_demand",
+        triggerDetail: "manual",
+        status: "succeeded",
+        createdAt: new Date(),
+        startedAt: new Date(),
+        finishedAt: new Date(),
+        contextSnapshot: {},
+      });
+
+      const onSkip = vi.fn();
+      const expectedResetsAt = nextUtcMidnightIso();
+      const run = await heartbeat.wakeup(agentId, {
+        source,
+        triggerDetail: source === "timer" ? "system" : "manual",
+        payload: { issueId },
+        onSkip,
+      });
+
+      expect(run).toBeNull();
+      expect(mockAdapterExecute).not.toHaveBeenCalled();
+      expect(onSkip).toHaveBeenCalledWith("heartbeat.daily_run_limit", {
+        reason: "heartbeat.daily_run_limit",
+        observed: 1,
+        limit: 1,
+        resetsAt: expectedResetsAt,
+        automaticRetry: false,
+      });
+
+      const [wakeup] = await db
+        .select({
+          status: agentWakeupRequests.status,
+          reason: agentWakeupRequests.reason,
+          payload: agentWakeupRequests.payload,
+        })
+        .from(agentWakeupRequests)
+        .where(and(
+          eq(agentWakeupRequests.agentId, agentId),
+          eq(agentWakeupRequests.reason, "heartbeat.daily_run_limit"),
+        ));
+      expect(wakeup).toMatchObject({
+        status: "skipped",
+        reason: "heartbeat.daily_run_limit",
+        payload: {
+          heartbeatSkip: {
+            reason: "Per-agent heartbeat daily cap reached before adapter invocation.",
+            observed: 1,
+            limit: 1,
+            resetsAt: expectedResetsAt,
+            automaticRetry: false,
+          },
+        },
+      });
+
+      const activities = await db
+        .select({
+          action: activityLog.action,
+          entityType: activityLog.entityType,
+          entityId: activityLog.entityId,
+          details: activityLog.details,
+        })
+        .from(activityLog)
+        .where(and(
+          eq(activityLog.action, "heartbeat.daily_cap_wake_skipped"),
+          eq(activityLog.entityType, "issue"),
+          eq(activityLog.entityId, issueId),
+        ));
+      expect(activities).toHaveLength(source === "on_demand" ? 1 : 0);
+      if (source === "on_demand") {
+        expect(activities[0]?.details).toMatchObject({
+          reason: "heartbeat.daily_run_limit",
+          observed: 1,
+          limit: 1,
+          resetsAt: expectedResetsAt,
+          automaticRetry: false,
+        });
+      }
+    },
+  );
 
   it("treats zero daily run cap as a hard stop", async () => {
     const { agentId } = await seedCompanyAndAgent({

@@ -174,7 +174,25 @@ Manually triggers a wakeup or heartbeat for the agent.
 
 - Both endpoints return `202` with the created run when a run is admitted, or `202` with a skipped response when the wake is skipped.
 - `paperclip_runner` agents require task scope (`issueId`, `taskId`, or `taskKey`). A taskless wake (including a payload containing only `commentId` or an empty body) does not create a run; it records a skipped wakeup receipt with reason `heartbeat.task_required`.
-- When a taskless wake is skipped for that reason, `POST /api/agents/{agentId}/wakeup` returns `202` with `{ status: "skipped", reason: "task_required", message, issueId: null, executionRunId: null, executionAgentId: null, executionAgentName: null }`. The legacy `POST /api/agents/{agentId}/heartbeat/invoke` endpoint returns `202` with `{ status: "skipped" }`.
+- When a taskless wake is skipped for that reason, `POST /api/agents/{agentId}/wakeup` returns `202` with `{ status: "skipped", reason: "task_required", message, issueId: null, executionRunId: null, executionAgentId: null, executionAgentName: null }`.
+- The legacy `POST /api/agents/{agentId}/heartbeat/invoke` endpoint returns `202` with `{ "status": "skipped" }` for both taskless and daily-cap skips.
+
+### Daily cap skips
+
+When a wake is skipped because the agent reached its daily cap, `POST /api/agents/{agentId}/wakeup` returns `202` with `status: "skipped"` and the following fields.
+
+| Field | Value |
+| --- | --- |
+| `reason` | `heartbeat.daily_run_limit` for the run cap or `heartbeat.daily_cost_limit` for the cost cap. |
+| `observed` | The agent's usage in the current UTC day. The run cap counts runs that started during that day, excluding queued runs and runs scheduled to retry. The cost cap uses cents, which can be fractional. |
+| `limit` | The configured cap in the same units as `observed`. |
+| `resetsAt` | The next UTC midnight (`00:00 UTC`) as an ISO 8601 timestamp. |
+| `automaticRetry` | `false`. Paperclip records the skip and does not retry this wake when usage resets. |
+| `message` | A human-readable description of the cap and retry behavior. |
+| `issueId` | The issue ID from the wake payload, if present, or `null`. |
+| `executionRunId`, `executionAgentId`, `executionAgentName` | `null`. This wake created no run. |
+
+To try again, submit a new wake after the reset or after an operator changes the cap. A cap of zero continues to block wakes after the daily reset.
 
 ## Stop a Run
 

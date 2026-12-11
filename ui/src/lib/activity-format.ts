@@ -241,6 +241,14 @@ function readText(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+export const DAILY_CAP_WAKE_GUIDANCE = "Usage resets at 00:00 UTC. This wake will need to be requested again.";
+
+function dailyCapWakeLimit(details: ActivityDetails): string {
+  if (details?.reason === "heartbeat.daily_run_limit") return "daily run limit";
+  if (details?.reason === "heartbeat.daily_cost_limit") return "daily cost limit";
+  return "daily limit";
+}
+
 function googleProviderAccessResult(details: ActivityDetails): string | null {
   const access = asRecord(details?.providerAccess);
   return access?.provider === "google" ? readText(access.result) : null;
@@ -262,6 +270,7 @@ export function formatActivityEntityLabel(entityType: string, details?: Record<s
 }
 
 export function formatActivityOutcome(action: string, details?: Record<string, unknown> | null): string | null {
+  if (action === "heartbeat.daily_cap_wake_skipped") return formatIssueActivityAction(action, details);
   if (action === "tool_application.archived" && details?.reason === "last_connection_removed") {
     return "Its last connection was removed.";
   }
@@ -525,6 +534,7 @@ export function formatActivityVerb(
   details?: Record<string, unknown> | null,
   options: ActivityFormatOptions = {},
 ): string {
+  if (action === "heartbeat.daily_cap_wake_skipped") return `skipped a wake at the ${dailyCapWakeLimit(details)} on`;
   if (action.startsWith("tool_gateway.")) {
     const tool = formatToolLabel(details);
     const isTest = details?.source === "test";
@@ -581,6 +591,10 @@ export function formatIssueActivityAction(
     forIssueDetail: true,
   });
   if (structuredChange) return structuredChange;
+
+  if (action === "heartbeat.daily_cap_wake_skipped") {
+    return `Skipped the agent wake at its ${dailyCapWakeLimit(details)}. ${DAILY_CAP_WAKE_GUIDANCE}`;
+  }
 
   if (action === "issue.accepted_plan_decomposition_updated") {
     const detail = formatAcceptedPlanDecompositionDetail(details);
