@@ -1,3 +1,5 @@
+import { withBasePath } from "@/lib/base-path";
+import { appBasePath } from "@/lib/base-path-boot";
 import type { ComponentType } from "react";
 
 /**
@@ -37,11 +39,14 @@ function OpenAiBlossom({ className }: { className?: string }) {
   );
 }
 
+const GROK_MASK = `url("${withBasePath("/brands/adapters/grok.svg", appBasePath)}")`;
+
 function GrokMark({ className }: { className?: string }) {
   return (
     <span
       aria-hidden
-      className={`block bg-current mask-[url('/brands/adapters/grok.svg')] mask-contain mask-center mask-no-repeat ${className ?? ""}`}
+      className={`block bg-current mask-contain mask-center mask-no-repeat ${className ?? ""}`}
+      style={{ maskImage: GROK_MASK, WebkitMaskImage: GROK_MASK }}
     />
   );
 }
@@ -62,5 +67,5 @@ export function ModelSourceMark({
   if (Inline) return <Inline className="size-full" />;
   const brand = MODEL_SOURCE_BRAND_MARKS[type];
   if (!brand) return <Fallback className="size-full" />;
-  return <img src={brand} alt="" className="size-full" />;
+  return <img src={withBasePath(brand, appBasePath)} alt="" className="size-full" />;
 }

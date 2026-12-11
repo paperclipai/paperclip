@@ -1,3 +1,5 @@
+import { withBasePath } from "@/lib/base-path";
+import { appBasePath } from "@/lib/base-path-boot";
 import { useEffect, useState } from "react";
 import { loadLocalAppBrandAssets, type LocalAppBrandAssets } from "@/lib/app-brand-assets";
 import { cn } from "@/lib/utils";
@@ -109,7 +111,7 @@ export function AppLogo({
           <>
             {lightLogoUrlForRender ? (
               <img
-                src={lightLogoUrlForRender}
+                src={withBasePath(lightLogoUrlForRender, appBasePath)}
                 alt=""
                 width={size}
                 height={size}
@@ -129,7 +131,7 @@ export function AppLogo({
             )}
             {darkLogoUrlForRender ? (
               <img
-                src={darkLogoUrlForRender}
+                src={withBasePath(darkLogoUrlForRender, appBasePath)}
                 alt=""
                 width={size}
                 height={size}
@@ -150,7 +152,7 @@ export function AppLogo({
           </>
         ) : (
           <img
-            src={fallbackLogoUrl}
+            src={withBasePath(fallbackLogoUrl, appBasePath)}
             alt=""
             width={size}
             height={size}

@@ -13,6 +13,7 @@ import { writeConnectionCredential } from "../../../connection-credentials.js";
 import { logActivity } from "../../../activity-log.js";
 import { object, providerFailure, type SlackRegistrationStore, type SlackSetupActor } from "./registration.js";
 import { developmentSlackManager, type SlackManagerClient } from "./development-manager.js";
+import { slackManagedOAuthCallbackUrl } from "./callback-urls.js";
 
 export const SLACK_MANAGER_STATE_PREFIX = "slack-manager.";
 function isManagedSetupDisabled(value: string | undefined): boolean {
@@ -65,7 +66,7 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
     const grants = managedAvailable && managerAppId ? await db.select().from(chatSlackManagerGrants).where(and(eq(chatSlackManagerGrants.companyId, companyId), eq(chatSlackManagerGrants.userId, actor.userId), eq(chatSlackManagerGrants.status, "active"), eq(chatSlackManagerGrants.managerAppId, managerAppId))) : [];
     return { managedAvailable, defaultMethod: defaultMethod(), workspaces: grants.map(g => ({ grantId: g.id, workspaceId: g.workspaceId, workspaceName: g.workspaceName, userId: g.slackUserId })) };
   }
-  const callbackUri = () => `${origin(options.publicOrigin())}/api/chat-slack/managed/oauth/callback`;
+  const callbackUri = () => slackManagedOAuthCallbackUrl(origin(options.publicOrigin()));
   async function authorize(endpointId: string, actor: SlackSetupActor) {
     const client = await requiredBroker();
     return options.withLock(endpointId, async lease => {

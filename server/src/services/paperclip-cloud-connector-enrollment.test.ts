@@ -136,6 +136,33 @@ describe("Paperclip Cloud self-host enrollment", () => {
     })).rejects.toThrow(/invalid enrollment destination/);
   });
 
+  it("sends the broker a return URI under the configured base path", async () => {
+    vi.stubEnv("PAPERCLIP_BASE_PATH", "/_paperclip");
+    const request = vi.fn(async (_url: string, init?: RequestInit) => Response.json({
+      enrollmentId: "enroll-base-path",
+      verificationUrl: "https://my.example.test/connections/enroll?id=enroll-base-path",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }, { status: 201 }));
+
+    try {
+      await startPaperclipCloudConnectorEnrollment({
+        origin: "https://private.example.test",
+        companyId: "company-test",
+        env: {
+          PAPERCLIP_CLOUD_CONNECTOR_BASE_URL: "https://my.example.test",
+          PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT: "development",
+        },
+        request: request as unknown as typeof fetch,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    const body = JSON.parse(String(request.mock.calls[0]![1]!.body)) as { origin: string; returnUri: string };
+    expect(body.origin).toBe("https://private.example.test");
+    expect(body.returnUri).toBe("https://private.example.test/_paperclip/api/tools/oauth/cloud-connector/enrollment-callback");
+  });
+
   it("serializes overlapping starts and reuses one unexpired enrollment", async () => {
     let releaseBroker!: () => void;
     const brokerMayRespond = new Promise<void>((resolve) => {

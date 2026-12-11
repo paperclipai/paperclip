@@ -4,6 +4,7 @@ import { runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
 import { runnerApiOperation, type RunnerApiOperation } from "./runner-api-catalog.js";
 import { captureRunnerApiResponse, type RunnerApiResponseBody } from "./runner-api-response.js";
 import { RUNNER_API_CAPTURE_BUSY, RUNNER_API_CAPTURE_RETRY_AFTER_SECONDS, RUNNER_API_RESPONSE_MAX_BYTES, RunnerApiResponseCleanupError, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
+import { resolveConfiguredBasePath } from "../../base-path.js";
 
 /** Request/upload bound only. Response capture has a separate streamed limit. */
 export const RUNNER_API_MAX_BYTES = 10 * 1024 * 1024;
@@ -214,8 +215,9 @@ export function runnerApiUrl(operation: RunnerApiOperation, input: RunnerApiCall
     if (!value || value === "." || value === ".." || /[\\/\x00-\x1f]/.test(value) || /%[0-9a-f]{2}/i.test(value)) throw badRequest(`Invalid or missing path parameter: ${name}`);
     return encodeURIComponent(value);
   });
-  const url = new URL(path, origin.origin);
-  if (url.origin !== origin.origin || !url.pathname.startsWith("/api/")) throw badRequest("Invalid API path");
+  const prefix = resolveConfiguredBasePath();
+  const url = new URL(`${prefix}${path}`, origin.origin);
+  if (url.origin !== origin.origin || !url.pathname.startsWith(`${prefix}/api/`)) throw badRequest("Invalid API path");
   for (const [key, value] of Object.entries(input.query ?? {})) {
     if (value === undefined || value === null) continue;
     const parameter = operation.parameters.find((entry) => entry.in === "query" && entry.name === key);

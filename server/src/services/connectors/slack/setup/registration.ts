@@ -12,6 +12,7 @@ import { instanceSettingsService } from "../../../instance-settings.js";
 import { secretService } from "../../../secrets.js";
 import { writeConnectionCredential } from "../../../connection-credentials.js";
 import type { CredentialMutationLeaseGuard } from "../../../chat-credential-mutation-lease.js";
+import { slackChatOAuthCallbackUrl } from "./callback-urls.js";
 
 export interface SlackSetupActor { userId: string; sessionId: string | null; bypassPermissionCheck: boolean; managementContext?: ConnectionManagementContext }
 export type Registration = typeof chatSlackRegistrations.$inferSelect;
@@ -55,7 +56,7 @@ export function createSlackRegistrationStore(db: Db, options: SlackSetupOptions)
       throw badRequest("Slack setup requires a configured public HTTPS origin");
     return url.origin;
   }
-  const callbackUri = () => `${origin(options.publicOrigin())}/api/chat-slack/oauth/callback`;
+  const callbackUri = () => slackChatOAuthCallbackUrl(origin(options.publicOrigin()));
   async function registration(endpointId: string) {
     return (await db.select().from(chatSlackRegistrations).where(eq(chatSlackRegistrations.endpointId, endpointId)))[0];
   }

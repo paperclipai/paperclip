@@ -113,6 +113,7 @@ import { redactRemoteUrlCredential } from "../services/remote-url-credentials.js
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
 import { createAgentGrantStore, dedicatedIdentityAgentIds } from "../services/tool-access/connections/agent-grant.js";
 import type { heartbeatService } from "../services/heartbeat.js";
+import { paperclipCallbackUrl, prefixBasePath } from "../middleware/base-path.js";
 
 const COMPANY_INSTALL_DENIAL_REASON =
   "Only someone who can configure this connection can choose this.";
@@ -236,6 +237,7 @@ export function connectionIntentOAuthOutcomeHtml(input: {
   code?: string | null;
   providerError?: string | null;
   recovery?: { installationUrl: string | null; managementUrl: string | null } | null;
+  basePath?: string;
 }) {
   // The callback window is only a signal. Connection identity and every
   // authorization URL stay server-side; the opener refreshes the task from the
@@ -256,7 +258,7 @@ export function connectionIntentOAuthOutcomeHtml(input: {
   const issuePath = input.issueId
     ? `/issues/${encodeURIComponent(input.issueId)}`
     : "/issues";
-  const fallback = JSON.stringify(issuePath);
+  const fallback = JSON.stringify(prefixBasePath(issuePath, input.basePath ?? ""));
   const openerOrigin = (() => {
     if (!input.openerOrigin) return null;
     try {
@@ -288,11 +290,11 @@ function normalizeCloudConnectorEnrollmentReturnTo(returnTo?: string | null): st
   }
 }
 
-export function cloudConnectorEnrollmentOutcomeHtml(issuePrefix: string, returnTo: string, issueId?: string): string {
+export function cloudConnectorEnrollmentOutcomeHtml(issuePrefix: string, returnTo: string, issueId?: string, basePath = ""): string {
   const fallbackPath = issueId
     ? `/${encodeURIComponent(issuePrefix)}/issues/${encodeURIComponent(issueId)}`
     : cloudConnectorEnrollmentReturnPath(issuePrefix, returnTo);
-  const fallback = JSON.stringify(fallbackPath).replaceAll("<", "\\u003c");
+  const fallback = JSON.stringify(prefixBasePath(fallbackPath, basePath)).replaceAll("<", "\\u003c");
   // This document is served only after server-verified enrollment. The parent
   // independently re-reads enrollment status; browser messages grant no access.
   return `<!doctype html><html><head><meta charset="utf-8"><title>Paperclip connected</title></head><body><p>Paperclip is connected. Return to your task to finish connecting the app.</p><script>if(window.opener&&window.opener!==window){window.close();}else{const link=document.createElement("a");link.href=${fallback};link.textContent=${JSON.stringify(issueId ? "Return to task" : "Continue setup")};document.body.append(link);}</script></body></html>`;
@@ -409,7 +411,7 @@ export function toolAccessRoutes(
       recovery?: { installationUrl: string | null; managementUrl: string | null } | null;
     },
   ) {
-    res.type("html").send(connectionIntentOAuthOutcomeHtml(input));
+    res.type("html").send(connectionIntentOAuthOutcomeHtml({ ...input, basePath: res.req.paperclipBasePath ?? "" }));
   }
 
   function configuredPublicBaseUrl() {
@@ -553,7 +555,7 @@ export function toolAccessRoutes(
         { code: "oauth_redirect_origin_unsupported" },
       );
     }
-    return new URL("/api/tools/oauth/callback", baseUrl).toString();
+    return paperclipCallbackUrl("/api/tools/oauth/callback", baseUrl);
   }
 
   function oauthBrowserOrigin(req: Request) {
@@ -1445,7 +1447,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
           eq(issueThreadInteractions.addresseeUserId, req.actor.userId ?? ""),
           eq(issueThreadInteractions.kind, "connection_intent"),
         )).limit(1) : [];
-      res.type("html").send(cloudConnectorEnrollmentOutcomeHtml(company.issuePrefix, returnTo, interaction?.issueId));
+      res.type("html").send(cloudConnectorEnrollmentOutcomeHtml(company.issuePrefix, returnTo, interaction?.issueId, req.paperclipBasePath ?? ""));
       return;
     }
     res.redirect(303, cloudConnectorEnrollmentReturnPath(company.issuePrefix, returnTo));
@@ -1459,6 +1461,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const pendingState = state ? await svc.peekOAuthState(state) : null;
     if (!pendingState && req.get("accept")?.includes("text/html") === true) {
       res.type("html").send(connectionIntentOAuthOutcomeHtml({
+        basePath: req.paperclipBasePath ?? "",
         interactionId: null,
         issueId: null,
         outcome: "failed",
@@ -1613,6 +1616,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const pendingState = state ? await svc.peekOAuthState(state) : null;
     if (!pendingState && req.get("accept")?.includes("text/html") === true) {
       res.type("html").send(connectionIntentOAuthOutcomeHtml({
+        basePath: req.paperclipBasePath ?? "",
         interactionId: null,
         issueId: null,
         outcome: "failed",
@@ -1722,6 +1726,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const pendingState = state ? await svc.peekOAuthState(state) : null;
     if (!pendingState && req.get("accept")?.includes("text/html") === true) {
       res.type("html").send(connectionIntentOAuthOutcomeHtml({
+        basePath: req.paperclipBasePath ?? "",
         interactionId: null,
         issueId: null,
         outcome: "failed",

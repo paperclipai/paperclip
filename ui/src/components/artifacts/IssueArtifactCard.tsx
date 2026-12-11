@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import { isPatchFile } from "@/lib/patch";
 import { loadAttachmentText, TEXT_PREVIEW_MAX_BYTES } from "@/lib/text-preview";
 import { useContext, useState } from "react";
@@ -16,7 +18,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { isImageLikeOutput, isVideoLikeOutput } from "@/lib/issue-output";
-import { attachmentDownloadPath, isTextAttachment } from "@/lib/issue-attachments";
+import { attachmentDownloadPath, isLocalAttachmentContentPath, isTextAttachment } from "@/lib/issue-attachments";
 import { workProductHref } from "@/lib/issue-artifacts";
 import { formatDateTime } from "@/lib/utils";
 import {
@@ -83,7 +85,7 @@ export function IssueArtifactFile(props: IssueArtifactFileProps) {
     props.byteSize !== null && props.byteSize > CSV_PREVIEW_MAX_BYTES;
   const localCsv =
     csv &&
-    /^\/api\/attachments\/[a-zA-Z0-9-]+\/content$/.test(props.contentPath);
+    isLocalAttachmentContentPath(props.contentPath);
   const data = useQuery({
     queryKey: ["artifact-csv", props.id, props.contentPath, props.updatedAt],
     queryFn: ({ signal }) => loadArtifactCsv(props.contentPath, signal),
@@ -92,7 +94,7 @@ export function IssueArtifactFile(props: IssueArtifactFileProps) {
   });
   const patch = isPatchFile(props.filename, props.contentType) && isTextAttachment({ contentType: props.contentType, originalFilename: props.filename });
   const patchEligible = patch && (props.byteSize === null || props.byteSize <= TEXT_PREVIEW_MAX_BYTES)
-    && /^\/api\/attachments\/[a-zA-Z0-9-]+\/content$/.test(props.contentPath);
+    && isLocalAttachmentContentPath(props.contentPath);
   const patchData = useQuery({
     queryKey: ["artifact-patch", props.id, props.contentPath, props.updatedAt],
     queryFn: ({ signal }) => loadAttachmentText(props.contentPath, signal),
@@ -153,7 +155,7 @@ export function IssueArtifactFile(props: IssueArtifactFileProps) {
   if (patchEligible && patchData.data !== undefined) {
     return <DocumentCard {...props} patch body={patchData.data} actions={<>
       {openTextAction}
-      {downloadPath ? <Button asChild size="sm" variant="outline"><a href={downloadPath} download={props.filename}>Download file</a></Button> : null}
+      {downloadPath ? <Button asChild size="sm" variant="outline"><a href={withBasePath(downloadPath, appBasePath)} download={props.filename}>Download file</a></Button> : null}
     </>} />;
   }
   if (localCsv && !tooLarge && data.data) {
@@ -167,7 +169,7 @@ export function IssueArtifactFile(props: IssueArtifactFileProps) {
             {openTextAction}
             {downloadPath ? (
               <Button asChild size="sm" variant="outline">
-                <a href={downloadPath} download={props.filename}>
+                <a href={withBasePath(downloadPath, appBasePath)} download={props.filename}>
                   Download file
                 </a>
               </Button>

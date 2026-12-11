@@ -1,3 +1,5 @@
+import { isLocalAttachmentContentPath } from "./issue-attachments";
+
 export const TEXT_PREVIEW_MAX_BYTES = 512 * 1024;
 
 export async function readTextPreview(response: Response) {
@@ -25,7 +27,7 @@ export async function readTextPreview(response: Response) {
 }
 
 export async function loadAttachmentText(contentPath: string, signal?: AbortSignal) {
-  if (!/^\/api\/attachments\/[a-zA-Z0-9-]+\/content$/.test(contentPath)) {
+  if (!isLocalAttachmentContentPath(contentPath)) {
     throw new Error("File preview is unavailable. Download the file to view it.");
   }
   return readTextPreview(await fetch(contentPath, { credentials: "same-origin", redirect: "error", signal }));

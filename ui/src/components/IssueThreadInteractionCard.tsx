@@ -67,6 +67,8 @@ import { ToolActionAuditHashCopy } from "./ToolActionAuditHashCopy";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./coordinator/NeedsYouCardKit";
 import { claimReviseDraftWork, clearReviseDraft, releaseReviseDraftWork, reviseDraftKey, useReviseDraft, type ReviseDraftWork } from "@/lib/revise-draft-store";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 
 const OTHER_ANSWER_ID = "__paperclip_other__";
 
@@ -1729,7 +1731,7 @@ function RequestConfirmationTargetChip({
   if (!href) return <span className={className}>{content}</span>;
   if (target.type === "issue_attachment" || /^https?:\/\//i.test(href)) {
     return (
-      <a href={href} target="_blank" rel="noreferrer" className={className}>
+      <a href={withBasePath(href, appBasePath)} target="_blank" rel="noreferrer" className={className}>
         {content}
       </a>
     );
@@ -3762,7 +3764,7 @@ function ItemVerdictDeepLink({ item, interaction }: { item: RequestItemVerdictsI
     );
   }
   return (
-    <a href={href} target="_blank" rel="noreferrer" className={className}>
+    <a href={withBasePath(href, appBasePath)} target="_blank" rel="noreferrer" className={className}>
       {label}
     </a>
   );

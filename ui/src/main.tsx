@@ -1,3 +1,4 @@
+import { appBasePath } from "./lib/base-path-boot";
 import { VoiceCallProvider } from "./components/voice/VoiceCallProvider";
 import { useAccountIdentity } from "./api/companies-query";
 import * as React from "react";
@@ -136,7 +137,7 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
         <SentryGate />
         <ProductAnalyticsGate />
         <ThemeProvider>
-          <BrowserRouter>
+          <BrowserRouter basename={appBasePath || undefined}>
             <CompanyProvider>
               <ReplayWorkContentVisibility />
               <EditorAutocompleteProvider>

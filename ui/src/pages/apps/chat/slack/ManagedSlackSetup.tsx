@@ -1,3 +1,5 @@
+import { withBasePath } from "@/lib/base-path";
+import { appBasePath } from "@/lib/base-path-boot";
 import { useAuthorizationWindow } from "@/hooks/useAuthorizationWindow";
 import { useQueryView } from "@/components/QueryView";
 import { useEffect, useRef, useState, type ComponentProps } from "react";
@@ -144,7 +146,7 @@ export function ManagedSlackSetup({ endpoint, agent, disabled, saveDetails, onSa
           </div>
           <ArrowRight aria-hidden="true" className="size-5 shrink-0 text-muted-foreground" />
           <div className="flex size-16 items-center justify-center rounded-2xl border border-border bg-muted/40">
-            <img src="/brands/apps/slack.svg" alt="" aria-hidden="true" className="size-9" />
+            <img src={withBasePath("/brands/apps/slack.svg", appBasePath)} alt="" aria-hidden="true" className="size-9" />
           </div>
         </div>
         {workspaces.length === 1 && <div className="w-full min-w-0 space-y-2">

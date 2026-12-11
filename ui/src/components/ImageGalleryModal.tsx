@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Dialog as DialogPrimitive } from "radix-ui";
 import { ChevronLeft, ChevronRight, Download, ExternalLink, X } from "lucide-react";
@@ -125,7 +127,7 @@ export function ImageGalleryModal({
                 {currentIndex + 1} / {items.length}
               </span>
               <a
-                href={attachmentOpenPath(current)}
+                href={withBasePath(attachmentOpenPath(current), appBasePath)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="text-white/50 hover:text-white transition-colors"
@@ -136,7 +138,7 @@ export function ImageGalleryModal({
                 <ExternalLink className="h-4.5 w-4.5" />
               </a>
               {downloadable ? <a
-                href={attachmentDownloadPath(current)}
+                href={withBasePath(attachmentDownloadPath(current), appBasePath)}
                 download={filename}
                 className="text-white/50 hover:text-white transition-colors"
                 title="Download"
@@ -177,7 +179,7 @@ export function ImageGalleryModal({
               {content ?? (isVideo ? (
                 <video
                   ref={setMediaRef}
-                  src={current.contentPath}
+                  src={withBasePath(current.contentPath, appBasePath)}
                   className="max-w-full max-h-full rounded-lg"
                   controls
                   playsInline
@@ -185,7 +187,7 @@ export function ImageGalleryModal({
               ) : (
                 <img
                   ref={setMediaRef}
-                  src={current.contentPath}
+                  src={withBasePath(current.contentPath, appBasePath)}
                   alt={filename}
                   className="max-w-full max-h-full object-contain select-none rounded-lg"
                   draggable={false}

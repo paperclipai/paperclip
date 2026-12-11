@@ -15,6 +15,9 @@ import { Button } from "@/components/ui/button";
 import { useQueryView } from "@/components/QueryView";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { isImageFilename } from "@/components/task-chat/task-chat-attachments";
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
+import { localAttachmentContentId } from "@/lib/issue-attachments";
 
 /** The document a card asks you to review, when it has one (a plan approval today). */
 export function attentionReviewDocumentKey(item: AttentionItem): string | null {
@@ -61,8 +64,8 @@ export function needsYouMentionedArtifact(href: string, name?: string | null): N
   }
   const approval = url.pathname.match(/\/approvals\/([^/]+)\/?$/);
   if (approval) return { kind: "approval", approvalId: decodeURIComponent(approval[1]) };
-  const attachment = url.pathname.match(/^\/api\/attachments\/([^/]+)\/content\/?$/);
-  if (attachment && name && isImageFilename(name.trim())) return { kind: "attachment", assetId: decodeURIComponent(attachment[1]), name: name.trim() };
+  const attachmentId = localAttachmentContentId(url.pathname);
+  if (attachmentId && name && isImageFilename(name.trim())) return { kind: "attachment", assetId: attachmentId, name: name.trim() };
   return null;
 }
 
@@ -150,7 +153,7 @@ function CoordinatorReviewPanelContent({ companyId, item, artifact, agentMap, cu
           : artifact.kind === "attachment" ? <AttachmentArtifact key={artifact.assetId} assetId={artifact.assetId} name={label} />
             : <ImagesArtifact item={item} />}
     </div>
-    {exactHref ? artifact.kind === "attachment" ? <a href={exactHref} target="_blank" rel="noreferrer" className="flex max-w-full items-center gap-2 text-left text-sm text-muted-foreground hover:text-foreground">
+    {exactHref ? artifact.kind === "attachment" ? <a href={withBasePath(exactHref, appBasePath)} target="_blank" rel="noreferrer" className="flex max-w-full items-center gap-2 text-left text-sm text-muted-foreground hover:text-foreground">
       <span className="shrink-0">Open file</span><ArrowUpRight className="size-4 shrink-0" />
     </a> : <button type="button" onClick={() => onOpenTask(exactHref)} className="flex max-w-full items-center gap-2 text-left text-sm text-muted-foreground hover:text-foreground">
       <span className="shrink-0">{`Open in ${artifact.kind === "approval" && !task ? "approvals" : artifact.kind === "document" && !ownDocument ? artifact.issueId : task?.identifier ?? "task"}`}</span><ArrowUpRight className="size-4 shrink-0" />
@@ -199,7 +202,7 @@ function AttachmentArtifact({ assetId, name }: { assetId: string; name: string }
   return <>
     <h2 className="mb-4 text-lg font-medium">{name}</h2>
     {previewFailed ? <p className="text-sm text-muted-foreground">This file cannot be previewed. Open the original file below.</p>
-      : <img src={attachmentUrl(assetId)} alt={name} onError={() => setPreviewFailed(true)} className="w-full rounded-md border border-border bg-muted object-contain" />}
+      : <img src={withBasePath(attachmentUrl(assetId), appBasePath)} alt={name} onError={() => setPreviewFailed(true)} className="w-full rounded-md border border-border bg-muted object-contain" />}
   </>;
 }
 
@@ -208,7 +211,7 @@ function ImagesArtifact({ item }: { item: AttentionItem }) {
   return <>
     <h2 className="mb-4 text-lg font-medium">Attachments</h2>
     <div className="space-y-3">
-      {images.map((image, index) => <img key={`${image.assetId}-${index}`} src={attentionImageUrl(image.assetId)} alt={image.alt ?? ""} loading="lazy"
+      {images.map((image, index) => <img key={`${image.assetId}-${index}`} src={withBasePath(attentionImageUrl(image.assetId), appBasePath)} alt={image.alt ?? ""} loading="lazy"
         className="w-full rounded-md border border-border bg-muted object-contain" />)}
     </div>
   </>;

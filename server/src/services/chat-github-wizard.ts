@@ -45,6 +45,7 @@ import {
 } from "./paperclip-cloud-connector.js";
 import { paperclipCloudConnectorEnrollmentStatus } from "./paperclip-cloud-connector-enrollment.js";
 import { pollGitHubBotCloudSetupEvents } from "./chat-github-cloud-ingress.js";
+import { githubChatIdentityCallbackUrl, githubChatResumeUrl } from "./chat-github-urls.js";
 
 /** Loopback aliases are equivalent locally, but Cloud requires the approved exact origin. */
 export function githubWizardBrowserOrigin(
@@ -204,7 +205,7 @@ export function githubChatWizardService(
       .select({ prefix: companies.issuePrefix })
       .from(companies)
       .where(eq(companies.id, bot.companyId));
-    return `${options.origin()}/${company!.prefix}/apps/chat/connect?provider=github&purpose=chat&resume=${bot.id}`;
+    return githubChatResumeUrl(options.origin(), company!.prefix, bot.id, { purpose: "chat" });
   }
   function origin() {
     const enrollment = paperclipCloudConnectorEnrollmentStatus();
@@ -1265,7 +1266,7 @@ export function githubChatWizardService(
     url.searchParams.set("client_id", credentials.credentials.clientId);
     url.searchParams.set(
       "redirect_uri",
-      `${origin()}/api/chat-github/identity/callback`,
+      githubChatIdentityCallbackUrl(origin()),
     );
     url.searchParams.set("state", state);
     url.searchParams.set("code_challenge", challenge);
@@ -1574,7 +1575,7 @@ export function githubChatWizardService(
     return completeIdentity(
       session,
       code,
-      `${origin()}/api/chat-github/identity/callback`,
+      githubChatIdentityCallbackUrl(origin()),
       actor,
     );
   }

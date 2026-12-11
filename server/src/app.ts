@@ -231,6 +231,9 @@ import { managedAgentProfileRoutes } from "./routes/managed-agent-profiles.js";
 import { remoteAgentProfileRoutes } from "./routes/remote-agent-profiles.js";
 import { pluginUiStaticRoutes } from "./routes/plugin-ui-static.js";
 import { readBrandedStaticIndexHtml } from "./static-index-html.js";
+import { resolveConfiguredBasePath } from "./base-path.js";
+import { basePathRewrite } from "./middleware/base-path.js";
+import { applyBasePathToHtml, siteManifestHandler } from "./ui-base-path.js";
 import { staticUiCacheControl } from "./static-ui-cache.js";
 import { staticUiCompression } from "./middleware/static-ui-compression.js";
 import { applyUiBranding } from "./ui-branding.js";
@@ -542,10 +545,13 @@ export async function createApp(
     managedPluginUninstall?: readonly string[];
     /** Test override for the bundled plugin catalog root. */
     bundledPluginCatalogRoot?: string;
+    uiDistRoot?: string;
     serverMetricsEnabled?: boolean;
   },
 ) {
   const app = express();
+  const basePath = resolveConfiguredBasePath();
+  app.use(basePathRewrite(basePath));
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
   if (serverMetrics) app.use("/api", serverMetricsArrival());
   // First, so the reported server time includes admission and database waits.
@@ -1246,7 +1252,7 @@ export async function createApp(
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   if (opts.uiMode === "static") {
     // Try published location first (server/ui-dist/), then monorepo dev location (../../ui/dist)
-    const candidates = [
+    const candidates = opts.uiDistRoot ? [opts.uiDistRoot] : [
       path.resolve(__dirname, "../ui-dist"),
       path.resolve(__dirname, "../../ui/dist"),
     ];
@@ -1276,8 +1282,9 @@ export async function createApp(
       }
       // Serve root/index through the same runtime HTML transform as SPA routes.
       staticUi.get(["/", "/index.html"], (_req, res) => {
-        res.type("html").set("Cache-Control", "no-cache").send(readBrandedStaticIndexHtml(uiDist));
+        res.type("html").set("Cache-Control", "no-cache").send(readBrandedStaticIndexHtml(uiDist, basePath));
       });
+      staticUi.get("/site.webmanifest", siteManifestHandler(uiDist, basePath));
       // Non-hashed static files (favicon.ico, manifest, robots.txt, etc.):
       // short cache so operators who swap them out see the new version
       // reasonably fast, with must-revalidate overrides for index.html and
@@ -1308,7 +1315,7 @@ export async function createApp(
           .status(200)
           .set("Content-Type", "text/html")
           .set("Cache-Control", "no-cache")
-          .end(readBrandedStaticIndexHtml(uiDist));
+          .end(readBrandedStaticIndexHtml(uiDist, basePath));
       });
     } else {
       console.warn("[paperclip] UI dist not found; running in API-only mode");
@@ -1386,10 +1393,11 @@ export async function createApp(
     viteHtmlRenderer = createCachedViteHtmlRenderer({
       vite,
       uiRoot,
-      brandHtml: applyUiBranding,
+      brandHtml: (html: string) => applyBasePathToHtml(applyUiBranding(html), basePath),
     });
     const renderViteHtml = viteHtmlRenderer;
 
+    staticUi.get("/site.webmanifest", siteManifestHandler(publicUiRoot, basePath));
     if (fs.existsSync(publicUiRoot)) {
       staticUi.use(staticUiFiles(publicUiRoot, { index: false }));
     }

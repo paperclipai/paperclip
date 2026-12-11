@@ -3,6 +3,7 @@ import { isAbsolute } from "node:path";
 import { SLACK_MANAGER_SCOPES } from "@paperclipai/shared";
 import type { PaperclipCloudConnector, SealedConnectorCredentials } from "../../../paperclip-cloud-connector.js";
 import { createSlackSetupClient, object, providerFailure } from "./provider-client.js";
+import { slackManagedOAuthCallbackUrl } from "./callback-urls.js";
 
 export type SlackManagerClient = Pick<PaperclipCloudConnector,
   "getSlackManagerAppId" | "startAuthorization" | "claim" | "refresh" | "revoke"
@@ -32,7 +33,7 @@ export function developmentSlackManager(
   const callback = () => {
     const url = new URL(publicOrigin());
     if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash) throw providerFailure("slack_managed_unavailable");
-    return `${url.origin}/api/chat-slack/managed/oauth/callback`;
+    return slackManagedOAuthCallbackUrl(url.origin);
   };
   const api = createSlackSetupClient(fetchImpl);
   async function credentials(fields: Record<string, string>, subject: string, companyId: string, initial: boolean): Promise<SealedConnectorCredentials> {

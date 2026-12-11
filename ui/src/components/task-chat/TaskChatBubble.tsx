@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRelativeTime";
 import { useAgentChatRead } from "@/hooks/useAgentChatRead";
 import { Link } from "@/lib/router";
@@ -368,7 +370,7 @@ function TaskChatBubbleContent({
                   onClick={() => openImage(ref.url)}
                 >
                   <img
-                    src={ref.openPath ?? ref.url}
+                    src={withBasePath(ref.openPath ?? ref.url, appBasePath)}
                     alt={ref.name}
                     loading="lazy"
                     className="h-full w-full object-cover transition-transform group-hover:scale-(--s-1_02)"
@@ -420,7 +422,7 @@ function TaskChatBubbleContent({
                     onClick={video ? () => openImage(ref.url) : undefined}
                     render={video ? <button type="button" /> :
                       <a
-                        href={safeNavigableUrl(ref.openPath ?? ref.url) ?? undefined}
+                        href={withBasePath(safeNavigableUrl(ref.openPath ?? ref.url), appBasePath) ?? undefined}
                         onClick={(event) => {
                           if (openText && ref.id && isTextAttachment({ contentType: ref.contentType ?? "", originalFilename: ref.name }) && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
                             event.preventDefault(); openText(ref.id, ref.name);

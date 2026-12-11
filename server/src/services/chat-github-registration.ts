@@ -13,6 +13,7 @@ import type { GitHubAppRegistrationInput } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { githubBotRequest } from "./chat-github-client.js";
 import { logActivity } from "./activity-log.js";
+import { githubChatHomepageUrl, githubChatIdentityCallbackUrl, githubChatManifestCallbackUrl, githubChatResumeUrl } from "./chat-github-urls.js";
 
 const digest = (state: string) =>
   createHash("sha256").update(state).digest("hex");
@@ -212,15 +213,15 @@ export function githubChatRegistrationService(
       registrationUrl: registrationUrl.toString(),
       manifest: {
         name,
-        url: origin,
+        url: githubChatHomepageUrl(origin),
         public: false,
         hook_attributes: {
           url: `${ingress}/api/chat-webhooks/${endpoint.publicId}/github`,
           active: true,
         },
-        redirect_url: `${origin}/api/chat-github/manifest/callback`,
-        setup_url: `${origin}/${prefix}/apps/chat/connect?provider=github&resume=${endpoint.id}`,
-        callback_urls: [`${origin}/api/chat-github/identity/callback`],
+        redirect_url: githubChatManifestCallbackUrl(origin),
+        setup_url: githubChatResumeUrl(origin, prefix, endpoint.id),
+        callback_urls: [githubChatIdentityCallbackUrl(origin)],
         setup_on_update: true,
         default_permissions: {
           contents: "read",

@@ -1,3 +1,6 @@
+import { appBasePath } from "./base-path-boot";
+import { withBasePath } from "./base-path";
+
 /**
  * Registers `/sw.js` and keeps the installed worker fresh on a long-lived tab.
  *
@@ -22,6 +25,7 @@ const DEFAULT_UPDATE_INTERVAL_MS = 60 * 60 * 1000;
 
 export function startServiceWorkerUpdates(
   options: {
+    basePath?: string;
     container?: ServiceWorkerContainer;
     documentRef?: Document;
     reload?: () => void;
@@ -93,7 +97,7 @@ export function startServiceWorkerUpdates(
   const intervalId = setInterval(checkForUpdates, updateIntervalMs);
 
   void container
-    .register("/sw.js")
+    .register(withBasePath("/sw.js", options.basePath ?? appBasePath))
     .then((reg) => {
       registration = reg;
     })

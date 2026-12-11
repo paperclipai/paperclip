@@ -1,3 +1,5 @@
+import { withBasePath } from "@/lib/base-path";
+import { appBasePath } from "@/lib/base-path-boot";
 import { Play } from "lucide-react";
 import { useCallback, useState, type CSSProperties, type SyntheticEvent } from "react";
 import { DEFAULT_ASPECT, MIN_PRINT_ASPECT, PRINT_PLAY, SINGLE_BOX, type FitBox } from "./geometry";
@@ -76,7 +78,7 @@ export function ArtifactPrint({
       {subject.kind === "video" && !subject.thumbnailUrl ? (
         // No poster: the print shows the video's own first frame, as the shipped video card does.
         <video
-          src={subject.videoUrl ?? undefined}
+          src={withBasePath(subject.videoUrl, appBasePath) ?? undefined}
           className="absolute inset-0 h-full w-full object-cover object-top"
           muted
           playsInline
@@ -89,7 +91,7 @@ export function ArtifactPrint({
         />
       ) : (
         <img
-          src={subject.thumbnailUrl ?? undefined}
+          src={withBasePath(subject.thumbnailUrl, appBasePath) ?? undefined}
           alt=""
           draggable={false}
           className="absolute inset-0 h-full w-full object-cover object-top"

@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import { FILE_DROP_TARGET_ATTRIBUTE } from "@/lib/file-drop-target";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { isTextAttachment } from "@/lib/issue-attachments";
@@ -77,12 +79,12 @@ function AttachmentActions({
         </Button>
       ) : null}
       <Button asChild variant="ghost" size="icon-sm" title="Open in new tab">
-        <a href={attachmentOpenPath(attachment)} onClick={openInPanel} target="_blank" rel="noreferrer" aria-label={`Open ${filename}`}>
+        <a href={withBasePath(attachmentOpenPath(attachment), appBasePath)} onClick={openInPanel} target="_blank" rel="noreferrer" aria-label={`Open ${filename}`}>
           <ExternalLink className="h-4 w-4" />
         </a>
       </Button>
       <Button asChild variant="ghost" size="icon-sm" title="Download">
-        <a href={attachmentDownloadPath(attachment)} aria-label={`Download ${filename}`}>
+        <a href={withBasePath(attachmentDownloadPath(attachment), appBasePath)} aria-label={`Download ${filename}`}>
           <Download className="h-4 w-4" />
         </a>
       </Button>
@@ -135,7 +137,7 @@ function MarkdownAttachmentCard({
         <div className="min-w-0">
           <div className="flex min-w-0 items-center gap-2">
             <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />
-            <a href={attachmentOpenPath(attachment)} onClick={openInPanel} className="truncate text-sm font-medium hover:underline" title={filename}>{filename}</a>
+            <a href={withBasePath(attachmentOpenPath(attachment), appBasePath)} onClick={openInPanel} className="truncate text-sm font-medium hover:underline" title={filename}>{filename}</a>
           </div>
           <AttachmentMeta attachment={attachment} />
         </div>
@@ -172,7 +174,7 @@ function VideoAttachmentCard({
   const filename = attachmentFilename(attachment);
   return (
     <Card id={`attachment-${attachment.id}`} className="block scroll-mt-20 overflow-hidden py-0">
-      <OutputVideoPlayer src={attachment.contentPath} title={filename} />
+      <OutputVideoPlayer src={withBasePath(attachment.contentPath, appBasePath)} title={filename} />
       <div className="flex flex-col gap-2 p-3 md:flex-row md:items-center md:justify-between">
         <div className="min-w-0">
           <p className="break-words text-sm font-semibold text-foreground">{filename}</p>
@@ -208,7 +210,7 @@ function GenericAttachmentRow({
       <OutputFileTile contentType={attachment.contentType} />
       <div className="min-w-0 flex-1">
         <a
-          href={attachmentOpenPath(attachment)} onClick={openInPanel}
+          href={withBasePath(attachmentOpenPath(attachment), appBasePath)} onClick={openInPanel}
           target="_blank"
           rel="noreferrer"
           className="block truncate text-sm font-medium text-foreground hover:underline"
@@ -302,7 +304,7 @@ export function IssueAttachmentsSection({
               onClick={() => onImageClick(attachment)}
             >
               <img
-                src={attachment.contentPath}
+                src={withBasePath(attachment.contentPath, appBasePath)}
                 alt={attachment.originalFilename ?? "attachment"}
                 className="h-full w-full object-cover"
                 loading="lazy"

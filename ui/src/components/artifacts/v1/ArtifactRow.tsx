@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import type { CSSProperties, ReactNode } from "react";
 import type { To } from "react-router-dom";
 import { Link } from "@/lib/router";
@@ -36,9 +38,9 @@ function Thumbnail({ subject, small = false }: { subject: ArtifactSubject; small
   const thumbnail = (
     <span className={cn("relative block shrink-0 overflow-hidden rounded-(--sz-4px)", small ? "size-8" : "size-10")}>
       {subject.kind === "video" && !subject.thumbnailUrl ? (
-        <video src={subject.videoUrl ?? undefined} className="absolute inset-0 h-full w-full object-cover" muted playsInline preload="metadata" onError={onError} />
+        <video src={withBasePath(subject.videoUrl, appBasePath) ?? undefined} className="absolute inset-0 h-full w-full object-cover" muted playsInline preload="metadata" onError={onError} />
       ) : (
-        <img src={subject.thumbnailUrl ?? undefined} alt="" className="absolute inset-0 h-full w-full object-cover" onError={onError} />
+        <img src={withBasePath(subject.thumbnailUrl, appBasePath) ?? undefined} alt="" className="absolute inset-0 h-full w-full object-cover" onError={onError} />
       )}
       {subject.kind === "video" ? (
         <span aria-hidden className="absolute flex items-center justify-center rounded-full" style={{ left: play.inset, top: play.inset, width: play.size, height: play.size, background: "var(--artifact-play-scrim)" }}>
@@ -103,7 +105,7 @@ export function ArtifactRow({ subject, to, href, external = false, onClick, expa
     </>
   );
   const label = `Open ${name}`;
-  const safeHref = safeNavigableUrl(href);
+  const safeHref = withBasePath(safeNavigableUrl(href), appBasePath);
   const control = to ? (
     <Link to={to} disableIssueQuicklook aria-label={label} data-testid={`${testId}-open`} className={CONTROL_CLASS} {...controlProps}>
       {content}

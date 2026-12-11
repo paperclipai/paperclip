@@ -54,6 +54,22 @@ describe("local managed Slack qualification", () => {
     expect(request.body.get("redirect_uri")).toBe(`${origin()}/api/chat-slack/managed/oauth/callback`);
     expect(request.body.get("code")).toBe("code-canary");
   });
+  it("expects and sends the managed callback under the base path", async () => {
+    vi.stubEnv("PAPERCLIP_BASE_PATH", "/_paperclip");
+    try {
+      const { env } = fixture();
+      const fetcher = vi.fn().mockResolvedValue(response({ ok: true, app_id: "A123", team: { id: "T123", name: "Paperclip" }, authed_user: user }));
+      const client = developmentSlackManager(origin, env, fetcher)!;
+      const callback = `${origin()}/_paperclip/api/chat-slack/managed/oauth/callback`;
+
+      await expect(client.startAuthorization({ ...identity, returnUri: callback, returnState: "bound-state" })).resolves.toBeTruthy();
+      await expect(client.startAuthorization({ ...identity, returnUri: `${origin()}/api/chat-slack/managed/oauth/callback`, returnState: "bound-state" })).rejects.toThrow();
+      await client.claim({ ...identity, claimId: "code-canary", redemptionId: "once" });
+      expect(fetcher.mock.calls[0][1].body.get("redirect_uri")).toBe(callback);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
   it.each(["wrong-app", "missing-scope", "provider-echo"])("rejects %s without echoing secrets", async reason => {
     const { env } = fixture();
     const value = reason === "provider-echo" ? { ok: false, error: "client-secret-canary code-canary" } : { ok: true, app_id: reason === "wrong-app" ? "AOTHER" : "A123", team: { id: "T123", name: "Paperclip" }, authed_user: { ...user, scope: reason === "missing-scope" ? "" : user.scope } };

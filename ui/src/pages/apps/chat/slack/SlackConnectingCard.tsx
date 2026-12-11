@@ -1,3 +1,5 @@
+import { withBasePath } from "@/lib/base-path";
+import { appBasePath } from "@/lib/base-path-boot";
 import type { AvatarAgent } from "@/components/AgentAvatar";
 import { AgentCharacter } from "@/components/AgentCharacter";
 import { Card } from "@/components/ui/card";
@@ -59,7 +61,7 @@ export function SlackConnectingCard({
         <div className="relative">
           <span aria-hidden="true" className="slack-connecting-ring slack-connecting-ring-delayed" />
           <div className="relative flex size-16 items-center justify-center rounded-2xl border border-border bg-muted/40">
-            <img src="/brands/apps/slack.svg" alt="" aria-hidden="true" className="size-9" />
+            <img src={withBasePath("/brands/apps/slack.svg", appBasePath)} alt="" aria-hidden="true" className="size-9" />
           </div>
         </div>
       </div>

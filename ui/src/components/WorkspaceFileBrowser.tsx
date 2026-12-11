@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import {
   useEffect,
   useId,
@@ -209,7 +211,7 @@ function WorkspaceFileRow({ item, treeItemId, selected, highlighted, depth, onOp
       <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">{name}</span>
       {downloadUrl ? (
         <a
-          href={downloadUrl}
+          href={withBasePath(downloadUrl, appBasePath)}
           download={name}
           aria-label={`Download ${name}`}
           title={`Download ${name}`}

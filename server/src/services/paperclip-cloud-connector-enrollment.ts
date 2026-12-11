@@ -11,6 +11,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import path from "node:path";
 
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { paperclipCallbackUrl } from "../middleware/base-path.js";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 
 const IDENTITY_VERSION = 1;
@@ -190,7 +191,7 @@ async function startPaperclipCloudConnectorEnrollmentUnlocked(input: {
     return paperclipCloudConnectorEnrollmentStatus(env);
   }
   const returnState = randomBytes(32).toString("base64url");
-  const returnUri = `${origin}/api/tools/oauth/cloud-connector/enrollment-callback`;
+  const returnUri = paperclipCallbackUrl("/api/tools/oauth/cloud-connector/enrollment-callback", origin);
   const response = await request(`${identity.brokerBaseUrl}/v1/connector/enrollments`, {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json" },

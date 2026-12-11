@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import { useQueryView } from "@/components/QueryView";
 import { Download, ExternalLink } from "lucide-react";
 import { useContext, useState, type ReactNode } from "react";
@@ -8,7 +10,7 @@ import { ImageGalleryModal } from "@/components/ImageGalleryModal";
 import { DataCard } from "@/components/artifacts/RichArtifactCards";
 import { Button } from "@/components/ui/button";
 import { CSV_PREVIEW_MAX_BYTES, loadArtifactCsv } from "@/lib/artifact-card-data";
-import { isTextAttachment } from "@/lib/issue-attachments";
+import { isLocalAttachmentContentPath, isTextAttachment } from "@/lib/issue-attachments";
 import { isImageLikeOutput, isVideoLikeOutput } from "@/lib/issue-output";
 import type { FileRowSource } from "./adapters";
 import { ArtifactRow } from "./ArtifactRow";
@@ -50,7 +52,7 @@ export function ArtifactFileRow({
   const textTab = Boolean(openTextAttachment && attachmentId && isTextAttachment({ contentType, originalFilename: filename }));
   const csv = contentType.split(";")[0] === "text/csv" || /\.csv$/i.test(filename);
   const tooLarge = byteSize !== null && byteSize > CSV_PREVIEW_MAX_BYTES;
-  const localCsv = csv && /^\/api\/attachments\/[a-zA-Z0-9-]+\/content$/.test(contentPath);
+  const localCsv = csv && isLocalAttachmentContentPath(contentPath);
   const data = useQuery({
     queryKey: ["artifact-csv", id, contentPath, updatedAtLabel],
     queryFn: ({ signal }) => loadArtifactCsv(contentPath, signal),
@@ -68,12 +70,12 @@ export function ArtifactFileRow({
         </Button>
       ) : null}
       {openPath ? (
-        <a href={openPath} target="_blank" rel="noreferrer" aria-label={`Open raw ${filename}`} title="Open raw" className={ROW_ACTION_CLASS}>
+        <a href={withBasePath(openPath, appBasePath)} target="_blank" rel="noreferrer" aria-label={`Open raw ${filename}`} title="Open raw" className={ROW_ACTION_CLASS}>
           <ExternalLink className="h-3 w-3" aria-hidden />
         </a>
       ) : null}
       {downloadPath ? (
-        <a href={downloadPath} download={filename} aria-label={`Download ${filename}`} title="Download" className={ROW_ACTION_CLASS}>
+        <a href={withBasePath(downloadPath, appBasePath)} download={filename} aria-label={`Download ${filename}`} title="Download" className={ROW_ACTION_CLASS}>
           <Download className="h-3 w-3" aria-hidden />
         </a>
       ) : null}

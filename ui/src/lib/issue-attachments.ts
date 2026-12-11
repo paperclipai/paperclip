@@ -1,3 +1,5 @@
+import { appBasePath } from "./base-path-boot";
+import { withoutBasePath } from "./base-path";
 import type { IssueAttachment } from "@paperclipai/shared";
 import { isMarkdownAttachmentContent } from "@paperclipai/shared";
 import { isImageLikeOutput, isVideoLikeOutput } from "./issue-output";
@@ -24,6 +26,16 @@ export function attachmentOpenPath(attachment: AttachmentPathLike) {
 
 export function attachmentDownloadPath(attachment: AttachmentPathLike) {
   return attachment.downloadPath ?? `${attachment.contentPath}?download=1`;
+}
+
+const LOCAL_ATTACHMENT_CONTENT = /^\/api\/attachments\/([a-zA-Z0-9-]+)\/content\/?$/;
+
+export function localAttachmentContentId(value: string, basePath: string = appBasePath): string | null {
+  return LOCAL_ATTACHMENT_CONTENT.exec(withoutBasePath(value, basePath))?.[1] ?? null;
+}
+
+export function isLocalAttachmentContentPath(value: string, basePath: string = appBasePath): boolean {
+  return localAttachmentContentId(value, basePath) !== null;
 }
 
 export function isImageAttachment(attachment: Pick<IssueAttachment, "contentType"> & Partial<Pick<IssueAttachment, "originalFilename">>) {

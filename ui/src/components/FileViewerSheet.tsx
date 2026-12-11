@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import { CsvPreview } from "./CsvPreview";
 import { createUnifiedDiffClassifier, isPatchFile } from "@/lib/patch";
 import { isCsvFile } from "@/lib/csv-preview";
@@ -809,7 +811,7 @@ export function FileViewerSheet({
                     className="h-7 w-7"
                   >
                     <a
-                      href={downloadUrl}
+                      href={withBasePath(downloadUrl, appBasePath)}
                       download={resolvedResource?.title ?? basename(state.path)}
                       aria-label="Download file"
                       title="Download file"

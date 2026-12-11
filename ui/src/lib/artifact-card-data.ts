@@ -1,3 +1,4 @@
+import { isLocalAttachmentContentPath } from "./issue-attachments";
 import { safeExternalHttpUrl, safeNavigableUrl } from "./safe-url";
 
 /** Optional producer metadata must never become invented facts in an artifact card. */
@@ -26,17 +27,15 @@ export function artifactNumber(
 
 export function artifactUrl(value: string | null | undefined): string {
   if (!value || /[\u0000-\u0020\\]/.test(value)) return "";
-  const safe = value.startsWith("/") && !value.startsWith("//")
-    ? safeNavigableUrl(value)
-    : safeExternalHttpUrl(value);
-  return safe ?? "";
+  const rootAbsolute = value.startsWith("/") && !value.startsWith("//");
+  const safe = rootAbsolute ? safeNavigableUrl(value) : safeExternalHttpUrl(value);
+  if (safe === null || safe === undefined) return "";
+  return safe;
 }
 
 /** Optional link thumbnails and video posters must not contact producer-chosen hosts. */
 export function artifactPreviewUrl(value: string): string {
-  return /^\/api\/attachments\/[a-zA-Z0-9-]+\/content$/.test(value)
-    ? value
-    : "";
+  return isLocalAttachmentContentPath(value) ? value : "";
 }
 
 export function artifactFileSize(bytes: number | null): string {
@@ -119,7 +118,7 @@ export async function loadArtifactCsv(
   contentPath: string,
   signal?: AbortSignal,
 ) {
-  if (!/^\/api\/attachments\/[a-zA-Z0-9-]+\/content$/.test(contentPath))
+  if (!isLocalAttachmentContentPath(contentPath))
     throw new Error(
       "CSV preview is unavailable. Download the file to view it.",
     );

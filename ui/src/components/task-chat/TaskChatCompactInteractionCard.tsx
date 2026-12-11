@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import { ProjectGitAuthorizationRequestCard } from "@/components/ProjectGitAuthorizationRequestCard";
 import { itemVerdictHref } from "@/lib/item-verdict-links";
 import { Link } from "@/lib/router";
@@ -342,7 +344,7 @@ function CompactTarget({
   if (href) {
     return (
       <a
-        href={href}
+        href={withBasePath(href, appBasePath)}
         target={target.type === "issue_attachment" ? "_blank" : undefined}
         rel={target.type === "issue_attachment" ? "noreferrer" : undefined}
         className="inline-flex rounded-sm border border-border px-2 py-0.5 font-mono text-xs text-foreground hover:bg-muted/60"
@@ -1720,7 +1722,7 @@ function ItemVerdictsCard({
           <Link to={itemHref} disableIssueQuicklook className="text-xs font-medium text-primary hover:underline">Open</Link>
         ) : itemHref ? (
           <a
-            href={itemHref}
+            href={withBasePath(itemHref, appBasePath)}
             target="_blank"
             rel="noreferrer"
             className="text-xs font-medium text-primary hover:underline"

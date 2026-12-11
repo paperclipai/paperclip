@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import { isPatchFile } from "@/lib/patch";
 import { PatchLines } from "@/components/PatchLines";
 import { useMemo, useState, type ReactNode } from "react";
@@ -93,7 +95,7 @@ function SourceLink({ url, children }: { url: string; children: ReactNode }) {
   const safeUrl = artifactUrl(url);
   return safeUrl ? (
     <Button variant="outline" size="sm" asChild>
-      <a href={safeUrl} target="_blank" rel="noreferrer">
+      <a href={withBasePath(safeUrl, appBasePath)} target="_blank" rel="noreferrer">
         {children}
         <ExternalLink className="size-3" />
       </a>
@@ -339,7 +341,7 @@ function Markdown({ body, preview = false, replayMask = false }: { body: string;
             if (localPreview)
               return (
                 <img
-                  src={localPreview}
+                  src={withBasePath(localPreview, appBasePath)}
                   alt={alt ?? ""}
                   loading="lazy"
                   className="h-auto max-w-full"
@@ -348,7 +350,7 @@ function Markdown({ body, preview = false, replayMask = false }: { body: string;
             const href = artifactUrl(typeof src === "string" ? src : "");
             return href ? (
               <a
-                href={href}
+                href={withBasePath(href, appBasePath)}
                 target="_blank"
                 rel="noreferrer"
                 className="underline underline-offset-4"
@@ -361,7 +363,7 @@ function Markdown({ body, preview = false, replayMask = false }: { body: string;
           },
           a: ({ children, href }) => (
             <a
-              href={href}
+              href={withBasePath(href, appBasePath) ?? undefined}
               target="_blank"
               rel="noreferrer"
               className="underline underline-offset-4"
@@ -530,7 +532,7 @@ export function DataCard(props: DataCardProps) {
                 <a
                   download={props.filename}
                   href={
-                    artifactUrl(props.downloadUrl) ||
+                    withBasePath(artifactUrl(props.downloadUrl), appBasePath) ||
                     `data:text/csv;charset=utf-8,${encodeURIComponent(csv)}`
                   }
                 >
@@ -549,7 +551,7 @@ function ImageContent({ src, alt }: { src: string; alt: string }) {
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   return src && failedUrl !== src ? (
     <img
-      src={src}
+      src={withBasePath(src, appBasePath)}
       alt={alt}
       onError={() => setFailedUrl(src)}
       loading="lazy"
@@ -628,8 +630,8 @@ export function VideoCard(props: VideoCardProps) {
     <Card>
       <video
         key={props.videoUrl}
-        src={props.videoUrl || undefined}
-        poster={props.posterUrl || undefined}
+        src={withBasePath(props.videoUrl, appBasePath) || undefined}
+        poster={withBasePath(props.posterUrl, appBasePath) || undefined}
         controls
         preload="metadata"
         aria-label={props.title}
@@ -744,7 +746,7 @@ export function FileCard(props: FileCardProps) {
             )}
             {artifactUrl(props.downloadUrl) ? (
               <Button asChild size="sm" variant="outline">
-                <a href={artifactUrl(props.downloadUrl)} download={props.filename}>
+                <a href={withBasePath(artifactUrl(props.downloadUrl), appBasePath)} download={props.filename}>
                   Download file
                 </a>
               </Button>
