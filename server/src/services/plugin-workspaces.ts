@@ -900,8 +900,10 @@ async function finishPendingRemoval(
     return tx
       .update(executionWorkspaces)
       .set({
+        // Drop the failure detail but keep a terminal-reaper origin: reopening
+        // the task restores only workspaces whose reason says the reaper closed them.
         ...(workspace.status === "cleanup_failed"
-          ? { status: "archived", cleanupReason: null }
+          ? { status: "archived", cleanupReason: workspace.cleanupReason?.startsWith("issue_terminal") ? "issue_terminal" : null }
           : {}),
         metadata: {
           ...workspace.metadata,
