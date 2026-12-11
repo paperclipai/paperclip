@@ -13832,6 +13832,112 @@ describe("native warm session supervision", () => {
       expect(state.execute).toHaveBeenCalledTimes(2);
     });
 
+    it("routes a warm Codex follow-up MCP call through the successor bearer, not the revoked predecessor", async () => {
+      const { base } = fixture("warm-mcp-bearer");
+      const next = { ...base, binding: { ...base.binding, runId: "warm-mcp-bearer-second" } };
+      const root = await mkdtemp(join(tmpdir(), "native-warm-mcp-bearer-"));
+      const previous = process.env.PAPERCLIP_RUNNER_STATE_DIR;
+      process.env.PAPERCLIP_RUNNER_STATE_DIR = root;
+      const gatewayId = "warm-mcp-bearer-gateway";
+      const runnerEnvironment = (token: string) => ({
+        PAPERCLIP_NATIVE_MCP_NAME: "assigned",
+        PAPERCLIP_NATIVE_MCP_URL: `http://127.0.0.1/mcp/gateways/${gatewayId}`,
+        PAPERCLIP_NATIVE_MCP_TOKEN: token,
+      });
+      const assignedTool = { name: "app_warm_mcp_bearer_tool", description: "warm bearer", inputSchema: { type: "object" } };
+      const call = { tool: assignedTool.name, callId: "call-warm-mcp-bearer", arguments: {} } as never;
+      let predecessorFinished = false;
+      const toolsForBearer = (bearer: string) => ({
+        bearer,
+        definitions: () => [assignedTool],
+        has: (name: string) => name === assignedTool.name,
+        execute: vi.fn(async (_call: unknown) => {
+          if (bearer === "token-a" && predecessorFinished) throw new Error("gateway_token_revoked");
+          return { content: [{ type: "text", text: bearer }] };
+        }),
+      });
+      let predecessorTools!: ReturnType<typeof toolsForBearer>;
+      let successorTools!: ReturnType<typeof toolsForBearer>;
+      state.createAssignedMcpTools
+        .mockImplementationOnce(async (input) => {
+          expect(input.bearerToken).toBe("token-a");
+          predecessorTools = toolsForBearer("token-a");
+          return predecessorTools;
+        })
+        .mockImplementationOnce(async (input) => {
+          expect(input.bearerToken).toBe("token-b");
+          successorTools = toolsForBearer("token-b");
+          return successorTools;
+        });
+      state.toolAuthorityDefinitions.mockImplementation(async binding =>
+        ((binding.assignedMcpTools as ReturnType<typeof toolsForBearer> | undefined)?.definitions() ?? []) as never);
+      state.toolAuthorityExecute.mockReset().mockImplementation(async (binding: Record<string, unknown>, value: unknown) => {
+        const tools = binding.assignedMcpTools as ReturnType<typeof toolsForBearer>;
+        const { tool, arguments: args } = value as { tool: string; arguments: unknown };
+        if (!tools?.has(tool)) throw new Error("unknown tool");
+        return tools.execute({ tool, arguments: args });
+      });
+      const close = vi.fn(async () => undefined);
+      let sharedSession: { close: typeof close };
+      state.execute.mockReset()
+        .mockImplementationOnce(async options => {
+          state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+          const factory = state.createTransport.mock.calls.at(-1)![0];
+          const identity = { ...factory.prpIdentity, normalizedSessionId: base.session.normalizedSessionId };
+          await mkdir(join(factory.stateDirectory!, "control-plane"), { recursive: true });
+          await mkdir(join(factory.stateDirectory!, "runner"), { recursive: true });
+          await writeFile(join(factory.stateDirectory!, "control-plane", "control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
+          await writeFile(join(factory.stateDirectory!, "runner", "runner-state.json"), JSON.stringify(durableRunnerState(identity, "ready")));
+          sharedSession = { close };
+          await options.onSession?.(sharedSession);
+          return result;
+        })
+        .mockImplementationOnce(async options => {
+          expect(options.existingSession).toBe(sharedSession);
+          expect(close).not.toHaveBeenCalled();
+          await options.onSession?.(options.existingSession);
+          return result;
+        });
+      let predecessorBackend!: BackendFactoryOptions;
+      try {
+        await executePaperclipNativeSession({
+          db: leaseDb(base), execution: base, runnerInstanceId: "runner", useRunnerd: true,
+          runnerEnvironment: runnerEnvironment("token-a"),
+        });
+        predecessorBackend = state.createBackend.mock.calls.at(-1)![1];
+        predecessorFinished = true;
+        await expect(predecessorBackend.dynamicToolHandler!(call)).rejects.toThrow("gateway_token_revoked");
+        expect(predecessorTools.execute).toHaveBeenCalledOnce();
+        predecessorTools.execute.mockClear();
+        const current = leaseDb(next);
+        const nextDb = { ...current, select: (columns?: Record<string, unknown>) => columns?.status && columns?.runnerProfileJson
+          ? { from: () => ({ where: () => ({ limit: () => Promise.resolve([{ status: "succeeded", runnerProfileJson: { nativeExecutionInput: base } }]) }) }) }
+          : current.select(columns as never) } as unknown as Db;
+        await executePaperclipNativeSession({
+          db: nextDb, execution: next, runnerInstanceId: "runner", useRunnerd: true,
+          runnerEnvironment: runnerEnvironment("token-b"),
+        });
+        const successorBackend = state.createBackend.mock.calls.at(-1)![1];
+        predecessorTools.execute.mockClear();
+        successorTools.execute.mockClear();
+        await expect(predecessorBackend.dynamicToolHandler!(call)).resolves.toEqual({ content: [{ type: "text", text: "token-b" }] });
+        expect(predecessorTools.execute).not.toHaveBeenCalled();
+        expect(successorTools.execute).toHaveBeenCalledOnce();
+        successorTools.execute.mockClear();
+        await expect(successorBackend.dynamicToolHandler!(call)).resolves.toEqual({ content: [{ type: "text", text: "token-b" }] });
+        expect(predecessorTools.execute).not.toHaveBeenCalled();
+        expect(successorTools.execute).toHaveBeenCalledOnce();
+        expect(close).not.toHaveBeenCalled();
+        expect(state.createAssignedMcpTools).toHaveBeenCalledTimes(2);
+      } finally {
+        state.toolAuthorityDefinitions.mockImplementation(async () => []);
+        state.toolAuthorityExecute.mockReset();
+        if (previous === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR;
+        else process.env.PAPERCLIP_RUNNER_STATE_DIR = previous;
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
     it("replaces an older warm process before the first turn with cryptographic identity", async () => {
       const { base } = fixture("identity-key-upgrade");
       const next = { ...base, binding: { ...base.binding, runId: "identity-key-next" } };
