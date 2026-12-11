@@ -4,6 +4,7 @@ import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-loc
 import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
+import type { ScheduledRetryGateErrorCode } from "../modules/run-dispatch/index.js";
 
 export function isPreDispatchResourceWait(run: Pick<typeof heartbeatRuns.$inferSelect,
   "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
@@ -42,6 +43,43 @@ export function isUnclaimedControlPlaneCancellationCandidate(run: Pick<typeof he
   const cancellation = readRunCancellation(run.resultJson);
   return run.runtimeMode === "legacy" && run.status === "cancelled" && run.errorCode === "cancelled" &&
     cancellation?.source === "control_plane" && cancellation.expected && cancellation.initiator.type === "system";
+}
+
+const scheduledRetryGateSuppressions = {
+  agent_not_invokable: true,
+  heartbeat_wake_on_demand_disabled: true,
+  budget_blocked: true,
+  issue_not_found: true,
+  issue_reassigned: true,
+  issue_cancelled: true,
+  issue_terminal_status: true,
+  issue_not_in_progress: true,
+  issue_execution_lock_changed: true,
+  issue_blocked: true,
+  issue_review_participant_changed: true,
+  issue_paused: true,
+  issue_dependencies_blocked: true,
+  issue_disposition_repair_superseded: true,
+  issue_waiting_for_response: true,
+} satisfies Record<ScheduledRetryGateErrorCode, boolean>;
+const scheduledRetryGateSuppressionCodes = Object.entries(scheduledRetryGateSuppressions)
+  .filter(([, exempt]) => exempt).map(([errorCode]) => errorCode);
+
+export function isSuppressedScheduledRetryCandidate(run: Pick<typeof heartbeatRuns.$inferSelect,
+  "runtimeMode" | "status" | "errorCode" | "scheduledRetryAt" | "usageJson" | "resultJson">): boolean {
+  const dispatch = run.usageJson?.budgetDispatch as Record<string, unknown> | undefined;
+  const recovery = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
+  return run.runtimeMode === "legacy" && run.status === "cancelled" && run.scheduledRetryAt !== null &&
+    scheduledRetryGateSuppressionCodes.includes(run.errorCode ?? "") &&
+    dispatch?.handedOffAt == null && recovery?.providerWorkStarted !== true;
+}
+
+export function suppressedScheduledRetryPredicate() {
+  return sql`(${inArray(heartbeatRuns.errorCode, scheduledRetryGateSuppressionCodes)}
+    and ${heartbeatRuns.scheduledRetryAt} is not null
+    and ${heartbeatRuns.usageJson}#>'{budgetDispatch,handedOffAt}' is null
+    and coalesce(${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}', 'false'::jsonb) = 'false'::jsonb
+    and ${settledRetryPredecessorPredicate()})`;
 }
 
 /** A retry continues its chain, so its own missing execution evidence is not
