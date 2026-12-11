@@ -110,6 +110,9 @@ import {
   NATIVE_SESSION_ROOT_RETIRED_ENTRIES, describeUnexpectedNativeSessionRootEntries,
   isKnownNativeSessionRootEntry,
 } from "./native-session-root-entries.js";
+import {
+  describePriorSandboxLeaseStatuses, describeUnansweredToolInputs, isToolInputEvent,
+} from "./native-unanswered-tool-inputs.js";
 import { createRunPreparationTiming } from "../execution-preparation-timing.js";
 import { endRunStartup, noteRunStartupSessionResumed } from "../run-startup-stage.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironment, PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
@@ -6324,9 +6327,14 @@ function readSettledRunnerdProjection(root: string, identity: Record<string, str
     // tool input unanswered by design: the answer reaches a new provider turn
     // through that interaction, never this Runner. Once that Runner is gone,
     // the committed park settles the input.
-    if (!(options.remoteRunnerGone && options.parkedGovernedWait) && (control.committedEvents as unknown[]).map(record).some(event =>
-      (event.eventType === "semantic_tool.input" || event.eventType === "mcp_app.tool_input") &&
-      !answered.has(event.sourceEventId))) return refuse("journal_tool_input_unanswered");
+    if (!(options.remoteRunnerGone && options.parkedGovernedWait)) {
+      const unanswered = (control.committedEvents as unknown[]).map(record)
+        .filter(event => isToolInputEvent(event) && !answered.has(event.sourceEventId));
+      // Name which input and what its answer looks like, in closed vocabulary only.
+      if (unanswered.length > 0) {
+        return refuse(`journal_tool_input_unanswered(${describeUnansweredToolInputs(unanswered, commands)})`);
+      }
+    }
     return { bytes };
   } catch {
     return refuse("journal_unreadable");
@@ -6452,7 +6460,19 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
     companyId: binding.companyId, issueId: binding.issueId, runId: identity.runId });
   const projectionOptions = { localRunner, controlBytes: input.projectedControlBytes, remoteRunnerGone, parkedGovernedWait, confirmedGonePluginTask };
   const projection = readSettledRunnerdProjection(input.root, identity, projectionOptions);
-  if (projection.refused !== undefined) return refuse(projection.refused);
+  if (projection.refused !== undefined) {
+    // A remote Runner counts as gone only once every prior sandbox lease ended.
+    // Record which lease states kept this unanswered input outstanding.
+    if (!localRunner && !remoteRunnerGone && projection.refused.startsWith("journal_tool_input_unanswered(")) {
+      const leases = await describePriorRemoteSandboxLeases(input.db, {
+        companyId: binding.companyId, runId: identity.runId,
+        currentProviderLeaseId: target?.kind === "remote" && target.transport === "sandbox"
+          ? target.sandboxLeaseAcquisition?.providerLeaseId : undefined,
+      });
+      return refuse(`${projection.refused.slice(0, -1)};lease=${leases})`);
+    }
+    return refuse(projection.refused);
+  }
   const controlBytes = projection.bytes;
   let prior: { run: typeof heartbeatRuns.$inferSelect; owner: typeof nativeRunFinalizations.$inferSelect } | undefined;
   try {
@@ -6589,6 +6609,23 @@ async function inspectPriorRemoteSandboxLeases(db: Db, input: {
     return allEnded ? "ended" : "active";
   } catch {
     return "permanent_refusal";
+  }
+}
+
+async function describePriorRemoteSandboxLeases(db: Db, input: {
+  companyId: string; runId: string; currentProviderLeaseId?: string;
+}): Promise<string> {
+  try {
+    const leases = await db.select({
+      status: environmentLeases.status,
+      releasedAt: environmentLeases.releasedAt,
+      cleanupStatus: environmentLeases.cleanupStatus,
+      providerLeaseId: environmentLeases.providerLeaseId,
+    }).from(environmentLeases)
+      .where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId)));
+    return describePriorSandboxLeaseStatuses(leases, input.currentProviderLeaseId);
+  } catch {
+    return "unreadable";
   }
 }
 
