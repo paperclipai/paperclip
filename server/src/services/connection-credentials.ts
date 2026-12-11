@@ -72,6 +72,13 @@ export async function writeConnectionCredential(
         ? await vault.rotateCurrentUserSecretValue(input.companyId, input.ownerUserId, existing.id,
           { value: input.value, preserveAiSessionEpoch: input.preserveOAuthIdentity }, input.actor)
         : await vault.rotate(existing.id, { value: input.value, preserveAiSessionEpoch: input.preserveOAuthIdentity }, input.actor);
+      if (!input.ownerUserId && !existing.systemPurpose && isConnectionOAuthTokenPath(input.configPath)) {
+        // A release without the label may have created this token mid-deploy.
+        await db.update(companySecrets).set({ systemPurpose: "connection_oauth" }).where(and(
+          eq(companySecrets.id, existing.id), eq(companySecrets.companyId, input.companyId), isNull(companySecrets.systemPurpose),
+        ));
+        return { secret: { ...secret, systemPurpose: "connection_oauth" }, created: false, definitionId: null };
+      }
       return { secret, created: false, definitionId: null };
     }
     // Re-entering a credential is fresh consent. Replace a legacy company

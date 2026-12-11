@@ -18,6 +18,7 @@ import {
 } from "@paperclipai/db";
 import { secretService, systemPurposeAllowsResolution } from "../services/secrets.js";
 import { resolveConnectionGrantSecret, writeConnectionCredential } from "../services/connection-credentials.js";
+import { tagConnectionOAuthTokenSecrets } from "../services/connection-oauth-secret-purpose.js";
 import { createOAuthCredentialStore } from "../services/tool-access/oauth/credential-store.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -259,5 +260,39 @@ describeEmbeddedPostgres("connection OAuth token secrets", () => {
     expect(await purposeOf(direct.id)).toBe("connection_oauth");
     expect(await purposeOf(clientSecret.id)).toBeNull();
     expect(await purposeOf(unrelated.id)).toBeNull();
+  });
+
+  it("labels tokens a previous release writes after the migration ran", async () => {
+    const { companyId, connectionId } = await seed();
+    const svc = secretService(db);
+    // A release without the label creates tokens with the plain create path.
+    const refreshed = await svc.create(companyId, { name: "Late access", key: `late_access_${randomUUID().slice(0, 8)}`, provider: "local_encrypted", value: "fixture-late-access" });
+    const unused = await svc.create(companyId, { name: "Late refresh", key: `late_refresh_${randomUUID().slice(0, 8)}`, provider: "local_encrypted", value: "fixture-late-refresh" });
+    const clientSecret = await svc.create(companyId, { name: "Late client", key: `late_client_${randomUUID().slice(0, 8)}`, provider: "local_encrypted", value: "fixture-late-client" });
+    await db.update(toolConnections).set({
+      credentialSecretRefs: [
+        { secretId: refreshed.id, versionSelector: "latest", configPath: "oauth.access_token" },
+        { secretId: unused.id, versionSelector: "latest", configPath: "oauth.refresh_token" },
+        { secretId: clientSecret.id, versionSelector: "latest", configPath: "oauth.client_secret" },
+        { secretId: "not-a-secret-id", versionSelector: "latest", configPath: "oauth.access_token" },
+      ],
+    }).where(eq(toolConnections.id, connectionId));
+    const purposeOf = async (id: string) => (await svc.getById(id))?.systemPurpose ?? null;
+
+    // The new release labels a token when it refreshes it.
+    const rotated = await writeConnectionCredential(db, {
+      companyId, connectionName: "Workspace", configPath: "oauth.access_token", label: "Access token", value: "fixture-refreshed",
+      existingRef: { secretId: refreshed.id, versionSelector: "latest", configPath: "oauth.access_token" },
+    });
+    expect(rotated.created).toBe(false);
+    expect(rotated.secret.systemPurpose).toBe("connection_oauth");
+    expect(await purposeOf(refreshed.id)).toBe("connection_oauth");
+    expect(await purposeOf(unused.id)).toBeNull();
+
+    // The boot repair labels the rest once the old writers are gone.
+    expect(await tagConnectionOAuthTokenSecrets(db)).toBe(1);
+    expect(await purposeOf(unused.id)).toBe("connection_oauth");
+    expect(await purposeOf(clientSecret.id)).toBeNull();
+    expect(await tagConnectionOAuthTokenSecrets(db)).toBe(0);
   });
 });
