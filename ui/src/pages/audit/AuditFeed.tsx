@@ -2,8 +2,8 @@ import { AgentAvatar } from "@/components/AgentAvatar";
 import { useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Download, ScrollText, ShieldAlert } from "lucide-react";
-import type { Agent, AiSignInRemoval, CaseWorkflowTransition, ManagedGoogleAccessRemoval } from "@paperclipai/shared";
-import { Link, useCaseHref } from "@/lib/router";
+import type { Agent, AiSignInRemoval, ManagedGoogleAccessRemoval } from "@paperclipai/shared";
+import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -27,7 +27,6 @@ import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useToastActions } from "@/context/ToastContext";
-import { instanceSettingsApi } from "@/api/instanceSettings";
 import { aiSignInRemovalNotice, googleAccessRemovalNotice } from "@/features/connections/googleAccessRemoval";
 
 const PAGE_SIZE = 50;
@@ -37,7 +36,6 @@ const ALL = "__all";
 const ACTION_DOMAINS: { value: string; label: string }[] = [
   { value: ALL, label: "All actions" },
   { value: "issue.", label: "Tasks" },
-  { value: "case.", label: "Cases" },
   { value: "agent.", label: "Agents" },
   { value: "heartbeat.", label: "Runs" },
   { value: "approval.", label: "Approvals" },
@@ -52,7 +50,6 @@ const ACTION_DOMAINS: { value: string; label: string }[] = [
 const ENTITY_TYPES: { value: string; label: string }[] = [
   { value: ALL, label: "All entities" },
   { value: "issue", label: "Task" },
-  { value: "case", label: "Case" },
   { value: "agent", label: "Agent" },
   { value: "heartbeat_run", label: "Run" },
   { value: "routine", label: "Routine" },
@@ -95,8 +92,6 @@ export interface AuditFeedProps {
   /** Shareable resource filter, independent of attribution permission. */
   entityType?: string;
   onEntityTypeChange?: (entityType: string) => void;
-  entityId?: string;
-  onEntityIdChange?: (entityId: string) => void;
   /** Reset controlled URL filters together, preserving any locked agent/run. */
   onClearFilters?: () => void;
 }
@@ -171,15 +166,6 @@ function AuditActor({
  * that would duplicate the verb.
  */
 function AuditEntityNode({ record }: { record: AuditActionRecord }) {
-  const caseHref = useCaseHref();
-  if (record.entityType === "case") {
-    const caseRef = record.entity.case;
-    return (
-      <Link to={caseHref(caseRef?.identifier ?? record.entityId)} className="font-medium text-primary hover:underline">
-        {caseRef ? `${caseRef.identifier} · ${caseRef.title}` : "the case"}
-      </Link>
-    );
-  }
   const { issue, document } = record.entity;
   const issueRef = issue?.identifier ?? issue?.id ?? null;
 
@@ -223,12 +209,10 @@ function AuditRow({
   record,
   agentMap,
   userProfileMap,
-  casesEnabled,
 }: {
   record: AuditActionRecord;
   agentMap: Map<string, Agent>;
   userProfileMap: Map<string, CompanyUserProfile>;
-  casesEnabled: boolean;
 }) {
   const verb = formatActivityVerb(record.action, record.details, { agentMap, userProfileMap });
   const outcome = auditOutcome(record);
@@ -242,8 +226,6 @@ function AuditRow({
   const excerpt = record.entity.comment?.excerpt?.trim();
   // Show the document key only when it isn't already the linked entity node.
   const documentKey = record.entity.issue && record.entity.document ? record.entity.document.key : null;
-  const workflowTransition = casesEnabled && record.action.startsWith("case.handoff_")
-    ? record.details?.workflowTransition as CaseWorkflowTransition | null | undefined : null;
 
   return (
     <li className="px-4 py-3 text-sm">
@@ -260,10 +242,6 @@ function AuditRow({
               “{excerpt}”
             </p>
           ) : null}
-          {workflowTransition?.from && workflowTransition?.to ? <p className="text-xs text-muted-foreground">
-            {workflowTransition.from.name ?? "Case instructions"}{workflowTransition.from.phase ? ` · ${workflowTransition.from.phase}` : ""}
-            {" → "}{workflowTransition.to.name ?? "Case instructions"} · {workflowTransition.to.phase}
-          </p> : null}
           {documentKey ? (
             <p className="text-xs text-muted-foreground">
               Document <span className="font-mono text-(length:--text-micro)">{documentKey}</span>
@@ -331,11 +309,8 @@ export function AuditFeed({
   onActionDomainChange,
   entityType: controlledEntityType,
   onEntityTypeChange,
-  entityId: controlledEntityId,
-  onEntityIdChange,
   onClearFilters,
 }: AuditFeedProps) {
-  const caseHref = useCaseHref();
   const { pushToast } = useToastActions();
   const [agent, setAgent] = useState<string>(ALL);
   const [responsibleUser, setResponsibleUser] = useState<string>(ALL);
@@ -350,15 +325,6 @@ export function AuditFeed({
   const setEntityType = (next: string) => {
     setLocalEntityType(next);
     onEntityTypeChange?.(next);
-  };
-  const [localEntityId, setLocalEntityId] = useState("");
-  const entityId = controlledEntityId ?? localEntityId;
-  const [entityIdDraft, setEntityIdDraft] = useState(entityId);
-  useEffect(() => setEntityIdDraft(entityId), [entityId]);
-  const setEntityId = (next: string) => {
-    setLocalEntityId(next);
-    setEntityIdDraft(next);
-    onEntityIdChange?.(next);
   };
   const [dateFrom, setDateFrom] = useState<string>("");
   const [dateTo, setDateTo] = useState<string>("");
@@ -396,7 +362,7 @@ export function AuditFeed({
     responsibleUserId: responsibleUser === ALL ? undefined : responsibleUser,
     action: actionDomain === ALL ? undefined : actionDomain,
     entityType: lockedEntity?.type ?? (entityType === ALL ? undefined : entityType),
-    entityId: lockedEntity?.id ?? (entityType === "case" ? entityId.trim() || undefined : undefined),
+    entityId: lockedEntity?.id,
     from: toStartIso(dateFrom),
     to: toEndIso(dateTo),
   };
@@ -447,15 +413,9 @@ export function AuditFeed({
     const visible = hasBasicPage ? pages.filter((page) => page.accessTier !== "full") : pages;
     return visible.flatMap((page) => page.items);
   }, [feed.data, hasBasicPage]);
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-    enabled: items.some(item => Boolean(item.details?.workflowTransition)),
-  });
   // Access may be revoked between cursor requests. Treat the least-privileged
   // page as authoritative until every cached page has been fetched again.
   const accessTier = hasBasicPage ? "basic" : feed.data?.pages[0]?.accessTier;
-  const scopedCase = lockedEntity?.type === "case" ? items.find(item => item.entity.case)?.entity.case : null;
   const hasMixedAccessTiers = hasBasicPage && hasFullPage;
   const canUseAdvancedControls = lockedAgentId || lockedRunId
     ? true
@@ -519,15 +479,12 @@ export function AuditFeed({
     setResponsibleUser(ALL);
     setLocalActionDomain(ALL);
     setLocalEntityType(ALL);
-    setLocalEntityId("");
-    setEntityIdDraft("");
     setDateFrom("");
     setDateTo("");
     if (onClearFilters) onClearFilters();
     else {
       onActionDomainChange?.(ALL);
       onEntityTypeChange?.(ALL);
-      onEntityIdChange?.("");
     }
   };
 
@@ -612,9 +569,7 @@ export function AuditFeed({
             ? `Scoped to run ${lockedRunId.slice(0, 8)}`
             : lockedAgentId
               ? "Scoped to one agent"
-              : scopedCase
-                ? <>Case <Link to={caseHref(scopedCase.identifier)} className="font-medium text-primary hover:underline">{scopedCase.identifier} · {scopedCase.title}</Link></>
-                : `Scoped to ${lockedEntity?.label ?? lockedEntity?.type ?? "entity"}`}
+              : `Scoped to ${lockedEntity?.label ?? lockedEntity?.type ?? "entity"}`}
         </div>
       ) : null}
 
@@ -686,29 +641,6 @@ export function AuditFeed({
                 ))}
               </SelectContent>
             </Select>
-          </label>
-        ) : null}
-        {!lockedEntity && entityType === "case" ? (
-          <label className="grid gap-1 text-(length:--text-micro) font-medium text-muted-foreground">
-            <span>Case</span>
-            <Input
-              type="search"
-              aria-label="Case ID or identifier"
-              placeholder="CAS-C1"
-              value={entityIdDraft}
-              onChange={event => {
-                setEntityIdDraft(event.target.value);
-                if (!event.target.value) setEntityId("");
-              }}
-              onBlur={() => setEntityId(entityIdDraft.trim())}
-              onKeyDown={event => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  setEntityId(entityIdDraft.trim());
-                }
-              }}
-              className="w-44 font-mono"
-            />
           </label>
         ) : null}
         <label className="grid gap-1 text-(length:--text-micro) font-medium text-muted-foreground">
@@ -801,7 +733,6 @@ export function AuditFeed({
                 record={record}
                 agentMap={agentMap}
                 userProfileMap={userProfileMap}
-                casesEnabled={experimentalSettings?.enableCases === true}
               />
             ))}
           </ul>

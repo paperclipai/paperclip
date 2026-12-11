@@ -150,6 +150,38 @@ describe("Needs You keeps its toolbar between visits", () => {
     expect(listedViews()).toEqual(["mine"]);
   });
 
+  it("shows the decision recipient next to the timestamp, separately from who asked", async () => {
+    fixture.boardAccess = member("admin");
+    const own = { ...card("ours", 1, { agentId: "agent-cos" }), originAgentName: "Paperclip QA" };
+    const audienceCard = (id: string, audience: AttentionItem["audience"]) => ({
+      ...own, id, subject: { ...own.subject, id: `${id}-subject` }, audience,
+    });
+    fixture.byView = { mine: [own], all: [
+      own,
+      audienceCard("theirs", { kind: "user", userId: "dotta", reason: "addressee" }),
+      audienceCard("pool", { kind: "pool", userId: null, reason: "none" }),
+      { ...audienceCard("company", { kind: "company", userId: null, reason: "none" }), sourceKind: "failed_run" },
+    ] };
+    await visit("/decisions");
+    await vi.waitFor(() => expect(cards()).toEqual(["ours"]));
+    expect(container.querySelector('[aria-label="Inbox views"] [aria-current="page"]')?.textContent).toBe("Needs attention");
+    await choose("Filter decisions by assignee", "All assignees");
+    const row = (id: string) => container.querySelector(`[data-attention-card="${id}"]`)!;
+    const label = (id: string) => row(id).querySelector("[data-attention-audience]");
+    await vi.waitFor(() => expect(cards()).toHaveLength(4));
+    expect(label("ours")?.textContent).toBe("For you");
+    expect(label("ours")?.getAttribute("title")).toMatch(/Why me/);
+    expect(label("theirs")?.textContent).toBe("For Dotta");
+    expect(label("pool")?.textContent).toContain("No owner yet");
+    expect(label("company")).toBeNull();
+    expect(row("theirs").querySelector("[data-attention-type-label]")?.textContent).not.toContain("Dotta");
+    const requester = row("theirs").querySelector("[data-attention-requester]");
+    expect(requester?.textContent).toContain("from Paperclip QA");
+    expect(requester?.closest("[data-attention-context]")).toBeNull();
+    const recipientContext = label("theirs")?.closest("[data-attention-context]");
+    expect(recipientContext?.querySelector("time")).toBeTruthy();
+  });
+
   it("reopens one person's cards, and a link's own view wins without replacing the kept choice", async () => {
     fixture.boardAccess = member("admin");
     fixture.byView = { all: [card("ours", 1), card("dottas", 2, { userId: "dotta" })], company: [card("alert", 3, { userId: "dotta" })] };
@@ -351,7 +383,7 @@ describe("Needs You keeps its toolbar between visits", () => {
     expect(assignee().value).toBe("unassigned");
   });
 
-  it("keeps saved filters when switching to Waiting and back to Needs you, and loads Waiting without waiting for board access", async () => {
+  it("keeps saved filters when switching to Waiting and back to Needs attention, and loads Waiting without waiting for board access", async () => {
     fixture.boardAccess = member("admin");
     const dottas = card("dottas", 1, { userId: "dotta", agentId: "agent-cos", project: website });
     const other = card("other", 2);
@@ -371,7 +403,7 @@ describe("Needs You keeps its toolbar between visits", () => {
     await vi.waitFor(() => expect(cards()).toEqual(["waiting-1"]));
     expect(folderDescription()).toContain("snoozed");
 
-    const needsTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')].find((button) => button.textContent === "Needs you")!;
+    const needsTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')].find((button) => button.textContent === "Needs attention")!;
     await act(async () => needsTab.click()); await flush();
     await vi.waitFor(() => expect(cards()).toEqual(["dottas"]));
     expect(assignee().value).toBe("user:dotta");

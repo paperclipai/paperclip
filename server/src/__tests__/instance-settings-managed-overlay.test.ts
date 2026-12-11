@@ -75,7 +75,7 @@ describe("applyManagedExperimentalOverlay", () => {
     // managed overlay > schema default
     expect(experimental.enableStatusCards).toBe(true);
     // unmanaged keys keep their stored/default values
-    expect(experimental.enableCases).toBe(false);
+    expect(experimental.enableDecisions).toBe(false);
     expect(managedKeys).toEqual({
       enableStatusCards: { managed: true, managedBy: "paperclip-cloud" },
     });
@@ -368,7 +368,7 @@ describe("instanceSettingsService managed overlay", () => {
     const { db, persistedSets } = stubDb(settingsRow({ enableApps: true }));
     const svc = instanceSettingsService(db, { runtimeEnv: managedEnv() });
 
-    const updated = await svc.updateExperimental({ enableCases: true });
+    const updated = await svc.updateExperimental({ enableDecisions: true });
 
     expect(persistedSets).toHaveLength(1);
     const persisted = persistedSets[0]!.experimental as Record<string, unknown>;
@@ -377,7 +377,7 @@ describe("instanceSettingsService managed overlay", () => {
     expect(persisted.enableApps).toBe(true);
     // The overlay-added value is not written.
     expect(persisted.enableStatusCards).toBe(false);
-    expect(persisted.enableCases).toBe(true);
+    expect(persisted.enableDecisions).toBe(true);
     expect(persisted).not.toHaveProperty("managedKeys");
 
     // The response still reflects the overlay.
@@ -390,7 +390,7 @@ describe("instanceSettingsService managed overlay", () => {
     const { db, persistedSets } = stubDb(settingsRow({}));
     const svc = instanceSettingsService(db, { runtimeEnv: {} });
 
-    const updated = await svc.updateExperimental({ enableCases: true });
+    const updated = await svc.updateExperimental({ enableDecisions: true });
     expect(persistedSets).toHaveLength(1);
     expect(persistedSets[0]!.experimental).not.toHaveProperty("managedKeys");
     expect(Object.prototype.hasOwnProperty.call(updated.experimental, "managedKeys")).toBe(false);

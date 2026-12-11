@@ -108,7 +108,6 @@ import {
   approvals,
   activityLog,
   chatConversations,
-  caseHandoffs,
   companies,
   budgetPolicies,
   heartbeatRunWatchdogDecisions,
@@ -690,6 +689,9 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment",
   "low_trust_runtime_services_denied",
+  // A low-trust secret binding denial repeats until a person changes the
+  // agent's secrets or its trust preset.
+  "binding_not_allowed",
   ...TRUST_PRESET_DENY_REASONS,
 ]);
 
@@ -4086,7 +4088,7 @@ export function recoveryService(
         "",
         `- Attempts: ${input.attemptCount}/${input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS}`,
         `- Terminal reason: \`${input.terminalReason}\``,
-        "- Recovery owner: board",
+        "- Recovery requires user input",
         "- Source ownership: unchanged; reassignment requires an explicit decision or a policy-defined serious failure.",
         "",
         "Next action: mark the task done if it is, or press Retry to let the agent continue from the saved work.",
@@ -4439,18 +4441,6 @@ export function recoveryService(
         )).limit(1);
         if (restored) return null;
       }
-
-      // Acceptance holds the same issue lock before writing its successor.
-      // An awaiting-release handoff need not change the issue's version or
-      // owner, and generic recovery must not cancel that durable successor.
-      // Terminal intent has no successor; ordinary task recovery still owns it.
-      const pendingHandoff = await tx.select({ id: caseHandoffs.id }).from(caseHandoffs).where(and(
-        eq(caseHandoffs.companyId, current.companyId),
-        eq(caseHandoffs.issueId, current.id),
-        eq(caseHandoffs.destinationKind, "agent"),
-        inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch"]),
-      )).limit(1).then((rows) => rows[0] ?? null);
-      if (pendingHandoff) return null;
 
       return applyStrandedAssignedIssueEscalation(input, tx, publications, postCommitActions);
     });
@@ -5012,12 +5002,6 @@ export function recoveryService(
             : undefined,
           isNull(issues.hiddenAt),
           not(unadmittedChatWakeupCondition(issues.id, issues.companyId)),
-          notExists(db.select({ id: caseHandoffs.id }).from(caseHandoffs).where(and(
-            eq(caseHandoffs.companyId, issues.companyId),
-            eq(caseHandoffs.issueId, issues.id),
-            eq(caseHandoffs.destinationKind, "agent"),
-            inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch"]),
-          ))),
         ),
       )
       .orderBy(asc(issues.updatedAt), asc(issues.id));
@@ -5441,7 +5425,7 @@ export function recoveryService(
             // Name the actual gate: unpriced or unrecorded usage is not spend over the limit.
             comment:
               `Paperclip cannot safely continue automatic recovery because the budget does not allow new work: ${budgetBlock.reason} ` +
-              "The source assignment is unchanged and the board must choose the next action.",
+              "The source assignment is unchanged and a user must choose the next action.",
           });
           if (updated) {
             result.escalated += 1;

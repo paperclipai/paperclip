@@ -357,12 +357,6 @@ function makeAgent(id: string, overrides: Record<string, unknown> = {}) {
   };
 }
 
-function emptyCaseHandoffQuery() {
-  return { where: vi.fn(() => ({
-    orderBy: vi.fn(() => ({ limit: vi.fn(async () => []) })),
-  })) };
-}
-
 function createRunContextDb(
   contextSnapshot: Record<string, unknown> = {},
   runAgentOrRows: string | Record<string, unknown>[] = ownerAgentId,
@@ -450,7 +444,6 @@ function createRunContextDb(
               ? [{ id: "inbox-member" }] : []),
           })) };
         }
-        if (getTableName(table) === "case_handoffs") return emptyCaseHandoffQuery();
         if (emptyWakeQueue && getTableName(table) === "agent_wakeup_requests") {
           return buildQuery({}, false, true);
         }
@@ -1757,7 +1750,7 @@ describe("agent issue mutation checkout ownership", () => {
   it("preserves board mutations on active checkouts", async () => {
     const app = await createApp(boardActor());
 
-    await request(app).patch(`/api/issues/${issueId}`).send({ title: "Board update" }).expect(200);
+    await request(app).patch(`/api/issues/${issueId}`).send({ title: "Task update" }).expect(200);
     await request(app)
       .put(`/api/issues/${issueId}/documents/plan`)
       .send({ format: "markdown", body: "# board" })
@@ -3682,7 +3675,7 @@ describe("agent issue mutation checkout ownership", () => {
               || (getTableName(table) === "agents" && Object.keys(selection).sort().join(",") === "companyId,id,permissions")) {
               return policyDb.select(selection).from(table);
             }
-            return getTableName(table) === "case_handoffs" ? emptyCaseHandoffQuery() : buildQuery(selection);
+            return buildQuery(selection);
           }),
         })),
       };
@@ -3997,7 +3990,7 @@ describe("agent issue mutation checkout ownership", () => {
         outcomeEvidence: "Original-host containment and external action outcomes were reviewed." },
     });
     expect(response.status, JSON.stringify(response.body)).toBe(403);
-    if (actorKind === "owner-agent") expect(response.body.error).toBe("Board access required");
+    if (actorKind === "owner-agent") expect(response.body.error).toBe("User access required");
     expect(mockIssueRecoveryActionService.resolveActiveForIssue).not.toHaveBeenCalled();
     expect(mockIssueService.update).not.toHaveBeenCalled();
   });

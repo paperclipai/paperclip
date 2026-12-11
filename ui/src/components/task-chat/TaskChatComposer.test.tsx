@@ -137,6 +137,8 @@ vi.mock("@mdxeditor/editor", async () => {
   return {
     CodeMirrorEditor: () => null,
     MDXEditor,
+    addExportVisitor$: Symbol("addExportVisitor$"),
+    addImportVisitor$: Symbol("addImportVisitor$"),
     codeBlockPlugin: () => ({}),
     codeMirrorPlugin: () => ({}),
     createRootEditorSubscription$: Symbol("createRootEditorSubscription$"),

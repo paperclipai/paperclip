@@ -134,6 +134,8 @@ export interface IssueLabel {
   id: string;
   companyId: string;
   name: string;
+  labelKey?: string | null;
+  labelValue?: string | null;
   color: string;
   createdAt: Date;
   updatedAt: Date;

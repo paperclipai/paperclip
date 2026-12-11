@@ -143,6 +143,7 @@ import {
   useGenericDraftResume,
 } from "./useGenericDraftResume";
 import { autoExtendNotice, INSTALL_ALL_WARNING, installInfoNotice, installPayload } from "@/lib/tool-installs";
+import { settleEnrollmentWindow } from "./enrollment-window";
 
 type Step = "gallery" | "key" | "success";
 export type OAuthConnectPhase = "entry" | "starting" | "redirecting" | "error";
@@ -1339,10 +1340,16 @@ function StandardConnectionSetupFlow({
     if (!enrollmentAuthorizationUrl || connectorEnrollmentQuery.data?.status !== "active") return;
     // Enrollment is only a prerequisite. Re-read the server catalog and keep
     // the task's access selection and interaction binding in this dialog.
-    closeEnrollmentPopup();
+    // The enrollment window is released, not reused: it closes if it came
+    // back here and stays open if the provider still shows its own page.
+    // The next sign-in opens a new window.
+    const enrollmentWindow = oauthPopupRef.current;
+    oauthPopupRef.current = null;
+    setEnrollmentAuthorizationUrl(null);
+    settleEnrollmentWindow(enrollmentWindow, window.location.origin);
     setConnectorEnrollmentError(null);
     void galleryQuery.refetch();
-  }, [enrollmentAuthorizationUrl, connectorEnrollmentQuery.data?.status, galleryQuery.refetch, closeEnrollmentPopup]);
+  }, [enrollmentAuthorizationUrl, connectorEnrollmentQuery.data?.status, galleryQuery.refetch]);
   const startConnectorEnrollment = useMutation({
     mutationFn: () => toolsApi.startCloudConnectorEnrollment(
       selectedCompanyId!,
@@ -1486,6 +1493,27 @@ function StandardConnectionSetupFlow({
       ),
     );
   const identityConnection = resumeConnection ?? reconnectConnection;
+  const retainedManualOAuth = identityConnection
+    && identityConnection.ownership !== "dcr"
+    && identityConnection.config?.oauth
+    && typeof identityConnection.config.oauth === "object"
+    && !Array.isArray(identityConnection.config.oauth)
+    ? (identityConnection.config.oauth as {
+        clientId?: unknown;
+        clientRegistrationSource?: unknown;
+        clientRedirectUri?: unknown;
+      })
+    : null;
+  const reusingRetainedManualClient =
+    retainedManualOAuth?.clientRegistrationSource === "manual"
+    && typeof retainedManualOAuth.clientId === "string"
+    && retainedManualOAuth.clientId.trim().length > 0
+    && linkOAuthClientId.trim() === retainedManualOAuth.clientId.trim();
+  const genericMcpCallbackUrl = reusingRetainedManualClient
+    ? (typeof retainedManualOAuth.clientRedirectUri === "string" && retainedManualOAuth.clientRedirectUri.trim()
+        ? retainedManualOAuth.clientRedirectUri.trim()
+        : callbackUrlForSetup)
+    : (linkProbeResult?.oauthCallbackUrl ?? galleryQuery.data?.mcpOAuthCallbackUrl ?? callbackUrlForSetup);
   useEffect(() => {
     workspaceSelectionRef.current = null;
     setWorkspaceConsent(null);
@@ -3245,7 +3273,7 @@ function StandardConnectionSetupFlow({
           onOAuthClientIdChange={setLinkOAuthClientId}
           oauthClientSecret={linkOAuthClientSecret}
           onOAuthClientSecretChange={setLinkOAuthClientSecret}
-          callbackUrl={linkProbeResult?.oauthCallbackUrl ?? callbackUrlForSetup}
+          callbackUrl={genericMcpCallbackUrl}
           advancedOpen={linkAdvancedOpen}
           onAdvancedOpenChange={setLinkAdvancedOpen}
           guidance={linkGuidance}

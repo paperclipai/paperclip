@@ -22,12 +22,13 @@ import { useArtifactPreview } from "@/components/artifacts/ArtifactPreview";
 import { ArtifactsListView } from "@/components/artifacts/ArtifactsListView";
 import { ArtifactSingleTile, ArtifactStackTile, ArtifactTileGrid, ArtifactsV1Filters, artifactsV1View, subjectFromCompanyArtifact, type ArtifactsV1View } from "@/components/artifacts/v1";
 import { useArtifactsV1Enabled } from "@/hooks/useArtifactsV1Enabled";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 export { ARTIFACT_KIND_FILTERS, ARTIFACT_GROUP_OPTIONS, artifactGroupByLabel } from "@/components/artifacts/ArtifactsToolbar";
 
 const ARTIFACTS_PAGE_SIZE = 30;
 const SEARCH_DEBOUNCE_MS = 250;
 
-const LAYOUT_STORAGE_KEY = "paperclip.artifacts.layout";
+const LAYOUT_STORAGE_KEY = DEVICE_STORAGE_KEYS.artifactsLayout;
 const LAYOUTS = new Set<ArtifactsLayout>(["grid", "compact", "list"]);
 
 function readStoredLayout(): ArtifactsLayout {

@@ -60,7 +60,9 @@ import { TaskChatRichInput } from "./task-chat/TaskChatRichInput";
 import { questionImages } from "./task-chat/question-images";
 import { QuestionAnswerValue } from "./task-chat/QuestionAnswerValue";
 import { hasTextConstraints } from "@/lib/question-card";
-import { QuestionForm } from "./task-chat/QuestionForm";
+import { interactionQuestionDraftKey, retireQuestionDraft, useQuestionDraft, type QuestionView } from "@/lib/question-draft";
+import { InteractionQuestionForm } from "./task-chat/InteractionQuestionForm";
+import { isOnboardingWelcomeChoice } from "@/lib/onboarding-chat";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskCommitment } from "./coordinator/CoordinatorTaskCommitment";
 
@@ -129,6 +131,7 @@ interface IssueThreadInteractionCardProps {
   artifactRow?: ReactNode;
   agentMap?: Map<string, Agent>;
   currentUserId?: string | null;
+  questionView?: QuestionView;
   userLabelMap?: ReadonlyMap<string, string> | null;
   onAcceptInteraction?: (
     interaction:
@@ -178,7 +181,7 @@ function resolveActorLabel(args: {
     return agentMap?.get(agentId)?.name ?? agentId.slice(0, 8);
   }
   if (userId) {
-    return formatAssigneeUserLabel(userId, currentUserId, userLabelMap) ?? "Board";
+    return formatAssigneeUserLabel(userId, currentUserId, userLabelMap) ?? "User";
   }
   return "Unknown";
 }
@@ -1200,6 +1203,8 @@ function QuestionOptionButton({
 function AskUserQuestionsCard({
   footerSlot,
   interaction,
+  draftKey,
+  questionView,
   compact = false,
   onSubmitInteractionAnswers,
   onUploadImage,
@@ -1208,6 +1213,8 @@ function AskUserQuestionsCard({
 }: {
   footerSlot?: ReactNode;
   interaction: AskUserQuestionsInteraction;
+  draftKey?: string;
+  questionView?: QuestionView;
   compact?: boolean;
   onUploadImage?: (file: File) => Promise<string>;
   onSubmitInteractionAnswers?: (
@@ -1219,62 +1226,42 @@ function AskUserQuestionsCard({
   ) => Promise<void> | void;
   externalReferences?: MarkdownExternalReferenceMap;
 }) {
-  const [draftAnswers, setDraftAnswers] = useState<Record<string, string[]>>(() =>
-    Object.fromEntries(
-      (interaction.result?.answers ?? []).map((answer) => [
-        answer.questionId,
-        [...answer.optionIds],
-      ]),
-    ),
-  );
-  const [draftOtherAnswers, setDraftOtherAnswers] = useState<Record<string, string>>(() =>
-    Object.fromEntries(
-      (interaction.result?.answers ?? [])
-        .filter((answer) => answer.otherText)
-        .map((answer) => [answer.questionId, answer.otherText ?? ""]),
-    ),
-  );
-  const [otherActiveQuestions, setOtherActiveQuestions] = useState<Record<string, boolean>>(() =>
-    Object.fromEntries(
-      (interaction.result?.answers ?? [])
-        .filter((answer) => answer.otherText)
-        .map((answer) => [answer.questionId, true]),
-    ),
-  );
+  const legacyKey = !interaction.payload.questionSet && !isOnboardingWelcomeChoice(interaction) && interaction.status === "pending" ? draftKey : undefined;
+  const { draft, latestDraft, update } = useQuestionDraft(legacyKey, questionView, interaction.payload.questions.length, () => ({
+    page: 0,
+    answers: Object.fromEntries((interaction.result?.answers ?? []).map(answer => [answer.questionId, {
+      selectedOptionIds: answer.optionIds,
+      ...(typeof answer.otherText === "string" ? { customText: answer.otherText } : {}),
+    }])),
+    customActive: Object.fromEntries((interaction.result?.answers ?? [])
+      .filter(answer => answer.otherText).map(answer => [answer.questionId, true])),
+  }));
+  const legacyPanel = useRef<HTMLDivElement>(null);
+  const restoredPage = useRef(draft.page);
+  useEffect(() => {
+    if (!legacyKey || restoredPage.current === 0) return;
+    legacyPanel.current?.querySelector<HTMLElement>(`[data-question-index="${restoredPage.current}"]`)
+      ?.scrollIntoView?.({ block: "nearest" });
+  }, [legacyKey]);
+  const otherActiveQuestions = draft.customActive;
+  function editOther(questionId: string, customText: string) {
+    const page = interaction.payload.questions.findIndex(q => q.id === questionId);
+    update(current => ({ ...current, page, answers: { ...current.answers, [questionId]: { ...current.answers[questionId], customText } } }));
+  }
   const [working, setWorking] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const resolutionErrorMessage = useResolutionErrorMessage();
 
   useEffect(() => {
-    setDraftAnswers(
-      Object.fromEntries(
-        (interaction.result?.answers ?? []).map((answer) => [
-          answer.questionId,
-          [...answer.optionIds],
-        ]),
-      ),
-    );
-    setDraftOtherAnswers(
-      Object.fromEntries(
-        (interaction.result?.answers ?? [])
-          .filter((answer) => answer.otherText)
-          .map((answer) => [answer.questionId, answer.otherText ?? ""]),
-      ),
-    );
-    setOtherActiveQuestions(
-      Object.fromEntries(
-        (interaction.result?.answers ?? [])
-          .filter((answer) => answer.otherText)
-          .map((answer) => [answer.questionId, true]),
-      ),
-    );
-  }, [interaction.result?.answers]);
+    if (interaction.status !== "pending") retireQuestionDraft(draftKey);
+  }, [draftKey, interaction.status]);
 
   const questions = interaction.payload.questions;
   const requiredQuestions = questions.filter((question) => question.required);
   const [uploadingQuestions, setUploadingQuestions] = useState<ReadonlySet<string>>(new Set());
-  const images = useMemo(() => questionImages(interaction.id), [interaction.id]);
+  const imageKey = draftKey ?? interaction.id;
+  const images = useMemo(() => questionImages(imageKey), [imageKey]);
   const uploadImage = onSubmitInteractionAnswers ? onUploadImage ?? (async (file: File) =>
     (await issuesApi.uploadAttachment(interaction.companyId, interaction.issueId, file, null)).contentPath
   ) : undefined;
@@ -1282,10 +1269,10 @@ function AskUserQuestionsCard({
     return <TaskChatRichInput
       questionAnswer
       ariaLabelledBy={`${interaction.id}-${question.id}-prompt`}
-      value={draftOtherAnswers[question.id] ?? ""}
+      value={draft.answers[question.id]?.customText ?? ""}
       placeholder="Type your answer"
       disabled={!onSubmitInteractionAnswers || working || cancelling}
-      onChange={value => setDraftOtherAnswers(current => ({ ...current, [question.id]: value }))}
+      onChange={value => editOther(question.id, value)}
       imageUploadHandler={uploadImage && images.stage}
       imagePreviewHandler={images.preview}
       onUploadingChange={uploading => setUploadingQuestions(current => {
@@ -1298,10 +1285,10 @@ function AskUserQuestionsCard({
   }
   const canSubmit = uploadingQuestions.size === 0 && requiredQuestions.every(
     (question) =>
-      (draftAnswers[question.id] ?? []).length > 0
+      (draft.answers[question.id]?.selectedOptionIds ?? []).length > 0
       || (
         otherActiveQuestions[question.id] === true
-        && (draftOtherAnswers[question.id]?.trim().length ?? 0) > 0
+        && (draft.answers[question.id]?.customText?.trim().length ?? 0) > 0
       ),
   );
 
@@ -1312,33 +1299,23 @@ function AskUserQuestionsCard({
     isFreeText = false,
   ) {
     if (uploadingQuestions.has(questionId) || !onSubmitInteractionAnswers || working || cancelling) return;
-    // A free-text option is a first-class version of the built-in "Other"
-    // affordance: selecting it reveals the inline text field and its typed
-    // value is submitted as the question's `otherText`.
-    if (optionId === OTHER_ANSWER_ID || isFreeText) {
-      setOtherActiveQuestions((current) => ({
-        ...current,
-        [questionId]: selectionMode === "single" || !current[questionId],
-      }));
-      if (selectionMode === "single") {
-        setDraftAnswers((current) => ({ ...current, [questionId]: [] }));
-      }
-      return;
-    }
-
-    setDraftAnswers((current) => {
-      const existing = current[questionId] ?? [];
-      if (selectionMode === "single") {
-        return { ...current, [questionId]: [optionId] };
-      }
-      const next = existing.includes(optionId)
-        ? existing.filter((value) => value !== optionId)
-        : [...existing, optionId];
-      return { ...current, [questionId]: next };
+    const page = questions.findIndex(q => q.id === questionId);
+    update(current => {
+      const answer = current.answers[questionId] ?? {};
+      const selected = answer.selectedOptionIds ?? [];
+      const multi = selectionMode === "multi";
+      const custom = optionId === OTHER_ANSWER_ID || isFreeText;
+      const active = custom ? !multi || !current.customActive[questionId] : multi && !!current.customActive[questionId];
+      let selectedOptionIds = selected;
+      if (!multi) selectedOptionIds = custom ? [] : [optionId];
+      else if (!custom) selectedOptionIds = selected.includes(optionId)
+        ? selected.filter(id => id !== optionId) : [...selected, optionId];
+      return {
+        page,
+        answers: { ...current.answers, [questionId]: { ...answer, selectedOptionIds, ...(active ? { customText: answer.customText ?? "" } : {}) } },
+        customActive: { ...current.customActive, [questionId]: active },
+      };
     });
-    if (selectionMode === "single") {
-      setOtherActiveQuestions((current) => ({ ...current, [questionId]: false }));
-    }
   }
 
   async function handleSubmit() {
@@ -1347,17 +1324,19 @@ function AskUserQuestionsCard({
     setActionError(null);
     try {
       await images.send(async () => {
+        const { answers: currentAnswers, customActive } = latestDraft();
         const answers: AskUserQuestionsAnswer[] = [];
         for (const question of questions) {
-          const text = otherActiveQuestions[question.id] && draftOtherAnswers[question.id]?.trim();
+          const text = customActive[question.id] && currentAnswers[question.id]?.customText?.trim();
           answers.push({
             questionId: question.id,
-            optionIds: draftAnswers[question.id] ?? [],
+            optionIds: currentAnswers[question.id]?.selectedOptionIds ?? [],
             ...(text ? { otherText: await images.prepare(text, uploadImage) } : {}),
           });
         }
         return answers;
       }, answers => onSubmitInteractionAnswers(interaction, answers));
+      retireQuestionDraft(draftKey);
       await images.clear();
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
@@ -1373,6 +1352,7 @@ function AskUserQuestionsCard({
     setActionError(null);
     try {
       await onCancelInteraction(interaction);
+      retireQuestionDraft(draftKey);
       await images.clear();
     } catch (error) {
       setActionError(resolutionErrorMessage(error));
@@ -1407,54 +1387,23 @@ function AskUserQuestionsCard({
         <CompactDecisionNote note={compactDecisionNote(interaction, [compactAsk, questionSet?.description, ...questions.flatMap(entry => [entry.prompt, entry.helpText])])} />
       </div> : null}
 
-      {interaction.status === "pending" && interaction.payload.questionSet ? (
-        <QuestionForm
+      {interaction.status === "pending" && (interaction.payload.questionSet || isOnboardingWelcomeChoice(interaction)) ? (
+        <InteractionQuestionForm
+          interaction={interaction}
           footerSlot={footerSlot}
-          id={interaction.id}
-          imageUploadHandler={uploadImage}
           presentation={compact ? "decision" : "default"}
           promptStated={compact && promptStated}
-          questionSet={interaction.payload.questionSet}
-          draftKey={`issue-question:${interaction.companyId}:${interaction.id}`}
-          disabled={!onSubmitInteractionAnswers}
-          initialResponse={interaction.result?.answers ? {
-            schema: "paperclip.question_response.v1",
-            answers: Object.fromEntries(interaction.result.answers.map((answer) => [
-              answer.questionId,
-              interaction.payload.questionSet!.questions.find((question) => question.id === answer.questionId)?.answerMode === "text"
-                ? { text: answer.otherText ?? "" }
-                : { selectedOptionIds: answer.optionIds, ...(typeof answer.otherText === "string" ? { customText: answer.otherText } : {}) },
-            ])),
-          } : null}
-          onSubmit={async (response) => {
-            const answers = interaction.payload.questionSet!.questions.map((question) => {
-              const answer = response.answers[question.id];
-              const otherText = question.answerMode === "text" ? answer?.text : answer?.customText?.trim();
-              return {
-                questionId: question.id,
-                optionIds: question.answerMode === "text" ? [] : (answer?.selectedOptionIds ?? []),
-                ...(otherText !== undefined ? { otherText } : {}),
-              };
-            });
-            try {
-              await onSubmitInteractionAnswers?.(interaction, answers);
-            } catch (error) {
-              if (error instanceof DOMException && error.name === "AbortError") throw error;
-              throw new Error(resolutionErrorMessage(error), { cause: error });
-            }
-          }}
-          onCancel={onCancelInteraction ? async () => {
-            try {
-              await onCancelInteraction(interaction);
-            } catch (error) {
-              throw new Error(resolutionErrorMessage(error));
-            }
-          } : undefined}
+          draftKey={draftKey}
+          draftView={questionView}
+          errorMessage={resolutionErrorMessage}
+          onSubmitInteractionAnswers={onSubmitInteractionAnswers}
+          onCancelInteraction={onCancelInteraction}
+          onUploadImage={uploadImage}
         />
       ) : interaction.status === "pending" ? (
-        <div className="space-y-4">
+        <div ref={legacyPanel} className="space-y-4">
           {compact ? <DecisionPanel>{questions.map((question, index) => (
-            <div key={question.id} className="flex flex-col gap-1.5">
+            <div key={question.id} data-question-index={index} className="flex flex-col gap-1.5">
               <div className={cn("text-(length:--text-compact) leading-5", promptStated && "sr-only")}>
                 <div id={`${interaction.id}-${question.id}-prompt`} className="font-medium text-foreground">
                   {questions.length > 1 ? `${index + 1}. ` : ""}<PromptText>{question.prompt}</PromptText>
@@ -1476,7 +1425,7 @@ function AskUserQuestionsCard({
                   const isFreeText = option.freeText === true;
                   const optionSelected = isFreeText
                     ? otherActiveQuestions[question.id] === true
-                    : (draftAnswers[question.id] ?? []).includes(option.id);
+                    : (draft.answers[question.id]?.selectedOptionIds ?? []).includes(option.id);
                   return (
                     <QuestionOptionButton
                       key={option.id}
@@ -1510,6 +1459,7 @@ function AskUserQuestionsCard({
             return (
             <div
               key={question.id}
+              data-question-index={index}
               className="rounded-2xl border border-border/70 bg-background/82 p-4 shadow-(--shadow-extract-9)"
             >
               <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1547,7 +1497,7 @@ function AskUserQuestionsCard({
                     const isFreeText = option.freeText === true;
                     const optionSelected = isFreeText
                       ? otherActiveQuestions[question.id] === true
-                      : (draftAnswers[question.id] ?? []).includes(option.id);
+                      : (draft.answers[question.id]?.selectedOptionIds ?? []).includes(option.id);
                     return (
                       <div key={option.id} className="space-y-2">
                         <QuestionOptionButton
@@ -1662,7 +1612,7 @@ function AskUserQuestionsCard({
           <p className="mt-1">
             {interaction.result?.outcome === "issue_closed"
               ? "This question request expired automatically when the issue reached a terminal state."
-              : "A later board/user comment superseded this question request. Create a fresh request if answers are still needed."}
+              : "A later user comment superseded this question request. Create a fresh request if answers are still needed."}
           </p>
           {interaction.result?.commentId ? (
             <a
@@ -1882,7 +1832,7 @@ function RequestConfirmationResolution({
         )}
         <p className="leading-6">
           {expiredByComment
-            ? "A board comment superseded this confirmation before it was resolved."
+            ? "A user comment superseded this confirmation before it was resolved."
             : expiredByIssueClosed
               ? "This confirmation expired automatically when the issue reached a terminal state."
               : "The requested target changed before this confirmation was resolved."}
@@ -2281,7 +2231,7 @@ function SecretProposalResolution({
   resolvedByLabel: string | null;
 }) {
   const result = interaction.result?.secretProposal ?? null;
-  const who = resolvedByLabel ?? "the board";
+  const who = resolvedByLabel ?? "a user";
   const when = interaction.resolvedAt
     ? formatDateTime(interaction.resolvedAt)
     : result?.updatedAt
@@ -4326,6 +4276,7 @@ export function IssueThreadInteractionCard({
   footerSlot,
   agentMap,
   currentUserId,
+  questionView = "task",
   userLabelMap,
   onAcceptInteraction,
   onRejectInteraction,
@@ -4656,6 +4607,9 @@ export function IssueThreadInteractionCard({
           ) : interaction.kind === "ask_user_questions" ? (
             <AskUserQuestionsCard
               onUploadImage={onUploadImage}
+              key={JSON.stringify([interaction.id, currentUserId, interaction.status])}
+              draftKey={interactionQuestionDraftKey(interaction, currentUserId)}
+              questionView={questionView}
               footerSlot={footerSlot}
               interaction={interaction}
               compact={compactDecision}
@@ -4810,7 +4764,7 @@ function ResolvedByAgentChip() {
         </Badge>
       </TooltipTrigger>
       <TooltipContent side="bottom" className="max-w-xs text-xs">
-        Resolved by an agent under the organization's interaction governance policy — audit-distinct from a human board resolution.
+        Resolved by an agent under the organization's interaction governance policy — audit-distinct from a human resolution.
       </TooltipContent>
     </Tooltip>
   );

@@ -45,7 +45,7 @@ export function unresolvedLinkTarget(href: string): boolean {
 /** First path segments the board app routes, as declared in ui/src/App.tsx. A company-prefixed page is
  * /<prefix>/<root>/...; the server serves its API only at /api. */
 export const APP_ROUTE_ROOTS: readonly string[] = ["activity", "agents", "approvals", "apps", "artifacts", "assistant-connections", "audit", "auth",
-  "board-chat", "board-claim", "budgets", "cases", "chat-identity", "chats", "cli-auth", "companies", "company", "costs", "dashboard", "decisions",
+  "board-chat", "board-claim", "budgets", "chat-identity", "chats", "cli-auth", "companies", "company", "costs", "dashboard", "decisions",
   "design-guide", "dev", "dot-connect", "execution-workspaces", "goals", "inbox", "instance", "invite", "issues", "mcp-connect", "mcp-device",
   "oauth-handoff", "onboarding", "org", "plugins", "projects", "responsibilities", "routines", "runs", "search", "settings", "skills", "status", "status-cards", "tasks",
   "tests", "timeline", "tools", "u", "ux-lab", "workspaces"];

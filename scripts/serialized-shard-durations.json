@@ -53,7 +53,6 @@
     "server/src/__tests__/bootstrap-claim-routes.test.ts": 5985,
     "server/src/__tests__/browser-use-route-scope.test.ts": 5042,
     "server/src/__tests__/built-in-agent-routes.test.ts": 14536,
-    "server/src/__tests__/cases-routes.test.ts": 25955,
     "server/src/__tests__/cli-auth-routes.test.ts": 26802,
     "server/src/__tests__/cloud-routes.test.ts": 5763,
     "server/src/__tests__/companies-route-cross-company-authz.test.ts": 19729,

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { SemanticToolOutcomeUnknownError } from "../../vendor/paperclip-runner/index.js";
-import { createArtifactInstaller } from "./artifact-transfer.js";
+import { createArtifactInstaller, createPluginArtifactInstaller } from "./artifact-transfer.js";
 
 type Runner = Pick<CommandManagedRuntimeRunner, "execute">;
 // Executes the actual wire command on a real Linux filesystem. This simulates
@@ -122,5 +122,49 @@ describe.skipIf(process.platform !== "linux")("artifact filesystem installation"
     expect(await readdir(root)).toEqual([]);
     await install(request());
     expect((await readFile(join(root, "result.bin"))).equals(bytes)).toBe(true);
+  });
+});
+
+describe("plugin workspace artifact installation", () => {
+  const bytes = Buffer.from("Synthetic cases\n");
+  const identity = { byteSize: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+  const request = () => ({ bytes, ...identity, destination: "cases.json", authorize: vi.fn(async () => {}) });
+
+  it("creates through the plugin channel with the same identity and authorization checks", async () => {
+    const write = vi.fn(async () => "created" as const);
+    const input = request();
+    await createPluginArtifactInstaller(write)(input);
+    expect(write).toHaveBeenCalledWith({ path: "cases.json", bytes, ...identity, mode: "create" });
+    expect(input.authorize).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["../escape", "/tmp/escape", "a/../escape", "a//escape", "a\\escape", ".paperclip/state", ".git/config", ".paperclip-artifact-owned"])("rejects destination %s before dispatch", async destination => {
+    const write = vi.fn(async () => "created" as const);
+    await expect(createPluginArtifactInstaller(write)({ ...request(), destination })).rejects.toThrow("path_denied");
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("rejects mismatched bytes before dispatch and never authorizes them", async () => {
+    const write = vi.fn(async () => "created" as const);
+    const input = { ...request(), sha256: "f".repeat(64) };
+    await expect(createPluginArtifactInstaller(write)(input)).rejects.toThrow("identity_mismatch");
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("reports conflicts as definite and other failures as unconfirmed", async () => {
+    await expect(createPluginArtifactInstaller(async () => "conflict")(request())).rejects.toThrow("artifact_install_conflict");
+    await expect(createPluginArtifactInstaller(async () => { throw new Error("plugin detail"); })(request()))
+      .rejects.toBeInstanceOf(SemanticToolOutcomeUnknownError);
+    const lateDenial = request();
+    lateDenial.authorize.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("revoked"));
+    await expect(createPluginArtifactInstaller(async () => "created")(lateDenial)).rejects.toBeInstanceOf(SemanticToolOutcomeUnknownError);
+  });
+
+  it("verifies a retry without creating", async () => {
+    const write = vi.fn(async (file: { mode: string }) => file.mode === "verify" ? "identical" as const : "created" as const);
+    await createPluginArtifactInstaller(write)({ ...request(), verifyOnly: true });
+    expect(write).toHaveBeenCalledOnce();
+    expect(write.mock.calls[0]![0]).toMatchObject({ mode: "verify" });
+    await expect(createPluginArtifactInstaller(async () => "missing")({ ...request(), verifyOnly: true })).rejects.toThrow("artifact_install_missing");
   });
 });

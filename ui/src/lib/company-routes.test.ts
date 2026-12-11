@@ -146,12 +146,12 @@ describe("company routes", () => {
     expect(toCompanyRelativePath("/PAP/timeline")).toBe("/timeline");
   });
 
-  it.each(["cases", "status"])("keeps the active company on /%s navigation links", (root) => {
-    expect(isBoardPathWithoutPrefix(`/${root}`)).toBe(true);
-    expect(extractCompanyPrefixFromPath(`/${root}`)).toBeNull();
-    expect(applyCompanyPrefix(`/${root}`, "PAP")).toBe(`/PAP/${root}`);
-    expect(applyCompanyPrefix(`/PAP/${root}`, "REA")).toBe(`/PAP/${root}`);
-    expect(toCompanyRelativePath(`/PAP/${root}`)).toBe(`/${root}`);
+  it("keeps the active company on /status navigation links", () => {
+    expect(isBoardPathWithoutPrefix("/status")).toBe(true);
+    expect(extractCompanyPrefixFromPath("/status")).toBeNull();
+    expect(applyCompanyPrefix("/status", "PAP")).toBe("/PAP/status");
+    expect(applyCompanyPrefix("/PAP/status", "REA")).toBe("/PAP/status");
+    expect(toCompanyRelativePath("/PAP/status")).toBe("/status");
   });
 
   it("treats Skill Studio create mode as an unprefixed board route", () => {

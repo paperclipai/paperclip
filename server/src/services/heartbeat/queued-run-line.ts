@@ -13,7 +13,7 @@ import {
   type QueuedRunDispatchFacts,
   type QueuedRunDispatchInput,
 } from "./queued-run-dispatch-order.js";
-import { parseHeartbeatPolicy } from "./timer-policy.js";
+import { isHeartbeatConcurrencyConfigurable, parseHeartbeatPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS, cleanContinuationSourceRunId, listCleanContinuationSourceRunIds } from "./queued-run-provenance.js";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "../instance-settings.js";
 
@@ -270,12 +270,14 @@ export async function agentQueueLinesForRuns(
   const wanted = new Set(queuedRuns.map(run => run.id));
   await Promise.all(fullAgents.map(async ({ agent, maxConcurrentRuns, runningCount }) => {
     const line = await cachedAgentQueuedRunLine(db, issuesSvc, agent, now);
+    const concurrencyConfigurable = isHeartbeatConcurrencyConfigurable(agent);
     line.forEach((runId, index) => {
       if (!wanted.has(runId)) return;
       result.set(runId, {
         agentId: agent.id,
         agentName: agent.name,
         maxConcurrentRuns,
+        concurrencyConfigurable,
         runningCount,
         position: index + 1,
         queuedCount: line.length,
