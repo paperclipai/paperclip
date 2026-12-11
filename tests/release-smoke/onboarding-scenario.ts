@@ -81,7 +81,9 @@ export async function completeOnboarding(page: Page, {
 
   const nextButton = page.getByRole("button", { name: "Next", exact: true });
   await expect(nextButton).toBeEnabled({ timeout: 10_000 });
-  await nextButton.click();
+  // The next step also renders a disabled "Next" button. Send one keyboard
+  // activation so a click retry cannot retarget that replacement button.
+  await nextButton.press("Enter");
   await expect(
     page.getByRole("heading", { name: "Connect a model" })
   ).toBeVisible({ timeout: 20_000 });
