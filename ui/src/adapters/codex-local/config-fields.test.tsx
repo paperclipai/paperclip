@@ -160,7 +160,7 @@ describe("Paperclip Runner Codex configuration", () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
-    let saved: typeof defaultCreateValues = { ...defaultCreateValues, adapterType: "codex_local", runner: "auto", extraArgs };
+    let saved: typeof defaultCreateValues = { ...defaultCreateValues, adapterType: "codex_local", runner: "auto", codexEngine: "cli", extraArgs };
     function Fixture() {
       const [values, setValues] = useState(saved);
       saved = values;
@@ -197,7 +197,19 @@ describe("Paperclip Runner Codex configuration", () => {
     </TooltipProvider>, undefined, container => {
       expect(container.querySelector('[aria-label="Bypass sandbox"]')?.getAttribute("aria-checked"))
         .toBe(String(resolveCodexLocalCliPolicy(config).bypass));
-      expect(container.textContent?.includes(unsandboxedWarning)).toBe(resolveCodexLocalCliPolicy(config).bypass);
+    });
+  });
+  it.each([
+    { config: { engine: "cli" }, shown: true },
+    { config: { engine: "cli", dangerouslyBypassApprovalsAndSandbox: false }, shown: false },
+    { config: { engine: "acp", permissionMode: "deny-all" }, shown: false },
+    { config: {}, shown: false },
+  ])("shows the unsandboxed note only for a bypassing CLI engine %j", async ({ config, shown }) => {
+    await renderMarkup(<TooltipProvider><CodexLocalConfigFields mode="edit" isCreate={false}
+      adapterType="codex_local" values={null} set={null} config={config}
+      eff={(_group, _field, original) => original} mark={() => undefined} models={[]} hideInstructionsFile />
+    </TooltipProvider>, undefined, container => {
+      expect(container.textContent?.includes(unsandboxedWarning)).toBe(shown);
     });
   });
   it("edits the legacy execution engine through the shared keyboard picker", async () => {

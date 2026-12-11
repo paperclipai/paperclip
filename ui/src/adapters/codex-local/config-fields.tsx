@@ -845,8 +845,8 @@ export function CodexLocalConfigFields({
                   )
             }
           />
-          {bypassChecked && (
-            <div className="rounded-md border border-amber-300/70 bg-amber-50/80 px-3 py-2 text-sm text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100">
+          {bypassChecked && engine === "cli" && (
+            <div className="rounded-md border border-(--status-task-todo)/30 bg-(--status-task-todo)/10 px-3 py-2 text-sm">
               This agent runs unsandboxed: Codex skips its own sandbox and approval prompts for every command.
             </div>
           )}
