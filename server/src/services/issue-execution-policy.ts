@@ -800,15 +800,12 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     }
 
     if (principalsEqual(currentParticipant, actor)) {
-      // A board override clears the execution state instead of casting a
-      // stage decision. This check must run before the `done` conversion
-      // below: that branch returns or throws for every `done` request, so an
-      // override tested after it could never rescue a close.
       if (
         input.allowBoardOverride &&
         requestedStatus &&
         requestedStatus !== "in_review" &&
-        requestedStatus !== "in_progress"
+        requestedStatus !== "in_progress" &&
+        (requestedStatus !== "done" || !input.commentBody?.trim())
       ) {
         patch.executionState = null;
         return { patch };

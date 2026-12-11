@@ -673,7 +673,7 @@ describe("issue execution policy transitions", () => {
       expect(result.workflowControlledAssignment).toBeUndefined();
     });
 
-    it("board override close with done records no approval decision even with a comment", () => {
+    it("board participant closing with done and a comment records an approval decision", () => {
       const approvalStageId = policy.stages[1].id;
       const result = applyIssueExecutionPolicyTransition({
         issue: {
@@ -698,11 +698,19 @@ describe("issue execution policy transitions", () => {
         requestedAssigneePatch: {},
         actor: { userId: ctoUserId },
         allowBoardOverride: true,
-        commentBody: "Closing this issue without voting",
+        commentBody: "Approved for ship",
       });
 
-      expect(result.patch).toEqual({ executionState: null });
-      expect(result.decision).toBeUndefined();
+      expect(result.patch.executionState).toMatchObject({
+        status: "completed",
+        lastDecisionOutcome: "approved",
+      });
+      expect(result.decision).toMatchObject({
+        stageId: approvalStageId,
+        stageType: "approval",
+        outcome: "approved",
+        body: "Approved for ship",
+      });
     });
 
     it("stage participant closing with done and no override still requires a comment", () => {
