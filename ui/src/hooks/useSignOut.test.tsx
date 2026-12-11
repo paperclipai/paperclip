@@ -70,7 +70,8 @@ describe("useSignOut", () => {
     const stamped = startPersistedQueryCache(queryClient, { buildId: "build-one", eventTarget: null });
     stamped.flush(); stamped.dispose();
     expect(localStorage.getItem(`${QUERY_CACHE_PREFIX}alice:company-a`)).toContain("Old account task");
-    localStorage.setItem("paperclip:private-draft", "Keep my draft");
+    localStorage.setItem("paperclip:issue-draft", "Old account draft");
+    localStorage.setItem("paperclip:panel-visible", "true");
     const cache = startPersistedQueryCache(queryClient, { buildId, eventTarget: null });
     const account = bindAccount(queryClient);
     const onSignedOut = vi.fn();
@@ -86,7 +87,8 @@ describe("useSignOut", () => {
       }
       expect(account.isCurrentScope()).toBe(false);
       expect(Object.keys(localStorage).filter(key => key.startsWith(QUERY_CACHE_PREFIX))).toEqual([]);
-      expect(localStorage.getItem("paperclip:private-draft")).toBe("Keep my draft");
+      expect(localStorage.getItem("paperclip:issue-draft")).toBeNull();
+      expect(localStorage.getItem("paperclip:panel-visible")).toBe("true");
       if (deploymentMode === "cloud") {
         expect(mockNavigateTopLevel).toHaveBeenCalledWith("/cloud/logout");
         expect(mockAuthApi.signOut).not.toHaveBeenCalled();
