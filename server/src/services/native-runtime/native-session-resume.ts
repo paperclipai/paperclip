@@ -9,6 +9,10 @@ import type {
   PersistedNativeSession,
 } from "../../vendor/paperclip-runner/index.js";
 import { canonicalNativeRuntimeContextDigest, parseNativeExecutionInput, type NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
+import { hasNativeExecutionStartEvidence } from "./native-restart-recovery.js";
+import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
+import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
+import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
 
 export type NativeToolExecutionTargetKind = "local" | "remote";
 
@@ -276,6 +280,13 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
   return inherited ? selected : barrier;
 }
 
+const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
+  RUNNER_REVISION_MISMATCH_CODE,
+  NATIVE_PRE_DISPATCH_FAILURE_CODE,
+  WORKSPACE_PROVIDER_FAILED_CODE,
+  ...WORKSPACE_STORAGE_RETRY_CODES,
+]);
+
 /** The run row, its coordinator, and the absence of controller checkpoints,
  * results and provider events together prove no provider work started. */
 async function isUnstartedInheritedFollowUp(
@@ -292,7 +303,9 @@ async function isUnstartedInheritedFollowUp(
   const [evidence] = await db.select({
     executionRecovery: sql<unknown>`${heartbeatRuns.resultJson}->'executionRecovery'`,
     startupCleanup: sql<unknown>`${heartbeatRuns.resultJson}->'nativeStartupCleanup'`,
+    sessionIdAfter: heartbeatRuns.sessionIdAfter,
     phase: nativeRunFinalizations.phase,
+    failureCode: nativeRunFinalizations.failureCode,
     resultId: nativeRunFinalizations.resultId,
     leaseOwner: nativeRunFinalizations.leaseOwner,
     controllerPid: nativeRunFinalizations.controllerPid,
@@ -307,10 +320,19 @@ async function isUnstartedInheritedFollowUp(
     eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId)));
   const recovery = record(evidence?.executionRecovery);
   const startup = record(evidence?.startupCleanup);
+  const preTurnUnstartedFailure =
+    run.status === "failed" &&
+    evidence?.sessionIdAfter === null &&
+    checkpoint.activeTurnId == null &&
+    checkpoint.terminal == null &&
+    (!Array.isArray(checkpoint.pendingRuntimeRequests) || checkpoint.pendingRuntimeRequests.length === 0) &&
+    PRE_TURN_UNSTARTED_FAILURE_CODES.has(evidence?.failureCode ?? "") &&
+    !(await hasNativeExecutionStartEvidence(db, { companyId: input.companyId, id: run.id }));
   const unstarted = run.status === "cancelled"
     ? startup.schema === "paperclip.native-startup-cleanup.v1" && startup.runId === run.id &&
       startup.state === "complete" && startup.beforeProviderWork === true
-    : recovery.kind === "bootstrap" && recovery.providerWorkStarted === false && evidence?.controllerPid === null;
+    : (recovery.kind === "bootstrap" && recovery.providerWorkStarted === false && evidence?.controllerPid === null) ||
+      preTurnUnstartedFailure;
   return Boolean(evidence && unstarted &&
     evidence.phase === "terminal_failure" && evidence.resultId === null && evidence.leaseOwner === null &&
     !evidence.controllerCheckpoint && !evidence.result &&
