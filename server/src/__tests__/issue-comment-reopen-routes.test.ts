@@ -1006,6 +1006,42 @@ describe("issue comment reopen routes", () => {
     );
   });
 
+  it.each(["done", "cancelled"] as const)(
+    "clears the completed review state when a POST comment reopens a %s issue",
+    async (status) => {
+      const policy = await createAgentReviewPolicy("33333333-3333-4333-8333-333333333333");
+      const issue = {
+        ...makeIssue(status),
+        executionPolicy: policy,
+        executionState: {
+          status: "completed",
+          currentStageId: null,
+          currentStageIndex: null,
+          currentStageType: null,
+          currentParticipant: null,
+          returnAssignee: { type: "agent", agentId: "22222222-2222-4222-8222-222222222222" },
+          completedStageIds: [policy.stages[0].id],
+          lastDecisionId: null,
+          lastDecisionOutcome: "approved",
+        },
+      };
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.update.mockImplementation(
+        async (_id: string, patch: Record<string, unknown>) => ({ ...issue, ...patch }),
+      );
+
+      const res = await request(await installActor(createApp()))
+        .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+        .send({ body: "please add the missing case", resume: true });
+
+      expect(res.status).toBe(201);
+      expect(mockIssueService.update).toHaveBeenCalledWith(
+        "11111111-1111-4111-8111-111111111111",
+        { status: "todo", executionState: null },
+      );
+    },
+  );
+
   it("allows default-open non-assignee POST comments on closed issues without reopening", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("done"));
     mockIssueService.addComment.mockResolvedValue({

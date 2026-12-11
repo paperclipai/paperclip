@@ -20805,7 +20805,10 @@ export function issueRoutes(
         scheduledRetrySupersededByComment =
           shouldResumeInProgressScheduledRetry &&
           issue.status === "in_progress";
-        const reopenedIssue = await svc.update(id, { status: "todo" });
+        const reopenedIssue = await svc.update(id, {
+          status: "todo",
+          ...(isClosed && issue.executionState ? { executionState: null } : {}),
+        });
         if (!reopenedIssue) {
           res.status(404).json({ error: "Issue not found" });
           return;
