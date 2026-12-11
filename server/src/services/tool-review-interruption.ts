@@ -2,7 +2,7 @@ import { and, asc, eq, gt, lte } from "drizzle-orm";
 import { toolActionRequests, toolInvocations, type Db } from "@paperclipai/db";
 import { writeToolReviewChange } from "./tool-review-work-notifications.js";
 
-const STALE_EXECUTION_MS = 10 * 60_000;
+export const STALE_EXECUTION_MS = 10 * 60_000;
 
 export function toolReviewInterruptionService(db: Db, onSettled: (input: {
   actionRequestId: string;

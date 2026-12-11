@@ -33,10 +33,12 @@ Implement these hooks:
 - `onEnvironmentDestroyLease`
 
 Task execution does not require `onEnvironmentExecute` or
-`onEnvironmentRealizeWorkspace`. The task API has no shell command or file installation
-operation. Use a separate workflow to install agent files. Providers that
-advertise `workspaceFileReadVersion: 1` can return task output files through the
-bounded `read_file` operation for attachments and deliverables.
+`onEnvironmentRealizeWorkspace`. The task API has no shell command. Use a separate
+workflow to install agent files. Providers that advertise `workspaceFileReadVersion: 1`
+can return task output files through the bounded `read_file` operation for
+attachments and deliverables. Providers that advertise `workspaceFileWriteVersion: 1`
+let Core install verified API artifacts (`download_artifact`) into the task
+workspace through the create-only `write_file` operation.
 
 Core supports per-turn workspace sessions with Codex, OpenCode, and ACPX.
 OpenCode and ACPX require the existing qualified provider profiles.
@@ -102,8 +104,15 @@ reconciliation for the same task.
 
 ## Credentials and tools
 
-Core can transfer a selected Codex account or a direct Claude credential.
+Core can transfer a selected Codex account, a direct Claude credential, the
+API credential of a Grok, Copilot, OpenCode or Google Antigravity connection,
+or the Google sign-in of a Google Antigravity connection. See
+[typed credentials](PLUGIN_ENVIRONMENT_TASKS.md#typed-credentials).
+Codex and Google sign-in refreshes come back through the `credentials`
+snapshot. See [credential writeback](PLUGIN_ENVIRONMENT_TASKS.md#credential-writeback).
 Other managed routes fail closed until they have a typed credential contract.
+A Grok subscription login, Claude provider routing, and an OpenCode gateway
+without a key also fail closed.
 Do not put credentials in task metadata, journals, logs, or errors.
 
 Assigned MCP tools run through the Core gateway over PRP.
@@ -149,6 +158,16 @@ receipts before it supplies `resumeFrom`. Historical controller recovery without
 the durable journal first stops and releases the old task. A failed stop prevents replacement.
 A new run prepares its current assignments. Provider compatibility checks remain
 in the existing backends. Missing or incompatible retained state fails closed.
+
+A driver can refuse a `submit` with `admission_rejected`. Core records the
+reason on the lease and fails the run. When the run supplied `resumeFrom`, the
+saved session cannot be resumed: the account changed after it started
+(`account_binding_mismatch`), or its saved state is unavailable
+(`session_state_unavailable`). Core then schedules one continuation in a fresh
+provider session in the same workspace, and tells the agent which reason
+applied. That run supplies no `resumeFrom`. If the driver refuses it too, or
+refuses a run that did not supply `resumeFrom`, the run fails and automatic
+retries stop.
 
 ## Setup verification
 
@@ -293,6 +312,19 @@ back off from 5 minutes, doubling up to 4 hours. A successful inspection or
 removal clears the record, and a reopen, which raises the lifecycle generation,
 discards it. Other wakes, including provider upgrades, wait for the next attempt
 time. Core keeps the record through workspace metadata updates.
+
+When a successful terminal cleanup inspection keeps the workspace, Core records
+`metadata.terminalInspectionHold` and does not send `inspect` again while the
+hold applies. A workspace kept for local data (dirty or untracked files, or
+local-only data) is held until something changes it. A clean workspace that is
+neither merged nor recoverable is checked again after 1 hour, then on an
+interval that doubles up to 24 hours, because the remote can change without
+touching the workspace. Any of these ends a hold early: a change notice that
+names the workspace or a task in its tree, a new lifecycle generation, a write
+to the workspace row (for example a new binding or status), a task in its tree
+finishing again, or new delivery evidence. A new inspected HEAD restarts the
+interval. Only a kept workspace is held. An inspection that finds the workspace
+removable proceeds to removal as before and clears any hold.
 
 The optional `prepared.destinationRef` records the resolved delivery branch as
 `refs/heads/<branch>`, up to 266 characters including the prefix. Providers should
@@ -502,9 +534,11 @@ ambiguous transitions remain fenced by the existing durable recovery checks.
 Changes to account, credential generation, workspace, runtime or process policy
 retire the old owner before recovery. A new authority epoch archives the stopped
 checkpoint under its stable archive key and preserves provider session files.
-Warm status monitoring relies on PRP after startup and does not poll an idle
-Launcher. ACPX uses this task-provider contract; other execution transports retain
-their provider-specific lifecycle policies.
+Live per-turn and warm status monitoring rely on PRP after startup and do not
+poll Launcher while a task is running or idle; Core checks `status` only on PRP
+reconnect, close quiescence, or stop settlement. ACPX uses this task-provider
+contract; other execution transports retain their provider-specific lifecycle
+policies.
 
 ### Operation-time GitHub credentials
 

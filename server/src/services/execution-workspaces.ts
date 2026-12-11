@@ -1,5 +1,10 @@
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { effectiveProjectWorkspacePolicy } from "./project-workspace-provider.js";
+import {
+  deriveProjectDefaultWorkspaceBinding,
+  hasActiveTaskWorkspaceRunHolder,
+  isProjectDerivedWorkspaceBindingStale,
+} from "./project-move-workspace-reconciliation.js";
 import { readRemoteWorkspaceAuthority, readWorkspaceProviderBinding } from "@paperclipai/shared";
 import { cleanupRemoteWorkspaceAllocation, inspectRemoteWorkspacePersistence, type DestroyRemoteWorkspaceLease } from "./remote-workspace-lifecycle.js";
 import { inspectPluginWorkspace, removePluginWorkspace, restorePluginWorkspace, pluginWorkspaceSupportsMergeAncestry, type WorkspaceWorkers } from "./plugin-workspaces.js";
@@ -39,10 +44,12 @@ import { authorizationService, executionWorkspaceReadSqlCondition, projectReadSq
 import type { SQL } from "drizzle-orm";
 import { nativeSessionProviderEvidence } from "./native-runtime/native-session-resume.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
-import { notifyTerminalWorkspaceWork, type TerminalWorkspaceTargets } from "./terminal-workspace-work.js";
+import { notifyTerminalWorkspaceWork, TERMINAL_WORKSPACE_PLUGIN_HINT, type TerminalWorkspaceTargets } from "./terminal-workspace-work.js";
 import {
   clearTerminalWorkspaceRetry, readTerminalWorkspaceRetry, recordTerminalWorkspaceFailure, terminalWorkspaceFailure,
   TERMINAL_WORKSPACE_RETRY_KEY, type TerminalWorkspaceFailure,
+  clearTerminalWorkspaceHold, readTerminalWorkspaceHold, recordTerminalWorkspaceHold, terminalWorkspaceRecheckDelayMs,
+  TERMINAL_WORKSPACE_HOLD_KEY, type TerminalWorkspaceHold,
 } from "./terminal-workspace-retry.js";
 import {
   deleteWorkspaceCompactionTrash,
@@ -269,6 +276,19 @@ export function clearMetadataReopenPendingConsumption(
   return next;
 }
 
+/** What a kept provider workspace's inspection depends on, apart from its lifecycle generation and the remote. */
+function terminalHoldFingerprint(workspace: typeof executionWorkspaces.$inferSelect,
+  issueTree: Array<{ id: string; status: string; completedAt: Date | null; cancelledAt: Date | null; updatedAt: Date }>,
+  deliveryCandidate: { operationId: string; headSha: string; destinationRef: string } | null) {
+  return createHash("sha256").update(JSON.stringify([
+    workspace.updatedAt.toISOString(), workspace.status, workspace.providerRef, workspace.repoUrl, workspace.branchName, workspace.baseRef,
+    readWorkspaceProviderBinding(workspace.metadata) ?? null,
+    deliveryCandidate && [deliveryCandidate.operationId, deliveryCandidate.headSha, deliveryCandidate.destinationRef],
+    issueTree.map(issue => [issue.id, issue.status, issueTerminalTimestamp(issue)?.toISOString() ?? null] as const)
+      .sort((a, b) => a[0].localeCompare(b[0])),
+  ])).digest("hex");
+}
+
 function terminalWorkspaceTargetFilter(targets: TerminalWorkspaceTargets) {
   const ids = (values: string[]) => sql.join(values.map(id => sql`${id}::uuid`), sql`, `);
   const byWorkspace = targets.workspaceIds.length ? sql`${executionWorkspaces.id} in (${ids(targets.workspaceIds)})` : undefined;
@@ -314,7 +334,8 @@ function preserveWorkspaceMetadataForPatch(
       }
     }
   }
-  const coreOwnedKeys = ["workspaceProviderFresh", "runnerTaskFreshWorkspace", "runnerTaskWorkspaceOwner", TERMINAL_WORKSPACE_RETRY_KEY] as const;
+  const coreOwnedKeys = ["workspaceProviderFresh", "runnerTaskFreshWorkspace", "runnerTaskWorkspaceOwner", TERMINAL_WORKSPACE_RETRY_KEY,
+    TERMINAL_WORKSPACE_HOLD_KEY] as const;
   if (patch.metadata !== undefined && (patch.metadata !== null || coreOwnedKeys.some(key => current.metadata?.[key] !== undefined))) {
     nextPatch.metadata = { ...(nextPatch.metadata ?? patch.metadata) };
     for (const key of coreOwnedKeys) {
@@ -346,7 +367,7 @@ export type ReopenClosedIsolatedExecutionWorkspaceResult =
   // at. It owns the reopen-pending flag. A later clear must present this same
   // generation, so a stale actor never clears a newer reopen's fence.
   | { ok: true; workspace: ExecutionWorkspace; reopened: true; generation: number; warning?: string }
-  | { ok: true; workspace: ExecutionWorkspace; reopened: false; generation: number }
+  | { ok: true; workspace: ExecutionWorkspace; reopened: false; detached?: true; generation: number }
   | { ok: false; code: "not_reopenable" | "rebuild_failed"; message: string; diagnostic?: WorkspaceReopenDiagnostic };
 
 export type WorkspaceReopenFailureStep = GitCacheRestorationStep | "managed_base" | "copy_identity" | "expiration_locks"
@@ -1534,13 +1555,9 @@ export async function releaseAncestorWorkspaceBinding(tx: DbTransaction, input: 
   if (!await bindsRelativesExecutionWorkspace(tx, { companyId: input.companyId, executionWorkspaceId: task.executionWorkspaceId, task })) {
     return false;
   }
-  const [holder] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, input.companyId), input.runId ? ne(heartbeatRuns.id, input.runId) : undefined,
-    or(eq(heartbeatRuns.nativeIssueId, input.issueId),
-      sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${input.issueId}`),
-    eq(heartbeatRuns.status, "running"),
-  )).limit(1);
-  if (holder) return false;
+  if (await hasActiveTaskWorkspaceRunHolder(tx, {
+    companyId: input.companyId, issueId: input.issueId, executionRunId: task.executionRunId, excludeRunId: input.runId,
+  })) return false;
   if (await hasPendingTaskWorkspaceRecovery(tx, { companyId: input.companyId, issueId: input.issueId, excludeRunId: input.runId })) return false;
   const selection = task.workspaceSelection;
   await notifyStatusCardIssueChange(tx, task.companyId);
@@ -1563,6 +1580,7 @@ export async function releaseAncestorWorkspaceBinding(tx: DbTransaction, input: 
 // move and the guard finish in one short transaction.
 const WORKSPACE_COMPACTION_TRASH_STALE_MS = 60 * 60 * 1000;
 const WORKSPACE_COMPACTION_TRASH_PURGE_INTERVAL_MS = 30 * 60 * 1000;
+const TERMINAL_HOLD_RESET_LIMIT = 65_536;
 
 export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServiceOptions = {}) {
   const destroyRemoteLease: DestroyRemoteWorkspaceLease = input => opts.destroyRemoteWorkspaceLease
@@ -1628,7 +1646,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     const trust = resolveCoreTrustPreset({ companyId: input.companyId, agent,
       project: organization, workspaceSourceProject: { companyId: input.companyId, executionWorkspacePolicy: input.executionWorkspacePolicy },
       issue: { companyId: input.companyId, executionPolicy: task ? task.executionPolicy : input.executionPolicy } });
-    if (trust.kind === "denied") throw forbidden(trust.detail);
+    if (trust.kind === "denied") throw forbidden(trust.detail, { code: trust.reason });
     const resolvedMode = resolveExecutionWorkspaceMode({ projectPolicy, issueSettings, legacyUseProjectWorkspace: overrides?.useProjectWorkspace ?? null });
     const mode = trust.kind === "low_trust_review" && resolvedMode === "shared_workspace" ? "isolated_workspace" : resolvedMode;
     const config = buildExecutionWorkspaceAdapterConfig({ agentConfig: parseObject(agent?.adapterConfig), projectPolicy, issueSettings, mode,
@@ -1708,7 +1726,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
 
   async function selectTaskWorkspace(input: { companyId: string; issueId: string; actor: AuthorizationActor;
     selection: TaskWorkspaceSelection; expectedBindingRevision: number; requestKey: string; source?: "recovery" }) {
-    if (input.source === "recovery" && input.actor.type !== "board") throw forbidden("Workspace recovery requires a board actor");
+    if (input.source === "recovery" && input.actor.type !== "board") throw forbidden("Workspace recovery requires a user");
     return db.transaction(async tx => {
       const [task] = await tx.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId),
         await issueReadSqlCondition(tx, input.actor))).for("update");
@@ -1807,11 +1825,97 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     return db.transaction(tx => releaseAncestorWorkspaceBinding(tx, input));
   }
 
-  async function bindTaskWorkspace(companyId: string, issueId: string, workspaceId: string, patch: TaskWorkspaceBindingPatch = {}) {
+  async function reconcileProjectWorkspaceForProjectMove(input: {
+    companyId: string;
+    task: typeof issues.$inferSelect;
+    nextProjectId: string | null;
+    assigneeAgentId?: string | null;
+    assigneeAdapterOverrides?: unknown;
+    executionPolicy?: unknown;
+    isolatedWorkspacesEnabled: boolean;
+  }, tx: DbTransaction) {
+    const stale = await isProjectDerivedWorkspaceBindingStale(tx, {
+      companyId: input.companyId,
+      task: { ...input.task, projectId: input.nextProjectId },
+      previousProjectId: input.task.projectId,
+    });
+    if (!stale) return {};
+    const holder = await hasActiveTaskWorkspaceRunHolder(tx, {
+      companyId: input.companyId, issueId: input.task.id, executionRunId: input.task.executionRunId,
+    });
+    if (holder || await hasPendingTaskWorkspaceRecovery(tx, { companyId: input.companyId, issueId: input.task.id })) return {};
+    const derived = await deriveProjectDefaultWorkspaceBinding(tx, {
+      companyId: input.companyId,
+      projectId: input.nextProjectId,
+      assigneeAgentId: input.assigneeAgentId,
+      assigneeAdapterOverrides: input.assigneeAdapterOverrides,
+      executionPolicy: input.executionPolicy,
+      isolatedWorkspacesEnabled: input.isolatedWorkspacesEnabled,
+      allowTrustDenial: true,
+      resolveSourceWorkspaceStrategy,
+    });
+    return {
+      ...derived,
+      workspaceBindingRevision: input.task.workspaceBindingRevision + 1,
+    };
+  }
+
+  /** Reconciles unbound tasks whose project-derived workspace still points to a previous project after a move on an older release. */
+  async function reconcileStaleProjectWorkspaceAtAdmission(input: { companyId: string; issueId: string; runId: string }) {
+    const [candidate] = await db.select({
+      projectId: issues.projectId,
+      executionWorkspaceId: issues.executionWorkspaceId,
+      projectWorkspaceId: issues.projectWorkspaceId,
+      workspaceSelection: issues.workspaceSelection,
+      workspacePendingSelection: issues.workspacePendingSelection,
+    }).from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).limit(1);
+    if (!candidate || candidate.executionWorkspaceId != null || candidate.workspacePendingSelection != null
+      || candidate.workspaceSelection?.source !== "project"
+      || candidate.workspaceSelection.selection.kind !== "configured_source") return false;
+    if (!await isProjectDerivedWorkspaceBindingStale(db, { companyId: input.companyId, task: candidate })) return false;
+    const experimental = await instanceSettingsService(db).getExperimental();
+    return db.transaction(async tx => {
+      const [task] = await measureRunPhase("workspace.row_lock", () => tx.select().from(issues).where(and(
+        eq(issues.id, input.issueId), eq(issues.companyId, input.companyId),
+      )).for("update"));
+      if (!task || !await isProjectDerivedWorkspaceBindingStale(tx, { companyId: input.companyId, task })) return false;
+      const holder = await hasActiveTaskWorkspaceRunHolder(tx, {
+        companyId: input.companyId, issueId: input.issueId, executionRunId: task.executionRunId, excludeRunId: input.runId,
+      });
+      if (holder || await hasPendingTaskWorkspaceRecovery(tx, { companyId: input.companyId, issueId: input.issueId, excludeRunId: input.runId })) return false;
+      const derived = await deriveProjectDefaultWorkspaceBinding(tx, {
+        companyId: input.companyId,
+        projectId: task.projectId,
+        assigneeAgentId: task.assigneeAgentId,
+        assigneeAdapterOverrides: task.assigneeAdapterOverrides,
+        executionPolicy: task.executionPolicy,
+        isolatedWorkspacesEnabled: experimental.enableIsolatedWorkspaces,
+        allowTrustDenial: true,
+        resolveSourceWorkspaceStrategy,
+      });
+      await notifyStatusCardIssueChange(tx, input.companyId);
+      await tx.update(issues).set({
+        ...derived,
+        workspaceBindingRevision: task.workspaceBindingRevision + 1,
+        updatedAt: new Date(),
+      }).where(eq(issues.id, task.id));
+      return true;
+    });
+  }
+
+  async function bindTaskWorkspace(companyId: string, issueId: string, workspaceId: string,
+    patch: TaskWorkspaceBindingPatch = {}, detachedWorkspaceId: string | null = null) {
     return db.transaction(async tx => {
       const [task] = await measureRunPhase("workspace.row_lock", () => tx.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).for("no key update"));
       const [workspace] = await measureRunPhase("workspace.row_lock", () => tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, workspaceId), eq(executionWorkspaces.companyId, companyId))).for("no key update"));
       if (!task || !workspace) throw notFound("Task workspace unavailable");
+      if (detachedWorkspaceId && task.executionWorkspaceId !== workspaceId) {
+        if (task.executionWorkspaceId !== detachedWorkspaceId) throw conflict("Task workspace binding changed");
+        await notifyTerminalWorkspaceWork(tx, `workspace:${detachedWorkspaceId}`);
+        await tx.update(executionWorkspaces).set({ status: "idle", cleanupReason: null, updatedAt: new Date() })
+          .where(and(eq(executionWorkspaces.companyId, companyId), eq(executionWorkspaces.id, detachedWorkspaceId),
+            eq(executionWorkspaces.status, "active")));
+      }
       await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata,
         _issuePrivacySources: { ...(workspace.metadata?._issuePrivacySources as Record<string, unknown> ?? {}), [task.id]: true } } }).where(eq(executionWorkspaces.id, workspaceId));
       const nextRevision = task.workspaceBindingRevision + (task.executionWorkspaceId === workspaceId ? 0 : 1);
@@ -1875,12 +1979,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         task.executionWorkspaceId && input.patch.executionWorkspaceId !== null) {
       throw conflict("Task already has bound files; schedule a workspace selection or explicitly clear its binding when changing the source");
     }
-    const [holder] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.status, "running"),
-      or(eq(heartbeatRuns.nativeIssueId, input.issueId),
-        sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${input.issueId}`,
-        task.executionRunId ? eq(heartbeatRuns.id, task.executionRunId) : undefined),
-    )).limit(1);
+    const holder = await hasActiveTaskWorkspaceRunHolder(tx, {
+      companyId: input.companyId, issueId: input.issueId, executionRunId: task.executionRunId,
+    });
     const unsettled = await hasPendingTaskWorkspaceRecovery(tx, input);
     if (holder || unsettled) throw conflict("Task run still owns its workspace; schedule a workspace selection for the next admission");
     const [selectedWorkspace] = input.patch.executionWorkspaceId
@@ -1937,6 +2038,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // when a sweep reaches the end of the candidate set.
   let terminalSweepCursor: { updatedAt: string; id: string } | null = null;
   const terminalInspections = new Map<string, { revision: string; issueIds: Set<string>; nextAt: number; parked?: boolean }>();
+  // A `workspace:` or `issue:` hint ends the persisted inspection holds it names
+  // that were checked at or before the hint. A sweep visit clears such a hold
+  // from the row, so an entry is dropped once a full rotation that started after
+  // it completes. A hint without a scope ends every hold.
+  const terminalHoldResets = new Map<string, number>();
+  let terminalHoldResetAllAt = Number.NEGATIVE_INFINITY;
+  let terminalHoldRotationStartedAt: number | null = null;
   const terminalWorkspaceDeadlines = new Map<string, number>();
   const isolatedRehomeDeadlines = new Map<string, number>();
   const isolatedRehomeNotBefore = new Map<string, number>();
@@ -2277,6 +2385,21 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       trees.set(workspace.id, tree);
     }
     return trees;
+  }
+
+  async function readPageLinkedIssueIds(workspaces: Array<Pick<ExecutionWorkspaceRow, "id" | "companyId">>) {
+    const linked = new Map<string, string[]>();
+    if (workspaces.length === 0) return linked;
+    const rows = await db.select({ id: issues.id, workspaceId: issues.executionWorkspaceId }).from(issues).where(and(
+      inArray(issues.companyId, [...new Set(workspaces.map(workspace => workspace.companyId))]),
+      inArray(issues.executionWorkspaceId, workspaces.map(workspace => workspace.id))));
+    for (const row of rows) {
+      if (!row.workspaceId) continue;
+      const ids = linked.get(row.workspaceId);
+      if (ids) ids.push(row.id);
+      else linked.set(row.workspaceId, [row.id]);
+    }
+    return linked;
   }
 
   async function readPageActiveRunWorkspaces(workspaces: Array<Pick<ExecutionWorkspaceRow, "id" | "companyId" | "sourceIssueId">>) {
@@ -2892,7 +3015,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     assertTaskRepositoryPublicationAllowed: executionWorkspaceRepositoryService(db).assertPublicationAllowed,
     prepareConfiguredRepositoryCopy: executionWorkspaceRepositoryService(db).prepareConfiguredRepositoryCopy,
     assertTaskRepositoryRecoveryBinding: executionWorkspaceRepositoryService(db).assertRecoveryBinding,
-    resolveSourceWorkspaceStrategy, validateSelection, validateStoredSelectionForRun, inspectTaskWorkspace, selectTaskWorkspace, applyPendingTaskWorkspaceSelection, releaseAncestorWorkspaceBindingAtAdmission, bindTaskWorkspace, prepareTaskWorkspaceUpdate, assertTaskWorkspaceUpdateAccess,
+    resolveSourceWorkspaceStrategy, validateSelection, validateStoredSelectionForRun, inspectTaskWorkspace, selectTaskWorkspace, applyPendingTaskWorkspaceSelection, releaseAncestorWorkspaceBindingAtAdmission, reconcileProjectWorkspaceForProjectMove, reconcileStaleProjectWorkspaceAtAdmission, bindTaskWorkspace, prepareTaskWorkspaceUpdate, assertTaskWorkspaceUpdateAccess,
     listOverview: async (
       companyId: string,
       filters: WorkspaceOverviewQuery,
@@ -3655,6 +3778,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       // rotation cover a finite set, so the cursor always reaches a short page.
       if (!targets && !cursor) {
         terminalSweepBoundary = now();
+        terminalHoldRotationStartedAt = terminalSweepBoundary.getTime();
         terminalWorkspaceDeadlines.clear();
         isolatedRehomeDeadlines.clear();
         nestedCloneMigrationDeadlines.clear();
@@ -3697,7 +3821,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       // Advance the cursor to this page's last row. A short page means the scan
       // reached the end of the bounded candidate set, so reset the cursor and
       // the bound to start a new rotation on the next sweep.
-      if (!targets && candidates.length < limit) {
+      const rotationCompleted = !targets && candidates.length < limit;
+      const completedRotationStartedAt = terminalHoldRotationStartedAt;
+      if (rotationCompleted) {
         terminalSweepCursor = null;
         terminalSweepBoundary = null;
       } else if (!targets) {
@@ -3723,8 +3849,24 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       if (targets) for (const id of [...targets.workspaceIds, ...candidates.map(candidate => candidate.workspace.id)]) terminalWorkspaceDeadlines.delete(id);
       const readinessByWorkingTree = new Map<string, ReturnType<typeof inspectWorkspace>>();
       const pageWorkspaces = candidates.map(candidate => candidate.workspace);
-      const [pageIssueTrees, pageActiveRunWorkspaces] = await Promise.all([
-        readPageIssueTrees(pageWorkspaces), readPageActiveRunWorkspaces(pageWorkspaces)]);
+      const [pageIssueTrees, pageActiveRunWorkspaces, pageLinkedIssueIds] = await Promise.all([
+        readPageIssueTrees(pageWorkspaces), readPageActiveRunWorkspaces(pageWorkspaces),
+        readPageLinkedIssueIds(pageWorkspaces.filter(workspace => workspace.metadata?.[TERMINAL_WORKSPACE_HOLD_KEY] !== undefined))]);
+      // Clear a persisted hold that a hint or a malformed record has ended, so
+      // the reset survives this process and the hint entry can be pruned.
+      const releaseEndedTerminalHold = async (target: ExecutionWorkspaceRow) => {
+        const hold = target.metadata?.[TERMINAL_WORKSPACE_HOLD_KEY] as { checkedAt?: unknown } | undefined;
+        if (hold === undefined) return target;
+        const checkedAt = typeof hold?.checkedAt === "string" ? Date.parse(hold.checkedAt) : Number.NaN;
+        const issueIds = [...(pageIssueTrees.get(target.id) ?? []).map(issue => issue.id), ...(pageLinkedIssueIds.get(target.id) ?? [])];
+        const resetAt = Math.max(terminalHoldResetAllAt, terminalHoldResets.get(`workspace:${target.id}`) ?? Number.NEGATIVE_INFINITY,
+          ...issueIds.map(id => terminalHoldResets.get(`issue:${id}`) ?? Number.NEGATIVE_INFINITY));
+        if (Number.isFinite(checkedAt) && resetAt < checkedAt) return target;
+        await clearTerminalWorkspaceHold(db, target.id);
+        const metadata = { ...target.metadata };
+        delete metadata[TERMINAL_WORKSPACE_HOLD_KEY];
+        return { ...target, metadata };
+      };
       const backOffTerminalWorkspace = async (snapshot: ExecutionWorkspaceRow, failure: TerminalWorkspaceFailure) => {
         const [target] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, snapshot.id));
         if (!target) return;
@@ -3735,6 +3877,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         terminalWorkspaceDeadlines.set(target.id, Date.parse(retry.retryAt));
         logger.warn({ event: "execution_workspace.terminal_cleanup_retry", executionWorkspaceId: target.id, sourceIssueId: target.sourceIssueId,
           failures: retry.failures, retryAt: retry.retryAt, failure: retry.failure }, "terminal workspace cleanup failed; a later sweep retries");
+      };
+      const setTerminalWorkspaceDeadline = (workspaceId: string, recheckAt: number | null, compactionAt: number | null) => {
+        const nextAt = Math.min(recheckAt ?? Number.POSITIVE_INFINITY, compactionAt ?? Number.POSITIVE_INFINITY);
+        if (Number.isFinite(nextAt)) terminalWorkspaceDeadlines.set(workspaceId, nextAt);
+        else terminalWorkspaceDeadlines.delete(workspaceId);
       };
       const settleTerminalWorkspaceRetry = async (target: ExecutionWorkspaceRow) => {
         if (target.metadata?.[TERMINAL_WORKSPACE_RETRY_KEY] !== undefined) await clearTerminalWorkspaceRetry(db, target.id);
@@ -3769,8 +3916,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       };
 
       for (const candidate of candidates) {
-        let workspace = candidate.workspace;
         signal?.throwIfAborted();
+        let workspace = await releaseEndedTerminalHold(candidate.workspace);
         // Trash deletion is part of compaction, so a sweep that skips compaction
         // also leaves leftover trash for a later sweep.
         if (options.compact !== false) await purgeCompactionTrashIfDue(workspace);
@@ -4021,6 +4168,21 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedBackoff += 1;
           continue;
         }
+        // Each inspection of a provider workspace is a provider operation. Skip
+        // it while an earlier inspection kept the workspace and nothing that
+        // could change that answer has changed.
+        const pendingCompactionAt = compactionPending && compactedTerminalAt.get(workspace.id) !== latestTerminalAt ? compactionDueAt : null;
+        const holdGeneration = readExecutionWorkspaceLifecycleGeneration(workspace.metadata);
+        const holdFingerprint = workspace.providerType === "plugin" && !reopenPending
+          && !workspace.metadata?.workspaceProviderRemoval && !workspace.metadata?.workspaceProviderRestoration
+          ? terminalHoldFingerprint(workspace, issueTree, deliveryCandidate) : null;
+        const priorHold = holdFingerprint ? readTerminalWorkspaceHold(workspace.metadata, holdGeneration) : null;
+        if (priorHold && priorHold.fingerprint === holdFingerprint
+          && (priorHold.recheckAt === null || Date.parse(priorHold.recheckAt) > now().getTime())) {
+          setTerminalWorkspaceDeadline(workspace.id, priorHold.recheckAt === null ? null : Date.parse(priorHold.recheckAt), pendingCompactionAt);
+          result.skippedBackoff += 1;
+          continue;
+        }
         if (opts.terminalWorkspaceInspectionBackoffMs) {
           const revision = createHash("sha256").update(JSON.stringify([
             workspace.updatedAt, workspace.metadata,
@@ -4094,6 +4256,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           ? JSON.stringify([workspace.companyId, workspacePath, workspace.baseRef, workspace.branchName, createdByRuntime])
           : `workspace:${workspace.id}`;
         let inspection = readinessByWorkingTree.get(readinessKey);
+        const inspectionStartedAt = now().getTime();
         if (!inspection) {
           inspection = inspectWorkspace(toExecutionWorkspace(workspace), recoveryPullRequest);
           readinessByWorkingTree.set(readinessKey, inspection);
@@ -4134,17 +4297,32 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedNonTerminalTree += 1;
           continue;
         }
-        if (assessment.workspaceDirty) {
+        const keepReason = assessment.workspaceDirty ? "local_data" as const
+          : assessment.deliveryState !== "merged_via_pr" && assessment.deliveryState !== "merged_by_ancestry" ? "unmerged" as const : null;
+        if (keepReason && holdFingerprint) {
+          const headSha = git?.headSha ?? null;
+          const checks = priorHold?.reason === keepReason && priorHold.fingerprint === holdFingerprint && priorHold.headSha === headSha
+            ? priorHold.checks + 1 : 1;
+          const recheckAt = keepReason === "unmerged" ? inspectionStartedAt + terminalWorkspaceRecheckDelayMs(checks) : null;
+          const hold: TerminalWorkspaceHold = { generation: holdGeneration, fingerprint: holdFingerprint, reason: keepReason, headSha, checks,
+            checkedAt: new Date(inspectionStartedAt).toISOString(), recheckAt: recheckAt === null ? null : new Date(recheckAt).toISOString() };
+          await recordTerminalWorkspaceHold(db, workspace.id, hold);
+          setTerminalWorkspaceDeadline(workspace.id, recheckAt, pendingCompactionAt);
+        }
+        if (keepReason === "local_data") {
           result.skippedUndelivered += 1;
           continue;
         }
-        if (
-          assessment.deliveryState !== "merged_via_pr"
-          && assessment.deliveryState !== "merged_by_ancestry"
-        ) {
+        if (keepReason === "unmerged") {
           if (remoteWorkspace) terminalWorkspaceDeadlines.delete(workspace.id);
           result.skippedUndelivered += 1;
           continue;
+        }
+        if (workspace.metadata?.[TERMINAL_WORKSPACE_HOLD_KEY] !== undefined) {
+          await clearTerminalWorkspaceHold(db, workspace.id);
+          const metadata = { ...workspace.metadata };
+          delete metadata[TERMINAL_WORKSPACE_HOLD_KEY];
+          workspace = { ...workspace, metadata };
         }
         // Hold the archive during the cooldown window. The anchor is the most
         // recent terminal timestamp across the issue tree. A person can reopen
@@ -4392,6 +4570,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           });
         }
       }
+      if (rotationCompleted && completedRotationStartedAt !== null) {
+        for (const [key, at] of terminalHoldResets) if (at < completedRotationStartedAt) terminalHoldResets.delete(key);
+        if (terminalHoldResetAllAt < completedRotationStartedAt) terminalHoldResetAllAt = Number.NEGATIVE_INFINITY;
+      }
       return result;
       } catch (error) {
         if (!options.targets) {
@@ -4422,6 +4604,20 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           if (hint.startsWith("workspace:")) taskDirectoryRowSkips.delete(hint.slice("workspace:".length));
           else for (const [id, skip] of taskDirectoryRowSkips) if (`issue:${skip.issueId}` === hint) taskDirectoryRowSkips.delete(id);
         }
+      }
+      // A provider refresh (activation, upgrade, capability change, company
+      // re-enablement) can change how any plugin workspace inspects, and holds
+      // apply only to plugin workspaces, so it ends every hold.
+      const resetAt = now().getTime();
+      if (!hints || hints.has(TERMINAL_WORKSPACE_PLUGIN_HINT)) terminalHoldResetAllAt = resetAt;
+      for (const hint of hints ?? []) {
+        if (!hint.startsWith("workspace:") && !hint.startsWith("issue:")) continue;
+        if (terminalHoldResets.size >= TERMINAL_HOLD_RESET_LIMIT) {
+          terminalHoldResets.clear();
+          terminalHoldResetAllAt = resetAt;
+          break;
+        }
+        terminalHoldResets.set(hint, resetAt);
       }
       if (!hints) { terminalInspections.clear(); return; }
       for (const [id, inspection] of terminalInspections) {
@@ -4556,15 +4752,55 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           const generation = readExecutionWorkspaceLifecycleGeneration(row.metadata);
           if (!isClosedExecutionWorkspaceStatus(row.status)) return { ok: true, reopened: false, workspace: toExecutionWorkspace(row), generation };
           try {
-            const metadata = await restorePluginWorkspace(db, opts.pluginWorkerManager, row);
+            const restored = await restorePluginWorkspace(db, opts.pluginWorkerManager, row);
+            if (restored.kind === "detached") {
+              const [boundTask] = await tx.select({
+                id: issues.id,
+                executionWorkspaceId: issues.executionWorkspaceId,
+                workspaceSelection: issues.workspaceSelection,
+                workspacePendingSelection: issues.workspacePendingSelection,
+                workspaceBindingRevision: issues.workspaceBindingRevision,
+              }).from(issues).where(and(
+                eq(issues.id, issue.id),
+                eq(issues.companyId, issue.companyId),
+              )).for("update");
+              if (boundTask && boundTask.executionWorkspaceId === row.id) {
+                const selection = boundTask.workspaceSelection;
+                const pendingSelection = boundTask.workspacePendingSelection;
+                await tx.update(issues).set({
+                  executionWorkspaceId: null,
+                  executionWorkspacePreference: null,
+                  ...(selection?.selection.kind === "existing" && selection.selection.workspaceId === row.id
+                    ? { workspaceSelection: null }
+                    : {}),
+                  ...(pendingSelection?.intent.selection.kind === "existing" && pendingSelection.intent.selection.workspaceId === row.id
+                    ? { workspacePendingSelection: null }
+                    : {}),
+                  workspaceBindingRevision: boundTask.workspaceBindingRevision + 1,
+                  updatedAt: now(),
+                }).where(and(
+                  eq(issues.id, issue.id),
+                  eq(issues.companyId, issue.companyId),
+                  eq(issues.executionWorkspaceId, row.id),
+                ));
+                await notifyStatusCardIssueChange(tx, issue.companyId);
+              }
+              const [currentRow] = await tx.select().from(executionWorkspaces).where(and(
+                eq(executionWorkspaces.id, row.id), eq(executionWorkspaces.companyId, issue.companyId)));
+              return { ok: true, reopened: false, detached: true, workspace: toExecutionWorkspace(currentRow ?? row), generation };
+            }
+            const nextMetadata = restored.metadata;
             const [active] = await tx.update(executionWorkspaces).set({ status: "active", closedAt: null,
-              providerRef: metadata.workspaceProvider.workspaceRef,
+              ...(restored.kind === "restored" ? { providerRef: restored.metadata.workspaceProvider.workspaceRef } : {}),
               cleanupReason: null, cleanupEligibleAt: null, lastUsedAt: now(), updatedAt: now(),
-              metadata: setMetadataReopenPendingConsumption(bumpExecutionWorkspaceLifecycleGeneration(metadata), now()),
+              metadata: setMetadataReopenPendingConsumption(bumpExecutionWorkspaceLifecycleGeneration(nextMetadata), now()),
             }).where(eq(executionWorkspaces.id, row.id)).returning();
             await notifyTerminalWorkspaceWork(tx, `workspace:${row.id}`);
             return { ok: true, reopened: true, workspace: toExecutionWorkspace(active!), generation: generation + 1 };
-          } catch {
+          } catch (error) {
+            logger.warn({ event: "execution_workspace.reopen", outcome: "rebuild_failed", executionWorkspaceId: row.id,
+              issueId: issue.id, companyId: issue.companyId, error: error instanceof Error ? error.message : String(error) },
+              "plugin execution workspace reopen failed");
             return { ok: false, code: "rebuild_failed", message: "Workspace storage restoration is incomplete; retry reopening" };
           }
         });
@@ -4787,7 +5023,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           }
           const trust = resolveCoreTrustPreset({ companyId: row.companyId, agent: assignee, issue: boundTask,
             project: organization, workspaceSourceProject: sourceProject });
-          if (trust.kind === "denied") throw forbidden(trust.detail);
+          if (trust.kind === "denied") throw forbidden(trust.detail, { code: trust.reason });
           const copyOnlyProvisioning = await workspaceRequiresCopyOnlyProvisioning(tx, {
             companyId: row.companyId, task: boundTask, sourceProjectId: row.projectId,
             sourceWorkspaceId: row.projectWorkspaceId, boundWorkspace: row,
@@ -4869,7 +5105,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               : null,
             agent: {
               id: actor.agentId ?? null,
-              name: actor.actorType === "user" ? "Board" : "Agent",
+              name: actor.actorType === "user" ? "User" : "Agent",
               companyId: row.companyId,
             },
             recorder,

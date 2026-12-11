@@ -94,7 +94,7 @@ export function nativeRunProjectionWork(db: Db, project = projectCommittedRun,
         eq(nativeRunFinalizations.phase, "committed")));
     if (!run || !coordinator) return null;
     if (signal?.aborted) throw new Error("Native run projection stopped");
-    await project({ db, run, coordinator, onlyWhenEffectsSettled: true });
+    await project({ db, run, coordinator, onlyWhenEffectsSettled: true, skipLockedRun: true });
     return (await candidates(scope)).length ? { ...entry, dueAt: Date.now() + 30_000 } : null;
   }
   function register(coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, canRun: () => boolean,
