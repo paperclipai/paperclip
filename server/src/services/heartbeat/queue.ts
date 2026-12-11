@@ -1058,25 +1058,33 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         return null;
       }
     }
-    if (systemContinuationReason && SYSTEM_CONTINUATION_WAKE_REASONS.has(systemContinuationReason) && continuedIssueId
-      && runContext.onboardingCompletion !== true) {
+    if (continuedIssueId) {
       const [target] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
         .where(and(eq(issues.companyId, run.companyId), eq(issues.id, continuedIssueId)));
       const closedTask = Boolean(target && ["done", "cancelled"].includes(target.status));
-      // Dropped quietly: the run is cancelled before it started and its wake is
-      // skipped, the same as a continuation whose task closed. Nothing failed.
-      const outcome = closedTask ? CLOSED_TASK_CONTINUATION
-        : target && RECOVERY_WAKE_REASONS.has(systemContinuationReason)
-          && await recoveryRunNoLongerNeeded(run, continuedIssueId, target) ? RECOVERY_NO_LONGER_NEEDED : null;
-      if (outcome) {
-        const closed = await cancelClosedTaskContinuation(run, continuedIssueId, outcome);
+      const exemptFromClosedCancel = runContext.onboardingCompletion === true
+        || runContext.resumeIntent === true
+        || runContext.followUpRequested === true;
+      if (closedTask && !exemptFromClosedCancel) {
+        const closed = await cancelClosedTaskContinuation(run, continuedIssueId, CLOSED_TASK_CONTINUATION);
         if (closed.kind === "cancelled") {
           const cancelled = closed.run;
-          await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: cancelled.finishedAt ?? new Date(), error: outcome.errorCode });
+          await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: cancelled.finishedAt ?? new Date(),
+            error: CLOSED_TASK_CONTINUATION.errorCode });
           await releaseIssueExecutionAndPromote(cancelled, { suppressImmediateRecovery: true, deferredPostCommitEffects });
         }
-        // A person's undelivered message rides on this run: it runs as their
-        // follow-up, which may reopen the task through the normal path.
+        if (closed.kind !== "carries_person_message") return null;
+      } else if (systemContinuationReason && SYSTEM_CONTINUATION_WAKE_REASONS.has(systemContinuationReason)
+        && runContext.onboardingCompletion !== true && target && !closedTask
+        && RECOVERY_WAKE_REASONS.has(systemContinuationReason)
+        && await recoveryRunNoLongerNeeded(run, continuedIssueId, target)) {
+        const closed = await cancelClosedTaskContinuation(run, continuedIssueId, RECOVERY_NO_LONGER_NEEDED);
+        if (closed.kind === "cancelled") {
+          const cancelled = closed.run;
+          await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: cancelled.finishedAt ?? new Date(),
+            error: RECOVERY_NO_LONGER_NEEDED.errorCode });
+          await releaseIssueExecutionAndPromote(cancelled, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+        }
         if (closed.kind !== "carries_person_message") return null;
       }
     }
@@ -2485,15 +2493,29 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .catch(() => logger.warn({ agentId: agent.id }, "Could not attach queued agent setup connection request"));
   }
 
-  const declinedAgedClaimAt = new Map<string, number>();
+  const declinedAgedClaimAt = new Map<string, { lastWarnedAt: number; suppressedSinceLastWarn: number }>();
 
   function noteDeclinedAgedClaim(run: QueuedRunCandidate, reason: string) {
     const now = Date.now();
     if (!hasQueuedRunAged(run, new Date(now))) return;
-    declinedAgedClaimAt.set(run.id, now);
+    const previous = declinedAgedClaimAt.get(run.id);
+    const warnMessage = "long-queued heartbeat run was offered a free slot but could not be claimed; it stays queued and the next oldest run takes its turn";
+    if (!previous) {
+      declinedAgedClaimAt.set(run.id, { lastWarnedAt: now, suppressedSinceLastWarn: 0 });
+      logger.warn({ runId: run.id, agentId: run.agentId, companyId: run.companyId, reason,
+        queuedForMs: now - run.createdAt.getTime() }, warnMessage);
+      return;
+    }
+    if (now - previous.lastWarnedAt < QUEUED_RUN_CLAIM_BACKOFF_MAX_MS) {
+      previous.suppressedSinceLastWarn += 1;
+      return;
+    }
+    const suppressed = previous.suppressedSinceLastWarn;
+    previous.lastWarnedAt = now;
+    previous.suppressedSinceLastWarn = 0;
     logger.warn({ runId: run.id, agentId: run.agentId, companyId: run.companyId, reason,
-      queuedForMs: now - run.createdAt.getTime() },
-    "long-queued heartbeat run was offered a free slot but could not be claimed; it stays queued and the next oldest run takes its turn");
+      queuedForMs: now - run.createdAt.getTime(),
+      ...(suppressed > 0 ? { suppressedClaimDeclinedWarnings: suppressed } : {}) }, warnMessage);
   }
 
   const claimBackoffs = new Map<string, { agentId: string; issueId: string | null; attempts: number; until: number;
@@ -2536,8 +2558,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   function pruneDeclinedAgedClaims(now: Date) {
-    for (const [id, at] of declinedAgedClaimAt) {
-      if (now.getTime() - at >= QUEUED_RUN_AGING_MS) declinedAgedClaimAt.delete(id);
+    for (const [id, state] of declinedAgedClaimAt) {
+      if (now.getTime() - state.lastWarnedAt >= QUEUED_RUN_AGING_MS) declinedAgedClaimAt.delete(id);
     }
   }
 
