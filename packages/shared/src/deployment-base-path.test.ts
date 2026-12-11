@@ -3,7 +3,7 @@ import {
   normalizeDeploymentBasePath,
   stripDeploymentBasePath,
   withDeploymentBasePath,
-} from "./deployment-base-path";
+} from "./deployment-base-path.js";
 
 describe("deployment base path", () => {
   it("prefixes an application path that begins with the same segment", () => {
