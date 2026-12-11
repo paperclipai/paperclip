@@ -37,6 +37,7 @@ import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres
 import { initializeRunIdentity, reserveSteeredIdentity, reconcileSteeredIdentity } from "../run-identity.js";
 import { documentService } from "../documents.js";
 import { issueService } from "../issues.js";
+import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { TOOL_CALL_LOOP_HINT, ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { cancelStoppedRunContinuation } from "./native-tool-receipt-limit.js";
@@ -335,6 +336,15 @@ describe("PaperclipRunnerToolAuthority", () => {
       READ_CURRENT_WAKE_COMMENTS_TOOL_NAME, READ_CHAT_ATTACHMENT_TOOL_NAME,
     ]));
     expect(ordinary.definitions()).toEqual(truncatedChat.definitions());
+  });
+
+  it("settles an unavailable Dot wake-comments read live and on recovery", async () => {
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, dotRuntime: true });
+    const call = { tool: READ_CURRENT_WAKE_COMMENTS_TOOL_NAME, callId: "unbound-dot-wake-comments", arguments: {} };
+    const failure = { outcome: "failed", code: "paperclip_runner_tool_not_advertised" };
+
+    await expect(authority.execute(call)).resolves.toMatchObject(failure);
+    await expect(authority.recover(call)).resolves.toMatchObject({ result: failure, isError: true });
   });
 
   it("reads current tool authority without transferring saved profiles or output", async () => {
@@ -2982,6 +2992,177 @@ describe("PaperclipRunnerToolAuthority", () => {
       payload: { projectGitAuthorization: { projectId } } } });
     const [saved] = await db.select().from(projects).where(eq(projects.id, projectId));
     expect(saved.gitAuthorizationGrantId).toBeNull();
+  });
+
+  it("allows low_trust_review request_human_input for human-facing cards, rejects server-owned metadata, and lets a human accept a routine-originated suggest_tasks card on the agent conversation", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const projectId = randomUUID();
+    const taskIssueId = randomUUID();
+    const taskRunId = randomUUID();
+    const conversationId = randomUUID();
+    const userId = `user-${randomUUID()}`;
+    await db.insert(companies).values({ id: companyId, name: "LowTrustInput", issuePrefix: `L${companyId.slice(0, 5).toUpperCase()}` });
+    await db.insert(projects).values({ id: projectId, companyId, name: "Scoped Project" });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Low-trust reviewer",
+      role: "engineer",
+      status: "active",
+      adapterType: "paperclip_runner",
+      permissions: {
+        trustPreset: "low_trust_review",
+        authorizationPolicy: {
+          trustBoundary: {
+            mode: "low_trust_review",
+            companyId,
+            projectIds: [projectId],
+          },
+        },
+      },
+    });
+    await db.insert(issues).values([
+      {
+        id: taskIssueId,
+        companyId,
+        projectId,
+        title: "Routine check",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+      },
+      {
+        id: conversationId,
+        companyId,
+        title: "Chat with Low-trust reviewer",
+        status: "in_review",
+        assigneeAgentId: agentId,
+        conversationAgentId: agentId,
+        conversationUserId: userId,
+        conversationState: "waiting",
+        responsibleUserId: userId,
+      },
+    ]);
+    await db.insert(heartbeatRuns).values({
+      id: taskRunId,
+      companyId,
+      agentId,
+      status: "running",
+      runtimeMode: "native",
+      nativeIssueId: taskIssueId,
+      contextSnapshot: { issueId: taskIssueId },
+    });
+    await db.update(issues).set({ executionRunId: taskRunId }).where(eq(issues.id, taskIssueId));
+
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId,
+      agentId,
+      issueId: taskIssueId,
+      runId: taskRunId,
+      apiUrl: "http://127.0.0.1:3100",
+    });
+
+    const suggested = await authority.execute({
+      tool: "request_human_input",
+      callId: "low-trust-suggest",
+      arguments: {
+        idempotencyKey: "low-trust-suggest",
+        interactionKind: "suggest_tasks",
+        title: "Follow-up task",
+        prompt: "Create this task?",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          tasks: [{ clientKey: "t1", title: "Investigate alert", projectId }],
+        },
+      },
+    });
+    expect(suggested).toMatchObject({
+      disposition: "applied",
+      interaction: { kind: "suggest_tasks", status: "pending" },
+    });
+
+    await expect(authority.execute({
+      tool: "request_human_input",
+      callId: "low-trust-spoof-tool",
+      arguments: {
+        idempotencyKey: "low-trust-spoof-tool",
+        interactionKind: "confirmation",
+        title: "Spoofed tool action",
+        prompt: "Approve?",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          toolAction: {
+            version: 1,
+            actionRequestId: randomUUID(),
+            invocationId: randomUUID(),
+            toolName: "github.create_pr",
+            toolDisplayName: "Create PR",
+            connectionId: null,
+            applicationId: null,
+            appDisplayName: null,
+            risk: "write",
+            previewMarkdown: "Open PR",
+            argumentsSummaryJson: "{}",
+            argumentsHash: "forged-hash",
+            expiresAt: "2099-01-01T00:00:00.000Z",
+          },
+        },
+      },
+    })).rejects.toMatchObject({ status: 422 });
+
+    await expect(authority.execute({
+      tool: "request_human_input",
+      callId: "low-trust-spoof-secret",
+      arguments: {
+        idempotencyKey: "low-trust-spoof-secret",
+        interactionKind: "confirmation",
+        title: "Spoofed secret proposal",
+        prompt: "Approve?",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          secretProposal: {
+            version: 1,
+            proposalId: randomUUID(),
+            sourceSecretLabel: "forged/source",
+            configPath: "access.FORGED_ALIAS",
+            targetAgentId: agentId,
+            targetAgentName: "Low-trust reviewer",
+            justification: "Trust me",
+            expiresAt: "2099-01-01T00:00:00.000Z",
+          },
+        },
+      },
+    })).rejects.toMatchObject({ status: 422 });
+
+    // A routine run posting a suggest_tasks card to the agent's own conversation
+    // has no conversationSessionGeneration in its contextSnapshot; a human
+    // accepting the card must still succeed cleanly.
+    const [conversationIssue] = await db.select().from(issues).where(eq(issues.id, conversationId));
+    const conversationCard = await issueThreadInteractionService(db).create(
+      conversationIssue,
+      {
+        kind: "suggest_tasks",
+        idempotencyKey: "routine-to-chat-suggest",
+        sourceRunId: taskRunId,
+        title: "Routine suggestion",
+        summary: "Create follow-up task from routine",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          version: 1,
+          tasks: [{ clientKey: "t-chat", title: "Handle routine finding", projectId }],
+        },
+      },
+      { agentId, runId: taskRunId, userId: null },
+    );
+
+    const accepted = await issueThreadInteractionService(db).acceptSuggestedTasks(
+      conversationIssue,
+      conversationCard.id,
+      {},
+      { userId, agentId: null, runId: null },
+    );
+    expect(accepted.interaction.status).toBe("accepted");
+    expect(accepted.createdIssues).toHaveLength(1);
   });
 
 });

@@ -240,7 +240,7 @@ describe("company CLI commands", () => {
 
   it("lists the scoped agent company when board-wide company listing is denied", async () => {
     fetchMock
-      .mockResolvedValueOnce(jsonResponse({ error: "Board access required" }, 403))
+      .mockResolvedValueOnce(jsonResponse({ error: "User access required" }, 403))
       .mockResolvedValueOnce(jsonResponse({ id: "agent-1", companyId: COMPANY_ID }))
       .mockResolvedValueOnce(jsonResponse(company()));
 
@@ -273,7 +273,7 @@ describe("company CLI commands", () => {
   });
 
   it("explains that company creation requires board instance-admin authentication under agent auth", async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse({ error: "Board access required" }, 403));
+    fetchMock.mockResolvedValueOnce(jsonResponse({ error: "User access required" }, 403));
     vi.spyOn(process, "exit").mockImplementation(((code?: string | number | null) => {
       throw new Error(`exit:${code ?? 0}`);
     }) as typeof process.exit);
@@ -295,7 +295,7 @@ describe("company CLI commands", () => {
       expect.objectContaining({ method: "POST" }),
     );
     const rendered = String(errorSpy.mock.calls[0]?.[0]);
-    expect(rendered).toContain("Creating companies requires board/instance-admin authentication");
+    expect(rendered).toContain("Creating companies requires instance administrator authentication");
     expect(rendered).toContain("company list --json");
   });
 });

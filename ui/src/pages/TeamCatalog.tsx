@@ -787,7 +787,7 @@ export function TeamDetailPane({
               <TooltipTrigger asChild>
                 <span tabIndex={0}>{installButton}</span>
               </TooltipTrigger>
-              <TooltipContent>Requires board operator or agent-create permissions.</TooltipContent>
+              <TooltipContent>Requires permission to create agents.</TooltipContent>
             </Tooltip>
           ) : (
             installButton

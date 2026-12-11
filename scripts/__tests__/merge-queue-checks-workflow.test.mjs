@@ -22,10 +22,30 @@ test("queue checks run full exact-source verification and all E2E shards without
   assert.doesNotMatch(shards, /^    if:|CI_PLAN/m);
   assert.deepEqual(needs(shards), ["policy"]);
   assert.deepEqual([...shards.matchAll(/- shard_index: (\d+)\n            shard_count: (\d+)/g)].map(match => match.slice(1)),
-    [["0", "4"], ["1", "4"], ["2", "4"], ["3", "4"]]);
+    Array.from({ length: 16 }, (_, index) => [String(index), "16"]));
   assert.match(shards, /e2e-shard\.mjs --shard-index/);
   assert.match(shards, /pnpm run test:e2e/);
   assert.match(shards, /PAPERCLIP_E2E_SKIP_LLM: "true"/);
+});
+
+test("queue policy has no dependency install and checks candidate freshness before fan-out", () => {
+  assert.doesNotMatch(jobs.policy, /pnpm\/action-setup|setup-ci-dependencies|pnpm install/);
+  assert.match(jobs.policy, /node scripts\/check-node-version-policy.mjs/);
+  assert.match(jobs.policy, /if: github.event_name == 'merge_group'[\s\S]*merge-queue-health.mjs --candidate-only/);
+});
+
+test("queue maintenance executes only protected master code with separate status-write permission", () => {
+  const maintenance = load("merge-queue-maintenance.yml");
+  assert.match(maintenance, /actions: write/);
+  assert.match(maintenance, /checks: write/);
+  assert.match(maintenance, /types: \[requested, completed\]/);
+  assert.match(maintenance, /delete: null/);
+  assert.doesNotMatch(maintenance, /pull_request_target|workflow_run.head_sha|secrets:|id-token:|environment:/);
+  for (const job of workflowJobBlocks(maintenance).map(([, body]) => body)) {
+    assert.match(job, /github.repository_id == '1170821064'/);
+    assert.match(job, /ref: refs\/heads\/master\n          persist-credentials: false/);
+    assert.match(job, /node-version-file: .nvmrc/);
+  }
 });
 
 test("only read-only GitHub-hosted jobs execute candidate code", () => {

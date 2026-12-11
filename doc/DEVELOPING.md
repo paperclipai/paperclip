@@ -67,13 +67,115 @@ The vite dev server serves an unbundled module graph. This is fast to reload on 
 - `pnpm dev:mobile` — build the UI and start the preview server on `:3101`. Rebuild manually to pick up UI source changes.
 - `pnpm dev:both` — run `pnpm dev` and `pnpm dev:mobile` together with prefixed output and shared signal handling.
 
-The preview server binds `0.0.0.0` and accepts any Host, so a tailnet or LAN address (e.g. `http://<host>.ts.net:3101/`) works out of the box. The `/api` proxy sets `x-forwarded-host` and `x-forwarded-proto`, which the server's board mutation guard uses to trust the browser's Origin — mutations from `:3101` succeed against the API on `:3100` without further configuration. An HTTPS tunnel in front of the preview server (ngrok, tailscale funnel) is also supported: the tunnel's `x-forwarded-proto` header is preserved when set.
+The preview server binds `0.0.0.0` and accepts any Host, so a tailnet or LAN address (e.g. `http://<host>.ts.net:3101/`) reaches it. Its `/api` proxy keeps the browser's `Host` header and also sets `x-forwarded-host` and `x-forwarded-proto`, so the API on `:3100` sees the browser's hostname. Allow that hostname first, as described in [Running Behind a Reverse Proxy](#running-behind-a-reverse-proxy), or API requests get a 403; loopback names and the bind address need no entry. Because the forwarded `Host` matches the browser's Origin, mutations from `:3101` then pass the board mutation guard without `TRUST_PROXY`. An HTTPS tunnel in front of the preview server (ngrok, tailscale funnel) is also supported: the tunnel's `x-forwarded-proto` header is preserved when set.
 
 Static UI mode compresses built JavaScript, CSS, and HTML with Brotli or gzip
 when the browser supports it. Hashed assets retain their immutable cache policy;
 byte-range responses retain their original representation. This reduces initial
 page downloads through bandwidth-limited HTTPS tunnels such as Tailscale Funnel.
 API responses and MCP transports keep their existing compression behavior.
+
+## Running Behind a Reverse Proxy
+
+Use this when you reach your dev server through a proxy on another hostname,
+such as a tunnel or a remote development machine. The examples use
+`dev.example.com` for the hostname the browser sees.
+
+### 1. Allow the hostname
+
+The server takes the request hostname from the first `X-Forwarded-Host` value,
+or from `Host` when that header is absent. `localhost`, `127.0.0.1`, `::1`, and
+the bind address are always allowed. Any other hostname gets a 403, in the
+default `local_trusted` mode as well as in `authenticated` mode with `private`
+exposure:
+
+```text
+This hostname is not allowed for this Paperclip instance. If you want to allow a hostname, run npx paperclipai allowed-hostname <host>.
+```
+
+Allow the hostname in one of these ways, then restart the server, which reads
+the list only at startup:
+
+- `npx paperclipai allowed-hostname dev.example.com` adds it to
+  `server.allowedHostnames` in the instance config.
+- `PAPERCLIP_ALLOWED_HOSTNAMES=dev.example.com,other.example.com` sets a
+  comma-separated list. When it is set, it replaces the config list instead of
+  adding to it.
+- The hostname of the auth public URL is allowed too. That URL is the first one
+  set of `PAPERCLIP_AUTH_PUBLIC_BASE_URL`, `BETTER_AUTH_URL`,
+  `BETTER_AUTH_BASE_URL`, `PAPERCLIP_PUBLIC_URL`, and `auth.publicBaseUrl` in the
+  config, so `PAPERCLIP_PUBLIC_URL` counts only when the others are unset.
+
+### 2. Switch to authenticated mode
+
+Plain `pnpm dev` runs in `local_trusted` mode, which has no sign-in: the server
+gives full board access to any local process that connects, unless that process
+belongs to an agent run. Behind a proxy, the connecting process is the proxy. If
+an agent run started the proxy, every board request fails with
+`403 {"error":"Board access required"}`. Otherwise, everyone who can reach the
+proxy gets full board access. Neither is safe once other people can reach the
+URL, so use `authenticated` mode with `private` exposure, which requires
+sign-in.
+
+The dev runner chooses the mode from its own flags and the instance config. It
+ignores `PAPERCLIP_DEPLOYMENT_MODE` and `PAPERCLIP_DEPLOYMENT_EXPOSURE` and warns
+when they are set, so pass a flag instead:
+
+```sh
+pnpm dev --bind custom --bind-host 127.0.0.1
+```
+
+This keeps the server on loopback, which suits a proxy on the same machine.
+`pnpm dev --bind lan` also selects authenticated/private mode but listens on all
+interfaces; `--authenticated-private` is a legacy alias for it.
+
+You can instead set `"deploymentMode": "authenticated"` and
+`"exposure": "private"` under `server` in the instance config (the file on the
+`Config` line of the startup banner). Plain `pnpm dev` then uses them and
+prints `dev mode: authenticated/private (from <config path>)`. When you start
+the server without the dev runner, `PAPERCLIP_DEPLOYMENT_MODE=authenticated` and
+`PAPERCLIP_DEPLOYMENT_EXPOSURE=private` also work.
+
+### 3. Claim the board
+
+An authenticated instance needs a signed-in instance admin. How you get one
+depends on the instance's history:
+
+- **Never run in `local_trusted` mode.** `/api/health` reports
+  `"bootstrapStatus":"bootstrap_pending"`. Open the proxied URL, create an
+  account, and choose **Claim this instance**. The first signed-in account to
+  claim becomes the admin, so do this before you share the URL. As an
+  alternative, `npx paperclipai auth bootstrap-ceo --base-url https://dev.example.com`
+  prints a one-time invite URL on the proxy's origin. The command reads the mode
+  from the instance config, not from a `--bind` flag, so it works only when the
+  config sets `"deploymentMode": "authenticated"`.
+- **Previously run in `local_trusted` mode.** The only admin is the built-in
+  local board, so the server prints `BOARD CLAIM REQUIRED` and a one-time URL of
+  the form `http://127.0.0.1:3100/board-claim/<token>?code=<code>` at startup.
+  Sign in through the proxy, then open that URL with its scheme, host, and port
+  replaced by the proxy's origin, for example
+  `https://dev.example.com/board-claim/<token>?code=<code>`. The URL is valid for 24 hours, and each restart prints a new
+  one until the board is claimed.
+
+The claim URL and the bootstrap invite URL are secrets: whoever opens one while
+signed in becomes the instance admin. Open them yourself, and do not paste them
+into chats, issues, pull requests, or logs that other people can read.
+
+### Proxy settings
+
+- **Browser writes.** A signed-in browser's write requests must carry an
+  `Origin` that matches the request host. If the proxy rewrites `Host` (for
+  example, to `localhost:3100`), writes fail with
+  `403 {"error":"Board mutation requires trusted browser origin"}`. Make the
+  proxy forward the original `Host`, set `TRUST_PROXY=loopback` (or the proxy's
+  address) so the server uses `X-Forwarded-Host`, or set
+  `PAPERCLIP_PUBLIC_URL=https://dev.example.com`.
+- **Live updates.** The board receives live updates over a WebSocket at
+  `/api/companies/<companyId>/events/ws`. The proxy must forward WebSocket
+  upgrades on that path.
+- **Hot reload.** Under `pnpm dev`, the Vite hot-reload WebSocket listens on the
+  server port plus 10000 (`13100` by default) and the browser connects to it on
+  the proxied hostname. Forward that port too, or reload the page by hand.
 
 ## Quick Health Checks
 

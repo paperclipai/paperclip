@@ -695,6 +695,46 @@ suite("fresh-continuation fallback", () => {
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.issueId))).toHaveLength(2);
   }, 60_000);
 
+  // A refused resume recorded its fresh-session successor, but the
+  // execution gate cancelled that successor before it started (the failed
+  // restore's hold still blocked the task). That successor never continued the
+  // task, so the fallback must still continue it rather than wait on it.
+  it("continues a task whose recorded successor the execution gate cancelled before it started", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_provider_state_incompatible", hold: "settled_blocked" });
+    const source = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!;
+    const refusedAt = new Date(source.finishedAt!.getTime() + 1_000);
+    const [cancelled] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
+      runtimeMode: "legacy", status: "cancelled", errorCode: "execution_reconciliation_required", error: "Saved work recovered.",
+      retryOfRunId: f.runId, scheduledRetryReason: "native_resume_refused_continuation", scheduledRetryAttempt: 1,
+      createdAt: refusedAt, finishedAt: refusedAt, responsibleUserId: userId,
+      resultJson: { stopReason: "execution_reconciliation_required", timeoutSource: "stale_queued_run_gate" },
+      contextSnapshot: { issueId: f.issueId, livenessContinuationSourceRunId: f.runId,
+        livenessContinuationReason: "native_resume_refused_continuation" } }).returning();
+    await db.update(nativeRunFinalizations).set({ failureDetail: { successorRunId: cancelled!.id } })
+      .where(eq(nativeRunFinalizations.runId, f.runId));
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued" });
+    // The task is no longer held, and the continuation is delivered as a new run.
+    expect(await getExecutionBlocker(db, companyId, f.issueId)).toBeNull();
+    await occupySlot();
+    await deliver();
+    const delivered = (await successors(f.runId)).filter(run => run.id !== cancelled!.id);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toMatchObject({ status: "queued" });
+  }, 60_000);
+
+  it("still waits on a recorded successor that can run", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_provider_state_incompatible", hold: "settled_blocked" });
+    const [queued] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
+      runtimeMode: "native", nativeIssueId: f.issueId, status: "queued", retryOfRunId: f.runId,
+      scheduledRetryReason: "native_resume_refused_continuation", responsibleUserId: userId,
+      contextSnapshot: { issueId: f.issueId } }).returning();
+    await db.update(nativeRunFinalizations).set({ failureDetail: { successorRunId: queued!.id } })
+      .where(eq(nativeRunFinalizations.runId, f.runId));
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toEqual({ kind: "successor_exists" });
+  }, 60_000);
+
   it("starts no run for a task that finished while its continuation was pending", async () => {
     const f = await unfinishedRun({ runtime: "native", errorCode: "process_lost" });
     expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" })).toMatchObject({ kind: "continued" });

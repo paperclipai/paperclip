@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { expect, type Page } from "@playwright/test";
 
 const AGENT_ROLE = "general";
@@ -11,9 +12,16 @@ async function getJson<T>(page: Page, url: string): Promise<T> {
 const ONBOARDING_DRAFT_STORAGE_KEY = "paperclip-onboarding-state";
 
 async function openOnboarding(page: Page, existingCompanyRoute: string | null) {
-  await page.evaluate((key) => {
-    window.localStorage.removeItem(key);
-  }, ONBOARDING_DRAFT_STORAGE_KEY);
+  // Clear any interrupted onboarding draft before the first document loads.
+  // sessionStorage keeps the reset one-shot across navigation in this page.
+  await page.addInitScript(({ draftKey, resetKey }) => {
+    if (window.sessionStorage.getItem(resetKey)) return;
+    window.localStorage.removeItem(draftKey);
+    window.sessionStorage.setItem(resetKey, "done");
+  }, {
+    draftKey: ONBOARDING_DRAFT_STORAGE_KEY,
+    resetKey: `paperclip-release-smoke-onboarding-reset:${randomUUID()}`,
+  });
 
   if (existingCompanyRoute) {
     // The dashboard auto-opens onboarding for an agentless company. Use the
