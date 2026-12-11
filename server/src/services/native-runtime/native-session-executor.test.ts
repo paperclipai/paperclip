@@ -20812,7 +20812,7 @@ describe("runnerd provider runtime wiring", () => {
     await createRunnerdBackend({
       db: leaseDb(current),
       execution: current,
-      runnerInstanceId: sourceIdentity.runnerInstanceId,
+      runnerInstanceId: "mismatched-caller-runner-id",
       runnerIngressAuthorized: true,
       controllerPersistence: { bootId: "successor", runnerArtifact: { version: runnerVersion, digest: runnerDigest } },
       runnerExecutionTarget: {
@@ -20853,6 +20853,7 @@ describe("runnerd provider runtime wiring", () => {
     });
     await handle.completion;
     expect(launchedRunnerId).toBe(targetIdentity.runnerInstanceId);
+    expect(launchedRunnerId).not.toBe("mismatched-caller-runner-id");
   });
 
   it.each(["progressing", "wedged"] as const)("reattaches a live %s Runner whose recovery read went unanswered on a resumed sandbox lease", async mode => {
