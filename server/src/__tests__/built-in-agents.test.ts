@@ -528,7 +528,7 @@ describeEmbeddedPostgres("built-in agents", () => {
       details: {
         code: "built_in_agent_adapter_not_allowed",
         key: "briefs",
-        allowedAdapterTypes: ["codex_local", "claude_local", "gemini_local", "opencode_local", "process"],
+        allowedAdapterTypes: ["codex_local", "claude_local", "gemini_local", "opencode_local", "antigravity_runtime", "process"],
       },
     });
   });
@@ -565,6 +565,21 @@ describeEmbeddedPostgres("built-in agents", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].adapterType).toBe("gemini_local");
     expect(rows[0].adapterConfig).not.toMatchObject({ model: "claude-haiku-4-5" });
+  });
+
+  it("provisions a built-in on the Antigravity harness", async () => {
+    const companyId = await seedCompany();
+
+    const state = await builtInAgentService(db).ensure(companyId, "summarizer", {
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "acpx", acpxAgent: "antigravity" },
+    });
+
+    expect(state.agentId).toBeTruthy();
+    const rows = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].adapterType).toBe("paperclip_runner");
+    expect(rows[0].adapterConfig).toMatchObject({ provider: "acpx", acpxAgent: "antigravity" });
   });
 
   it("recovers an orphaned marked row instead of creating a duplicate", async () => {
