@@ -673,15 +673,24 @@ operator's existing login: copying a rotating refresh token would
 allow managed runs to invalidate credentials still used by legacy agents or the
 operator's terminal. The user completes browser sign-in, then clicks Connect.
 
-Google Antigravity sign-in uses the pinned native ACP runtime installed with
-`paperclipai runtime setup antigravity`. Its browser redirect returns to a
-loopback listener; no code is pasted into Paperclip. Setup sends only initialize
-and authenticate, verifies the Google account email, then saves the credential
-through the existing encrypted connection grant. It never imports an existing
-Google CLI, browser, Workspace, or Drive credential. Connection readiness waits
-for native onboarding and physical login-process retirement. Cancellation and
-expiry await retirement before removing the private home. After a server restart,
-start a new Google sign-in attempt.
+Google Antigravity sign-in uses the pinned `agy acp --login` command. If the
+host lacks the runtime, install it with `paperclipai runtime setup antigravity`.
+Complete sign-in in the browser and paste the authorization code or callback
+URL into Paperclip. The server verifies the Google account email and saves the
+credential in the encrypted connection grant. It never imports an existing
+Google CLI, browser, Workspace, or Drive credential. Paperclip waits for the
+login process to exit before it removes the private home, including on
+cancellation or expiry. After a server restart, start a new sign-in attempt.
+
+If the server needs a proxy to reach Google, set `HTTPS_PROXY` and `NO_PROXY`
+in the server environment. Set `NODE_USE_ENV_PROXY=1` before starting Node.js
+so the server's own account verification request also uses the proxy.
+For sign-in, credential refresh and model discovery, Paperclip passes the
+server's `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and `ALL_PROXY` (including
+lowercase forms) and certificate trust settings such as `SSL_CERT_FILE` and
+`SSL_CERT_DIR` to `agy`. Use a trusted proxy. Its URL can contain credentials.
+Task runs use a separate environment. Configure the proxy on the execution
+environment or agent if tasks need it.
 
 Disconnecting a Google Antigravity account, or removing its connection, deletes
 the sign-in that Paperclip saved for it. Paperclip does not revoke the sign-in at
