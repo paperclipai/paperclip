@@ -737,70 +737,67 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     if (failure === "lost reply") expect(dispatch.mock.calls[1][2].operationId).toBe(dispatch.mock.calls[0][2].operationId);
   });
 
-  it.each(["finalize-without-portable-lease", "inspect-only"] as const)("schedules workspace finalization recovery after a post-result close failure on a non-portable plugin workspace (%s)", async mode => {
+  it.each(["finalize-without-portable-lease", "inspect-only", "portable-settlement-succeeded", "portable-settlement-failed"] as const)("handles post-result close failures across plugin workspace finalization modes (%s)", async mode => {
+    const portable = mode.startsWith("portable-settlement-");
     const { input } = await fixture(true);
-    const issue = input.task.issueRef!;
+    const issue = input.task.issueRef!, workspaceId = randomUUID(), nextCheckAt = new Date(Date.now() + 180_000).toISOString();
     const storage = await createPluginWorkspaceFixture(db, input.agent.companyId);
     const [plugin] = await db.select().from(plugins).where(eq(plugins.id, storage.pluginId));
-    await db.update(plugins).set({ manifestJson: { ...plugin.manifestJson,
-      workspaceProvider: { ...plugin.manifestJson.workspaceProvider!, ...(mode === "finalize-without-portable-lease" ? { finalizationVersion: 1 } : {}) },
-      environmentDrivers: [{ driverKey: "remote-vm", displayName: "Remote VM", configSchema: { type: "object" }, supportsTasks: true }] } }).where(eq(plugins.id, storage.pluginId));
-    const workspaceId = randomUUID();
-    const binding = { pluginId: storage.pluginId, projectId: storage.input.projectId, executionWorkspaceId: workspaceId,
-      projectWorkspaceId: storage.input.projectWorkspaceId, sourceRevision: "revision", workspaceRef: "provider:remote-vm-worktree" };
-    const [workspace] = await db.insert(executionWorkspaces).values({ id: workspaceId, companyId: input.agent.companyId,
-      projectId: binding.projectId, projectWorkspaceId: binding.projectWorkspaceId, sourceIssueId: issue.id, name: "Remote VM plugin worktree",
-      providerType: "plugin", providerRef: binding.workspaceRef, mode: "isolated_workspace", strategyType: "git_worktree",
-      branchName: "task-branch", metadata: { workspaceProvider: binding } }).returning();
+    await db.update(plugins).set({ manifestJson: { ...plugin.manifestJson, workspaceProvider: { ...plugin.manifestJson.workspaceProvider!, ...(mode !== "inspect-only" ? { finalizationVersion: 1 } : {}) },
+      environmentDrivers: [{ driverKey: "remote-vm", displayName: "Remote VM", configSchema: { type: "object" }, supportsTasks: true, ...(portable ? { sessionHandoffVersion: 1 } : {}) }] } }).where(eq(plugins.id, storage.pluginId));
+    const binding = { pluginId: storage.pluginId, projectId: storage.input.projectId, executionWorkspaceId: workspaceId, projectWorkspaceId: storage.input.projectWorkspaceId, sourceRevision: "revision", workspaceRef: "provider:remote-vm-worktree" };
+    const [workspace] = await db.insert(executionWorkspaces).values({ id: workspaceId, companyId: input.agent.companyId, projectId: binding.projectId, projectWorkspaceId: binding.projectWorkspaceId, sourceIssueId: issue.id,
+      name: "Remote VM plugin worktree", providerType: "plugin", providerRef: binding.workspaceRef, mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch", metadata: { workspaceProvider: binding } }).returning();
     input.workspace.persistedExecutionWorkspace = workspace;
     await input.workspace.workspaceOperationRecorder.attachExecutionWorkspaceId(workspace.id);
-    const nextCheckAt = new Date(Date.now() + 180_000).toISOString();
     const [run] = await db.update(heartbeatRuns).set({ nativeIssueId: issue.id, contextSnapshot: { issueId: issue.id }, costAccountingPending: true,
       resultJson: { semanticToolReceipts: { "monitor-receipt": { operationId: "set_task_monitor", result: { taskId: issue.id, monitor: { status: "scheduled", nextCheckAt } } } } } }).where(eq(heartbeatRuns.id, input.run.id)).returning();
     input.run = run;
-    await db.update(issues).set({ status: "in_progress", executionWorkspaceId: workspace.id, executionRunId: run.id, checkoutRunId: run.id,
-      monitorNextCheckAt: new Date(nextCheckAt), monitorScheduledBy: "assignee",
+    if (portable) {
+      const [env] = await db.insert(environments).values({ name: `Portable VM ${mode}`, driver: "plugin", config: {} }).returning();
+      await db.insert(environmentLeases).values({ companyId: run.companyId, issueId: issue.id, heartbeatRunId: run.id, executionWorkspaceId: workspace.id, environmentId: env.id, providerLeaseId: "task-1", metadata: { pluginId: storage.pluginId, agentId: run.agentId, driverKey: "remote-vm", runnerTaskLease: true } });
+    }
+    await db.update(issues).set({ status: "in_progress", executionWorkspaceId: workspace.id, executionRunId: run.id, checkoutRunId: run.id, monitorNextCheckAt: new Date(nextCheckAt), monitorScheduledBy: "assignee",
       executionPolicy: { monitor: { kind: "external_service", nextCheckAt, notes: "Check PR checks", scheduledBy: "assignee" } } }).where(eq(issues.id, issue.id));
     const prepared = await prepareNativeHeartbeatRun({ db, run, issue, environmentLeaseId: randomUUID() });
     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issue.id));
     const completion = buildNativeCompletionContract(issue, { revision: contract.revision });
     await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: run.companyId, issueId: issue.id, phase: "observed" });
-    input.runtime.nativeExecution = { schema: "paperclip.native-execution-input.v1", interactionResponses: [], credentialBindings: [],
-      binding: { companyId: run.companyId, agentId: run.agentId, issueId: issue.id, runId: run.id, executionWorkspaceId: workspace.id },
-      completionContract: { id: contract.id, sha256: contract.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1", contract: completion },
-      provider: { kind: "codex", model: "test-model" }, task: { identifier: issue.id, title: issue.title, description: null, prompt: "Remote plugin close timeout after result", workMode: "standard" },
-      workspace: { cwd: "/workspaces/remote-plugin", repoUrl: null, repoRef: null, branchName: "task-branch" },
+    input.runtime.nativeExecution = { schema: "paperclip.native-execution-input.v1", interactionResponses: [], credentialBindings: [], binding: { companyId: run.companyId, agentId: run.agentId, issueId: issue.id, runId: run.id, executionWorkspaceId: workspace.id },
+      completionContract: { id: contract.id, sha256: contract.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1", contract: completion }, provider: { kind: "codex", model: "test-model" },
+      task: { identifier: issue.id, title: issue.title, description: null, prompt: "Remote plugin close timeout after result", workMode: "standard" }, workspace: { cwd: "/workspaces/remote-plugin", repoUrl: null, repoRef: null, branchName: "task-branch" },
       session: { normalizedSessionId: prepared.normalizedSessionId, driverKind: "codex_app_server", protocolVersion: 1, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } } } satisfies NativeExecutionInputV1;
     input.runtime.nativeRunnerInstanceId = prepared.runnerInstanceId;
     postResultProvider.execute.mockReset().mockImplementationOnce(async (options: { controlPlane: ControlPlanePort }) => {
       await options.controlPlane.openRun({ identity: { companyId: run.companyId, issueId: issue.id, runId: run.id, agentId: run.agentId, sessionId: prepared.normalizedSessionId }, backendKind: "mock", sourceInstanceId: prepared.runnerInstanceId });
-      await options.controlPlane.completeRun({ result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
-        continuation: { kind: "monitor", summary: "Wait for scheduled PR monitor check", idempotencyKey: "monitor-pr-checks-1" },
-        completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: completion.revision } },
-        terminal: { schema: "paperclip.prp.terminal.v1", turnTerminalState: "completed", runTerminalState: "succeeded", reportedWorkDisposition: "yielded" }, turnId: prepared.turnId });
-      throw new Error("runner task close stop confirmation timed out after accepted result");
+      await options.controlPlane.completeRun({ result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded", continuation: { kind: "monitor", summary: "Wait for scheduled PR monitor check", idempotencyKey: "monitor-pr-checks-1" },
+        completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: completion.revision } }, terminal: { schema: "paperclip.prp.terminal.v1", turnTerminalState: "completed", runTerminalState: "succeeded", reportedWorkDisposition: "yielded" }, turnId: prepared.turnId });
+      throw portable ? new NativeSessionCloseUnrecoverableError({ runnerSuspended: false, providerDrained: true }, true) : new Error("runner task close stop confirmation timed out after accepted result");
     });
     const actual = await vi.importActual<typeof import("../native-runtime/native-session-executor.js")>("../native-runtime/native-session-executor.js");
-    vi.mocked(executePaperclipNativeSession).mockImplementationOnce(async options => actual.executePaperclipNativeSession({ ...options, useRunnerd: false,
-      backend: { descriptor: async () => { throw new Error("Unexpected provider call"); }, openSession: async () => { throw new Error("Unexpected provider call"); } } }));
-    const workers = { getWorker: () => ({ status: "running", supportedMethods: ["workspaceOperation"] }),
-      call: vi.fn(async (_pluginId: string, method: string, params: PluginWorkspaceParams) => {
-        expect(method).toBe("workspaceOperation");
-        return params.operation.kind === "finalize" ? { kind: "finalized", branchName: "task-branch", headSha: "a".repeat(40) }
-          : { kind: "inspection", branchName: "task-branch", headSha: "a".repeat(40), hasDirtyTrackedFiles: false, hasUntrackedFiles: false, hasLocalOnlyData: false, isMergedIntoBase: false, remotelyRecoverable: true };
-      }) } as unknown as NonNullable<HeartbeatRuntimeExecutionInput["options"]["pluginWorkerManager"]>;
+    vi.mocked(executePaperclipNativeSession).mockImplementationOnce(async options => actual.executePaperclipNativeSession({ ...options, useRunnerd: false, backend: { descriptor: async () => { throw new Error("Unexpected provider call"); }, openSession: async () => { throw new Error("Unexpected provider call"); } } }));
+    let failFirst = mode === "portable-settlement-failed";
+    const workers = { getWorker: () => ({ status: "running", supportedMethods: ["workspaceOperation"] }), call: vi.fn(async (_pluginId: string, method: string, params: PluginWorkspaceParams) => {
+      expect(method).toBe("workspaceOperation"); if (failFirst) { failFirst = false; throw new Error("plugin finalize offline"); }
+      return params.operation.kind === "finalize" ? { kind: "finalized", branchName: "task-branch", headSha: "a".repeat(40) } : { kind: "inspection", branchName: "task-branch", headSha: "a".repeat(40), hasDirtyTrackedFiles: false, hasUntrackedFiles: false, hasLocalOnlyData: false, isMergedIntoBase: false, remotelyRecoverable: true };
+    }) } as unknown as NonNullable<HeartbeatRuntimeExecutionInput["options"]["pluginWorkerManager"]>;
     input.options.pluginWorkerManager = workers;
+    if (mode === "portable-settlement-succeeded") {
+      await expect(executeHeartbeatRuntime(db, input)).resolves.toMatchObject({ dispatched: true, adapterResult: { exitCode: 0, resultJson: { nativePostResultFailure: { category: "runner_settlement_incomplete" } } } });
+      expect(input.effects.onNativeWorkspaceFinalizeScheduled).not.toHaveBeenCalled();
+      expect(await finalizations()).toMatchObject([{ status: "succeeded", metadata: { pluginWorkspaceTaskLease: { driverKey: "remote-vm", providerLeaseId: "task-1" } } }]);
+      expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0].phase).toBe("committed");
+      return expect(scheduledIssueMonitorWait((await db.select().from(issues).where(eq(issues.id, issue.id)))[0], input.agent.id)).toBe(nextCheckAt);
+    }
     await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({ name: "NativeWorkspaceFinalizeScheduledError", terminalFailure: false, reasonCode: "workspace_sync_out_failed" });
     expect(input.effects.onNativeWorkspaceFinalizeScheduled).toHaveBeenCalledOnce();
     expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0]).toMatchObject({ phase: "retryable_failure", failureCode: "native_workspace_sync_out_failed", resultId: expect.any(String) });
-    expect((await read(run.id)).status).toBe("running");
-    await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, run.id));
+    expect((await read(run.id)).status).toBe("running"); await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, run.id));
     await expect(resumeNativeWorkspaceFinalization({ db, runId: run.id, pluginWorkerManager: workers })).resolves.toMatchObject({ status: "succeeded" });
     expect((await finalizeNativeRun({ db, runId: run.id, workspaceFinalizeStatus: "succeeded", projectRunStatus: true })).phase).toBe("committed");
     expect(await read(run.id)).toMatchObject({ status: "succeeded", errorCode: null, error: null });
     const [settledIssue] = await db.select().from(issues).where(eq(issues.id, issue.id));
-    expect(settledIssue).toMatchObject({ status: "in_progress", executionRunId: null, checkoutRunId: null });
-    expect(scheduledIssueMonitorWait(settledIssue, input.agent.id)).toBe(nextCheckAt);
+    expect(settledIssue).toMatchObject({ status: "in_progress", executionRunId: null, checkoutRunId: null }); expect(scheduledIssueMonitorWait(settledIssue, input.agent.id)).toBe(nextCheckAt);
     expect((await db.select().from(statusDecisions).where(eq(statusDecisions.runId, run.id))).map(d => d.reasonCode)).toContain("scheduled_monitor_waiting");
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issue.id))).toEqual([expect.objectContaining({ cause: "native_workspace_sync_out_failed", status: "resolved", outcome: "restored" })]);
   });

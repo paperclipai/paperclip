@@ -133,6 +133,13 @@ export function recoveredExecutionFailureMetadata() {
     )) else '{}'::jsonb end`;
 }
 
+export function recoveredFailedLivenessFields() {
+  return {
+    livenessState: sql<string | null>`case when ${heartbeatRuns.status} = 'cancelled' or ${heartbeatRuns.livenessState} is distinct from 'failed' then ${heartbeatRuns.livenessState} else null end`,
+    livenessReason: sql<string | null>`case when ${heartbeatRuns.status} = 'cancelled' or ${heartbeatRuns.livenessState} is distinct from 'failed' then ${heartbeatRuns.livenessReason} else null end`,
+  };
+}
+
 export async function projectCommittedRun(input: {
   db: Db;
   onlyWhenEffectsSettled?: boolean;
@@ -198,8 +205,7 @@ export async function projectCommittedRun(input: {
           ? {
               error: null,
               errorCode: null,
-              livenessState: sql`case when ${heartbeatRuns.livenessState} = 'failed' then null else ${heartbeatRuns.livenessState} end`,
-              livenessReason: sql`case when ${heartbeatRuns.livenessState} = 'failed' then null else ${heartbeatRuns.livenessReason} end`,
+              ...recoveredFailedLivenessFields(),
               resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
                 || ${recoveredExecutionFailureMetadata()}
                 || jsonb_build_object('finalizationPhase', 'committed', 'failureCode', null, 'originalFailureCode', null, 'nextAttemptAt', null)`,

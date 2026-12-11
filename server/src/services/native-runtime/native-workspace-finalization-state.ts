@@ -1,6 +1,7 @@
-import { environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
-import { and, eq, exists, sql } from "drizzle-orm";
+import { and, eq, exists, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { nativeEffectiveRunTerminalStateSql } from "./native-accepted-outcome.js";
 import { hasRequiredWorkspaceRecovery, nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { recordRequiredWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
@@ -159,4 +160,66 @@ export function pendingNativeWorkspaceFinalizationCondition(db: Db) {
         eq(nativeRunFinalizations.phase, "workspace_finalizing"),
       ))),
   )!;
+}
+
+const WORKSPACE_FINALIZATION_FAILURE_CODE = "workspace_finalization_failed";
+const WORKSPACE_FINALIZATION_CLAIM_PRESERVED_REASON = "finalization_failed_claim_preserved";
+
+export function isNativeWorkspaceFinalizationDeferral(input: {
+  coordinatorPhase: string;
+  failureCode?: string | null;
+  decisionReasonCode?: string | null;
+}): boolean {
+  return (
+    input.coordinatorPhase !== "committed" &&
+    (input.failureCode === WORKSPACE_FINALIZATION_FAILURE_CODE ||
+      input.decisionReasonCode === WORKSPACE_FINALIZATION_CLAIM_PRESERVED_REASON)
+  );
+}
+
+export function nativeWorkspaceFinalizationNotDeferredCondition() {
+  return or(
+    eq(nativeRunFinalizations.phase, "committed"),
+    and(
+      or(
+        isNull(nativeRunFinalizations.failureCode),
+        ne(nativeRunFinalizations.failureCode, WORKSPACE_FINALIZATION_FAILURE_CODE),
+      ),
+      or(
+        isNull(statusDecisions.reasonCode),
+        ne(statusDecisions.reasonCode, WORKSPACE_FINALIZATION_CLAIM_PRESERVED_REASON),
+      ),
+    ),
+  );
+}
+
+export async function hasActiveAcceptedNativeSuccessResult(
+  db: Db,
+  scope: { companyId: string; issueId: string; runId: string },
+): Promise<boolean> {
+  const [row] = await db
+    .select({ id: nativeRunResults.id })
+    .from(nativeRunFinalizations)
+    .innerJoin(
+      nativeRunResults,
+      and(
+        eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+        eq(nativeRunResults.companyId, nativeRunFinalizations.companyId),
+        eq(nativeRunResults.issueId, nativeRunFinalizations.issueId),
+        eq(nativeRunResults.runId, nativeRunFinalizations.runId),
+        eq(nativeRunResults.schemaStatus, "accepted"),
+      ),
+    )
+    .where(
+      and(
+        eq(nativeRunFinalizations.companyId, scope.companyId),
+        eq(nativeRunFinalizations.issueId, scope.issueId),
+        eq(nativeRunFinalizations.runId, scope.runId),
+        ne(nativeRunFinalizations.phase, "terminal_failure"),
+        isNotNull(nativeRunFinalizations.resultId),
+        eq(nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson), "succeeded"),
+      ),
+    )
+    .limit(1);
+  return Boolean(row);
 }

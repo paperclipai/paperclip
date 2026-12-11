@@ -15,6 +15,7 @@ import { gateDoneOnConfiguredReview, NATIVE_STATUS_ARBITER_POLICY_VERSION, super
 import { commitNativeStatusDecision, NativeStatusRaceError } from "./status-decision-committer.js";
 import { recordNativeWorkAssessment } from "./work-assessments.js";
 import { readPreservedNativeResultFinalization } from "./preserved-native-result-finalization.js";
+import { isNativeWorkspaceFinalizationDeferral } from "./native-workspace-finalization-state.js";
 
 // Later chat admissions and replies advance the shared issue's status/version.
 export function answeredConversationStatusCondition() {
@@ -135,8 +136,16 @@ export async function reassessNativeStatusFromSource(
     throw new Error("native_committed_decision_missing");
   }
   if (row.coordinatorPhase !== "committed") {
-    if (currentDecision?.reasonCode === "finalization_failed_claim_preserved") return { kind: "unchanged" };
-    const [coordinator] = await db.select({ failureCode: nativeRunFinalizations.failureCode })
+    if (isNativeWorkspaceFinalizationDeferral({
+      coordinatorPhase: row.coordinatorPhase,
+      decisionReasonCode: currentDecision?.reasonCode,
+    })) {
+      return { kind: "unchanged" };
+    }
+    const [coordinator] = await db.select({
+      phase: nativeRunFinalizations.phase,
+      failureCode: nativeRunFinalizations.failureCode,
+    })
       .from(nativeRunFinalizations)
       .where(and(
         eq(nativeRunFinalizations.runId, row.runId),
@@ -144,7 +153,13 @@ export async function reassessNativeStatusFromSource(
         eq(nativeRunFinalizations.issueId, row.issueId),
       ))
       .limit(1);
-    if (coordinator?.failureCode === "workspace_finalization_failed") return { kind: "unchanged" };
+    if (coordinator && isNativeWorkspaceFinalizationDeferral({
+      coordinatorPhase: coordinator.phase,
+      failureCode: coordinator.failureCode,
+      decisionReasonCode: currentDecision?.reasonCode,
+    })) {
+      return { kind: "unchanged" };
+    }
   }
   if (isSupersededSource(row, currentDecisionJson, assessment?.priorDecisionId)) return { kind: "superseded" };
   const persistedProjectedVersion = Number(currentDecisionJson.projectedStatusVersion);

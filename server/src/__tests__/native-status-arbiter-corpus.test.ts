@@ -3189,14 +3189,15 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
       expect(actions).toEqual([expect.objectContaining({ cause: "workspace_finalization_failed", status: "resolved", outcome: "restored" })]);
     });
 
-    it.each(["owned", "human-status-change", "dependency-blocked", "agent-reported-blocked"] as const)(
+    it.each(["owned", "owned-todo", "owned-in-review", "human-status-change", "dependency-blocked", "agent-reported-blocked"] as const)(
       "recovers pre-upgrade workspace_finalization_failed holds after committed reassessment (%s)",
       async (scenario) => {
+        const priorIssueStatus = scenario === "owned-todo" ? "todo" : scenario === "owned-in-review" ? "in_review" : "in_progress";
         const template = corpus.fixtures.find((candidate) => candidate.mode === "native")!;
         const seeded = await seedFixture({
           ...template,
           id: `pre-upgrade-workspace-finalize-${scenario}-${randomUUID()}`,
-          given: { ...template.given, priorIssueStatus: "in_progress" },
+          given: { ...template.given, priorIssueStatus },
         });
         const nextCheckAt = new Date(Date.now() + 180_000).toISOString();
         const disposition = scenario === "agent-reported-blocked" ? "blocked" : "yielded";
@@ -3342,9 +3343,11 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
         const [resolvedHold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id));
         expect(resolvedHold).toMatchObject({ status: "resolved", outcome: "restored" });
         const [afterIssue] = await db.select().from(issues).where(eq(issues.id, seeded.issueId));
-        if (scenario === "owned") {
-          expect(afterIssue.status).toBe("in_progress");
-          expect(scheduledIssueMonitorWait(afterIssue, agentId)).toBe(nextCheckAt);
+        if (scenario.startsWith("owned")) {
+          expect(afterIssue.status).toBe(priorIssueStatus);
+          if (priorIssueStatus === "in_progress") {
+            expect(scheduledIssueMonitorWait(afterIssue, agentId)).toBe(nextCheckAt);
+          }
         } else {
           expect(afterIssue.status).toBe("blocked");
         }
