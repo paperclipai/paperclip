@@ -220,6 +220,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   const { resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest } =
     await time("configuration_secrets", () => resolveExecutionRunAdapterConfig({
       managedAiCredentials: stripAiEnv,
+      useSshHostAuth,
       managedGitHubCredentials: !useHostGitHub,
       companyId: agent.companyId,
       agentId: agent.id,
