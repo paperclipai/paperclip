@@ -164,3 +164,4 @@ export type {
   SandboxCallbackBridgeWorkerHandle,
   StartedSandboxCallbackBridgeServer,
 } from "./sandbox-callback-bridge.js";
+export { abortReasonMessage } from "./acpx-engine/turn-sequence.js";

@@ -65,6 +65,21 @@ export interface TurnSteps<TTerminal> {
  * rejects. A failure before `turnStart` returns is a `prepare_turn` failure; a
  * failure after it is a `turn` failure. Only the reported phase differs.
  */
+export function abortReasonMessage(reason: unknown): string | null {
+  if (typeof reason === "string") {
+    const trimmed = reason.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (reason instanceof Error) {
+    if (reason.name === "AbortError" && reason.message === "This operation was aborted") {
+      return null;
+    }
+    const trimmed = reason.message.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  return null;
+}
+
 export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<TurnCompletion> {
   const controller = new AbortController();
   let timeout: ReturnType<typeof setTimeout> | null = null;
@@ -77,7 +92,7 @@ export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<T
   const cancel = () => {
     controller.abort(steps.signal?.reason);
     if (started && !cancellation) {
-      cancellation = started.cancel("Paperclip operator stop");
+      cancellation = started.cancel(abortReasonMessage(steps.signal?.reason) ?? "Paperclip operator stop");
       // The result is observed below; do not create an unhandled rejection
       // while the runtime drains its event stream.
       void cancellation.catch(() => {});
