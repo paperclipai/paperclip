@@ -434,6 +434,91 @@ function classifyHttpError(status: number): { code: string; family: AdapterExecu
   return { code: "hermes_gateway_protocol_error", family: null };
 }
 
+const CODEX_QUOTA_MESSAGE_RE =
+  /(?:codex\s+provider\s+)?quota\s+exhausted\s*\(?\s*429\s*\)?(?:[^0-9]*?retry\s*after\s+(\d+)\s*s)?/i;
+const HTTP_429_MESSAGE_RE = /\bhttp\s*429\b|\b429\s*:/i;
+const USAGE_LIMIT_MESSAGE_RE = /\busage[-_\s]?limit(?:\s+has\s+been)?\s+reached\b/i;
+const RETRY_AFTER_HINT_RE = /retry[-_\s]?after[:\s]+(\d+)\s*s?\b/i;
+
+const HERMES_GATEWAY_QUOTA_FALLBACK_SEC = 60;
+const MAX_TEXT_RETRY_AFTER_SEC = 45 * 24 * 60 * 60;
+
+const MAX_DATE_MS = 8_640_000_000_000_000;
+
+function toSafeIsoTimestamp(ms: number): string | null {
+  if (!Number.isFinite(ms) || Math.abs(ms) > MAX_DATE_MS) return null;
+  return new Date(ms).toISOString();
+}
+
+function parseHermesRetryAfterHeader(raw: string | null | undefined, now = Date.now()): string | null {
+  if (raw === null || raw === undefined) return null;
+  const value = String(raw).trim();
+  if (!value) return null;
+  if (/^\d+$/.test(value)) {
+    const seconds = Number.parseInt(value, 10);
+    if (!Number.isFinite(seconds) || seconds < 0) return null;
+    return toSafeIsoTimestamp(now + seconds * 1000);
+  }
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return null;
+  return toSafeIsoTimestamp(parsed);
+}
+
+function extractQuotaSignalFromBody(body: unknown): string | null {
+  if (typeof body === "string") return nonEmpty(body);
+  const record = asRecord(body);
+  if (!record) return null;
+  const nestedError = asRecord(record.error);
+  return (
+    nonEmpty(record.error) ??
+    nonEmpty(nestedError?.message) ??
+    nonEmpty(record.message) ??
+    nonEmpty(record.detail) ??
+    nonEmpty(record.text)
+  );
+}
+
+function hasProviderQuotaSignal(message: string | null | undefined): boolean {
+  if (!message) return false;
+  return CODEX_QUOTA_MESSAGE_RE.test(message) || USAGE_LIMIT_MESSAGE_RE.test(message);
+}
+
+function extractQuotaRetryHint(message: string | null | undefined, now = Date.now()): string | null {
+  if (!message) return null;
+  const explicit = CODEX_QUOTA_MESSAGE_RE.exec(message);
+  const hint = RETRY_AFTER_HINT_RE.exec(message);
+  const rawSeconds = (explicit && explicit[1]) ?? (hint && hint[1]) ?? null;
+  if (rawSeconds === null) return null;
+  const seconds = Number.parseInt(rawSeconds, 10);
+  if (!Number.isFinite(seconds) || seconds <= 0 || seconds > MAX_TEXT_RETRY_AFTER_SEC) return null;
+  return toSafeIsoTimestamp(now + seconds * 1000);
+}
+
+function detectProviderQuotaExhaustion(
+  message: string | null | undefined,
+  now = Date.now(),
+): { errorCode: string; errorFamily: AdapterExecutionResult["errorFamily"]; retryNotBefore: string | null } | null {
+  if (!message) return null;
+  const trimmed = String(message).trim();
+  if (!trimmed) return null;
+  const isQuotaExhausted =
+    CODEX_QUOTA_MESSAGE_RE.test(trimmed) ||
+    HTTP_429_MESSAGE_RE.test(trimmed) ||
+    USAGE_LIMIT_MESSAGE_RE.test(trimmed);
+  if (!isQuotaExhausted) return null;
+  const retryNotBefore =
+    extractQuotaRetryHint(trimmed, now) ??
+    toSafeIsoTimestamp(now + HERMES_GATEWAY_QUOTA_FALLBACK_SEC * 1000);
+  return { errorCode: "hermes_gateway_rate_limited", errorFamily: "provider_quota", retryNotBefore };
+}
+
+export const __providerQuotaInternals = {
+  parseHermesRetryAfterHeader,
+  detectProviderQuotaExhaustion,
+  extractQuotaRetryHint,
+  extractQuotaSignalFromBody,
+};
+
 function fetchFailureMessage(err: unknown): string {
   const message = err instanceof Error ? err.message : String(err);
   const cause = err instanceof Error ? (err as { cause?: unknown }).cause : null;
@@ -469,7 +554,7 @@ async function fetchJson(input: RequestInfo | URL, init: RequestInit): Promise<u
     const err = new Error(`Hermes gateway HTTP ${response.status}`) as HermesHttpError;
     err.status = response.status;
     err.code = classified.code;
-    err.retryNotBefore = response.headers.get("retry-after");
+    err.retryNotBefore = parseHermesRetryAfterHeader(response.headers.get("retry-after"));
     err.body = body;
     const reason = httpFailureReason(response.status);
     if (reason) requestConnectionFailures.set(err, {
@@ -781,8 +866,23 @@ export function mapFinalResultForTest(input: {
   const terminalClassification = mapped.errorCode
     ? classifyTerminalFailure(input.terminal.status, payload, rawErrorMessage)
     : { errorFamily: null, retryNotBefore: null, gatewayShutdown: false };
+  const quotaOverride =
+    mapped.errorCode && FAILURE_STATUSES.has(input.terminal.status) && (!terminalClassification.errorFamily
+      || (terminalClassification.errorFamily === "transient_upstream" && hasProviderQuotaSignal(rawErrorMessage)))
+      ? detectProviderQuotaExhaustion(rawErrorMessage)
+      : null;
   const effectiveSignal = terminalClassification.gatewayShutdown ? null : mapped.signal;
-  const effectiveErrorCode = terminalClassification.gatewayShutdown ? "hermes_gateway_run_failed" : mapped.errorCode;
+  const effectiveErrorCode = quotaOverride?.errorCode
+    ?? (terminalClassification.gatewayShutdown ? "hermes_gateway_run_failed" : mapped.errorCode);
+  const effectiveErrorFamily = quotaOverride?.errorFamily ?? terminalClassification.errorFamily;
+  const classifiedQuotaRetryNotBefore =
+    !quotaOverride && terminalClassification.errorFamily === "provider_quota" && !terminalClassification.retryNotBefore
+      ? extractQuotaRetryHint(rawErrorMessage)
+      : null;
+  const effectiveRetryNotBefore = terminalClassification.retryNotBefore
+    ?? quotaOverride?.retryNotBefore
+    ?? classifiedQuotaRetryNotBefore
+    ?? null;
   const resultStatus = terminalClassification.gatewayShutdown ? "interrupted" : input.terminal.status;
   return {
     exitCode: mapped.exitCode,
@@ -791,8 +891,8 @@ export function mapFinalResultForTest(input: {
     provider: "hermes_gateway",
     model: extractModel(payload),
     ...(effectiveErrorCode ? { errorCode: effectiveErrorCode } : {}),
-    ...(terminalClassification.errorFamily ? { errorFamily: terminalClassification.errorFamily } : {}),
-    ...(terminalClassification.retryNotBefore ? { retryNotBefore: terminalClassification.retryNotBefore } : {}),
+    ...(effectiveErrorFamily ? { errorFamily: effectiveErrorFamily } : {}),
+    ...(effectiveRetryNotBefore ? { retryNotBefore: effectiveRetryNotBefore } : {}),
     ...(errorMessage ? { errorMessage } : {}),
     ...(usage ? { usage } : {}),
     ...(costUsd !== null ? { costUsd } : {}),
@@ -894,13 +994,20 @@ function errorResult(err: unknown, baseUrl: URL, redactText: TextRedactor = sani
     : loopbackRefused
       ? `${redactErrorMessage(err, redactText)}. The configured loopback gateway refers to the Paperclip server, not an agent sandbox or your browser's machine. Check that the Hermes API server is running there, or set adapterConfig.apiBaseUrl to its address reachable from the Paperclip server. Hermes Gateway connects to an already-running gateway; use hermes_local if Paperclip should launch the local Hermes CLI.`
       : redactErrorMessage(err, redactText);
+  const quotaOverride =
+    hermesError.status === 429 && !hermesError.retryNotBefore
+      ? detectProviderQuotaExhaustion(extractQuotaSignalFromBody(hermesError.body))
+      : null;
   return {
     exitCode: 1,
     signal: null,
     timedOut: false,
     errorCode: code,
-    errorFamily: classified?.family ?? (code === "hermes_gateway_connect_failed" ? "transient_upstream" : null),
-    retryNotBefore: hermesError.retryNotBefore ?? null,
+    errorFamily:
+      quotaOverride?.errorFamily ??
+      classified?.family ??
+      (code === "hermes_gateway_connect_failed" ? "transient_upstream" : null),
+    retryNotBefore: hermesError.retryNotBefore ?? quotaOverride?.retryNotBefore ?? null,
     errorMessage,
     ...(err instanceof Error && drainingAdmissionRefusals.has(err)
       ? { executionRecovery: { kind: "bootstrap" as const, providerWorkStarted: false as const } }
