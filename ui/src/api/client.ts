@@ -152,10 +152,52 @@ export async function requestResponse(path: string, init?: RequestInit): Promise
   return res;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await requestResponse(path, init);
-  if (res.status === 204) return undefined as T;
-  return readApiJson<T>(res);
+async function request<T>(path: string, init?: RequestInit, timeoutMs?: number): Promise<T> {
+  const send = async (signal?: AbortSignal | null): Promise<T> => {
+    const res = await requestResponse(path, signal === undefined ? init : { ...init, signal });
+    if (res.status === 204) return undefined as T;
+    return readApiJson<T>(res);
+  };
+  if (timeoutMs === undefined) return send();
+  const callerSignal = init?.signal ?? undefined;
+  if (callerSignal?.aborted) throw abortError();
+  const controller = new AbortController();
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      callerSignal?.removeEventListener("abort", onAbort);
+      clearTimeout(timer);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      controller.abort(callerSignal?.reason);
+      reject(abortError());
+    };
+    callerSignal?.addEventListener("abort", onAbort);
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      controller.abort(intentionalAbortReason());
+      reject(new ApiError(errorCopy("TIMEOUT").body, 408, { error: "TIMEOUT" }));
+    }, timeoutMs);
+    send(controller.signal).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
 }
 
 // --- In-tab request coalescing for identical safe GETs -----------------------
@@ -268,45 +310,61 @@ export function detachInflightGets(): void {
   inflightGets.clear();
 }
 
+const REQUEST_OPTION_KEYS = new Set(["fresh", "timeoutMs", "signal", "headers", "cache"]);
+
 function isRequestOptions(value: unknown): value is RequestOptions {
-  return typeof value === "object" && value !== null && "signal" in value;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  return ("signal" in value || "timeoutMs" in value) && Object.keys(value).every((key) => REQUEST_OPTION_KEYS.has(key));
 }
 
 export const api = {
   get: <T>(path: string, options?: RequestOptions) => coalescedGet<T>(path, options),
   post: <T>(path: string, body: unknown, options?: RequestOptions) =>
-    request<T>(path, {
-      method: "POST",
-      body: JSON.stringify(body),
-      signal: options?.signal,
-      ...(options?.headers ? { headers: options.headers } : {}),
-    }),
+    request<T>(
+      path,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+        signal: options?.signal,
+        ...(options?.headers ? { headers: options.headers } : {}),
+      },
+      options?.timeoutMs,
+    ),
   postForm: <T>(path: string, body: FormData, options?: RequestOptions) =>
-    request<T>(path, {
-      method: "POST",
-      body,
-      signal: options?.signal,
-      // Never set Content-Type here — the browser sets multipart/form-data with
-      // the boundary. Extra headers (e.g. an async opt-in) may still ride along.
-      ...(options?.headers ? { headers: options.headers } : {}),
-    }),
+    request<T>(
+      path,
+      {
+        method: "POST",
+        body,
+        signal: options?.signal,
+        ...(options?.headers ? { headers: options.headers } : {}),
+      },
+      options?.timeoutMs,
+    ),
   put: <T>(path: string, body: unknown, options?: RequestOptions) =>
-    request<T>(path, { method: "PUT", body: JSON.stringify(body), signal: options?.signal }),
-  /** Raw binary upload (e.g. one chunked import-transfer part); the body travels as-is. */
+    request<T>(path, { method: "PUT", body: JSON.stringify(body), signal: options?.signal }, options?.timeoutMs),
   putRaw: <T>(path: string, body: Blob, options?: RequestOptions) =>
-    request<T>(path, {
-      method: "PUT",
-      body,
-      signal: options?.signal,
-      headers: { "Content-Type": "application/octet-stream", ...(options?.headers ?? {}) },
-    }),
+    request<T>(
+      path,
+      {
+        method: "PUT",
+        body,
+        signal: options?.signal,
+        headers: { "Content-Type": "application/octet-stream", ...(options?.headers ?? {}) },
+      },
+      options?.timeoutMs,
+    ),
   patch: <T>(path: string, body: unknown, options?: RequestOptions) =>
-    request<T>(path, { method: "PATCH", body: JSON.stringify(body), signal: options?.signal }),
+    request<T>(path, { method: "PATCH", body: JSON.stringify(body), signal: options?.signal }, options?.timeoutMs),
   delete: <T>(path: string, bodyOrOptions?: unknown, options?: RequestOptions) => {
     const requestOptions = isRequestOptions(bodyOrOptions) ? bodyOrOptions : options;
     const body = bodyOrOptions === undefined || isRequestOptions(bodyOrOptions) ? undefined : JSON.stringify(bodyOrOptions);
-    return request<T>(path, { method: "DELETE", ...(body === undefined ? {} : { body }), signal: requestOptions?.signal });
+    return request<T>(
+      path,
+      { method: "DELETE", ...(body === undefined ? {} : { body }), signal: requestOptions?.signal },
+      requestOptions?.timeoutMs,
+    );
   },
   deleteWithBody: <T>(path: string, body: unknown, options?: RequestOptions) =>
-    request<T>(path, { method: "DELETE", body: JSON.stringify(body), signal: options?.signal }),
+    request<T>(path, { method: "DELETE", body: JSON.stringify(body), signal: options?.signal }, options?.timeoutMs),
 };
