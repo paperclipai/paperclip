@@ -590,7 +590,9 @@ export const SESSION_KEY_MAX_ENCODED_LENGTH = SESSION_FILE_NAME_MAX_BYTES - LONG
  * form is `paperclip:companyId:agentId:taskKey:fingerprint`.
  */
 export function buildSessionKey(identity: SessionKeyIdentity, fingerprint: string): string {
-  const key = `paperclip:${identity.companyId}:${identity.agentId}:${identity.taskKey}:${fingerprint}`;
+  const base = `paperclip:${identity.companyId}:${identity.agentId}:${identity.taskKey}`;
+  const generation = identity.conversationGeneration ?? 0;
+  const key = generation > 0 ? `${base}:g${generation}:${fingerprint}` : `${base}:${fingerprint}`;
   if (encodeURIComponent(key).length <= SESSION_KEY_MAX_ENCODED_LENGTH) return key;
   return `paperclip:sha256:${createHash("sha256").update(key).digest("hex").slice(0, 32)}`;
 }
@@ -2387,6 +2389,7 @@ async function buildRuntime(input: {
     companyId: agent.companyId,
     agentId: agent.id,
     taskKey,
+    conversationGeneration: asNumber(input.ctx.context.conversationSessionGeneration, 0),
   };
   const sessionKey = buildSessionKey(keyIdentity, fingerprint);
 
