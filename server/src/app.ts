@@ -1052,6 +1052,12 @@ export async function createApp(
   const toolGateway = createToolGatewayService(db, {
     budgetHooks: { cancelWorkForScope: heartbeatService(db, { pluginWorkerManager: workerManager }).cancelBudgetScopeWork },
     onToolActionSettled: (id) => toolActionDeliveries.deliver(id),
+    // Suppress synthetic recovery of the superseded review. The normal Stop
+    // lifecycle still releases and reconsiders saved inputs.
+    stopSupersededGitHubReviewRun: (runId) => heartbeatService(db, { pluginWorkerManager: workerManager }).cancelRun(
+      runId, "A replacement GitHub review is queued for the current head",
+      { errorCode: "github_review_superseded", expectedStatus: "running", suppressImmediateRecovery: true },
+    ),
     pluginToolDispatcher: toolDispatcher,
     deploymentMode: opts.deploymentMode,
     deploymentExposure: opts.deploymentExposure,
