@@ -316,9 +316,6 @@ function isTrackedLocalChildProcessAdapter(adapterType: string) {
   return SESSIONED_LOCAL_ADAPTERS.has(adapterType);
 }
 
-// Freshly-started local runs can briefly lack persisted PID metadata — the
-// spawn path writes processPid after the row flips to running. Give such runs
-// a grace window before the orphan reaper may treat them as dead.
 const LOCAL_CHILD_METADATA_GRACE_MS = 20 * 60 * 1000;
 
 // A positive liveness check means some process currently owns the PID.
@@ -2796,20 +2793,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         isTrackedLocalChildProcessAdapter(adapterType);
       const tracksLegacyLocalChild =
         run.runtimeMode !== "native" && currentAdapterTracksLocalChild;
-      // A local run with no persisted PID yet may simply not have written its
-      // process metadata — give it the grace window before reaping. This only
-      // holds while the owning controller is not proven gone: a dead controller
-      // cannot still be mid-spawn, so its run is a genuine orphan and settles at
-      // once through the lease prover above, never waiting out this window.
-      if (tracksLegacyLocalChild && !run.processPid && !legacyControllerGone) {
-        const startedRef = run.startedAt ? new Date(run.startedAt).getTime() : 0;
-        const updatedRef = run.updatedAt ? new Date(run.updatedAt).getTime() : 0;
-        const refTime = Math.max(startedRef, updatedRef, 0);
-        if (refTime > 0 && now.getTime() - refTime < metadataGraceMs) {
-          scope.onDeferredDeadline?.(refTime + metadataGraceMs);
-          continue;
-        }
-      }
+      const awaitsChildMetadata = tracksLegacyLocalChild && !run.processPid && !run.processGroupId;
       // Native runner processes also persist child metadata, but they must not
       // inherit legacy retry or termination authority. Use their PID/group only
       // for a read-only liveness check so a lost in-memory handle cannot cause
@@ -2827,10 +2811,13 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       const legacyProcessProof = !nativeRun && (checksPersistedChildLiveness || run.processPid != null || run.processGroupId != null)
         ? await proveRunProcessGone(run, "legacy_run_process") : null;
       // Apply staleness threshold to avoid false positives
-      if (staleThresholdMs > 0 && !priorBootSetupExpired && !legacyControllerGone && legacyProcessProof?.verdict !== "gone") {
-        const refTime = run.updatedAt ? new Date(run.updatedAt).getTime() : 0;
-        if (now.getTime() - refTime < staleThresholdMs) {
-          scope.onDeferredDeadline?.(refTime + staleThresholdMs);
+      const ageGuardMs = awaitsChildMetadata ? Math.max(staleThresholdMs, metadataGraceMs) : staleThresholdMs;
+      if (ageGuardMs > 0 && !priorBootSetupExpired && !legacyControllerGone && legacyProcessProof?.verdict !== "gone") {
+        const updatedRef = run.updatedAt ? new Date(run.updatedAt).getTime() : 0;
+        const startedRef = awaitsChildMetadata && run.startedAt ? new Date(run.startedAt).getTime() : 0;
+        const refTime = Math.max(updatedRef, startedRef);
+        if (now.getTime() - refTime < ageGuardMs) {
+          scope.onDeferredDeadline?.(refTime + ageGuardMs);
           continue;
         }
       }
