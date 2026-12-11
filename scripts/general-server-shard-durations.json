@@ -209,6 +209,7 @@
     "server/src/__tests__/chat-channels/telegram-first-seen-controls.integration.test.ts": 27400,
     "server/src/__tests__/chat-channels/telegram-ingress-and-callbacks.integration.test.ts": 10615,
     "server/src/__tests__/chat-channels/telegram-media-and-recovery.integration.test.ts": 9966,
+    "server/src/__tests__/chat-channels/telegram-parity-and-questions.integration.test.ts": 45000,
     "server/src/__tests__/chat-completion-proof.test.ts": 3148,
     "server/src/__tests__/chat-execution-defaults.test.ts": 6586,
     "server/src/__tests__/chat-failed-run-retry-boundary.test.ts": 9094,
