@@ -111,7 +111,9 @@ export async function verifyQueueMasterAnchor({
   maxCommits = 25,
 }) {
   const anchor = await resolveVerifiedQueueBase({ baseSha, headSha, headRef, api, maxCommits });
-  assert.equal(fullCi, "true", "Merge-group runs require full_ci=true scope");
+  if (fullCi !== undefined) {
+    assert.equal(fullCi, "true", "Merge-group runs require full_ci=true scope");
+  }
   const trimmedPlan = typeof rawPlan === "string" ? rawPlan.trim() : "";
   if (!trimmedPlan) {
     return { ...anchor, mode: "full" };

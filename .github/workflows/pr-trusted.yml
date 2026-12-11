@@ -238,7 +238,6 @@ jobs:
         if: github.event_name == 'merge_group'
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          FULL_CI: ${{ needs.gate.outputs.full_ci }}
           CI_PLAN: ${{ needs.gate.outputs.plan }}
         run: |
           # Execute only protected master admission scripts so a queued candidate
@@ -999,6 +998,7 @@ jobs:
           assert.equal(results.gate.result, 'success', 'CI routing must succeed');
           assert.equal(results.policy.result, 'success', 'Policy must succeed');
           assert.ok(['true', 'false'].includes(process.env.FULL_CI), 'Valid scope required');
+          if (process.env.GITHUB_EVENT_NAME === 'merge_group') assert.equal(process.env.FULL_CI, 'true', 'Merge-group runs require full_ci=true scope');
           const plan = process.env.CI_PLAN ? JSON.parse(process.env.CI_PLAN) : null;
           if (plan) assert.equal(plan.version, 1, 'Supported task plan required');
           if (plan?.testSelection) assert.equal(results.test_selection.result, 'success', 'Published selection must succeed');
@@ -2030,6 +2030,7 @@ jobs:
           assert.equal(results.gate.result, 'success', 'CI routing must succeed');
           assert.equal(results.policy.result, 'success', 'Policy must succeed');
           assert.ok(['true', 'false'].includes(process.env.FULL_CI), 'Valid scope required');
+          if (process.env.GITHUB_EVENT_NAME === 'merge_group') assert.equal(process.env.FULL_CI, 'true', 'Merge-group runs require full_ci=true scope');
           const plan = process.env.CI_PLAN ? JSON.parse(process.env.CI_PLAN) : null;
           if (plan) assert.equal(plan.version, 1, 'Supported task plan required');
           for (const job of ["e2e_shards"]) {
