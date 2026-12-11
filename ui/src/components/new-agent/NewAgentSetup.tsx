@@ -2,13 +2,14 @@ import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, antigravityModelGroup } fr
 import { PAPERCLIP_RUNNER_ACPX_PROFILES, PAPERCLIP_RUNNER_DEFAULT_MODELS } from "@paperclipai/adapter-utils";
 import { ExternalAgentInviteDialog } from "./ExternalAgentInviteDialog";
 import { useConnectionModels } from "../ai-connections/useConnectionModels";
+import { resolveCodexPlanType as resolveCodexPlanTypeForBinding, useCodexPlanType } from "../ai-connections/useCodexPlanType";
 import { AgentCharacter } from "../AgentCharacter";
 import { useAgentAppearanceDraft } from "../../hooks/useAgentAppearanceDraft";
 import { AiConnectionField, aiProviderForAdapter } from "../ai-connections/AiConnectionField";
 import type { AiConnectionBinding } from "@paperclipai/shared";
 import type { AgentRunner, AgentRunnerChoice } from "@paperclipai/shared";
 import { SelectPopover } from "../ui/select";
-import { DEFAULT_CODEX_LOCAL_MODEL } from "@paperclipai/adapter-codex-local";
+import { DEFAULT_CODEX_LOCAL_MODEL, resolveCodexLocalDefaultModelForPlan } from "@paperclipai/adapter-codex-local";
 import {
   SETUP_CREDENTIAL_KEYS,
   SETUP_LOGIN_HINTS,
@@ -199,6 +200,7 @@ function Setup({
   const [choosingAdapter, setChoosingAdapter] = useState(false);
   const aiBinding = runtimeAiBinding ?? connection?.aiConnection;
   const connectionModels = useConnectionModels(companyId, aiBinding, brandType);
+  const codexPlanType = useCodexPlanType(companyId, aiBinding, brandType === "codex_local");
   const [repository, setRepository] = useState("");
   const [branch, setBranch] = useState("");
   const [createdInSession, setCreated] = useState<Agent | null>(null);
@@ -366,8 +368,13 @@ function Setup({
   const pendingAntigravity = unreleasedAntigravity && !antigravityCandidate;
   useEffect(() => { if (antigravityCandidate) setModel(current => current || antigravityCandidate.model); }, [antigravityCandidate?.model]);
   const defaultRunner = adapters.data?.find(adapter => adapter.type === adapterType)?.defaultRunner;
+  const defaultCodexModel = brandType === "codex_local" ? resolveCodexLocalDefaultModelForPlan(codexPlanType) : "";
+  const effortModel = model || defaultCodexModel;
   const efforts = brandType === "pi_local" && (runner === "paperclip" || (runner === "auto" && defaultRunner === "paperclip"))
-    ? ["off", "low", "high", "max"] : isRunner ? [] : setupEfforts(adapterType, model);
+    ? ["off", "low", "high", "max"] : isRunner ? [] : setupEfforts(adapterType, effortModel);
+  useEffect(() => {
+    if (effort && efforts.length > 0 && !efforts.includes(effort)) setEffort("");
+  }, [effort, efforts.join(",")]);
   useEffect(() => {
     const transition = qualificationTransition.current;
     if (transition?.run === generation.current && transition.companyId === companyId
@@ -486,17 +493,26 @@ function Setup({
     nextConnection = connection,
     binding = selectedBinding,
     setupRunner?: AgentRunner,
-    options?: { allowIncompleteModel?: boolean },
+    options?: { allowIncompleteModel?: boolean; planType?: string | null },
   ): Record<string, unknown> {
     const effectiveModel = resolveSetupModel(model, (runtimeAiBinding ?? nextConnection?.aiConnection)?.method);
+    const resolvedModel =
+      effectiveModel
+      || (brandType === "codex_local"
+        ? resolveCodexLocalDefaultModelForPlan(options?.planType ?? codexPlanType)
+        : "");
+    const allowedEfforts = brandType === "codex_local" ? setupEfforts(adapterType, resolvedModel) : [];
+    const resolvedEffort =
+      effort && allowedEfforts.length > 0 && !allowedEfforts.includes(effort)
+        ? ""
+        : effort;
     const values = {
       ...defaultCreateValues,
       adapterType,
       runner,
       resolvedRunner: runner === "auto" ? setupRunner ?? defaultRunner : runner,
-      model:
-        effectiveModel || (brandType === "codex_local" ? DEFAULT_CODEX_LOCAL_MODEL : ""),
-      thinkingEffort: effort,
+      model: resolvedModel,
+      thinkingEffort: resolvedEffort,
       dangerouslyBypassSandbox: adapterType === "codex_local" && runner === "legacy",
       envBindings: nextConnection?.env ?? {},
       ...(isRunner
@@ -586,7 +602,7 @@ function Setup({
     }
     return config;
   }
-  function preparedConfig(nextConnection = connection, setupRunner?: AgentRunner) {
+  function preparedConfig(nextConnection = connection, setupRunner?: AgentRunner, planType?: string | null) {
     if (nativeCursorCloud && !model.trim()) throw new Error("Enter the exact Cursor Cloud model ID.");
     if (isKimi && !model.trim()) throw new Error("Enter the exact Kimi model ID.");
     if (isKimi && !apiKey.trim() && !selectedBinding) throw new Error("Enter KIMI_API_KEY or select an organization secret.");
@@ -622,7 +638,7 @@ function Setup({
     }
     if (usingKimiApi && !kimiModel.trim())
       throw new Error("Enter the Kimi API model name.");
-    return buildConfig(nextConnection, selectedBinding, setupRunner);
+    return buildConfig(nextConnection, selectedBinding, setupRunner, { planType: planType ?? codexPlanType });
   }
   function pendingCredentials(nextConnection = connection) {
     if (aiBinding || nextConnection?.aiConnection) return {};
@@ -693,13 +709,27 @@ function Setup({
     setScreen(binding || !connectionAdapter ? "runtime" : "connect");
   }, [savedAgent.data, companyId, connectionAdapter, brandType]);
 
+  async function resolveCodexPlanType(
+    nextConnection = connection,
+  ): Promise<string | null | undefined> {
+    if (!companyId || brandType !== "codex_local" || model) return undefined;
+    return resolveCodexPlanTypeForBinding(
+      cache,
+      companyId,
+      runtimeAiBinding ?? nextConnection?.aiConnection,
+      codexPlanType,
+    );
+  }
+
   async function saveDraft(nextConnection = connection, exit = false, testedConfig?: Record<string, unknown>, selectedEnvironment = environmentOverride) {
     if (pendingAntigravity) return;
     if (!created || completed) return;
     const binding = runtimeAiBinding ?? nextConnection?.aiConnection;
     const { aiConnection: _previousBinding, ...runtimeConfig } = created.runtimeConfig;
+    const resolvedCodexPlanType = testedConfig ? undefined : await resolveCodexPlanType(nextConnection);
     const config = testedConfig ?? buildConfig(nextConnection, selectedBinding, undefined, {
       allowIncompleteModel: true,
+      planType: resolvedCodexPlanType,
     });
     const staged: Array<{ remove: () => Promise<unknown> }> = [];
     let submitted = false;
@@ -781,7 +811,9 @@ function Setup({
         qualificationTransition.current = { run, companyId, environmentId, runner: qualified.runner };
         cache.setQueryData(queryKeys.adapters.availability(companyId, environmentId), qualified.adapters);
       }
-      const config = preparedConfig(nextConnection, qualified?.runner);
+      const codexPlanType = await resolveCodexPlanType(nextConnection);
+      if (run !== generation.current || setupEnvironmentRef.current !== setupEnvironment) return null;
+      const config = preparedConfig(nextConnection, qualified?.runner, codexPlanType);
       // A saved setup draft would otherwise supply its old managed binding to
       // the probe when this request intentionally uses harness authentication.
       if (created?.runtimeConfig.aiConnection && !runtimeAiBinding && !nextConnection?.aiConnection) {
@@ -1272,7 +1304,7 @@ function Setup({
                                   setModel(connectionModels?.resolveModel(value) ?? value);
                                   if (
                                     effort &&
-                                    !setupEfforts(adapterType, value).includes(
+                                    !setupEfforts(adapterType, value || defaultCodexModel).includes(
                                       effort,
                                     )
                                   )
