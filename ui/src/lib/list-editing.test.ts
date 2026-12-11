@@ -23,7 +23,7 @@ import {
   type LexicalEditor,
   type LexicalNode,
 } from "lexical";
-import { registerRichText } from "@lexical/rich-text";
+import { QuoteNode, registerRichText } from "@lexical/rich-text";
 import {
   isSelectionInsideList,
   registerListEditingCommands,
@@ -52,11 +52,13 @@ const lexicalMarkdown = (await import(/* @vite-ignore */ resolveMdxEsm("@lexical
   ORDERED_LIST: unknown;
   UNORDERED_LIST: unknown;
   CHECK_LIST: unknown;
+  QUOTE: unknown;
   registerMarkdownShortcuts: (editor: LexicalEditor, transformers: unknown[]) => () => void;
 };
 
 type SerializedNode =
   | { type: "paragraph"; text: string }
+  | { type: "quote"; text: string }
   | { type: "list"; listType: string; items: SerializedListItem[] };
 
 type SerializedListItem =
@@ -94,6 +96,9 @@ function serializeTree(editor: LexicalEditor): SerializedNode[] {
         if ($isParagraphNode(child)) {
           return { type: "paragraph", text: child.getTextContent() };
         }
+        if ($isElementNode(child) && child.getType() === "quote") {
+          return { type: "quote", text: child.getTextContent() };
+        }
         if ($isElementNode(child) && child.getType() === "list") {
           return serializeList(child);
         }
@@ -107,7 +112,7 @@ function createRichListEditor(initialSubmitKey: ComposerSubmitKey = "enter") {
   let submitKey: ComposerSubmitKey = initialSubmitKey;
   const editor = createEditor({
     namespace: "list-editing-test",
-    nodes: [lexicalList.ListNode, lexicalList.ListItemNode],
+    nodes: [QuoteNode, lexicalList.ListNode, lexicalList.ListItemNode],
     onError(error: Error) {
       throw error;
     },
@@ -121,6 +126,7 @@ function createRichListEditor(initialSubmitKey: ComposerSubmitKey = "enter") {
       lexicalMarkdown.ORDERED_LIST,
       lexicalMarkdown.UNORDERED_LIST,
       lexicalMarkdown.CHECK_LIST,
+      lexicalMarkdown.QUOTE,
     ]),
     registerListEditingCommands(editor, { getSubmitKey: () => submitKey }),
   ];
@@ -825,6 +831,48 @@ describe("isSelectionInsideList", () => {
     } finally {
       window.getSelection()?.removeAllRanges();
       container.remove();
+    }
+  });
+
+  it("exits a blockquote on a second Shift+Enter in mod-enter mode and unwraps empty quotes on Shift+Enter in enter mode", () => {
+    const modHarness = createRichListEditor("mod-enter");
+    try {
+      modHarness.editor.update(() => {
+        $getRoot().selectEnd();
+      }, { discrete: true });
+      modHarness.typeText("> quoted line");
+
+      modHarness.pressShiftEnter();
+      expect(serializeTree(modHarness.editor)).toEqual([
+        { type: "quote", text: "quoted line\n" },
+      ]);
+
+      modHarness.pressShiftEnter();
+      modHarness.typeText("after quote");
+
+      expect(serializeTree(modHarness.editor)).toEqual([
+        { type: "quote", text: "quoted line" },
+        { type: "paragraph", text: "after quote" },
+      ]);
+    } finally {
+      modHarness.cleanup();
+    }
+
+    const enterHarness = createRichListEditor("enter");
+    try {
+      enterHarness.editor.update(() => {
+        $getRoot().selectEnd();
+      }, { discrete: true });
+      enterHarness.typeText("> ");
+
+      enterHarness.pressShiftEnter();
+      enterHarness.typeText("plain text");
+
+      expect(serializeTree(enterHarness.editor)).toEqual([
+        { type: "paragraph", text: "plain text" },
+      ]);
+    } finally {
+      enterHarness.cleanup();
     }
   });
 });
