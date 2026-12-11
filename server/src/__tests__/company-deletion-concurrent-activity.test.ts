@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { activityLog, agents, companies, createDb, heartbeatRuns, type Db } from "@paperclipai/db";
+import { activityLog, agents, companies, createDb, goals, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -37,7 +37,7 @@ if (!embeddedPostgresSupport.supported) {
 type Seeded = { companyId: string; agentId: string; runId: string };
 type LateEntry = { agentId?: string; runId?: string };
 
-describeEmbeddedPostgres("company deletion with a concurrent activity writer", () => {
+describeEmbeddedPostgres("company deletion against a real database", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
@@ -50,6 +50,9 @@ describeEmbeddedPostgres("company deletion with a concurrent activity writer", (
     hook.duringDelete = null;
     await db.delete(activityLog);
     await db.delete(heartbeatRuns);
+    await db.delete(issues);
+    await db.delete(projects);
+    await db.delete(goals);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -135,5 +138,32 @@ describeEmbeddedPostgres("company deletion with a concurrent activity writer", (
 
     expect(await deleteWhileWriterHoldsEntry(seeded, entry)).toMatchObject({ id: seeded.companyId });
     await expectGone(seeded);
+  });
+
+  async function seedGoalLinkedCompany(name: string) {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name, issuePrefix: `G${companyId.replaceAll("-", "").slice(0, 8)}` });
+    const [agent] = await db.insert(agents).values({ companyId, name: "Lead", status: "terminated", lifecycleState: "terminated" }).returning();
+    const [parentGoal] = await db.insert(goals).values({ companyId, title: "Grow", level: "company", ownerAgentId: agent!.id }).returning();
+    const [goal] = await db.insert(goals).values({ companyId, title: "Ship", parentId: parentGoal!.id, ownerAgentId: agent!.id }).returning();
+    const [project] = await db.insert(projects).values({ companyId, name: "Launch", goalId: goal!.id }).returning();
+    await db.insert(issues).values({ companyId, title: "First task", projectId: project!.id, goalId: goal!.id });
+    return { companyId, goalIds: [parentGoal!.id, goal!.id], projectId: project!.id };
+  }
+
+  it("deletes a company whose project points at one of its goals", async () => {
+    const seeded = await seedGoalLinkedCompany("Deleted");
+    const kept = await seedGoalLinkedCompany("Kept");
+
+    expect(await deleteCompany(db, seeded.companyId)).toMatchObject({ id: seeded.companyId });
+
+    expect(await db.select().from(companies).where(eq(companies.id, seeded.companyId))).toEqual([]);
+    expect(await db.select().from(projects).where(eq(projects.companyId, seeded.companyId))).toEqual([]);
+    expect(await db.select().from(goals).where(eq(goals.companyId, seeded.companyId))).toEqual([]);
+    expect(await db.select().from(issues).where(eq(issues.companyId, seeded.companyId))).toEqual([]);
+    // Another company's goal-linked project is not touched.
+    expect(await db.select({ goalId: projects.goalId }).from(projects).where(eq(projects.id, kept.projectId)))
+      .toEqual([{ goalId: kept.goalIds[1] }]);
+    expect(await db.select().from(goals).where(eq(goals.companyId, kept.companyId))).toHaveLength(2);
   });
 });
