@@ -1,12 +1,6 @@
-// Trace attributes for HTTP spans carry the request URL. Query strings and
-// fragments can hold one-time codes, state values and other credentials, so
-// the exporter only ever sees the origin and path.
+import { stripSecretBearingUrlParts } from "./credential-names.js";
 
-import { stripSecretBearingUrlParts } from "./middleware/redact-sensitive.js";
-
-/** Attributes that hold a full URL or an origin-form target. */
 const URL_ATTRIBUTE_KEYS = ["http.url", "http.target", "url.full", "url.original", "url.path"] as const;
-/** Attributes that hold only the query string. */
 const QUERY_ATTRIBUTE_KEYS = ["url.query"] as const;
 
 export function scrubSpanUrlAttributes(
@@ -36,11 +30,6 @@ interface SpanExporterLike<S extends ExportableSpan> {
   forceFlush?(): Promise<void>;
 }
 
-/**
- * Wrap a span exporter so every exported span has URL attributes reduced to
- * origin and path. Spans are passed through as views that override only
- * `attributes`; the original span objects are not changed.
- */
 export function withUrlScrubbingExporter<S extends ExportableSpan, E extends SpanExporterLike<S>>(exporter: E): E {
   return new Proxy(exporter, {
     get(target, property, receiver) {

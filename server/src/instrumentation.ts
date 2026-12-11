@@ -500,8 +500,6 @@ async function bootstrapOtel(endpoint: string): Promise<void> {
     // eslint-disable-next-line no-console
     console.log(`[paperclip] OpenTelemetry service.version=${serviceVersion}`);
 
-    // Request URLs on HTTP spans can carry one-time codes and state values in
-    // the query string. Export only origin and path.
     const exporter = withUrlScrubbingExporter((protocol === "grpc"
       ? new OTLPTraceExporter({ url: endpoint })
       : new OTLPTraceExporter()) as Parameters<typeof withUrlScrubbingExporter>[0]) as never;

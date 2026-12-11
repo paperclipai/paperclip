@@ -1,3 +1,5 @@
+import { isCredentialNamedKey } from "../credential-names.js";
+
 export const HTTP_LOG_REDACT_PATHS = [
   "req.headers.authorization",
   'req.headers["x-paperclip-source-run-token"]',
@@ -21,7 +23,6 @@ export const HTTP_LOG_REDACT_PATHS = [
   // Runtime GitHub capabilities authorize credential acquisition for a live run.
   'req.headers["x-paperclip-github-capability"]',
   'req.headers["x-paperclip-runner-scope-token"]',
-  // Agent tool-gateway sessions and headless queue claims are bearer tokens.
   'req.headers["x-paperclip-tool-gateway-token"]',
   'req.headers["x-paperclip-claim-token"]',
   // Telegram's optional webhook verification header is a reusable bearer
@@ -43,17 +44,10 @@ export const HTTP_LOG_REDACT_PATHS = [
   "errorContext.details.credentials",
 ] as const;
 
-/**
- * Header names that look like they carry a credential. Fixed paths above cover
- * the known headers; this rule covers new or custom ones by name, so a new
- * credential header is redacted without anyone remembering to list it.
- */
-const CREDENTIAL_HEADER_NAME_PATTERN = /token|auth|secret|session|cookie|signature|key/i;
-
 export const REDACTED_HEADER_VALUE = "[Redacted]";
 
 export function isCredentialHeaderName(name: string): boolean {
-  return CREDENTIAL_HEADER_NAME_PATTERN.test(name);
+  return isCredentialNamedKey(name);
 }
 
 export function redactCredentialHeaders(

@@ -86,7 +86,7 @@ import { readRunFailureReportingMode } from "./sentry-run-failure-policy.js";
 import { addSentryRunLinks, type SentryRunReference } from "./sentry-links.js";
 import { addDynamicImportProvenance, type ProvenanceHint } from "./sentry-dynamic-import-provenance.js";
 import { redactSensitiveText } from "./redaction.js";
-import { stripSecretBearingUrlParts } from "./middleware/redact-sensitive.js";
+import { redactCredentialQueryParameters, stripSecretBearingUrlParts } from "./credential-names.js";
 
 const { backend: dsn, legacyFallbackUsed } = resolveSentryDsns();
 
@@ -496,27 +496,32 @@ export interface SentryInitOptions {
 
 type ServerEvent = Parameters<typeof addSentryRunLinks>[0] & Parameters<typeof addDynamicImportProvenance>[0];
 
-/** The server's `beforeSend`: run navigation links, dynamic-import provenance, then scrub credentials. */
+/** The server's `beforeSend`: run navigation links, then dynamic-import provenance. */
 export async function enrichServerEvent<T extends ServerEvent>(event: T, hint?: ProvenanceHint): Promise<T> {
   return scrubServerEventCredentials(await addDynamicImportProvenance(await addSentryRunLinks(event), hint));
 }
 
-const CREDENTIAL_QUERY_PARAM_RE =
-  /([?&#](?:[\w.-]*(?:token|secret|password|signature|session|auth|key)[\w.-]*|code|state|claim_id|sig)=)[^&#\s"'<>]+/gi;
+const MAX_SCRUB_DEPTH = 8;
 
-/**
- * Error messages from providers and SDKs can echo a bearer value or a URL
- * with a one-time code in its query. Scrub them before the event leaves the
- * process.
- */
 export function scrubSentryText(text: string): string {
-  return redactSensitiveText(text).replace(CREDENTIAL_QUERY_PARAM_RE, "$1[REDACTED]");
+  return redactCredentialQueryParameters(redactSensitiveText(text));
+}
+
+function scrubStrings(value: unknown, depth = 0): unknown {
+  if (typeof value === "string") return scrubSentryText(value);
+  if (!value || typeof value !== "object" || depth >= MAX_SCRUB_DEPTH) return value;
+  if (Array.isArray(value)) return value.map((entry) => scrubStrings(entry, depth + 1));
+  return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, scrubStrings(entry, depth + 1)]));
 }
 
 interface ScrubbableEvent {
   message?: unknown;
   exception?: { values?: Array<{ value?: unknown }> };
   request?: { url?: unknown; query_string?: unknown };
+  contexts?: unknown;
+  extra?: unknown;
+  tags?: unknown;
+  breadcrumbs?: unknown;
 }
 
 export function scrubServerEventCredentials<T>(event: T): T {
@@ -531,6 +536,9 @@ export function scrubServerEventCredentials<T>(event: T): T {
       scrubbable.request.url = stripSecretBearingUrlParts(scrubbable.request.url);
     }
     if (scrubbable.request.query_string !== undefined) delete scrubbable.request.query_string;
+  }
+  for (const key of ["contexts", "extra", "tags", "breadcrumbs"] as const) {
+    if (scrubbable[key] !== undefined) scrubbable[key] = scrubStrings(scrubbable[key]);
   }
   return event;
 }
