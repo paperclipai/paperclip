@@ -8,6 +8,7 @@ import {
   ignoredDeploymentEnvKeys,
   pickDeploymentEnv,
   readConfiguredDevDeployment,
+  resolveServerCwdEnvPath,
   resolveDevRunnerConfigPath,
 } from "../../../scripts/dev-runner-deployment.ts";
 
@@ -138,6 +139,29 @@ describe("describeConfiguredDevMode", () => {
     );
   });
 
+  it("reads the server's working-directory .env file after the config's .env file", () => {
+    const dir = makeTempDir();
+    const configPath = path.join(dir, "instance", "config.json");
+    writeConfig(configPath, { deploymentMode: "authenticated", exposure: "private" });
+    const cwdEnvPath = path.join(dir, "server.env");
+    fs.writeFileSync(cwdEnvPath, "PAPERCLIP_DEPLOYMENT_EXPOSURE=public\nPAPERCLIP_DEPLOYMENT_MODE=local_trusted\n");
+    const envPath = writeEnvFile(configPath, "PAPERCLIP_DEPLOYMENT_MODE=authenticated\n");
+    expect(describeConfiguredDevMode(readConfiguredDevDeployment(configPath, cwdEnvPath))).toBe(
+      `authenticated/public (from ${envPath} and ${cwdEnvPath})`,
+    );
+  });
+
+  it("names the working-directory .env file when it sets local_trusted", () => {
+    const dir = makeTempDir();
+    const configPath = path.join(dir, "config.json");
+    writeConfig(configPath, { deploymentMode: "authenticated" });
+    const cwdEnvPath = path.join(dir, "server.env");
+    fs.writeFileSync(cwdEnvPath, "PAPERCLIP_DEPLOYMENT_MODE=local_trusted\n");
+    expect(describeConfiguredDevMode(readConfiguredDevDeployment(configPath, cwdEnvPath))).toBe(
+      `local_trusted (from ${cwdEnvPath})`,
+    );
+  });
+
   it("ignores invalid values in the config's .env file", () => {
     const configPath = path.join(makeTempDir(), "config.json");
     writeConfig(configPath, { deploymentMode: "authenticated" });
@@ -198,6 +222,16 @@ describe("ignoredDeploymentEnvKeys", () => {
   });
 });
 
+describe("resolveServerCwdEnvPath", () => {
+  it("points at the server package's .env file", () => {
+    expect(resolveServerCwdEnvPath({}, "/repo")).toBe(path.join("/repo", "server", ".env"));
+  });
+
+  it("returns null when PAPERCLIP_DISABLE_CWD_ENV_FILE is true", () => {
+    expect(resolveServerCwdEnvPath({ PAPERCLIP_DISABLE_CWD_ENV_FILE: "true" }, "/repo")).toBeNull();
+  });
+});
+
 describe("pickDeploymentEnv", () => {
   it("copies only the deployment variables", () => {
     expect(
@@ -219,7 +253,7 @@ describe("formatIgnoredDeploymentEnvWarning", () => {
       formatIgnoredDeploymentEnvWarning(["PAPERCLIP_DEPLOYMENT_MODE"], "/tmp/config.json"),
     ).toBe(
       "[paperclip] warning: the dev runner ignores PAPERCLIP_DEPLOYMENT_MODE. " +
-        "It sets the mode from --bind, or from server.deploymentMode and server.exposure in /tmp/config.json and the .env file next to it.",
+        "It sets the mode from --bind, or from server.deploymentMode and server.exposure in /tmp/config.json and the .env files the server loads.",
     );
   });
 });

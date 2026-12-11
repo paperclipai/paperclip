@@ -18,6 +18,7 @@ import {
   pickDeploymentEnv,
   readConfiguredDevDeployment,
   resolveDevRunnerConfigPath,
+  resolveServerCwdEnvPath,
 } from "./dev-runner-deployment.ts";
 import { applyDevRunnerOptions } from "./dev-runner-options.ts";
 import { collectWatchedSnapshot as collectDevServerWatchedSnapshot, diffSnapshots } from "./dev-runner-snapshot.mjs";
@@ -196,7 +197,10 @@ if (mode === "watch") {
 }
 
 const devRunnerConfigPath = resolveDevRunnerConfigPath(env, repoRoot);
-const configuredDevDeployment = readConfiguredDevDeployment(devRunnerConfigPath);
+const configuredDevDeployment = readConfiguredDevDeployment(
+  devRunnerConfigPath,
+  resolveServerCwdEnvPath(env, repoRoot),
+);
 
 if (tailscaleAuth || bindMode) {
   const effectiveBind = bindMode ?? "lan";

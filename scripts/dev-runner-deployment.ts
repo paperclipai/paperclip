@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import {
@@ -72,10 +72,36 @@ function readDeploymentEnvFile(envPath: string): Partial<Record<DeploymentEnvKey
   return values;
 }
 
-export function readConfiguredDevDeployment(configPath: string): ConfiguredDevDeployment {
+export function resolveServerCwdEnvPath(env: NodeJS.ProcessEnv, repoRoot: string): string | null {
+  return env.PAPERCLIP_DISABLE_CWD_ENV_FILE === "true" ? null : path.join(repoRoot, "server", ".env");
+}
+
+function isSameFile(a: string, b: string): boolean {
+  try {
+    return realpathSync(a) === realpathSync(b);
+  } catch {
+    return a === b;
+  }
+}
+
+export function readConfiguredDevDeployment(
+  configPath: string,
+  serverCwdEnvPath: string | null = null,
+): ConfiguredDevDeployment {
   const server = readConfigServer(configPath);
   const envPath = resolvePaperclipEnvPathForConfig(configPath);
-  const envFileValues = readDeploymentEnvFile(envPath);
+  const envFiles = [envPath];
+  if (serverCwdEnvPath && !isSameFile(serverCwdEnvPath, envPath)) envFiles.push(serverCwdEnvPath);
+  const envFileValues: Partial<Record<DeploymentEnvKey, string>> = {};
+  const envFileSources: Partial<Record<DeploymentEnvKey, string>> = {};
+  for (const file of envFiles) {
+    const values = readDeploymentEnvFile(file);
+    for (const key of DEPLOYMENT_ENV_KEYS) {
+      if (values[key] === undefined || envFileValues[key] !== undefined) continue;
+      envFileValues[key] = values[key];
+      envFileSources[key] = file;
+    }
+  }
   const envMode = asMode(envFileValues.PAPERCLIP_DEPLOYMENT_MODE);
   const configMode = asMode(server.deploymentMode);
   const envExposure = asExposure(envFileValues.PAPERCLIP_DEPLOYMENT_EXPOSURE);
@@ -86,8 +112,8 @@ export function readConfiguredDevDeployment(configPath: string): ConfiguredDevDe
     envFileValues,
     mode: envMode ?? configMode,
     exposure: envExposure ?? configExposure,
-    modeSource: envMode ? envPath : configMode ? configPath : null,
-    exposureSource: envExposure ? envPath : configExposure ? configPath : null,
+    modeSource: envMode ? envFileSources.PAPERCLIP_DEPLOYMENT_MODE! : configMode ? configPath : null,
+    exposureSource: envExposure ? envFileSources.PAPERCLIP_DEPLOYMENT_EXPOSURE! : configExposure ? configPath : null,
   };
 }
 
@@ -96,8 +122,8 @@ export function describeConfiguredDevMode(
   localTrustedLabel = "local_trusted (default)",
 ): string {
   if (deployment.mode !== "authenticated") {
-    return deployment.mode === "local_trusted" && deployment.modeSource === deployment.envPath
-      ? `local_trusted (from ${deployment.envPath})`
+    return deployment.mode === "local_trusted" && deployment.modeSource && deployment.modeSource !== deployment.configPath
+      ? `local_trusted (from ${deployment.modeSource})`
       : localTrustedLabel;
   }
   const sources = [deployment.modeSource, deployment.exposureSource].filter(
@@ -130,6 +156,6 @@ export function formatIgnoredDeploymentEnvWarning(keys: string[], configPath: st
   if (keys.length === 0) return null;
   return (
     `[paperclip] warning: the dev runner ignores ${keys.join(" and ")}. ` +
-    `It sets the mode from --bind, or from server.deploymentMode and server.exposure in ${configPath} and the .env file next to it.`
+    `It sets the mode from --bind, or from server.deploymentMode and server.exposure in ${configPath} and the .env files the server loads.`
   );
 }
