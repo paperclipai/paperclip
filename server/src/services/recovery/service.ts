@@ -3287,6 +3287,21 @@ export function recoveryService(
     );
   }
 
+  async function childrenOutsideBlockingCycle<T extends { id: string }>(
+    issue: { id: string; companyId: string },
+    children: T[],
+  ) {
+    if (children.length === 0) return children;
+    const cycleForming = new Set(
+      await issuesSvc.findCycleFormingBlockerIds(
+        issue.companyId,
+        issue.id,
+        children.map((child) => child.id),
+      ),
+    );
+    return children.filter((child) => !cycleForming.has(child.id));
+  }
+
   async function openChildIssues(issue: RecoveryIssue) {
     return db
       .select({ id: issues.id, identifier: issues.identifier })
@@ -3338,7 +3353,9 @@ export function recoveryService(
   ) {
     const [existingBlockers, openChildren] = await Promise.all([
       existingUnresolvedBlockerIssues(issue.companyId, issue.id),
-      openChildIssues(issue),
+      openChildIssues(issue).then((children) =>
+        childrenOutsideBlockingCycle(issue, children),
+      ),
     ]);
     const blockedByIssueIds = [
       ...new Set([
@@ -3914,7 +3931,9 @@ export function recoveryService(
       const [sourceState, healthyChildren, hasNewSourcePath] =
         await Promise.all([
           readDispositionRepairDurableWaitingState(db, { issue }),
-          healthyOpenChildIssues(issue),
+          healthyOpenChildIssues(issue).then((children) =>
+            childrenOutsideBlockingCycle(issue, children),
+          ),
           sourceHasNewPathOutsideRecoveryAction(action),
         ]);
       const durablePathRestored =

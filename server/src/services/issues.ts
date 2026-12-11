@@ -7664,14 +7664,7 @@ export function issueService(db: Db) {
     }));
   }
 
-  async function assertNoBlockingCycles(
-    companyId: string,
-    issueId: string,
-    blockerIssueIds: string[],
-    dbOrTx: DbReader = db,
-  ) {
-    if (blockerIssueIds.length === 0) return;
-
+  async function loadBlocksAdjacency(companyId: string, dbOrTx: DbReader) {
     const rows = await dbOrTx
       .select({
         blockerIssueId: issueRelations.issueId,
@@ -7691,6 +7684,41 @@ export function issueService(db: Db) {
       list.push(row.blockedIssueId);
       adjacency.set(row.blockerIssueId, list);
     }
+    return adjacency;
+  }
+
+  async function findCycleFormingBlockerIds(
+    companyId: string,
+    issueId: string,
+    candidateIssueIds: string[],
+    dbOrTx: DbReader = db,
+  ) {
+    const candidates = new Set(candidateIssueIds);
+    if (candidates.size === 0) return [];
+    const adjacency = await loadBlocksAdjacency(companyId, dbOrTx);
+    const cycleForming: string[] = [];
+    const queue = [issueId];
+    const visited = new Set<string>([issueId]);
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      for (const next of adjacency.get(current) ?? []) {
+        if (visited.has(next)) continue;
+        visited.add(next);
+        if (candidates.has(next)) cycleForming.push(next);
+        queue.push(next);
+      }
+    }
+    return cycleForming;
+  }
+
+  async function assertNoBlockingCycles(
+    companyId: string,
+    issueId: string,
+    blockerIssueIds: string[],
+    dbOrTx: DbReader = db,
+  ) {
+    if (blockerIssueIds.length === 0) return;
+    const adjacency = await loadBlocksAdjacency(companyId, dbOrTx);
 
     for (const blockerIssueId of blockerIssueIds) {
       // Breadth-first search from the issue being updated along existing
@@ -9189,6 +9217,12 @@ export function issueService(db: Db) {
       if (!issue) throw notFound("Issue not found");
       return getCurrentScheduledRetryForIssue(issue.id, issue.companyId);
     },
+
+    findCycleFormingBlockerIds: async (
+      companyId: string,
+      issueId: string,
+      candidateIssueIds: string[],
+    ) => findCycleFormingBlockerIds(companyId, issueId, candidateIssueIds),
 
     getRelationSummaries: async (issueId: string, known?: { companyId: string }) => {
       const issue = known ? { id: issueId, companyId: known.companyId } : await db

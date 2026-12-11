@@ -13,6 +13,24 @@ vi.mock("@openrouter/ai-sdk-provider", () => ({
   createOpenRouter: vi.fn(() => vi.fn()),
 }));
 
+const failIssueUpdates = vi.hoisted(() => new Set<string>());
+vi.mock("../services/issues.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/issues.js")>();
+  return {
+    ...actual,
+    issueService: (...args: Parameters<typeof actual.issueService>) => {
+      const svc = actual.issueService(...args);
+      return {
+        ...svc,
+        update: async (...updateArgs: Parameters<typeof svc.update>) => {
+          if (failIssueUpdates.has(updateArgs[0])) throw new Error("issue update failed");
+          return svc.update(...updateArgs);
+        },
+      };
+    },
+  };
+});
+
 import {
   agents,
   companies,
@@ -83,10 +101,44 @@ describeEmbeddedPostgres("startup recovery continues on update failure", () => {
     return { sourceId, childId, actionId: action.id };
   }
 
-  it("skips a source that would form a blocking cycle, schedules a retry, and resolves the next one", async () => {
+  it("skips a source whose block update fails, schedules a retry, and resolves the next one", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Startup Recovery Test", issuePrefix: "SRC" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Test Agent", status: "idle" });
+
+    const failing = await seedSourceWithHealthyChild({ companyId, agentId, label: "failing" });
+    const regular = await seedSourceWithHealthyChild({ companyId, agentId, label: "regular" });
+    failIssueUpdates.add(failing.sourceId);
+
+    try {
+      const result = await recoveryService(db, {
+        enqueueWakeup: vi.fn().mockResolvedValue(true),
+      }).reconcileActiveRecoveryActions({ companyId });
+
+      expect(result.skipped).toBe(1);
+      expect(result.resolved).toBe(1);
+      expect(result.issueIds).toEqual([regular.sourceId]);
+      expect(result.blockerStallRetryAt).toBeGreaterThan(Date.now());
+    } finally {
+      failIssueUpdates.delete(failing.sourceId);
+    }
+
+    const [failingSource] = await db.select().from(issues).where(eq(issues.id, failing.sourceId));
+    const [regularSource] = await db.select().from(issues).where(eq(issues.id, regular.sourceId));
+    expect(failingSource.status).toBe("todo");
+    expect(regularSource.status).toBe("blocked");
+
+    const [failingAction] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, failing.actionId));
+    const [regularAction] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, regular.actionId));
+    expect(failingAction.status).toBe("active");
+    expect(regularAction.status).toBe("resolved");
+  });
+
+  it("does not wait on a child that the source already blocks", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Blocking Cycle Test", issuePrefix: "SRB" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Test Agent", status: "idle" });
 
     const cyclic = await seedSourceWithHealthyChild({ companyId, agentId, label: "cyclic" });
@@ -102,20 +154,27 @@ describeEmbeddedPostgres("startup recovery continues on update failure", () => {
       enqueueWakeup: vi.fn().mockResolvedValue(true),
     }).reconcileActiveRecoveryActions({ companyId });
 
-    expect(result.skipped).toBe(1);
     expect(result.resolved).toBe(1);
-    expect(result.issueIds).toEqual([regular.sourceId]);
-    expect(result.blockerStallRetryAt).toBeGreaterThan(Date.now());
+    expect(result.issueIds).not.toContain(cyclic.sourceId);
+    expect(result.issueIds).toContain(regular.sourceId);
+    expect(result.blockerStallRetryAt).toBeNull();
 
     const [cyclicSource] = await db.select().from(issues).where(eq(issues.id, cyclic.sourceId));
     const [regularSource] = await db.select().from(issues).where(eq(issues.id, regular.sourceId));
     expect(cyclicSource.status).toBe("todo");
     expect(regularSource.status).toBe("blocked");
 
+    const relations = await db.select().from(issueRelations).where(eq(issueRelations.companyId, companyId));
+    expect(relations.map((row) => [row.issueId, row.relatedIssueId])).toEqual(
+      expect.arrayContaining([
+        [cyclic.sourceId, cyclic.childId],
+        [regular.childId, regular.sourceId],
+      ]),
+    );
+    expect(relations).toHaveLength(2);
+
     const [cyclicAction] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, cyclic.actionId));
-    const [regularAction] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, regular.actionId));
     expect(cyclicAction.status).toBe("active");
-    expect(regularAction.status).toBe("resolved");
   });
 
   it("returns an empty result when no recovery action is active", async () => {
