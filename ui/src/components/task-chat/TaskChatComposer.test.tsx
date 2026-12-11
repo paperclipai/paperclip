@@ -2870,6 +2870,18 @@ describe("TaskChatComposer", () => {
     });
   });
 
+  it.each([
+    { name: "focuses the input when autoFocus is set", props: { autoFocus: true }, focused: true },
+    { name: "leaves focus alone when the autoFocus composer is disabled", props: { autoFocus: true, disabled: true }, focused: false },
+    { name: "leaves focus alone without autoFocus", props: { conversationMode: true }, focused: false },
+  ])("$name", async ({ props, focused }) => {
+    render(<TaskChatComposer onAdd={vi.fn()} workMode="standard" {...props} />);
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(document.activeElement === editable()).toBe(focused);
+  });
+
   it("gives separate identical chat submissions separate receipt identities", async () => {
     const onAdd = vi.fn().mockResolvedValue(undefined);
     render(<TaskChatComposer onAdd={onAdd} conversationMode workMode="standard" />);

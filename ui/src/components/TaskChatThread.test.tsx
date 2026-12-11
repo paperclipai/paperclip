@@ -63,7 +63,7 @@ const DIRECT_ADAPTER_TYPES = [
   "http",
   "custom_plugin",
 ] as const;
-const editorCallbacks = vi.hoisted(() => ({ change: (_value: string) => {} }));
+const editorCallbacks = vi.hoisted(() => ({ change: (_value: string) => {}, focus: () => {} }));
 const streamlinedState = vi.hoisted(() => ({ enabled: true }));
 
 vi.mock("@/components/transcript/useLiveRunTranscripts", () => ({
@@ -124,7 +124,7 @@ vi.mock("@/components/MarkdownEditor", () => ({
   ) {
     useImperativeHandle(ref, () => ({
       insertMarkdown: () => {},
-      focus: () => {},
+      focus: () => editorCallbacks.focus(),
     }));
     editorCallbacks.change = onChange;
     return <div data-testid="mock-editor">{value}</div>;
@@ -557,6 +557,25 @@ it.each([0, 32_000, 100_000])("offers earlier output only when a single legacy r
     expect(container.textContent).not.toContain("More run output");
     expect(transcriptHookRuns.legacyReadLimits.at(-1)).toBeUndefined();
   }
+});
+
+it.each([
+  { mobile: false, conversationMode: true, focused: true },
+  { mobile: true, conversationMode: true, focused: false },
+  { mobile: false, conversationMode: false, focused: false },
+])("focuses the composer only after history reveals it (%o)", async ({ mobile, conversationMode, focused }) => {
+  sidebarState.isMobile = mobile;
+  const dockInertAtFocus: boolean[] = [];
+  editorCallbacks.focus = () => {
+    dockInertAtFocus.push(Boolean(container.querySelector('[data-testid="task-chat-composer-dock"]')?.hasAttribute("inert")));
+  };
+  const props = { issueId: "saved-chat", comments: [], onAdd: async () => {}, conversationMode, draftKey: "agent-chat:company:agent" };
+  render(<TaskChatThread {...props} initialHistoryPending />);
+  render(<TaskChatThread {...props} initialHistoryPending={false} />);
+  await settleThreadLayout();
+  await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)); });
+  expect(dockInertAtFocus).toEqual(focused ? [false] : []);
+  editorCallbacks.focus = () => {};
 });
 
 it("defers initial history for a saved conversation with its own draft key", () => {
