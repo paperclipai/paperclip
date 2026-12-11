@@ -3080,11 +3080,13 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
       } finally { select.mockRestore(); }
     });
 
-    it("defers reassessment while workspace finalization is retrying so finalization commits the accepted result and resolves its notice", async () => {
+    it.each(["workspace_finalization_failed", "native_workspace_sync_out_failed", "native_plugin_workspace_branch_mismatch"] as const)(
+      "defers reassessment while %s is retrying so finalization commits the accepted result and resolves its notice",
+      async (failureKind) => {
       const template = corpus.fixtures.find((candidate) => candidate.mode === "native")!;
       const seeded = await seedFixture({
         ...template,
-        id: `workspace-finalize-reassessment-${randomUUID()}`,
+        id: `workspace-finalize-reassessment-${failureKind}-${randomUUID()}`,
         given: { ...template.given, priorIssueStatus: "in_progress" },
       });
       const nextCheckAt = new Date(Date.now() + 180_000).toISOString();
@@ -3141,12 +3143,23 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
         finishedAt: new Date(),
       });
 
-      const failedFinalization = await finalizeNativeRun({
-        db,
-        runId: seeded.runId,
-        workspaceFinalizeStatus: "failed",
-      });
+      const failedFinalization = failureKind === "workspace_finalization_failed"
+        ? await finalizeNativeRun({
+            db,
+            runId: seeded.runId,
+            workspaceFinalizeStatus: "failed",
+          })
+        : await recordNativeFinalizationFailure({
+            db,
+            runId: seeded.runId,
+            error: new Error(failureKind),
+            projectRunStatus: true,
+            failureScope: "workspace",
+          });
       expect(failedFinalization.phase).toBe("retryable_failure");
+      if (failureKind !== "workspace_finalization_failed") {
+        expect(failedFinalization.failureCode).toBe(failureKind);
+      }
       await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, seeded.runId));
       await db.update(issues).set({ statusVersion: 2 }).where(eq(issues.id, seeded.issueId));
 
@@ -3186,7 +3199,7 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
       expect(settledIssue.status).toBe("in_progress");
       expect(scheduledIssueMonitorWait(settledIssue, agentId)).toBe(nextCheckAt);
       const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, seeded.issueId));
-      expect(actions).toEqual([expect.objectContaining({ cause: "workspace_finalization_failed", status: "resolved", outcome: "restored" })]);
+      expect(actions).toEqual([expect.objectContaining({ cause: failureKind, status: "resolved", outcome: "restored" })]);
     });
 
     it.each(["owned", "owned-todo", "owned-in-review", "human-status-change", "dependency-blocked", "agent-reported-blocked"] as const)(

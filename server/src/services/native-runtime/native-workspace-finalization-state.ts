@@ -1,6 +1,6 @@
 import { environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
-import { and, eq, exists, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, exists, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { nativeEffectiveRunTerminalStateSql } from "./native-accepted-outcome.js";
 import { hasRequiredWorkspaceRecovery, nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { recordRequiredWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
@@ -162,7 +162,16 @@ export function pendingNativeWorkspaceFinalizationCondition(db: Db) {
   )!;
 }
 
-const WORKSPACE_FINALIZATION_FAILURE_CODE = "workspace_finalization_failed";
+export const NATIVE_WORKSPACE_FINALIZATION_DEFERRAL_FAILURE_CODES = [
+  "workspace_finalization_failed",
+  "native_workspace_sync_out_failed",
+  "native_plugin_workspace_branch_mismatch",
+  "native_plugin_workspace_owner_mismatch",
+] as const;
+
+const WORKSPACE_FINALIZATION_DEFERRAL_FAILURE_CODE_SET = new Set<string>(
+  NATIVE_WORKSPACE_FINALIZATION_DEFERRAL_FAILURE_CODES,
+);
 const WORKSPACE_FINALIZATION_CLAIM_PRESERVED_REASON = "finalization_failed_claim_preserved";
 
 export function isNativeWorkspaceFinalizationDeferral(input: {
@@ -172,7 +181,7 @@ export function isNativeWorkspaceFinalizationDeferral(input: {
 }): boolean {
   return (
     input.coordinatorPhase !== "committed" &&
-    (input.failureCode === WORKSPACE_FINALIZATION_FAILURE_CODE ||
+    (Boolean(input.failureCode && WORKSPACE_FINALIZATION_DEFERRAL_FAILURE_CODE_SET.has(input.failureCode)) ||
       input.decisionReasonCode === WORKSPACE_FINALIZATION_CLAIM_PRESERVED_REASON)
   );
 }
@@ -183,7 +192,7 @@ export function nativeWorkspaceFinalizationNotDeferredCondition() {
     and(
       or(
         isNull(nativeRunFinalizations.failureCode),
-        ne(nativeRunFinalizations.failureCode, WORKSPACE_FINALIZATION_FAILURE_CODE),
+        notInArray(nativeRunFinalizations.failureCode, [...NATIVE_WORKSPACE_FINALIZATION_DEFERRAL_FAILURE_CODES]),
       ),
       or(
         isNull(statusDecisions.reasonCode),

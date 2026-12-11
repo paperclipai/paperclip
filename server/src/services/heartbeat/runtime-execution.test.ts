@@ -737,8 +737,8 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     if (failure === "lost reply") expect(dispatch.mock.calls[1][2].operationId).toBe(dispatch.mock.calls[0][2].operationId);
   });
 
-  it.each(["finalize-without-portable-lease", "inspect-only", "portable-settlement-succeeded", "portable-settlement-failed"] as const)("handles post-result close failures across plugin workspace finalization modes (%s)", async mode => {
-    const portable = mode.startsWith("portable-settlement-");
+  it.each(["finalize-without-portable-lease", "inspect-only", "portable-settlement-succeeded", "portable-settlement-failed", "plugin-branch-mismatch", "runner-task-workspace-owner"] as const)("handles post-result close failures across plugin workspace finalization modes (%s)", async mode => {
+    const portable = mode.startsWith("portable-settlement-"), runnerTaskOwned = mode === "runner-task-workspace-owner", expectedFailureCode = mode === "plugin-branch-mismatch" ? "native_plugin_workspace_branch_mismatch" : "native_workspace_sync_out_failed";
     const { input } = await fixture(true);
     const issue = input.task.issueRef!, workspaceId = randomUUID(), nextCheckAt = new Date(Date.now() + 180_000).toISOString();
     const storage = await createPluginWorkspaceFixture(db, input.agent.companyId);
@@ -747,7 +747,8 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       environmentDrivers: [{ driverKey: "remote-vm", displayName: "Remote VM", configSchema: { type: "object" }, supportsTasks: true, ...(portable ? { sessionHandoffVersion: 1 } : {}) }] } }).where(eq(plugins.id, storage.pluginId));
     const binding = { pluginId: storage.pluginId, projectId: storage.input.projectId, executionWorkspaceId: workspaceId, projectWorkspaceId: storage.input.projectWorkspaceId, sourceRevision: "revision", workspaceRef: "provider:remote-vm-worktree" };
     const [workspace] = await db.insert(executionWorkspaces).values({ id: workspaceId, companyId: input.agent.companyId, projectId: binding.projectId, projectWorkspaceId: binding.projectWorkspaceId, sourceIssueId: issue.id,
-      name: "Remote VM plugin worktree", providerType: "plugin", providerRef: binding.workspaceRef, mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch", metadata: { workspaceProvider: binding } }).returning();
+      name: "Remote VM plugin worktree", providerType: runnerTaskOwned ? "adapter_managed" : "plugin", providerRef: runnerTaskOwned ? null : binding.workspaceRef, cwd: runnerTaskOwned ? home : null,
+      mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch", metadata: runnerTaskOwned ? { runnerTaskWorkspaceOwner: { agentId: input.agent.id, pluginId: storage.pluginId } } : { workspaceProvider: binding } }).returning();
     input.workspace.persistedExecutionWorkspace = workspace;
     await input.workspace.workspaceOperationRecorder.attachExecutionWorkspaceId(workspace.id);
     const [run] = await db.update(heartbeatRuns).set({ nativeIssueId: issue.id, contextSnapshot: { issueId: issue.id }, costAccountingPending: true,
@@ -775,23 +776,23 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       throw portable ? new NativeSessionCloseUnrecoverableError({ runnerSuspended: false, providerDrained: true }, true) : new Error("runner task close stop confirmation timed out after accepted result");
     });
     const actual = await vi.importActual<typeof import("../native-runtime/native-session-executor.js")>("../native-runtime/native-session-executor.js");
-    vi.mocked(executePaperclipNativeSession).mockImplementationOnce(async options => actual.executePaperclipNativeSession({ ...options, useRunnerd: false, backend: { descriptor: async () => { throw new Error("Unexpected provider call"); }, openSession: async () => { throw new Error("Unexpected provider call"); } } }));
-    let failFirst = mode === "portable-settlement-failed";
+    vi.mocked(executePaperclipNativeSession).mockImplementationOnce(async options => {
+      const p = actual.executePaperclipNativeSession({ ...options, useRunnerd: false, backend: { descriptor: async () => { throw new Error("Unexpected provider call"); }, openSession: async () => { throw new Error("Unexpected provider call"); } } });
+      return mode === "plugin-branch-mismatch" ? p.catch(() => ({ exitCode: 0, signal: null, timedOut: false })) : p; });
+    let failFirst = mode === "portable-settlement-failed", wrongBranch = mode === "plugin-branch-mismatch";
     const workers = { getWorker: () => ({ status: "running", supportedMethods: ["workspaceOperation"] }), call: vi.fn(async (_pluginId: string, method: string, params: PluginWorkspaceParams) => {
       expect(method).toBe("workspaceOperation"); if (failFirst) { failFirst = false; throw new Error("plugin finalize offline"); }
-      return params.operation.kind === "finalize" ? { kind: "finalized", branchName: "task-branch", headSha: "a".repeat(40) } : { kind: "inspection", branchName: "task-branch", headSha: "a".repeat(40), hasDirtyTrackedFiles: false, hasUntrackedFiles: false, hasLocalOnlyData: false, isMergedIntoBase: false, remotelyRecoverable: true };
-    }) } as unknown as NonNullable<HeartbeatRuntimeExecutionInput["options"]["pluginWorkerManager"]>;
-    input.options.pluginWorkerManager = workers;
+      const branchName = wrongBranch ? (wrongBranch = false, "other-branch") : "task-branch";
+      return params.operation.kind === "finalize" ? { kind: "finalized", branchName, headSha: "a".repeat(40) } : { kind: "inspection", branchName, headSha: "a".repeat(40), hasDirtyTrackedFiles: false, hasUntrackedFiles: false, hasLocalOnlyData: false, isMergedIntoBase: false, remotelyRecoverable: true };
+    }) } as unknown as NonNullable<HeartbeatRuntimeExecutionInput["options"]["pluginWorkerManager"]>; input.options.pluginWorkerManager = workers;
     if (mode === "portable-settlement-succeeded") {
       await expect(executeHeartbeatRuntime(db, input)).resolves.toMatchObject({ dispatched: true, adapterResult: { exitCode: 0, resultJson: { nativePostResultFailure: { category: "runner_settlement_incomplete" } } } });
-      expect(input.effects.onNativeWorkspaceFinalizeScheduled).not.toHaveBeenCalled();
-      expect(await finalizations()).toMatchObject([{ status: "succeeded", metadata: { pluginWorkspaceTaskLease: { driverKey: "remote-vm", providerLeaseId: "task-1" } } }]);
+      expect(input.effects.onNativeWorkspaceFinalizeScheduled).not.toHaveBeenCalled(); expect(await finalizations()).toMatchObject([{ status: "succeeded", metadata: { pluginWorkspaceTaskLease: { driverKey: "remote-vm", providerLeaseId: "task-1" } } }]);
       expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0].phase).toBe("committed");
-      return expect(scheduledIssueMonitorWait((await db.select().from(issues).where(eq(issues.id, issue.id)))[0], input.agent.id)).toBe(nextCheckAt);
-    }
+      return expect(scheduledIssueMonitorWait((await db.select().from(issues).where(eq(issues.id, issue.id)))[0], input.agent.id)).toBe(nextCheckAt); }
     await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({ name: "NativeWorkspaceFinalizeScheduledError", terminalFailure: false, reasonCode: "workspace_sync_out_failed" });
     expect(input.effects.onNativeWorkspaceFinalizeScheduled).toHaveBeenCalledOnce();
-    expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0]).toMatchObject({ phase: "retryable_failure", failureCode: "native_workspace_sync_out_failed", resultId: expect.any(String) });
+    expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0]).toMatchObject({ phase: "retryable_failure", failureCode: expectedFailureCode, resultId: expect.any(String) });
     expect((await read(run.id)).status).toBe("running"); await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, run.id));
     await expect(resumeNativeWorkspaceFinalization({ db, runId: run.id, pluginWorkerManager: workers })).resolves.toMatchObject({ status: "succeeded" });
     expect((await finalizeNativeRun({ db, runId: run.id, workspaceFinalizeStatus: "succeeded", projectRunStatus: true })).phase).toBe("committed");
@@ -799,7 +800,7 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     const [settledIssue] = await db.select().from(issues).where(eq(issues.id, issue.id));
     expect(settledIssue).toMatchObject({ status: "in_progress", executionRunId: null, checkoutRunId: null }); expect(scheduledIssueMonitorWait(settledIssue, input.agent.id)).toBe(nextCheckAt);
     expect((await db.select().from(statusDecisions).where(eq(statusDecisions.runId, run.id))).map(d => d.reasonCode)).toContain("scheduled_monitor_waiting");
-    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issue.id))).toEqual([expect.objectContaining({ cause: "native_workspace_sync_out_failed", status: "resolved", outcome: "restored" })]);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issue.id))).toEqual([expect.objectContaining({ cause: expectedFailureCode, status: "resolved", outcome: "restored" })]);
   });
 
   it("retains the same-run retry signal without recording a failed workspace", async () => {
