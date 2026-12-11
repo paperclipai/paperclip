@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, routines } from "@paperclipai/db";
 import { heartbeatService } from "../services/heartbeat.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -36,6 +36,23 @@ describe("legacy continuation persisted authority", () => {
     }
     return { companyId, agentId, issueId, runId, createRecovery, runs, actions, finish };
   }
+  it("resumes a manual parent when an active routine only creates children", async () => {
+    const f = await fixture();
+    await db.insert(routines).values({
+      companyId: f.companyId,
+      parentIssueId: f.issueId,
+      title: "Weekly child",
+      status: "active",
+      assigneeAgentId: f.agentId,
+    });
+    await f.createRecovery().reconcileLegacyContinuation(f.runId);
+    const repairs = (await f.runs()).filter(run => run.id !== f.runId);
+    expect(repairs).toHaveLength(1);
+    expect(repairs[0].contextSnapshot).toMatchObject({
+      issueId: f.issueId,
+      legacyDispositionEpisode: { id: f.runId, attempt: 1 },
+    });
+  });
   it("does not freeze a never-started dispatch cancellation or retain its historical hold", async () => {
     const f = await fixture();
     await db.update(heartbeatRuns).set({ status: "queued", resultJson: null }).where(eq(heartbeatRuns.id, f.runId));
