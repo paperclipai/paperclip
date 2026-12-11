@@ -1139,6 +1139,36 @@ describe("plugin task workspace file transfer", () => {
       await expect(owner.readWorkspaceFile("proof.txt",1024)).rejects.toThrow("unavailable");
     } finally {await registration.release();await registration.checkpoint("unsettled");await handle.completion;}
   });
+
+  it("writes only through a submitted task, verifies reported bytes, and rejects late responses after release", async () => {
+    const {task}=provider(); const perform=task.getMockImplementation()!;
+    const bytes=Buffer.from("cases\n"), sha256=createHash("sha256").update(bytes).digest("hex");
+    let reply:Record<string,unknown>={kind:"file_write",taskId:"task",outcome:"created",byteSize:bytes.length,sha256};
+    let afterWrite=async()=>{};
+    task.mockImplementation(async op=>{if(op.kind==="write_file"){await afterWrite();return reply;}return perform(op);});
+    const owner=createPluginRunnerTaskOwner({ taskId: "task",projectAuthCheckVersion:1,task,projectIds:[],harness:"codex",pollMs:1});
+    const file={path:"cases.json",bytes,byteSize:bytes.length,sha256,mode:"create" as const};
+    await expect(owner.writeWorkspaceFile(file)).rejects.toThrow("unavailable");
+    await prepare(owner);
+    ingress.connect.mockReturnValue({ready:Promise.resolve(),close:async()=>{}});
+    const registration=await owner.registration({} as never,"run");
+    const handle=owner.launcher(launchSpec());registration.activate();await registration.ready();
+    try {
+      await expect(owner.writeWorkspaceFile(file)).resolves.toBe("created");
+      expect(task.mock.calls.find(([op])=>op.kind==="write_file")?.[0]).toEqual({kind:"write_file",identity:requirements.identity,projectIds:[],
+        path:"cases.json",mode:"create",base64:bytes.toString("base64"),byteSize:bytes.length,sha256});
+      for(const path of ["/abs/cases.json","../escape","a/../b","a\\b"]) await expect(owner.writeWorkspaceFile({...file,path})).rejects.toThrow();
+      await expect(owner.writeWorkspaceFile({...file,sha256:"f".repeat(64)})).rejects.toThrow("integrity");
+      reply={...reply,sha256:"f".repeat(64)};
+      await expect(owner.writeWorkspaceFile(file)).rejects.toThrow("integrity");
+      reply={kind:"file_write",taskId:"task",outcome:"created",byteSize:bytes.length,sha256};
+      await expect(owner.writeWorkspaceFile({...file,mode:"verify"})).rejects.toThrow("integrity");
+      reply={kind:"file_write",taskId:"task",outcome:"conflict"};
+      await expect(owner.writeWorkspaceFile(file)).resolves.toBe("conflict");
+      afterWrite=()=>registration.release();
+      await expect(owner.writeWorkspaceFile(file)).rejects.toThrow("unavailable");
+    } finally {await registration.release();await registration.checkpoint("unsettled");await handle.completion;}
+  });
 });
 
 it.each(["codex", "claude"])("reuses a warm %s process across run authorities without idle status polling", async harness => {

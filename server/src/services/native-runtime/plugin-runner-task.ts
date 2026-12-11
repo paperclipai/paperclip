@@ -623,6 +623,24 @@ export function createPluginRunnerTaskOwner(input: {
         createHash("sha256").update(bytes).digest("hex") !== result.sha256) throw new Error("Plugin Runner file integrity check failed");
     return bytes;
   };
+  /**
+   * Create one verified file through the plugin's task-scoped workspace channel. The
+   * outcome is returned as reported; callers map conflicts and unknown outcomes.
+   */
+  const writeWorkspaceFile = async (file: { path: string; bytes: Buffer; byteSize: number; sha256: string; mode: "create" | "verify" }) => {
+    if (!submitted || !preparedIdentity || released || stopRequested) throw new Error("Plugin Runner file access unavailable");
+    if (file.bytes.length !== file.byteSize || createHash("sha256").update(file.bytes).digest("hex") !== file.sha256) {
+      throw new Error("Plugin Runner file integrity check failed");
+    }
+    const result = await call(environmentTaskOperationSchema.parse({ kind: "write_file", identity: preparedIdentity,
+      projectIds: [...input.projectIds], path: file.path, mode: file.mode, base64: file.bytes.toString("base64"),
+      byteSize: file.byteSize, sha256: file.sha256 }));
+    if (released || stopRequested || result.kind !== "file_write") throw new Error("Plugin Runner file access unavailable");
+    if ((result.outcome === "created" || result.outcome === "identical")
+      && (result.byteSize !== file.byteSize || result.sha256 !== file.sha256)) throw new Error("Plugin Runner file integrity check failed");
+    if (file.mode === "verify" && result.outcome === "created") throw new Error("Plugin Runner file integrity check failed");
+    return result.outcome;
+  };
   const requireReleaseResume = () => {
     if (released || stopRequested || detached) throw new Error("Plugin Runner lifecycle operation cancelled");
     if (input.releaseResumeVersion !== 1 || input.warmTaskVersion !== 1 || !input.accountIdentity) {
@@ -680,7 +698,7 @@ export function createPluginRunnerTaskOwner(input: {
     }
     return stoppedState?.executionStopped === true && completed && !detached;
   };
-  return { launcher, registration, driver, readWorkspaceFile, release, resume, retireSupersededTask,
+  return { launcher, registration, driver, readWorkspaceFile, writeWorkspaceFile, release, resume, retireSupersededTask,
     // A warm transport outlives its first lease and invocation's private home.
     credentialsUpdated: async (event: PrpEvent) => { await input.onCredentialsUpdated?.(event); },
     // This is a lease-bound Launcher receipt, not a terminal phase or a sent

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { executionWorkspaces, environmentLeases, type Db } from "@paperclipai/db";
@@ -287,6 +288,32 @@ describe("plugin-provided Runner execution", () => {
     for(const path of ["//etc/passwd","../escape","a/../b","a\\b","https://example.test/file"]) expect(environmentTaskOperationSchema.safeParse({...operation,path}).success).toBe(false);
     expect(environmentTaskOperationSchema.safeParse({...operation,maxBytes:11*1024*1024}).success).toBe(false);
     expect(()=>parseEnvironmentTaskResult(operation,"attempt-1",{...result,taskId:"other"})).toThrow();
+  });
+  it("bounds workspace file writes to the active task identity and validated project scope", async () => {
+    const value=row();
+    const identity={runnerInstanceId:"runner",environmentLeaseId:leaseId,runId:"run",normalizedSessionId:"session",turnId:"turn",itemId:"item"};
+    Object.assign(value.lease.metadata,{runnerTaskIdentity:{...submit.runner}});
+    const bytes=Buffer.from("cases"), sha256=createHash("sha256").update(bytes).digest("hex");
+    const operation={kind:"write_file" as const,identity,projectIds:[projectId],path:"cases.json",mode:"create" as const,
+      base64:bytes.toString("base64"),byteSize:bytes.length,sha256};
+    const result={kind:"file_write",taskId:"attempt-1",outcome:"created",byteSize:bytes.length,sha256};
+    const workers=worker(result);
+    await expect(executeEnvironmentTask(database(value).db,workers as never,{companyId:"company",leaseId,operation})).resolves.toEqual(result);
+    workers.call.mockClear();
+    for(const invalid of [{...operation,projectIds:[]},{...operation,identity:{...identity,itemId:"foreign"}}]) {
+      await expect(executeEnvironmentTask(database(value).db,workers as never,{companyId:"company",leaseId,operation:invalid})).rejects.toThrow();
+    }
+    value.lease.expiresAt=new Date(0);
+    await expect(executeEnvironmentTask(database(value).db,workers as never,{companyId:"company",leaseId,operation})).rejects.toThrow("not active");
+    value.lease.expiresAt=null;
+    Object.assign(value.lease.metadata,{runnerTaskExecutionStopped:true});
+    await expect(executeEnvironmentTask(database(value).db,workers as never,{companyId:"company",leaseId,operation})).rejects.toThrow();
+    expect(workers.call).not.toHaveBeenCalled();
+    for(const path of ["/abs/cases.json","//etc/passwd","../escape","a/../b","a\\b","https://example.test/file"]) expect(environmentTaskOperationSchema.safeParse({...operation,path}).success).toBe(false);
+    for(const mode of ["replace","append"]) expect(environmentTaskOperationSchema.safeParse({...operation,mode}).success).toBe(false);
+    expect(environmentTaskOperationSchema.safeParse({...operation,byteSize:11*1024*1024}).success).toBe(false);
+    expect(()=>parseEnvironmentTaskResult(operation,"attempt-1",{...result,taskId:"other"})).toThrow();
+    expect(()=>parseEnvironmentTaskResult(operation,"attempt-1",{kind:"file",taskId:"attempt-1",base64:"",byteSize:0,sha256})).toThrow();
   });
   it("reads only the current task's saved identity and rejects inactive checkpoint operations", async () => {
     const value = row();
