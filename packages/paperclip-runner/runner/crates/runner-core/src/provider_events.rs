@@ -121,6 +121,22 @@ impl AcpxEventProjectionContext {
         )
     }
 
+    fn assistant_segment_item_id(&self, segment: u64) -> String {
+        if segment == 0 {
+            return self.assistant_item_id();
+        }
+        acpx_message_item_id(
+            "",
+            &format!(
+                "{}:{}:segment:{}",
+                self.item_id,
+                self.active_provider_turn_id(),
+                segment
+            ),
+            "assistant",
+        )
+    }
+
     fn correlation(&self) -> Value {
         json!({
             "runId": self.run_id,
@@ -159,6 +175,10 @@ pub fn project_acpx_state_event(
                     .payload
                     .as_object_mut()
                     .expect("normalized ACPX agent message event has an object payload");
+                let segment = payload
+                    .remove("progressSegment")
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0);
                 if let Some(provider_item_id) = payload
                     .get("itemId")
                     .and_then(Value::as_str)
@@ -169,7 +189,7 @@ pub fn project_acpx_state_event(
                 }
                 payload.insert(
                     "itemId".to_owned(),
-                    Value::String(context.assistant_item_id()),
+                    Value::String(context.assistant_segment_item_id(segment)),
                 );
             }
             Ok(vec![event])
@@ -369,14 +389,18 @@ pub fn project_acpx_state_event(
                 )?])
             }
         }
-        AcpxProviderStateEvent::AssistantMessage { turn_id, text } => {
+        AcpxProviderStateEvent::AssistantMessage {
+            turn_id,
+            text,
+            segment,
+        } => {
             require_projected_turn(context, turn_id)?;
             one(
                 "item.completed",
                 EventPriority::P1,
                 json!({
                     "provider": "acpx",
-                    "itemId": context.assistant_item_id(),
+                    "itemId": context.assistant_segment_item_id(*segment),
                     "kind": "agentMessage",
                     "status": "completed",
                     "channel": "final",

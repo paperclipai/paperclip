@@ -219,4 +219,11 @@ describe("public native progress", () => {
     expect(publicNativeChatProgressText("item.completed", publicEvent("progress", "agentMessage", text), "run-1")).toBe("Checking retries.");
     expect(publicNativeChatProgressText("item.completed", publicEvent("progress", "agentMessage", "x".repeat(450)), "run-1")).toBeNull();
   });
+  it("enforces the 16,000-char public progress input boundary fail-closed", () => {
+    const lead = "Checking retries. ";
+    const atLimit = lead + "a".repeat(16_000 - lead.length);
+    const overLimit = `${atLimit}b`;
+    expect(publicNativeChatProgressText("item.completed", publicEvent("progress", "agentMessage", atLimit), "run-1")).toBe("Checking retries.");
+    expect(publicNativeChatProgressText("item.completed", publicEvent("progress", "agentMessage", overLimit), "run-1")).toBeNull();
+  });
 });

@@ -78,6 +78,7 @@ pub enum AcpxProviderStateEvent {
     AssistantMessage {
         turn_id: String,
         text: String,
+        segment: u64,
     },
     TurnTerminal {
         turn_id: String,
@@ -446,6 +447,7 @@ impl AcpxProviderState {
                     events.push(AcpxProviderStateEvent::AssistantMessage {
                         turn_id: turn_id.clone(),
                         text: std::mem::take(&mut self.assistant_text),
+                        segment: self.progress_segment_count,
                     });
                 } else {
                     self.assistant_text.clear();
@@ -772,6 +774,12 @@ impl AcpxProviderState {
                 if normalized.event_type == "item.delta" {
                     if let Some(obj) = normalized.payload.as_object_mut() {
                         obj.insert("itemId".to_owned(), Value::String(item_id.clone()));
+                        if self.progress_segment_count > 0 {
+                            obj.insert(
+                                "progressSegment".to_owned(),
+                                Value::from(self.progress_segment_count),
+                            );
+                        }
                     }
                 }
             }
@@ -805,19 +813,24 @@ impl AcpxProviderState {
         if text.trim().is_empty() {
             return None;
         }
+        let segment = self.progress_segment_count;
         let item_id = item_id.unwrap_or_else(|| {
             acpx_assistant_item_id(
                 self.assistant_message_id.as_deref().unwrap_or_default(),
                 turn_id,
-                self.progress_segment_count,
+                segment,
                 false,
             )
         });
         self.last_flushed_message_id = self.assistant_message_id.clone();
         self.progress_segment_count = self.progress_segment_count.saturating_add(1);
-        Some(AcpxProviderStateEvent::Activity(
-            normalize_acpx_progress_message(&item_id, &text),
-        ))
+        let mut progress_event = normalize_acpx_progress_message(&item_id, &text);
+        if segment > 0 {
+            if let Some(obj) = progress_event.payload.as_object_mut() {
+                obj.insert("progressSegment".to_owned(), Value::from(segment));
+            }
+        }
+        Some(AcpxProviderStateEvent::Activity(progress_event))
     }
 
     fn admit_runtime_request(

@@ -239,11 +239,25 @@ fn projects_progress_completion_with_matching_assistant_item_id_and_preserves_lo
     let projected_final_delta = project_acpx_state_event(&context, &final_delta_events[0]).unwrap();
     let projected_final = project_acpx_state_event(&context, &terminal_events[0]).unwrap();
 
-    let assistant_id = projected_final[0].payload["itemId"].as_str().unwrap();
-    assert!(assistant_id.starts_with("acpx-assistant-"));
-    assert_eq!(projected_delta[0].payload["itemId"], assistant_id);
-    assert_eq!(projected_progress[0].payload["itemId"], assistant_id);
-    assert_eq!(projected_final_delta[0].payload["itemId"], assistant_id);
+    let progress_id = projected_progress[0].payload["itemId"].as_str().unwrap();
+    let final_id = projected_final[0].payload["itemId"].as_str().unwrap();
+    assert!(progress_id.starts_with("acpx-assistant-"));
+    assert!(final_id.starts_with("acpx-assistant-"));
+    // Each segment's deltas share an itemId with that segment's completion,
+    // while later segments get a distinct itemId so live streaming deltas are
+    // not suppressed by an earlier milestone's completion.
+    assert_eq!(projected_delta[0].payload["itemId"], progress_id);
+    assert_eq!(projected_final_delta[0].payload["itemId"], final_id);
+    assert_ne!(progress_id, final_id);
+    assert!(projected_delta[0].payload.get("progressSegment").is_none());
+    assert!(projected_progress[0]
+        .payload
+        .get("progressSegment")
+        .is_none());
+    assert!(projected_final_delta[0]
+        .payload
+        .get("progressSegment")
+        .is_none());
     assert_eq!(
         projected_progress[0].payload["providerItemId"],
         projected_delta[0].payload["providerItemId"]
