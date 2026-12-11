@@ -263,6 +263,19 @@ export function mcpModernErrorOf(payload: unknown): McpModernError | null {
   };
 }
 
+/**
+ * The modern protocol error in a failed MCP response, read from a bounded
+ * prefix of its body. Null when the body is absent, unreadable, or carries
+ * any other error. Consumes the response body.
+ */
+export async function readMcpModernErrorResponse(response: Response): Promise<McpModernError | null> {
+  try {
+    return mcpModernErrorOf(parseMcpHttpResponseBody(await readSmallBody(response), response.headers.get("content-type")));
+  } catch {
+    return null;
+  }
+}
+
 async function readSmallBody(response: Response, maxBytes = 64 * 1024): Promise<string> {
   const reader = response.body?.getReader();
   if (!reader) return (await response.text()).slice(0, maxBytes);
