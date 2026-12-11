@@ -545,4 +545,68 @@ function request(url) {
       }
     },
   );
+
+  it.runIf(Boolean(process.env.PAPERCLIP_TEST_BWRAP))(
+    "reports a signal-terminated child as a failure through the proxy bridge",
+    async () => {
+      const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-signal-"));
+      cleanup.push(workspace);
+      const result = await runChildProcess(
+        "network-bridge-signal",
+        process.execPath,
+        ["-e", "process.kill(process.pid, 'SIGTERM')"],
+        {
+          cwd: workspace,
+          env: {},
+          timeoutSec: 10,
+          graceSec: 1,
+          onLog: async () => {},
+          localProcessSandbox: {
+            workspaceDir: workspace,
+            filesystemScope: "workspace",
+            networkScope: "allowlist",
+            networkAllowlist: ["example.com"],
+            command: process.env.PAPERCLIP_TEST_BWRAP,
+          },
+        },
+      );
+      expect(result.timedOut).toBe(false);
+      expect(result.exitCode, result.stderr).toBe(143);
+    },
+  );
+
+  it.runIf(Boolean(process.env.PAPERCLIP_TEST_BWRAP))(
+    "exits with the child status while a background process holds a proxy connection",
+    async () => {
+      const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-linger-"));
+      cleanup.push(workspace);
+      const holder = [
+        "const port = Number(new URL(process.env.HTTP_PROXY).port);",
+        "require('node:net').connect(port, '127.0.0.1', () => process.stdout.write('connected'));",
+        "setInterval(() => {}, 1000);",
+      ].join("\n");
+      const script = [
+        "const { spawn } = require('node:child_process');",
+        `const holder = spawn(process.execPath, ['-e', ${JSON.stringify(holder)}], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });`,
+        "holder.unref();",
+        "holder.stdout.once('data', () => process.exit(3));",
+      ].join("\n");
+      const result = await runChildProcess("network-bridge-linger", process.execPath, ["-e", script], {
+        cwd: workspace,
+        env: {},
+        timeoutSec: 10,
+        graceSec: 1,
+        onLog: async () => {},
+        localProcessSandbox: {
+          workspaceDir: workspace,
+          filesystemScope: "workspace",
+          networkScope: "allowlist",
+          networkAllowlist: ["example.com"],
+          command: process.env.PAPERCLIP_TEST_BWRAP,
+        },
+      });
+      expect(result.timedOut).toBe(false);
+      expect(result.exitCode, result.stderr).toBe(3);
+    },
+  );
 });
