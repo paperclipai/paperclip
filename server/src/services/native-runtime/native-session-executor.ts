@@ -153,7 +153,7 @@ import type { ManagedAiCredentialWritebackBinding } from "../managed-ai-credenti
 import { prepareNativeCredentialWriteback } from "./native-credential-writeback.js";
 import { completeManagedNativeCredentialTurn } from "./managed-native-credentials.js";
 import { createLocalNativeQuestionBridge } from "./local-native-question-bridge.js";
-import { createArtifactInstaller } from "./artifact-transfer.js";
+import { createArtifactInstaller, createPluginArtifactInstaller } from "./artifact-transfer.js";
 import { imageGenerationBindingForRun } from "./generate-image-tool.js";
 import { readVerifiedRemoteWorkspaceFile } from "./remote-deliverable-file.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
@@ -17483,6 +17483,13 @@ async function createRunnerdBackendWithinSessionClaim(
     if (description.workspaceFileReadVersion === 1) {
       authority.binding.readRemoteApiFile = owner.readWorkspaceFile;
       authority.binding.readRemoteTaskFile = file => owner.readWorkspaceFile(file.contentRef, file.byteSize);
+    }
+    // The plugin's create-only workspace channel is the only verified install path into
+    // its task workspace; without it the run is never offered download_artifact.
+    if (description.workspaceFileWriteVersion === 1) {
+      authority.binding.installRemoteArtifact = createPluginArtifactInstaller(owner.writeWorkspaceFile);
+    }
+    if (description.workspaceFileReadVersion === 1 || description.workspaceFileWriteVersion === 1) {
       dynamicTools = await authorityEpoch.definitions();
     }
     const executeTool = (call: Parameters<SessionAuthorityEpoch["execute"]>[0]) => {

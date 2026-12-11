@@ -21623,12 +21623,17 @@ describe("runnerd provider runtime wiring", () => {
     const launcher = vi.fn();
     const registration = vi.fn();
     const driver = { prepareLaunch: vi.fn(), runnerProcessLauncher: launcher, controlPlaneRegistration: registration };
-    state.toolAuthorityDefinitions.mockImplementation(async binding => binding.readRemoteTaskFile ? [{ name: "register_deliverable" }] as never : []);
+    state.toolAuthorityDefinitions.mockImplementation(async binding => [
+      ...binding.readRemoteTaskFile ? [{ name: "register_deliverable" }] : [],
+      ...binding.installRemoteArtifact ? [{ name: "download_artifact" }] : [],
+    ] as never);
     const readWorkspaceFile = vi.fn(async () => Buffer.from("proof"));
+    const writeWorkspaceFile = vi.fn(async () => "created" as const);
     const release = vi.fn(async () => {}), resume = vi.fn(async () => "resumed" as const);
-    const owner = vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner").mockReturnValue({ launcher, registration, driver, readWorkspaceFile, release, resume, isRetired: () => false, retireSupersededTask: async () => false, retiredBeforeClaim: () => false, relaunchMayHaveStarted: () => false, configuredEnvironmentDelivered: () => false, credentialsUpdated: vi.fn(), rebind:vi.fn() });
+    const owner = vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner").mockReturnValue({ launcher, registration, driver, readWorkspaceFile, writeWorkspaceFile, release, resume, isRetired: () => false, retireSupersededTask: async () => false, retiredBeforeClaim: () => false, relaunchMayHaveStarted: () => false, configuredEnvironmentDelivered: () => false, credentialsUpdated: vi.fn(), rebind:vi.fn() });
     const description = { kind: "description" as const, launchPreparationVersion: 1 as const, projectAuthCheckVersion: 1 as const,
-      releaseResumeVersion: 1 as const, resumeLaunchInputsVersion: 1 as const, ...(kind === "codex" ? { workspaceFileReadVersion: 1 as const } : {}),
+      releaseResumeVersion: 1 as const, resumeLaunchInputsVersion: 1 as const,
+      ...(kind === "codex" ? { workspaceFileReadVersion: 1 as const, workspaceFileWriteVersion: 1 as const } : {}),
       taskId: "task", runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` } };
     const task = vi.fn(async (operation: unknown) => {
       environmentTaskOperationSchema.parse(operation);
@@ -21655,7 +21660,7 @@ describe("runnerd provider runtime wiring", () => {
       expect(state.createBackend.mock.calls.at(-1)![1]).toMatchObject({ workingDirectoryAuthority: "runner_prepared_launch", environment: {} });
       state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
       const options = state.createTransport.mock.calls.at(-1)![0];
-      const expectedTools = kind === "codex" ? [{ name: "register_deliverable" }] : [];
+      const expectedTools = kind === "codex" ? [{ name: "register_deliverable" }, { name: "download_artifact" }] : [];
       expect(state.createBackend.mock.calls.at(-1)![1]).toMatchObject({ dynamicTools: expectedTools });
       expect(options).toMatchObject({ resumeDynamicTools: expectedTools });
       const notification = { eventType: "auth.credentials.updated" } as never;
@@ -21674,14 +21679,22 @@ describe("runnerd provider runtime wiring", () => {
       const binding = state.toolAuthorityDefinitions.mock.calls.at(-1)![0] as unknown as {
         readRemoteApiFile?: (path: string, maxBytes: number) => Promise<Buffer>;
         readRemoteTaskFile?: (file: {contentRef: string;byteSize: number;sha256: string}) => Promise<Buffer>;
+        installRemoteArtifact?: (input: { destination: string; byteSize: number; sha256: string; bytes: Buffer; authorize: () => Promise<void> }) => Promise<void>;
       };
       if (kind === "codex") {
         await expect(binding.readRemoteApiFile!("proof.txt",1024)).resolves.toEqual(Buffer.from("proof"));
         await expect(binding.readRemoteTaskFile!({contentRef:"proof.txt",byteSize:5,sha256:"a".repeat(64)})).resolves.toEqual(Buffer.from("proof"));
         expect(readWorkspaceFile).toHaveBeenCalledWith("proof.txt",5);
+        const bytes = Buffer.from("proof"), sha256 = createHash("sha256").update(bytes).digest("hex");
+        const authorize = vi.fn(async () => {});
+        await binding.installRemoteArtifact!({ destination: "cases.json", byteSize: 5, sha256, bytes, authorize });
+        expect(writeWorkspaceFile).toHaveBeenCalledWith({ path: "cases.json", bytes, byteSize: 5, sha256, mode: "create" });
+        expect(authorize).toHaveBeenCalledTimes(2);
       } else {
         expect(binding.readRemoteApiFile).toBeUndefined();
         expect(binding.readRemoteTaskFile).toBeUndefined();
+        expect(binding.installRemoteArtifact).toBeUndefined();
+        expect(writeWorkspaceFile).not.toHaveBeenCalled();
       }
       expect(owner.mock.calls.at(-1)![0]).not.toHaveProperty("assets");
       const identity: Record<string, unknown> = options.prpIdentity!;
