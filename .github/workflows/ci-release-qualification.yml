@@ -11,6 +11,7 @@ on:
       - .github/workflows/pr-trusted.yml
       - .github/workflows/release-verify.yml
       - .github/workflows/merge-queue-checks.yml
+      - .github/workflows/merge-queue-maintenance.yml
       - .github/workflows/ci-release-qualification.yml
       - .github/workflows/docker.yml
       - .github/workflows/docker-merge-group.yml
@@ -18,6 +19,8 @@ on:
       - scripts/application-node-policy*
       - scripts/check-node-version-policy.mjs
       - scripts/ci/merge-queue-health*
+      - scripts/ci/merge-queue-maintenance*
+      - scripts/ci/source-verification-status*
       - scripts/ci/vitest-retry*
       - scripts/__tests__/merge-queue-checks-workflow.test.mjs
   workflow_dispatch: null
