@@ -17,7 +17,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { createNativeRunLogCoverageVerifier, formatNativeRunLogEvent } from "../native-runtime/native-run-log-export.js";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, approvals, issueApprovals, budgetReservations, caseHandoffs, cases, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, approvals, issueApprovals, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -38,7 +38,9 @@ import { STORAGE_CREDENTIALS_REJECTED_HELD_MESSAGE, STORAGE_UNAVAILABLE_CODE, ST
 import { withS3FailureDiagnostics } from "../../storage/s3-failure.js";
 import { WORKSPACE_RUNTIME_UPDATING_RETRY, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
 import { logger } from "../../middleware/logger.js";
-import { unprocessable } from "../../errors.js";
+import { forbidden, unprocessable } from "../../errors.js";
+import { continuesAutomatically } from "../continuation-cause.js";
+import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "../trust-preset-resolver.js";
 import { ACCOUNTING_CONTENTION_MESSAGE, AccountingContentionError } from "../accounting-transaction.js";
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "./run-lifecycle.js";
 import { createHeartbeatRunPreparation, ConfigurationIncompleteFailure, classifyManagedProjectAuthFailure } from "./run-preparation.js";
@@ -445,31 +447,6 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: execution } }).where(eq(heartbeatRuns.id, f.run.id));
     return { issue, native, binding, execution };
   }
-
-  it.each(["completeRun", "failRun"] as const)("settles the outgoing agent after a case handoff in %s", async operation => {
-    const f = await fixture();
-    await db.update(agents).set({ status: "running", lifecycleState: "ready" }).where(eq(agents.id, f.agent.id));
-    const [recipient] = await db.insert(agents).values({ companyId: f.agent.companyId, name: "Next phase", adapterType: "process" }).returning();
-    const [issue] = await db.insert(issues).values({ companyId: f.agent.companyId, title: "Case task", status: "in_progress", assigneeAgentId: f.agent.id }).returning();
-    const [record] = await db.insert(cases).values({ companyId: f.agent.companyId, caseNumber: 1, identifier: "CASE-1", caseType: "work", title: issue.title, workIssueId: issue.id, handoffVersion: 1 }).returning();
-    await db.insert(caseHandoffs).values({ companyId: f.agent.companyId, caseId: record.id, issueId: issue.id, version: 1,
-      fromAgentId: f.agent.id, toAgentId: recipient.id, phase: "verification", instructions: "Verify the saved work",
-      actorType: "agent", actorId: f.agent.id, sourceRunId: f.run.id, wakeupRequestId: randomUUID(), idempotencyKey: "next-phase", inputFingerprint: "next-phase", state: "awaiting_release" });
-    f.input.issueId = issue.id;
-    f.input.issueRef = issue;
-    f.deps.finalizeAgentStatus.mockImplementation(createHeartbeatAgentStatus(db).finalizeAgentStatus);
-
-    if (operation === "completeRun") await f.completion.completeRun(f.input);
-    else await f.completion.failRun(f.failure(new Error("Provider exited after the accepted handoff")));
-
-    const [settledAgent] = await db.select().from(agents).where(eq(agents.id, f.agent.id));
-    expect(settledAgent).toMatchObject({ status: operation === "completeRun" ? "idle" : "error", lastHeartbeatAt: expect.any(Date) });
-    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledOnce();
-    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), { suppressImmediateRecovery: true });
-    expect(f.deps.handleSuccessfulRunHandoff).not.toHaveBeenCalled();
-    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
-    expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0]?.status).toBe("in_progress");
-  });
 
   it("persists usage, accounting, final logs, presentation and the next task session", async () => {
     const f = await fixture();
@@ -1738,6 +1715,12 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       expect.objectContaining({ id: f.run.id }),
       expect.objectContaining({ suppressImmediateRecovery: true }),
     );
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(
+      f.agent.id,
+      "failed",
+      expect.any(String),
+      expect.objectContaining({ keepIdleOnFailure: true }),
+    );
   });
 
   it.each(["scheduled", "retry_exhausted", "not_scheduled", "scheduler_failed"] as const)(
@@ -2074,6 +2057,60 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
   const runtimeUpdating = () => workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
     message: "private provider text", data: workspaceOperationErrorData(new PluginWorkspaceOperationError("runtime_updating")) }));
 
+  it.each([true, false])("sets keepIdleOnFailure=%s for workspace_runtime_updating when retry scheduled=%s", async scheduled => {
+    const f = await fixture();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce(
+      scheduled
+        ? {
+            outcome: "scheduled",
+            run: f.run,
+            dueAt: new Date("2099-01-01T00:00:00.000Z"),
+            attempt: 1,
+            maxAttempts: 30,
+            reusedExisting: false,
+          }
+        : {
+            outcome: "not_scheduled",
+            reason: "Retry budget exhausted",
+            issueId: null,
+          },
+    );
+    await f.completion.failRunSetup(f.setup(runtimeUpdating()));
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(
+      f.agent.id,
+      "failed",
+      expect.any(String),
+      expect.objectContaining({ keepIdleOnFailure: scheduled }),
+    );
+  });
+
+  it.each([true, false])("sets keepIdleOnFailure=%s for native failRun workspace_runtime_updating when retry scheduled=%s", async scheduled => {
+    const f = await fixture({ runtimeMode: "native" });
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce(
+      scheduled
+        ? {
+            outcome: "scheduled",
+            run: f.run,
+            dueAt: new Date("2099-01-01T00:00:00.000Z"),
+            attempt: 1,
+            maxAttempts: 30,
+            reusedExisting: false,
+          }
+        : {
+            outcome: "not_scheduled",
+            reason: "Retry budget exhausted",
+            issueId: null,
+          },
+    );
+    await f.completion.failRun(f.failure(runtimeUpdating()));
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(
+      f.agent.id,
+      "failed",
+      expect.any(String),
+      expect.objectContaining({ keepIdleOnFailure: scheduled }),
+    );
+  });
+
   it.each(["fresh", "started", "retained"] as const)("waits for an updating runtime after a %s refusal instead of the two-attempt bootstrap retry", async scenario => {
     const f = await fixture({ runtimeMode: scenario === "retained" ? "native" : "legacy" });
     f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });
@@ -2138,6 +2175,139 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "configuration_incomplete",
       resultJson: { configurationIncomplete: { reason: "ai_connection_incompatible", actionUrl: `/agents/${f.agent.id}/runtime` } } });
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it("classifies low-trust secret binding denials as non-retryable binding_not_allowed instead of retryable setup_failed", async () => {
+    const f = await fixture();
+    await f.completion.failRunSetup(f.setup(unprocessable(
+      "Secret binding is outside the active low-trust boundary",
+      { code: "binding_not_allowed" },
+    )));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "binding_not_allowed",
+      error: "Secret binding is outside the active low-trust boundary",
+    });
+    expect(continuesAutomatically(failed!)).toBe(false);
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it("classifies 403 low-trust boundary scope denials as non-retryable missing_low_trust_boundary_scope", async () => {
+    const f = await fixture();
+    await f.completion.failRunSetup(f.setup(forbidden(
+      MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL,
+      { code: "missing_low_trust_boundary_scope" },
+    )));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "missing_low_trust_boundary_scope",
+      error: MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL,
+    });
+    expect(continuesAutomatically(failed!)).toBe(false);
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it("classifies pre-turn native plugin workspace grant failures as permanent workspace_provider_failed instead of native_session_interrupted", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    const pluginError = Object.assign(
+      new Error("Project storage access is unavailable or out of date; reconcile the project's storage before retrying"),
+      {
+        data: workspaceOperationErrorData(new PluginWorkspaceOperationError("storage_grant_unavailable")),
+        pluginTaskError: {
+          operation: "prepare" as const,
+          rpcErrorCode: "worker_error" as const,
+          workspaceFailureReason: "storage_grant_unavailable" as const,
+        },
+      },
+    );
+    expect(nativeSessionFailureSourceCode(pluginError)).toBe("workspace_provider_failed");
+    await f.completion.failRun(f.failure(pluginError));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "workspace_provider_failed",
+      error: "Project storage access is unavailable or out of date; reconcile the project's storage before retrying",
+      resultJson: {
+        pluginTaskError: {
+          operation: "prepare",
+          rpcErrorCode: "worker_error",
+          workspaceFailureReason: "storage_grant_unavailable",
+        },
+        workspaceProviderFailure: {
+          kind: "provider",
+          reason: "storage_grant_unavailable",
+          retryable: false,
+        },
+      },
+    });
+    expect(continuesAutomatically(failed!)).toBe(false);
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it("routes pre-turn native plugin storage_pending failures through bounded workspace_storage_pending retry", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });
+    const pluginError = Object.assign(
+      new Error("Project storage is still being prepared; retry the same workspace shortly"),
+      {
+        data: workspaceOperationErrorData(new PluginWorkspaceOperationError("storage_pending")),
+        pluginTaskError: {
+          operation: "prepare" as const,
+          rpcErrorCode: "worker_error" as const,
+          workspaceFailureReason: "storage_pending" as const,
+        },
+      },
+    );
+    expect(nativeSessionFailureSourceCode(pluginError)).toBe("workspace_storage_pending");
+    await f.completion.failRun(f.failure(pluginError));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "workspace_storage_pending",
+      error: "Project storage is still being prepared; retry the same workspace shortly",
+      resultJson: {
+        pluginTaskError: {
+          operation: "prepare",
+          rpcErrorCode: "worker_error",
+          workspaceFailureReason: "storage_pending",
+        },
+        workspaceProviderFailure: {
+          kind: "provider",
+          reason: "storage_pending",
+          retryable: true,
+        },
+      },
+    });
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+  });
+
+  it("routes pre-turn native plugin runtime_updating failures through WORKSPACE_RUNTIME_UPDATING_RETRY", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });
+    const pluginError = Object.assign(
+      new Error("The selected runtime is updating; retry the same workspace after the update"),
+      {
+        data: workspaceOperationErrorData(new PluginWorkspaceOperationError("runtime_updating")),
+        pluginTaskError: {
+          operation: "prepare" as const,
+          rpcErrorCode: "worker_error" as const,
+          workspaceFailureReason: "runtime_updating" as const,
+        },
+      },
+    );
+    expect(nativeSessionFailureSourceCode(pluginError)).toBe("workspace_runtime_updating");
+    await f.completion.failRun(f.failure(pluginError));
+    expect(await read(f.run.id)).toMatchObject({
+      status: "failed",
+      errorCode: "workspace_runtime_updating",
+    });
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id }),
+      f.agent,
+      WORKSPACE_RUNTIME_UPDATING_RETRY,
+    );
   });
 
   it.each([
@@ -2393,7 +2563,6 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         .where(eq(agents.id, fCreateErr.agent.id)).returning();
       const unreachable = () => { throw new Error("retry scheduling passed the reconciliation gate"); };
       const realRetries = createHeartbeatRetries(db, {
-        hasCaseHandoffForRun: async () => false,
         getAgent: unreachable, getRun: unreachable, resolveSessionBeforeForWakeup: unreachable,
         resolveResponsibleUserIdForRunContext: unreachable, getAgentInvokability: unreachable,
         appendRunEvent: unreachable, escalatePlanApprovalResumeFailureNeedsAttention: unreachable,

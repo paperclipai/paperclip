@@ -30,7 +30,7 @@ describe("invented-host Paperclip links", () => {
     ["an IPv6 loopback link", "[COM-2](http://[::1]:3100/COM/issues/COM-2)", "[COM-2](/COM/issues/COM-2)"],
     ["a profile page", "[Morgan](https://paperclip.local/COM/u/morgan)", "[Morgan](/COM/u/morgan)"],
     ["a link after quoted prose", "> Morgan said so.\n\nSee [COM-2](https://paperclip/COM/issues/COM-2).", "> Morgan said so.\n\nSee [COM-2](/COM/issues/COM-2)."],
-    ["a loopback link under this company's prefix in lower case", "[case](http://127.0.0.1:3100/com/cases/COM-C1)", "[case](/com/cases/COM-C1)"],
+    ["a loopback link under this company's prefix in lower case", "[status](http://127.0.0.1:3100/com/status/card-1)", "[status](/com/status/card-1)"],
   ])("rewrites %s", (_label, text, expected) => {
     expect(rewrite(text)).toBe(expected);
   });

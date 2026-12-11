@@ -224,6 +224,25 @@ export function getAvailableConnectionMethod(
     : getRecommendedConnectionMethod(methods);
 }
 
+/**
+ * Methods removed from new connection setup that remain reconnectable on the
+ * server for previously persisted connections.
+ */
+const RETIRED_RECONNECTABLE_CONNECTION_METHODS: Readonly<
+  Record<string, ReadonlySet<string>>
+> = {
+  buffer: new Set(["mcp-oauth"]),
+};
+
+export function isRetiredReconnectableConnectionMethod(
+  slug: string | null | undefined,
+  methodKey: string | null | undefined,
+): boolean {
+  return Boolean(
+    slug && methodKey && RETIRED_RECONNECTABLE_CONNECTION_METHODS[slug]?.has(methodKey),
+  );
+}
+
 export function connectionMethodSupportsAutomaticOAuth(method: ConnectionMethodDef | null | undefined): boolean {
   return method?.auth === "oauth" && (
     connectionMethodUsesManagedConnector(method)

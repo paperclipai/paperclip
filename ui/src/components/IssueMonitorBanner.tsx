@@ -118,6 +118,30 @@ export function buildMonitorSurfaceCopy(
     };
   }
 
+  if (derived.source === "scheduled-retry" && scheduledRetryReason === "runtime_update_wait") {
+    return {
+      bannerTitle: "Waiting for computer update",
+      stripTitle: "Waiting for computer update",
+      bannerMeta: ["The agent computer is applying an update. Work starts automatically when it finishes."],
+      stripMeta: ["Work starts automatically when the computer update finishes."],
+      stripHint: "You can keep sending instructions while the agent waits.",
+      tone: "info",
+      workspaceWait: true,
+    };
+  }
+
+  if (derived.source === "scheduled-retry" && scheduledRetryReason === "runner_revision_wait") {
+    return {
+      bannerTitle: "Waiting for Runner update",
+      stripTitle: "Waiting for Runner update",
+      bannerMeta: ["The remote Runner is updating to match this Paperclip version. Work starts automatically when it finishes."],
+      stripMeta: ["Work starts automatically when the Runner update finishes."],
+      stripHint: "You can keep sending instructions while the agent waits.",
+      tone: "info",
+      workspaceWait: true,
+    };
+  }
+
   if (derived.source === "scheduled-retry" && scheduledRetryReason === "workspace_busy") {
     return {
       bannerTitle: "Waiting for workspace",

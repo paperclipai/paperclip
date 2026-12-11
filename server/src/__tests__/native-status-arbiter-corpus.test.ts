@@ -20,8 +20,6 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   agents,
   assets,
-  caseHandoffs,
-  cases,
   chatConversations,
   chatEndpointResources,
   chatEndpoints,
@@ -2810,11 +2808,11 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
     }, 30_000,
   );
 
-  it.each(["work product", "work product writer", "approval", "interaction", "attachment", "event", "handoff"] as const)(
+  it.each(["work product", "work product writer", "approval", "interaction", "attachment", "event"] as const)(
     "fences reassessment against changed evidence: %s", async kind => {
       const seeded = await seedAutomaticReview();
       await dismissAutomaticCompletionReviews(db, seeded.issueId);
-      const evidenceId = randomUUID(), assetId = randomUUID(), caseId = randomUUID();
+      const evidenceId = randomUUID(), assetId = randomUUID();
       let ref = `work_product:${seeded.workProductId}`;
       const attachment = { id: evidenceId, companyId, issueId: seeded.issueId, assetId };
       const event = { companyId, agentId, runId: seeded.runId, seq: 90001, eventType: "evidence.recorded",
@@ -2836,16 +2834,6 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
         await db.insert(issueAttachments).values(attachment);
       }
       if (kind === "event") { ref = "event:90001"; await db.insert(heartbeatRunEvents).values(event); }
-      if (kind === "handoff") {
-        ref = `case-handoff:${evidenceId}`;
-        const existing = await db.select({ id: cases.id }).from(cases).where(eq(cases.companyId, companyId));
-        await db.insert(cases).values({ id: caseId, companyId, caseNumber: existing.length + 1,
-          identifier: caseId, caseType: "evidence", title: "Handoff evidence" });
-        await db.insert(caseHandoffs).values({ id: evidenceId, companyId, caseId, issueId: seeded.issueId,
-          version: 1, destinationKind: "done", phase: "complete", instructions: "Complete", actorType: "system",
-          actorId: "test", sourceRunId: seeded.runId, wakeupRequestId: randomUUID(), idempotencyKey: evidenceId,
-          inputFingerprint: evidenceId, state: "completed" });
-      }
       const [storedResult] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!));
       const result = storedResult.resultJson.result as Record<string, unknown>;
       await db.update(nativeRunResults).set({ resultJson: { ...storedResult.resultJson, result: { ...result,
@@ -2866,7 +2854,6 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
           .set({ reviewState: revoke ? "rejected" : "approved" }).where(eq(issueWorkProducts.id, seeded.workProductId));
         if (kind === "approval") await database.update(approvals).set({ status: revoke ? "rejected" : "approved" }).where(eq(approvals.id, evidenceId));
         if (kind === "interaction") await database.update(issueThreadInteractions).set({ status: revoke ? "rejected" : "accepted" }).where(eq(issueThreadInteractions.id, evidenceId));
-        if (kind === "handoff") await database.update(caseHandoffs).set({ state: revoke ? "cancelled" : "completed" }).where(eq(caseHandoffs.id, evidenceId));
         if (kind === "attachment") {
           if (revoke) await database.delete(issueAttachments).where(eq(issueAttachments.id, evidenceId));
           else await database.insert(issueAttachments).values(attachment);

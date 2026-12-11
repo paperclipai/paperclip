@@ -4,7 +4,7 @@ import { companySecrets, companySecretVersions, companySecretProposals, managedA
 import type { ToolCredentialSecretRef } from "@paperclipai/shared";
 import { connectionCredentialConfigPath } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
-import { secretService } from "./secrets.js";
+import { CONNECTION_OAUTH_TOKEN_CONFIG_PATHS, secretService } from "./secrets.js";
 
 export { connectionCredentialConfigPath } from "@paperclipai/shared";
 
@@ -193,7 +193,7 @@ export async function readConnectionGrantCredentialStates(db: Pick<Db, "select">
     const paths = new Set<string>();
     for (const ref of input.grant.credentialSecretRefs) {
       checkBudget();
-      if (!["oauth.access_token", "oauth.refresh_token"].includes(ref.configPath)) continue;
+      if (!(CONNECTION_OAUTH_TOKEN_CONFIG_PATHS as readonly string[]).includes(ref.configPath)) continue;
       if (paths.has(ref.configPath)) return;
       paths.add(ref.configPath);
       requests.push({ input, ref });

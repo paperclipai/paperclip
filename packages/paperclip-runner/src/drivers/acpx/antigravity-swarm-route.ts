@@ -171,7 +171,7 @@ export function antigravitySwarmLaunchEnvironment(
 export const ANTIGRAVITY_SWARM_DELEGATING_OPERATIONS: ReadonlySet<string> = new Set([
   "create_task", "create_issue", "create_subtask", "reassign_task", "assign_task", "set_dependencies", "delegate_task",
   "hire_agent", "create_agent", "call_api",
-  "create_project", "create_case", "update_case", "handoff_case", "create_workflow", "update_workflow",
+  "create_project",
   "update_routine", "create_routine", "create_area", "update_area", "create_responsibility", "update_responsibility",
 ]);
 

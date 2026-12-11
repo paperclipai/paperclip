@@ -3,6 +3,24 @@
   "evidenceLevel": "Official documentation and public MCP metadata; no account-bound read/write proof. Runtime discovery never expands this allowlist.",
   "methods": [
     {
+      "app": "21st-dev",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Search and retrieve components, themes, templates and logos; manage bookmarks, team libraries and profile data; generate and iterate UI when hosted AI is enabled for the account.",
+      "evidence": [
+        "https://github.com/21st-dev/magic-mcp/blob/main/README.md",
+        "https://github.com/21st-dev/magic-mcp/blob/main/llms-install.md",
+        "https://21st.dev/mcp"
+      ],
+      "reviewedAt": "2026-10-03",
+      "liveProof": "not-run",
+      "keyPermissions": "Create a fresh API key for the account agents should use at https://21st.dev/mcp. The account controls component retrieval, library/profile changes and hosted AI access. Check get_usage.aiGenerationEnabled before generation; Paperclip cannot enable paid capabilities or increase a key\u2019s permissions.",
+      "evidenceLimit": "Official setup documentation and unauthenticated protocol metadata verified; authenticated tool inventory and account-bound read/write proof remain outstanding."
+    },
+    {
       "app": "linkedin",
       "method": "managed",
       "auth": "oauth",
@@ -3132,76 +3150,22 @@
     },
     {
       "app": "buffer",
-      "method": "managed",
-      "auth": "oauth",
-      "policy": "explicit",
-      "requestedScopes": [
-        "account:read",
-        "posts:read",
-        "posts:write",
-        "ideas:read",
-        "ideas:write",
-        "offline_access"
-      ],
-      "capability": "write",
-      "supportedActions": "Read Buffer organizations, channels, posts, drafts, queue, ideas, idea groups, post templates, and tags; create, edit, and delete posts, post templates, and tags; capture ideas across the signed-in Buffer account via Paperclip Cloud's managed buffer.mcp OAuth broker profile. Post metrics (insights:read) are excluded because Buffer App Clients cannot request insights:read; unrelated account administration, channel mutation, engagement, snippet, note, and asset scopes are intentionally omitted.",
-      "evidence": [
-        "https://developers.buffer.com/guides/integrations/mcp.html",
-        "https://developers.buffer.com/guides/authentication.html",
-        "https://developers.buffer.com/guides/building-apps.html",
-        "https://developers.buffer.com/guides/post-metrics.html",
-        "https://mcp.buffer.com/.well-known/oauth-protected-resource/mcp",
-        "https://auth.buffer.com/.well-known/oauth-authorization-server"
-      ],
-      "reviewedAt": "2026-12-09",
-      "liveProof": "not-run",
-      "evidenceLimit": "Added on 2026-12-09 with companion Paperclip Cloud broker profile buffer.mcp (fixed callbacks https://my-staging.paperclip.app/v1/connector/oauth/buffer/callback and https://my.paperclip.app/v1/connector/oauth/buffer/callback) so hosted deployments avoid Buffer's DCR redirect-URI allowlist. Remains hidden until Paperclip Cloud deploys buffer.mcp with provisioned Buffer App Client credentials (Paperclip automatically falls back to mcp-api-key). Staging live proof confirming https://mcp.buffer.com/mcp accepts a Buffer App Client OAuth token and rotates refresh tokens is pending App Client registration."
-    },
-    {
-      "app": "buffer",
-      "method": "mcp-oauth",
-      "auth": "oauth",
-      "policy": "explicit",
-      "requestedScopes": [
-        "account:read",
-        "posts:read",
-        "posts:write",
-        "ideas:read",
-        "ideas:write",
-        "insights:read",
-        "offline_access"
-      ],
-      "capability": "write",
-      "supportedActions": "Read Buffer organizations, channels, posts, drafts, queue, aggregated post metrics, ideas, idea groups, post templates, tags, and assets; create, edit, and delete posts, post templates, and tags; capture ideas and upload media assets across the signed-in Buffer account. Unrelated account administration, channel mutation, engagement, snippet, and note scopes (account:write, channels:write, engagements:*, snippets:*, notes:*) are intentionally omitted.",
-      "evidence": [
-        "https://developers.buffer.com/guides/integrations/mcp.html",
-        "https://developers.buffer.com/guides/authentication.html",
-        "https://developers.buffer.com/guides/post-metrics.html",
-        "https://mcp.buffer.com/.well-known/oauth-protected-resource/mcp",
-        "https://auth.buffer.com/.well-known/oauth-authorization-server"
-      ],
-      "reviewedAt": "2026-12-09",
-      "liveProof": "2026-12-08: DCR OAuth completed in isolated local instance (http://localhost:3101/api/tools/oauth/callback), discovering 24 live MCP tools. Verified 8 live reads (get_account, list_channels, list_posts, list_ideas, list_idea_groups, list_post_templates, list_tags, get_aggregated_post_metrics confirming insights:read via DCR), temporary Ask-first park check, disposable create_post_template/get_post_template/delete_post_template and create_tag/delete_tag write+cleanup cycles, run-scoped agent gateway delivery (24 tools + standing instructions snapshot), fail-closed denials (cross-company, ungranted agent, quarantined tool, disabled connection, revoked grant), catalog refresh, forced live rotating refresh-token rotation + subsequent get_account read, and 0 secret leaks across 4 live token canaries in connection/grants/catalog/activity/server logs. 2026-12-09: Probed https://auth.buffer.com/reg directly and confirmed DCR enforces a redirect-URI allowlist: loopback and allowlisted partner web callbacks (e.g., https://claude.ai/api/mcp/auth_callback) return 201, while non-allowlisted HTTPS origins (https://paperclip.app/api/tools/oauth/callback, https://example.com/api/tools/oauth/callback) return 400 invalid_client_metadata (Invalid public MCP client registration request).",
-      "evidenceLimit": "Buffer's DCR endpoint rejects non-allowlisted HTTPS callback domains, so hosted deployments use Paperclip Cloud's managed buffer.mcp OAuth broker (when enabled) or fall back to mcp-api-key while mcp-oauth remains available for local (localhost) installs. Live DCR OAuth proof ran on a test Buffer account with zero connected social channels, so disposable write+cleanup exercised post templates and tags rather than create_post/delete_post."
-    },
-    {
-      "app": "buffer",
       "method": "mcp-api-key",
       "auth": "api_key",
       "policy": "provider-key",
       "requestedScopes": [],
       "capability": "provider-controlled",
-      "supportedActions": "Full Buffer MCP server tool surface (organizations, channels, posts, drafts, queue, aggregated post metrics, ideas, idea groups, and post templates) for the Buffer account that created the personal API key.",
+      "supportedActions": "Full Buffer MCP server tool surface (organizations, channels, posts, drafts, queue, aggregated post metrics, ideas, idea groups, post templates, tags, and assets) for the Buffer account that created the personal API key.",
       "evidence": [
         "https://developers.buffer.com/guides/integrations/mcp.html",
         "https://developers.buffer.com/guides/integrations/other-ai-tools.html",
         "https://developers.buffer.com/guides/authentication.html",
         "https://developers.buffer.com/guides/post-metrics.html"
       ],
-      "reviewedAt": "2026-12-09",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-10",
+      "liveProof": "2026-12-10: Connected a personal Buffer API key live on paperclip.staging.paperclip.app against https://mcp.buffer.com/mcp (organization connection available to Any agent), discovering all 24 Buffer MCP actions with Allowed defaults. Verified 3 live agent tool executions via the Buffer connection: get_account, list_channels, and get_aggregated_post_metrics (confirming insights:read analytics work over personal API keys).",
       "keyPermissions": "Create a personal API key in Buffer under Settings → API (https://publish.buffer.com/settings/api). Personal API keys act across every organization and channel in your Buffer account and include post metrics access.",
-      "evidenceLimit": "Acts as the automatic fallback default whenever Paperclip Cloud's buffer.mcp profile is not advertised (and the alternate method for post analytics insights:read). Verified against official Buffer MCP docs (other-ai-tools.md) and deterministic gateway tests only; account-bound live API-key proof (get_account + list_channels) is still pending."
+      "evidenceLimit": "Sole active Buffer connection method across hosted and self-hosted Paperclip deployments. Buffer's DCR OAuth endpoint rejects non-allowlisted HTTPS callback domains and https://mcp.buffer.com/mcp rejects Buffer App Client OAuth tokens with HTTP 401, so both managed and mcp-oauth methods are retired from new setup while remaining server-side compatible for already-persisted connections."
     }
   ]
 }

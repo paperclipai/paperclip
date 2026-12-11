@@ -35,6 +35,7 @@ export interface ExecutionAgentQueue {
   agentName: string;
   /** The agent's concurrency limit (runtimeConfig.heartbeat.maxConcurrentRuns, as enforced). */
   maxConcurrentRuns: number;
+  concurrencyConfigurable?: boolean;
   /** The agent's runs that are running now. */
   runningCount: number;
   /** 1-based place among the agent's queued runs; 1 starts when the next slot frees. */

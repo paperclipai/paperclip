@@ -219,7 +219,7 @@ export function taskRetryWaitMessage(reason: string): string {
 }
 
 const UNIDENTIFIED_RUNNER_STOP_MESSAGE = "Paperclip can't confirm that the previous run stopped. The server restarted after it started the agent but before it recorded the agent's process. "
-  + "If no agent is still working on this task, a board operator can confirm that it stopped, and your Retry starts right away. Your message is saved.";
+  + "If no agent is still working on this task, a user can confirm that it stopped, and your Retry starts right away. Your message is saved.";
 
 function dependencyRetryWait(dependencies: RetryDependencies): NonNullable<TaskInterruptionPresentation["retryWait"]> {
   const ids = dependencies.unresolvedBlockerIssueIds ?? [];
