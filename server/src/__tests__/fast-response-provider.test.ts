@@ -126,6 +126,24 @@ describe("fast response provider", () => {
     expect(prompt).toContain("generic filler");
     expect(prompt).not.toContain("Speak in the affirmative that you will be able to help/assist/answer the user");
   });
+  it.each([false, true])("starts with the request and preserves delivery state (queued=%s)", (queued) => {
+    const prompt = fastResponsePrompt({
+      agentName: "Paperclip QA",
+      message: "What about mobile?",
+      recent: ["Let's review the Inbox layout."],
+      queued,
+    });
+    const [instructions, context] = prompt.split("\n\n");
+    expect(instructions).toContain("Start with the user's specific request");
+    expect(instructions).toContain("do not replace them with another canned phrase");
+    expect(instructions).toContain("queued means received, not executing");
+    expect(instructions).toContain("accepted means describe intent");
+    expect(JSON.parse(context)).toMatchObject({
+      state: queued ? "queued" : "accepted",
+      message: "What about mobile?",
+      recent: ["Let's review the Inbox layout."],
+    });
+  });
   it("calls OpenRouter through the SDK with latency routing and records the charge", async () => {
     const fetch = vi.fn(async () => response(chatResponse()));
     const result = await runFastResponseProvider(

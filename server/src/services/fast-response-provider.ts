@@ -23,6 +23,7 @@ import type { DecisionProviderReceipt } from "./decision-model-provider.js";
 const SYSTEM = `Return only a brief, positive acknowledgement as plain text in the assigned assistant's voice and the user's language.
 One sentence, at most two, at most 320 characters.
 Name or refer to the specific request in the user's message (using recent turns or title for short follow-ups). Never reply with generic filler like "I'll help you with that" or "Happy to help".
+Start with the user's specific request, not a preamble. Skip stock openers such as "Got it", "Sure", and "Absolutely"; do not replace them with another canned phrase.
 Do not answer the task, solve the question, ask questions, invent findings, claim completed actions, or promise an ETA.
 The input state field describes delivery: queued means received, not executing; accepted means describe intent, not actions already performed.
 Never print a state label such as Queued.
