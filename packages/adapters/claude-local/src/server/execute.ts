@@ -411,6 +411,20 @@ export async function runClaudeLogin(input: {
 }
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+  const executionTarget = readAdapterExecutionTarget({
+    executionTarget: ctx.executionTarget,
+    legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
+  });
+  const executionTargetIsRemote = adapterExecutionTargetIsRemote(executionTarget);
+  // Local ACP cannot enforce the server-private filesystem boundary.
+  // Inspection failures must stop launch rather than silently disable protection.
+  const protectServerPrivatePaths = !executionTargetIsRemote && await fs.stat("/run/paperclip-private").then(
+    () => true,
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    },
+  );
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const engineSelection = await resolveClaudeExecutionEngineForRun(ctx);
   if (engineSelection.unavailableReason) {
@@ -426,15 +440,18 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     };
   }
   if (engineSelection.engine === "acp") {
+    if (protectServerPrivatePaths) {
+      return {
+        exitCode: 1, signal: null, timedOut: false,
+        errorCode: "adapter_engine_unavailable",
+        errorMessage: "Server-private path confinement requires engine=cli; local ACP confinement is not supported.",
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      };
+    }
     return executeClaudeAcp(ctx);
   }
 
   const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn, authToken } = ctx;
-  const executionTarget = readAdapterExecutionTarget({
-    executionTarget: ctx.executionTarget,
-    legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
-  });
-  const executionTargetIsRemote = adapterExecutionTargetIsRemote(executionTarget);
   const executionTargetIsSandbox = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox";
 
   const promptTemplate = asString(
@@ -588,9 +605,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const networkScope = parseLocalProcessNetworkScope(config.networkScope);
   const filesystemScope = parseLocalProcessFilesystemScope(config.filesystemScope);
   const localProcessSandbox: LocalProcessSandboxOptions | null =
-    (filesystemScope || networkScope) && !executionTargetIsRemote
+    (filesystemScope || networkScope || protectServerPrivatePaths) && !executionTargetIsRemote
       ? {
           workspaceDir: effectiveExecutionCwd,
+          protectServerPrivatePaths,
           filesystemScope,
           managedPaths: [
             { path: sharedClaudeConfigDir, access: "rw" },
@@ -613,7 +631,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       : null;
   if (localProcessSandbox) {
     if (filesystemScope) env.CLAUDE_CONFIG_DIR = sharedClaudeConfigDir;
-    const scopes = [filesystemScope ? "workspace filesystem" : null, networkScope ? `${networkScope} network` : null]
+    const scopes = [filesystemScope ? "workspace filesystem" : null, networkScope ? `${networkScope} network` : null, protectServerPrivatePaths ? "server-private paths" : null]
       .filter(Boolean)
       .join(" and ");
     await onLog(
