@@ -1835,6 +1835,7 @@ export async function commitNativeStatusDecision(input: {
       const expected = input.requireReassessmentSource;
       const now = Date.now();
       if (coordinator.phase === "terminal_failure" || coordinator.phase !== expected.phase ||
+          (coordinator.phase !== "committed" && coordinator.failureCode === "workspace_finalization_failed") ||
           coordinator.resultId !== expected.resultId || coordinator.assessmentId !== expected.assessmentId ||
           coordinator.decisionId !== expected.decisionId ||
           (coordinator.nextAttemptAt !== null && coordinator.nextAttemptAt.getTime() > now) ||

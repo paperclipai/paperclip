@@ -72,6 +72,7 @@ export function nativeRunProjectionNeedsRepair(projectedStatus: "succeeded" | "f
         or(
           isNotNull(heartbeatRuns.error),
           isNotNull(heartbeatRuns.errorCode),
+          eq(heartbeatRuns.livenessState, "failed"),
           isNull(heartbeatRuns.finishedAt),
           sql`${heartbeatRuns.nativePhase} is distinct from 'committed'`,
           sql`${heartbeatRuns.resultJson}->>'finalizationPhase' is distinct from 'committed'`,
@@ -94,7 +95,14 @@ export function nativeRunProjectionNeedsRepair(projectedStatus: "succeeded" | "f
       sql`${heartbeatRuns.resultJson}->>'nextAttemptAt' is not null`,
       sql`${heartbeatRuns.resultJson}->>'failureCode' is not null`,
       sql`${heartbeatRuns.resultJson}->>'originalFailureCode' is not null`,
-      and(sql`${projectedStatus} = 'succeeded'`, or(isNotNull(heartbeatRuns.error), isNotNull(heartbeatRuns.errorCode))),
+      and(
+        sql`${projectedStatus} = 'succeeded'`,
+        or(
+          isNotNull(heartbeatRuns.error),
+          isNotNull(heartbeatRuns.errorCode),
+          eq(heartbeatRuns.livenessState, "failed"),
+        ),
+      ),
     ),
     nativeRunnerOwnershipNotHeldCondition(),
   );
@@ -190,9 +198,8 @@ export async function projectCommittedRun(input: {
           ? {
               error: null,
               errorCode: null,
-
-
-
+              livenessState: sql`case when ${heartbeatRuns.livenessState} = 'failed' then null else ${heartbeatRuns.livenessState} end`,
+              livenessReason: sql`case when ${heartbeatRuns.livenessState} = 'failed' then null else ${heartbeatRuns.livenessReason} end`,
               resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
                 || ${recoveredExecutionFailureMetadata()}
                 || jsonb_build_object('finalizationPhase', 'committed', 'failureCode', null, 'originalFailureCode', null, 'nextAttemptAt', null)`,

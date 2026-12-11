@@ -51,6 +51,13 @@ export function nativeStatusReassessmentWork(db: Db) {
         eq(statusDecisions.companyId, nativeRunFinalizations.companyId), eq(statusDecisions.issueId, nativeRunFinalizations.issueId)))
       .where(and(eq(heartbeatRuns.runtimeMode, "native"), nativeRunnerOwnershipNotHeldCondition(),
         ne(nativeRunFinalizations.phase, "terminal_failure"), isNotNull(nativeRunFinalizations.resultId),
+        or(
+          eq(nativeRunFinalizations.phase, "committed"),
+          and(
+            or(isNull(nativeRunFinalizations.failureCode), ne(nativeRunFinalizations.failureCode, "workspace_finalization_failed")),
+            or(isNull(statusDecisions.reasonCode), ne(statusDecisions.reasonCode, "finalization_failed_claim_preserved")),
+          ),
+        ),
         or(isNull(nativeRunFinalizations.leaseOwner), isNotNull(nativeRunFinalizations.leaseExpiresAt)),
         sql`not coalesce(${nativeRunFinalizations.phase} = 'committed'
           and ${nativeRunFinalizations.decisionId} is not null and ${issues.lastStatusDecisionId} is not null

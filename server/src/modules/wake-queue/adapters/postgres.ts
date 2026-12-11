@@ -23,7 +23,8 @@ import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runt
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
-import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { nativeEffectiveRunTerminalStateSql } from "../../../services/native-runtime/native-accepted-outcome.js";
+import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
@@ -42,6 +43,7 @@ import {
   issueRelations,
   issues,
   nativeRunFinalizations,
+  nativeRunResults,
 } from "@paperclipai/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
@@ -914,6 +916,31 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       .where(and(eq(agents.id, run.agentId), eq(agents.companyId, issue.companyId)));
     if (agent && !["terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState)) return false;
   }
+  const [activeAcceptedResult] = await tx
+    .select({ id: nativeRunResults.id })
+    .from(nativeRunFinalizations)
+    .innerJoin(
+      nativeRunResults,
+      and(
+        eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+        eq(nativeRunResults.companyId, nativeRunFinalizations.companyId),
+        eq(nativeRunResults.issueId, nativeRunFinalizations.issueId),
+        eq(nativeRunResults.runId, nativeRunFinalizations.runId),
+        eq(nativeRunResults.schemaStatus, "accepted"),
+      ),
+    )
+    .where(
+      and(
+        eq(nativeRunFinalizations.companyId, issue.companyId),
+        eq(nativeRunFinalizations.issueId, issue.id),
+        eq(nativeRunFinalizations.runId, run.id),
+        ne(nativeRunFinalizations.phase, "terminal_failure"),
+        isNotNull(nativeRunFinalizations.resultId),
+        eq(nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson), "succeeded"),
+      ),
+    )
+    .limit(1);
+  if (activeAcceptedResult) return false;
 
   const existing = await tx
     .select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence })

@@ -2155,6 +2155,7 @@ export async function finalizeNativeRun(input: {
         sql`${heartbeatRuns.resultJson} is distinct from ${projectedResult}`,
         sql`${heartbeatRuns.error} is distinct from ${projectedError}`,
         sql`${heartbeatRuns.errorCode} is distinct from ${projectedErrorCode}`,
+        ...(clearExecutionFailure && projectedStatus === "succeeded" ? [eq(heartbeatRuns.livenessState, "failed")] : []),
         ...(input.projectRunStatus ? [
           sql`${heartbeatRuns.status} is distinct from ${projectedRunStatus}`,
           isNull(heartbeatRuns.finishedAt),
@@ -2175,6 +2176,12 @@ export async function finalizeNativeRun(input: {
           nativePhase: finalizationPhase,
           nativePhaseUpdatedAt: now,
           ...(clearExecutionFailure || providerFailure || projectsFailedStatus ? { error: projectedError, errorCode: projectedErrorCode } : {}),
+          ...(clearExecutionFailure && projectedStatus === "succeeded"
+            ? {
+                livenessState: sql`case when ${heartbeatRuns.status} = 'cancelled' or ${heartbeatRuns.livenessState} is distinct from 'failed' then ${heartbeatRuns.livenessState} else null end`,
+                livenessReason: sql`case when ${heartbeatRuns.status} = 'cancelled' or ${heartbeatRuns.livenessState} is distinct from 'failed' then ${heartbeatRuns.livenessReason} else null end`,
+              }
+            : {}),
           resultJson: projectedResult,
           updatedAt: now,
         })

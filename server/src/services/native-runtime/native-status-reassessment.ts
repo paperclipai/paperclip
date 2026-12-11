@@ -134,6 +134,18 @@ export async function reassessNativeStatusFromSource(
   if (row.coordinatorPhase === "committed" && row.decisionId && !currentDecision) {
     throw new Error("native_committed_decision_missing");
   }
+  if (row.coordinatorPhase !== "committed") {
+    if (currentDecision?.reasonCode === "finalization_failed_claim_preserved") return { kind: "unchanged" };
+    const [coordinator] = await db.select({ failureCode: nativeRunFinalizations.failureCode })
+      .from(nativeRunFinalizations)
+      .where(and(
+        eq(nativeRunFinalizations.runId, row.runId),
+        eq(nativeRunFinalizations.companyId, row.companyId),
+        eq(nativeRunFinalizations.issueId, row.issueId),
+      ))
+      .limit(1);
+    if (coordinator?.failureCode === "workspace_finalization_failed") return { kind: "unchanged" };
+  }
   if (isSupersededSource(row, currentDecisionJson, assessment?.priorDecisionId)) return { kind: "superseded" };
   const persistedProjectedVersion = Number(currentDecisionJson.projectedStatusVersion);
   const expectedProjectedVersion = currentDecision
