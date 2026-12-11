@@ -141,8 +141,6 @@ describe("remembered company paths storage", () => {
   });
 
   it("does not throw when the browser exposes localStorage as null", () => {
-    // WebKit returns null for window.localStorage once the page is no longer the
-    // active document (for example during pagehide), and when storage is blocked.
     vi.stubGlobal("localStorage", null);
 
     expect(() => rememberCompanyPath("pap", "/issues/PAP-12")).not.toThrow();

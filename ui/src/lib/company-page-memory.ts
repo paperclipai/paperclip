@@ -75,17 +75,11 @@ export function readRememberedCompanyPaths(): Record<string, string> {
     const raw = localStorage?.getItem(COMPANY_PATHS_STORAGE_KEY);
     if (raw) return JSON.parse(raw);
   } catch {
-    /* ignore */
+    return {};
   }
   return {};
 }
 
-/**
- * Best-effort: page memory is a convenience, so a write must never break the page.
- * WebKit exposes `localStorage` as null when storage is blocked or the page is no
- * longer the active document (for example during pagehide), and writes can throw
- * when storage is full or denied.
- */
 export function rememberCompanyPath(companyId: string, path: string): void {
   try {
     if (!localStorage) return;
@@ -93,6 +87,6 @@ export function rememberCompanyPath(companyId: string, path: string): void {
     paths[companyId] = path;
     localStorage.setItem(COMPANY_PATHS_STORAGE_KEY, JSON.stringify(paths));
   } catch {
-    // Keep navigating without remembering this page.
+    return;
   }
 }
