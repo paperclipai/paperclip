@@ -2,7 +2,14 @@ import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-const DIRECT_CLIPBOARD_WRITE = /navigator\.clipboard|\bexecCommand\s*(?:\?\.)?\s*\((?!\s*(['"])insertText\1\s*,)/i;
+const DIRECT_CLIPBOARD_WRITE = /navigator\.clipboard|\.\s*execCommand\b|\bexecCommand\s*(?:\?\.)?\s*\(/;
+const EDITOR_INSERT_TEXT =
+  /(?:\btypeof\s+document\.execCommand\s*===\s*(['"])function\1\s*&&\s*document\.)?\bexecCommand\s*\(\s*(['"])insertText\2\s*,/g;
+
+function hasDirectClipboardWrite(source: string): boolean {
+  return DIRECT_CLIPBOARD_WRITE.test(source.replace(EDITOR_INSERT_TEXT, ""));
+}
+
 /** Any affordance that tells the reader the copy landed (or didn't). */
 const COPY_FEEDBACK =
   /useCopyAction|useCopyToast|copyWithToast|CopyValueButton|CopyDetailsButton|setCopied|pushToast|showCopyFeedback|setCopyStatus|Copied/i;
@@ -17,10 +24,11 @@ function sourceFiles(root: URL): string[] {
 }
 
 describe("clipboard usage", () => {
-  it("allows undoable editor text insertion", () => {
-    expect(DIRECT_CLIPBOARD_WRITE.test(
-      'typeof document.execCommand === "function" && document.execCommand("insertText", false, text)',
-    )).toBe(false);
+  it.each([
+    'document.execCommand("insertText", false, text)',
+    'typeof document.execCommand === "function" && document.execCommand("insertText", false, text)',
+  ])("allows undoable editor text insertion in %s", (source) => {
+    expect(hasDirectClipboardWrite(source)).toBe(false);
   });
 
   it.each([
@@ -28,9 +36,18 @@ describe("clipboard usage", () => {
     "ownerDocument.execCommand('cut')",
     'document.execCommand(\n  "COPY"\n)',
     "document.execCommand(command)",
+    'document.execCommand.call(document, "copy")',
+    'document.execCommand.apply(document, ["cut"])',
+    "document.execCommand.bind(document)(command)",
+    "const runCommand = document.execCommand",
+    "const runCommand = ownerDocument.execCommand",
+    'typeof document.execCommand === "function"',
+    'document.execCommand.call(document, "insertText", false, text)',
+    'document.execCommand("insertText" + suffix, false, text)',
+    'typeof document.execCommand === "function"; document.execCommand("insertText", false, text)',
     "navigator.clipboard.writeText(text)",
   ])("flags direct clipboard access in %s", (source) => {
-    expect(DIRECT_CLIPBOARD_WRITE.test(source)).toBe(true);
+    expect(hasDirectClipboardWrite(source)).toBe(true);
   });
 
   it("routes core and first-party plugin copy actions through shared helpers", () => {
@@ -38,7 +55,7 @@ describe("clipboard usage", () => {
     const pluginSource = new URL("../../../packages/plugins/plugin-workspace-diff/src/ui/", import.meta.url);
     const violations = [...sourceFiles(coreSource), ...sourceFiles(pluginSource)]
       .filter((file) => !file.replaceAll("\\", "/").endsWith("/lib/clipboard.ts"))
-      .filter((file) => DIRECT_CLIPBOARD_WRITE.test(readFileSync(file, "utf8")));
+      .filter((file) => hasDirectClipboardWrite(readFileSync(file, "utf8")));
 
     expect(violations).toEqual([]);
   });
