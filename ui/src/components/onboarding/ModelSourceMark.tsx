@@ -14,6 +14,7 @@ import type { ComponentType } from "react";
  */
 const MODEL_SOURCE_BRAND_MARKS: Record<string, string> = {
   claude_local: "/brands/claude-color.svg",
+  antigravity_runtime: "/brands/apps/antigravity.svg",
 };
 
 

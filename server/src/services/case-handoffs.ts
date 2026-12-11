@@ -43,7 +43,7 @@ function canonical(value: unknown): string {
 function identity(actor: AuthorizationActor) {
   if (actor.type === "agent" && actor.agentId) return { actorType: "agent" as const, actorId: actor.agentId };
   if (actor.type === "board") return { actorType: "user" as const, actorId: actor.userId ?? "board" };
-  throw forbidden("Authenticated agent or board access required");
+  throw forbidden("Authenticated agent or user access required");
 }
 
 function companyAllowed(actor: AuthorizationActor, companyId: string) {

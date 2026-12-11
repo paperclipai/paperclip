@@ -1,14 +1,13 @@
-// One Vitest retry is a PR-only safety net for contention flakes: a test that
-// fails once under a loaded runner otherwise forces a whole-workflow re-run.
-// Every pass that needed a retry is surfaced by scripts/ci/retry-reporter.mjs.
+// One Vitest retry is a PR and merge-queue safety net for contention flakes: a
+// test that fails once under a loaded runner otherwise forces a whole-workflow
+// re-run or queue eviction. Every pass that needed a retry is surfaced by
+// scripts/ci/retry-reporter.mjs; post-merge release verification stays at 0.
 //
-// PR CI is the pr.yml caller of pr-trusted.yml. Reusable workflows inherit the
-// caller's GITHUB_WORKFLOW, so release, cloud-readiness, master and local runs
-// keep retry 0. PAPERCLIP_VITEST_RETRY overrides the default in any context;
-// set it to 0 to switch retries off, or to N for a local reproduction.
 export const vitestRetryEnvName = "PAPERCLIP_VITEST_RETRY";
 export const prWorkflowName = "PR";
+export const mergeQueueWorkflowName = "Merge queue checks";
 export const prDefaultVitestRetry = 1;
+const defaultRetryWorkflows = new Set([prWorkflowName, mergeQueueWorkflowName]);
 
 export function vitestRetryCount(env = process.env) {
   const configured = env[vitestRetryEnvName]?.trim();
@@ -19,7 +18,7 @@ export function vitestRetryCount(env = process.env) {
     }
     return parsed;
   }
-  return env.GITHUB_ACTIONS === "true" && env.GITHUB_WORKFLOW === prWorkflowName ? prDefaultVitestRetry : 0;
+  return env.GITHUB_ACTIONS === "true" && defaultRetryWorkflows.has(env.GITHUB_WORKFLOW) ? prDefaultVitestRetry : 0;
 }
 
 export function vitestRetryArgs(env = process.env) {

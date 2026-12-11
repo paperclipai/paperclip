@@ -588,6 +588,7 @@ export interface HarnessSessionRecoveryResult {
   recovered: boolean;
   session?: HarnessSession;
   reason?: string;
+  cause?: unknown;
   /** Closed runner class of a deterministic recovery failure. */
   failureClass?: RunnerRecoveryFailureClass;
   /** Set only with PROVIDER_STATE_INCOMPATIBLE: the Runner proved it holds no
@@ -595,6 +596,46 @@ export interface HarnessSessionRecoveryResult {
    * the checkpoint had no turn or runtime request in flight. */
   resumeStateUnavailable?: true;
   runnerExitConfirmed?: true;
+}
+
+export function withRecoveryCause<T extends { recovered: boolean }>(
+  result: T,
+  cause: unknown,
+): T {
+  if (cause !== undefined) {
+    Object.defineProperty(result, "cause", {
+      value: cause,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  return result;
+}
+
+function ownDescriptorValue(value: unknown, key: string): unknown {
+  if (!value || typeof value !== "object") return undefined;
+  try {
+    return Object.getOwnPropertyDescriptor(value, key)?.value;
+  } catch {
+    return undefined;
+  }
+}
+
+export function isEnvironmentTaskRunnerRevisionMismatch(error: unknown): boolean {
+  for (
+    let current = error, depth = 0;
+    current && depth < 5;
+    current = ownDescriptorValue(current, "cause"), depth += 1
+  ) {
+    const data = ownDescriptorValue(current, "data");
+    if (
+      ownDescriptorValue(data, "schema") === "paperclip/environment-task-error-code/v1" &&
+      ownDescriptorValue(data, "errorCode") === "runner_revision_mismatch"
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Reads the closed class of an authenticated runner command failure, or of a

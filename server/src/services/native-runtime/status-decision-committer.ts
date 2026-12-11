@@ -657,7 +657,7 @@ async function materializeDecisionEffect(input: {
         idempotencyKey: `native-attention:${input.decisionId}`,
         sourceRunId: input.runId,
         title: "Native attention request",
-        summary: "The native runner requires a board response.",
+        summary: "The native runner requires a user response.",
         continuationPolicy: "wake_assignee",
         payload: {
           version: 1,

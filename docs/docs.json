@@ -39,7 +39,7 @@
         "tab": "Guides",
         "groups": [
           {
-            "group": "Board Operator",
+            "group": "User guides",
             "pages": [
               "guides/board-operator/dashboard",
               "guides/board-operator/creating-a-company",

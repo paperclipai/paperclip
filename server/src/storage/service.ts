@@ -164,5 +164,23 @@ export function createStorageService(provider: StorageProvider): StorageService 
       if (!provider.abortIncompleteUploads) return 0;
       return cancellable(options?.signal, () => provider.abortIncompleteUploads!({ objectKey, signal: options?.signal }));
     },
+
+    ...(provider.presignPutObject
+      ? {
+          async presignPutObject(companyId: string, objectKey: string, options) {
+            ensureCompanyPrefix(companyId, objectKey);
+            return provider.presignPutObject!({ objectKey, ...options });
+          },
+        }
+      : {}),
+
+    ...(provider.presignGetObject
+      ? {
+          async presignGetObject(companyId: string, objectKey: string, options) {
+            ensureCompanyPrefix(companyId, objectKey);
+            return provider.presignGetObject!({ objectKey, ...options });
+          },
+        }
+      : {}),
   };
 }
