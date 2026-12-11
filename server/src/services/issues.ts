@@ -13798,8 +13798,21 @@ export function issueService(db: Db) {
       }),
 
     deleteLabel: async (id: string) => db.transaction(async tx => {
-      const [label] = await tx.select({ companyId: labels.companyId }).from(labels).where(eq(labels.id, id));
+      const [label] = await tx.select().from(labels).where(eq(labels.id, id));
       if (!label) return null;
+      if (!label.labelValue || label.labelValue === "") {
+        const tagKey = effectiveLabelCatalogKey(label);
+        await tx
+          .update(issues)
+          .set({ kvLabels: sql`${issues.kvLabels} - ${tagKey}` })
+          .where(
+            and(
+              eq(issues.companyId, label.companyId),
+              sql`jsonb_exists(${issues.kvLabels}, ${tagKey})`,
+              sql`${issues.kvLabels}->>${tagKey} = ''`,
+            ),
+          );
+      }
       await notifyStatusCardIssueChange(tx, label.companyId);
       return tx.delete(labels).where(eq(labels.id, id)).returning().then(rows => rows[0] ?? null);
     }),

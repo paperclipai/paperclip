@@ -1,5 +1,5 @@
-import { Fragment, useId, useState, type ReactNode } from "react";
-import type { Issue } from "@paperclipai/shared";
+import { Fragment, useId, useMemo, useState, type ReactNode } from "react";
+import { buildUnifiedLabelCatalogIndex, type Issue } from "@paperclipai/shared";
 import { ChevronDown, ChevronRight, GitBranch } from "lucide-react";
 import { buildIssueTree } from "../lib/issue-tree";
 import { issueFilterLabel, issueUpdatedTime } from "../lib/issue-filters";
@@ -110,6 +110,10 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
   const setCollapsed = onCollapsedIdsChange ?? setLocalCollapsed;
   const catalogCompanyId = preloadCompanyId ?? items[0]?.issue.companyId ?? null;
   const companyLabelCatalog = useOptionalCompanyLabelCatalog(catalogCompanyId);
+  const companyLabelCatalogIndex = useMemo(
+    () => (companyLabelCatalog.length > 0 ? buildUnifiedLabelCatalogIndex(companyLabelCatalog) : undefined),
+    [companyLabelCatalog],
+  );
   const byId = new Map(allItems.map(item => [item.issue.id, item]));
   const visibleById = new Map(items.map(item => [item.issue.id, item]));
   const ordered = sortIssues(items.map(item => item.issue), taskListOrderToIssueSort(sort ?? defaultTaskListSort), issue => {
@@ -166,7 +170,7 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
             ) : null,
             project: issue.project?.name,
             parentTask: parent ? <span><span className="font-mono">{parent.identifier}</span> {parent.title}</span> : undefined,
-            tags: <UnifiedRowLabelsCell issue={issue} catalog={companyLabelCatalog} />,
+            tags: <UnifiedRowLabelsCell issue={issue} catalogIndex={companyLabelCatalogIndex} />,
             worktree: branch ? <span className="inline-flex items-center gap-1.5"><GitBranch className="size-3 shrink-0" aria-hidden />{branch}</span> : undefined,
             lastUpdated: timeAgo(issueUpdatedTime(issue)),
           }}

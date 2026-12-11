@@ -255,19 +255,21 @@ export const UnifiedLabelPill = memo(function UnifiedLabelPill({
 export const UnifiedRowLabelsCell = memo(function UnifiedRowLabelsCell({
   issue,
   catalog = EMPTY_CATALOG,
+  catalogIndex,
   maxVisible = 2,
 }: {
   issue: Pick<Issue, "kvLabels" | "labels">;
   catalog?: readonly IssueLabel[];
+  catalogIndex?: UnifiedLabelCatalogIndex;
   maxVisible?: number;
 }) {
   const effectiveCatalog = useMemo(
     () => (catalog.length > 0 ? catalog : (issue.labels ?? EMPTY_CATALOG)),
     [catalog, issue.labels],
   );
-  const catalogIndex = useMemo(
-    () => buildUnifiedLabelCatalogIndex(effectiveCatalog),
-    [effectiveCatalog],
+  const resolvedCatalogIndex = useMemo(
+    () => catalogIndex ?? buildUnifiedLabelCatalogIndex(effectiveCatalog),
+    [catalogIndex, effectiveCatalog],
   );
   const entries = useMemo(() => {
     const merged = mergeLegacyLabelsIntoKvLabels(issue.kvLabels, issue.labels ?? []);
@@ -293,7 +295,7 @@ export const UnifiedRowLabelsCell = memo(function UnifiedRowLabelsCell({
           key={k}
           labelKey={k}
           value={v}
-          catalogIndex={catalogIndex}
+          catalogIndex={resolvedCatalogIndex}
           size="compact"
         />
       ))}
