@@ -187,7 +187,7 @@ WORKDIR /workspace/packages/paperclip-runner
 COPY --from=runner-artifacts-context /packages/paperclip-runner/rust-toolchain.toml ./
 COPY --from=runner-artifacts-context /packages/paperclip-runner/runner ./runner
 COPY --from=runner-artifacts-context /packages/paperclip-runner/protocol ./protocol
-COPY --from=runner-artifacts-context /packages/paperclip-runner/generated/capability/semantic-tool-contracts.json ./generated/capability/semantic-tool-contracts.json
+COPY --from=runner-artifacts-context /packages/paperclip-runner/generated/capability/semantic-tool-contracts.json ./generated/capability/
 COPY --from=runner-artifacts-context /packages/paperclip-runner/acpx-profiles.json /packages/paperclip-runner/antigravity-distributions.json ./
 # Cargo fingerprints source mtimes. Normalize them here and in the build
 # below so a fresh checkout cannot invalidate unchanged inputs.
