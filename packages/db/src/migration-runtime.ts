@@ -19,6 +19,7 @@ type EmbeddedPostgresCtor = new (opts: {
   port: number;
   persistent: boolean;
   initdbFlags?: string[];
+  postgresFlags?: string[];
   onLog?: (message: unknown) => void;
   onError?: (message: unknown) => void;
 }) => EmbeddedPostgresInstance;
@@ -143,6 +144,9 @@ async function ensureEmbeddedPostgresConnection(
     port: selectedPort,
     persistent: true,
     initdbFlags: ["--encoding=UTF8", "--locale=C", "--lc-messages=C"],
+    // Embedded clusters inherit the host `TZ` through initdb. Paperclip stores
+    // UTC instants, so keep the cluster default independent of the host.
+    postgresFlags: ["-c", "timezone=UTC"],
     onLog: logBuffer.append,
     onError: logBuffer.append,
   });

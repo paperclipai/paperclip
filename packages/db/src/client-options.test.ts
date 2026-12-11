@@ -11,7 +11,15 @@ import {
 describe("databaseClientOptionsFromEnv", () => {
   it("returns no options when nothing is set, preserving driver defaults", () => {
     expect(databaseClientOptionsFromEnv({})).toEqual({});
-    expect(postgresJsOptions(databaseClientOptionsFromEnv({}))).toEqual({});
+  });
+
+  it("pins every session to UTC so a local server zone cannot leak into timestamps", () => {
+    expect(postgresJsOptions(databaseClientOptionsFromEnv({}))).toEqual({
+      connection: { timezone: "UTC" },
+    });
+    expect(postgresJsOptions({ applicationName: "paperclip-cli" })).toEqual({
+      connection: { application_name: "paperclip-cli", timezone: "UTC" },
+    });
   });
 
   it("ignores empty values", () => {
@@ -98,13 +106,17 @@ describe("databaseClientOptionsFromEnv", () => {
       connect_timeout: 10,
       auto_select_family_attempt_timeout: 1500,
       max_lifetime: 1800,
-      connection: { application_name: "paperclip-web" },
+      connection: { application_name: "paperclip-web", timezone: "UTC" },
     });
   });
 
   it("sends a dedicated pool's statement timeout as a startup parameter", () => {
     expect(postgresJsOptions({ applicationName: "paperclip-controller-instance-lease", statementTimeoutMs: 8_000 })).toEqual({
-      connection: { application_name: "paperclip-controller-instance-lease", statement_timeout: "8000" },
+      connection: {
+        application_name: "paperclip-controller-instance-lease",
+        statement_timeout: "8000",
+        timezone: "UTC",
+      },
     });
   });
 });
@@ -119,7 +131,7 @@ describe("resolveDatabaseClientOptions", () => {
     expect(postgresJsOptions(resolveDatabaseClientOptions(databaseClientOptionsFromEnv({})))).toEqual({
       idle_timeout: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
       auto_select_family_attempt_timeout: DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
-      connection: { application_name: DEFAULT_DATABASE_APPLICATION_NAME },
+      connection: { application_name: DEFAULT_DATABASE_APPLICATION_NAME, timezone: "UTC" },
     });
   });
 

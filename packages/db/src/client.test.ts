@@ -133,6 +133,38 @@ describeEmbeddedPostgres("createDb pool defaults", () => {
   }, 30_000);
 });
 
+// A self-hosted server can run in a local zone, and PostgreSQL then keeps
+// that zone as the database default. Stored instants stay absolute, so the
+// session must not render or truncate them in the server zone.
+describeEmbeddedPostgres("createDb session time zone", () => {
+  it("uses UTC even when the database default zone is local", async () => {
+    const connectionString = await createTempDatabase();
+    const databaseName = new URL(connectionString).pathname.replace(/^\//, "");
+    const adminUrl = new URL(connectionString);
+    adminUrl.pathname = "/postgres";
+    const admin = postgres(adminUrl.toString(), { max: 1, onnotice: () => {} });
+    const quotedName = `"${databaseName.replaceAll('"', '""')}"`;
+    try {
+      await admin.unsafe(`alter database ${quotedName} set timezone to 'Asia/Shanghai'`);
+      const db = createDb(connectionString);
+      cleanups.push(async () => {
+        await db.$client.end({ timeout: 1 });
+      });
+      const [row] = await db.$client`
+        select current_setting('TimeZone') as time_zone,
+               to_char('2026-12-02T01:00:00.000Z'::timestamptz, 'YYYY-MM-DD HH24:MI:SS') as utc_wall_clock
+      `;
+      expect(row?.time_zone).toBe("UTC");
+      // An unqualified timestamptz renders in the session zone; a UTC pin
+      // keeps a 01:00Z instant at 01:00 instead of 09:00 local.
+      expect(row?.utc_wall_clock).toBe("2026-12-02 01:00:00");
+    } finally {
+      await admin.unsafe(`alter database ${quotedName} reset timezone`);
+      await admin.end({ timeout: 1 });
+    }
+  }, 30_000);
+});
+
 describeEmbeddedPostgres("resetPostgresDatabase", () => {
   it("recreates an existing database so stale tables are removed", async () => {
     const connectionString = await createTempDatabase();

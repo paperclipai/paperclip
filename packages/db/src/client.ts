@@ -20,7 +20,10 @@ const PROJECT_ENVIRONMENT_OVERLAP = {
 } as const;
 
 function createUtilitySql(url: string) {
-  return postgres(url, { max: 1, onnotice: () => {} });
+  // Utility and migration sessions must see the same UTC session zone as the
+  // application pools; a migration that reads the clock must not inherit a
+  // local server default.
+  return postgres(url, { max: 1, connection: { timezone: "UTC" }, onnotice: () => {} });
 }
 
 type RegisteredPostgresClient = ReturnType<typeof postgres>;
@@ -294,10 +297,17 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
     driverOptions.auto_select_family_attempt_timeout = options.connectAttemptTimeoutMs;
   }
   if (options.maxLifetimeSeconds !== undefined) driverOptions.max_lifetime = options.maxLifetimeSeconds;
-  const connection: Record<string, string> = {};
+  // Every timestamp Paperclip stores is a UTC instant. Pin the session zone so a
+  // server whose default zone is local—inherited from the host `TZ` at
+  // `initdb`, or set by an operator with `ALTER DATABASE ... SET timezone`—
+  // cannot make session-scoped SQL (`current_date`, `date_trunc(...)`, or an
+  // unqualified `to_char(...)`) render or truncate local wall-clock values under
+  // a `+00` label. Display-time conversion belongs to the client, not the
+  // database session.
+  const connection: Record<string, string> = { timezone: "UTC" };
   if (options.applicationName !== undefined) connection.application_name = options.applicationName;
   if (options.statementTimeoutMs !== undefined) connection.statement_timeout = String(options.statementTimeoutMs);
-  if (Object.keys(connection).length) driverOptions.connection = connection;
+  driverOptions.connection = connection;
   return driverOptions;
 }
 
