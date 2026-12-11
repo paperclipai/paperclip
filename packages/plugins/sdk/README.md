@@ -196,7 +196,7 @@ Subscribe in `setup` with `ctx.events.on(name, handler)` or `ctx.events.on(name,
 | `issue.document.created`, `issue.document.updated`, `issue.document.deleted` | issue |
 | `issue.relations.updated`, `issue.checked_out`, `issue.released`, `issue.assignment_wakeup_requested` | issue |
 | `agent.created`, `agent.updated`, `agent.status_changed` | agent |
-| `agent.run.started`, `agent.run.finished`, `agent.run.failed`, `agent.run.cancelled` | run |
+| `agent.run.started`, `agent.run.finished`, `agent.run.failed`, `agent.run.cancelled`, `agent.run.permission_requested` | run |
 | `goal.created`, `goal.updated` | goal |
 | `approval.created`, `approval.decided` | approval |
 | `budget.incident.opened`, `budget.incident.resolved` | budget_incident |
