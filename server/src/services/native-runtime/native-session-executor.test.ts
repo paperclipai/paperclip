@@ -20453,7 +20453,7 @@ describe("runnerd provider runtime wiring", () => {
     },
   );
 
-  it.each(["probe-timeout", "corrupt-warm-transition", "foreign-runner-identity"] as const)(
+  it.each(["probe-timeout", "corrupt-warm-transition", "corrupt-warm-transition-activated", "foreign-runner-identity"] as const)(
     "refuses a staged remote replacement when stop proof fails closed (%s)",
     async failureMode => {
       const current = scopedNativeExecution(`staged-replacement-refuse-${failureMode}`);
@@ -20486,10 +20486,97 @@ describe("runnerd provider runtime wiring", () => {
       await controller.stop();
 
       const corePath = join(root, "control-plane", "control-plane-state.json");
-      const savedControlBytes = await readFile(corePath, "utf8");
-      const savedControl = JSON.parse(savedControlBytes) as {
+      let savedControlBytes = await readFile(corePath, "utf8");
+      const savedControl = JSON.parse(savedControlBytes) as Record<string, unknown> & {
         stagedRunAttachment: { templateDigest: string };
       };
+      let activatedControlBytes: string | null = null;
+      if (failureMode === "corrupt-warm-transition-activated") {
+        const canonical = (value: unknown): string => Array.isArray(value)
+          ? `[${value.map(canonical).join(",")}]`
+          : value && typeof value === "object"
+            ? `{${Object.keys(value).sort().filter(key => (value as Record<string, unknown>)[key] !== undefined)
+                .map(key => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(",")}}`
+            : JSON.stringify(value);
+        const digest = (value: unknown) => createHash("sha256").update(canonical(value)).digest("hex");
+        const expiresAtUnixMs = Date.now() + 300_000;
+        const leaseId = "lease-warm-refuse";
+        const credentialId = "cred-warm-refuse";
+        const commandId = `cmd-attach-${randomUUID()}`;
+        const commandWire = {
+          schema: "paperclip.prp.command.v3",
+          commandId,
+          controllerSeq: 1,
+          type: "run.attach",
+          payload: {
+            provider: { kind: "codex", instructions: "prepared attachment grant" },
+            paperclipNextAuthority: {
+              identity: targetIdentity,
+              connection: { mode: "external" },
+            },
+          },
+          issuedAt: new Date().toISOString(),
+          deadlineAt: null,
+          precondition: null,
+        };
+        const attachResult = {
+          status: "completed",
+          commandId,
+          commandType: "run.attach",
+          controllerSeq: 1,
+          result: {},
+        };
+        const receiptBody = {
+          schema: "paperclip.runner.warm-transition.v1",
+          oldIdentity: sourceIdentity,
+          newIdentity: targetIdentity,
+          commandId,
+          controllerSeq: 1,
+          commandFingerprint: digest(commandWire),
+          resultDigest: digest(attachResult),
+          oldAckedSourceSeq: 0,
+          connection: { mode: "external" },
+          runnerVersion,
+          runnerDigest,
+          leaseId,
+          leaseExpiresAtUnixMs: expiresAtUnixMs,
+          leaseRevocationEpoch: 0,
+        };
+        const receipt = { ...receiptBody, transitionId: digest(receiptBody) };
+        const warmCommand = { ...commandWire, status: "completed", result: attachResult };
+        const leaseRecord = {
+          credentialId,
+          leaseId,
+          authKeyDigest: `sha256:${"b".repeat(64)}`,
+          identity: targetIdentity,
+          protocolVersion: 3,
+          runnerVersion,
+          runnerDigest,
+          issuedAt: new Date().toISOString(),
+          expiresAt: new Date(expiresAtUnixMs).toISOString(),
+          expiresAtUnixMs,
+          revocationEpoch: 0,
+          revokedAt: null,
+        };
+        activatedControlBytes = JSON.stringify({
+          ...savedControl,
+          identity: targetIdentity,
+          stagedRunAttachment: {
+            sourceIdentity,
+            targetIdentity,
+            templateDigest: savedControl.stagedRunAttachment.templateDigest,
+            commandId,
+          },
+          commands: [warmCommand],
+          leases: { [credentialId]: leaseRecord },
+          completedWarmTransition: {
+            receipt,
+            phase: "activated",
+            credentialId,
+            command: warmCommand,
+          },
+        });
+      }
       const restore = vi.spyOn(runnerCheckpoint, "restoreNativeRunnerCheckpoint").mockResolvedValue(null);
       const header = vi.spyOn(runnerCheckpoint, "loadNativeRunnerCheckpointHeader").mockResolvedValue("staged header");
       const verify = vi.spyOn(stagedAttachmentRecovery, "resolveNativeStagedAttachmentRecovery").mockResolvedValue({
@@ -20526,9 +20613,18 @@ describe("runnerd provider runtime wiring", () => {
         if (replacementPhase && script.includes("base64")) {
           const statePayload = failureMode === "corrupt-warm-transition"
             ? { ...sourceRunnerState, warmTransition: { phase: "prepared", bad: true } }
-            : failureMode === "foreign-runner-identity"
-              ? { ...sourceRunnerState, runId: "foreign-unrecognized-run" }
-              : sourceRunnerState;
+            : failureMode === "corrupt-warm-transition-activated"
+              ? {
+                  ...durableRunnerState(targetIdentity, "suspended"),
+                  schema: "paperclip.runner.durable.state.warm-transition.v1",
+                  outbox: [],
+                  pendingTerminalDelivery: null,
+                  pendingProviderCleanup: null,
+                  warmTransition: { phase: "activating", bad: true },
+                }
+              : failureMode === "foreign-runner-identity"
+                ? { ...sourceRunnerState, runId: "foreign-unrecognized-run" }
+                : sourceRunnerState;
           return { exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify(statePayload)).toString("base64") };
         }
         return {
@@ -20580,6 +20676,10 @@ describe("runnerd provider runtime wiring", () => {
         },
       });
 
+      if (activatedControlBytes !== null) {
+        savedControlBytes = activatedControlBytes;
+        await writeFile(corePath, savedControlBytes);
+      }
       replacementPhase = true;
       await expect(backend.openReplacementSession!({ identity: nativeIdentity } as never, {} as never))
         .rejects.toThrow("native_runner_replacement_stop_unproven");

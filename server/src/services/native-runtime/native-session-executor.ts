@@ -7626,22 +7626,6 @@ async function stopRemoteRunnerForReplacement(input: {
   const matchesIdentity = (candidate: Record<string, unknown> | null, expected: DurableRecoveryIdentity) =>
     candidate !== null && Object.entries(expected).every(([key, value]) => candidate[key] === value);
 
-  const latestControlIdentity = latestControlPlane ? record(latestControlPlane.identity) : null;
-  if (
-    matchesIdentity(latestControlIdentity, staged.targetIdentity) &&
-    latestControlPlane?.warmTransition == null &&
-    (latestControlPlane?.stagedRunAttachment == null ||
-      inspectStagedRunAttachment(latestControlPlane, staged.targetIdentity) !== null)
-  ) {
-    return stopStaleRemoteRunnerBeforeBootstrap({
-      execution: input.execution,
-      runnerExecutionTarget: target,
-      identity: { ...staged.targetIdentity },
-      runId: staged.targetIdentity.runId,
-      onLog: input.onLog,
-    });
-  }
-
   let runnerState: Record<string, unknown>;
   try {
     runnerState = await readRemoteRunnerState({
@@ -7661,11 +7645,27 @@ async function stopRemoteRunnerForReplacement(input: {
         expectedRunnerDigest: staged.runnerDigest,
       })
     : null;
-  if (!warm && (latestControlPlane?.warmTransition != null || runnerState.warmTransition != null)) {
+  const hasWarmTransitionEvidence = (state: Record<string, unknown> | null) =>
+    state !== null && (
+      state.warmTransition != null ||
+      state.schema === "paperclip.runner.durable.control-plane-state.warm-transition.v1" ||
+      state.schema === "paperclip.runner.durable.state.warm-transition.v1"
+    );
+  if (!warm && (hasWarmTransitionEvidence(latestControlPlane) || hasWarmTransitionEvidence(runnerState))) {
     return "stop_unproven";
   }
 
+  const latestControlIdentity = latestControlPlane ? record(latestControlPlane.identity) : null;
+  const activatedTarget =
+    matchesIdentity(latestControlIdentity, staged.targetIdentity) &&
+    (latestControlPlane?.stagedRunAttachment == null ||
+      inspectStagedRunAttachment(latestControlPlane, staged.targetIdentity) !== null) &&
+    matchesIdentity(runnerState, staged.targetIdentity)
+      ? staged.targetIdentity
+      : null;
+
   const verificationIdentity = warm?.runnerIdentity
+    ?? activatedTarget
     ?? (matchesIdentity(runnerState, staged.protocolIdentity) ? staged.protocolIdentity : null);
   if (!verificationIdentity) return "stop_unproven";
 
