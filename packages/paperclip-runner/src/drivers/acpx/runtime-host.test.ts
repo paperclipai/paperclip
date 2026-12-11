@@ -1116,6 +1116,49 @@ describe("ACPX runtime host", () => {
     } finally { await host.close({ reason: "tool preload verified" }); }
   });
 
+  it.each(["antigravity", "codex"] as const)("lists callable connected-app names for %s", async agent => {
+    const fixture = await hostFixture();
+    const model = agent === "antigravity" ? "gemini-4-argon-medium" : "gpt-5.6-sol";
+    const names = [
+      "app_mcp_app_gallery_gith_list_commits_000000000001",
+      "app_mcp_app_gallery_gith_list_branches_000000000002",
+      "app_mcp_app_gallery_gith_list_branches_000000000003",
+    ];
+    const inputSchema = { type: "object", properties: { query: { type: "string" } } };
+    const handler = vi.fn(async () => ({ ok: true }));
+    let opened: AcpxRuntimePortOpenOptions | undefined;
+    const host = await AcpxRuntimeHost.open({
+      ...fixture.options, agent, model, permissionMode: "approve-all", assignedMcpTransport: "prp",
+      environment: agent === "antigravity" ? { GEMINI_API_KEY: "fixture" } : { PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET: "{}" },
+      semanticTools: { tools: names.map(name => ({ name, description: name, inputSchema })), handler },
+    }, fixture.dependencies({ openRuntime: async options => {
+      opened = options;
+      return runtimePort({ getStatus: async () => ({ models: { currentModelId: model, availableModelIds: [model] } }) });
+    } }));
+    try {
+      const bridge = urlBridge(opened!.mcpServers.find(server => server.runnerOwned));
+      let id = 0;
+      const request = async (method: string, params?: Record<string, unknown>) => {
+        const response = await fetch(bridge.url, {
+          method: "POST", headers: { Authorization: `Bearer ${bridge.bearerToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
+        });
+        return (await response.json()).result;
+      };
+      const listed = (await request("tools/list")).tools as Array<{ name: string; description: string; inputSchema: unknown }>;
+      for (const original of names) {
+        const tool = listed.find(entry => entry.description === original)!;
+        expect(tool.inputSchema).toEqual(inputSchema);
+        if (agent === "antigravity") expect(`mcp_paperclip_${tool.name}`.length).toBeLessThanOrEqual(64);
+        if (agent === "codex" || original.length === 50) expect(tool.name).toBe(original);
+        expect(opened!.paperclipTools).toContain(tool.name);
+        const args = { query: "main" };
+        expect((await request("tools/call", { name: tool.name, arguments: args })).isError).not.toBe(true);
+        expect(handler).toHaveBeenLastCalledWith(expect.objectContaining({ tool: original, arguments: args }));
+      }
+    } finally { await host.close({ reason: "connected-app names verified" }); }
+  });
+
   it("gives the Antigravity Plan-mode gate the bridge's served catalog, finish and block included", async () => {
     const fixture = await hostFixture();
     let opened: AcpxRuntimePortOpenOptions | undefined;
