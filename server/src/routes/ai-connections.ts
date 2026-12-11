@@ -156,6 +156,14 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     if (provider === "google" ? (hostedGoogleLoginAvailable() || localLoginAvailable()) : localLoginAvailable()) return;
     throw unprocessable("Server-host subscription sign-in is unavailable on this hosted instance. Choose a supported sign-in environment or use an API key.");
   }
+  function isAmbientHostOperator(req: Request) {
+    return options.deploymentMode !== "authenticated" && req.actor.type === "board" && req.actor.source === "local_implicit";
+  }
+  function assertAmbientHostOperator(req: Request) {
+    if (!isAmbientHostOperator(req)) {
+      throw forbidden("Only the local host operator in local_trusted mode can use an existing host CLI login.");
+    }
+  }
   const router = Router();
   const managementGuard = connectionManagementGuard(db, "ai");
   const service = aiConnectionService(db);
@@ -205,7 +213,18 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     assertLocalLoginAvailable(intent.provider);
     const userId = await assertAiConnectionCreateAccess(db, req, companyId, intent);
     res.setHeader("Cache-Control", "no-store");
-    res.json(await localLogin.check(companyId, userId, intent, localSessionId));
+    const status = await localLogin.check(companyId, userId, intent, localSessionId);
+    if (!isAmbientHostOperator(req)) delete status.canUseExistingLogin;
+    res.json(status);
+  });
+  router.post("/companies/:companyId/ai-connections/local/existing", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/local/existing", { personal: true }), validate(localAiConnectionSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    const { localSessionId: _ignored, ...intent } = localAiConnectionSchema.parse(req.body);
+    assertLocalLoginAvailable(intent.provider);
+    const userId = await assertAiConnectionCreateAccess(db, req, companyId, intent);
+    assertAmbientHostOperator(req);
+    res.setHeader("Cache-Control", "no-store");
+    res.status(201).json(await localLogin.useExistingLogin(companyId, userId, intent, connectionRequestContext(req)));
   });
   router.delete("/companies/:companyId/ai-connections/local/attempts/:sessionId", managementGuard("connections:configure", "DELETE /companies/:companyId/ai-connections/local/attempts/:sessionId", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);

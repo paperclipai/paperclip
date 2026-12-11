@@ -292,8 +292,10 @@ export async function prepareManagedAiRuntime(
         "The selected default changed. Retry this execution.",
       );
     const credentialRef = selection.grant.credentialSecretRefs.find((ref) => ref.configPath === "ai.credential");
-    const routing = aiConnectionMetadataSchema.parse(selection.connection.config.ai).routing;
-    const noAuth = routing?.auth === "none";
+    const metadata = aiConnectionMetadataSchema.parse(selection.connection.config.ai);
+    const routing = metadata.routing;
+    const ambientLocalLogin = metadata.ambientLocalLogin === true;
+    const noAuth = routing?.auth === "none" || ambientLocalLogin;
     if (!noAuth && !credentialRef) throw unprocessable("The selected AI credential is unavailable");
     const readFreshness = async () => {
       if (!credentialRef) return undefined;
@@ -335,10 +337,13 @@ export async function prepareManagedAiRuntime(
     const providerHome = path.join(home, "provider");
     await mkdir(providerHome, { mode: 0o700 });
     if (retainedCleanupScope) releaseCredentialHome = bindRetainedAiCredentialHome(providerHome, retainedCleanupScope);
+    const blankedAuthEnv = ambientLocalLogin
+      ? ambientLocalBlankedEnv(input.binding.provider === "anthropic" ? ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"] : [])
+      : Object.fromEntries(AI_AUTH_ENV_KEYS.map((key) => [key, ""]));
     const env: Record<string, unknown> = {
       ...stripAiAuthBindings(input.config.env),
-      ...Object.fromEntries(AI_AUTH_ENV_KEYS.map((key) => [key, ""])),
-      ...managedAiHomeEnvironment(home),
+      ...blankedAuthEnv,
+      ...(ambientLocalLogin ? {} : managedAiHomeEnvironment(home)),
       ...(input.binding.provider === "github" ? { GH_TOKEN: "", GITHUB_TOKEN: "" } : {}),
     };
     const capability =
@@ -355,7 +360,7 @@ export async function prepareManagedAiRuntime(
         { mode: 0o600 },
       );
     if (!routing && subscriptionFile && !antigravitySubscription) await writeFile(authFile, value, { mode: 0o600 });
-    else if (!routing && !subscriptionFile) env[capability.envKey] = value;
+    else if (!routing && !subscriptionFile && !ambientLocalLogin) env[capability.envKey] = value;
     if (
       !routing && input.binding.provider === "openai" && harness === "codex_local" &&
       selection.attribution.method === "api_key"
@@ -412,7 +417,7 @@ export async function prepareManagedAiRuntime(
       if (projected.codexConfig) await writeFile(path.join(providerHome, "config.toml"), 'cli_auth_credentials_store = "file"\n' + projected.codexConfig, { mode: 0o600 });
     }
     const attribution = { ...selection.attribution } as typeof selection.attribution & { subscriptionId?: string };
-    if (attribution.method === "subscription") {
+    if (attribution.method === "subscription" && !ambientLocalLogin) {
       const subscription = {
         companyId: input.companyId, connectionId: selection.connection.id, grantId: selection.grant.id,
         provider: selection.attribution.provider, name: selection.connection.name,
@@ -665,4 +670,11 @@ export async function withManagedAiProbe<T>(
       }
     }
   }
+}
+
+export function ambientLocalBlankedEnv(keptKeys: readonly string[] = []): Record<string, string> {
+  const kept = new Set(keptKeys);
+  return Object.fromEntries(
+    AI_AUTH_ENV_KEYS.filter((key) => !kept.has(key)).map((key) => [key, ""]),
+  );
 }

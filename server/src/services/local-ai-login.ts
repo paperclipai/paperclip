@@ -1,3 +1,4 @@
+import { ambientLocalBlankedEnv } from "./ai-connection-runtime.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { randomUUID } from "node:crypto";
@@ -10,6 +11,7 @@ import { browserCodeSchema, type AiConnectionLoginIntent, type LocalAiLoginAttem
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { notFound, unprocessable } from "../errors.js";
 import { aiConnectionService } from "./ai-connections.js";
+import { requireServerAdapter } from "../adapters/index.js";
 import { environmentService } from "./environments.js";
 import { readVerifiedLocalAiCredentialDetails } from "./local-ai-credentials.js";
 import { logActivity } from "./activity-log.js";
@@ -59,6 +61,17 @@ registerIdleLocalWorkProbe(() => browserRetirements.size || deferredRetirements.
 
 /** Local sign-ins share the durable attempt/credential lifecycle, but never seed
  * their home from the operator's rotating CLI credential. */
+const AMBIENT_CLAUDE_KEPT_ENV_KEYS = ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"] as const;
+
+function canUseAmbientClaudeLogin(intent: Pick<AiConnectionLoginIntent, "provider" | "method" | "ownership">): boolean {
+  return (
+    process.platform === "win32" &&
+    intent.provider === "anthropic" &&
+    intent.method === "subscription" &&
+    intent.ownership === "personal"
+  );
+}
+
 export function localAiLoginService(db: Db) {
   const scope = databaseWorkScopeKey(db);
   function retirementReady(id: string) {
@@ -311,6 +324,7 @@ export function localAiLoginService(db: Db) {
     } catch {
       const login = id ? browserLogins.get(id) : undefined;
       return { status: "sign_in_required", authorizationUrl: login?.authorizationUrl, code: login?.code,
+        ...(canUseAmbientClaudeLogin(intent) ? { canUseExistingLogin: true } : {}),
         ...(!login
           ? { error: "The server restarted during sign-in. Start sign-in again." }
           : login?.outcome
@@ -457,5 +471,29 @@ export function localAiLoginService(db: Db) {
     });
     deferredRetirements.delete(id);
   }
-  return { start, check, submitCode, complete, cancel, reapExpired, nextCleanupAt, subscribeCleanupReady };
+  async function useExistingLogin(
+    companyId: string,
+    userId: string,
+    intent: AiConnectionLoginIntent,
+    managementContext?: ConnectionManagementContext,
+  ) {
+    if (!canUseAmbientClaudeLogin(intent)) {
+      throw unprocessable("Using an existing local login is only supported for personal Claude Code subscriptions on Windows.");
+    }
+    await managementContext?.reauthorize();
+    const probe = await requireServerAdapter("claude_local").testEnvironment({
+      companyId,
+      adapterType: "claude_local",
+      config: {
+        managedAiConnection: { method: "subscription" },
+        env: ambientLocalBlankedEnv(AMBIENT_CLAUDE_KEPT_ENV_KEYS),
+      },
+    });
+    const passed = probe.checks.some((check) => check.code === "claude_hello_probe_passed" && check.level === "info");
+    if (!passed) {
+      throw unprocessable("No working local Claude Code login was detected on this machine. Run `claude` in your terminal to sign in, then try again.");
+    }
+    return aiConnectionService(db).save(companyId, userId, { ...intent, ambientLocalLogin: true }, "", undefined, undefined, managementContext);
+  }
+  return { start, check, submitCode, complete, useExistingLogin, cancel, reapExpired, nextCleanupAt, subscribeCleanupReady };
 }

@@ -614,4 +614,62 @@ describe("session replay", () => {
     );
     expect(container.querySelector("a")).toBeNull();
   });
+
+  it("renders the Use existing login button when canUseExistingLogin is true", async () => {
+    const useExistingLogin = vi.fn().mockResolvedValue(undefined);
+    const container = await render(
+      <LocalProviderLoginInstructions
+        adapterType="claude_local"
+        login={{
+          ...login,
+          canUseExistingLogin: true,
+          useExistingLogin,
+        }}
+      />,
+    );
+    const button = Array.from(container.querySelectorAll("button")).find((b) => b.textContent === "Use existing login");
+    expect(button).not.toBeUndefined();
+    button!.click();
+    expect(useExistingLogin).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders Use existing login in the onboarding retry card and shows Checking existing login? when busy", async () => {
+    const useExistingLogin = vi.fn().mockResolvedValue(undefined);
+    const container = await render(
+      <OnboardingSignInMark.Provider value={true}>
+        <LocalProviderLoginInstructions
+          adapterType="claude_local"
+          login={{
+            ...login,
+            error: "Browser sign-in failed",
+            canUseExistingLogin: true,
+            useExistingLogin,
+          }}
+        />
+      </OnboardingSignInMark.Provider>,
+    );
+    const button = Array.from(container.querySelectorAll("button")).find((b) => b.textContent === "Use existing login");
+    expect(button).not.toBeUndefined();
+    expect(button!.disabled).toBe(false);
+    button!.click();
+    expect(useExistingLogin).toHaveBeenCalledTimes(1);
+
+    const busyContainer = await render(
+      <OnboardingSignInMark.Provider value={true}>
+        <LocalProviderLoginInstructions
+          adapterType="claude_local"
+          login={{
+            ...login,
+            error: "Browser sign-in failed",
+            canUseExistingLogin: true,
+            usingExistingLogin: true,
+            useExistingLogin,
+          }}
+        />
+      </OnboardingSignInMark.Provider>,
+    );
+    const busyButton = Array.from(busyContainer.querySelectorAll("button")).find((b) => b.textContent?.includes("Checking existing login"));
+    expect(busyButton).not.toBeUndefined();
+    expect(busyButton!.disabled).toBe(true);
+  });
 });

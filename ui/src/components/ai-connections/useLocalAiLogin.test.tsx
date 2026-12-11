@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useLocalAiLogin } from "./useLocalAiLogin";
 import { LocalProviderLoginInstructions } from "../AdapterLoginChrome";
 
-const api = vi.hoisted(() => ({ startLocalLogin: vi.fn(), checkLocalLogin: vi.fn(), submitLocalLoginCode: vi.fn(), cancelLocalLogin: vi.fn(), connectLocal: vi.fn() }));
+const api = vi.hoisted(() => ({ startLocalLogin: vi.fn(), checkLocalLogin: vi.fn(), submitLocalLoginCode: vi.fn(), cancelLocalLogin: vi.fn(), connectLocal: vi.fn(), useExistingLocalLogin: vi.fn() }));
 vi.mock("@/api/ai-connections", () => ({ aiConnectionsApi: api }));
 let root: ReturnType<typeof createRoot>;
 let host: HTMLDivElement;
@@ -199,4 +199,21 @@ it("immediately triggers check after submitting a hosted Google redirect URL", a
   await vi.waitFor(() => expect(api.submitLocalLoginCode).toHaveBeenCalledWith("company", "attempt-1", "http://127.0.0.1:41234/?state=hosted&code=abc123"));
   await vi.waitFor(() => expect(api.checkLocalLogin).toHaveBeenCalledTimes(2));
   await vi.waitFor(() => expect(host.textContent).toContain("hosted.user@example.test is signed in"));
+});
+
+it("connects with an existing local login when canUseExistingLogin is true", async () => {
+  api.checkLocalLogin.mockResolvedValueOnce({
+    status: "sign_in_required",
+    canUseExistingLogin: true,
+    error: "Browser sign-in unavailable",
+  });
+  api.useExistingLocalLogin.mockResolvedValueOnce({ connectionId: "conn-existing", grantId: "grant-existing" });
+  flushSync(() => root.render(<Harness provider="anthropic" />));
+  await vi.waitFor(() =>
+    expect(Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Use existing login")).not.toBeUndefined(),
+  );
+  flushSync(() => Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Use existing login")!.click());
+  await vi.waitFor(() => expect(api.useExistingLocalLogin).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(api.cancelLocalLogin).toHaveBeenCalledWith("company", "attempt-1"));
+  await vi.waitFor(() => expect(host.textContent).toContain("Existing Claude Code login is signed in"));
 });

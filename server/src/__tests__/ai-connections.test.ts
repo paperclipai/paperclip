@@ -1,3 +1,4 @@
+import * as serverAdapters from "../adapters/index.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
@@ -3499,6 +3500,169 @@ describe("AI connection recovery delivery", () => {
       }
     }, 30000,
   );
+
+  it("persists and clears ambientLocalLogin on save/reconnect and returns empty credential()", async () => {
+    const owner = "ambient-claude-owner";
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalId: owner,
+      principalType: "user",
+      status: "active",
+      membershipRole: "member",
+    });
+
+    const saved = await service.save(
+      companyId,
+      owner,
+      {
+        provider: "anthropic",
+        method: "subscription",
+        name: "Ambient Claude DB Test",
+        ownership: "personal",
+        allAgents: false,
+        agentIds: [agentId],
+        ambientLocalLogin: true,
+      },
+      "",
+    );
+    const [inserted] = await db.select().from(toolConnections).where(eq(toolConnections.id, saved.connectionId));
+    expect((inserted.config.ai as Record<string, unknown>).ambientLocalLogin).toBe(true);
+
+    const selected = await service.select({
+      companyId,
+      userId: owner,
+      agentId,
+      adapterType: "claude_local",
+      binding: { provider: "anthropic", method: "subscription", mode: "responsible_user" },
+    });
+    expect(selected.connection.id).toBe(saved.connectionId);
+    expect(await service.credential(selected)).toBe("");
+    expect(await service.runtimeCredential(selected)).toBe("");
+
+    // Reconnect with a non-ambient credential clears ambientLocalLogin
+    await service.save(
+      companyId,
+      owner,
+      {
+        connectionId: saved.connectionId,
+        provider: "anthropic",
+        method: "subscription",
+        name: "Ambient Claude DB Test",
+        ownership: "personal",
+        allAgents: false,
+        agentIds: [agentId],
+      },
+      "sk-ant-oat01-reconnected-token",
+    );
+    const [cleared] = await db.select().from(toolConnections).where(eq(toolConnections.id, saved.connectionId));
+    expect((cleared.config.ai as Record<string, unknown>).ambientLocalLogin).toBeUndefined();
+
+    // Reconnect with ambientLocalLogin: true sets the flag again
+    await service.save(
+      companyId,
+      owner,
+      {
+        connectionId: saved.connectionId,
+        provider: "anthropic",
+        method: "subscription",
+        name: "Ambient Claude DB Test",
+        ownership: "personal",
+        allAgents: false,
+        agentIds: [agentId],
+        ambientLocalLogin: true,
+      },
+      "",
+    );
+    const [restored] = await db.select().from(toolConnections).where(eq(toolConnections.id, saved.connectionId));
+    expect((restored.config.ai as Record<string, unknown>).ambientLocalLogin).toBe(true);
+  });
+
+  it("handles POST /ai-connections/local/existing with access, deployment, and 201 persistence checks", async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    const adapterSpy = vi.spyOn(serverAdapters, "requireServerAdapter").mockReturnValue({
+      testEnvironment: vi.fn().mockResolvedValue({
+        adapterType: "claude_local",
+        status: "pass",
+        checks: [{ code: "claude_hello_probe_passed", level: "info", message: "OK" }],
+        testedAt: new Date().toISOString(),
+      }),
+    } as never);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        source: req.headers["x-local"] === "yes" ? "local_implicit" : "session",
+        userId: "alice",
+        companyIds: [companyId],
+        memberships: [{ companyId, status: "active", membershipRole: "member" }],
+      };
+      next();
+    });
+    app.use("/api", aiConnectionRoutes(db));
+    app.use((error: { status?: number; message: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+      res.status(error.status ?? 500).json({ error: error.message });
+    });
+
+    const publicApp = express();
+    publicApp.use(express.json());
+    publicApp.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        source: "local_implicit",
+        userId: "alice",
+        companyIds: [companyId],
+        memberships: [{ companyId, status: "active", membershipRole: "member" }],
+      };
+      next();
+    });
+    publicApp.use("/api", aiConnectionRoutes(db, { deploymentMode: "authenticated", deploymentExposure: "public", trustedLocalStdioRuntimeHost: "" }));
+    publicApp.use((error: { status?: number; message: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+      res.status(error.status ?? 500).json({ error: error.message });
+    });
+
+    const authPrivateApp = express();
+    authPrivateApp.use(express.json());
+    authPrivateApp.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        source: "local_implicit",
+        userId: "alice",
+        companyIds: [companyId],
+        memberships: [{ companyId, status: "active", membershipRole: "member" }],
+      };
+      next();
+    });
+    authPrivateApp.use("/api", aiConnectionRoutes(db, { deploymentMode: "authenticated", deploymentExposure: "private" }));
+    authPrivateApp.use((error: { status?: number; message: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+      res.status(error.status ?? 500).json({ error: error.message });
+    });
+
+    const url = `/api/companies/${companyId}/ai-connections/local/existing`;
+    const payload = {
+      provider: "anthropic",
+      method: "subscription",
+      name: "Route Ambient Claude",
+      ownership: "personal",
+      agentIds: [agentId],
+      allAgents: false,
+    };
+    try {
+      expect((await request(app).post(url).send(payload)).status).toBe(403);
+      expect((await request(app).post(url).send({ ...payload, agentIds: [] })).status).toBe(403);
+      expect((await request(authPrivateApp).post(url).send(payload)).status).toBe(403);
+      expect((await request(publicApp).post(url).send(payload)).status).toBe(422);
+      const created = await request(app).post(url).set("x-local", "yes").send(payload);
+      expect(created.status).toBe(201);
+      expect(created.body.connectionId).toEqual(expect.any(String));
+      const [row] = await db.select().from(toolConnections).where(eq(toolConnections.id, created.body.connectionId));
+      expect((row.config.ai as Record<string, unknown>).ambientLocalLogin).toBe(true);
+    } finally {
+      adapterSpy.mockRestore();
+      if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+    }
+  });
 });
 
 function deferredSignal() {
