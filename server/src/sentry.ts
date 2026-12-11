@@ -85,6 +85,8 @@ import { resolveSentryDsns } from "./sentry-dsn.js";
 import { readRunFailureReportingMode } from "./sentry-run-failure-policy.js";
 import { addSentryRunLinks, type SentryRunReference } from "./sentry-links.js";
 import { addDynamicImportProvenance, type ProvenanceHint } from "./sentry-dynamic-import-provenance.js";
+import { redactSensitiveText } from "./redaction.js";
+import { stripSecretBearingUrlParts } from "./middleware/redact-sensitive.js";
 
 const { backend: dsn, legacyFallbackUsed } = resolveSentryDsns();
 
@@ -494,9 +496,43 @@ export interface SentryInitOptions {
 
 type ServerEvent = Parameters<typeof addSentryRunLinks>[0] & Parameters<typeof addDynamicImportProvenance>[0];
 
-/** The server's `beforeSend`: run navigation links, then dynamic-import provenance. */
+/** The server's `beforeSend`: run navigation links, dynamic-import provenance, then scrub credentials. */
 export async function enrichServerEvent<T extends ServerEvent>(event: T, hint?: ProvenanceHint): Promise<T> {
-  return addDynamicImportProvenance(await addSentryRunLinks(event), hint);
+  return scrubServerEventCredentials(await addDynamicImportProvenance(await addSentryRunLinks(event), hint));
+}
+
+const CREDENTIAL_QUERY_PARAM_RE =
+  /([?&#](?:[\w.-]*(?:token|secret|password|signature|session|auth|key)[\w.-]*|code|state|claim_id|sig)=)[^&#\s"'<>]+/gi;
+
+/**
+ * Error messages from providers and SDKs can echo a bearer value or a URL
+ * with a one-time code in its query. Scrub them before the event leaves the
+ * process.
+ */
+export function scrubSentryText(text: string): string {
+  return redactSensitiveText(text).replace(CREDENTIAL_QUERY_PARAM_RE, "$1[REDACTED]");
+}
+
+interface ScrubbableEvent {
+  message?: unknown;
+  exception?: { values?: Array<{ value?: unknown }> };
+  request?: { url?: unknown; query_string?: unknown };
+}
+
+export function scrubServerEventCredentials<T>(event: T): T {
+  if (!event || typeof event !== "object") return event;
+  const scrubbable = event as T & ScrubbableEvent;
+  if (typeof scrubbable.message === "string") scrubbable.message = scrubSentryText(scrubbable.message);
+  for (const value of scrubbable.exception?.values ?? []) {
+    if (typeof value.value === "string") value.value = scrubSentryText(value.value);
+  }
+  if (scrubbable.request) {
+    if (typeof scrubbable.request.url === "string") {
+      scrubbable.request.url = stripSecretBearingUrlParts(scrubbable.request.url);
+    }
+    if (scrubbable.request.query_string !== undefined) delete scrubbable.request.query_string;
+  }
+  return event;
 }
 
 /**
