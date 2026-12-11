@@ -2,25 +2,47 @@ import { readAiConnectionConfigurationFailure } from "../../../lib/ai-connection
 import type { LifecycleFailure } from "./ports.js";
 
 // Only fixed text may leave this boundary. Provider errors can contain secrets.
+const SAFE_CHECK_CODE_PATTERN = /^[A-Za-z0-9_.:-]+$/;
+
+function readSafeFailedCheckCodes(error: unknown): string[] {
+  const candidate = error as { failedCheckCodes?: unknown; cause?: { failedCheckCodes?: unknown } } | null;
+  const raw = Array.isArray(candidate?.failedCheckCodes)
+    ? candidate.failedCheckCodes
+    : Array.isArray(candidate?.cause?.failedCheckCodes)
+      ? candidate.cause.failedCheckCodes
+      : [];
+  const seen = new Set<string>();
+  const codes: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const code = item.trim();
+    if (!code || code.length > 80 || !SAFE_CHECK_CODE_PATTERN.test(code) || seen.has(code)) continue;
+    seen.add(code);
+    codes.push(code);
+    if (codes.length >= 3) break;
+  }
+  return codes;
+}
+
 const connectionReasons = {
   ai_connection_responsible_user_missing: "Set the responsible user before selecting this agent's AI connection.",
   ai_connection_default_missing: "Connect an AI account and choose the responsible user's personal default for this provider.",
-  ai_connection_missing: "The selected AI connection is unavailable. Choose an available connection in Configuration.",
-  ai_connection_incompatible: "Choose an AI connection compatible with this agent's harness and model in Configuration.",
-  ai_connection_unavailable: "Reconnect or validate the selected AI account in Configuration.",
+  ai_connection_missing: "The selected AI connection is unavailable. Choose an available connection in Harness / Runtime.",
+  ai_connection_incompatible: "Choose an AI connection compatible with this agent's harness and model in Harness / Runtime.",
+  ai_connection_unavailable: "Reconnect or validate the selected AI account in Harness / Runtime.",
   ai_connection_credential_not_shared: "The credential is not shared with the responsible user. Ask its owner for access or choose an authorized connection.",
 } as const;
 const reasons = {
-  harness_test_failed: "The execution test did not pass. Open Configuration and run the agent test to inspect the failed checks.",
-  ai_connection_required: "This agent's environment requires a managed AI connection and an isolated Runner home. Check both in Configuration, then retry.",
+  harness_test_failed: "The execution test did not pass. Open Harness / Runtime and run the agent test to inspect the failed checks.",
+  ai_connection_required: "This agent's environment requires a managed AI connection and an isolated Runner home. Check both in Harness / Runtime, then retry.",
   harness_auth_failed: "Authentication failed. Check the agent's AI connection or sign in to its execution tool, then retry.",
-  harness_model_unavailable: "The selected model is unavailable. Choose a model supported by the agent's AI connection in Configuration, then retry.",
+  harness_model_unavailable: "The selected model is unavailable. Choose a model supported by the agent's AI connection in Harness / Runtime, then retry.",
   harness_command_unavailable: "The execution command was not found. Check the command and its installation in the agent's environment, then retry.",
-  harness_cwd_invalid: "The working directory is unavailable. Check the working directory in Configuration, then retry.",
-  harness_probe_timed_out: "The execution test timed out. Paperclip will retry automatically. If this continues, run the agent test in Configuration.",
-  harness_probe_unexpected_output: "The execution test did not return the expected response. Run the agent test in Configuration to inspect the failed checks.",
+  harness_cwd_invalid: "The working directory is unavailable. Check the working directory in Harness / Runtime, then retry.",
+  harness_probe_timed_out: "The execution test timed out. Paperclip will retry automatically. If this continues, run the agent test in Harness / Runtime.",
+  harness_probe_unexpected_output: "The execution test did not return the expected response. Run the agent test in Harness / Runtime to inspect the failed checks.",
   runner_revision_mismatch: "The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically.",
-  test_environment_unavailable: "The test environment is unavailable. Check the agent's environment in Configuration. Paperclip will retry automatically.",
+  test_environment_unavailable: "The test environment is unavailable. Check the agent's environment in Harness / Runtime. Paperclip will retry automatically.",
   required_plugin_unavailable: "A required plugin is unavailable. Check the plugin's status in Settings. Paperclip will retry automatically.",
   invalid_lifecycle_result: "A required plugin returned an invalid result. Check the plugin's status in Settings. Paperclip will retry automatically.",
 } as const;
@@ -58,9 +80,12 @@ export function lifecycleFailureMessage(context: LifecycleFailure, error: unknow
     : ["save_plugins", "complete_host", "complete_plugin", "transition"].includes(context.stage)
       ? `${phase}: saving progress` : phase;
   const code = lifecycleFailureCode(error);
-  const reason = code && Object.hasOwn(connectionReasons, code) ? connectionReasons[code as keyof typeof connectionReasons]
+  const failedCheckCodes = code === "harness_test_failed" ? readSafeFailedCheckCodes(error) : [];
+  const reason = failedCheckCodes.length > 0
+    ? `The execution test did not pass (failed checks: ${failedCheckCodes.join(", ")}). Open Harness / Runtime and run the agent test to inspect the failed checks.`
+    : code && Object.hasOwn(connectionReasons, code) ? connectionReasons[code as keyof typeof connectionReasons]
     : code && Object.hasOwn(reasons, code) ? reasons[code as keyof typeof reasons]
     : "Paperclip could not complete this step. It will retry automatically. If this continues, contact your instance administrator.";
   return `${step} failed. ${reason}${lifecycleVerificationNeedsRetry(context, error)
-    ? " Automatic verification is paused. Update Configuration or choose Retry now." : ""}`;
+    ? " Automatic verification is paused. Update Harness / Runtime or choose Retry now." : ""}`;
 }

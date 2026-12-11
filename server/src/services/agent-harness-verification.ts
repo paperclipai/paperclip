@@ -60,6 +60,23 @@ export function harnessVerificationDigest(input: {
   return `v2:hmac-sha256:${createHmac("sha256", resolveDecisionSigningSecret()).update("harness-verification-v2:").update(canonical).digest("hex")}`;
 }
 
+const SAFE_CHECK_CODE_PATTERN = /^[A-Za-z0-9_.:-]+$/;
+
+function safeFailedCheckCodes(result: AdapterEnvironmentTestResult): string[] {
+  const seen = new Set<string>();
+  const codes: string[] = [];
+  for (const check of result.checks) {
+    if (check.level !== "error" && check.level !== "warn") continue;
+    if (typeof check.code !== "string") continue;
+    const code = check.code.trim();
+    if (!code || code.length > 80 || !SAFE_CHECK_CODE_PATTERN.test(code) || seen.has(code)) continue;
+    seen.add(code);
+    codes.push(code);
+    if (codes.length >= 3) break;
+  }
+  return codes;
+}
+
 export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
   const verified = result.checks.some(check => check.level === "info" &&
     (/hello_probe_(passed|succeeded)$/.test(check.code) || check.code === "ai_connection_api_key_reverified" || check.code === "copilot_metadata_verified"
@@ -79,7 +96,11 @@ export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
       : has("_hello_probe_timed_out") || has("_hello_probe_timeout") ? "harness_probe_timed_out"
       : has("_hello_probe_unexpected_output") ? "harness_probe_unexpected_output"
       : "harness_test_failed";
-    throw Object.assign(new Error("The harness test failed"), { code });
+    const failedCheckCodes = safeFailedCheckCodes(result);
+    throw Object.assign(
+      new Error("The harness test failed"),
+      { code, ...(failedCheckCodes.length > 0 ? { failedCheckCodes } : {}) },
+    );
   }
 }
 
