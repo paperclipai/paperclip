@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
   companies,
+  companyMemberships,
   companySecrets,
   connectionGrants,
   createDb,
@@ -14,22 +15,30 @@ import {
   toolConnections,
 } from "@paperclipai/db";
 import { secretService, systemPurposeAllowsResolution } from "../services/secrets.js";
+import { resolveConnectionGrantSecret } from "../services/connection-credentials.js";
+import { createOAuthCredentialStore } from "../services/tool-access/oauth/credential-store.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 
 describe("systemPurposeAllowsResolution", () => {
+  const tool = { consumerType: "tool_connection", consumerId: "connection-1" };
+  const gitCredential = { consumerType: "system", consumerId: "workspace-git-credential" };
+  const probe = { consumerType: "system", consumerId: "environment-probe-config" };
+  const agent = { consumerType: "agent", consumerId: "agent-1" };
+  const agentApi = { consumerType: "agent_api", consumerId: "agent-1" };
   it.each([
     [null, null, [undefined], true],
-    ["tailscale_network", "tailscale_network", ["system"], true],
-    ["tailscale_network", null, ["system"], false],
-    ["connection_oauth", null, ["tool_connection"], true],
-    ["connection_oauth", null, ["tool_connection", "tool_connection"], true],
-    ["connection_oauth", null, ["system"], true],
-    ["connection_oauth", null, ["agent", "agent_api"], false],
-    ["connection_oauth", null, ["tool_connection", "agent_api"], false],
-    ["connection_oauth", null, ["environment"], false],
+    ["tailscale_network", "tailscale_network", [probe], true],
+    ["tailscale_network", null, [probe], false],
+    ["connection_oauth", null, [tool], true],
+    ["connection_oauth", null, [tool, tool], true],
+    ["connection_oauth", null, [gitCredential], true],
+    ["connection_oauth", null, [probe], false],
+    ["connection_oauth", null, [agent, agentApi], false],
+    ["connection_oauth", null, [tool, agentApi], false],
+    ["connection_oauth", null, [{ consumerType: "environment", consumerId: "env-1" }], false],
     ["connection_oauth", null, [undefined, undefined], false],
   ] as const)("secret %s, requested %s, consumers %j -> %s", (secretPurpose, requested, consumers, expected) => {
     expect(systemPurposeAllowsResolution(secretPurpose, requested, consumers)).toBe(expected);
@@ -134,5 +143,69 @@ describeEmbeddedPostgres("connection OAuth token secrets", () => {
     })).rejects.toMatchObject({ status: 403 });
     await expect(svc.createBinding({ companyId, secretId: access.id, targetType: "agent", targetId: agentId,
       configPath: "env.SIGN_IN_TOKEN" })).rejects.toMatchObject({ status: 403 });
+  });
+  it("refuses user-directed system reads of a connection's OAuth token", async () => {
+    const { companyId, connectionId } = await seed();
+    const svc = secretService(db);
+    const access = await svc.create(companyId, { name: "Probe access", key: `probe_${randomUUID().slice(0, 8)}`, provider: "local_encrypted", value: "fixture-probe-value" });
+    const ordinary = await svc.create(companyId, { name: "Probe ordinary", key: `probe_ord_${randomUUID().slice(0, 8)}`, provider: "local_encrypted", value: "fixture-probe-ordinary" });
+    await db.insert(connectionGrants).values({
+      companyId, connectionId, kind: "organization",
+      credentialSecretRefs: [{ secretId: access.id, versionSelector: "latest", configPath: "oauth.access_token" }],
+    });
+    const probeContext = { consumerType: "system" as const, consumerId: "environment-probe-config", actorType: "system" as const, actorId: null };
+    await expect(svc.resolveSecretValue(companyId, access.id, "latest", { accessContext: probeContext }))
+      .rejects.toMatchObject({ status: 403 });
+    await expect(svc.resolveSecretValue(companyId, ordinary.id, "latest", { accessContext: probeContext }))
+      .resolves.toBe("fixture-probe-ordinary");
+    await expect(svc.resolveSecretValue(companyId, access.id, "latest", {
+      accessContext: { consumerType: "system", consumerId: "workspace-git-credential", actorType: "system", actorId: null },
+    })).resolves.toBe("fixture-probe-value");
+    await expect(svc.resolveSecretValue(companyId, access.id, "latest", {
+      accessContext: { consumerType: "tool_connection", consumerId: connectionId, configPath: "oauth.access_token", actorType: "system", actorId: null },
+    })).resolves.toBe("fixture-probe-value");
+  });
+  it("refuses a draft environment probe that names a connection's OAuth token", async () => {
+    const { companyId, connectionId } = await seed();
+    const svc = secretService(db);
+    const userId = `probe-owner-${randomUUID()}`;
+    await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner",
+    });
+    const access = await svc.create(companyId, { name: "Draft probe", key: `draft_${randomUUID().slice(0, 8)}`, provider: "local_encrypted", value: "fixture-draft-value" });
+    const ordinary = await svc.create(companyId, { name: "Draft ordinary", key: `draft_ord_${randomUUID().slice(0, 8)}`, provider: "local_encrypted", value: "fixture-draft-ordinary" });
+    await db.insert(connectionGrants).values({
+      companyId, connectionId, kind: "organization",
+      credentialSecretRefs: [{ secretId: access.id, versionSelector: "latest", configPath: "oauth.access_token" }],
+    });
+    const probe = {
+      consumerType: "system" as const, consumerId: "environment-probe-config", configPath: "config.apiKey",
+      actorType: "user" as const, actorId: userId, actorSource: "session" as const,
+    };
+    await expect(svc.resolveSecretValueForEphemeralAccess(companyId, ordinary.id, "latest", probe)).resolves.toBe("fixture-draft-ordinary");
+    await expect(svc.resolveSecretValueForEphemeralAccess(companyId, access.id, "latest", probe)).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("keeps tokens saved through the OAuth credential store with their connection only", async () => {
+    const { companyId, agentId, connectionId } = await seed();
+    const svc = secretService(db);
+    const store = createOAuthCredentialStore(db, svc);
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    const ref = await store.createOrRotateOAuthSecret({
+      companyId, connection: connection!, configPath: "oauth.access_token", label: "Access token", value: "fixture-store-access",
+    });
+    const [grant] = await db.insert(connectionGrants).values({
+      companyId, connectionId, kind: "organization", isDefault: true, credentialSecretRefs: [ref],
+    }).returning();
+    await store.syncCredentialBindings(connection!, [ref]);
+
+    await expect(svc.createBinding({ companyId, secretId: ref.secretId, targetType: "agent", targetId: agentId,
+      configPath: "env.SIGN_IN_TOKEN" })).rejects.toMatchObject({ status: 403 });
+    await expect(svc.replaceSecretRefsForInstanceTarget({ targetType: "environment", targetId: randomUUID() },
+      [{ secretId: ref.secretId, configPath: "config.apiKey" }])).rejects.toMatchObject({ status: 403 });
+    const resolved = await resolveConnectionGrantSecret(db, connection!, grant!, ref, {
+      consumerType: "tool_connection", consumerId: connectionId, actorType: "system", actorId: null,
+    });
+    expect(resolved.value).toBe("fixture-store-access");
   });
 });
