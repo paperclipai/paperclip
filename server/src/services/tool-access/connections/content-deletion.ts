@@ -141,7 +141,6 @@ function savedResultSql(runId: SQL): SQL {
   return sql`exists (select 1 from ${runnerApiResponseReservations} capture
     where capture.run_id = ${runId} and capture.asset_id is not null
       and not exists (select 1 from issue_attachments link where link.asset_id = capture.asset_id)
-      and not exists (select 1 from case_attachments link where link.asset_id = capture.asset_id)
       and not exists (select 1 from company_logos link where link.asset_id = capture.asset_id))`;
 }
 
@@ -608,7 +607,6 @@ export function createConnectionContentDeletion(db: Db, deps: {
         sql`${assets.id} in (select capture.asset_id from ${runnerApiResponseReservations} capture
           where capture.company_id = ${companyId} and capture.run_id = ${runId} and capture.asset_id is not null)`,
         sql`not exists (select 1 from issue_attachments link where link.asset_id = ${assets.id})`,
-        sql`not exists (select 1 from case_attachments link where link.asset_id = ${assets.id})`,
         sql`not exists (select 1 from company_logos link where link.asset_id = ${assets.id})`,
       ));
     for (const asset of saved) {

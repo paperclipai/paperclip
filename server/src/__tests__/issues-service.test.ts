@@ -665,6 +665,94 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     expect(await svc.getById(issueId)).toMatchObject({ status: "todo", statusVersion: original.statusVersion + 1 });
   });
 
+  it("serializes fenced execution stage decisions under the task lock", async () => {
+    const companyId = randomUUID();
+    await seedIssueCompany(db, companyId);
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: "approver-1", status: "active", membershipRole: "member" },
+      { companyId, principalType: "user", principalId: "approver-2", status: "active", membershipRole: "member" },
+    ]);
+    const issueId = randomUUID();
+    const stage1Id = randomUUID();
+    const stage2Id = randomUUID();
+    const attempt1Id = randomUUID();
+    const attempt2Id = randomUUID();
+    const pendingStage1 = {
+      status: "pending" as const,
+      currentStageId: stage1Id,
+      currentStageAttemptId: attempt1Id,
+      currentStageIndex: 0,
+      currentStageType: "approval" as const,
+      currentParticipant: { type: "user" as const, agentId: null, userId: "approver-1" },
+      returnAssignee: null,
+      reviewRequest: null,
+      completedStageIds: [],
+      lastDecisionId: null,
+      lastDecisionOutcome: null,
+    };
+    const pendingStage2 = {
+      ...pendingStage1,
+      currentStageId: stage2Id,
+      currentStageAttemptId: attempt2Id,
+      currentStageIndex: 1,
+      currentParticipant: { type: "user" as const, agentId: null, userId: "approver-2" },
+      completedStageIds: [stage1Id],
+    };
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Human approval stage lock test",
+      status: "in_review",
+      assigneeUserId: "approver-1",
+      executionState: pendingStage1,
+    });
+
+    await expect(
+      svc.update(issueId, {
+        status: "done",
+        executionState: null,
+        expectedExecutionStageId: stage1Id,
+        expectedExecutionStageAttemptId: attempt1Id,
+        actorUserId: "wrong-user",
+      }),
+    ).rejects.toMatchObject({ status: 409, details: { code: "execution_stage_participant_mismatch" } });
+
+    await expect(
+      svc.update(issueId, {
+        status: "done",
+        executionState: null,
+        expectedExecutionStageId: stage1Id,
+        expectedExecutionStageAttemptId: attempt2Id,
+        actorUserId: "approver-1",
+      }),
+    ).rejects.toMatchObject({ status: 409, details: { code: "execution_stage_changed" } });
+
+    const results = await Promise.allSettled([
+      svc.update(issueId, {
+        status: "in_review",
+        assigneeUserId: "approver-2",
+        executionState: pendingStage2,
+        expectedExecutionStageId: stage1Id,
+        expectedExecutionStageAttemptId: attempt1Id,
+        actorUserId: "approver-1",
+      }),
+      svc.update(issueId, {
+        status: "done",
+        executionState: null,
+        expectedExecutionStageId: stage1Id,
+        expectedExecutionStageAttemptId: attempt1Id,
+        actorUserId: "approver-1",
+      }),
+    ]);
+
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    const rejected = results.find((result) => result.status === "rejected");
+    expect(rejected?.status === "rejected" && rejected.reason).toMatchObject({
+      status: 409,
+      details: { code: "execution_stage_changed" },
+    });
+  });
+
   it("rejects guarded writes outside backlog promotion without changing the task", async () => {
     const companyId = randomUUID();
     await seedIssueCompany(db, companyId);

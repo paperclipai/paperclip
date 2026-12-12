@@ -12,10 +12,14 @@ vi.mock("../../sentry.js", () => ({
   captureRunFailure: mockCaptureRunFailure,
 }));
 
-import { environmentResumeErrorData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, PluginWorkspaceOperationError, workspaceOperationErrorData } from "@paperclipai/plugin-sdk";
+import {
+  environmentResumeErrorData, environmentTaskErrorCodeData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, PluginEnvironmentTaskError,
+  PluginWorkspaceOperationError, workspaceOperationErrorData,
+} from "@paperclipai/plugin-sdk";
 import { reportRunFailure } from "../run-failure-report.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE, ReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, RepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
+import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
 
 const testDatabaseUrl = process.env.PAPERCLIP_TEST_DATABASE_URL;
@@ -120,7 +124,7 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
 
   it.each([
     ["no retry was scheduled", {}, "not_scheduled", "unexpected"],
-    ["the decision is unknown", {}, undefined, "unexpected"],
+    ["the setup decision is unknown", { runtimeMode: "legacy", nativePhase: null, nativeIssueId: null }, undefined, "unexpected"],
     ["every run failure is reported", {}, "scheduled", "all"],
     ["the run failed for another reason", { errorCode: "setup_failed" }, "scheduled", "unexpected"],
   ] as const)("reports a sandbox resume provider outage when %s", async (_label, overrides, sandboxResumeRetry, mode) => {
@@ -169,7 +173,7 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
 
   it.each([
     ["no retry was scheduled", {}, "not_scheduled", "unexpected"],
-    ["the decision is unknown", {}, undefined, "unexpected"],
+    ["the setup decision is unknown", { runtimeMode: "legacy", nativePhase: null, nativeIssueId: null }, undefined, "unexpected"],
     ["every run failure is reported", {}, "scheduled", "all"],
     ["the run failed for another reason", { errorCode: "setup_failed" }, "scheduled", "unexpected"],
   ] as const)("reports pending project storage when %s", async (_label, overrides, workspaceStorageRetry, mode) => {
@@ -218,7 +222,7 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
 
   it.each([
     ["no retry was scheduled", {}, "not_scheduled", "unexpected"],
-    ["the decision is unknown", {}, undefined, "unexpected"],
+    ["the setup decision is unknown", { runtimeMode: "legacy", nativePhase: null, nativeIssueId: null }, undefined, "unexpected"],
     ["every run failure is reported", {}, "scheduled", "all"],
     ["the run failed for another reason", { errorCode: "setup_failed" }, "scheduled", "unexpected"],
   ] as const)("reports incomplete workspace storage when %s", async (_label, overrides, workspaceStorageRetry, mode) => {
@@ -262,7 +266,7 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
 
   it.each([
     ["no retry was scheduled", {}, "not_scheduled", "unexpected"],
-    ["the decision is unknown", {}, undefined, "unexpected"],
+    ["the setup decision is unknown", { runtimeMode: "legacy", nativePhase: null, nativeIssueId: null }, undefined, "unexpected"],
     ["every run failure is reported", {}, "scheduled", "all"],
     ["the run failed for another reason", { errorCode: "setup_failed" }, "scheduled", "unexpected"],
   ] as const)("reports an unavailable repository catalog when %s", async (_label, overrides, repositoryCatalogRetry, mode) => {
@@ -288,5 +292,68 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
     expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
     expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: WORKSPACE_RUNTIME_UPDATING_CODE, runStatus: "failed" });
     expect(JSON.stringify(mockCaptureRunFailure.mock.calls[0]![0])).not.toContain("private provider text");
+  });
+
+  // The remote Runner host is still rolling out its image after a control-plane
+  // deploy: plugin `describe` answers the typed `runner_revision_mismatch`.
+  const runnerMismatch = () => Object.assign(
+    new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+    { data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+      pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" } },
+  );
+
+  function runnerMismatchRun(overrides: Partial<typeof heartbeatRuns.$inferSelect> = {}): typeof heartbeatRuns.$inferSelect {
+    return {
+      id: randomUUID(),
+      companyId,
+      agentId,
+      status: "failed",
+      error: runnerMismatch().message,
+      errorCode: RUNNER_REVISION_MISMATCH_CODE,
+      runtimeMode: "native",
+      nativePhase: "observed",
+      executionStage: "running",
+      nativeIssueId: randomUUID(),
+      contextSnapshot: null,
+      resultJson: { stopReason: "adapter_failed",
+        pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch", rpcErrorCode: "worker_error" } },
+      ...overrides,
+    } as unknown as typeof heartbeatRuns.$inferSelect;
+  }
+
+  it.each(["execute", "setup"] as const)(
+    "keeps a %s Runner mismatch local until its Runner update wait is decided, and while that wait is scheduled", async phase => {
+      const run = runnerMismatchRun(phase === "setup" ? { runtimeMode: "legacy", nativePhase: null, nativeIssueId: null } : {});
+      const error = runnerMismatch();
+      await reportRunFailure(db, run, { phase, error, runnerRevisionRetry: "pending" });
+      await reportRunFailure(db, run, { phase, error, runnerRevisionRetry: "scheduled" });
+      // The failure path reports once more with its decision, so a pending write stays local in every mode.
+      vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "all");
+      await reportRunFailure(db, run, { phase, error, runnerRevisionRetry: "pending" });
+      expect(mockCaptureRunFailure).not.toHaveBeenCalled();
+    });
+
+  it.each([
+    ["no wait was scheduled", {}, "not_scheduled", "unexpected"],
+    ["the setup decision is unknown", { runtimeMode: "legacy", nativePhase: null, nativeIssueId: null }, undefined, "unexpected"],
+    ["every run failure is reported", {}, "scheduled", "all"],
+    ["the run failed for another reason", { errorCode: "adapter_failed" }, "scheduled", "unexpected"],
+  ] as const)("reports a Runner mismatch when %s", async (_label, overrides, runnerRevisionRetry, mode) => {
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", mode);
+    const run = runnerMismatchRun(overrides);
+    await reportRunFailure(db, run, { phase: "execute", error: runnerMismatch(),
+      ...(runnerRevisionRetry ? { runnerRevisionRetry } : {}) });
+    expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
+    expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: run.errorCode, runStatus: "failed" });
+  });
+
+  // The native projection can end a pre-turn Runner mismatch before the
+  // heartbeat boundary decides its runner_revision_wait. That boundary reports
+  // the run with its decision, so the projection's undecided report stays local.
+  it.each(["unexpected", "all"] as const)("keeps an undecided native Runner mismatch local (%s)", async mode => {
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", mode);
+    await reportRunFailure(db, runnerMismatchRun());
+    await reportRunFailure(db, runnerMismatchRun(), { phase: "execute" });
+    expect(mockCaptureRunFailure).not.toHaveBeenCalled();
   });
 });

@@ -1,3 +1,4 @@
+import { AcpxRecoveryIdentityMismatch, assertAcpxProviderSessionIds } from "./recovery-identity.js";
 import { admitAcpxSessionContext } from "./session-context-admission.js";
 import { createKimiInstructionAdmission } from "./kimi-instructions.js";
 import { kimiReadOnlyPermissionAllowed } from "./kimi-config.js";
@@ -420,7 +421,7 @@ export async function openQualifiedAcpxRuntime(
   const commandLaunches = { count: 0, refreshConsumedCommand: options.refreshConsumedCommand };
   const modeBinding = createAcpxModeBinding(options.profile.agent, options.mode);
   const selectedPiThinkingLevel = resolvePiThinkingLevel(options.profile.agent, options.piThinkingLevel);
-  const piThinking = selectedPiThinkingLevel ? createPiThinkingAdmission(selectedPiThinkingLevel, { restoring: options.restoringSession }) : undefined;
+  const piThinking = selectedPiThinkingLevel ? createPiThinkingAdmission(selectedPiThinkingLevel, { restoring: options.resumeIdentity !== undefined }) : undefined;
   const selectedClaudeEffort = resolveClaudeEffort(options.profile.agent, options.claudeEffort);
   const selectedGrokEffort = resolveGrokEffort(options.profile.agent, options.grokEffort);
   const grokDisableWebSearch = resolveGrokDisableWebSearch(options.profile.agent, options.grokDisableWebSearch);
@@ -664,10 +665,24 @@ export async function openQualifiedAcpxRuntime(
 
   let handle: AcpRuntimeHandle | null = null;
   const ensuredSession = Promise.resolve()
-    .then(() => options.restoringSession ? undefined : resetAbandonedBootstrapRecord(baseStore, options.providerSessionKey))
+    .then(async () => {
+      const expected = options.resumeIdentity;
+      if (!expected) return resetAbandonedBootstrapRecord(baseStore, options.providerSessionKey);
+      if (expected.acpxRecordId !== options.providerSessionKey) {
+        throw new AcpxRecoveryIdentityMismatch("acpxRecordId");
+      }
+      const saved = await baseStore.load(options.providerSessionKey);
+      if (saved) {
+        assertPersistedSessionIdentity(saved, expected);
+        if (saved.acpx?.reset_on_next_ensure === true) {
+          throw new AcpxRecoveryIdentityMismatch("reset_on_next_ensure");
+        }
+      }
+    })
     .then(() =>
       runtime.ensureSession({
         sessionKey: options.providerSessionKey,
+        ...(options.resumeIdentity ? { resumeSessionId: options.resumeIdentity.backendSessionId } : {}),
         agent: options.profile.agent,
         mode: "persistent",
         cwd: options.cwd,
@@ -1947,6 +1962,14 @@ async function* eventsAfterLifetimeOwnership<T>(
   yield* events;
 }
 
+function assertPersistedSessionIdentity(record: AcpSessionRecord, identity: AcpxRuntimePortIdentity): void {
+  assertAcpxProviderSessionIds(identity, {
+    acpxRecordId: record.acpxRecordId,
+    backendSessionId: record.acpSessionId,
+    agentSessionId: nonEmptyRuntimeIdentity(record.agentSessionId) ?? record.acpSessionId,
+  });
+}
+
 async function persistedRuntimeStatus(
   sessionStore: AcpSessionStore,
   handle: AcpRuntimeHandle,
@@ -1960,30 +1983,19 @@ async function persistedRuntimeStatus(
       { code: "ACPX_PERSISTED_SESSION_MISSING" },
     );
   }
-  const persistedAgentSessionId =
-    nonEmptyRuntimeIdentity(record.agentSessionId) ?? record.acpSessionId;
-  if (
-    record.acpxRecordId !== identity.acpxRecordId ||
-    record.acpSessionId !== identity.backendSessionId ||
-    persistedAgentSessionId !== identity.agentSessionId
-  ) {
-    throw Object.assign(
-      new Error("The persisted ACPX session identity changed after admission"),
-      { code: "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH" },
-    );
-  }
+  assertPersistedSessionIdentity(record, identity);
   const currentModelId = record.acpx?.current_model_id;
   const availableModelIds = record.acpx?.available_models;
   return {
     summary: [
       `session=${record.acpxRecordId}`,
       `backendSessionId=${record.acpSessionId}`,
-      `agentSessionId=${persistedAgentSessionId}`,
+      `agentSessionId=${identity.agentSessionId}`,
       record.closed === true ? "closed" : "open",
     ].join(" "),
     acpxRecordId: record.acpxRecordId,
     backendSessionId: record.acpSessionId,
-    agentSessionId: persistedAgentSessionId,
+    agentSessionId: identity.agentSessionId,
     lastRequestId: record.lastRequestId,
     requestTokenUsage: structuredClone(record.request_token_usage ?? {}),
     promptMessageIds: (record.messages ?? []).flatMap(message => typeof message === "object" && message !== null && "User" in message ? [message.User.id] : []),

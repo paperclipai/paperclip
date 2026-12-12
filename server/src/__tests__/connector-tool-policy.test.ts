@@ -99,7 +99,7 @@ describe("reviewed connector risk dispatch", () => {
 });
 
 describe("reviewed connector catalog policies", () => {
-  it.each(["railway", "enterpret", "daytona", "unikraft", "braintrust", "spreadjam", "okara"])("declares the initial drift policy for %s", source => {
+  it.each(["railway", "enterpret", "daytona", "unikraft", "braintrust", "spreadjam", "okara", "buffer"])("declares the initial drift policy for %s", source => {
     expect(connectorToolPolicy(source).quarantineNewEntries).toBe(true);
   });
 
@@ -187,6 +187,7 @@ const support = await getEmbeddedPostgresTestSupport();
       readTool: { name: "get_me", annotations: { readOnlyHint: true } },
       writeTool: { name: "add_prompt" },
       destructiveTool: { name: "create_research_request" },
+      expectedAskFirstWrites: true,
     },
     {
       galleryKey: "okara",
@@ -195,14 +196,16 @@ const support = await getEmbeddedPostgresTestSupport();
       readTool: { name: "audit_seo", annotations: { readOnlyHint: true } },
       writeTool: { name: "draft_reddit_post" },
       destructiveTool: { name: "publish_article" },
+      expectedAskFirstWrites: true,
     },
-  ])("completes a fresh $galleryKey OAuth connection with Ask-first policies on write and destructive tools", async ({
+  ])("completes a fresh $galleryKey OAuth connection with reviewed risk classes and default action policies", async ({
     galleryKey,
     issuer,
     serverUrl,
     readTool,
     writeTool,
     destructiveTool,
+    expectedAskFirstWrites,
   }) => {
     const [company] = await db.insert(companies).values({
       name: `${galleryKey} OAuth policy fixture`,
@@ -284,7 +287,8 @@ const support = await getEmbeddedPostgresTestSupport();
       actor,
     );
     const start = await service.startOAuth(company!.id, connected.connectionId, { redirectUri, actor });
-    const state = new URL(start.authorizationUrl).searchParams.get("state")!;
+    const startUrl = new URL(start.authorizationUrl);
+    const state = startUrl.searchParams.get("state")!;
     const completed = await service.completeOAuthCallback({
       state,
       code: "test-auth-code",
@@ -316,8 +320,112 @@ const support = await getEmbeddedPostgresTestSupport();
       policies.map((policy) => (policy.selectors as { catalogEntryId?: string } | null)?.catalogEntryId),
     );
     expect(askFirstIds.has(byName.get(readTool.name)!.id)).toBe(false);
-    expect(askFirstIds.has(byName.get(writeTool.name)!.id)).toBe(true);
-    expect(askFirstIds.has(byName.get(destructiveTool.name)!.id)).toBe(true);
+    expect(askFirstIds.has(byName.get(writeTool.name)!.id)).toBe(expectedAskFirstWrites);
+    expect(askFirstIds.has(byName.get(destructiveTool.name)!.id)).toBe(expectedAskFirstWrites);
+
+    tools = [...tools, { name: "provider_added_tool", annotations: { readOnlyHint: true } }];
+    const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });
+    expect(refreshed.catalog.find((entry) => entry.toolName === "provider_added_tool")).toMatchObject({
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
+  });
+
+  it("connects Buffer with a vaulted personal API key, Allowed read/write defaults, agent instructions, and zero secret leakage", async () => {
+    const [company] = await db.insert(companies).values({
+      name: "Buffer API key policy fixture",
+      issuePrefix: `BF${randomUUID().slice(0, 6)}`,
+    }).returning();
+    await db.insert(companyMemberships).values({
+      companyId: company!.id,
+      principalType: "user",
+      principalId: "buffer-operator",
+      status: "active",
+      membershipRole: "admin",
+    });
+    const canaryKey = `buf_canary_${randomUUID().replaceAll("-", "")}`;
+    let seenAuthHeader: string | null = null;
+    let tools: McpToolDescriptor[] = [
+      { name: "get_account", annotations: { readOnlyHint: true } },
+      { name: "get_aggregated_post_metrics", annotations: { readOnlyHint: true } },
+      { name: "create_post" },
+      { name: "delete_post" },
+    ];
+    const request = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "https://mcp.buffer.com/mcp") {
+        const headers = new Headers(init?.headers);
+        seenAuthHeader = headers.get("authorization");
+        if (seenAuthHeader !== `Bearer ${canaryKey}`) {
+          return new Response(JSON.stringify({ error: "Authorization header is required" }), { status: 401 });
+        }
+        const rpc = JSON.parse(String(init?.body ?? "{}"));
+        if (rpc.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: "buffer-mcp", version: "1" },
+            },
+          });
+        }
+        if (rpc.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (rpc.method === "tools/list") {
+          return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { tools } });
+        }
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const service = toolAccessService(db, {
+      remoteHttpRequest: request,
+      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }],
+    });
+    const actor = { actorType: "user" as const, actorId: "buffer-operator" };
+    const connected = await service.connectGalleryApp(
+      company!.id,
+      {
+        galleryKey: "buffer",
+        connectionMethodKey: "mcp-api-key",
+        grantKind: "user",
+        credentialValues: { "credentials.authorization": canaryKey },
+      },
+      actor,
+    );
+
+    expect(seenAuthHeader).toBe(`Bearer ${canaryKey}`);
+    expect(JSON.stringify(connected)).not.toContain(canaryKey);
+    expect(connected.connection.agentInstructions).toMatchObject({
+      enabled: true,
+      template: { id: "buffer-default-v1", version: 1 },
+    });
+    expect(connected.suggestedDefaults).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: [],
+    });
+    const byName = new Map(connected.catalog.map((entry) => [entry.toolName, entry]));
+    expect(byName.get("get_account")).toMatchObject({ riskLevel: "read", status: "active" });
+    expect(byName.get("get_aggregated_post_metrics")).toMatchObject({ riskLevel: "read", status: "active" });
+    expect(byName.get("create_post")).toMatchObject({ riskLevel: "write", status: "active" });
+    expect(byName.get("delete_post")).toMatchObject({ riskLevel: "destructive", status: "active" });
+    expect(connected.connection.config).toMatchObject({
+      sourceTemplateKey: "buffer",
+      quarantineNewEntries: true,
+    });
+    const policies = await db
+      .select()
+      .from(toolPolicies)
+      .where(
+        and(
+          eq(toolPolicies.companyId, company!.id),
+          eq(toolPolicies.policyType, "require_approval"),
+          eq(toolPolicies.enabled, true),
+        ),
+      );
+    expect(policies).toHaveLength(0);
 
     tools = [...tools, { name: "provider_added_tool", annotations: { readOnlyHint: true } }];
     const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });

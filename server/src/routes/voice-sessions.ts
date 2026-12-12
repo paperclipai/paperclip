@@ -3,7 +3,6 @@ import type { Db } from "@paperclipai/db";
 import { isUuidLike, startVoiceSessionSchema, voiceCallbackPreferenceSchema, voicePhoneConfigurationSchema, voiceInboundDecisionSchema } from "@paperclipai/shared";
 import { badRequest, forbidden, HttpError, tooManyRequests } from "../errors.js";
 import { validate } from "../middleware/validate.js";
-import { instanceSettingsService } from "../services/instance-settings.js";
 import { createInviteRateLimiter } from "../services/invite-rate-limit.js";
 import { SpekoProtocolError } from "../services/voice/speko-protocol.js";
 import type { VoiceSessionService } from "../services/voice/voice-session-service.js";
@@ -28,20 +27,17 @@ function session(req: Request) {
   if (!isUuidLike(id)) throw badRequest("Invalid voice session id");
   return id;
 }
-export function voiceSessionRoutes(db: Db, service: VoiceSessionService) {
-  const router = Router(), settings = instanceSettingsService(db);
+export function voiceSessionRoutes(_db: Db, service: VoiceSessionService) {
+  const router = Router();
   const starts = createInviteRateLimiter({ windowMs: 60_000, maxRequests: 10 });
-  async function enabled() {
-    if (!(await settings.getExperimental()).enableChatConnectors) throw forbidden("Enable experimental chat connectors to use voice");
-  }
   router.use("/companies/:companyId/voice-sessions", (_req, res, next) => { res.setHeader("Cache-Control", "no-store"); next(); });
   router.get("/companies/:companyId/voice-callbacks/:endpointId", async (req, res) => {
-    res.setHeader("Cache-Control", "no-store"); await enabled();
+    res.setHeader("Cache-Control", "no-store");
     if (!isUuidLike(req.params.endpointId as string)) throw badRequest("Invalid voice endpoint id");
     res.json(await service.callbackPreference(company(req), req.params.endpointId as string, caller(req)));
   });
   router.put("/companies/:companyId/voice-callbacks/:endpointId", validate(voiceCallbackPreferenceSchema), async (req, res) => {
-    res.setHeader("Cache-Control", "no-store"); await enabled();
+    res.setHeader("Cache-Control", "no-store");
     if (!isUuidLike(req.params.endpointId as string)) throw badRequest("Invalid voice endpoint id");
     res.json(await service.saveCallbackPreference(company(req), req.params.endpointId as string, caller(req), req.body));
   });
@@ -67,7 +63,6 @@ export function voiceSessionRoutes(db: Db, service: VoiceSessionService) {
   });
   router.post("/companies/:companyId/voice-sessions", validate(startVoiceSessionSchema), async (req, res) => {
     const companyId = company(req), actor = caller(req);
-    await enabled();
     const limit = starts.consume(`${companyId}:${actor.id}`);
     if (!limit.allowed) throw tooManyRequests("Too many voice session attempts");
     const result = await service.start({ ...req.body, companyId, caller: actor });
@@ -81,15 +76,24 @@ export function voiceSessionRoutes(db: Db, service: VoiceSessionService) {
   });
   router.get("/companies/:companyId/voice-sessions/:sessionId/notification", async (req, res) => {
     const companyId = company(req), actor = caller(req);
-    await enabled();
     res.json(await service.notification(companyId, session(req), actor.id));
   });
   return router;
 }
 
+function isTransientLockError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current && typeof current === "object"; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (code === "55P03" || code === "57014") return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 /** Original bytes + provider signature + per-session capability; no board bypass. */
-export function voiceWebhookRoutes(db: Db, service: VoiceSessionService) {
-  const router = Router(), settings = instanceSettingsService(db);
+export function voiceWebhookRoutes(_db: Db, service: VoiceSessionService) {
+  const router = Router();
   const limiter = createInviteRateLimiter({ windowMs: 60_000, maxRequests: 600 });
   router.post("/api/voice-webhooks/:publicId/events", async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
@@ -100,6 +104,7 @@ export function voiceWebhookRoutes(db: Db, service: VoiceSessionService) {
     catch (error) {
       if (error instanceof SpekoProtocolError) throw new HttpError(error.code === "body_too_large" ? 413 : error.code === "invalid_signature" ? 401 : 400, "Invalid voice callback");
       if (error instanceof SyntaxError || error instanceof Error && error.name === "ZodError") throw badRequest("Invalid voice callback");
+      if (isTransientLockError(error)) throw new HttpError(503, "Voice callback temporarily busy, retry");
       throw error;
     }
   });
@@ -107,12 +112,12 @@ export function voiceWebhookRoutes(db: Db, service: VoiceSessionService) {
     res.setHeader("Cache-Control", "no-store");
     const limit = limiter.consume(req.ip ?? req.socket.remoteAddress ?? "unknown");
     if (!limit.allowed) throw tooManyRequests("Too many voice callbacks");
-    if (!(await settings.getExperimental()).enableChatConnectors) throw forbidden("Voice connections are disabled");
     const body = (req as Request & { rawBody?: Buffer }).rawBody;
     if (!Buffer.isBuffer(body)) throw badRequest("Original callback body is required");
     try { res.json(await service.tool(req.params.publicId as string, body, req.headers)); }
     catch (error) {
       if (error instanceof SpekoProtocolError) throw new HttpError(error.code === "body_too_large" ? 413 : error.code === "invalid_signature" ? 401 : 400, "Invalid voice callback");
+      if (isTransientLockError(error)) throw new HttpError(503, "Voice callback temporarily busy, retry");
       throw error;
     }
   });

@@ -14,6 +14,7 @@ export function OnboardingApiKeyField({
   onChange,
   onSubmit,
   onSwitchProvider,
+  availableAdapterTypes,
 }: {
   adapterType: string;
   value: string;
@@ -22,12 +23,17 @@ export function OnboardingApiKeyField({
   rejected: boolean;
   onChange: (normalizedValue: string) => void;
   onSubmit: () => void;
-  onSwitchProvider: (targetAdapterType: "claude_local" | "codex_local") => void;
+  onSwitchProvider: (targetAdapterType: "claude_local" | "codex_local" | "grok_local" | "antigravity_runtime") => void;
+  availableAdapterTypes: ReadonlySet<string>;
 }) {
   const mismatchedProvider = detectMismatchedApiKeyProvider(value, adapterType);
+  const canSwitch = Boolean(mismatchedProvider) && availableAdapterTypes.has(mismatchedProvider!.targetAdapterType);
   const apiKeysHelp = rejected ? providerApiKeysHelp(adapterType) : null;
   const article =
-    mismatchedProvider?.detectedLabel === "Anthropic" || mismatchedProvider?.detectedLabel === "OpenAI"
+    mismatchedProvider?.detectedLabel === "Anthropic" ||
+    mismatchedProvider?.detectedLabel === "OpenAI" ||
+    mismatchedProvider?.detectedLabel === "xAI" ||
+    mismatchedProvider?.detectedLabel === "Antigravity"
       ? "an"
       : "a";
 
@@ -48,14 +54,15 @@ export function OnboardingApiKeyField({
         <p role="status" className="flex flex-wrap items-center gap-x-2 gap-y-1 px-2 text-xs text-muted-foreground">
           <span>
             That looks like {article} {mismatchedProvider.detectedLabel} API key.
+            {!canSwitch && ` ${mismatchedProvider.detectedLabel} is not available on this instance.`}
           </span>
-          <button
+          {canSwitch && <button
             type="button"
             className="font-medium text-foreground underline underline-offset-2"
             onClick={() => onSwitchProvider(mismatchedProvider.targetAdapterType)}
           >
             Switch to {mismatchedProvider.detectedLabel}
-          </button>
+          </button>}
         </p>
       )}
       {apiKeysHelp && (

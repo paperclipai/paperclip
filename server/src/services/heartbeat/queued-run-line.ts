@@ -1,4 +1,5 @@
 import { and, asc, desc, eq, gte, inArray, isNotNull, sql, type SQL } from "drizzle-orm";
+import { inUuidArray } from "../../database-id-filter.js";
 import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
@@ -12,7 +13,7 @@ import {
   type QueuedRunDispatchFacts,
   type QueuedRunDispatchInput,
 } from "./queued-run-dispatch-order.js";
-import { parseHeartbeatPolicy } from "./timer-policy.js";
+import { isHeartbeatConcurrencyConfigurable, parseHeartbeatPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS, cleanContinuationSourceRunId, listCleanContinuationSourceRunIds } from "./queued-run-provenance.js";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "../instance-settings.js";
 
@@ -248,12 +249,12 @@ export async function agentQueueLinesForRuns(
   const [agentRows, runningByAgent] = await Promise.all([
     preloadedAgentRows
       ? Promise.resolve(preloadedAgentRows)
-      : db.select().from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))),
+      : db.select().from(agents).where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, agentIds))),
     preloaded?.runningByAgent
       ? Promise.resolve(preloaded.runningByAgent)
       : db.select({ agentId: heartbeatRuns.agentId, count: sql<number>`count(*)::int` })
         .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.agentId, agentIds), eq(heartbeatRuns.status, "running")))
+        .where(and(eq(heartbeatRuns.companyId, companyId), inUuidArray(heartbeatRuns.agentId, agentIds), eq(heartbeatRuns.status, "running")))
         .groupBy(heartbeatRuns.agentId)
         .then((rows) => new Map(rows.map((row) => [row.agentId, Number(row.count)]))),
   ]);
@@ -269,12 +270,14 @@ export async function agentQueueLinesForRuns(
   const wanted = new Set(queuedRuns.map(run => run.id));
   await Promise.all(fullAgents.map(async ({ agent, maxConcurrentRuns, runningCount }) => {
     const line = await cachedAgentQueuedRunLine(db, issuesSvc, agent, now);
+    const concurrencyConfigurable = isHeartbeatConcurrencyConfigurable(agent);
     line.forEach((runId, index) => {
       if (!wanted.has(runId)) return;
       result.set(runId, {
         agentId: agent.id,
         agentName: agent.name,
         maxConcurrentRuns,
+        concurrencyConfigurable,
         runningCount,
         position: index + 1,
         queuedCount: line.length,

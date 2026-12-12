@@ -5,8 +5,8 @@
     "github-actions:45592683902@57638686dc"
   ],
   "coverage": {
-    "measured": 24,
-    "inventory": 24
+    "measured": 25,
+    "inventory": 25
   },
   "durations": {
     "server/src/__tests__/chat-channels/board-and-shared-core.integration.test.ts": 62795,
@@ -32,6 +32,7 @@
     "server/src/__tests__/chat-channels/telegram-drafts-and-progress.integration.test.ts": 59100,
     "server/src/__tests__/chat-channels/telegram-first-seen-controls.integration.test.ts": 27400,
     "server/src/__tests__/chat-channels/telegram-ingress-and-callbacks.integration.test.ts": 43737,
-    "server/src/__tests__/chat-channels/telegram-media-and-recovery.integration.test.ts": 52158
+    "server/src/__tests__/chat-channels/telegram-media-and-recovery.integration.test.ts": 52158,
+    "server/src/__tests__/chat-channels/telegram-parity-and-questions.integration.test.ts": 45000
   }
 }

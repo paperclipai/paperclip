@@ -18,7 +18,7 @@ use crate::process_supervisor::{
     is_node_interpreter, BoundedLogBuffer, ProcessExitFact, ProcessOutput, SupervisedProcess,
     VerifiedProcessArgument, VerifiedProcessLaunch,
 };
-use crate::provider_bridge::{AuthorizedTool, DurableReplayFilter, ToolResult};
+use crate::provider_bridge::{AuthorizedTool, DurableReplayFilter, PendingToolCall, ToolResult};
 use crate::provider_events::normalized_codex_terminal_event_type;
 use crate::qualified_launch::verify_launch_artifact;
 use crate::question_response::validate_question_response;
@@ -134,6 +134,7 @@ const MAX_PROVIDER_STDERR_LINES: usize = 32;
 const MAX_PROVIDER_STDERR_BYTES: usize = 8 * 1024;
 const MAX_INSTRUCTIONS_BYTES: usize = 1024 * 1024;
 const MAX_PENDING_TOOL_REQUESTS: usize = 4_096;
+const MAX_DEFERRED_TOOL_REQUESTS: usize = 8;
 const MAX_PENDING_TOOL_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COMPLETED_TOOL_CALL_IDS: usize = 4_096;
 const MAX_PENDING_RUNTIME_REQUESTS: usize = 128;
@@ -857,6 +858,8 @@ pub struct CodexProvider {
     pending_message_bytes: usize,
     authorized_tool_ids: BTreeSet<String>,
     pending_tool_requests: BTreeMap<String, PendingToolRequest>,
+    deferred_tool_requests: VecDeque<String>,
+    deferred_tool_wake: bool,
     completed_tool_call_ids: BTreeSet<String>,
     durable_tool_call_replays: bool,
     pending_tool_request_bytes: usize,
@@ -1301,6 +1304,8 @@ impl CodexProvider {
             pending_message_bytes: 0,
             authorized_tool_ids,
             pending_tool_requests: BTreeMap::new(),
+            deferred_tool_requests: VecDeque::new(),
+            deferred_tool_wake: false,
             completed_tool_call_ids: BTreeSet::new(),
             durable_tool_call_replays: false,
             pending_tool_request_bytes: 0,
@@ -3640,6 +3645,36 @@ impl CodexProvider {
         self.deliver_tool_result_with_courtesy(result, false)
     }
 
+    pub(crate) fn defer_tool_request(&mut self, call_id: &str) -> bool {
+        if self.config.provider != "codex"
+            || self.deferred_tool_requests.len() >= MAX_DEFERRED_TOOL_REQUESTS
+        {
+            return false;
+        }
+        // Keep only the identity. The existing pending RPC owns the bounded
+        // input, and cancellation clears both before another turn can start.
+        self.deferred_tool_requests.push_back(call_id.to_owned());
+        true
+    }
+
+    pub(crate) fn take_deferred_tool_wake(&mut self) -> bool {
+        std::mem::take(&mut self.deferred_tool_wake)
+    }
+
+    pub(crate) fn next_deferred_tool_request(&self) -> Option<PendingToolCall> {
+        let call_id = self.deferred_tool_requests.front()?;
+        let request = self.pending_tool_requests.get(call_id)?;
+        Some(PendingToolCall {
+            call_id: call_id.clone(),
+            operation_id: request.operation_id.clone(),
+            input: request.input.clone(),
+        })
+    }
+
+    pub(crate) fn advance_deferred_tool_requests(&mut self) {
+        self.deferred_tool_requests.pop_front();
+    }
+
     pub(crate) fn deliver_tool_rejection(
         &mut self,
         result: &ToolResult,
@@ -3691,6 +3726,9 @@ impl CodexProvider {
                 .pending_tool_request_bytes
                 .saturating_sub(completed.retained_bytes);
             self.completed_tool_call_ids.insert(result.call_id.clone());
+        }
+        if !courtesy_rejection && !self.deferred_tool_requests.is_empty() {
+            self.deferred_tool_wake = true;
         }
         Ok(())
     }
@@ -3871,6 +3909,8 @@ impl CodexProvider {
     fn cancel_pending_requests(&mut self) -> Result<(), LocalRunnerError> {
         let pending_runtime = std::mem::take(&mut self.pending_runtime_requests);
         let pending = std::mem::take(&mut self.pending_tool_requests);
+        self.deferred_tool_requests.clear();
+        self.deferred_tool_wake = false;
         self.pending_runtime_request_bytes = 0;
         self.pending_tool_request_bytes = 0;
         let mut first_error = None;
@@ -4914,7 +4954,10 @@ fn codex_question_set(
             "answerMode": if canonical_options.is_empty() { "text" } else { "single_select" },
             "options": canonical_options,
         });
-        if question.get("isOther").and_then(Value::as_bool) == Some(true) {
+        if !options.is_empty()
+            && question.get("isOther").and_then(Value::as_bool) != Some(false)
+            && question.get("allowOther").and_then(Value::as_bool) != Some(false)
+        {
             canonical_question
                 .as_object_mut()
                 .expect("canonical question is an object")
@@ -5031,7 +5074,10 @@ fn codex_question_response(
         let custom = answer.get("customText");
         let values = if question.get("answerMode").and_then(Value::as_str) == Some("single_select")
         {
-            if text.is_some() || (selected.is_some() && custom.is_some()) {
+            if text.is_some()
+                || (custom.is_some()
+                    && selected.is_some_and(|ids| ids.as_array().is_none_or(|ids| !ids.is_empty())))
+            {
                 return Err(LocalRunnerError::invalid(format!(
                     "{id} must contain one selected option or one custom answer"
                 )));
@@ -6568,6 +6614,22 @@ done
         )
         .unwrap();
         assert_eq!(native["answers"]["environment"]["answers"][0], "Staging");
+        let written = codex_question_response(
+            &pending,
+            &json!({
+                "schema": "paperclip.question_response.v1",
+                "answers": {"environment": {"selectedOptionIds": [], "customText": "Preview only"}}
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            written["answers"]["environment"]["answers"],
+            json!(["Preview only"])
+        );
+        let (_, closed, _) = codex_question_set(&json!(42), &json!({"questions":[{
+            "id": "where", "question": "Where?", "isOther": false, "options": [{"label": "Staging"}]
+        }]})).unwrap();
+        assert!(closed["questions"][0].get("customAnswer").is_none());
         assert!(codex_question_response(
             &pending,
             &json!({

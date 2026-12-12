@@ -390,7 +390,6 @@
     "packages/paperclip-runner/src/mock-core/task-reassignment.test.ts": 100,
     "packages/paperclip-runner/src/native-session-runtime.provider-turn.test.ts": 5877,
     "packages/paperclip-runner/src/native-session-runtime.test.ts": 5422,
-    "packages/paperclip-runner/src/protocol-actions/case-data.test.ts": 100,
     "packages/paperclip-runner/src/protocol-actions/collaboration-contracts.test.ts": 100,
     "packages/paperclip-runner/src/protocol-actions/core-contracts.test.ts": 168,
     "packages/paperclip-runner/src/protocol/auth-credentials.test.ts": 100,

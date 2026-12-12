@@ -82,6 +82,7 @@ import {
   harnessRuntimeRequestOutcome,
   parseHarnessRuntimeRequestResolution,
   parsePaperclipQuestionSet,
+  withRecoveryCause,
 } from "../../contracts/harness-driver.js";
 import type {
   NativeSessionCapabilities,
@@ -392,7 +393,7 @@ export class OpenCodeServerDriver implements HarnessDriver {
       );
       return { recovered: true, session };
     } catch (error) {
-      return {
+      return withRecoveryCause({
         recovered: false,
         reason: redact(String(error), [
           this.#options.environment?.OPENROUTER_API_KEY,
@@ -402,7 +403,7 @@ export class OpenCodeServerDriver implements HarnessDriver {
             (key) => this.#options.environment?.[key],
           ),
         ]),
-      };
+      }, error);
     }
   }
 
@@ -916,15 +917,20 @@ class OpenCodeHarnessSession implements HarnessSession {
   }
 
   /**
-   * The answer from a text-first correction reply whose only tool-call markup
-   * is the completion call written as text, or "". Any other textual call,
-   * or one whose name cannot be read, keeps the whole reply discarded: prose
-   * beside it may describe work that never ran. The answer ends at the first
-   * model control token or markup, whichever comes first.
+   * The answer from a turn's final correction reply whose only tool-call
+   * markup is the completion call written as text, or "". That covers the
+   * text-first second correction after tool work and the single correction on
+   * a turn with no tool work (such as a pure-text or semantic-result recovery
+   * turn). Any other textual call, or one whose name cannot be read, keeps
+   * the whole reply discarded: prose beside it may describe work that never
+   * ran. The answer ends at the first model control token or markup,
+   * whichever comes first.
    */
   #textFirstAnswerBeforeTextualCompletion(turnId: string, content: string, markupStart: number, controlStart: number): string {
     const recovery = this.#emptyResponseRecovery;
-    if (recovery?.turnId !== turnId || recovery.attempt !== 2) return "";
+    const isFinalCorrection = recovery?.turnId === turnId
+      && (recovery.attempt === 2 || (recovery.attempt === 1 && this.#toolWorkTurnId !== turnId));
+    if (!isFinalCorrection) return "";
     const answer = content.slice(0, controlStart >= 0 ? Math.min(controlStart, markupStart) : markupStart).trim();
     if (!answer) return "";
     const names = toolCallMarkupNames(content.slice(markupStart));
@@ -2423,10 +2429,10 @@ class OpenCodeHarnessSession implements HarnessSession {
       }
       const textFirstAnswer = markupStart >= 0 ? this.#textFirstAnswerBeforeTextualCompletion(turnId, content, markupStart, controlStart) : "";
       if (textFirstAnswer) {
-        // The text-first correction asked for exactly this shape: an answer,
-        // then the completion call. Only the completion call was written as
-        // text, and it runs no work, so the answer cannot describe an action
-        // that never ran. Keep it as the reply; the call itself stays unused.
+        // The turn's final correction asked for an answer and the completion
+        // call. Only the completion call was written as text, and it runs no
+        // work, so the answer cannot describe an action that never ran. Keep
+        // it as the reply; the call itself stays unused.
         this.#emit(
           "harness.diagnostic",
           { code: "opencode_textual_completion_call_discarded", message: "OpenCode wrote its completion call as text after the requested answer; the answer was kept and the call was not used." },

@@ -1301,7 +1301,7 @@ async function createSandbox(
     if (options.claimCleanup && !options.claimCleanup()) throw createError;
     // Observe the create failure before compensating deletion can stall or fail.
     const diagnostic = options.onCreateFailure?.();
-    let removedState: PluginEnvironmentAcquisitionProviderState | undefined;
+    let removedState: PluginEnvironmentAcquisitionProviderState;
     try {
       // A not-found lookup after an uncertain create is not a deletion receipt:
       // the provider may still materialize the request. Keep the name in the
@@ -1312,9 +1312,16 @@ async function createSandbox(
       throw new PluginEnvironmentCreationCleanupError([createError, cleanupError],
         `Daytona sandbox creation failed${status === undefined ? "" : ` (HTTP ${status})`}; cleanup could not be confirmed for ${name}`, cleanup, diagnostic);
     }
-    if (removedState === "error" && diagnostic && creationHttpStatus(createError) === undefined) {
-      throw new PluginEnvironmentAcquisitionError("Daytona could not start the sandbox; it was removed.",
-        { ...diagnostic, providerState: "error" }, createError);
+    if (
+      !NON_TRANSIENT_REMOVED_CREATE_STATES.has(removedState) &&
+      diagnostic &&
+      creationHttpStatus(createError) === undefined
+    ) {
+      throw new PluginEnvironmentAcquisitionError(
+        "Daytona could not start the sandbox; it was removed.",
+        { ...diagnostic, providerState: removedState },
+        withTransportFailureCode(createError),
+      );
     }
     throw createError;
   }
@@ -1338,7 +1345,7 @@ async function destroyFailedCreation(
   config: DaytonaDriverConfig, cleanup: PluginEnvironmentCreationCleanup,
   driverKey: string,
   requireDurableObservation = false,
-): Promise<PluginEnvironmentAcquisitionProviderState | undefined> {
+): Promise<PluginEnvironmentAcquisitionProviderState> {
   if (cleanup.providerLeaseId !== `paperclip-create-${cleanup.attemptId}` ||
       cleanup.accountFingerprint !== sandboxAccountDiscriminator(config) ||
       cleanup.labels["paperclip-provider"] !== "daytona" ||
@@ -1365,7 +1372,7 @@ async function destroyFailedCreation(
     // observed with exact ownership cannot materialize as a new allocation.
     if (cleanup.observedProviderLeaseId && error instanceof DaytonaNotFoundError) {
       idleActivity.confirm(observationProof, true);
-      return undefined;
+      return "absent";
     }
     throw error;
   }
@@ -1382,8 +1389,9 @@ async function destroyFailedCreation(
   }
   idleActivity.observe(allocation, providerActivityKey(identity, config, orphan.id));
   const deletionProof = idleActivity.proof(providerActivityKey(identity, config, orphan.id));
-  const observedState = typeof orphan.state === "string" && REPORTED_CREATE_STATES.has(orphan.state)
-    ? orphan.state as PluginEnvironmentAcquisitionProviderState : undefined;
+  const observedState: PluginEnvironmentAcquisitionProviderState =
+    typeof orphan.state === "string" && REPORTED_CREATE_STATES.has(orphan.state)
+      ? orphan.state as PluginEnvironmentAcquisitionProviderState : "other";
   await withLivenessTimeout("sandbox.failedCreateDelete", 15_000, () => orphan.delete(10, true));
   idleActivity.confirm(deletionProof);
   return observedState;
@@ -1393,6 +1401,11 @@ async function destroyFailedCreation(
 const REPORTED_CREATE_STATES = new Set<string>([
   "creating", "pending_build", "building_snapshot", "pulling_snapshot", "starting", "started", "error", "build_failed",
 ] satisfies PluginEnvironmentAcquisitionProviderState[]);
+
+const NON_TRANSIENT_REMOVED_CREATE_STATES = new Set<PluginEnvironmentAcquisitionProviderState>([
+  "build_failed",
+  "started",
+]);
 
 // One read-only lookup of the provisional creation name, so a create deadline
 // records where the provider left the allocation. It neither deletes nor

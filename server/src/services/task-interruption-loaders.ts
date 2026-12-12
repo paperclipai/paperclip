@@ -1,16 +1,21 @@
-import { and, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
   agents,
   agentWakeupRequests,
+  connectionIntentDeliveries,
   heartbeatRuns,
   issueRecoveryActions,
   issues,
+  issueThreadInteractions,
   nativeRunFinalizations,
   statusDecisions,
   type Db,
 } from "@paperclipai/db";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
+import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-claude-local";
+import { isAiAuthenticationFailure } from "./ai-auth-failure.js";
+import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { authorizationService } from "./authorization.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
 import { isRestoreHoldCandidateRecoveryAction, restoreHoldCandidateSql } from "./execution-blocker.js";
@@ -128,6 +133,9 @@ export async function loadLatestInterruptionRuns(
     "cancellation" jsonb,
     "executionCancellation" jsonb,
     "configurationIncomplete" jsonb,
+    "claudeCodeEngine" jsonb,
+    "requiredClaudeCodeVersion" jsonb,
+    "detectedClaudeCodeVersion" jsonb,
     "stopReason" jsonb,
     "timeoutSource" jsonb,
     "timeoutFired" jsonb,
@@ -137,7 +145,9 @@ export async function loadLatestInterruptionRuns(
     "queuedCommentInterruptQueueId" jsonb,
     "nativeCancellation" jsonb,
     "providerFailure" jsonb,
-    "setupCommandFailure" jsonb
+    "setupCommandFailure" jsonb,
+    "workspaceRestoreFailure" jsonb,
+    "workspaceRestoreRecovery" jsonb
   )`;
   const rjCol = (name: string) => sql.raw(`"rj"."${name}"`);
 
@@ -169,8 +179,14 @@ export async function loadLatestInterruptionRuns(
         -- A setup command failure recorded before setupCommandFailure existed: only its fixed message shape.
         or ${heartbeatRuns.errorCode} = 'setup_failed'
           and ${heartbeatRuns.error} ~ '^(Execution workspace provision|Workspace seed|Runtime provision) command "'
-        then ${heartbeatRuns.error} else null end`,
+        then ${heartbeatRuns.error}
+        when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
+          and ${heartbeatRuns.error} like ${`%${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER}%`}
+          then ${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER}
+        else null end`,
       errorCode: heartbeatRuns.errorCode,
+      claudeExecutionPolicy: sql<unknown>`case when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
+        then ${heartbeatRuns.contextSnapshot}->'executionPolicy' end`,
       livenessState: heartbeatRuns.livenessState,
       scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
       // The model this run asked the provider for; configuration, not provider text.
@@ -214,6 +230,9 @@ export async function loadLatestInterruptionRuns(
         then ${heartbeatRuns.retryOfRunId} else ${heartbeatRuns.id} end`,
       resultJson: sql<Record<string, unknown>>`case when ${needsResultJson} then ${runStopPresentationFieldsJson(rjCol("cancellation"), rjCol("executionCancellation"))} || jsonb_build_object(
         'configurationIncomplete', ${rjCol("configurationIncomplete")},
+        'claudeCodeEngine', ${boundedJsonString(rjCol("claudeCodeEngine"), 3)},
+        'requiredClaudeCodeVersion', ${boundedJsonString(rjCol("requiredClaudeCodeVersion"), 32)},
+        'detectedClaudeCodeVersion', ${boundedJsonString(rjCol("detectedClaudeCodeVersion"), 32)},
         'stopReason', ${boundedJsonString(rjCol("stopReason"), 80)},
         'timeoutSource', ${boundedJsonString(rjCol("timeoutSource"), 80)},
         'timeoutFired', coalesce(${rjCol("timeoutFired")} = 'true'::jsonb, false),
@@ -233,7 +252,9 @@ export async function loadLatestInterruptionRuns(
           'intentAuditId', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'intentAuditId'`, 160)},
           'acknowledgementAuditId', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'acknowledgementAuditId'`, 160)}),
         'providerFailure', coalesce(${rjCol("providerFailure")}, case when ${predNeedsProvider} then "pred_rj"."providerFailure" end),
-        'setupCommandFailure', coalesce(${rjCol("setupCommandFailure")}, case when ${predNeedsSetup} then "pred_rj"."setupCommandFailure" end)
+        'setupCommandFailure', coalesce(${rjCol("setupCommandFailure")}, case when ${predNeedsSetup} then "pred_rj"."setupCommandFailure" end),
+        'workspaceRestoreFailure', ${rjCol("workspaceRestoreFailure")},
+        'workspaceRestoreRecovery', ${rjCol("workspaceRestoreRecovery")}
       ) else '{}'::jsonb end`.as("result_json"),
     })
     .from(requested)
@@ -560,6 +581,23 @@ export function deriveRecoveryActionViews(params: {
       .map((row) => row.sourceIssueId),
   );
 
+  const unreconciledHoldRunKeys = new Set(
+    recoveryRows
+      .filter((row) => {
+        const targetRunId = row.runId ?? row.sourceRunId;
+        if (!targetRunId || !runIdSet.has(targetRunId)) return false;
+        if (row.hasExecutionReconciliation) return false;
+        if (row.status !== "active" && row.status !== "escalated" && !row.hasReplayBlocked) return false;
+        const aiOwnedCause =
+          row.cause === "configuration_incomplete"
+          || row.cause === "stranded_assigned_issue"
+          || row.cause === "native_provider_terminal_failed"
+          || isAiAuthenticationFailure(row.cause);
+        return row.hasReplayBlocked || !aiOwnedCause;
+      })
+      .map((row) => `${row.sourceIssueId}:${row.runId ?? row.sourceRunId}`),
+  );
+
   return {
     actionMap,
     freshRows,
@@ -569,6 +607,7 @@ export function deriveRecoveryActionViews(params: {
     ownerStopRequired,
     continuationCandidateRuns,
     restoreHoldCandidateIssueIds,
+    unreconciledHoldRunKeys,
   };
 }
 
@@ -787,4 +826,120 @@ export async function loadWaitingOnOpenSubtasks(
       sql`${issues.status} not in ('done', 'cancelled')`,
     ));
   return new Set(rows.flatMap((row) => (row.parentId ? [row.parentId] : [])));
+}
+
+export function satisfiedConnectionIntentSql(
+  table: Pick<typeof issueThreadInteractions, "kind" | "status" | "payload" | "result">,
+  options?: {
+    purpose?: "tool" | "channel" | "ai";
+    excludeAgentSetup?: boolean;
+  },
+): SQL {
+  const predicates: SQL[] = [
+    eq(table.kind, "connection_intent"),
+    or(
+      eq(table.status, "accepted"),
+      and(
+        eq(table.status, "expired"),
+        sql`${table.result}->>'outcome' = 'expired'`,
+        sql`jsonb_typeof(${table.result}->'connectionId') = 'string'`,
+        sql`length(${table.result}->>'connectionId') > 0`,
+      ),
+    )!,
+  ];
+  if (options?.purpose) {
+    predicates.push(sql`${table.payload}->>'purpose' = ${options.purpose}`);
+  }
+  if (options?.excludeAgentSetup) {
+    predicates.push(sql`coalesce(${table.payload}->>'agentSetup', '') <> 'true'`);
+  }
+  return and(...predicates)!;
+}
+
+export function hasUnfinishedRepairedAiRecovery(input: {
+  runResultJson?: Record<string, unknown> | null;
+  systemState?: string | null;
+  restoreHoldCandidate?: boolean;
+  hasUnreconciledExecutionHold?: boolean;
+  settledDeliveryLeftTaskBlocked?: boolean;
+  actionEvidence?: Record<string, unknown> | null;
+}): boolean {
+  const requiresWorkspaceRecovery =
+    hasRequiredWorkspaceRecovery(input.runResultJson)
+    || input.runResultJson?.workspaceRestoreFailure === "restore_unsafe_archive";
+  if (input.systemState !== undefined && input.systemState !== null && input.systemState !== "complete") {
+    return true;
+  }
+  if (requiresWorkspaceRecovery && input.systemState !== "complete") {
+    return true;
+  }
+  if (input.restoreHoldCandidate || input.hasUnreconciledExecutionHold || input.settledDeliveryLeftTaskBlocked) {
+    return true;
+  }
+  const evidence = input.actionEvidence;
+  return Boolean(
+    evidence && (
+      evidence.workspaceFinalizationBlock
+      || evidence.workspaceRestoreFailure
+      || evidence.workspaceRestoreRecovery
+      || evidence.workspaceRecovery
+    ),
+  );
+}
+
+export async function loadRepairedAiAuthRunKeys(
+  db: Db,
+  companyId: string,
+  candidates: ReadonlyArray<{ issueId: string; runId: string }>,
+): Promise<{ repairedRunKeys: Set<string>; settledDeliveredRunKeys: Set<string> }> {
+  if (!candidates.length) {
+    return { repairedRunKeys: new Set(), settledDeliveredRunKeys: new Set() };
+  }
+  const issueIds = [...new Set(candidates.map((entry) => entry.issueId))];
+  const runIds = [...new Set(candidates.map((entry) => entry.runId))];
+  const pendingInteraction = alias(issueThreadInteractions, "pending_ai_connection_intent");
+  const rows = await db
+    .select({
+      issueId: issueThreadInteractions.issueId,
+      sourceRunId: issueThreadInteractions.sourceRunId,
+      deliveredAt: connectionIntentDeliveries.deliveredAt,
+    })
+    .from(issueThreadInteractions)
+    .leftJoin(
+      connectionIntentDeliveries,
+      and(
+        eq(connectionIntentDeliveries.companyId, issueThreadInteractions.companyId),
+        eq(connectionIntentDeliveries.interactionId, issueThreadInteractions.id),
+      ),
+    )
+    .where(and(
+      eq(issueThreadInteractions.companyId, companyId),
+      inArray(issueThreadInteractions.issueId, issueIds),
+      inArray(issueThreadInteractions.sourceRunId, runIds),
+      satisfiedConnectionIntentSql(issueThreadInteractions, { purpose: "ai", excludeAgentSetup: true }),
+      notExists(
+        db
+          .select({ one: sql`1` })
+          .from(pendingInteraction)
+          .where(and(
+            eq(pendingInteraction.companyId, issueThreadInteractions.companyId),
+            eq(pendingInteraction.issueId, issueThreadInteractions.issueId),
+            eq(pendingInteraction.sourceRunId, issueThreadInteractions.sourceRunId),
+            eq(pendingInteraction.kind, "connection_intent"),
+            eq(pendingInteraction.status, "pending"),
+            sql`${pendingInteraction.payload}->>'purpose' = 'ai'`,
+          )),
+      ),
+    ));
+  const repairedRunKeys = new Set<string>();
+  const settledDeliveredRunKeys = new Set<string>();
+  for (const row of rows) {
+    if (!row.sourceRunId) continue;
+    const key = `${row.issueId}:${row.sourceRunId}`;
+    repairedRunKeys.add(key);
+    if (row.deliveredAt !== null) {
+      settledDeliveredRunKeys.add(key);
+    }
+  }
+  return { repairedRunKeys, settledDeliveredRunKeys };
 }

@@ -426,6 +426,7 @@ function canRegisterOAuthClientDynamically(
     connection: typeof toolConnections.$inferSelect;
     endpoints: OAuthProviderEndpoints;
     redirectUri: string;
+    clientIdMetadataDocumentUrl?: string | null;
     galleryEntry: AppDefinition | null;
     actor?: ActorInfo;
   }) {
@@ -454,6 +455,7 @@ function canRegisterOAuthClientDynamically(
       ? await resolveOAuthClientIdMetadataDocumentUrl(
           input.redirectUri,
           options.oauthClientMetadataLookup,
+          input.clientIdMetadataDocumentUrl,
         )
       : null;
     // 2. Client material already bound to this issuer/resource/callback/company.

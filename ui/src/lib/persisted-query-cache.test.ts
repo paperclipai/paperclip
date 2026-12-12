@@ -8,7 +8,7 @@ import { queryKeys } from "./queryKeys";
 import { mineRevealSourcesQueryKey } from "./inbox-mine-reveal-sources";
 import { readComposerRunSettings } from "../components/task-chat/composer-run-settings";
 import { agentConnection, agentDefaultModel } from "./bulk-agent-settings";
-import { clearPersistedQueryCache, persistedQueryScope, QUERY_CACHE_ACTIVE, QUERY_CACHE_CLEARED, QUERY_CACHE_MAX_AGE, QUERY_CACHE_PREFIX, startPersistedQueryCache } from "./persisted-query-cache";
+import { clearPersistedQueryCache, persistedQueryScope, QUERY_CACHE_ACTIVE, QUERY_CACHE_CLEARED, QUERY_CACHE_MAX_AGE, QUERY_CACHE_PREFIX, revokeSavedReads, startPersistedQueryCache } from "./persisted-query-cache";
 
 const auth = vi.hoisted(() => ({ getSession: vi.fn() }));
 vi.mock("@/api/auth", () => ({ authApi: auth }));
@@ -303,6 +303,18 @@ describe("persisted read cache", () => {
       finishAlice?.(new Response("[]", { headers: { "Content-Type": "application/json" } }));
       detachInflightGets(); vi.unstubAllGlobals();
     }
+  });
+
+  it("stops another tab re-saving the previous account after this tab already removed its records", () => {
+    const other = setup(); seed(other.client); other.handle.flush();
+    const aliceKeys = () => [...other.storage.values.keys()].filter(key => key.startsWith(`${QUERY_CACHE_PREFIX}alice:`));
+    expect(aliceKeys()).not.toEqual([]);
+    // This tab's session listener saw bob and removed alice's records first.
+    for (const key of aliceKeys()) other.storage.removeItem(key);
+    revokeSavedReads("bob", ["alice"], other.storage);
+    other.handle.flush();
+    expect(aliceKeys()).toEqual([]);
+    expect(other.client.getQueryData(queryKeys.auth.session)).toBeNull();
   });
 
   it("preserves another account published while this tab is flushing", () => {

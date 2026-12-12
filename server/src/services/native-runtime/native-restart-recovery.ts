@@ -908,28 +908,9 @@ async function hasNativeRunEvent(
   return event !== undefined;
 }
 
-export async function hasNativeExecutionStartEvidence(
-  tx: Pick<Db, "select">, run: { companyId: string; id: string },
-): Promise<boolean> {
-  const [executionEvent] = await tx
-    .select({ id: heartbeatRunEvents.id })
-    .from(heartbeatRunEvents)
-    .where(and(
-      eq(heartbeatRunEvents.companyId, run.companyId),
-      eq(heartbeatRunEvents.runId, run.id),
-      or(
-        isNotNull(heartbeatRunEvents.sourceEventId),
-        inArray(heartbeatRunEvents.eventType, [
-          "adapter.invoke",
-          PROCESS_START_REQUESTED,
-          PROCESS_IDENTITY_RECORDED,
-          "tool.execution.started",
-        ]),
-      ),
-    ))
-    .limit(1);
-  return executionEvent !== undefined;
-}
+import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
+
+export { hasNativeExecutionStartEvidence };
 
 function historyEntry(input: {
   now: Date;

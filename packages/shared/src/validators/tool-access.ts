@@ -600,6 +600,13 @@ export const startToolOAuthSchema = z.object({
 
 export type StartToolOAuth = z.infer<typeof startToolOAuthSchema>;
 
+export const completeToolOAuthCodeSchema = z.object({
+  input: z.string().trim().min(1, "Paste an authorization code or callback URL").max(8192),
+  state: z.string().trim().min(1).max(512).optional(),
+}).strict();
+
+export type CompleteToolOAuthCode = z.infer<typeof completeToolOAuthCodeSchema>;
+
 export const upsertToolCatalogEntrySchema = z.object({
   applicationId: z.string().guid(),
   connectionId: z.string().guid(),
