@@ -3921,7 +3921,9 @@ describe("remote provider pack manifest", () => {
       expect(state.createBackend).toHaveBeenCalledTimes(backendsBefore);
     });
 
-    it("recovers the prior run's admitted immutable image pack during remoteWarmRecovery after a deploy wipes local authority files", async () => {
+    it.each(["live", "settled_exited"] as const)(
+      "recovers the prior run's admitted immutable image pack during remoteWarmRecovery (%s) after a deploy wipes local authority files",
+      async (mode) => {
       const admitted = buildPackManifest("a", { nodeChar: "1", proxyChar: "2", contractChar: "a" });
       const deployed = buildPackManifest("b", { nodeChar: "3", proxyChar: "4", contractChar: "b" });
       const fixture = await setupReattachFixture("claude", { imageManifest: admitted, currentManifest: deployed });
@@ -3981,7 +3983,9 @@ describe("remote provider pack manifest", () => {
       });
       const warmExecute = vi.fn(async (request: { command: string; args?: string[] }) => {
         const args = request.args ?? [];
-        if (args[2] === "paperclip-runner-recovery-check") return { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+        if (args[2] === "paperclip-runner-recovery-check") {
+          return { exitCode: mode === "settled_exited" ? 45 : 0, timedOut: false, stderr: "", stdout: "" };
+        }
         if (request.command === "sh" && args[1]?.includes("base64")) {
           return {
             exitCode: 0, timedOut: false, stderr: "",
@@ -4013,12 +4017,16 @@ describe("remote provider pack manifest", () => {
         },
       });
       state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
-      expect(state.createTransport.mock.calls.at(-1)![0]).toMatchObject({
+      const options = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & { prepareExternalRunnerState: () => Promise<void> };
+      expect(options).toMatchObject({
         providerPackAuthorityDigest: admitted.digest,
         providerNodeCommand: `/opt/paperclip-runner/provider-pack/${admitted.payload.artifacts.nodeCommand.path}`,
         acpxSidecarPath: `/opt/paperclip-runner/provider-pack/${admitted.payload.artifacts.acpxSidecar.path}`,
-        adoptExistingRunner: { pid: 123 },
+        adoptExistingRunner: mode === "settled_exited" ? undefined : { pid: 123 },
       });
+      if (mode === "settled_exited") {
+        await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
+      }
     });
 
     it("keeps a valid workspace-staged pack working and preserves workspace verification errors when tampered", async () => {
@@ -21412,6 +21420,188 @@ describe("runnerd provider runtime wiring", () => {
     expect(execute.mock.calls.some(([request]) => request.args.includes("paperclip-runner-launch"))).toBe(false);
     expect(logs.some(line => line.includes("made no progress"))).toBe(mode === "wedged");
   }, 30_000);
+
+  describe("remoteWarmRecovery with settled exited sandbox runner", () => {
+    const createWarmExitedFixture = (
+      initialRunnerState: Record<string, unknown>,
+      options: { afterCreateState?: Record<string, unknown>; revalidateImpl?: () => Promise<void> } = {},
+    ) => {
+      const previous = scopedNativeExecution("warm-settled-exit");
+      const current = {
+        ...previous,
+        binding: { ...previous.binding, runId: "run-warm-settled-exit-next" },
+      };
+      const identity = {
+        runnerInstanceId: "runner-warm-settled",
+        environmentLeaseId: "lease-warm-settled",
+        runId: previous.binding.runId,
+        normalizedSessionId: previous.session.normalizedSessionId!,
+        turnId: "turn-warm-prior",
+        itemId: "item-warm-prior",
+      };
+      let exitedChecked = false;
+      let runnerState = { ...identity, ...initialRunnerState };
+      const execute = vi.fn(async (request: { args: string[] }) => {
+        const script = request.args[1] ?? "";
+        if (request.args[0] === "--build-metadata") {
+          return {
+            exitCode: 0,
+            timedOut: false,
+            stderr: "",
+            stdout: JSON.stringify({
+              schema: "paperclip-runner/runnerd-build-metadata/v1",
+              binaryName: "paperclip-runnerd",
+              packageName: "@paperclipai/paperclip-runner",
+              binaryContractVersion: 2,
+              durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"],
+              prpTransportModes: ["listen_ws"],
+            }),
+          };
+        }
+        if (request.args[0] === "--version") {
+          return { exitCode: 0, timedOut: false, stderr: "", stdout: "codex-cli 0.170.0" };
+        }
+        if (request.args[2] === "paperclip-runner-recovery-identity" || script.includes("cat --")) {
+          return {
+            exitCode: 0,
+            timedOut: false,
+            stderr: "",
+            stdout: `nonce\n1806\n2026-11-13T08:30:36.187Z\n${identity.runnerInstanceId}\nlinux:abcd-1234:100\n`,
+          };
+        }
+        if (request.args[2] === "paperclip-runner-recovery-check") {
+          exitedChecked = true;
+          return { exitCode: 45, timedOut: false, stderr: "", stdout: "" };
+        }
+        if (script.includes("base64")) {
+          const activeState = exitedChecked && options.afterCreateState
+            ? { ...identity, ...options.afterCreateState }
+            : runnerState;
+          return {
+            exitCode: 0,
+            timedOut: false,
+            stderr: "",
+            stdout: Buffer.from(JSON.stringify(activeState)).toString("base64"),
+          };
+        }
+        return { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+      });
+      const revalidate = vi.fn(options.revalidateImpl ?? (async () => undefined));
+      const syncIn = vi.fn(async () => undefined);
+      const logs: string[] = [];
+      const invokeCreateBackend = () => createRunnerdBackend({
+        db: leaseDb(current),
+        execution: current,
+        runnerInstanceId: identity.runnerInstanceId,
+        runnerIngressAuthorized: true,
+        onLog: async (_stream, chunk) => { logs.push(chunk); },
+        remoteWarmRecovery: {
+          identity,
+          reuseProcess: true,
+          previousExecution: previous,
+          checkpoint: {} as never,
+          remote: { providerLeaseId: "retained-sandbox", remoteCwd: "/workspace" },
+          revalidate,
+        },
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          remoteCwd: "/workspace",
+          environmentId: "environment",
+          leaseId: identity.environmentLeaseId,
+          providerKey: "daytona",
+          effectiveCapabilities: { runnerWebSocketIngress: true },
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "retained-sandbox" },
+          runner: { execute, syncIn },
+        } as never,
+      });
+      return {
+        identity,
+        execute,
+        revalidate,
+        logs,
+        setRunnerStateForPrepare: (next: Record<string, unknown>) => {
+          runnerState = { ...identity, ...next };
+        },
+        invokeCreateBackend,
+      };
+    };
+
+    it.each([
+      ["ready", { lifecycle: "ready", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null }],
+      ["suspended", { lifecycle: "suspended", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null }],
+      ["lease_expired_requires_bootstrap", { lifecycle: "recoverable_failure", recoverableFailure: "lease_expired_requires_bootstrap", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null }],
+    ] as const)("relaunches warm runner when exited sandbox runner state is %s and settled", async (_label, runnerState) => {
+      state.createBackend.mockClear();
+      state.createTransport.mockClear();
+      const fixture = createWarmExitedFixture(runnerState);
+      await expect(fixture.invokeCreateBackend()).resolves.toBeDefined();
+      state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+      const options = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & { prepareExternalRunnerState: () => Promise<void> };
+      expect(options.adoptExistingRunner).toBeUndefined();
+      await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
+      expect(fixture.revalidate).toHaveBeenCalledTimes(2);
+      expect(fixture.logs.some(line => line.includes("Starting a new warm runner"))).toBe(true);
+    });
+
+    it.each([
+      ["non-empty outbox", { lifecycle: "ready", outbox: [{ id: 1 }], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null }, undefined],
+      ["pending terminal delivery", { lifecycle: "ready", outbox: [], pendingTerminalDelivery: { eventId: "evt" }, pendingProviderCleanup: null, warmTransition: null }, undefined],
+      ["pending provider cleanup", { lifecycle: "ready", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: { pid: 9 }, warmTransition: null }, undefined],
+      ["warm transition", { lifecycle: "ready", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: { transitionId: "t1" } }, undefined],
+      ["lifecycle stopped", { lifecycle: "stopped", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null }, undefined],
+      ["lifecycle turn_active", { lifecycle: "turn_active", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null }, undefined],
+      ["unknown recoverable failure", { lifecycle: "recoverable_failure", recoverableFailure: "provider_failed", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null }, undefined],
+      ["identity mismatch after exit", { lifecycle: "ready", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null }, { lifecycle: "ready", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null, runnerInstanceId: "other-runner" }],
+    ] as const)("fails closed on process_not_running when exited warm runner has %s", async (_label, initial, afterExit) => {
+      const fixture = createWarmExitedFixture(initial, afterExit ? { afterCreateState: afterExit } : {});
+      const error = await fixture.invokeCreateBackend().catch(caught => caught);
+      expect(error).toMatchObject({ message: "runner_remote_process_identity_unavailable" });
+      expect(readRemoteRunnerRecoveryError(error)).toMatchObject({ stage: "process_verification", reason: "process_not_running" });
+    });
+
+    it.each(["outbox became unsettled", "identity mutated", "warm lease revalidation failed"] as const)(
+      "fails closed during prepareExternalRunnerState when %s after settled-exit verification",
+      async (mode) => {
+        state.createBackend.mockClear();
+        state.createTransport.mockClear();
+        let calls = 0;
+        const fixture = createWarmExitedFixture(
+          { lifecycle: "ready", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null },
+          mode === "warm lease revalidation failed"
+            ? {
+                revalidateImpl: async () => {
+                  calls += 1;
+                  if (calls > 1) throw new Error("fixture_warm_owner_changed");
+                },
+              }
+            : {},
+        );
+        await expect(fixture.invokeCreateBackend()).resolves.toBeDefined();
+        state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+        const options = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & { prepareExternalRunnerState: () => Promise<void> };
+        if (mode === "outbox became unsettled") {
+          fixture.setRunnerStateForPrepare({ lifecycle: "ready", outbox: [{ id: 9 }], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null });
+        } else if (mode === "identity mutated") {
+          fixture.setRunnerStateForPrepare({ lifecycle: "ready", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null, runnerInstanceId: "other-runner" });
+        }
+        await expect(options.prepareExternalRunnerState()).rejects.toThrow();
+      },
+    );
+
+    it.each([
+      ["live suspended runner", { lifecycle: "suspended", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null }],
+      ["live runner with pending outbox", { lifecycle: "ready", outbox: [{ id: 1 }], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null }],
+    ] as const)("keeps live non-idle warm runner fail-closed for %s", async (_label, runnerState) => {
+      const fixture = createWarmExitedFixture(runnerState);
+      const original = fixture.execute.getMockImplementation()!;
+      fixture.execute.mockImplementation(async request =>
+        request.args[2] === "paperclip-runner-recovery-check"
+          ? { exitCode: 0, timedOut: false, stderr: "", stdout: "" }
+          : original(request));
+      await expect(fixture.invokeCreateBackend()).rejects.toThrow("runner_state_identity_mismatch: remote_warm_session_not_idle");
+    });
+  });
 
   it.each(["failed", "timeout", "succeeded"] as const)("retains the local controller checkpoint until remote continuity archiving succeeds: %s", async mode => {
     const current = scopedNativeExecution("failed-remote-continuity-archive");

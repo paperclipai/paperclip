@@ -13199,8 +13199,10 @@ async function executePaperclipNativeSessionAttempt(
       session.beginRunAttachment?.({ identity: { runId: input.execution.binding.runId, sessionId: session.identity().sessionId,
         companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, agentId: input.execution.binding.agentId } });
     };
+    let relaunchedWarmRunner = false;
     const createExecutionBackend = () => createRunnerdBackend({
       ...input,
+      onSettledWarmRunnerRelaunch: () => { relaunchedWarmRunner = true; },
       onDiagnosticLease: ownDiagnosticLease,
       providerPackAdmissionSource,
       recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
@@ -13283,7 +13285,7 @@ async function executePaperclipNativeSessionAttempt(
       // prepares the current tools and runtime on the verified target.
       if (movedSession || remoteWarmRecovery.reuseProcess) {
         existingWarmSession = recovered.session;
-        await emitStartupReuse(input.onEvent, "runner", movedSession
+        await emitStartupReuse(input.onEvent, "runner", movedSession || relaunchedWarmRunner
           ? { state: "fresh", reason: "replacement" } : { state: "reused", reason: "verified_reuse" });
         await emitStartupReuse(input.onEvent, "provider_session", { state: "reused", reason: "verified_reuse" });
         if (!movedSession) trace.setBudgetStart("warm");
@@ -16443,18 +16445,8 @@ export async function verifyRemoteRunnerReattachment(input: {
   const stall = input.stall ?? remoteRunnerPluginStall(input.recoveryDeadline);
   const stateDirectory = remoteRunnerStateDirectory(target.remoteCwd, input.normalizedSessionId);
   const runnerState = await readRemoteRunnerState({ runner, stateDirectory, recoveryDeadline: probeDeadline, stall });
-  if (input.requireIdle && (runnerState.lifecycle !== "ready" ||
-      !Array.isArray(runnerState.outbox) || runnerState.outbox.length !== 0 || runnerState.pendingTerminalDelivery !== null)) {
-    throw new Error("runner_state_identity_mismatch: remote_warm_session_not_idle");
-  }
-  for (const field of REMOTE_RUNNER_IDENTITY_FIELDS) {
-    if (
-      typeof identity[field] !== "string" ||
-      !identity[field] ||
-      runnerState[field] !== identity[field]
-    ) {
-      throw new Error("runner_remote_recovery_identity_mismatch");
-    }
+  if (!remoteRunnerStateMatchesIdentity(runnerState, identity)) {
+    throw new Error("runner_remote_recovery_identity_mismatch");
   }
   const identityPath = posix.join(stateDirectory, "runner-process.identity");
   const marker = await readRemoteRunnerRecoveryProbe({
@@ -16526,6 +16518,17 @@ export async function verifyRemoteRunnerReattachment(input: {
           posix.join(target.remoteCwd, ".paperclip-runtime", "paperclip-runner", "diagnostics")],
           Math.min(input.recoveryDeadline ?? Number.POSITIVE_INFINITY, Date.now() + 10_000)),
       } : {}) });
+  }
+  if (
+    input.requireIdle &&
+    (runnerState.lifecycle !== "ready" ||
+      !Array.isArray(runnerState.outbox) ||
+      runnerState.outbox.length !== 0 ||
+      runnerState.pendingTerminalDelivery !== null ||
+      runnerState.pendingProviderCleanup != null ||
+      runnerState.warmTransition != null)
+  ) {
+    throw new Error("runner_state_identity_mismatch: remote_warm_session_not_idle");
   }
   // These checks authorize an attempt to reconnect, not the task itself. The
   // transport still requires authentication against the exact durable PRP key.
@@ -16660,9 +16663,110 @@ export async function verifyRemoteRunnerOrSettledExit(
   return undefined;
 }
 
+function remoteRunnerStateMatchesIdentity(
+  state: Record<string, unknown>,
+  identity: Record<string, unknown>,
+): boolean {
+  return !REMOTE_RUNNER_IDENTITY_FIELDS.some(
+    field => typeof identity[field] !== "string" || !identity[field] || state[field] !== identity[field],
+  );
+}
+
+function remoteWarmStateAllowsSettledRelaunch(state: Record<string, unknown>): boolean {
+  return describeExitedRemoteRunner(state).runnerSettled === true
+    && (state.lifecycle === "ready" || state.lifecycle === "suspended" || runnerStateRequestsFreshBootstrap(state));
+}
+
+async function assertSettledRemoteWarmRunnerState(input: {
+  runner: CommandManagedRuntimeRunner;
+  stateDirectory: string;
+  identity: Record<string, unknown>;
+  recoveryDeadline?: number;
+  stall?: RemoteRunnerPluginStall;
+  fallbackError?: unknown;
+}): Promise<void> {
+  const state = await readRemoteRunnerState({
+    runner: input.runner,
+    stateDirectory: input.stateDirectory,
+    recoveryDeadline: input.recoveryDeadline,
+    stall: input.stall,
+  });
+  if (!remoteRunnerStateMatchesIdentity(state, input.identity) || !remoteWarmStateAllowsSettledRelaunch(state)) {
+    throw input.fallbackError ?? new RemoteRunnerRecoveryError({
+      stage: "process_verification",
+      reason: "process_not_running",
+      ...describeExitedRemoteRunner(state),
+      ...describeExitedRemoteRunnerReason(state, redactSensitiveText),
+    });
+  }
+}
+
 function runnerStateAllowsFreshStart(state: Record<string, unknown>): boolean {
   return ["ready", "suspended", "connecting"].includes(String(state.lifecycle))
     && state.pendingTerminalDelivery == null && state.pendingProviderCleanup == null && state.warmTransition == null;
+}
+
+/**
+ * Adopts a verified idle warm Runner when alive, or authorizes a fresh
+ * relaunch when the warm Runner exited cleanly with settled state after
+ * `remoteWarmRecovery` already proved the prior run committed and its
+ * control-plane journal settled.
+ */
+async function verifyRemoteWarmRunnerOrSettledExit(input: {
+  remoteWarmRecovery: NonNullable<Parameters<typeof createRunnerdBackend>[0]["remoteWarmRecovery"]>;
+  target: AdapterExecutionTarget | null | undefined;
+  normalizedSessionId: string;
+  recoveryDeadline?: number;
+  stall?: RemoteRunnerPluginStall;
+}): Promise<Awaited<ReturnType<typeof verifyRemoteRunnerReattachment>> | undefined> {
+  const recoveryDeadline = Math.min(
+    input.recoveryDeadline ?? Number.POSITIVE_INFINITY,
+    Date.now() + REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS,
+  );
+  const stall = input.stall ?? remoteRunnerPluginStall(input.recoveryDeadline);
+  await input.remoteWarmRecovery.revalidate();
+  try {
+    return await verifyRemoteRunnerReattachment({
+      claim: {
+        runId: input.remoteWarmRecovery.identity.runId,
+        remote: input.remoteWarmRecovery.remote,
+      },
+      target: input.target,
+      identity: input.remoteWarmRecovery.identity,
+      runId: input.remoteWarmRecovery.identity.runId,
+      normalizedSessionId: input.normalizedSessionId,
+      requireIdle: true,
+      recoveryDeadline,
+      stall,
+    });
+  } catch (error) {
+    const diagnostic = readRemoteRunnerRecoveryError(error);
+    const allowedDiagnosticLifecycle = diagnostic !== null && (
+      diagnostic.runnerLifecycle === "ready"
+      || diagnostic.runnerLifecycle === "suspended"
+      || exitedRunnerRequestedFreshBootstrap(diagnostic)
+    );
+    if (
+      diagnostic?.stage !== "process_verification"
+      || diagnostic.reason !== "process_not_running"
+      || diagnostic.runnerSettled !== true
+      || !allowedDiagnosticLifecycle
+      || input.target?.kind !== "remote"
+      || input.target.transport !== "sandbox"
+      || !input.target.runner
+    ) {
+      throw error;
+    }
+    await assertSettledRemoteWarmRunnerState({
+      runner: input.target.runner,
+      stateDirectory: remoteRunnerStateDirectory(input.target.remoteCwd, input.normalizedSessionId),
+      identity: input.remoteWarmRecovery.identity,
+      recoveryDeadline,
+      stall,
+      fallbackError: error,
+    });
+    return undefined;
+  }
 }
 
 /** A crash before source bootstrap leaves a suspended Runner; a crash during
@@ -17204,6 +17308,7 @@ export async function createRunnerdBackend(input: {
   recoveryPurpose?: "execution" | "stop_cleanup";
   durableEnvironmentLeaseId?: string;
   remoteWarmRecovery?: Omit<RemoteWarmSessionRecovery, "revalidate"> & { revalidate: () => Promise<void> };
+  onSettledWarmRunnerRelaunch?: () => void;
   retainedPluginTaskOwner?: ReturnType<typeof createPluginRunnerTaskOwner>;
   relaunchReleased?: { source: DurableRecoveryIdentity; runner: { version: string; digest: string } };
   onPluginTaskOwner?: (owner: ReturnType<typeof createPluginRunnerTaskOwner>) => void;
@@ -18953,6 +19058,19 @@ async function createRunnerdBackendWithinSessionClaim(
                       input.restartRecovery?.kind === "reattach_remote_runner" &&
                       await measureNativeRunnerSpan(input.trace, "sandbox.lease.resume", retainsFreshBootstrapRunnerState)) {
                     await input.onLog?.("stdout", "[paperclip-runner] Starting a new runner from the saved state of the runner whose connection lease ended.\n");
+                  } else if (sandboxLeaseAcquisition?.outcome === "resumed" && !adoptedProcess && input.remoteWarmRecovery) {
+                    await measureNativeRunnerSpan(input.trace, "sandbox.lease.resume", async () => {
+                      await input.remoteWarmRecovery!.revalidate();
+                      if (!remoteCommandRunner || !remoteStateDirectory) {
+                        throw new RemoteRunnerRecoveryError({ stage: "runner_state", reason: "state_read_failed" });
+                      }
+                      await assertSettledRemoteWarmRunnerState({
+                        runner: remoteCommandRunner,
+                        stateDirectory: remoteStateDirectory,
+                        identity: input.remoteWarmRecovery!.identity,
+                      });
+                    });
+                    await input.onLog?.("stdout", "[paperclip-runner] Starting a new warm runner from the saved state of the exited runner.\n");
                   } else if (sandboxLeaseAcquisition?.outcome === "resumed") {
                     const reuseStartedAtMs = Date.now();
                     const state = await measureNativeRunnerSpan(
@@ -19600,15 +19718,11 @@ async function createRunnerdBackendWithinSessionClaim(
     stagedRecovery && input.restartRecovery?.kind === "reattach_remote_runner"
       ? await verifyStagedRemoteRunner({ recovery: stagedRecovery, execution: input.execution, target, claim: input.restartRecovery })
       : input.remoteWarmRecovery
-      ? await (async () => {
-          await input.remoteWarmRecovery!.revalidate();
-          return verifyRemoteRunnerReattachment({
-            claim: { runId: input.remoteWarmRecovery!.identity.runId, remote: input.remoteWarmRecovery!.remote },
-            target, identity: input.remoteWarmRecovery!.identity,
-            runId: input.remoteWarmRecovery!.identity.runId,
-            normalizedSessionId: nativeSessionKey(input.execution), requireIdle: true,
-          });
-        })()
+      ? await verifyRemoteWarmRunnerOrSettledExit({
+          remoteWarmRecovery: input.remoteWarmRecovery,
+          target,
+          normalizedSessionId: nativeSessionKey(input.execution),
+        })
       : input.restartRecovery?.kind === "reattach_remote_runner"
       ? await verifyRemoteRunnerOrSettledExit({
           claim: input.restartRecovery,
@@ -19630,19 +19744,24 @@ async function createRunnerdBackendWithinSessionClaim(
               signalVerifiedRecoveryProcess(localRecoveryProcess, signal),
           }
         : undefined;
-  if (input.restartRecovery?.kind === "reattach_remote_runner" && !adoptedProcess && requiresRemoteProviderPack) {
+  if (input.remoteWarmRecovery && !adoptedProcess) {
+    input.onSettledWarmRunnerRelaunch?.();
+  }
+  if ((input.restartRecovery?.kind === "reattach_remote_runner" || input.remoteWarmRecovery) && !adoptedProcess) {
     // Bind the relaunch to the pack this session was admitted with (the saved
     // authority, verified as an exact installed identity), never a newer one.
     relaunchesSettledRemoteRunner = true;
-    if (artifactStorage && !providerArtifacts && durableBinding !== null && durableIdentityMatchesSession(durableIdentity, input.execution)) {
-      providerArtifacts = await recordedSessionProviderArtifacts(input.db, input.execution, durableIdentity.runId);
-      if (providerArtifacts) legacyProviderContinuity = false;
-    }
-    if (adoptingPersistedRemoteRunner || providerArtifacts) {
-      providerPackAuthority = selectProviderPackAuthority(true);
-      expectedProviderPackManifest = providerPackAuthority?.manifest
-        ?? providerArtifacts?.manifest as RemoteProviderPackManifest
-        ?? expectedProviderPackManifest;
+    if (requiresRemoteProviderPack) {
+      if (artifactStorage && !providerArtifacts && durableBinding !== null && durableIdentityMatchesSession(durableIdentity, input.execution)) {
+        providerArtifacts = await recordedSessionProviderArtifacts(input.db, input.execution, durableIdentity.runId);
+        if (providerArtifacts) legacyProviderContinuity = false;
+      }
+      if (adoptingPersistedRemoteRunner || providerArtifacts) {
+        providerPackAuthority = selectProviderPackAuthority(true);
+        expectedProviderPackManifest = providerPackAuthority?.manifest
+          ?? providerArtifacts?.manifest as RemoteProviderPackManifest
+          ?? expectedProviderPackManifest;
+      }
     }
   }
   if (adoptedProcess && remoteTarget) {
