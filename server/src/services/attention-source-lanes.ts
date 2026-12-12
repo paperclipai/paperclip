@@ -33,6 +33,7 @@ import {
   ATTENTION_AGENT_ERROR_STATUS,
   HUMAN_RECOVERY_OWNER_TYPES,
   collapsePendingConfirmationsToNewest,
+  isPlanDocumentTarget,
   listFailedRunsWithNewerRun,
   loadNewestSettledConfirmationAt,
   readRunIssueId,
@@ -68,10 +69,7 @@ export function readRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-export function isPlanDocumentTarget(payload: Record<string, unknown>) {
-  const target = readRecord(payload.target);
-  return target.type === "issue_document" && target.key === "plan";
-}
+export { isPlanDocumentTarget };
 
 function jsonbTruthy(expr: SQL) {
   return sql`coalesce((${expr}) not in ('null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb), false)`;
@@ -159,6 +157,10 @@ function loadInteractionLane(options: AttentionSourceLaneOptions) {
           'connectionAuthorization', ${jsonbTruthy(sql`${issueThreadInteractions.payload}->'connectionAuthorization'`)}
         )`
       : sql<Record<string, unknown>>`jsonb_build_object(
+          'target', jsonb_build_object(
+            'type', ${issueThreadInteractions.payload}->'target'->>'type',
+            'key', ${issueThreadInteractions.payload}->'target'->>'key'
+          ),
           'qualityReview', ${jsonbTruthy(sql`${issueThreadInteractions.payload}->'qualityReview'`)},
           'toolAction', ${jsonbTruthy(sql`${issueThreadInteractions.payload}->'toolAction'`)},
           'secretProposal', ${jsonbTruthy(sql`${issueThreadInteractions.payload}->'secretProposal'`)},

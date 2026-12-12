@@ -38,6 +38,17 @@ describe("pending confirmation selection", () => {
       .toEqual(["new", "scott", "dotta", "agent"]);
   });
 
+  it("keeps plan approvals separate from the newest ordinary document confirmation", () => {
+    const rows = [
+      confirmation("plain", 0),
+      confirmation("earlier-plan", 1, { payload: { target: { type: "issue_document", key: "plan" } } }),
+      confirmation("document", 2, { payload: { target: { type: "issue_document", key: "notes" } } }),
+      confirmation("later-plan", 3, { payload: { target: { type: "issue_document", key: "plan" } } }),
+    ];
+    expect(collapsePendingConfirmationsToNewest(rows).map(row => row.id))
+      .toEqual(["earlier-plan", "document", "later-plan"]);
+  });
+
   it.each(["toolAction", "secretProposal", "connectionAuthorization", "qualityReview"])(
     "keeps each pending %s gate independent of other requests", (key) => {
       const rows = [confirmation("ordinary", 0),
