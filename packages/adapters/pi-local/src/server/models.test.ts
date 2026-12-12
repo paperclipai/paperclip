@@ -34,6 +34,29 @@ describe("pi models", () => {
     ).rejects.toThrow();
   });
 
+  it.each(["stdout", "stderr"])("discovers models on %s when the other stream contains warnings", async (stream) => {
+    const directory = await mkdtemp(join(tmpdir(), "paperclip-pi-models-"));
+    const command = join(directory, "pi");
+    const modelRedirect = stream === "stderr" ? " >&2" : "";
+    const warningRedirect = stream === "stdout" ? " >&2" : "";
+    await writeFile(
+      command,
+      `#!/bin/sh\nprintf 'Warning: extension package compatibility warning\\n'${warningRedirect}\nprintf 'provider  model\\nprovider  org/model\\n'${modelRedirect}\n`,
+    );
+    await chmod(command, 0o755);
+    try {
+      await expect(ensurePiModelConfiguredAndAvailable({
+        command,
+        model: "provider/org/model",
+      })).resolves.toEqual([{
+        id: "provider/org/model",
+        label: "provider/org/model",
+      }]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("does not embed the model catalogue when the configured model is unavailable", async () => {
     const directory = await mkdtemp(join(tmpdir(), "paperclip-pi-models-"));
     const command = join(directory, "pi");

@@ -131,9 +131,8 @@ export async function discoverPiModels(input: {
     throw new Error(detail ? `\`pi --list-models\` failed: ${detail}` : "`pi --list-models` failed.");
   }
 
-  // Pi outputs model list to stderr, but fall back to stdout for older versions
-  const output = result.stderr || result.stdout;
-  return sortModels(dedupeModels(parseModelsOutput(output)));
+  const models = parseModelsOutput(result.stdout);
+  return sortModels(dedupeModels(models.length > 0 ? models : parseModelsOutput(result.stderr)));
 }
 
 function normalizeEnv(input: unknown): Record<string, string> {
