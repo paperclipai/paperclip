@@ -117,6 +117,33 @@ describe("hubspot REST connector", () => {
     expect(note.id).toBe("501");
     const noteCall = calls.find(c => c.url.includes("/notes"));
     expect(noteCall?.body?.associations).toHaveLength(3);
+
+    expect(calls.map(c => `${c.method} ${c.url}`)).toEqual([
+      "GET https://api.hubapi.com/account-info/v3/details",
+      "GET https://api.hubapi.com/account-info/v3/details",
+      "GET https://api.hubapi.com/crm/v3/objects/contacts?limit=10&properties=email%2Cfirstname%2Clastname%2Ccompany%2Cphone%2Cjobtitle",
+      "POST https://api.hubapi.com/crm/v3/objects/contacts/search",
+      "POST https://api.hubapi.com/crm/v3/objects/contacts",
+      "PATCH https://api.hubapi.com/crm/v3/objects/contacts/102",
+      "GET https://api.hubapi.com/crm/v3/objects/companies?limit=20&properties=name%2Cdomain%2Cindustry%2Ccity%2Cphone",
+      "POST https://api.hubapi.com/crm/v3/objects/companies",
+      "GET https://api.hubapi.com/crm/v3/objects/deals?limit=20&properties=dealname%2Cdealstage%2Cpipeline%2Camount%2Cclosedate",
+      "POST https://api.hubapi.com/crm/v3/objects/deals",
+      "POST https://api.hubapi.com/crm/v3/objects/notes",
+    ]);
+
+    expect(HUBSPOT_TOOLS.map(t => [t.name, hubspotRisk(t.name)])).toEqual([
+      ["hubspot_get_account_info", "read"],
+      ["hubspot_list_contacts", "read"],
+      ["hubspot_search_contacts", "read"],
+      ["hubspot_create_contact", "write"],
+      ["hubspot_update_contact", "write"],
+      ["hubspot_list_companies", "read"],
+      ["hubspot_create_company", "write"],
+      ["hubspot_list_deals", "read"],
+      ["hubspot_create_deal", "write"],
+      ["hubspot_create_note", "write"],
+    ]);
   });
 
   it("rejects empty contact writes, invalid arguments, HTTP errors, and exceeded deadlines", async () => {
