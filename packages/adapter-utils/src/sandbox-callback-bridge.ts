@@ -1817,9 +1817,9 @@ export async function startSandboxCallbackBridgeServer(input: {
   );
   requireSuccessfulResult("wait for sandbox callback bridge readiness", readyResult);
 
-  let readyData: { host?: string; port?: number; baseUrl?: string; pid?: number };
+  let readyData: { host?: string; port?: number; baseUrl?: string; pid?: number; startedAt?: string };
   try {
-    readyData = JSON.parse(readyResult.stdout.trim()) as { host?: string; port?: number; baseUrl?: string; pid?: number };
+    readyData = JSON.parse(readyResult.stdout.trim()) as { host?: string; port?: number; baseUrl?: string; pid?: number; startedAt?: string };
   } catch (error) {
     throw new Error(
       `Sandbox callback bridge wrote invalid readiness JSON: ${error instanceof Error ? error.message : String(error)}`,
@@ -1838,6 +1838,15 @@ export async function startSandboxCallbackBridgeServer(input: {
       ? readyData.baseUrl.trim()
       : `http://${host}:${port}`;
 
+  const readyPid =
+    typeof readyData.pid === "number" && Number.isInteger(readyData.pid) && readyData.pid > 0
+      ? String(readyData.pid)
+      : "";
+  const readyStartEpoch = typeof readyData.startedAt === "string" && Number.isFinite(Date.parse(readyData.startedAt))
+    ? Math.floor(Date.parse(readyData.startedAt) / 1000)
+    : null;
+  const entrypointBasename = path.posix.basename(remoteEntrypoint);
+
   return {
     baseUrl,
     host,
@@ -1849,8 +1858,27 @@ export async function startSandboxCallbackBridgeServer(input: {
         command: shellCommand,
         args: shellCommandArgs(
           [
+            "pid=\"\"",
             `if [ -s ${shellQuote(directories.pidFile)} ]; then`,
             `  pid="$(cat ${shellQuote(directories.pidFile)})"`,
+            "fi",
+            ...(readyPid && readyStartEpoch !== null
+              ? [
+                  "if [ -z \"$pid\" ] || ! kill -0 \"$pid\" 2>/dev/null; then",
+                  `  if ps -p ${shellQuote(readyPid)} -o args= 2>/dev/null | grep -F -e ${shellQuote(entrypointBasename)} > /dev/null 2>&1; then`,
+                  `    elapsed="$(ps -p ${shellQuote(readyPid)} -o etimes= 2>/dev/null | tr -d ' ')"`,
+                  `    if [ -n "$elapsed" ]; then`,
+                  `      drift=$(( $(date +%s) - elapsed - ${readyStartEpoch} ))`,
+                  "      [ \"$drift\" -lt 0 ] && drift=$(( -drift ))",
+                  `      if [ "$drift" -le 30 ]; then`,
+                  `        pid=${shellQuote(readyPid)}`,
+                  "      fi",
+                  "    fi",
+                  "  fi",
+                  "fi",
+                ]
+              : []),
+            "if [ -n \"$pid\" ]; then",
             "  kill \"$pid\" 2>/dev/null || true",
             "  i=0",
             "  while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 40 ]; do",
