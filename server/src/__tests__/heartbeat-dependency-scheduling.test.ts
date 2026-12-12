@@ -1,3 +1,5 @@
+import { createDurableChatWakeupRequest } from "../services/durable-chat-wakeup.js";
+import { EXTERNAL_CHAT_MESSAGE_WAKE_REASON, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION } from "../services/queued-comment-delivery.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -197,7 +199,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
   });
 
 
-  it("keeps blocked descendants idle until their blockers resolve", async () => {
+  it.each(["board", "chat", "chat after a workspace wait"])("keeps assigned work blocked while delivering a reply via %s", async channel => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const blockerId = randomUUID();
@@ -308,7 +310,29 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
       authorType: "user", authorUserId: "responsible-user",
       body: "Explain the current dependency without starting blocked work.",
     });
-    const interactionWake = await heartbeat.wakeup(agentId, {
+    const chat = {
+      source: "assignment", triggerDetail: "system", reason: EXTERNAL_CHAT_MESSAGE_WAKE_REASON,
+      requestedByActorType: "user", requestedByActorId: "responsible-user",
+      payload: { issueId: blockedIssueId, mutation: EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, wakeCommentId: commentId },
+      contextSnapshot: { issueId: blockedIssueId, source: "chat:slack", wakeCommentId: commentId, chatConversationId: randomUUID() },
+    } as const;
+    const workspace = channel === "chat after a workspace wait"
+      ? vi.spyOn(workspacePreparation, "prepareHeartbeatWorkspace").mockRejectedValueOnce(
+        new WorkspaceBusyDeferral({ holder: { runId: randomUUID(), agentId, issueId: blockerId, issueIdentifier: null },
+          executionWorkspaceId: randomUUID(), wasIssueAssignee: true, deferralAttempt: 0 }))
+      : null;
+    if (channel !== "board") {
+      // The labels and comment alone do not establish inbound authorization.
+      expect(await heartbeat.wakeup(agentId, chat)).toBeNull();
+    }
+    const interactionWake = await heartbeat.wakeup(agentId, channel !== "board" ? {
+      ...chat,
+      durableChatRequest: createDurableChatWakeupRequest({
+        id: randomUUID(), companyId, issueId: blockedIssueId, agentId, commentId,
+        requestedByActorType: "user", requestedByActorId: "responsible-user", requestedAt: new Date(),
+        authorize: async () => {},
+      }),
+    } : {
       source: "automation",
       triggerDetail: "system",
       reason: "issue_commented",
@@ -324,13 +348,23 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     // Join the admitted execution before inspecting its persisted outcome.
     await heartbeat.drainActiveRunExecutions();
 
+    let replyRunId = interactionWake!.id;
+    if (workspace) {
+      workspace.mockRestore();
+      const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, replyRunId));
+      expect(retry).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "workspace_busy" });
+      expect((await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 300_000))).runIds).toContain(retry.id);
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+      replyRunId = retry.id;
+    }
     const interactionRun = await db
       .select({
         status: heartbeatRuns.status,
         contextSnapshot: heartbeatRuns.contextSnapshot,
       })
       .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, interactionWake!.id))
+      .where(eq(heartbeatRuns.id, replyRunId))
       .then((rows) => rows[0] ?? null);
 
     expect(interactionRun?.status).toBe("succeeded");

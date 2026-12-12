@@ -8,7 +8,7 @@ import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolate
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
 import { refreshRunStartYieldIfStale } from "../run-start-handover.js";
-import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
+import { deliveredQueuedCommentIds, isDependencyChatReply, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION } from "../queued-comment-delivery.js";
 import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
@@ -1354,6 +1354,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
       if (
         unresolvedBlockerCount > 0 &&
+        !await isDependencyChatReply(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id, context }) &&
         !allowsDependencyBlockedWake(
           context,
           ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
@@ -4447,17 +4448,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               issue,
             }),
           );
+          // The inbound owner authorized this request under the issue lock.
+          // Only dependency waits admit the reply. Pause holds stay separate.
+          const chatReply = durableRequest && !failedChatRetry &&
+            reason === EXTERNAL_CHAT_MESSAGE_WAKE_REASON &&
+            payload?.mutation === EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION &&
+            payload.wakeCommentId === durableRequest.commentId;
           const blockedInteractionWake =
             dependencyReadiness &&
             !dependencyReadiness.isDependencyReady &&
-            allowsDependencyBlockedWake(
+            (chatReply || allowsDependencyBlockedWake(
               enrichedContextSnapshot,
               ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
               await verifyBlockerStallWake(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
                 contextSnapshot: enrichedContextSnapshot, requestedByActorType: opts.requestedByActorType }),
               await isVerifiedDependencyInteractionResponse(tx, { companyId: issue.companyId,
                 issueId: issue.id, agentId, context: enrichedContextSnapshot }),
-            );
+            ));
 
           if (blockedInteractionWake) {
             enrichedContextSnapshot.dependencyBlockedInteraction = true;
