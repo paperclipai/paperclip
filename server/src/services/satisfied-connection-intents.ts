@@ -4,39 +4,43 @@ import { enqueueTerminalIssueInteractionChatPublications } from "./chat-interact
 import { connectionManagementService } from "./connection-management.js";
 import { chatCredentialEntryGenerations } from "./chat-channels/credentials.js";
 import { and, asc, desc, eq, gt, gte, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
-import { activityLog, approvals, chatConversations, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, heartbeatRuns, issueRecoveryActions, toolConnections, companyMemberships, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
-import { connectionIntentPayloadSchema, EXECUTION_RECONCILIATION_CAUSES, type IssueRecoveryAction } from "@paperclipai/shared";
+import { activityLog, approvals, chatConversations, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, toolConnections, toolInvocations, companyMemberships, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { connectionIntentPayloadSchema, isRetiredSatisfiedConnectionIntent } from "@paperclipai/shared";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { chatCredentialRotationId, connectionIntentService } from "./connection-intents.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { logger } from "../middleware/logger.js";
 import { createToolGatewayService } from "./tool-gateway.js";
-import { isAiAuthenticationBlocked, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
+import { isAiAuthenticationBlocked, isAiAuthenticationFailure, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { attributeBlock, blockedStatusDetailsSql } from "./interruption-block-release.js";
-import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES } from "./native-runtime/native-workspace-reconstruction.js";
 import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 
 type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "projectId" | "status" | "assigneeAgentId" | "assigneeUserId" | "responsibleUserId">;
 type Intent = Pick<typeof issueThreadInteractions.$inferSelect, "id" | "companyId" | "issueId" | "kind" | "status" | "payload" | "addresseeUserId"> & Partial<Pick<typeof issueThreadInteractions.$inferSelect, "sourceRunId">>;
 
-const NON_AI_AUTH_BLOCK_CAUSES = new Set<string>([
-  "workspace_validation_failed",
-  "project_access_denied",
-  "native_event_replay_conflict",
-  "native_governed_wait_settlement_pending",
-  "native_provider_side_effect_pending",
-  "native_session_cleanup_quarantined",
-  ...NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES,
+const PROVIDER_SIDE_EFFECT_ITEM_KINDS = new Set<string>([
+  "command_execution",
+  "commandExecution",
+  "file_change",
+  "fileChange",
+  "collabAgentToolCall",
+  "subAgentActivity",
 ]);
 
-function isAiAuthRecoveryCause(cause: string, latestErrorCode: string | null | undefined): boolean {
-  if (NON_AI_AUTH_BLOCK_CAUSES.has(cause)) return false;
+function recordOf(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+export function isAiAuthRecoveryCause(cause: string, latestErrorCode?: string | null): boolean {
   return cause === "configuration_incomplete"
     || cause === "stranded_assigned_issue"
-    || Boolean(latestErrorCode && cause === latestErrorCode)
-    || (EXECUTION_RECONCILIATION_CAUSES as readonly string[]).includes(cause);
+    || cause === "native_provider_terminal_failed"
+    || isAiAuthenticationFailure(cause)
+    || Boolean(latestErrorCode && isAiAuthenticationFailure(latestErrorCode) && cause === latestErrorCode);
 }
 
 function hasWorkspaceRecoveryObligation(evidence: Record<string, unknown> | null | undefined): boolean {
@@ -49,10 +53,114 @@ function hasWorkspaceRecoveryObligation(evidence: Record<string, unknown> | null
   );
 }
 
+async function hasUnconfirmedRunActionOutcome(
+  db: Db,
+  companyId: string,
+  run: typeof heartbeatRuns.$inferSelect,
+): Promise<boolean> {
+  if (run.processPid !== null || run.processGroupId !== null) return true;
+  const apiReceipts = recordOf(recordOf(run.resultJson).apiToolReceipts);
+  for (const receipt of Object.values(apiReceipts)) {
+    const entry = recordOf(receipt);
+    if (entry.state !== "completed" || typeof entry.operationId !== "string" || !("result" in entry)) {
+      return true;
+    }
+  }
+  const [finalization] = await db.select({
+    leaseOwner: nativeRunFinalizations.leaseOwner,
+    failureDetail: nativeRunFinalizations.failureDetail,
+  }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, companyId),
+    eq(nativeRunFinalizations.runId, run.id),
+  )).limit(1);
+  if (finalization) {
+    if (finalization.leaseOwner !== null) return true;
+    const detail = recordOf(finalization.failureDetail);
+    if (detail.successorRunId) return true;
+    if (detail.replacementDenied && detail.replacementDenied !== "ai_connection_restored") return true;
+    if (Array.isArray(detail.unconfirmedActions) && detail.unconfirmedActions.length > 0) return true;
+  }
+  const [unverifiedInvocation] = await db.select({ id: toolInvocations.id }).from(toolInvocations).where(and(
+    eq(toolInvocations.companyId, companyId),
+    eq(toolInvocations.runId, run.id),
+    sql`(${toolInvocations.riskLevel} is distinct from 'read'
+      or ${toolInvocations.status} <> 'succeeded'
+      or ${toolInvocations.completedAt} is null
+      or ${toolInvocations.resultHash} is null)`,
+  )).limit(1);
+  if (unverifiedInvocation) return true;
+  const events = await db.select({
+    seq: heartbeatRunEvents.seq,
+    eventType: heartbeatRunEvents.eventType,
+    payload: heartbeatRunEvents.payload,
+  }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, companyId),
+    eq(heartbeatRunEvents.runId, run.id),
+    inArray(heartbeatRunEvents.eventType, [
+      "item.started",
+      "item.updated",
+      "item.completed",
+      "tool.execution.started",
+      "tool.execution.completed",
+    ]),
+  ));
+  if (!events.length) return false;
+  const startedToolIds = new Map<string, number>();
+  const completedToolIds = new Map<string, number>();
+  for (const event of events) {
+    const outer = recordOf(event.payload);
+    const inner = outer.prpEvent ? recordOf(recordOf(outer.prpEvent).payload) : outer;
+    if (event.eventType.startsWith("item.")) {
+      const item = inner.item ? recordOf(inner.item) : inner;
+      if (PROVIDER_SIDE_EFFECT_ITEM_KINDS.has(String(item.kind ?? item.type ?? ""))) {
+        return true;
+      }
+      continue;
+    }
+    const execKey = String(inner.executionId ?? inner.name ?? "");
+    if (!execKey) return true;
+    if (event.eventType === "tool.execution.started") {
+      startedToolIds.set(execKey, event.seq);
+    } else if (
+      event.eventType === "tool.execution.completed"
+      && inner.status === "completed"
+      && (inner.exitCode == null || inner.exitCode === 0)
+      && inner.error == null
+    ) {
+      completedToolIds.set(execKey, event.seq);
+    }
+  }
+  for (const [execKey, startSeq] of startedToolIds) {
+    const completeSeq = completedToolIds.get(execKey);
+    if (completeSeq === undefined || completeSeq <= startSeq) return true;
+  }
+  return false;
+}
+
+function actionMatchesLatestAiFailure(
+  candidate: { cause: string; evidence: Record<string, unknown> },
+  latest: Pick<typeof heartbeatRuns.$inferSelect, "id" | "errorCode">,
+  issueStatusVersion: number,
+): boolean {
+  const candidateRunId = candidate.evidence.latestRunId ?? candidate.evidence.runId ?? candidate.evidence.sourceRunId;
+  if (candidateRunId !== latest.id) return false;
+  if (!isAiAuthRecoveryCause(candidate.cause, latest.errorCode)) return false;
+  if (hasWorkspaceRecoveryObligation(candidate.evidence)) return false;
+  if (recordOf(candidate.evidence.automaticRecovery).replay === "blocked") return false;
+  const failureBlock = candidate.evidence.nativeFailureBlock;
+  if (failureBlock && typeof failureBlock === "object" && !Array.isArray(failureBlock)) {
+    const blockRecord = failureBlock as { runId?: unknown; statusVersion?: unknown };
+    if (blockRecord.runId && blockRecord.runId !== latest.id) return false;
+    if (typeof blockRecord.statusVersion === "number" && blockRecord.statusVersion !== issueStatusVersion) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export type AiBlockedTaskRecovery = {
   runId: string;
-  action: IssueRecoveryAction | null;
-  holdActionIds: string[];
+  actionIds: string[];
 };
 
 /** The same recovery must own both automatic retirement and reopening a block. */
@@ -94,7 +202,6 @@ export async function currentAiBlockedTaskRecovery(
   ) {
     return null;
   }
-  // Restricted chat keeps its original retry authorization and delivery path.
   const [restrictedChat] = await db.select({ id: chatConversations.id }).from(chatConversations)
     .innerJoin(chatEndpoints, eq(chatEndpoints.id, chatConversations.endpointId))
     .where(and(eq(chatConversations.companyId, task.companyId), eq(chatConversations.issueId, task.id),
@@ -118,43 +225,34 @@ export async function currentAiBlockedTaskRecovery(
     return null;
   }
 
-  const activeRecovery = await issueRecoveryActionService(db).getActiveForIssue(task.companyId, task.id);
-  const effectiveHolds = await db.select({
+  const openActions = await db.select({
     id: issueRecoveryActions.id,
+    status: issueRecoveryActions.status,
     cause: issueRecoveryActions.cause,
     evidence: issueRecoveryActions.evidence,
   }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, task.companyId),
     eq(issueRecoveryActions.sourceIssueId, task.id),
-    effectiveReconciliationHoldPredicate(),
+    or(
+      inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      effectiveReconciliationHoldPredicate(),
+    ),
   ));
 
-  const actionMatchesLatestAiFailure = (candidate: { cause: string; evidence: Record<string, unknown> }) => {
-    const candidateRunId = candidate.evidence.latestRunId ?? candidate.evidence.runId ?? candidate.evidence.sourceRunId;
-    if (candidateRunId !== latest.id) return false;
-    if (!isAiAuthRecoveryCause(candidate.cause, latest.errorCode)) return false;
-    if (hasWorkspaceRecoveryObligation(candidate.evidence)) return false;
-    const failureBlock = candidate.evidence.nativeFailureBlock;
-    if (failureBlock && typeof failureBlock === "object" && !Array.isArray(failureBlock)) {
-      const blockRecord = failureBlock as { runId?: unknown; statusVersion?: unknown };
-      if (blockRecord.runId && blockRecord.runId !== latest.id) return false;
-      if (typeof blockRecord.statusVersion === "number" && blockRecord.statusVersion !== Number(issue.statusVersion)) {
-        return false;
-      }
-    }
-    return true;
-  };
-
-  if (activeRecovery && !actionMatchesLatestAiFailure(activeRecovery)) return null;
-  if (effectiveHolds.some((hold) => !actionMatchesLatestAiFailure(hold))) return null;
-  if (!activeRecovery && effectiveHolds.length === 0) {
+  const issueStatusVersion = Number(issue.statusVersion);
+  if (openActions.some((row) => !actionMatchesLatestAiFailure(row, latest, issueStatusVersion))) {
+    return null;
+  }
+  if (openActions.length === 0) {
     if (!isAiAuthenticationBlocked(latest) || issue.lastStatusDecisionId !== null) return null;
   }
+  if (await hasUnconfirmedRunActionOutcome(db, task.companyId, latest)) return null;
 
   return {
     runId: latest.id,
-    action: activeRecovery,
-    holdActionIds: effectiveHolds.map((hold) => hold.id),
+    actionIds: openActions
+      .filter((row) => row.status === "active" || row.status === "escalated")
+      .map((row) => row.id),
   };
 }
 
@@ -264,8 +362,7 @@ export async function connectionContinuationPendingResponse(db: Db, task: Task, 
     or(eq(issueThreadInteractions.status, "pending"), and(eq(issueThreadInteractions.kind, "connection_intent"), eq(issueThreadInteractions.status, "expired"))),
   ));
   for (const interaction of interactions) {
-    const retired = interaction.status === "expired" && interaction.result?.outcome === "expired"
-      && "connectionId" in interaction.result && typeof interaction.result.connectionId === "string";
+    const retired = isRetiredSatisfiedConnectionIntent(interaction);
     if (interaction.status !== "pending" && !retired) continue;
     if (retired && (interaction.payload as { requestingAgentId?: string }).requestingAgentId !== task.assigneeAgentId) continue;
     const payload = connectionIntentPayloadSchema.safeParse(interaction.payload).data;

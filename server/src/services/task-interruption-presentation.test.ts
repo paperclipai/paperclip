@@ -877,4 +877,65 @@ describe("repaired AI authentication failure presentation", () => {
       expect(presentation?.providerFailure).toBeUndefined();
     }
   });
+
+  it("keeps unfinished file recovery and Retry visible without the stale auth warning", () => {
+    const now = Date.parse("2026-01-01T12:00:00Z");
+    const retainedFilesRun = {
+      ...authFailedRun,
+      resultJson: {
+        providerFailure,
+        workspaceRestoreFailure: "restore_failed",
+        workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1" },
+      },
+    };
+    const system = (state: string, nextAttemptAt: number | null) => ({
+      schema: "paperclip.system-recovery.v1",
+      policyVersion: 1,
+      sourceRunId: "33333333-3333-4333-8333-333333333333",
+      revision: 1,
+      generationId: "44444444-4444-4444-8444-444444444444",
+      intentId: null,
+      phase: "preserve_files",
+      state,
+      attemptId: null,
+      attempts: 1,
+      retriesUsed: 0,
+      firstFailureAt: now - 30_000,
+      nextAttemptAt,
+      deadlineAt: now + 600_000,
+      providerCooldownAt: null,
+      failure: null,
+      preservationOperationIds: [],
+      freshAttemptRunId: null,
+    });
+
+    const retainedOnly = projectTaskInterruption(issue, {
+      run: retainedFilesRun, agent, paused: false, approval: false, aiAuthenticationRepaired: true,
+    } as never, now);
+    expect(retainedOnly).toMatchObject({ responsibility: "system", state: "failed", canRetry: true, userAction: null });
+    expect(retainedOnly?.providerFailure).toBeUndefined();
+
+    const runningRecovery = projectTaskInterruption(issue, {
+      run: retainedFilesRun, agent, paused: false, approval: false, aiAuthenticationRepaired: true,
+      action: { evidence: { systemRecovery: system("running", null), systemRecoveryActiveAt: now - 1_000 } } as never,
+    } as never, now);
+    expect(runningRecovery).toMatchObject({ responsibility: "system", state: "working", recoveryStep: "saving_previous_files" });
+    expect(runningRecovery?.providerFailure).toBeUndefined();
+
+    const scheduledRecovery = projectTaskInterruption(issue, {
+      run: retainedFilesRun, agent, paused: false, approval: false, aiAuthenticationRepaired: true,
+      action: { evidence: { systemRecovery: system("scheduled", now + 30_000) } } as never,
+    } as never, now);
+    expect(scheduledRecovery).toMatchObject({
+      responsibility: "system", state: "retry_scheduled", recoveryStep: "saving_previous_files", canRetry: true,
+    });
+    expect(scheduledRecovery?.providerFailure).toBeUndefined();
+
+    const exhaustedRecovery = projectTaskInterruption(issue, {
+      run: authFailedRun, agent, paused: false, approval: false, aiAuthenticationRepaired: true,
+      action: { evidence: { systemRecovery: system("exhausted", null) } } as never,
+    } as never, now);
+    expect(exhaustedRecovery).toMatchObject({ responsibility: "system", state: "failed", canRetry: true });
+    expect(exhaustedRecovery?.providerFailure).toBeUndefined();
+  });
 });

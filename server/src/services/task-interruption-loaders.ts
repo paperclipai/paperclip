@@ -13,6 +13,8 @@ import {
 } from "@paperclipai/db";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-claude-local";
+import { isAiAuthenticationFailure } from "./ai-auth-failure.js";
+import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { authorizationService } from "./authorization.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
 import { isRestoreHoldCandidateRecoveryAction, restoreHoldCandidateSql } from "./execution-blocker.js";
@@ -142,7 +144,9 @@ export async function loadLatestInterruptionRuns(
     "queuedCommentInterruptQueueId" jsonb,
     "nativeCancellation" jsonb,
     "providerFailure" jsonb,
-    "setupCommandFailure" jsonb
+    "setupCommandFailure" jsonb,
+    "workspaceRestoreFailure" jsonb,
+    "workspaceRestoreRecovery" jsonb
   )`;
   const rjCol = (name: string) => sql.raw(`"rj"."${name}"`);
 
@@ -247,7 +251,9 @@ export async function loadLatestInterruptionRuns(
           'intentAuditId', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'intentAuditId'`, 160)},
           'acknowledgementAuditId', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'acknowledgementAuditId'`, 160)}),
         'providerFailure', coalesce(${rjCol("providerFailure")}, case when ${predNeedsProvider} then "pred_rj"."providerFailure" end),
-        'setupCommandFailure', coalesce(${rjCol("setupCommandFailure")}, case when ${predNeedsSetup} then "pred_rj"."setupCommandFailure" end)
+        'setupCommandFailure', coalesce(${rjCol("setupCommandFailure")}, case when ${predNeedsSetup} then "pred_rj"."setupCommandFailure" end),
+        'workspaceRestoreFailure', ${rjCol("workspaceRestoreFailure")},
+        'workspaceRestoreRecovery', ${rjCol("workspaceRestoreRecovery")}
       ) else '{}'::jsonb end`.as("result_json"),
     })
     .from(requested)
@@ -574,6 +580,23 @@ export function deriveRecoveryActionViews(params: {
       .map((row) => row.sourceIssueId),
   );
 
+  const unreconciledHoldRunKeys = new Set(
+    recoveryRows
+      .filter((row) => {
+        const targetRunId = row.runId ?? row.sourceRunId;
+        if (!targetRunId || !runIdSet.has(targetRunId)) return false;
+        if (row.hasExecutionReconciliation) return false;
+        if (row.status !== "active" && row.status !== "escalated" && !row.hasReplayBlocked) return false;
+        const aiOwnedCause =
+          row.cause === "configuration_incomplete"
+          || row.cause === "stranded_assigned_issue"
+          || row.cause === "native_provider_terminal_failed"
+          || isAiAuthenticationFailure(row.cause);
+        return row.hasReplayBlocked || !aiOwnedCause;
+      })
+      .map((row) => `${row.sourceIssueId}:${row.runId ?? row.sourceRunId}`),
+  );
+
   return {
     actionMap,
     freshRows,
@@ -583,6 +606,7 @@ export function deriveRecoveryActionViews(params: {
     ownerStopRequired,
     continuationCandidateRuns,
     restoreHoldCandidateIssueIds,
+    unreconciledHoldRunKeys,
   };
 }
 
@@ -803,6 +827,64 @@ export async function loadWaitingOnOpenSubtasks(
   return new Set(rows.flatMap((row) => (row.parentId ? [row.parentId] : [])));
 }
 
+export function satisfiedConnectionIntentSql(
+  table: Pick<typeof issueThreadInteractions, "kind" | "status" | "payload" | "result">,
+  options?: {
+    purpose?: "tool" | "channel" | "ai";
+    excludeAgentSetup?: boolean;
+  },
+): SQL {
+  const predicates: SQL[] = [
+    eq(table.kind, "connection_intent"),
+    or(
+      eq(table.status, "accepted"),
+      and(
+        eq(table.status, "expired"),
+        sql`${table.result}->>'outcome' = 'expired'`,
+        sql`jsonb_typeof(${table.result}->'connectionId') = 'string'`,
+        sql`length(${table.result}->>'connectionId') > 0`,
+      ),
+    )!,
+  ];
+  if (options?.purpose) {
+    predicates.push(sql`${table.payload}->>'purpose' = ${options.purpose}`);
+  }
+  if (options?.excludeAgentSetup) {
+    predicates.push(sql`coalesce(${table.payload}->>'agentSetup', '') <> 'true'`);
+  }
+  return and(...predicates)!;
+}
+
+export function hasUnfinishedRepairedAiRecovery(input: {
+  runResultJson?: Record<string, unknown> | null;
+  systemState?: string | null;
+  restoreHoldCandidate?: boolean;
+  hasUnreconciledExecutionHold?: boolean;
+  actionEvidence?: Record<string, unknown> | null;
+}): boolean {
+  const requiresWorkspaceRecovery =
+    hasRequiredWorkspaceRecovery(input.runResultJson)
+    || input.runResultJson?.workspaceRestoreFailure === "restore_unsafe_archive";
+  if (input.systemState !== undefined && input.systemState !== null && input.systemState !== "complete") {
+    return true;
+  }
+  if (requiresWorkspaceRecovery && input.systemState !== "complete") {
+    return true;
+  }
+  if (input.restoreHoldCandidate || input.hasUnreconciledExecutionHold) {
+    return true;
+  }
+  const evidence = input.actionEvidence;
+  return Boolean(
+    evidence && (
+      evidence.workspaceFinalizationBlock
+      || evidence.workspaceRestoreFailure
+      || evidence.workspaceRestoreRecovery
+      || evidence.workspaceRecovery
+    ),
+  );
+}
+
 export async function loadRepairedAiAuthRunKeys(
   db: Db,
   companyId: string,
@@ -822,17 +904,7 @@ export async function loadRepairedAiAuthRunKeys(
       eq(issueThreadInteractions.companyId, companyId),
       inArray(issueThreadInteractions.issueId, issueIds),
       inArray(issueThreadInteractions.sourceRunId, runIds),
-      eq(issueThreadInteractions.kind, "connection_intent"),
-      sql`${issueThreadInteractions.payload}->>'purpose' = 'ai'`,
-      sql`coalesce(${issueThreadInteractions.payload}->>'agentSetup', '') <> 'true'`,
-      or(
-        eq(issueThreadInteractions.status, "accepted"),
-        and(
-          eq(issueThreadInteractions.status, "expired"),
-          sql`${issueThreadInteractions.result}->>'outcome' = 'expired'`,
-          sql`jsonb_typeof(${issueThreadInteractions.result}->'connectionId') = 'string'`,
-        ),
-      ),
+      satisfiedConnectionIntentSql(issueThreadInteractions, { purpose: "ai", excludeAgentSetup: true }),
       notExists(
         db
           .select({ one: sql`1` })

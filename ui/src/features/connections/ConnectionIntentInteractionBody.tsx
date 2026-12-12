@@ -8,7 +8,15 @@ import {
   RotateCcw,
   XCircle,
 } from "lucide-react";
-import { AI_CONNECTION_CAPABILITIES, aiProviderSchema, type AiAuthMethod, type ConnectionIntentInteraction, type Issue } from "@paperclipai/shared";
+import {
+  AI_CONNECTION_CAPABILITIES,
+  aiProviderSchema,
+  isSatisfiedConnectionIntent,
+  projectRepairedAiAuthInterruption,
+  type AiAuthMethod,
+  type ConnectionIntentInteraction,
+  type Issue,
+} from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
 import { AgentMailIntentSetup } from "./AgentMailIntentSetup";
 import { connectionIntentsApi } from "@/api/connection-intents";
@@ -113,18 +121,10 @@ export function ConnectionIntentInteractionBody({
               : candidate,
           ),
       );
-      const aiAuthSatisfied =
-        updatedInteraction.payload.purpose === "ai"
-        && Boolean(updatedInteraction.sourceRunId)
-        && (
-          updatedInteraction.status === "accepted"
-          || (
-            updatedInteraction.status === "expired"
-            && updatedInteraction.result?.outcome === "expired"
-            && Boolean(updatedInteraction.result.connectionId)
-          )
-        );
-      if (aiAuthSatisfied) {
+      if (
+        Boolean(updatedInteraction.sourceRunId)
+        && isSatisfiedConnectionIntent(updatedInteraction, { purpose: "ai", excludeAgentSetup: true })
+      ) {
         queryClient.setQueriesData<Issue>(
           { queryKey: ["issues", "detail"] },
           (current) => {
@@ -136,19 +136,9 @@ export function ConnectionIntentInteractionBody({
             ) {
               return current;
             }
-            const { providerFailure: _pf, runtimeSecretFailure: _rsf, ...restInterruption } = current.interruption;
-            if (restInterruption.userAction && restInterruption.userAction !== "reconnect") {
-              return { ...current, interruption: restInterruption };
-            }
             return {
               ...current,
-              interruption: {
-                ...restInterruption,
-                responsibility: "system",
-                state: "resolved",
-                userAction: null,
-                canRetry: false,
-              },
+              interruption: projectRepairedAiAuthInterruption(current.interruption),
             };
           },
         );
