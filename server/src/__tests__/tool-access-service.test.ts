@@ -3405,6 +3405,87 @@ describeEmbeddedPostgres("tool access service", () => {
     expect(health.connection.healthStatus).toBe("ok");
   });
 
+  it("fails an mcp_remote health check when the org grant lacks a header credential ref", async () => {
+    const company = await createCompany(db);
+    const service = createTestToolAccessService(db);
+    const secrets = secretService(db);
+    const [application] = await db.insert(toolApplications).values({
+      companyId: company.id,
+      applicationKey: `fixture-${randomUUID()}`,
+      name: `Grant drift fixture ${randomUUID()}`,
+      type: "mcp_http",
+      status: "active",
+    }).returning();
+    const stale = await secrets.create(company.id, {
+      provider: "local_encrypted",
+      name: `Stale header ${randomUUID()}`,
+      key: `stale.${randomUUID()}`,
+      value: "stale-header-token",
+    });
+    const added = await secrets.create(company.id, {
+      provider: "local_encrypted",
+      name: `Added header ${randomUUID()}`,
+      key: `added.${randomUUID()}`,
+      value: "added-header-token",
+    });
+    const [connection] = await db.insert(toolConnections).values({
+      companyId: company.id,
+      applicationId: application!.id,
+      name: `Drifted MCP ${randomUUID()}`,
+      uid: `test/${randomUUID()}`,
+      transport: "mcp_remote",
+      status: "active",
+      enabled: true,
+      authKind: "api_key",
+      credentialPolicy: "shared",
+      healthStatus: "ok",
+      config: { url: "https://fixture.example.test/mcp" },
+      transportConfig: { url: "https://fixture.example.test/mcp" },
+      credentialRefs: [
+        { name: "stale_header", secretId: stale.id, placement: "header", key: "X-Stale-Key" },
+        { name: "added_header", secretId: added.id, placement: "header", key: "X-Added-Key" },
+      ],
+      credentialSecretRefs: [
+        { secretId: stale.id, configPath: "credentials.stale_header", versionSelector: "latest" },
+        { secretId: added.id, configPath: "credentials.added_header", versionSelector: "latest" },
+      ],
+    }).returning();
+    for (const [ref, secret] of [
+      ["stale_header", stale],
+      ["added_header", added],
+    ] as const) {
+      await db.insert(companySecretBindings).values({
+        companyId: company.id,
+        secretId: secret.id,
+        targetType: "tool_connection",
+        targetId: connection!.id,
+        configPath: `credentials.${ref}`,
+      });
+    }
+    // #18198: the org grant keeps the credentialSecretRefs captured at creation.
+    await db.insert(connectionGrants).values({
+      companyId: company.id,
+      connectionId: connection!.id,
+      kind: "organization",
+      credentialSecretRefs: [
+        { secretId: stale.id, configPath: "credentials.stale_header", versionSelector: "latest" },
+      ],
+      status: "active",
+      isDefault: true,
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(JSON.stringify({ jsonrpc: "2.0", id: "paperclip-catalog-refresh", result: { tools: [] } }), {
+        status: 200, headers: { "content-type": "application/json" },
+      }));
+    await expect(service.checkHealth(connection!.id)).rejects.toMatchObject({
+      status: 422,
+      details: { code: "grant_credential_invalid" },
+    });
+    const [saved] = await db.select().from(toolConnections)
+      .where(eq(toolConnections.id, connection!.id));
+    expect(saved).toMatchObject({ healthStatus: "missing_secret" });
+  });
+
   it.each(
     [
       { sourceTemplateKey: "anthropic", connectionMethodKey: "api-key" },
@@ -21187,6 +21268,7 @@ describeEmbeddedPostgres("tool access service", () => {
       enabled: true,
       status: "active",
     }));
+    await db.delete(connectionGrants).where(eq(connectionGrants.connectionId, connection.id));
     await db
       .update(toolConnections)
       .set({
