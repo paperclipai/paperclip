@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { chmod, copyFile, cp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { builtinModules } from "node:module";
 import { dirname, resolve } from "node:path";
@@ -10,40 +11,73 @@ const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export async function withVerifiedProviderBuildLock(task, lockPath = resolve(packageRoot, "dist/.verified-provider-entrypoints.lock")) {
   await mkdir(dirname(lockPath), { recursive: true });
   const waitStartedAt = Date.now();
+  const token = randomUUID();
+  const ownerPath = resolve(lockPath, "owner");
+  let ownerContents;
+  let ownedDirectory;
+  const readOwner = async () => readFile(ownerPath, "utf8").catch((error) => {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  });
+  const sameDirectory = (left, right) => left.dev === right.dev && left.ino === right.ino && left.mtimeMs === right.mtimeMs;
+  const removeIfOwned = async (expectedOwner, expectedDirectory) => {
+    const [currentOwner, currentDirectory] = await Promise.all([
+      readOwner(),
+      stat(lockPath).catch((error) => error?.code === "ENOENT" ? null : Promise.reject(error)),
+    ]);
+    if (!currentDirectory || currentOwner !== expectedOwner || !sameDirectory(expectedDirectory, currentDirectory)) return false;
+    await rm(lockPath, { recursive: true, force: true });
+    return true;
+  };
   while (true) {
     try {
       await mkdir(lockPath);
+      ownedDirectory = await stat(lockPath);
+      ownerContents = JSON.stringify({ token, pid: process.pid, startedAt: Date.now() });
       try {
-        await writeFile(resolve(lockPath, "owner"), `${process.pid} ${Date.now()}\n`, { flag: "wx" });
+        await writeFile(ownerPath, ownerContents, { flag: "wx" });
+        ownedDirectory = await stat(lockPath);
       } catch (error) {
-        await rm(lockPath, { recursive: true, force: true });
+        await removeIfOwned(null, ownedDirectory);
         throw error;
       }
       break;
     } catch (error) {
       if (error?.code !== "EEXIST") throw error;
       let stale = false;
-      try {
-        const owner = (await readFile(resolve(lockPath, "owner"), "utf8")).trim().split(/\s+/);
-        const ownerPid = Number(owner[0]);
-        const startedAt = Number(owner[1]);
-        if (!Number.isInteger(ownerPid) || ownerPid < 1 || !Number.isFinite(startedAt)) {
-          stale = Date.now() - (await stat(lockPath)).mtimeMs > 30_000;
-        } else if (Date.now() - startedAt > 10 * 60_000) {
+      const observedDirectory = await stat(lockPath).catch((statError) => statError?.code === "ENOENT" ? null : Promise.reject(statError));
+      if (!observedDirectory) continue;
+      const observedOwner = await readOwner();
+      if (observedOwner === null) {
+        // A process can stop after creating the directory but before writing
+        // its owner. Give a live acquisition time to finish before recovering it.
+        stale = Date.now() - observedDirectory.mtimeMs > 30_000;
+      } else {
+        let owner;
+        try {
+          owner = JSON.parse(observedOwner);
+        } catch {
+          stale = Date.now() - observedDirectory.mtimeMs > 30_000;
+        }
+        if (!owner || typeof owner !== "object" || Array.isArray(owner)
+          || !Number.isInteger(owner.pid) || owner.pid < 1 || !Number.isFinite(owner.startedAt)) {
+          stale = Date.now() - observedDirectory.mtimeMs > 30_000;
+        } else if (Date.now() - owner.startedAt > 10 * 60_000) {
           stale = true;
         } else {
           try {
-            process.kill(ownerPid, 0);
+            process.kill(owner.pid, 0);
           } catch (probeError) {
             if (probeError?.code === "ESRCH") stale = true;
             else if (probeError?.code !== "EPERM") throw probeError;
           }
         }
-      } catch (readError) {
-        if (readError?.code !== "ENOENT") throw readError;
       }
       if (stale) {
-        await rm(lockPath, { recursive: true, force: true });
+        // Waiting processes may have observed the same dead owner. Recheck
+        // both the directory identity and owner token before removing it, so a
+        // waiter cannot delete a replacement lock acquired by another build.
+        await removeIfOwned(observedOwner, observedDirectory);
         continue;
       }
       if (Date.now() - waitStartedAt > 10 * 60_000) {
@@ -55,7 +89,7 @@ export async function withVerifiedProviderBuildLock(task, lockPath = resolve(pac
   try {
     return await task();
   } finally {
-    await rm(lockPath, { recursive: true, force: true });
+    await removeIfOwned(ownerContents, ownedDirectory);
   }
 }
 

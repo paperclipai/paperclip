@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -25,6 +25,52 @@ test("verified provider build lock serializes concurrent writers", async (t) => 
     activeWriters--;
   }, lockPath)));
   assert.equal(maximumActiveWriters, 1);
+});
+
+test("verified provider build lock recovers an interrupted ownerless acquisition", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-provider-build-stale-lock-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const lockPath = join(root, "dist/.build.lock");
+  await mkdir(lockPath, { recursive: true });
+  const staleTime = new Date(Date.now() - 60_000);
+  await utimes(lockPath, staleTime, staleTime);
+  let ran = false;
+  await withVerifiedProviderBuildLock(async () => { ran = true; }, lockPath);
+  assert.equal(ran, true);
+  await assert.rejects(stat(lockPath), { code: "ENOENT" });
+});
+
+test("verified provider build lock does not remove a replacement during concurrent stale recovery", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-provider-build-recover-lock-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const lockPath = join(root, "dist/.build.lock");
+  await mkdir(lockPath, { recursive: true });
+  await writeFile(join(lockPath, "owner"), JSON.stringify({ token: "dead-owner", pid: 999_999_999, startedAt: Date.now() - 60_000 }));
+  const staleTime = new Date(Date.now() - 60_000);
+  await utimes(lockPath, staleTime, staleTime);
+  let activeWriters = 0;
+  let maximumActiveWriters = 0;
+  await Promise.all(Array.from({ length: 4 }, () => withVerifiedProviderBuildLock(async () => {
+    activeWriters++;
+    maximumActiveWriters = Math.max(maximumActiveWriters, activeWriters);
+    await delay(20);
+    activeWriters--;
+  }, lockPath)));
+  assert.equal(maximumActiveWriters, 1);
+  await assert.rejects(stat(lockPath), { code: "ENOENT" });
+});
+
+test("verified provider build lock release preserves a replacement owner's lock", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-provider-build-replaced-lock-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const lockPath = join(root, "dist/.build.lock");
+  const replacementOwner = JSON.stringify({ token: "replacement", pid: process.pid, startedAt: Date.now() });
+  await withVerifiedProviderBuildLock(async () => {
+    await rm(lockPath, { recursive: true, force: true });
+    await mkdir(lockPath);
+    await writeFile(join(lockPath, "owner"), replacementOwner);
+  }, lockPath);
+  assert.equal(await readFile(join(lockPath, "owner"), "utf8"), replacementOwner);
 });
 
 test("provider entrypoints include self-contained ESM and descriptor-safe CommonJS bundles", async () => {
