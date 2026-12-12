@@ -92,7 +92,7 @@ async function settleRuntimeSkillObligations(db: Db, owned: () => Promise<boolea
 
 export const AGENT_FILES_BLOCKER = "agent_files_require_migration";
 
-const agentsWithoutFileRoot = (db: Db, adapterType?: string) => db.select({ id: agents.id, companyId: agents.companyId, adapterConfig: agents.adapterConfig })
+const agentsWithoutFileRoot = (db: Db, adapterType?: string) => db.select({ id: agents.id, companyId: agents.companyId, name: agents.name, adapterConfig: agents.adapterConfig })
   .from(agents).leftJoin(agentFileRoots, and(eq(agentFileRoots.companyId, agents.companyId), eq(agentFileRoots.agentId, agents.id)))
   .where(and(isNull(agentFileRoots.agentId), adapterType === undefined ? undefined : eq(agents.adapterType, adapterType)));
 
@@ -103,7 +103,7 @@ const instructionConfigKeys = ["instructionsBundleMode", "instructionsRootPath",
  * the database, and no file in its local agent directory (instructions,
  * adoption markers or receipts). The owner marker covers only the runner
  * state directory, so this directory is checked on its own. */
-async function agentHoldsNoFiles(db: Db, agent: { id: string; companyId: string; adapterConfig: Record<string, unknown> | null }) {
+async function agentHoldsNoFiles(db: Db, agent: { id: string; companyId: string; name: string; adapterConfig: Record<string, unknown> | null }) {
   const config = agent.adapterConfig ?? {};
   if (instructionConfigKeys.some(key => config[key] !== undefined && config[key] !== null)) return false;
   const [revision] = await db.select({ agentId: agentInstructionHeads.agentId }).from(agentInstructionHeads)
