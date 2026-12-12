@@ -274,6 +274,7 @@ import {
   resolveManagedBundledPluginKeys,
 } from "./services/bundled-plugins.js";
 import { resolveManagedPluginUninstallKeys, uninstallManagedPlugins } from "./services/managed-plugin-uninstall.js";
+import { ensureLocalPluginAutoInstalls, parseLocalPluginAutoInstallPaths } from "./services/local-plugin-autoinstall.js";
 import { createBundledPluginPackageResolver } from "./services/bundled-plugin-package.js";
 import { distributionSpanCatalog, readDistributionPluginCatalog, distributionPluginActivationGuard } from "./services/distribution-plugin-catalog.js";
 import { getHiddenSettings } from "./services/settings-visibility.js";
@@ -1662,7 +1663,15 @@ export async function createApp(
       autoApproveDistributionCapabilities: managedAutoInstallKeys !== null,
       recoverUpgradePendingDistributionPlugins: operatorManagedPlugins,
     },
-  ));
+  )).then(() =>
+    // Self-hosted only: operator-listed local plugin folders
+    // (PAPERCLIP_LOCAL_PLUGIN_AUTOINSTALL) go through the same fail-safe
+    // boot install, still before loadAll().
+    ensureLocalPluginAutoInstalls(
+      managedAutoInstallKeys === null ? parseLocalPluginAutoInstallPaths(process.env) : [],
+      { registry: pluginRegistry, loader, lifecycle, logger },
+    ),
+  );
   app.locals.bundledPluginManifestsReady = trackIdleWork(bundledPluginManifestsReady);
   const bundledPluginsStartup = bundledPluginManifestsReady
     .then(() => loader.loadAll())
