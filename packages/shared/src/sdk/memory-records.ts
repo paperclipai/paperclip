@@ -6,8 +6,10 @@ import {
   findRecordDatabasePathCollision,
 } from "../records-schema.js";
 import type {
+  CompanyRecord,
   IssueLinkedRecordSummary,
   ListRecordDatabasesResponse,
+  RecordColumn,
   RecordDatabase,
   RecordDatabaseAccessMode,
   RecordDatabasePermission,
@@ -15,6 +17,7 @@ import type {
   RecordDocumentSummary,
   RecordExternalRef,
   RecordIssueLinkRelationship,
+  RecordSortClause,
   RecordStatusGroup,
   RecordView,
   RenameRecordDatabaseFolderResponse,
@@ -50,6 +53,36 @@ export interface MemoryRecordsContext {
   nextUuid: () => string;
   nowIso: () => string;
   findIssue: (idOrIdentifier: string) => HeadlessIssueView | null;
+  findAgentRole?: (agentId: string) => string | null;
+}
+
+export function compareMemoryRecordSortField(
+  a: CompanyRecord,
+  b: CompanyRecord,
+  dbCols: readonly RecordColumn[],
+  sort: RecordSortClause,
+): number {
+  const col = dbCols.find((c) => c.key === sort.field || c.id === sort.field);
+  const getVal = (r: CompanyRecord): unknown => {
+    if (sort.field === "position") return r.position;
+    if (sort.field === "title") return r.title;
+    if (sort.field === "createdAt") return r.createdAt;
+    if (sort.field === "updatedAt") return r.updatedAt;
+    if (sort.field === "recordKey") return r.recordKey;
+    return col ? r.properties[col.key] : r.properties[sort.field];
+  };
+  const va = getVal(a);
+  const vb = getVal(b);
+  if (va == null && vb == null) return 0;
+  if (va == null) return 1;
+  if (vb == null) return -1;
+  const cmp =
+    typeof va === "number" && typeof vb === "number"
+      ? va - vb
+      : typeof va === "boolean" && typeof vb === "boolean"
+        ? Number(va) - Number(vb)
+        : String(va).localeCompare(String(vb));
+  return sort.direction === "desc" ? -cmp : cmp;
 }
 
 export interface StoredRecordRow {
@@ -319,9 +352,27 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
         updatedAt: ts,
       };
       databases.set(db.id, db);
+      if (db.accessMode === "restricted" && actor.principalType === "agent" && actor.agentId) {
+        permissions.set(db.id, [
+          {
+            id: ctx.nextUuid(),
+            companyId: ctx.companyId,
+            databaseId: db.id,
+            principalType: "agent",
+            principalId: actor.agentId,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+            createdAt: ts,
+            updatedAt: ts,
+          },
+        ]);
+      }
 
       for (const colInput of input.columns ?? []) {
-        const added = addColumnInternal(db, colInput, false);
+        const added = addColumnInternal(db, colInput, false, actor);
         if (!added.ok) {
           for (const c of [...columns.values()]) {
             if (
@@ -509,6 +560,7 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
       );
       if (!nk.ok) return nk.response;
 
+      const prevAccessMode = db.accessMode;
       if (input.name !== undefined) db.name = input.name;
       if (input.singularName !== undefined) db.singularName = input.singularName;
       if (input.description !== undefined) db.description = input.description;
@@ -516,6 +568,37 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
       if (input.instructions !== undefined) db.instructions = input.instructions;
       if (input.accessMode !== undefined) db.accessMode = input.accessMode;
       const ts = ctx.nowIso();
+      if (
+        prevAccessMode !== "restricted" &&
+        db.accessMode === "restricted" &&
+        actor.principalType === "agent" &&
+        actor.agentId
+      ) {
+        const existingPerms = permissions.get(db.id) ?? [];
+        if (
+          !existingPerms.some(
+            (p) => p.principalType === "agent" && p.principalId === actor.agentId,
+          )
+        ) {
+          permissions.set(db.id, [
+            ...existingPerms,
+            {
+              id: ctx.nextUuid(),
+              companyId: ctx.companyId,
+              databaseId: db.id,
+              principalType: "agent",
+              principalId: actor.agentId,
+              canRead: true,
+              canCreate: true,
+              canUpdate: true,
+              canDelete: true,
+              canManageSchema: true,
+              createdAt: ts,
+              updatedAt: ts,
+            },
+          ]);
+        }
+      }
       if (input.archived !== undefined) {
         db.archivedAt = input.archived ? (db.archivedAt ?? ts) : null;
       }
@@ -544,7 +627,7 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
       if (denied) return denied;
       const parsed = parseWithSchema(createRecordColumnSchema, bodyJson);
       if (!parsed.ok) return parsed.response;
-      const added = addColumnInternal(db, parsed.data, true);
+      const added = addColumnInternal(db, parsed.data, true, actor);
       if (!added.ok) return added.response;
       return jsonRes(
         {
@@ -742,6 +825,7 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
         if (!parsed.ok) return parsed.response;
         const input = parsed.data;
         const ts = ctx.nowIso();
+        const prevAccessMode = db.accessMode;
         if (input.accessMode !== undefined) {
           db.accessMode = input.accessMode as RecordDatabaseAccessMode;
           db.updatedAt = ts;
@@ -760,6 +844,28 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
           createdAt: ts,
           updatedAt: ts,
         }));
+        if (
+          prevAccessMode !== "restricted" &&
+          db.accessMode === "restricted" &&
+          actor.principalType === "agent" &&
+          actor.agentId &&
+          !rows.some((r) => r.principalType === "agent" && r.principalId === actor.agentId)
+        ) {
+          rows.push({
+            id: ctx.nextUuid(),
+            companyId: ctx.companyId,
+            databaseId: db.id,
+            principalType: "agent",
+            principalId: actor.agentId,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+            createdAt: ts,
+            updatedAt: ts,
+          });
+        }
         permissions.set(db.id, rows);
         const resp: RecordDatabasePermissionsResponse = {
           databaseId: db.id,

@@ -41,16 +41,17 @@ async function resolveRecordTarget(
   resolved: ResolvedBoardClient,
   dbOrRecordId: string,
   recordKeyOrId?: string,
+  options?: { includeArchived?: boolean },
 ): Promise<CompanyRecordDetail> {
   if (recordKeyOrId !== undefined) {
-    return resolved.client.records.get(dbOrRecordId, recordKeyOrId);
+    return resolved.client.records.get(dbOrRecordId, recordKeyOrId, options);
   }
   if (!UUID_RE.test(dbOrRecordId.trim())) {
     throw new Error(
       `Single-argument record lookup requires a record UUID; pass "<database-path> <record-key-or-id>" (received "${dbOrRecordId}").`,
     );
   }
-  return resolved.client.records.get(dbOrRecordId.trim());
+  return resolved.client.records.get(dbOrRecordId.trim(), options);
 }
 
 export function registerBoardRecordCommands(program: Command): void {
@@ -149,15 +150,18 @@ export function registerBoardRecordCommands(program: Command): void {
       .description("Get a record by <database-path> <record-key-or-id> or single <record-uuid>")
       .argument("<db-or-record-id>", "Database slash-path (with 2nd arg) or record UUID")
       .argument("[record-key-or-id]", "Record key or UUID within the database")
+      .option("--include-archived", "Include archived records")
       .action(
         async (
           dbOrRecordId: string,
           recordKeyOrId: string | undefined,
-          opts: BoardCommonOptions,
+          opts: BoardCommonOptions & { includeArchived?: boolean },
         ) => {
           try {
             const resolved = resolveBoardClient(opts);
-            const detail = await resolveRecordTarget(resolved, dbOrRecordId, recordKeyOrId);
+            const detail = await resolveRecordTarget(resolved, dbOrRecordId, recordKeyOrId, {
+              includeArchived: Boolean(opts.includeArchived),
+            });
             if (resolved.json) {
               console.log(JSON.stringify(detail, null, 2));
               return;
@@ -389,7 +393,9 @@ export function registerBoardRecordCommands(program: Command): void {
               recordKeyOrId !== undefined ? dbOrRecordId : undefined;
 
             if (needsExistingLookup) {
-              const target = await resolveRecordTarget(resolved, dbOrRecordId, recordKeyOrId);
+              const target = await resolveRecordTarget(resolved, dbOrRecordId, recordKeyOrId, {
+                includeArchived: restore,
+              });
               recordId = target.id;
               databaseRef = databaseRef ?? target.databaseId;
             } else if (!UUID_RE.test(recordId)) {

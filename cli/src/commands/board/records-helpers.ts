@@ -578,7 +578,7 @@ export function buildRecordPropertiesFromFlags(opts: {
     const col = opts.columns?.find(
       (c) => c.key === key.toLowerCase() || c.id === key,
     );
-    properties[key] = coerceRecordPropertyValue(rawVal, col);
+    properties[col?.key ?? key] = coerceRecordPropertyValue(rawVal, col);
   }
 
   return properties;

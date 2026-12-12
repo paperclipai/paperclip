@@ -506,6 +506,7 @@ export async function attachUploadedAssetToRecord(params: {
       tx,
       companyId,
       recordId,
+      { forUpdate: true },
     );
     await assertDatabasePermission(tx, databaseRow, actor, "update");
 
@@ -550,11 +551,44 @@ export async function attachUploadedAssetToRecord(params: {
         })
         .returning();
 
+      const [updatedInlineRow] = await tx
+        .update(records)
+        .set({
+          generation: recordRow.generation + 1,
+          updatedByUserId: actor?.userId ?? null,
+          updatedByAgentId: actor?.agentId ?? null,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(records.id, recordRow.id),
+            eq(records.generation, recordRow.generation),
+          ),
+        )
+        .returning();
+
+      if (!updatedInlineRow) {
+        const [freshRow] = await tx
+          .select()
+          .from(records)
+          .where(eq(records.id, recordRow.id))
+          .limit(1);
+        const currentDetail = await hydrateCompanyRecordDetailInTx({
+          tx,
+          companyId,
+          database: databaseRow,
+          recordRow: freshRow ?? recordRow,
+          activeColumns,
+          actor,
+        });
+        throw new RecordGenerationConflictError(currentDetail);
+      }
+
       const detail = await hydrateCompanyRecordDetailInTx({
         tx,
         companyId,
         database: databaseRow,
-        recordRow,
+        recordRow: updatedInlineRow,
         activeColumns,
         actor,
       });
@@ -642,8 +676,30 @@ export async function attachUploadedAssetToRecord(params: {
         updatedByAgentId: actor?.agentId ?? null,
         updatedAt: now,
       })
-      .where(eq(records.id, recordRow.id))
+      .where(
+        and(
+          eq(records.id, recordRow.id),
+          eq(records.generation, recordRow.generation),
+        ),
+      )
       .returning();
+
+    if (!updatedRow) {
+      const [freshRow] = await tx
+        .select()
+        .from(records)
+        .where(eq(records.id, recordRow.id))
+        .limit(1);
+      const currentDetail = await hydrateCompanyRecordDetailInTx({
+        tx,
+        companyId,
+        database: databaseRow,
+        recordRow: freshRow ?? recordRow,
+        activeColumns,
+        actor,
+      });
+      throw new RecordGenerationConflictError(currentDetail);
+    }
 
     const matchedBinding =
       insertedBindings.find((b) => b.assetId === assetRow.id) ??
@@ -653,7 +709,7 @@ export async function attachUploadedAssetToRecord(params: {
       tx,
       companyId,
       database: databaseRow,
-      recordRow: updatedRow!,
+      recordRow: updatedRow,
       activeColumns,
       actor,
     });
@@ -688,6 +744,7 @@ export async function removeAttachmentFromRecord(params: {
       tx,
       companyId,
       recordId,
+      { forUpdate: true },
     );
     await assertDatabasePermission(tx, databaseRow, actor, "update");
 
@@ -740,6 +797,17 @@ export async function removeAttachmentFromRecord(params: {
           : [];
       const filtered = ids.filter((id) => id.toLowerCase() !== decodedAssetId);
       if (filtered.length !== ids.length) {
+        if (col.required && filtered.length === 0) {
+          throw new RecordPropertiesValidationError([
+            {
+              path: `properties.${col.key}`,
+              columnKey: col.key,
+              columnId: col.id,
+              code: "required",
+              message: `Column "${col.name}" (${col.key}) is required and cannot be left empty`,
+            },
+          ]);
+        }
         valuesChanged = true;
         if (filtered.length === 0) {
           delete nextValues[col.id];
@@ -759,8 +827,9 @@ export async function removeAttachmentFromRecord(params: {
         );
     }
 
+    let inlineRemoved = false;
     if (!trimmedColRef) {
-      await tx
+      const deletedInline = await tx
         .delete(recordAttachments)
         .where(
           and(
@@ -769,11 +838,13 @@ export async function removeAttachmentFromRecord(params: {
             isNull(recordAttachments.columnId),
             eq(recordAttachments.assetId, decodedAssetId),
           ),
-        );
+        )
+        .returning({ id: recordAttachments.id });
+      inlineRemoved = deletedInline.length > 0;
     }
 
     let finalRow = recordRow;
-    if (valuesChanged) {
+    if (valuesChanged || inlineRemoved) {
       const now = new Date();
       const [saved] = await tx
         .update(records)
@@ -784,9 +855,30 @@ export async function removeAttachmentFromRecord(params: {
           updatedByAgentId: actor?.agentId ?? null,
           updatedAt: now,
         })
-        .where(eq(records.id, recordRow.id))
+        .where(
+          and(
+            eq(records.id, recordRow.id),
+            eq(records.generation, recordRow.generation),
+          ),
+        )
         .returning();
-      finalRow = saved!;
+      if (!saved) {
+        const [freshRow] = await tx
+          .select()
+          .from(records)
+          .where(eq(records.id, recordRow.id))
+          .limit(1);
+        const currentDetail = await hydrateCompanyRecordDetailInTx({
+          tx,
+          companyId,
+          database: databaseRow,
+          recordRow: freshRow ?? recordRow,
+          activeColumns,
+          actor,
+        });
+        throw new RecordGenerationConflictError(currentDetail);
+      }
+      finalRow = saved;
     }
 
     return hydrateCompanyRecordDetailInTx({

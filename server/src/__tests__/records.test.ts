@@ -15,6 +15,7 @@ import {
   documentRevisions,
   documents,
   issues,
+  projects,
   recordRelations,
   records,
   type Db,
@@ -1671,6 +1672,355 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("enforces true concurrent CAS locks, path/relation serialization, viewer & archive guards, defaulted-key upserts, private task issue:read, and relation title/denial redaction", async () => {
+    const app = createTestApp();
+
+    // 1. Company viewer cannot create databases
+    const viewerUserId = `user-viewer-${randomUUID()}`;
+    await db.insert(authUsers).values({
+      id: viewerUserId,
+      name: "Viewer User",
+      email: `${viewerUserId}@example.test`,
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: viewerUserId,
+      membershipRole: "viewer",
+      status: "active",
+    });
+
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", viewerUserId)
+      .send({ path: "viewer/attempt", name: "Viewer Attempt" })
+      .expect(403);
+
+    // 2. Concurrent prefix-overlapping database creations serialize cleanly (one 201, one 409)
+    const [pathRaceA, pathRaceB] = await Promise.all([
+      request(app)
+        .post(`/api/companies/${companyId}/record-databases`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ path: "research", name: "Research Leaf" }),
+      request(app)
+        .post(`/api/companies/${companyId}/record-databases`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ path: "research/leads", name: "Research Leads" }),
+    ]);
+    expect([pathRaceA.status, pathRaceB.status].sort()).toEqual([201, 409]);
+
+    // 3. Concurrent PATCH expectedGeneration CAS + concurrent PUT /document revision serialization + null-objectType externalRef uniqueness
+    const casDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "ops/cas-items",
+        name: "CAS Items",
+        useTitleInNaturalKey: true,
+        naturalKeyColumns: ["status"],
+        columns: [
+          { key: "score", name: "Score", kind: "number" },
+          {
+            key: "status",
+            name: "Status",
+            kind: "status",
+            config: {
+              defaultOptionKey: "draft",
+              options: [
+                { key: "draft", label: "Draft", group: "not_started" },
+                { key: "live", label: "Live", group: "active" },
+              ],
+            },
+          },
+        ],
+      })
+      .expect(201);
+
+    const casRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${casDb.body.id}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        title: "CAS Target",
+        properties: { score: 1 },
+        externalRef: { provider: "linear", externalId: "LIN-77" },
+      })
+      .expect(201);
+
+    // Duplicate null-objectType externalRef rejected on createRecord
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${casDb.body.id}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        title: "Duplicate External Ref",
+        externalRef: { provider: "linear", externalId: "LIN-77" },
+      })
+      .expect(409);
+
+    const [casA, casB] = await Promise.all([
+      request(app)
+        .patch(`/api/companies/${companyId}/records/${casRec.body.id}`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ properties: { score: 10 }, expectedGeneration: 1 }),
+      request(app)
+        .patch(`/api/companies/${companyId}/records/${casRec.body.id}`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ properties: { score: 20 }, expectedGeneration: 1 }),
+    ]);
+    expect([casA.status, casB.status].sort()).toEqual([200, 409]);
+
+    const [docA, docB] = await Promise.all([
+      request(app)
+        .put(`/api/companies/${companyId}/records/${casRec.body.id}/document`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ body: "# First concurrent write" }),
+      request(app)
+        .put(`/api/companies/${companyId}/records/${casRec.body.id}/document`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ body: "# Second concurrent write" }),
+    ]);
+    expect([docA.status, docB.status]).toEqual([200, 200]);
+    expect(
+      [docA.body.document.latestRevisionNumber, docB.body.document.latestRevisionNumber].sort(),
+    ).toEqual([1, 2]);
+
+    // 4. Mixed `{ archived: true, title }` requires `delete`, and update-only agent can upsert existing record with defaulted natural-key status
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${casDb.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: qaAgentId,
+            canRead: true,
+            canCreate: false,
+            canUpdate: true,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+
+    await request(app)
+      .patch(`/api/companies/${companyId}/records/${casRec.body.id}`)
+      .set("Authorization", `Bearer ${qaAgentToken}`)
+      .send({ title: "Sneaky Archive", archived: true })
+      .expect(403);
+
+    const defaultedUpsert = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${casDb.body.id}/records/upsert`)
+      .set("Authorization", `Bearer ${qaAgentToken}`)
+      .send({
+        title: "CAS Target",
+        properties: { score: 99 },
+      })
+      .expect(200);
+    expect(defaultedUpsert.body.created).toBe(false);
+    expect(defaultedUpsert.body.record.properties.score).toBe(99);
+
+    // 5. Concurrent reverse `cardinality: "one"` links from two source records serialize cleanly
+    const slotsDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "ops/slots", name: "Slots" })
+      .expect(201);
+
+    const assigneesDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "ops/assignees",
+        name: "Assignees",
+        columns: [
+          {
+            key: "slot",
+            name: "Slot",
+            kind: "relation",
+            relationTargetDatabase: "ops/slots",
+            config: { cardinality: "one" },
+            reverseCardinality: "one",
+          },
+        ],
+      })
+      .expect(201);
+
+    const slot1 = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${slotsDb.body.id}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Primary Slot" })
+      .expect(201);
+    const [a1, a2] = await Promise.all([
+      request(app)
+        .post(`/api/companies/${companyId}/record-databases/${assigneesDb.body.id}/records`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ title: "Assignee 1" })
+        .expect(201),
+      request(app)
+        .post(`/api/companies/${companyId}/record-databases/${assigneesDb.body.id}/records`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ title: "Assignee 2" })
+        .expect(201),
+    ]);
+
+    const [linkRace1, linkRace2] = await Promise.all([
+      request(app)
+        .post(`/api/companies/${companyId}/records/${a1.body.id}/relations`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ column: "slot", targetRecords: [slot1.body.id] }),
+      request(app)
+        .post(`/api/companies/${companyId}/records/${a2.body.id}/relations`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ column: "slot", targetRecords: [slot1.body.id] }),
+    ]);
+    expect([linkRace1.status, linkRace2.status].sort()).toEqual([200, 400]);
+
+    // 6. Private task `issue:read` enforcement on task link writes, hydrated details, counts, and hasLinkedTasks queries
+    const [privateProject] = await db
+      .insert(projects)
+      .values({
+        companyId,
+        name: "Confidential Board Project",
+        visibility: "private",
+      })
+      .returning();
+    const [privateIssue] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        projectId: privateProject!.id,
+        title: "Secret M&A Acquisition Diligence",
+        status: "in_progress",
+        visibility: "private",
+        createdByUserId: ownerUserId,
+        issueNumber: 901,
+        identifier: `${issuePrefix}-901`,
+      })
+      .returning();
+
+    const openNotesDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "ops/public-log",
+        name: "Public Log",
+        columns: [
+          {
+            key: "cas_item",
+            name: "CAS Item",
+            kind: "relation",
+            relationTargetDatabase: "ops/cas-items",
+          },
+          {
+            key: "denied_open_slot",
+            name: "Denied Open Slot",
+            kind: "relation",
+            relationTargetDatabase: "ops/slots",
+          },
+        ],
+      })
+      .expect(201);
+
+    const openNote = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${openNotesDb.body.id}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        title: "Weekly Ops Note",
+        properties: {
+          cas_item: [casRec.body.id],
+          denied_open_slot: [slot1.body.id],
+        },
+      })
+      .expect(201);
+
+    // Non-member operator cannot link the private task by identifier or UUID (returns 404)
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${openNote.body.id}/issues`)
+      .set("x-test-user-id", operatorUserId)
+      .send({ issueId: `${issuePrefix}-901` })
+      .expect(404);
+
+    // Owner links the private task -> owner sees it, operator without issue:read does NOT see its title/count/hasLinkedTasks
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${openNote.body.id}/issues`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ issueId: privateIssue!.id })
+      .expect(200);
+
+    const noteForOperator = await request(app)
+      .get(`/api/companies/${companyId}/records/${openNote.body.id}`)
+      .set("x-test-user-id", operatorUserId)
+      .expect(200);
+    expect(noteForOperator.body.linkedIssues).toEqual([]);
+    expect(noteForOperator.body.linkedIssueCount).toBe(0);
+
+    const hasTasksForOperator = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${openNotesDb.body.id}/records/query`)
+      .set("x-test-user-id", operatorUserId)
+      .send({
+        filters: [{ field: "hasLinkedTasks", operator: "eq", value: true }],
+      })
+      .expect(200);
+    expect(hasTasksForOperator.body.records).toEqual([]);
+
+    // 7. Relation title oracle blocked + explicit `canRead: false` on `company_open` DB redacts cross-database relations
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${slotsDb.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "company_open",
+        permissions: [
+          {
+            principalType: "user",
+            principalId: operatorUserId,
+            canRead: false,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+
+    const afterOpenDenial = await request(app)
+      .get(`/api/companies/${companyId}/records/${openNote.body.id}`)
+      .set("x-test-user-id", operatorUserId)
+      .expect(200);
+    expect(afterOpenDenial.body.properties.denied_open_slot[0]).toMatchObject({
+      id: slot1.body.id,
+      title: "Private record",
+      redacted: true,
+    });
+
+    // Filtering by guessed private title returns 0 matches instead of leaking title existence
+    const oracleAttempt = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${openNotesDb.body.id}/records/query`)
+      .set("x-test-user-id", operatorUserId)
+      .send({
+        filters: [{ field: "cas_item", operator: "eq", value: "CAS Target" }],
+      })
+      .expect(200);
+    expect(oracleAttempt.body.records).toEqual([]);
+
+    // Unlinking by guessed private title without target read is rejected (403), while unlinking the already-linked redacted UUID succeeds (200)
+    await request(app)
+      .delete(`/api/companies/${companyId}/records/${openNote.body.id}/relations`)
+      .set("x-test-user-id", operatorUserId)
+      .send({ column: "cas_item", targetRecords: ["CAS Target"] })
+      .expect(403);
+
+    await request(app)
+      .delete(`/api/companies/${companyId}/records/${openNote.body.id}/relations`)
+      .set("x-test-user-id", operatorUserId)
+      .send({ column: "cas_item", targetRecords: [casRec.body.id] })
+      .expect(200);
+  });
 });
 
 function createInMemoryStorageService(): StorageService {
@@ -2072,5 +2422,43 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
         properties: { files: [privateAssetId] },
       })
       .expect(403);
+
+    // Removing the last file from a `required: true` files column is rejected with 400 `required`
+    const reqDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "public/required-packets",
+        name: "Required Packets",
+        columns: [{ key: "packet", name: "Packet", kind: "files", required: true }],
+      })
+      .expect(201);
+
+    const uploadFirstForReq = await request(app)
+      .post(`/api/companies/${companyId}/records/${privRecRes.body.id}/attachments`)
+      .set("x-test-user-id", ownerUserId)
+      .attach("file", Buffer.from("%PDF-1.4\nREQ\n%%EOF"), {
+        filename: "req.pdf",
+        contentType: "application/pdf",
+      })
+      .expect(201);
+
+    const reqRecRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${reqDbRes.body.id}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        title: "Packet With Required File",
+        properties: { packet: [uploadFirstForReq.body.attachment.assetId] },
+      })
+      .expect(201);
+
+    const rejectEmptyReq = await request(app)
+      .delete(
+        `/api/companies/${companyId}/records/${reqRecRes.body.id}/attachments/${uploadFirstForReq.body.attachment.assetId}?column=packet`,
+      )
+      .set("x-test-user-id", ownerUserId)
+      .expect(400);
+    expect(rejectEmptyReq.body.error).toBe("invalid_record_properties");
+    expect(rejectEmptyReq.body.errors[0].code).toBe("required");
   });
 });

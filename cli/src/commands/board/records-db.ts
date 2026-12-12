@@ -545,7 +545,7 @@ export function registerRecordDatabaseSubcommands(recordsCmd: Command): void {
               grantsToAdd.length > 0 ||
               grantsToRevoke.length > 0;
 
-            const current = await resolved.client.records.databases.getPermissions(dbRef);
+            let current = await resolved.client.records.databases.getPermissions(dbRef);
             if (!isMutation) {
               if (resolved.json) {
                 console.log(JSON.stringify(current, null, 2));
@@ -573,6 +573,16 @@ export function registerRecordDatabaseSubcommands(recordsCmd: Command): void {
                 }
               }
               return;
+            }
+
+            if (
+              opts.accessMode === "restricted" &&
+              current.accessMode !== "restricted"
+            ) {
+              await resolved.client.records.databases.update(dbRef, {
+                accessMode: "restricted",
+              });
+              current = await resolved.client.records.databases.getPermissions(dbRef);
             }
 
             const grantMap = new Map<string, RecordDatabasePermissionGrantDto>();

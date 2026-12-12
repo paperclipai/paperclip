@@ -49,6 +49,68 @@ export interface RecordServiceActor {
   isInstanceAdmin?: boolean;
   membershipRole?: string | null;
   agentRole?: string | null;
+  authActor?: AuthorizationActor;
+}
+
+const RECORD_RUN_ID_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function toAuthorizationActorForRecords(
+  actor: RecordServiceActor,
+  companyId: string,
+): AuthorizationActor {
+  if (actor.authActor) {
+    if (
+      actor.authActor.type === "agent" &&
+      actor.authActor.runId &&
+      !RECORD_RUN_ID_UUID_RE.test(actor.authActor.runId)
+    ) {
+      return {
+        ...actor.authActor,
+        runId: undefined,
+      };
+    }
+    return actor.authActor;
+  }
+  if (actor.actorType === "agent") {
+    return {
+      type: "agent",
+      companyId,
+      agentId: actor.agentId ?? undefined,
+      runId: actor.runId && RECORD_RUN_ID_UUID_RE.test(actor.runId) ? actor.runId : undefined,
+    };
+  }
+  return {
+    type: "board",
+    userId: actor.userId ?? undefined,
+    source: actor.isLocalImplicit ? "local_implicit" : "session",
+    isInstanceAdmin: Boolean(actor.isInstanceAdmin),
+    companyIds: [companyId],
+    ...(actor.membershipRole
+      ? {
+          memberships: [
+            {
+              companyId,
+              membershipRole: actor.membershipRole,
+              status: "active",
+            },
+          ],
+        }
+      : {}),
+  };
+}
+
+export function assertCanCreateRecordDatabase(actor: RecordServiceActor | undefined): void {
+  if (
+    actor?.actorType === "user" &&
+    actor.membershipRole === "viewer" &&
+    !actor.isInstanceAdmin &&
+    !actor.isLocalImplicit
+  ) {
+    throw forbidden("Permission denied: company viewers cannot create record databases", {
+      code: "record_database_permission_denied",
+      action: "create",
+    });
+  }
 }
 
 export class RecordGenerationConflictError extends Error {
@@ -531,6 +593,7 @@ export async function resolveRecordServiceActorFromAuthorizationActor(
       agentId,
       runId: authActor.runId ?? null,
       agentRole,
+      authActor,
     };
   }
 
@@ -571,6 +634,7 @@ export async function resolveRecordServiceActorFromAuthorizationActor(
     isLocalImplicit,
     isInstanceAdmin,
     membershipRole,
+    authActor,
   };
 }
 
@@ -833,12 +897,31 @@ export async function putPermissionsForDatabase(
         ),
       );
 
+    const grantsToInsert = [...input.permissions];
+    if (
+      database.accessMode !== "restricted" &&
+      nextAccessMode === "restricted" &&
+      actor?.actorType === "agent" &&
+      actor.agentId &&
+      !seenPrincipals.has(`agent:${actor.agentId}`)
+    ) {
+      grantsToInsert.push({
+        principalType: "agent",
+        principalId: actor.agentId,
+        canRead: true,
+        canCreate: true,
+        canUpdate: true,
+        canDelete: true,
+        canManageSchema: true,
+      });
+    }
+
     let insertedRows: RecordDatabasePermissionRow[] = [];
-    if (input.permissions.length > 0) {
+    if (grantsToInsert.length > 0) {
       insertedRows = await tx
         .insert(recordDatabasePermissions)
         .values(
-          input.permissions.map((grant) => ({
+          grantsToInsert.map((grant) => ({
             companyId: database.companyId,
             databaseId: database.id,
             principalType: grant.principalType,

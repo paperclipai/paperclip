@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Database, Kanban, Lock } from "lucide-react";
 import {
   deriveRecordDatabaseFolders,
@@ -77,8 +77,6 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   ]);
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
   const [sortPopoverOpen, setSortPopoverOpen] = useState(false);
-  const [cursor, setCursor] = useState<string | null>(null);
-  const [extraRecords, setExtraRecords] = useState<CompanyRecord[]>([]);
 
   const [editDatabaseOpen, setEditDatabaseOpen] = useState(false);
   const [shareDatabaseOpen, setShareDatabaseOpen] = useState(false);
@@ -177,8 +175,6 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       setLocalVisibleColumnIds(null);
       setLocalViewSettings({});
     }
-    setExtraRecords([]);
-    setCursor(null);
   }, [database?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const activeSavedView = useMemo(
@@ -246,35 +242,42 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       sorts: [...sorts],
       includeBody: includeBodyForPreview || undefined,
       limit: 100,
-      cursor,
     }),
-    [cursor, filters, includeBodyForPreview, search, sorts],
+    [filters, includeBodyForPreview, search, sorts],
   );
 
-  useEffect(() => {
-    setCursor(null);
-    setExtraRecords([]);
-  }, [databasePath, filters, includeBodyForPreview, search, sorts]);
-
-  const recordsQuery = useQuery({
+  const recordsQuery = useInfiniteQuery({
     queryKey: queryKeys.records.query(
       selectedCompanyId ?? "",
       databasePath,
       queryPayload,
     ),
-    queryFn: () =>
-      recordsApi.queryRecords(selectedCompanyId!, databasePath, queryPayload),
+    initialPageParam: null as string | null,
+    queryFn: ({ pageParam }) =>
+      recordsApi.queryRecords(selectedCompanyId!, databasePath, {
+        ...queryPayload,
+        cursor: pageParam,
+      }),
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
     enabled: Boolean(selectedCompanyId && database),
   });
   const recordsQueryView = useQueryView(recordsQuery);
 
   const combinedRecords = useMemo(() => {
-    const pageRecords = recordsQuery.data?.records ?? [];
-    if (extraRecords.length === 0) return pageRecords;
-    const seen = new Set(extraRecords.map((r) => r.id));
-    const appended = pageRecords.filter((r) => !seen.has(r.id));
-    return [...extraRecords, ...appended];
-  }, [extraRecords, recordsQuery.data?.records]);
+    const pages = recordsQuery.data?.pages ?? [];
+    if (pages.length === 0) return [];
+    const seen = new Set<string>();
+    const out: CompanyRecord[] = [];
+    for (const page of pages) {
+      for (const rec of page.records) {
+        if (!seen.has(rec.id)) {
+          seen.add(rec.id);
+          out.push(rec);
+        }
+      }
+    }
+    return out;
+  }, [recordsQuery.data?.pages]);
 
   const breadcrumbs = useMemo(
     () =>
@@ -385,8 +388,6 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       }),
     onSuccess: async () => {
       setMutationError(null);
-      setExtraRecords([]);
-      setCursor(null);
       await invalidateDatabaseAndRecords();
     },
     onError: (err) => setMutationError(describeError(err).body),
@@ -410,18 +411,25 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       files: File[];
     }) => {
       let currentGen = record.generation;
-      for (const file of files) {
-        const res = await recordsApi.uploadAttachment(selectedCompanyId!, record.id, file, {
-          column: columnKey,
-          expectedGeneration: currentGen,
-        });
-        currentGen = res.record.generation;
+      let uploadedAny = false;
+      try {
+        for (const file of files) {
+          const res = await recordsApi.uploadAttachment(selectedCompanyId!, record.id, file, {
+            column: columnKey,
+            expectedGeneration: currentGen,
+          });
+          currentGen = res.record.generation;
+          uploadedAny = true;
+        }
+      } catch (err) {
+        if (uploadedAny) {
+          await invalidateDatabaseAndRecords();
+        }
+        throw err;
       }
     },
     onSuccess: async () => {
       setMutationError(null);
-      setExtraRecords([]);
-      setCursor(null);
       await invalidateDatabaseAndRecords();
     },
     onError: (err) => setMutationError(describeError(err).body),
@@ -443,8 +451,6 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       }),
     onSuccess: async () => {
       setMutationError(null);
-      setExtraRecords([]);
-      setCursor(null);
       await invalidateDatabaseAndRecords();
     },
     onError: (err) => setMutationError(describeError(err).body),
@@ -487,8 +493,6 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
           }),
     onSuccess: async () => {
       setMutationError(null);
-      setExtraRecords([]);
-      setCursor(null);
       await invalidateDatabaseAndRecords();
     },
     onError: (err) => setMutationError(describeError(err).body),
@@ -530,23 +534,53 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     [activeBoardGroupColumn, updatePropertyMutation],
   );
 
-  const handleSortColumn = useCallback((field: string, explicitDirection?: "asc" | "desc") => {
-    setSorts((prev) => {
-      if (explicitDirection) {
-        return [{ field, direction: explicitDirection }];
+  const canManageSchema = database?.effectivePermissions?.manage_schema !== false;
+
+  const handleFiltersChange = useCallback(
+    (nextFilters: RecordFilterClause[]) => {
+      setFilters(nextFilters);
+      if (activeSavedView && canManageSchema) {
+        updateViewMutation.mutate({
+          viewId: activeSavedView.id,
+          dto: { filters: nextFilters },
+        });
       }
-      const current = prev[0];
-      if (current?.field === field) {
-        return [
-          {
-            field,
-            direction: current.direction === "asc" ? "desc" : "asc",
-          },
-        ];
+    },
+    [activeSavedView, canManageSchema, updateViewMutation],
+  );
+
+  const handleSortsChange = useCallback(
+    (nextSorts: RecordSortClause[]) => {
+      setSorts(nextSorts);
+      if (activeSavedView && canManageSchema) {
+        updateViewMutation.mutate({
+          viewId: activeSavedView.id,
+          dto: { sorts: nextSorts },
+        });
       }
-      return [{ field, direction: "asc" }];
-    });
-  }, []);
+    },
+    [activeSavedView, canManageSchema, updateViewMutation],
+  );
+
+  const handleSortColumn = useCallback(
+    (field: string, explicitDirection?: "asc" | "desc") => {
+      setSorts((prev) => {
+        const nextSorts: RecordSortClause[] = explicitDirection
+          ? [{ field, direction: explicitDirection }]
+          : prev[0]?.field === field
+            ? [{ field, direction: prev[0].direction === "asc" ? "desc" : "asc" }]
+            : [{ field, direction: "asc" }];
+        if (activeSavedView && canManageSchema) {
+          updateViewMutation.mutate({
+            viewId: activeSavedView.id,
+            dto: { sorts: nextSorts },
+          });
+        }
+        return nextSorts;
+      });
+    },
+    [activeSavedView, canManageSchema, updateViewMutation],
+  );
 
   const handleChangeLayout = useCallback(
     (nextLayout: RecordViewLayout) => {
@@ -558,7 +592,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       if (nextLayout === "board" && groupId) {
         setBoardGroupColOverride(groupId);
       }
-      if (activeSavedView) {
+      if (activeSavedView && canManageSchema) {
         updateViewMutation.mutate({
           viewId: activeSavedView.id,
           dto: {
@@ -568,40 +602,40 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         });
       }
     },
-    [activeBoardGroupColumn?.id, activeSavedView, groupableColumns, updateViewMutation],
+    [activeBoardGroupColumn?.id, activeSavedView, canManageSchema, groupableColumns, updateViewMutation],
   );
 
   const handleChangeGroupByColumn = useCallback(
     (columnId: string) => {
       setBoardGroupColOverride(columnId);
-      if (activeSavedView) {
+      if (activeSavedView && canManageSchema) {
         updateViewMutation.mutate({
           viewId: activeSavedView.id,
           dto: { groupByColumnId: columnId },
         });
       }
     },
-    [activeSavedView, updateViewMutation],
+    [activeSavedView, canManageSchema, updateViewMutation],
   );
 
   const handleChangeVisibleColumnIds = useCallback(
     (nextColumnIds: string[]) => {
       setLocalVisibleColumnIds(nextColumnIds);
-      if (activeSavedView) {
+      if (activeSavedView && canManageSchema) {
         updateViewMutation.mutate({
           viewId: activeSavedView.id,
           dto: { visibleColumnIds: nextColumnIds },
         });
       }
     },
-    [activeSavedView, updateViewMutation],
+    [activeSavedView, canManageSchema, updateViewMutation],
   );
 
   const handleUpdateViewSettings = useCallback(
     (patch: Partial<RecordViewSettings>) => {
       setLocalViewSettings((prev) => {
         const merged = { ...(activeSavedView?.settings ?? {}), ...prev, ...patch };
-        if (activeSavedView) {
+        if (activeSavedView && canManageSchema) {
           updateViewMutation.mutate({
             viewId: activeSavedView.id,
             dto: { settings: merged },
@@ -610,7 +644,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         return merged;
       });
     },
-    [activeSavedView, updateViewMutation],
+    [activeSavedView, canManageSchema, updateViewMutation],
   );
 
   if (databaseQuery.isLoading || dbQueryView.kind === "reconnecting") {
@@ -639,7 +673,6 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const singularLabel = database.singularName?.trim() || "record";
   const isPrivateDatabase = database.accessMode === "restricted";
   const canUpdateRecords = database.effectivePermissions?.update !== false;
-  const canManageSchema = database.effectivePermissions?.manage_schema !== false;
   const activeSort = sorts[0] ?? { field: "position", direction: "asc" as const };
   const hasCustomSort =
     activeSort.field !== "position" || activeSort.direction !== "asc";
@@ -718,9 +751,9 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
             search={search}
             onSearchChange={setSearch}
             filters={filters}
-            onFiltersChange={setFilters}
+            onFiltersChange={handleFiltersChange}
             sorts={sorts}
-            onSortsChange={setSorts}
+            onSortsChange={handleSortsChange}
             filterOpen={filterPopoverOpen}
             onFilterOpenChange={setFilterPopoverOpen}
             sortOpen={sortPopoverOpen}
@@ -809,10 +842,10 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       <RecordActiveFiltersRow
         columns={activeColumns}
         filters={filters}
-        onFiltersChange={setFilters}
+        onFiltersChange={handleFiltersChange}
       />
 
-      {recordsQuery.isLoading && extraRecords.length === 0 ? (
+      {recordsQuery.isLoading ? (
         <Skeleton className="h-64 w-full" />
       ) : recordsQueryView.kind === "error" ? (
         <QueryErrorState
@@ -833,6 +866,11 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
             readOnly={!canUpdateRecords}
             userLabels={userLabels}
             agentLabels={agentLabels}
+            nextCursor={recordsQuery.hasNextPage ? "more" : null}
+            loadingMore={recordsQuery.isFetchingNextPage}
+            onLoadMore={() => {
+              void recordsQuery.fetchNextPage();
+            }}
             onOpenRecord={handleOpenRecord}
             onMoveRecord={handleMoveBoardRecord}
           />
@@ -859,7 +897,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
               hideActionIcon
               onAction={() => {
                 setSearch("");
-                setFilters([]);
+                handleFiltersChange([]);
               }}
             />
           ) : (
@@ -882,13 +920,10 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
           readOnly={!canUpdateRecords}
           userLabels={userLabels}
           agentLabels={agentLabels}
-          nextCursor={recordsQuery.data?.nextCursor ?? null}
-          loadingMore={recordsQuery.isFetching && cursor !== null}
+          nextCursor={recordsQuery.hasNextPage ? "more" : null}
+          loadingMore={recordsQuery.isFetchingNextPage}
           onLoadMore={() => {
-            const next = recordsQuery.data?.nextCursor;
-            if (!next) return;
-            setExtraRecords(combinedRecords);
-            setCursor(next);
+            void recordsQuery.fetchNextPage();
           }}
           onSortColumn={handleSortColumn}
           onHideColumn={(col) =>

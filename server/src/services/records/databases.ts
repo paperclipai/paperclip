@@ -35,6 +35,7 @@ import {
 import { badRequest, conflict, notFound } from "../../errors.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import {
+  assertCanCreateRecordDatabase,
   assertDatabasePermission,
   evaluateEffectivePermissions,
   isUuid,
@@ -372,14 +373,22 @@ export async function getDatabase(
   );
 }
 
+async function acquireCompanyDatabasePathLockInTx(tx: DbOrTx, companyId: string): Promise<void> {
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtext('record_db_paths'), hashtext(${companyId}))`,
+  );
+}
+
 export async function createDatabase(
   db: Db,
   companyId: string,
   input: CreateRecordDatabaseInput,
   actor?: RecordServiceActor,
 ): Promise<RecordDatabaseDetail> {
+  assertCanCreateRecordDatabase(actor);
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
+    await acquireCompanyDatabasePathLockInTx(tx, companyId);
     const existingActive = await tx
       .select({ path: recordDatabases.path })
       .from(recordDatabases)
@@ -552,6 +561,7 @@ export async function updateDatabase(
       input.archived === true ? false : input.archived === false ? true : existing.archivedAt === null;
 
     if (willBeActive && (input.path !== undefined || existing.archivedAt !== null)) {
+      await acquireCompanyDatabasePathLockInTx(tx, companyId);
       const existingActive = await tx
         .select({ id: recordDatabases.id, path: recordDatabases.path })
         .from(recordDatabases)
@@ -663,18 +673,25 @@ export async function updateDatabase(
         );
 
       try {
-        for (const rec of activeRecords) {
-          const nextHash = computeRecordNaturalKeyHash({
-            useTitleInNaturalKey: naturalSpec.useTitleInNaturalKey,
-            naturalKeyColumnIds: naturalSpec.naturalKeyColumnIds,
-            title: rec.title,
-            values: rec.values ?? {},
-            columns: activeCols,
+        if (activeRecords.length > 0) {
+          const valueRows = activeRecords.map((rec) => {
+            const nextHash = computeRecordNaturalKeyHash({
+              useTitleInNaturalKey: naturalSpec.useTitleInNaturalKey,
+              naturalKeyColumnIds: naturalSpec.naturalKeyColumnIds,
+              title: rec.title,
+              values: rec.values ?? {},
+              columns: activeCols,
+            });
+            return sql`(${rec.id}::uuid, ${nextHash}::text)`;
           });
-          await tx
-            .update(records)
-            .set({ naturalKeyHash: nextHash })
-            .where(eq(records.id, rec.id));
+          await tx.execute(
+            sql`UPDATE ${records} AS r
+                SET natural_key_hash = v.hash,
+                    generation = r.generation + 1,
+                    updated_at = ${now}
+                FROM (VALUES ${sql.join(valueRows, sql`, `)}) AS v(id, hash)
+                WHERE r.id = v.id`,
+          );
         }
       } catch (err) {
         if (isUniqueViolation(err)) {
@@ -699,6 +716,7 @@ export async function renameFolder(
 ): Promise<RenameRecordDatabaseFolderResponse> {
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
+    await acquireCompanyDatabasePathLockInTx(tx, companyId);
     const allActive = await tx
       .select()
       .from(recordDatabases)

@@ -77,16 +77,19 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
       database: recordDatabases,
     })
     .from(recordAttachments)
-    .innerJoin(recordDatabases, eq(recordDatabases.id, recordAttachments.databaseId))
+    .leftJoin(recordDatabases, eq(recordDatabases.id, recordAttachments.databaseId))
     .where(
       and(
         eq(recordAttachments.assetId, asset.id),
         eq(recordAttachments.companyId, asset.companyId),
       ),
     );
+  const boundDatabases = recBindings
+    .map((b) => b.database)
+    .filter((d): d is NonNullable<typeof d> => d != null);
 
-  if (recBindings.length > 0 || namespace(asset) === "records") {
-    if (recBindings.length === 0) {
+  if (boundDatabases.length > 0 || namespace(asset) === "records") {
+    if (boundDatabases.length === 0) {
       return actor.type === "board"
         ? actor.source === "local_implicit" ||
             Boolean(actor.isInstanceAdmin) ||
@@ -100,22 +103,16 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
       actor,
       asset.companyId,
     );
-    const restrictedDbIds = [
-      ...new Set(
-        recBindings
-          .filter((b) => b.database.accessMode === "restricted")
-          .map((b) => b.database.id),
-      ),
-    ];
+    const boundDbIds = [...new Set(boundDatabases.map((d) => d.id))];
     const permsByDbId = new Map<string, RecordDatabasePermissionRow[]>();
-    if (restrictedDbIds.length > 0) {
+    if (boundDbIds.length > 0) {
       const permRows = await db
         .select()
         .from(recordDatabasePermissions)
         .where(
           and(
             eq(recordDatabasePermissions.companyId, asset.companyId),
-            inArray(recordDatabasePermissions.databaseId, restrictedDbIds),
+            inArray(recordDatabasePermissions.databaseId, boundDbIds),
           ),
         );
       for (const p of permRows) {
@@ -125,8 +122,8 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
       }
     }
 
-    const canReadAtLeastOne = recBindings.some(
-      ({ database }) =>
+    const canReadAtLeastOne = boundDatabases.some(
+      (database) =>
         evaluateEffectivePermissions(
           recordActor,
           database,

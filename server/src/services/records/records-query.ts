@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, isNull, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import {
   documents,
   issues,
+  recordDatabases,
   recordIssueLinks,
   recordRelations,
   records,
@@ -20,9 +21,13 @@ import type {
   RecordStatusOption,
 } from "@paperclipai/shared";
 import { badRequest } from "../../errors.js";
+import { issueReadSqlCondition } from "../authorization.js";
 import {
   assertDatabasePermission,
+  evaluateEffectivePermissions,
   isUuid,
+  loadDatabasePermissionRows,
+  toAuthorizationActorForRecords,
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
@@ -194,38 +199,57 @@ async function resolveFilterTargetIdsInTx(
   targetDatabaseId: string,
   rawRefs: readonly string[],
 ): Promise<string[]> {
-  if (rawRefs.length === 0) return [];
+  const nonEmpty = [...new Set(rawRefs.map((r) => r.trim()).filter((r) => r.length > 0))];
+  if (nonEmpty.length === 0) return [];
+  const uuidRefs = [...new Set(nonEmpty.filter((r) => isUuid(r)).map((r) => r.toLowerCase()))];
+  const lowerRefs = [...new Set(nonEmpty.map((r) => r.toLowerCase()))];
+
+  const matchOr: SQL[] = [
+    inArray(records.recordKey, nonEmpty),
+    sql`lower(btrim(${records.title})) IN (${sql.join(
+      lowerRefs.map((v) => sql`${v}::text`),
+      sql`, `,
+    )})`,
+  ];
+  if (uuidRefs.length > 0) {
+    matchOr.unshift(inArray(records.id, uuidRefs));
+  }
+
   const rows = await tx
-    .select({
-      id: records.id,
-      recordKey: records.recordKey,
-      title: records.title,
-    })
+    .select({ id: records.id })
     .from(records)
     .where(
       and(
         eq(records.companyId, companyId),
         eq(records.databaseId, targetDatabaseId),
         isNull(records.archivedAt),
+        or(...matchOr),
       ),
     );
 
-  const matched = new Set<string>();
-  for (const raw of rawRefs) {
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    const lower = trimmed.toLowerCase();
-    for (const row of rows) {
-      if (
-        (isUuid(trimmed) && row.id.toLowerCase() === lower) ||
-        (row.recordKey !== null && row.recordKey === trimmed) ||
-        row.title.trim().toLowerCase() === lower
-      ) {
-        matched.add(row.id);
-      }
-    }
-  }
-  return [...matched];
+  return [...new Set(rows.map((r) => r.id))];
+}
+
+async function canActorReadTargetDatabaseInTx(
+  tx: DbOrTx,
+  companyId: string,
+  targetDatabaseId: string,
+  actor?: RecordServiceActor,
+): Promise<boolean> {
+  if (!actor) return true;
+  const [targetDb] = await tx
+    .select()
+    .from(recordDatabases)
+    .where(
+      and(
+        eq(recordDatabases.companyId, companyId),
+        eq(recordDatabases.id, targetDatabaseId),
+      ),
+    )
+    .limit(1);
+  if (!targetDb) return false;
+  const permRows = await loadDatabasePermissionRows(tx, companyId, targetDb.id);
+  return evaluateEffectivePermissions(actor, targetDb, permRows).read;
 }
 
 async function buildRelationFilterConditionInTx(
@@ -233,6 +257,7 @@ async function buildRelationFilterConditionInTx(
   companyId: string,
   col: RecordColumnRow,
   clause: RecordFilterClause,
+  actor?: RecordServiceActor,
 ): Promise<SQL> {
   const isForward = col.isCanonicalEdgeOwner;
   const canonicalId = isForward ? col.id : col.pairedColumnId;
@@ -269,12 +294,19 @@ async function buildRelationFilterConditionInTx(
       ? []
       : [String(clause.value)];
 
-  const targetIds = await resolveFilterTargetIdsInTx(
-    tx,
-    companyId,
-    col.relationTargetDatabaseId,
-    rawValues,
-  );
+  const canReadTarget =
+    col.relationTargetDatabaseId === col.databaseId
+      ? true
+      : await canActorReadTargetDatabaseInTx(tx, companyId, col.relationTargetDatabaseId, actor);
+
+  const targetIds = canReadTarget
+    ? await resolveFilterTargetIdsInTx(
+        tx,
+        companyId,
+        col.relationTargetDatabaseId,
+        rawValues,
+      )
+    : [...new Set(rawValues.map((v) => v.trim().toLowerCase()).filter((v) => isUuid(v)))];
 
   const positiveOps = new Set(["eq", "in", "contains"]);
   const negativeOps = new Set(["neq", "not_in", "not_contains"]);
@@ -321,6 +353,7 @@ async function buildFilterConditionInTx(
   companyId: string,
   activeColumns: readonly RecordColumnRow[],
   clause: RecordFilterClause,
+  actor?: RecordServiceActor,
 ): Promise<SQL> {
   const field = clause.field.trim();
   const lowerField = field.toLowerCase();
@@ -339,9 +372,12 @@ async function buildFilterConditionInTx(
     return buildTimestampExpressionCondition(sql`${records.updatedAt}`, clause);
   }
   if (lowerField === "haslinkedtasks" || lowerField === "has_linked_tasks") {
+    const issueReadCond = actor
+      ? await issueReadSqlCondition(tx as Db, toAuthorizationActorForRecords(actor, companyId))
+      : sql`true`;
     const hasLinkSql = sql`EXISTS (
       SELECT 1 FROM ${recordIssueLinks} ril
-      INNER JOIN ${issues} iss ON iss.id = ril.issue_id AND iss.hidden_at IS NULL
+      INNER JOIN ${issues} ON ${issues.id} = ril.issue_id AND ${issues.hiddenAt} IS NULL AND (${issueReadCond})
       WHERE ril.company_id = ${companyId}::uuid AND ril.record_id = ${records.id}
     )`;
     if (clause.operator === "is_empty") return sql`NOT (${hasLinkSql})`;
@@ -365,7 +401,7 @@ async function buildFilterConditionInTx(
   }
 
   if (col.kind === "relation") {
-    return buildRelationFilterConditionInTx(tx, companyId, col, clause);
+    return buildRelationFilterConditionInTx(tx, companyId, col, clause, actor);
   }
 
   const jsonElem = sql`(${records.values} -> ${col.id}::text)`;
@@ -713,7 +749,7 @@ async function executeQueryForDatabase(
 
   for (const filterClause of input.filters ?? []) {
     whereClauses.push(
-      await buildFilterConditionInTx(db, companyId, activeColumns, filterClause),
+      await buildFilterConditionInTx(db, companyId, activeColumns, filterClause, actor),
     );
   }
 

@@ -8,7 +8,7 @@ Company-scoped structured record databases store persistent domain nouns inside 
 
 Feature ID: `records`.
 
-Implementation: [databases index](../../ui/src/pages/RecordDatabases.tsx), [database detail](../../ui/src/pages/RecordDatabaseDetail.tsx), [path router and detail page](../../ui/src/pages/RecordPathRoute.tsx), [records API client](../../ui/src/api/records.ts), [schema compiler](../../packages/shared/src/records-schema.ts), [Drizzle schema](../../packages/db/src/schema/records.ts), [CLI commands](../../cli/src/commands/board/records.ts).
+Implementation: [databases index and path router](../../ui/src/pages/RecordDatabases.tsx), [database detail](../../ui/src/pages/RecordDatabaseDetail.tsx), [records API client](../../ui/src/api/records.ts), [schema compiler](../../packages/shared/src/records-schema.ts), [Drizzle schema](../../packages/db/src/schema/records.ts), [CLI commands](../../cli/src/commands/board/records.ts).
 
 Agent access: [companion](../agent-access-map/records.md).
 
@@ -72,7 +72,7 @@ Capability ID: `records/databases-and-folders`.
 Scope: ui
 Storybook: Mount RecordDatabases and RecordPathRoute across all databases, nested lazy folder trees (aeo/ and hiring/), scoped folder subtrees, atomic folder prefix rename, and empty state.
 Production: GET/POST/PATCH /api/companies/{companyId}/record-databases and POST /api/companies/{companyId}/record-databases/folders/rename must enforce company access, per-database permissions, POSIX path exclusivity, and atomic subtree renames (with Web UI routes gated by enableRecords).
-Sources: Source: [RecordDatabases.tsx](../../ui/src/pages/RecordDatabases.tsx), [RecordPathRoute.tsx](../../ui/src/pages/RecordPathRoute.tsx), [RecordDatabaseDialogs.tsx](../../ui/src/components/records/RecordDatabaseDialogs.tsx), [RecordPrimitives.tsx](../../ui/src/components/records/RecordPrimitives.tsx), [records-schema.ts](../../packages/shared/src/records-schema.ts). Tests: [RecordDatabases.test.tsx](../../ui/src/components/records/__tests__/RecordDatabases.test.tsx), [records-schema.test.ts](../../packages/shared/src/records-schema.test.ts)
+Sources: Source: [RecordDatabases.tsx](../../ui/src/pages/RecordDatabases.tsx), [RecordDatabaseDialogs.tsx](../../ui/src/components/records/RecordDatabaseDialogs.tsx), [RecordPrimitives.tsx](../../ui/src/components/records/RecordPrimitives.tsx), [records-schema.ts](../../packages/shared/src/records-schema.ts). Tests: [RecordDatabases.test.tsx](../../ui/src/components/records/__tests__/RecordDatabases.test.tsx), [records-schema.test.ts](../../packages/shared/src/records-schema.test.ts)
 
 #### `table-and-board-views`
 
@@ -99,7 +99,7 @@ Capability ID: `records/record-documents-and-tasks`.
 Scope: ui
 Storybook: Mount slide-over RecordDetailDrawer over a Table view and full-page RecordDetail (/records/item/:recordId) displaying two-column properties, bidirectional relation pills, linked tasks, and revisioned Markdown document preview and edit states.
 Production: GET/PATCH /api/companies/{companyId}/records/{recordId}, PUT /document, and POST/DELETE /issues must lazily allocate revisioned documents, enforce expectedGeneration CAS, and maintain company-scoped issue links.
-Sources: Source: [RecordPathRoute.tsx](../../ui/src/pages/RecordPathRoute.tsx), [RecordDetailContent.tsx](../../ui/src/components/records/RecordDetailContent.tsx), [RecordDocumentSection.tsx](../../ui/src/components/records/RecordDocumentSection.tsx). Tests: [RecordDatabases.test.tsx](../../ui/src/components/records/__tests__/RecordDatabases.test.tsx), [records-schema.test.ts](../../packages/shared/src/records-schema.test.ts)
+Sources: Source: [RecordDatabases.tsx](../../ui/src/pages/RecordDatabases.tsx), [RecordDetailContent.tsx](../../ui/src/components/records/RecordDetailContent.tsx), [RecordDocumentSection.tsx](../../ui/src/components/records/RecordDocumentSection.tsx). Tests: [RecordDatabases.test.tsx](../../ui/src/components/records/__tests__/RecordDatabases.test.tsx), [records-schema.test.ts](../../packages/shared/src/records-schema.test.ts)
 
 #### `permissions-and-sharing`
 
@@ -108,7 +108,7 @@ Capability ID: `records/permissions-and-sharing`.
 Scope: ui
 Storybook: Mount DatabaseShareDialog, OpenDatabaseConfirmDialog, private database lock indicators, teammate and agent sharing controls, shared-agent residual memory caution, view-only reader enforcement, and redacted cross-database private relation chips.
 Production: GET/PUT /api/companies/{companyId}/record-databases/{dbRef}/permissions must enforce company_open vs restricted accessMode, per-principal read/create/update/delete/manage_schema grants, and cross-database relation target redaction.
-Sources: Source: [DatabaseShareDialog.tsx](../../ui/src/components/records/DatabaseShareDialog.tsx), [RecordDatabases.tsx](../../ui/src/pages/RecordDatabases.tsx), [RecordDatabaseDetail.tsx](../../ui/src/pages/RecordDatabaseDetail.tsx), [common.ts](../../server/src/services/records/common.ts), [records-hydrate.ts](../../server/src/services/records/records-hydrate.ts). Tests: [DatabaseShareDialog.test.tsx](../../ui/src/components/records/__tests__/DatabaseShareDialog.test.tsx), [records.test.ts](../../server/src/__tests__/records.test.ts)
+Sources: Source: [DatabaseShareDialog.tsx](../../ui/src/components/records/DatabaseShareDialog.tsx), [RecordDatabases.tsx](../../ui/src/pages/RecordDatabases.tsx), [RecordDatabaseDetail.tsx](../../ui/src/pages/RecordDatabaseDetail.tsx), [common.ts](../../server/src/services/records/common.ts), [records-hydrate.ts](../../server/src/services/records/records-hydrate.ts). Tests: [RecordDatabases.test.tsx](../../ui/src/components/records/__tests__/RecordDatabases.test.tsx), [records.test.ts](../../server/src/__tests__/records.test.ts)
 
 #### `files-and-media`
 
@@ -117,4 +117,4 @@ Capability ID: `records/files-and-media`.
 Scope: ui
 Storybook: Mount Table view files & media thumbnails/chips, Kanban Board view with Card preview: Files & media (image and video covers), RecordMediaPreviewDialog lightbox/video player, RecordFilesCell file uploads and removals, and RecordDocumentSection inline Markdown images, playable videos, and file attachments.
 Production: POST /api/companies/{companyId}/records/{recordId}/attachments, DELETE /api/companies/{companyId}/records/{recordId}/attachments/{assetId}, and GET /api/assets/{assetId}/content must persist record_attachments rows backed by shared assets, support HTTP Range video streaming, and enforce restricted-database read permissions.
-Sources: Source: [RecordFilesCell.tsx](../../ui/src/components/records/RecordFilesCell.tsx), [RecordBoardView.tsx](../../ui/src/components/records/RecordBoardView.tsx), [RecordDocumentSection.tsx](../../ui/src/components/records/RecordDocumentSection.tsx), [records-attachments.ts](../../server/src/services/records/records-attachments.ts), [asset-content-access.ts](../../server/src/services/asset-content-access.ts). Tests: [DatabaseShareDialog.test.tsx](../../ui/src/components/records/__tests__/DatabaseShareDialog.test.tsx), [records.test.ts](../../server/src/__tests__/records.test.ts)
+Sources: Source: [RecordTableView.tsx](../../ui/src/components/records/RecordTableView.tsx), [RecordBoardView.tsx](../../ui/src/components/records/RecordBoardView.tsx), [RecordDocumentSection.tsx](../../ui/src/components/records/RecordDocumentSection.tsx), [records-attachments.ts](../../server/src/services/records/records-attachments.ts), [asset-content-access.ts](../../server/src/services/asset-content-access.ts). Tests: [RecordDatabases.test.tsx](../../ui/src/components/records/__tests__/RecordDatabases.test.tsx), [records.test.ts](../../server/src/__tests__/records.test.ts)

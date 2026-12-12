@@ -430,8 +430,14 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       const dbRef = req.params.dbRef as string;
       const recordRef = req.params.recordRef as string;
       assertCompanyAccess(req, companyId);
+      const includeArchived =
+        req.query.includeArchived === "true" || req.query.includeArchived === "1";
       const actor = await resolveRecordServiceActor(db, req, companyId);
-      res.json(await service.getRecordByDatabaseRef(companyId, dbRef, recordRef, actor));
+      res.json(
+        await service.getRecordByDatabaseRef(companyId, dbRef, recordRef, actor, {
+          includeArchived,
+        }),
+      );
     },
   );
 
@@ -443,8 +449,10 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     const recordId = req.params.recordId as string;
     assertCompanyAccess(req, companyId);
+    const includeArchived =
+      req.query.includeArchived === "true" || req.query.includeArchived === "1";
     const actor = await resolveRecordServiceActor(db, req, companyId);
-    res.json(await service.getRecordById(companyId, recordId, actor));
+    res.json(await service.getRecordById(companyId, recordId, actor, { includeArchived }));
   });
 
   router.patch("/companies/:companyId/records/:recordId", async (req, res) => {
@@ -745,8 +753,12 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       throw notFound("Issue not found");
     }
     assertCompanyAccess(req, issue.companyId);
+    const normalizedAuthActor =
+      req.actor.type === "agent" && req.actor.runId && !RUN_UUID_RE.test(req.actor.runId)
+        ? { ...req.actor, runId: undefined }
+        : req.actor;
     const decision = await authz.decide({
-      actor: req.actor,
+      actor: normalizedAuthActor,
       action: "issue:read",
       resource: {
         type: "issue",

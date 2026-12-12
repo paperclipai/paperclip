@@ -15,6 +15,7 @@ import type {
   RecordHydratedAttachment,
   RecordViewSettings,
 } from "@paperclipai/shared";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Link } from "@/lib/router";
 import { cn, formatDate } from "@/lib/utils";
@@ -53,6 +54,9 @@ export interface RecordBoardViewProps {
   readOnly?: boolean;
   userLabels?: ReadonlyMap<string, string>;
   agentLabels?: ReadonlyMap<string, string>;
+  nextCursor?: string | null;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
   onOpenRecord: (recordId: string) => void;
   onMoveRecord: (record: CompanyRecord, nextOptionKey: string | null) => void;
 }
@@ -418,6 +422,9 @@ export function RecordBoardView({
   readOnly = false,
   userLabels,
   agentLabels,
+  nextCursor,
+  loadingMore = false,
+  onLoadMore,
   onOpenRecord,
   onMoveRecord,
 }: RecordBoardViewProps) {
@@ -541,7 +548,8 @@ export function RecordBoardView({
   };
 
   return (
-    <RecordHorizontalScrollArea className="flex items-start gap-3 pb-2">
+    <div className="space-y-2">
+      <RecordHorizontalScrollArea className="flex items-start gap-3 pb-2">
       {lanes.map((lane) => {
         const dotVar = lane.option
           ? recordOptionCssVar(lane.option)
@@ -611,6 +619,21 @@ export function RecordBoardView({
           </section>
         );
       })}
-    </RecordHorizontalScrollArea>
+      </RecordHorizontalScrollArea>
+
+      {nextCursor && onLoadMore ? (
+        <div className="flex justify-end px-1">
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={loadingMore}
+            onClick={onLoadMore}
+          >
+            {loadingMore ? "Loading…" : "Load more"}
+          </Button>
+        </div>
+      ) : null}
+    </div>
   );
 }

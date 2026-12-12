@@ -20,7 +20,7 @@ import {
   type MentionOption,
 } from "@/components/MarkdownEditor";
 import { Button } from "@/components/ui/button";
-import { RecordMediaPreviewDialog } from "./RecordFilesCell";
+import { RecordMediaPreviewDialog } from "./RecordTableView";
 import { formatRecordByteSize } from "./record-utils";
 
 const RECORD_DOCUMENT_CONTENT_CLASS =
@@ -34,7 +34,7 @@ interface RecordDocumentSectionProps {
   mentions?: MentionOption[];
   pending?: boolean;
   readOnly?: boolean;
-  onSaveBody: (nextBody: string, changeSummary: string | null) => void;
+  onSaveBody: (nextBody: string, changeSummary: string | null) => void | Promise<void>;
   onUploadInlineAttachment?: (file: File) => Promise<RecordHydratedAttachment>;
   onRemoveInlineAttachment?: (assetId: string) => void | Promise<void>;
 }
@@ -151,10 +151,19 @@ export function RecordDocumentSection({
   const editorRef = useRef<MarkdownEditorRef>(null);
   const attachInputRef = useRef<HTMLInputElement | null>(null);
 
+  const activeRecordIdRef = useRef(recordId);
+
   useEffect(() => {
-    setEditing(false);
-    setDraftBody(savedBody);
-  }, [recordId, savedBody]);
+    if (activeRecordIdRef.current !== recordId) {
+      activeRecordIdRef.current = recordId;
+      setEditing(false);
+      setDraftBody(savedBody);
+      return;
+    }
+    if (!editing) {
+      setDraftBody(savedBody);
+    }
+  }, [editing, recordId, savedBody]);
 
   useEffect(() => {
     if (!editing) return;
@@ -201,9 +210,13 @@ export function RecordDocumentSection({
     setEditing(false);
   };
 
-  const handleSave = () => {
-    onSaveBody(draftBody, null);
-    setEditing(false);
+  const handleSave = async () => {
+    try {
+      await onSaveBody(draftBody, null);
+      setEditing(false);
+    } catch {
+      // Keep the active draft open so failed saves or 409 conflicts never discard user edits.
+    }
   };
 
   const startEditing = () => {

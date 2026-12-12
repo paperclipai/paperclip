@@ -244,11 +244,12 @@ describe("pc records CLI end-to-end", () => {
 
     logs = [];
     errs = [];
+    const stripAnsi = (s: string) => s.replace(/\u001b\[[0-9;]*m/g, "");
     vi.spyOn(console, "log").mockImplementation((...args) => {
-      logs.push(args.map(String).join(" "));
+      logs.push(stripAnsi(args.map(String).join(" ")));
     });
     vi.spyOn(console, "error").mockImplementation((...args) => {
-      errs.push(args.map(String).join(" "));
+      errs.push(stripAnsi(args.map(String).join(" ")));
     });
     vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
       throw new ExitSignal(code ?? 0);
@@ -580,5 +581,77 @@ describe("pc records CLI end-to-end", () => {
     const getPermsRes = await runCli(["records", "db", "permissions", "aeo/blog-posts", "--json"]);
     expect(getPermsRes.exitCode).toBe(0);
     expect(JSON.parse(getPermsRes.stdout.join("\n")).accessMode).toBe("restricted");
+
+    // 7. Mixed-case `--set Status=...` canonicalizes column key, and `--archive` + `--restore` works by <db> <key>
+    const casedSetRes = await runCli([
+      "records",
+      "update",
+      "aeo/blog-posts",
+      "autonomous-company-guide",
+      "--set",
+      "Status=published",
+      "--json",
+    ]);
+    expect(casedSetRes.exitCode).toBe(0);
+    expect(JSON.parse(casedSetRes.stdout.join("\n")).properties.status).toBe("published");
+
+    const archiveRes = await runCli([
+      "records",
+      "update",
+      "aeo/blog-posts",
+      "autonomous-company-guide",
+      "--archive",
+      "--json",
+    ]);
+    expect(archiveRes.exitCode).toBe(0);
+    expect(JSON.parse(archiveRes.stdout.join("\n")).archivedAt).not.toBeNull();
+
+    const restoreRes = await runCli([
+      "records",
+      "update",
+      "aeo/blog-posts",
+      "autonomous-company-guide",
+      "--restore",
+      "--json",
+    ]);
+    expect(restoreRes.exitCode).toBe(0);
+    expect(JSON.parse(restoreRes.stdout.join("\n")).archivedAt).toBeNull();
+
+    // 8. An agent switching a database to `--access-mode restricted` via CLI preserves its self-grant without lockout
+    backend.setPolicy("delegated_profiles");
+    const agent = backend.seedAgent({ name: "cli-agent", apiKey: "pcp_cli_agent" });
+    await runCli([
+      "records",
+      "db",
+      "create",
+      "aeo/agent-owned",
+      "--name",
+      "Agent Owned",
+      "--api-key",
+      "pcp_cli_agent",
+    ]);
+    const agentRestrictRes = await runCli([
+      "records",
+      "db",
+      "permissions",
+      "aeo/agent-owned",
+      "--access-mode",
+      "restricted",
+      "--api-key",
+      "pcp_cli_agent",
+      "--json",
+    ]);
+    expect(agentRestrictRes.exitCode).toBe(0);
+    const agentPermsJson = JSON.parse(agentRestrictRes.stdout.join("\n"));
+    expect(agentPermsJson.effectivePermissions.manage_schema).toBe(true);
+    expect(agentPermsJson.permissions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          principalType: "agent",
+          principalId: agent.id,
+          canManageSchema: true,
+        }),
+      ]),
+    );
   });
 });

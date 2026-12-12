@@ -25,7 +25,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { cn, formatDate, formatDateTime } from "@/lib/utils";
-import { RecordFilesCell } from "./RecordFilesCell";
+import { RecordFilesCell } from "./RecordTableView";
 import { RecordOptionBadge } from "./RecordPrimitives";
 import {
   formatRecordNumber,
@@ -280,6 +280,33 @@ export interface RecordPropertyCellProps {
   ) => void | Promise<void>;
 }
 
+function formatDateValueForInput(raw: unknown, includeTime: boolean): string {
+  if (raw == null || raw === "") return "";
+  const str = String(raw).trim();
+  if (!str) return "";
+  if (!includeTime) {
+    const match = /^(\d{4}-\d{2}-\d{2})/.exec(str);
+    if (match) return match[1]!;
+    const parsed = new Date(str);
+    if (Number.isNaN(parsed.getTime())) return str;
+    const yyyy = parsed.getUTCFullYear();
+    const mm = String(parsed.getUTCMonth() + 1).padStart(2, "0");
+    const dd = String(parsed.getUTCDate()).padStart(2, "0");
+    return `${yyyy}-${mm}-${dd}`;
+  }
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(str)) {
+    return str;
+  }
+  const parsed = new Date(str);
+  if (Number.isNaN(parsed.getTime())) return str;
+  const yyyy = parsed.getFullYear();
+  const mm = String(parsed.getMonth() + 1).padStart(2, "0");
+  const dd = String(parsed.getDate()).padStart(2, "0");
+  const hh = String(parsed.getHours()).padStart(2, "0");
+  const min = String(parsed.getMinutes()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}T${hh}:${min}`;
+}
+
 export const RecordPropertyCell = memo(function RecordPropertyCell({
   record,
   column,
@@ -308,12 +335,14 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
     if (!editing) return;
     if (column.kind === "json") {
       setDraft(rawValue != null ? JSON.stringify(rawValue, null, 2) : "");
+    } else if (column.kind === "date") {
+      setDraft(formatDateValueForInput(rawValue, Boolean(column.config?.includeTime)));
     } else if (rawValue == null) {
       setDraft("");
     } else {
       setDraft(String(rawValue));
     }
-  }, [column.kind, editing, rawValue]);
+  }, [column.config?.includeTime, column.kind, editing, rawValue]);
 
   const emptyNode = showEmptyPlaceholder ? (
     <span className="text-xs text-muted-foreground/50">Empty</span>
@@ -553,6 +582,22 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
         .map((s) => s.trim())
         .filter(Boolean);
       onCommit(record, column.key, list);
+      return;
+    }
+
+    if (column.kind === "date") {
+      if (column.config?.includeTime) {
+        const parsed = new Date(trimmed);
+        if (Number.isNaN(parsed.getTime())) return;
+        const iso = parsed.toISOString();
+        if (iso === String(rawValue ?? "")) return;
+        onCommit(record, column.key, iso);
+        return;
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return;
+      const prevDate = formatDateValueForInput(rawValue, false);
+      if (trimmed === prevDate) return;
+      onCommit(record, column.key, trimmed);
       return;
     }
 

@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, ne, sql } from "drizzle-orm";
 import {
   recordColumns,
   recordDatabases,
@@ -14,8 +14,6 @@ import {
   normalizeRecordPropertiesInput,
   type CompanyRecordDetail,
   type CreateCompanyRecordInput,
-  type PutRecordDocumentBodyInput,
-  type PutRecordDocumentBodyResponse,
   type RecordExternalRef,
   type UpdateCompanyRecordInput,
   type UpsertCompanyRecordInput,
@@ -72,7 +70,7 @@ export async function findRecordWithDatabaseByIdOrThrow(
   tx: DbOrTx,
   companyId: string,
   recordId: string,
-  opts?: { includeArchived?: boolean },
+  opts?: { includeArchived?: boolean; forUpdate?: boolean },
 ): Promise<{ recordRow: CompanyRecordRow; databaseRow: RecordDatabaseRow }> {
   const decoded = decodeRefParam(recordId);
   if (!isUuid(decoded)) {
@@ -85,17 +83,20 @@ export async function findRecordWithDatabaseByIdOrThrow(
     ...(opts?.includeArchived ? [] : [isNull(records.archivedAt)]),
   ];
 
-  const [found] = await tx
+  const baseQuery = tx
     .select({
       record: records,
       database: recordDatabases,
     })
     .from(records)
     .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
-    .where(and(...conditions))
-    .limit(1);
+    .where(and(...conditions));
 
-  if (!found || (!opts?.includeArchived && found.database.archivedAt !== null)) {
+  const [found] = opts?.forUpdate
+    ? await baseQuery.for("update", { of: records }).limit(1)
+    : await baseQuery.limit(1);
+
+  if (!found || found.database.archivedAt !== null) {
     throw notFound("Record not found");
   }
 
@@ -105,95 +106,44 @@ export async function findRecordWithDatabaseByIdOrThrow(
   };
 }
 
-export async function findRecordInDatabaseByRefOrThrow(
-  tx: DbOrTx,
-  companyId: string,
-  database: RecordDatabaseRow,
-  recordRef: string,
-): Promise<CompanyRecordRow> {
-  const decoded = decodeRefParam(recordRef);
-  if (!decoded) {
-    throw notFound("Record not found");
-  }
-
-  if (isUuid(decoded)) {
-    const [byId] = await tx
-      .select()
-      .from(records)
-      .where(
-        and(
-          eq(records.companyId, companyId),
-          eq(records.databaseId, database.id),
-          eq(records.id, decoded),
-          isNull(records.archivedAt),
-        ),
-      )
-      .limit(1);
-    if (byId) return byId;
-  }
-
-  const [byKey] = await tx
-    .select()
+async function ensureNullObjectTypeExternalRefUniqueInTx(params: {
+  tx: DbOrTx;
+  companyId: string;
+  database: RecordDatabaseRow;
+  externalRef: RecordExternalRef | null | undefined;
+  excludeRecordId?: string;
+}): Promise<void> {
+  const { tx, companyId, database, externalRef, excludeRecordId } = params;
+  if (!externalRef) return;
+  const objectType = externalRef.objectType ? externalRef.objectType.trim() : "";
+  if (objectType.length > 0) return;
+  const provider = externalRef.provider.trim();
+  const externalId = externalRef.externalId.trim();
+  const lockSeed = `${provider}:${externalId}`;
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtext(${database.id}), hashtext(${lockSeed}))`,
+  );
+  const [dup] = await tx
+    .select({ id: records.id })
     .from(records)
     .where(
       and(
         eq(records.companyId, companyId),
         eq(records.databaseId, database.id),
-        eq(records.recordKey, decoded),
+        eq(records.externalProvider, provider),
+        isNull(records.externalObjectType),
+        eq(records.externalId, externalId),
         isNull(records.archivedAt),
+        ...(excludeRecordId ? [ne(records.id, excludeRecordId)] : []),
       ),
     )
     .limit(1);
-
-  if (!byKey) {
-    throw notFound(`Record "${recordRef}" not found in database "${database.path}"`);
+  if (dup) {
+    throw conflict(
+      `A record with that externalRef already exists in database "${database.path}"`,
+      { code: "record_external_ref_conflict" },
+    );
   }
-  return byKey;
-}
-
-export async function getRecordById(
-  db: Db,
-  companyId: string,
-  recordId: string,
-  actor?: RecordServiceActor,
-): Promise<CompanyRecordDetail> {
-  const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
-    db,
-    companyId,
-    recordId,
-  );
-  await assertDatabasePermission(db, databaseRow, actor, "read");
-  return hydrateCompanyRecordDetailInTx({
-    tx: db,
-    companyId,
-    database: databaseRow,
-    recordRow,
-    actor,
-  });
-}
-
-export async function getRecordByDatabaseRef(
-  db: Db,
-  companyId: string,
-  dbRef: string,
-  recordRef: string,
-  actor?: RecordServiceActor,
-): Promise<CompanyRecordDetail> {
-  const databaseRow = await resolveDatabaseOrThrow(db, companyId, dbRef);
-  await assertDatabasePermission(db, databaseRow, actor, "read");
-  const recordRow = await findRecordInDatabaseByRefOrThrow(
-    db,
-    companyId,
-    databaseRow,
-    recordRef,
-  );
-  return hydrateCompanyRecordDetailInTx({
-    tx: db,
-    companyId,
-    database: databaseRow,
-    recordRow,
-    actor,
-  });
 }
 
 function translateRecordUniqueViolation(err: unknown, databasePath: string): never {
@@ -298,6 +248,12 @@ export async function createRecord(
 
     const position =
       input.position ?? (await computeNextRecordPosition(tx, companyId, database.id));
+    await ensureNullObjectTypeExternalRefUniqueInTx({
+      tx,
+      companyId,
+      database,
+      externalRef: input.externalRef,
+    });
     const ext = externalRefColumns(input.externalRef);
     const now = new Date();
 
@@ -489,6 +445,28 @@ async function applyRecordPatchToExistingInTx(params: {
     nextArchivedAt = null;
   }
 
+  if (patch.externalRef !== undefined && nextArchivedAt === null) {
+    await ensureNullObjectTypeExternalRefUniqueInTx({
+      tx,
+      companyId,
+      database,
+      externalRef: patch.externalRef,
+      excludeRecordId: existingRecord.id,
+    });
+  } else if (patch.archived === false && existingRecord.archivedAt !== null && existingRecord.externalProvider && !existingRecord.externalObjectType && existingRecord.externalId) {
+    await ensureNullObjectTypeExternalRefUniqueInTx({
+      tx,
+      companyId,
+      database,
+      externalRef: {
+        provider: existingRecord.externalProvider,
+        objectType: null,
+        externalId: existingRecord.externalId,
+      },
+      excludeRecordId: existingRecord.id,
+    });
+  }
+
   let updatedRow: CompanyRecordRow;
   try {
     const [saved] = await tx
@@ -507,9 +485,30 @@ async function applyRecordPatchToExistingInTx(params: {
         updatedByAgentId: actor?.agentId ?? null,
         updatedAt: now,
       })
-      .where(eq(records.id, existingRecord.id))
+      .where(
+        and(
+          eq(records.id, existingRecord.id),
+          eq(records.generation, existingRecord.generation),
+        ),
+      )
       .returning();
-    updatedRow = saved!;
+    if (!saved) {
+      const [freshRow] = await tx
+        .select()
+        .from(records)
+        .where(eq(records.id, existingRecord.id))
+        .limit(1);
+      const currentDetail = await hydrateCompanyRecordDetailInTx({
+        tx,
+        companyId,
+        database,
+        recordRow: freshRow ?? existingRecord,
+        activeColumns,
+        actor,
+      });
+      throw new RecordGenerationConflictError(currentDetail);
+    }
+    updatedRow = saved;
   } catch (err) {
     translateRecordUniqueViolation(err, database.path);
   }
@@ -572,14 +571,19 @@ export async function updateRecord(
       tx,
       companyId,
       recordId,
-      { includeArchived: input.archived === false },
+      { includeArchived: input.archived === false, forUpdate: true },
     );
 
-    const requiredAction =
-      input.archived === true && Object.keys(input).every((k) => k === "archived" || k === "expectedGeneration")
-        ? "delete"
-        : "update";
-    await assertDatabasePermission(tx, databaseRow, actor, requiredAction);
+    const touchesArchive = input.archived !== undefined;
+    const touchesOtherFields = Object.entries(input).some(
+      ([k, v]) => v !== undefined && k !== "archived" && k !== "expectedGeneration",
+    );
+    if (touchesArchive) {
+      await assertDatabasePermission(tx, databaseRow, actor, "delete");
+    }
+    if (touchesOtherFields || !touchesArchive) {
+      await assertDatabasePermission(tx, databaseRow, actor, "update");
+    }
 
     const allColumns = await loadAllColumnsForDatabase(tx, companyId, databaseRow.id);
     const activeColumns = allColumns.filter((c) => c.archivedAt === null);
@@ -594,78 +598,6 @@ export async function updateRecord(
       patch: input,
       actor,
     });
-  });
-}
-
-export async function putRecordDocumentBody(
-  db: Db,
-  companyId: string,
-  recordId: string,
-  input: PutRecordDocumentBodyInput,
-  actor?: RecordServiceActor,
-): Promise<PutRecordDocumentBodyResponse> {
-  return db.transaction(async (rawTx) => {
-    const tx = rawTx as unknown as DbOrTx;
-    const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
-      tx,
-      companyId,
-      recordId,
-    );
-    await assertDatabasePermission(tx, databaseRow, actor, "update");
-
-    const activeColumns = await loadActiveColumnsForDatabase(tx, companyId, databaseRow.id);
-
-    if (
-      input.expectedGeneration !== undefined &&
-      recordRow.generation !== input.expectedGeneration
-    ) {
-      const currentDetail = await hydrateCompanyRecordDetailInTx({
-        tx,
-        companyId,
-        database: databaseRow,
-        recordRow,
-        activeColumns,
-        actor,
-      });
-      throw new RecordGenerationConflictError(currentDetail);
-    }
-
-    const { documentId, document } = await upsertRecordDocumentInTx({
-      tx,
-      companyId,
-      existingDocumentId: recordRow.documentId,
-      title: recordRow.title,
-      body: input.body,
-      changeSummary: input.changeSummary ?? null,
-      actor,
-    });
-
-    const now = new Date();
-    const [updatedRow] = await tx
-      .update(records)
-      .set({
-        documentId,
-        generation: recordRow.generation + 1,
-        updatedByUserId: actor?.userId ?? null,
-        updatedByAgentId: actor?.agentId ?? null,
-        updatedAt: now,
-      })
-      .where(eq(records.id, recordRow.id))
-      .returning();
-
-    const recordDetail = await hydrateCompanyRecordDetailInTx({
-      tx,
-      companyId,
-      database: databaseRow,
-      recordRow: updatedRow!,
-      activeColumns,
-      actor,
-    });
-
-    return {
-      record: recordDetail,
-      document,
-    };
   });
 }
 
@@ -851,14 +783,40 @@ export async function upsertRecord(
       return updateMatchedRecord(existing);
     }
 
-    // Unmatched -> validate full create rules and attempt insert inside a savepoint so concurrent 23505 races retry as update
-    await assertDatabasePermission(tx, database, actor, "create");
-
     const createNormalized = normalizeRecordPropertiesInput(
       allColumns,
       input.properties ?? {},
       { mode: "create" },
     );
+    const precomputedCreateNaturalKeyHash = createNormalized.ok
+      ? computeRecordNaturalKeyHash({
+          useTitleInNaturalKey: database.useTitleInNaturalKey,
+          naturalKeyColumnIds: database.naturalKeyColumnIds ?? [],
+          title,
+          values: createNormalized.values,
+          columns: activeColumns,
+        })
+      : null;
+
+    if (
+      precomputedCreateNaturalKeyHash &&
+      precomputedCreateNaturalKeyHash !== candidateNaturalKeyHash
+    ) {
+      const existingByDefaultedNaturalKey = await findExistingRecordForUpsertInTx({
+        tx,
+        companyId,
+        database,
+        input: { ...input, id: undefined, recordKey: undefined, externalRef: undefined },
+        candidateNaturalKeyHash: precomputedCreateNaturalKeyHash,
+      });
+      if (existingByDefaultedNaturalKey) {
+        return updateMatchedRecord(existingByDefaultedNaturalKey);
+      }
+    }
+
+    // Unmatched -> validate full create rules and attempt insert inside a savepoint so concurrent 23505 races retry as update
+    await assertDatabasePermission(tx, database, actor, "create");
+
     if (!createNormalized.ok) {
       throw new RecordPropertiesValidationError(createNormalized.errors);
     }
@@ -871,13 +829,7 @@ export async function upsertRecord(
       actor,
     });
 
-    const createNaturalKeyHash = computeRecordNaturalKeyHash({
-      useTitleInNaturalKey: database.useTitleInNaturalKey,
-      naturalKeyColumnIds: database.naturalKeyColumnIds ?? [],
-      title,
-      values: createNormalized.values,
-      columns: activeColumns,
-    });
+    const createNaturalKeyHash = precomputedCreateNaturalKeyHash;
 
     try {
       return await rawTx.transaction(async (rawSp) => {

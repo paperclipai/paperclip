@@ -294,6 +294,7 @@ export function createInMemoryPaperclipBackend(
       const found = findIssue(idOrIdentifier);
       return found ? publicIssueView(found) : null;
     },
+    findAgentRole: (agentId) => agents.get(agentId)?.role ?? null,
   });
 
   const authenticate = (

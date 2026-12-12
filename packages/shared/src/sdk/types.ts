@@ -303,7 +303,11 @@ export interface PaperclipRecordsHandle {
     dbRef: string,
     input?: QueryCompanyRecordsDto,
   ): Promise<QueryCompanyRecordsResponse>;
-  get(dbOrRecordId: string, recordRef?: string): Promise<CompanyRecordDetail>;
+  get(
+    dbOrRecordId: string,
+    recordRefOrOptions?: string | { includeArchived?: boolean },
+    options?: { includeArchived?: boolean },
+  ): Promise<CompanyRecordDetail>;
   create(
     dbRef: string,
     input: CreateCompanyRecordDto,

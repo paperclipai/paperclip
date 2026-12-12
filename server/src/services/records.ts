@@ -1,9 +1,12 @@
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   issues,
   recordDatabasePermissions,
+  records,
+  type CompanyRecordRow,
   type Db,
   type RecordDatabasePermissionRow,
+  type RecordDatabaseRow,
 } from "@paperclipai/db";
 import type {
   CompanyRecordDetail,
@@ -19,6 +22,7 @@ import type {
   ModifyRecordRelationsInput,
   PutRecordDatabasePermissionsInput,
   PutRecordDocumentBodyInput,
+  PutRecordDocumentBodyResponse,
   QueryCompanyRecordsInput,
   RenameRecordDatabaseFolderInput,
   UpdateCompanyRecordInput,
@@ -60,16 +64,16 @@ import {
 import {
   createRecord,
   findRecordWithDatabaseByIdOrThrow,
-  getRecordByDatabaseRef,
-  getRecordById,
-  putRecordDocumentBody,
   updateRecord,
   upsertRecord,
 } from "./records/records-crud.js";
 import {
+  hydrateCompanyRecordDetailInTx,
   linkIssueToRecordInTx,
   listLinkedRecordsForIssueInTx,
+  loadActiveColumnsForDatabase,
   unlinkIssueFromRecordInTx,
+  upsertRecordDocumentInTx,
 } from "./records/records-hydrate.js";
 import { listRecords, queryRecords } from "./records/records-query.js";
 import { modifyRecordRelationsInTx } from "./records/records-relations.js";
@@ -86,6 +90,68 @@ export {
   evaluateEffectivePermissions,
   type RecordServiceActor,
 };
+
+async function findRecordInDatabaseByRefOrThrow(
+  tx: DbOrTx,
+  companyId: string,
+  database: RecordDatabaseRow,
+  recordRef: string,
+  opts?: { includeArchived?: boolean },
+): Promise<CompanyRecordRow> {
+  const decoded = decodeRefParam(recordRef);
+  if (!decoded) {
+    throw notFound("Record not found");
+  }
+
+  if (isUuid(decoded)) {
+    const [byId] = await tx
+      .select()
+      .from(records)
+      .where(
+        and(
+          eq(records.companyId, companyId),
+          eq(records.databaseId, database.id),
+          eq(records.id, decoded),
+          ...(opts?.includeArchived ? [] : [isNull(records.archivedAt)]),
+        ),
+      )
+      .limit(1);
+    if (byId) return byId;
+  }
+
+  const [activeByKey] = await tx
+    .select()
+    .from(records)
+    .where(
+      and(
+        eq(records.companyId, companyId),
+        eq(records.databaseId, database.id),
+        eq(records.recordKey, decoded),
+        isNull(records.archivedAt),
+      ),
+    )
+    .limit(1);
+
+  if (activeByKey) return activeByKey;
+
+  if (opts?.includeArchived) {
+    const [archivedByKey] = await tx
+      .select()
+      .from(records)
+      .where(
+        and(
+          eq(records.companyId, companyId),
+          eq(records.databaseId, database.id),
+          eq(records.recordKey, decoded),
+        ),
+      )
+      .orderBy(desc(records.updatedAt))
+      .limit(1);
+    if (archivedByKey) return archivedByKey;
+  }
+
+  throw notFound(`Record "${recordRef}" not found in database "${database.path}"`);
+}
 
 export function recordsService(db: Db) {
   return {
@@ -230,15 +296,52 @@ export function recordsService(db: Db) {
       actor?: RecordServiceActor,
     ) => upsertRecord(db, companyId, dbRef, input, actor),
 
-    getRecordByDatabaseRef: (
+    getRecordByDatabaseRef: async (
       companyId: string,
       dbRef: string,
       recordRef: string,
       actor?: RecordServiceActor,
-    ) => getRecordByDatabaseRef(db, companyId, dbRef, recordRef, actor),
+      opts?: { includeArchived?: boolean },
+    ): Promise<CompanyRecordDetail> => {
+      const databaseRow = await resolveDatabaseOrThrow(db, companyId, dbRef);
+      await assertDatabasePermission(db, databaseRow, actor, "read");
+      const recordRow = await findRecordInDatabaseByRefOrThrow(
+        db,
+        companyId,
+        databaseRow,
+        recordRef,
+        opts,
+      );
+      return hydrateCompanyRecordDetailInTx({
+        tx: db,
+        companyId,
+        database: databaseRow,
+        recordRow,
+        actor,
+      });
+    },
 
-    getRecordById: (companyId: string, recordId: string, actor?: RecordServiceActor) =>
-      getRecordById(db, companyId, recordId, actor),
+    getRecordById: async (
+      companyId: string,
+      recordId: string,
+      actor?: RecordServiceActor,
+      opts?: { includeArchived?: boolean },
+    ): Promise<CompanyRecordDetail> => {
+      const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
+        db,
+        companyId,
+        recordId,
+        opts,
+      );
+      await assertDatabasePermission(db, databaseRow, actor, "read");
+      return hydrateCompanyRecordDetailInTx({
+        tx: db,
+        companyId,
+        database: databaseRow,
+        recordRow,
+        actor,
+      });
+    },
 
     updateRecord: (
       companyId: string,
@@ -252,7 +355,93 @@ export function recordsService(db: Db) {
       recordId: string,
       input: PutRecordDocumentBodyInput,
       actor?: RecordServiceActor,
-    ) => putRecordDocumentBody(db, companyId, recordId, input, actor),
+    ): Promise<PutRecordDocumentBodyResponse> =>
+      db.transaction(async (rawTx) => {
+        const tx = rawTx as unknown as DbOrTx;
+        const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
+          tx,
+          companyId,
+          recordId,
+          { forUpdate: true },
+        );
+        await assertDatabasePermission(tx, databaseRow, actor, "update");
+
+        const activeColumns = await loadActiveColumnsForDatabase(tx, companyId, databaseRow.id);
+
+        if (
+          input.expectedGeneration !== undefined &&
+          recordRow.generation !== input.expectedGeneration
+        ) {
+          const currentDetail = await hydrateCompanyRecordDetailInTx({
+            tx,
+            companyId,
+            database: databaseRow,
+            recordRow,
+            activeColumns,
+            actor,
+          });
+          throw new RecordGenerationConflictError(currentDetail);
+        }
+
+        const { documentId, document } = await upsertRecordDocumentInTx({
+          tx,
+          companyId,
+          existingDocumentId: recordRow.documentId,
+          title: recordRow.title,
+          body: input.body,
+          changeSummary: input.changeSummary ?? null,
+          actor,
+        });
+
+        const now = new Date();
+        const [updatedRow] = await tx
+          .update(records)
+          .set({
+            documentId,
+            generation: recordRow.generation + 1,
+            updatedByUserId: actor?.userId ?? null,
+            updatedByAgentId: actor?.agentId ?? null,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(records.id, recordRow.id),
+              eq(records.generation, recordRow.generation),
+            ),
+          )
+          .returning();
+
+        if (!updatedRow) {
+          const [freshRow] = await tx
+            .select()
+            .from(records)
+            .where(eq(records.id, recordRow.id))
+            .limit(1);
+          const currentDetail = await hydrateCompanyRecordDetailInTx({
+            tx,
+            companyId,
+            database: databaseRow,
+            recordRow: freshRow ?? recordRow,
+            activeColumns,
+            actor,
+          });
+          throw new RecordGenerationConflictError(currentDetail);
+        }
+
+        const recordDetail = await hydrateCompanyRecordDetailInTx({
+          tx,
+          companyId,
+          database: databaseRow,
+          recordRow: updatedRow,
+          activeColumns,
+          actor,
+        });
+
+        return {
+          record: recordDetail,
+          document,
+        };
+      }),
 
     assertCanUploadToRecord: (params: {
       companyId: string;
@@ -294,6 +483,7 @@ export function recordsService(db: Db) {
           tx,
           companyId,
           recordId,
+          { forUpdate: true },
         );
         return modifyRecordRelationsInTx({
           tx,
@@ -318,6 +508,7 @@ export function recordsService(db: Db) {
           tx,
           companyId,
           recordId,
+          { forUpdate: true },
         );
         return modifyRecordRelationsInTx({
           tx,
@@ -342,6 +533,7 @@ export function recordsService(db: Db) {
           tx,
           companyId,
           recordId,
+          { forUpdate: true },
         );
         return linkIssueToRecordInTx({
           tx,
@@ -365,6 +557,7 @@ export function recordsService(db: Db) {
           tx,
           companyId,
           recordId,
+          { forUpdate: true },
         );
         return unlinkIssueFromRecordInTx({
           tx,

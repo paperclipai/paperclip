@@ -42,6 +42,7 @@ import {
   type StoredRecordRow,
   type StoredRelationEdge,
 } from "./memory-records.js";
+import { buildMemoryRecordColumnConfig } from "./records.js";
 import { executeMemoryRecordQuery } from "./memory-records-routes.js";
 
 export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
@@ -114,6 +115,21 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
     db: RecordDatabase,
     actor: MemoryRecordsActor,
   ): Record<RecordPermissionAction, boolean> => {
+    const isPrivilegedOwner =
+      actor.principalType === "local_trusted" ||
+      (actor.principalType === "user" &&
+        Boolean(actor.userId && db.createdByUserId === actor.userId));
+
+    if (db.accessMode === "restricted" && isPrivilegedOwner) {
+      return {
+        read: true,
+        create: true,
+        update: true,
+        delete: true,
+        manage_schema: true,
+      };
+    }
+
     const dbPerms = permissions.get(db.id) ?? [];
     const match = dbPerms.find(
       (p) =>
@@ -129,7 +145,40 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
         manage_schema: match.canManageSchema,
       };
     }
-    if (db.accessMode === "company_open" || actor.principalType === "local_trusted") {
+
+    const candidateRoles = new Set<string>(["*"]);
+    if (actor.principalType === "user" || actor.principalType === "local_trusted") {
+      candidateRoles.add("user");
+    } else {
+      candidateRoles.add("agent");
+      const agentRole = actor.agentId ? ctx.findAgentRole?.(actor.agentId) : null;
+      if (agentRole) {
+        candidateRoles.add(agentRole.toLowerCase());
+      }
+    }
+    const roleRows = dbPerms.filter(
+      (p) => p.principalType === "role" && candidateRoles.has(p.principalId.toLowerCase()),
+    );
+    if (roleRows.length > 0) {
+      if (db.accessMode === "restricted") {
+        return {
+          read: roleRows.some((r) => r.canRead),
+          create: roleRows.some((r) => r.canCreate),
+          update: roleRows.some((r) => r.canUpdate),
+          delete: roleRows.some((r) => r.canDelete),
+          manage_schema: roleRows.some((r) => r.canManageSchema),
+        };
+      }
+      return {
+        read: roleRows.every((r) => r.canRead),
+        create: roleRows.every((r) => r.canCreate),
+        update: roleRows.every((r) => r.canUpdate),
+        delete: roleRows.every((r) => r.canDelete),
+        manage_schema: roleRows.every((r) => r.canManageSchema),
+      };
+    }
+
+    if (db.accessMode === "company_open" || isPrivilegedOwner) {
       return {
         read: true,
         create: true,
@@ -207,68 +256,15 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
     kind: RecordColumn["kind"],
     inputCfg: RecordColumnConfigInput | undefined,
     existingCfg?: RecordColumnConfig,
-  ): RecordColumnConfig => {
-    const cfg: RecordColumnConfig = { ...(existingCfg ?? {}) };
-    if (!inputCfg) {
-      if (kind === "relation" && !cfg.cardinality) cfg.cardinality = "many";
-      return cfg;
-    }
-    if (inputCfg.multiline !== undefined) cfg.multiline = inputCfg.multiline;
-    if (inputCfg.format !== undefined) cfg.format = inputCfg.format;
-    if (inputCfg.currencyCode !== undefined) cfg.currencyCode = inputCfg.currencyCode;
-    if (inputCfg.precision !== undefined) cfg.precision = inputCfg.precision;
-    if (inputCfg.includeTime !== undefined) cfg.includeTime = inputCfg.includeTime;
-    if (inputCfg.multiple !== undefined) cfg.multiple = inputCfg.multiple;
-    if (inputCfg.accept !== undefined) cfg.accept = inputCfg.accept;
-    if (inputCfg.cardinality !== undefined) cfg.cardinality = inputCfg.cardinality;
-    if (kind === "relation" && !cfg.cardinality) cfg.cardinality = "many";
-
-    if (inputCfg.options !== undefined) {
-      const prevOptions = existingCfg?.options ?? [];
-      const builtOptions: Array<RecordSelectOption | RecordStatusOption> = inputCfg.options.map(
-        (opt, idx) => {
-          const optKey = opt.key ?? slugifyOptionKey(opt.label);
-          const prev = prevOptions.find(
-            (p) => (opt.id && p.id === opt.id) || p.key.toLowerCase() === optKey.toLowerCase(),
-          );
-          const id = opt.id ?? prev?.id ?? ctx.nextUuid();
-          if (kind === "status") {
-            const prevGroup = prev && "group" in prev ? prev.group : undefined;
-            const statusOpt: RecordStatusOption = {
-              id,
-              key: optKey,
-              label: opt.label.trim(),
-              group: opt.group ?? prevGroup ?? inferStatusGroup(optKey, idx),
-              ...(opt.tone ? { tone: opt.tone } : prev?.tone ? { tone: prev.tone } : {}),
-            };
-            return statusOpt;
-          }
-          const selOpt: RecordSelectOption = {
-            id,
-            key: optKey,
-            label: opt.label.trim(),
-            ...(opt.tone ? { tone: opt.tone } : prev?.tone ? { tone: prev.tone } : {}),
-          };
-          return selOpt;
-        },
-      );
-      cfg.options = builtOptions;
-    }
-
-    if (kind === "status") {
-      const opts = cfg.options ?? [];
-      if (inputCfg.defaultOptionId === null || inputCfg.defaultOptionKey === null) {
-        cfg.defaultOptionId = null;
-      } else if (inputCfg.defaultOptionId || inputCfg.defaultOptionKey) {
-        const needle = (inputCfg.defaultOptionId ?? inputCfg.defaultOptionKey ?? "").toLowerCase();
-        const found = opts.find((o) => o.id.toLowerCase() === needle || o.key.toLowerCase() === needle);
-        cfg.defaultOptionId = found?.id ?? opts[0]?.id ?? null;
-      } else if (cfg.defaultOptionId === undefined && opts[0]) {
-        cfg.defaultOptionId = opts[0].id;
-      }
-    }
-    return cfg;
-  };
+  ): RecordColumnConfig =>
+    buildMemoryRecordColumnConfig({
+      kind,
+      inputCfg,
+      existingCfg,
+      nextUuid: ctx.nextUuid,
+      slugifyOptionKey,
+      inferStatusGroup,
+    });
 
   const uniqueColumnKey = (databaseId: string, baseSlug: string): string => {
     const activeKeys = new Set(getDbColumns(databaseId, false).map((c) => c.key));
@@ -284,6 +280,7 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
     db: RecordDatabase,
     input: CreateRecordColumnInput,
     bumpVersion = true,
+    actor?: MemoryRecordsActor,
   ):
     | { ok: true; column: RecordColumn; pairedColumn: RecordColumn | null }
     | { ok: false; response: Response } => {
@@ -313,6 +310,12 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
             `Target relation database "${targetRef}" not found`,
           ),
         };
+      }
+      if (actor && targetDb.id !== db.id) {
+        const targetDenied = assertPermission(targetDb, actor, "manage_schema");
+        if (targetDenied) {
+          return { ok: false, response: targetDenied };
+        }
       }
     }
 

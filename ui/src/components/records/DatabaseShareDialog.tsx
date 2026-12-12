@@ -337,9 +337,13 @@ export function DatabaseShareDialog({
 
   if (!database) return null;
 
+  const permissionsReady = permissionsQuery.isSuccess;
+  const permissionsMutationDisabled =
+    !permissionsReady || savePermissionsMutation.isPending;
   const currentGrants = permissions.map(permissionRowToGrantDto);
 
   const handleMakePrivate = () => {
+    if (!permissionsReady) return;
     savePermissionsMutation.mutate({
       nextAccessMode: "restricted",
       nextGrants: currentGrants,
@@ -348,6 +352,7 @@ export function DatabaseShareDialog({
   };
 
   const handleConfirmOpenCompany = () => {
+    if (!permissionsReady) return;
     savePermissionsMutation.mutate(
       {
         nextAccessMode: "company_open",
@@ -363,7 +368,7 @@ export function DatabaseShareDialog({
   };
 
   const handleAddMember = () => {
-    if (!selection) return;
+    if (!permissionsReady || !selection) return;
     const colonIdx = selection.indexOf(":");
     if (colonIdx <= 0) return;
     const principalType = selection.slice(0, colonIdx) as "user" | "agent";
@@ -397,6 +402,7 @@ export function DatabaseShareDialog({
     perm: RecordDatabasePermission,
     nextLevel: DatabaseShareLevel,
   ) => {
+    if (!permissionsReady) return;
     const nextGrants = currentGrants.map((g) =>
       g.principalType === perm.principalType &&
       g.principalId === perm.principalId
@@ -414,6 +420,7 @@ export function DatabaseShareDialog({
   };
 
   const handleRemoveMember = (perm: RecordDatabasePermission) => {
+    if (!permissionsReady) return;
     const nextGrants = currentGrants.filter(
       (g) =>
         !(
@@ -492,7 +499,7 @@ export function DatabaseShareDialog({
                     type="button"
                     variant="outline"
                     size="xs"
-                    disabled={savePermissionsMutation.isPending}
+                    disabled={permissionsMutationDisabled}
                     onClick={() => setConfirmOpenCompany(true)}
                   >
                     <Globe className="size-3.5" aria-hidden="true" />
@@ -503,7 +510,7 @@ export function DatabaseShareDialog({
                     type="button"
                     variant="outline"
                     size="xs"
-                    disabled={savePermissionsMutation.isPending}
+                    disabled={permissionsMutationDisabled}
                     onClick={handleMakePrivate}
                   >
                     <Lock className="size-3.5" aria-hidden="true" />
@@ -558,7 +565,7 @@ export function DatabaseShareDialog({
                       type="button"
                       size="sm"
                       disabled={
-                        !selection || savePermissionsMutation.isPending
+                        !selection || permissionsMutationDisabled
                       }
                       onClick={handleAddMember}
                     >
@@ -657,7 +664,7 @@ export function DatabaseShareDialog({
                             <NativeSelect
                               aria-label={`Access level for ${displayLabel}`}
                               value={level}
-                              disabled={savePermissionsMutation.isPending}
+                              disabled={permissionsMutationDisabled}
                               onChange={(e) =>
                                 handleChangeMemberLevel(
                                   perm,
@@ -675,7 +682,7 @@ export function DatabaseShareDialog({
                               variant="ghost"
                               size="icon-xs"
                               aria-label={`Remove ${displayLabel}`}
-                              disabled={savePermissionsMutation.isPending}
+                              disabled={permissionsMutationDisabled}
                               onClick={() => handleRemoveMember(perm)}
                             >
                               <Trash2 className="size-3.5" aria-hidden="true" />

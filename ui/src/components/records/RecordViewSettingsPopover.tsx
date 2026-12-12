@@ -34,6 +34,7 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { NativeSelect } from "@/components/ui/select";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
+import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import { RecordColumnIcon } from "./RecordPrimitives";
 import type { NormalizedRecordViewSettings } from "./record-utils";
@@ -334,8 +335,10 @@ export function RecordViewSettingsPopover({
             <button
               type="button"
               onClick={() => {
-                void navigator.clipboard?.writeText(window.location.href);
-                setCopiedLink(true);
+                void copyTextToClipboard(window.location.href).then(
+                  () => setCopiedLink(true),
+                  () => setCopiedLink(false),
+                );
               }}
               className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
             >

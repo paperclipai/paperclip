@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import {
   agents,
   companyMemberships,
@@ -19,7 +19,9 @@ import { badRequest } from "../../errors.js";
 import {
   assertDatabasePermission,
   decodeRefParam,
+  evaluateEffectivePermissions,
   isUuid,
+  loadDatabasePermissionRows,
   RecordGenerationConflictError,
   RecordPropertiesValidationError,
   type DbOrTx,
@@ -148,20 +150,43 @@ export async function resolveTargetRecordIdsInTx(params: {
   if (rawTargets.length === 0) return [];
   const basePath = params.fieldPath ?? `properties.${col.key}`;
 
-  const candidates = await tx
-    .select({
-      id: records.id,
-      recordKey: records.recordKey,
-      title: records.title,
-    })
-    .from(records)
-    .where(
-      and(
-        eq(records.companyId, companyId),
-        eq(records.databaseId, targetDatabaseId),
-        isNull(records.archivedAt),
-      ),
+  const trimmedTargets = rawTargets.map((t) => t.trim());
+  const uuidRefs = [...new Set(trimmedTargets.filter((t) => isUuid(t)).map((t) => t.toLowerCase()))];
+  const nonEmptyRefs = [...new Set(trimmedTargets.filter((t) => t.length > 0))];
+  const lowerRefs = [...new Set(nonEmptyRefs.map((t) => t.toLowerCase()))];
+
+  const matchOr: SQL[] = [];
+  if (uuidRefs.length > 0) {
+    matchOr.push(inArray(records.id, uuidRefs));
+  }
+  if (nonEmptyRefs.length > 0) {
+    matchOr.push(inArray(records.recordKey, nonEmptyRefs));
+    matchOr.push(
+      sql`lower(btrim(${records.title})) IN (${sql.join(
+        lowerRefs.map((v) => sql`${v}::text`),
+        sql`, `,
+      )})`,
     );
+  }
+
+  const candidates =
+    matchOr.length === 0
+      ? []
+      : await tx
+          .select({
+            id: records.id,
+            recordKey: records.recordKey,
+            title: records.title,
+          })
+          .from(records)
+          .where(
+            and(
+              eq(records.companyId, companyId),
+              eq(records.databaseId, targetDatabaseId),
+              isNull(records.archivedAt),
+              or(...matchOr),
+            ),
+          );
 
   const byId = new Map<string, string>();
   const byRecordKey = new Map<string, string>();
@@ -325,7 +350,11 @@ export async function applyRelationOperationsInTx(params: {
     const hasOutgoingTargetLookup =
       (op.mode === "replace" && op.targets.length > 0) ||
       (op.mode === "patch" && op.add.length > 0);
-    if (actor && hasOutgoingTargetLookup && col.relationTargetDatabaseId !== col.databaseId) {
+    const hasNonUuidRemovalLookup =
+      op.mode === "patch" && op.remove.some((r) => !isUuid(r.trim()));
+
+    let canReadTargetDatabase = true;
+    if (actor && col.relationTargetDatabaseId !== col.databaseId) {
       const [targetDb] = await tx
         .select()
         .from(recordDatabases)
@@ -337,7 +366,16 @@ export async function applyRelationOperationsInTx(params: {
         )
         .limit(1);
       if (targetDb) {
-        await assertDatabasePermission(tx, targetDb, actor, "read");
+        if (hasOutgoingTargetLookup || hasNonUuidRemovalLookup) {
+          await assertDatabasePermission(tx, targetDb, actor, "read");
+        } else if (op.mode === "patch" && op.remove.length > 0) {
+          const permRows = await loadDatabasePermissionRows(tx, companyId, targetDb.id);
+          canReadTargetDatabase = evaluateEffectivePermissions(
+            actor,
+            targetDb,
+            permRows,
+          ).read;
+        }
       }
     }
 
@@ -364,19 +402,40 @@ export async function applyRelationOperationsInTx(params: {
               fieldPath: `properties.${col.key}.add`,
             })
           : [];
-      const removeSet =
-        op.remove.length > 0
-          ? new Set(
-              await resolveTargetRecordIdsInTx({
-                tx,
-                companyId,
-                targetDatabaseId: col.relationTargetDatabaseId,
-                rawTargets: op.remove,
-                col,
-                fieldPath: `properties.${col.key}.remove`,
-              }),
-            )
-          : new Set<string>();
+      let removeSet: Set<string>;
+      if (op.remove.length === 0) {
+        removeSet = new Set<string>();
+      } else if (!canReadTargetDatabase) {
+        const currentByLower = new Map(currentTargetIds.map((id) => [id.toLowerCase(), id]));
+        removeSet = new Set<string>();
+        for (let idx = 0; idx < op.remove.length; idx += 1) {
+          const raw = op.remove[idx]!.trim().toLowerCase();
+          const linkedId = currentByLower.get(raw);
+          if (!linkedId) {
+            throw new RecordPropertiesValidationError([
+              {
+                path: `properties.${col.key}.remove[${idx}]`,
+                columnKey: col.key,
+                columnId: col.id,
+                code: "invalid_type",
+                message: `Related target record "${op.remove[idx]!.trim()}" is not linked on "${col.key}"`,
+              },
+            ]);
+          }
+          removeSet.add(linkedId);
+        }
+      } else {
+        removeSet = new Set(
+          await resolveTargetRecordIdsInTx({
+            tx,
+            companyId,
+            targetDatabaseId: col.relationTargetDatabaseId,
+            rawTargets: op.remove,
+            col,
+            fieldPath: `properties.${col.key}.remove`,
+          }),
+        );
+      }
 
       const kept = currentTargetIds.filter((id) => !removeSet.has(id));
       desiredTargetIds = [...kept];
@@ -402,6 +461,11 @@ export async function applyRelationOperationsInTx(params: {
 
     const reverseCardinality = pairedCol?.config?.cardinality ?? "many";
     if (reverseCardinality === "one" && desiredTargetIds.length > 0) {
+      for (const targetId of [...desiredTargetIds].sort()) {
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext(${canonicalColumnId}), hashtext(${targetId}))`,
+        );
+      }
       const conflictingEdges = isForward
         ? await tx
             .select({ targetId: recordRelations.toRecordId })
@@ -620,14 +684,36 @@ export async function modifyRecordRelationsInTx(params: {
       updatedByAgentId: actor?.agentId ?? null,
       updatedAt: now,
     })
-    .where(eq(records.id, recordRow.id))
+    .where(
+      and(
+        eq(records.id, recordRow.id),
+        eq(records.generation, recordRow.generation),
+      ),
+    )
     .returning();
+
+  if (!updatedRecord) {
+    const [freshRow] = await tx
+      .select()
+      .from(records)
+      .where(eq(records.id, recordRow.id))
+      .limit(1);
+    const currentDetail = await hydrateCompanyRecordDetailInTx({
+      tx,
+      companyId,
+      database,
+      recordRow: freshRow ?? recordRow,
+      activeColumns,
+      actor,
+    });
+    throw new RecordGenerationConflictError(currentDetail);
+  }
 
   return hydrateCompanyRecordDetailInTx({
     tx,
     companyId,
     database,
-    recordRow: updatedRecord!,
+    recordRow: updatedRecord,
     activeColumns,
     actor,
   });

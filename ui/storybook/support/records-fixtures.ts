@@ -46,12 +46,12 @@ import {
 } from "@paperclipai/shared";
 import { createElement } from "react";
 import { Route, Routes } from "@/lib/router";
-import { RecordDatabases } from "@/pages/RecordDatabases";
 import {
+  RecordDatabases,
   RecordDetail,
   RecordPathRoute,
   RecordsExperimentalGate,
-} from "@/pages/RecordPathRoute";
+} from "@/pages/RecordDatabases";
 import { storybookAgents, storybookCompanies } from "../fixtures/paperclipData";
 import {
   prepareFixtureApi,

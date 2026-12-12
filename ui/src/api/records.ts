@@ -204,15 +204,30 @@ export const recordsApi = {
       body,
     ),
 
-  getRecordByRef: (companyId: string, dbRef: string, recordRef: string) =>
-    api.get<CompanyRecordDetail>(
-      `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}/records/${encodeURIComponent(recordRef)}`,
-    ),
+  getRecordByRef: (
+    companyId: string,
+    dbRef: string,
+    recordRef: string,
+    opts?: { includeArchived?: boolean },
+  ) => {
+    const query = buildQueryString([["includeArchived", opts?.includeArchived]]);
+    return api.get<CompanyRecordDetail>(
+      `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}/records/${encodeURIComponent(recordRef)}${query}`,
+    );
+  },
 
-  getRecord: (companyId: string, recordId: string) =>
-    api.get<CompanyRecordDetail>(
-      `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}`,
-    ),
+  getRecord: (
+    companyId: string,
+    recordId: string,
+    opts?: { includeArchived?: boolean },
+  ) => {
+    const query = buildQueryString([
+      ["includeArchived", opts?.includeArchived ?? true],
+    ]);
+    return api.get<CompanyRecordDetail>(
+      `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}${query}`,
+    );
+  },
 
   updateRecord: (companyId: string, recordId: string, body: UpdateCompanyRecordDto) =>
     api.patch<CompanyRecordDetail>(
@@ -429,15 +444,24 @@ export function useRecordDetailMutations({
     }) => {
       let currentGen = record?.generation;
       let latestRecord = record!;
-      for (const file of files) {
-        const res = await recordsApi.uploadAttachment(companyId, latestRecord.id, file, {
-          column: columnKey,
-          expectedGeneration: currentGen,
-        });
-        latestRecord = res.record;
-        currentGen = latestRecord.generation;
+      let uploadedAny = false;
+      try {
+        for (const file of files) {
+          const res = await recordsApi.uploadAttachment(companyId, latestRecord.id, file, {
+            column: columnKey,
+            expectedGeneration: currentGen,
+          });
+          latestRecord = res.record;
+          currentGen = latestRecord.generation;
+          uploadedAny = true;
+        }
+        return latestRecord;
+      } catch (err) {
+        if (uploadedAny) {
+          await syncUpdatedRecord(latestRecord);
+        }
+        throw err;
       }
-      return latestRecord;
     },
     onSuccess: syncUpdatedRecord,
     onError: handleMutationError,
@@ -518,7 +542,7 @@ export function useRecordDetailMutations({
       linkTaskMutation.mutate({ issueId, relationship }),
     unlinkTask: (issueId: string) => unlinkTaskMutation.mutate(issueId),
     saveDocumentBody: (body: string, changeSummary: string | null) =>
-      putDocumentMutation.mutate({ body, changeSummary }),
+      putDocumentMutation.mutateAsync({ body, changeSummary }).then(() => undefined),
     toggleArchive: (archived: boolean) =>
       updateRecordMutation.mutate({ archived }),
   };

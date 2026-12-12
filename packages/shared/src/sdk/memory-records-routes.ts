@@ -26,6 +26,7 @@ import {
   upsertCompanyRecordSchema,
 } from "../validators/records.js";
 import {
+  compareMemoryRecordSortField,
   errRes,
   externalRefSignature,
   jsonRes,
@@ -34,156 +35,7 @@ import {
   type StoredRecordRow,
 } from "./memory-records.js";
 import type { MemoryRecordsState } from "./memory-records-state.js";
-
-function matchesClause(
-  rec: CompanyRecord,
-  dbCols: readonly RecordColumn[],
-  clause: RecordFilterClause,
-): boolean {
-  const { field, operator, value } = clause;
-  const col = dbCols.find((c) => c.key === field || c.id === field);
-
-  let actual: unknown;
-  if (field === "title") actual = rec.title;
-  else if (field === "recordKey") actual = rec.recordKey;
-  else if (field === "createdAt") actual = rec.createdAt;
-  else if (field === "updatedAt") actual = rec.updatedAt;
-  else if (field === "hasLinkedTasks") actual = (rec.linkedIssueCount ?? 0) > 0;
-  else if (col) {
-    if (col.kind === "relation") {
-      const items = rec.relationsByColumnId?.[col.id] ?? [];
-      const tokens = items.flatMap((it) =>
-        [it.id, it.recordKey, it.title].filter((x): x is string => Boolean(x)),
-      );
-      if (operator === "is_empty") return items.length === 0;
-      if (operator === "is_not_empty") return items.length > 0;
-      const needle = String(value ?? "").toLowerCase();
-      const exactMatch = tokens.some((t) => t.toLowerCase() === needle);
-      const substrMatch = tokens.some((t) => t.toLowerCase().includes(needle));
-      if (operator === "eq") return exactMatch;
-      if (operator === "neq") return !exactMatch;
-      if (operator === "contains") return substrMatch;
-      if (operator === "not_contains") return !substrMatch;
-      if (operator === "in" && Array.isArray(value)) {
-        return value.some((v) => tokens.some((t) => t.toLowerCase() === String(v).toLowerCase()));
-      }
-      if (operator === "not_in" && Array.isArray(value)) {
-        return !value.some((v) => tokens.some((t) => t.toLowerCase() === String(v).toLowerCase()));
-      }
-      return false;
-    }
-    actual = rec.properties[col.key];
-  } else {
-    actual = rec.properties[field];
-  }
-
-  const isEmpty =
-    actual === null ||
-    actual === undefined ||
-    actual === "" ||
-    (Array.isArray(actual) && actual.length === 0);
-  if (operator === "is_empty") return isEmpty;
-  if (operator === "is_not_empty") return !isEmpty;
-
-  if (Array.isArray(actual)) {
-    const lowerItems = actual.map((v) => String(v).toLowerCase());
-    const needle = String(value ?? "").toLowerCase();
-    if (operator === "contains" || operator === "eq") return lowerItems.includes(needle);
-    if (operator === "not_contains" || operator === "neq") return !lowerItems.includes(needle);
-    if (operator === "in" && Array.isArray(value)) {
-      return value.some((v) => lowerItems.includes(String(v).toLowerCase()));
-    }
-    if (operator === "not_in" && Array.isArray(value)) {
-      return !value.some((v) => lowerItems.includes(String(v).toLowerCase()));
-    }
-    return false;
-  }
-
-  const eqMatch = () => {
-    if (actual === value) return true;
-    if (actual === null || actual === undefined || value === null || value === undefined) return false;
-    if (col && (col.kind === "select" || col.kind === "status")) {
-      const opt = (col.config.options ?? []).find((o) => o.id === rec.rawValues[col.id]);
-      const needle = String(value).toLowerCase();
-      if (opt) {
-        return (
-          opt.id.toLowerCase() === needle ||
-          opt.key.toLowerCase() === needle ||
-          opt.label.toLowerCase() === needle
-        );
-      }
-    }
-    return String(actual).toLowerCase() === String(value).toLowerCase();
-  };
-
-  switch (operator) {
-    case "eq":
-      return eqMatch();
-    case "neq":
-      return !eqMatch();
-    case "contains":
-      return actual != null && String(actual).toLowerCase().includes(String(value ?? "").toLowerCase());
-    case "not_contains":
-      return actual == null || !String(actual).toLowerCase().includes(String(value ?? "").toLowerCase());
-    case "in":
-      return (
-        Array.isArray(value) &&
-        actual != null &&
-        value.some((item) => String(actual).toLowerCase() === String(item).toLowerCase())
-      );
-    case "not_in":
-      return (
-        Array.isArray(value) &&
-        (actual == null ||
-          !value.some((item) => String(actual).toLowerCase() === String(item).toLowerCase()))
-      );
-    case "gt":
-    case "gte":
-    case "lt":
-    case "lte": {
-      if (actual == null || value == null) return false;
-      const aNum = typeof actual === "number" ? actual : Number(actual);
-      const bNum = typeof value === "number" ? value : Number(value);
-      const cmp =
-        Number.isFinite(aNum) && Number.isFinite(bNum)
-          ? aNum - bNum
-          : String(actual).localeCompare(String(value));
-      if (operator === "gt") return cmp > 0;
-      if (operator === "gte") return cmp >= 0;
-      if (operator === "lt") return cmp < 0;
-      return cmp <= 0;
-    }
-  }
-}
-
-function compareSortField(
-  a: CompanyRecord,
-  b: CompanyRecord,
-  dbCols: readonly RecordColumn[],
-  sort: RecordSortClause,
-): number {
-  const col = dbCols.find((c) => c.key === sort.field || c.id === sort.field);
-  const getVal = (r: CompanyRecord): unknown => {
-    if (sort.field === "position") return r.position;
-    if (sort.field === "title") return r.title;
-    if (sort.field === "createdAt") return r.createdAt;
-    if (sort.field === "updatedAt") return r.updatedAt;
-    if (sort.field === "recordKey") return r.recordKey;
-    return col ? r.properties[col.key] : r.properties[sort.field];
-  };
-  const va = getVal(a);
-  const vb = getVal(b);
-  if (va == null && vb == null) return 0;
-  if (va == null) return 1;
-  if (vb == null) return -1;
-  const cmp =
-    typeof va === "number" && typeof vb === "number"
-      ? va - vb
-      : typeof va === "boolean" && typeof vb === "boolean"
-        ? Number(va) - Number(vb)
-        : String(va).localeCompare(String(vb));
-  return sort.direction === "desc" ? -cmp : cmp;
-}
+import { matchesMemoryRecordClause } from "./records.js";
 
 export function executeMemoryRecordQuery(input: {
   rows: readonly StoredRecordRow[];
@@ -211,10 +63,12 @@ export function executeMemoryRecordQuery(input: {
         (r.document?.body.toLowerCase().includes(searchLower) ?? false),
     )
     .map((r) => input.toCompanyRecord(r, input.includeBody))
-    .filter((rec) => input.filters.every((clause) => matchesClause(rec, input.dbCols, clause)))
+    .filter((rec) =>
+      input.filters.every((clause) => matchesMemoryRecordClause(rec, input.dbCols, clause)),
+    )
     .sort((a, b) => {
       for (const s of effectiveSorts) {
-        const cmp = compareSortField(a, b, input.dbCols, s);
+        const cmp = compareMemoryRecordSortField(a, b, input.dbCols, s);
         if (cmp !== 0) return cmp;
       }
       return a.position - b.position || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id);
@@ -404,8 +258,12 @@ export function handleDatabaseRecordsSubroute(
     let matched: StoredRecordRow | undefined;
     if (input.id) {
       matched = dbRecords.find((r) => r.id === input.id);
-      if (!matched) {
-        return errRes(404, "record_not_found", `Record "${input.id}" not found`);
+      if (!matched && records.has(input.id)) {
+        return errRes(
+          409,
+          "record_id_conflict",
+          `Record ID "${input.id}" already exists outside active database "${db.path}"`,
+        );
       }
     }
     if (!matched && input.recordKey) {
@@ -417,6 +275,22 @@ export function handleDatabaseRecordsSubroute(
     }
     if (!matched && candidateNkHash) {
       matched = dbRecords.find((r) => r.naturalKeyHash === candidateNkHash);
+    }
+
+    const createNorm = normalizeRecordPropertiesInput(allCols, input.properties, {
+      mode: "create",
+    });
+    const createNkHash = createNorm.ok
+      ? computeRecordNaturalKeyHash({
+          useTitleInNaturalKey: db.useTitleInNaturalKey,
+          naturalKeyColumnIds: db.naturalKeyColumnIds,
+          title: input.title,
+          values: createNorm.values,
+          columns: activeCols,
+        })
+      : null;
+    if (!matched && createNkHash && createNkHash !== candidateNkHash) {
+      matched = dbRecords.find((r) => r.naturalKeyHash === createNkHash);
     }
 
     if (matched) {
@@ -485,18 +359,7 @@ export function handleDatabaseRecordsSubroute(
 
     const denied = assertPermission(db, actor, "create");
     if (denied) return denied;
-    if (input.expectedGeneration !== undefined) {
-      return errRes(
-        409,
-        "record_generation_conflict",
-        `Expected existing record at generation ${input.expectedGeneration}, but no matching record exists`,
-        { expectedGeneration: input.expectedGeneration, currentGeneration: null },
-      );
-    }
 
-    const createNorm = normalizeRecordPropertiesInput(allCols, input.properties, {
-      mode: "create",
-    });
     if (!createNorm.ok) {
       return errRes(
         400,
@@ -505,13 +368,7 @@ export function handleDatabaseRecordsSubroute(
         { errors: createNorm.errors },
       );
     }
-    const nkHash = computeRecordNaturalKeyHash({
-      useTitleInNaturalKey: db.useTitleInNaturalKey,
-      naturalKeyColumnIds: db.naturalKeyColumnIds,
-      title: input.title,
-      values: createNorm.values,
-      columns: activeCols,
-    });
+    const nkHash = createNkHash;
     const uniqueErr = checkUniqueRecordConstraints(db.id, {
       recordKey: input.recordKey ?? null,
       naturalKeyHash: nkHash,
@@ -521,7 +378,7 @@ export function handleDatabaseRecordsSubroute(
 
     const ts = ctx.nowIso();
     const createdRow: StoredRecordRow = {
-      id: ctx.nextUuid(),
+      id: input.id ?? ctx.nextUuid(),
       companyId: ctx.companyId,
       databaseId: db.id,
       title: input.title,
@@ -564,13 +421,24 @@ export function handleDatabaseRecordsSubroute(
   if (segments.length === 3 && method === "GET") {
     const denied = assertPermission(db, actor, "read");
     if (denied) return denied;
+    const includeArchived =
+      url.searchParams.get("includeArchived") === "true" ||
+      url.searchParams.get("includeArchived") === "1";
     const recordRef = decodeURIComponent(segments[2]!);
-    const found = [...records.values()].find(
-      (r) =>
-        r.databaseId === db.id &&
-        (r.id === recordRef ||
-          (r.recordKey !== null && r.recordKey === recordRef && r.archivedAt === null)),
-    );
+    const dbRows = [...records.values()].filter((r) => r.databaseId === db.id);
+    const found =
+      dbRows.find(
+        (r) =>
+          r.archivedAt === null &&
+          (r.id === recordRef || (r.recordKey !== null && r.recordKey === recordRef)),
+      ) ??
+      (includeArchived
+        ? dbRows
+            .filter(
+              (r) => r.id === recordRef || (r.recordKey !== null && r.recordKey === recordRef),
+            )
+            .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
+        : undefined);
     if (!found) {
       return errRes(
         404,
@@ -620,6 +488,12 @@ export function handleRecordItemRoute(
 
   // GET /records/:recordId
   if (recSegments.length === 1 && method === "GET") {
+    const includeArchived =
+      url.searchParams.get("includeArchived") === "true" ||
+      url.searchParams.get("includeArchived") === "1";
+    if (row.archivedAt !== null && !includeArchived) {
+      return errRes(404, "record_not_found", `Record "${recordId}" not found`);
+    }
     const denied = assertPermission(db, actor, "read");
     if (denied) return denied;
     return jsonRes(toRecordDetail(row));
@@ -630,10 +504,21 @@ export function handleRecordItemRoute(
     const parsed = parseWithSchema(updateCompanyRecordSchema, bodyJson);
     if (!parsed.ok) return parsed.response;
     const input = parsed.data;
-    const neededPerm: RecordPermissionAction =
-      input.archived === true ? "delete" : "update";
-    const denied = assertPermission(db, actor, neededPerm);
-    if (denied) return denied;
+    if (row.archivedAt !== null && input.archived !== false) {
+      return errRes(404, "record_not_found", `Record "${recordId}" not found`);
+    }
+    const touchesArchive = input.archived !== undefined;
+    const touchesOtherFields = Object.entries(input).some(
+      ([k, v]) => v !== undefined && k !== "archived" && k !== "expectedGeneration",
+    );
+    if (touchesArchive) {
+      const denied = assertPermission(db, actor, "delete");
+      if (denied) return denied;
+    }
+    if (touchesOtherFields || !touchesArchive) {
+      const denied = assertPermission(db, actor, "update");
+      if (denied) return denied;
+    }
 
     if (
       input.expectedGeneration !== undefined &&
@@ -951,6 +836,24 @@ export function handleRecordItemRoute(
         : [];
       const nextIds = prevIds.filter((id) => id.toLowerCase() !== targetAssetId);
       if (nextIds.length !== prevIds.length) {
+        if (col.required && nextIds.length === 0) {
+          return errRes(
+            400,
+            "invalid_record_properties",
+            `Column "${col.name}" (${col.key}) is required and cannot be left empty`,
+            {
+              errors: [
+                {
+                  path: `properties.${col.key}`,
+                  columnKey: col.key,
+                  columnId: col.id,
+                  code: "required",
+                  message: `Column "${col.name}" (${col.key}) is required and cannot be left empty`,
+                },
+              ],
+            },
+          );
+        }
         changed = true;
         if (nextIds.length === 0) {
           delete row.rawValues[col.id];

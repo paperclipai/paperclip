@@ -1063,4 +1063,123 @@ describe("@paperclipai/shared/sdk board.records", () => {
     });
     expect(queried.records.map((r) => r.title)).toEqual(["top query"]);
   });
+
+  it("matches server rules for explicit-id upsert, restricted creator/role permissions, target manage_schema, and archived lookup", async () => {
+    const mem = createInMemoryPaperclipBackend({
+      companyPrefix: "PAP",
+      agentIdentityPolicy: "delegated_profiles",
+    });
+    const researcher = mem.seedAgent({
+      name: "research-bot",
+      role: "researcher",
+      apiKey: "pcp_researcher",
+    });
+    const editorOnly = mem.seedAgent({
+      name: "editor-bot",
+      role: "editor",
+      apiKey: "pcp_editor",
+    });
+    mem.seedBoardToken({ token: "brd_owner", userId: "user-owner" });
+    mem.seedBoardToken({ token: "brd_other", userId: "user-other" });
+
+    const owner = paperclip({ fetch: mem.fetch, apiKey: "brd_owner" });
+    const otherUser = paperclip({ fetch: mem.fetch, apiKey: "brd_other" });
+    const researcherClient = paperclip({ fetch: mem.fetch, apiKey: "pcp_researcher" });
+    const editorClient = paperclip({ fetch: mem.fetch, apiKey: "pcp_editor" });
+
+    // A restricted database created by a board user remains usable by its creator without a manual self-grant
+    const privDb = await owner.records.databases.create({
+      path: "hiring/private-notes",
+      name: "Private Notes",
+      accessMode: "restricted",
+      useTitleInNaturalKey: true,
+      naturalKeyColumns: ["status"],
+      columns: [
+        {
+          key: "status",
+          name: "Status",
+          kind: "status",
+          config: {
+            defaultOptionKey: "draft",
+            options: [
+              { key: "draft", label: "Draft", group: "not_started" },
+              { key: "active", label: "Active", group: "active" },
+            ],
+          },
+        },
+      ],
+    });
+    expect(privDb.effectivePermissions?.manage_schema).toBe(true);
+    await expect(otherUser.records.list("hiring/private-notes")).rejects.toMatchObject({
+      status: 403,
+    });
+
+    // Role grant unlocks researcher role + update-only agent grant for defaulted natural-key upsert
+    await owner.records.databases.setPermissions("hiring/private-notes", {
+      accessMode: "restricted",
+      permissions: [
+        {
+          principalType: "role",
+          principalId: "researcher",
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+          canDelete: false,
+          canManageSchema: false,
+        },
+        {
+          principalType: "agent",
+          principalId: editorOnly.id,
+          canRead: true,
+          canCreate: false,
+          canUpdate: true,
+          canDelete: false,
+          canManageSchema: false,
+        },
+      ],
+    });
+
+    // Unmatched explicit `id` + `expectedGeneration` creates with the supplied UUID (matching server)
+    const explicitId = "11111111-2222-4333-8444-555555555555";
+    const createdViaUpsert = await researcherClient.records.upsert("hiring/private-notes", {
+      id: explicitId,
+      recordKey: "cand-1",
+      title: "Alex Rivera",
+      expectedGeneration: 1,
+    });
+    expect(createdViaUpsert.created).toBe(true);
+    expect(createdViaUpsert.record.id).toBe(explicitId);
+
+    // Update-only agent upserts existing record whose natural key includes defaulted `status` omitted from properties
+    const matchedDefaultNk = await editorClient.records.upsert("hiring/private-notes", {
+      title: "Alex Rivera",
+    });
+    expect(matchedDefaultNk.created).toBe(false);
+    expect(matchedDefaultNk.record.id).toBe(explicitId);
+
+    // Adding a relation column targeting a restricted database requires manage_schema on the target database
+    await otherUser.records.databases.create({
+      path: "hiring/open-candidates",
+      name: "Open Candidates",
+    });
+    await expect(
+      otherUser.records.databases.addColumn("hiring/open-candidates", {
+        key: "private_note",
+        name: "Private Note",
+        kind: "relation",
+        relationTargetDatabase: "hiring/private-notes",
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+
+    // Archiving excludes from default get, while `{ includeArchived: true }` finds it for restore
+    await owner.records.update(explicitId, { archived: true });
+    await expect(owner.records.get("hiring/private-notes", "cand-1")).rejects.toMatchObject({
+      status: 404,
+    });
+    const archivedFound = await owner.records.get("hiring/private-notes", "cand-1", {
+      includeArchived: true,
+    });
+    expect(archivedFound.id).toBe(explicitId);
+    expect(archivedFound.archivedAt).not.toBeNull();
+  });
 });

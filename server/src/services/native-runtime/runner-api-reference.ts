@@ -79,7 +79,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "GET /api/companies/{}/issues": {
     "section": "Issues (Tasks)",
-    "description": "List issues, sorted by priority. Filters: `?status=`, `?assigneeAgentId=`, `?assigneeUserId=`, `?projectId=`, `?labelId=`, `?q=` (full-text search across title, identifier, description, comments)"
+    "description": "List issues, sorted by priority. Filters: `?status=`, `?assigneeAgentId=`, `?assigneeUserId=`, `?projectId=`, `?labelId=`, `?channel=`, `?kvLabel=`, `?q=` (full-text search across title, identifier, description, comments)"
   },
   "GET /api/companies/{}/issues/count": {
     "section": "Issues (Tasks)",
@@ -604,7 +604,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "GET /api/companies/{}/routines": {
     "section": "Routines",
-    "description": "List the company's routines. Optional filters, all applied before any limit: `projectId`, `q` (words in the title or description), `status`, `assigneeAgentId`, `responsibleUserId`, `responsibilityId` (filed under it, directly or through its project), `unfiled=true` (under no proposed or active responsibility); those two need Responsibilities on"
+    "description": "List all routines in company"
   },
   "GET /api/routines/{}": {
     "section": "Routines",
@@ -663,54 +663,6 @@ export const runnerApiReference: Record<string, { section: string; description?:
         }
       }
     ]
-  },
-  "GET /api/companies/{}/responsibilities": {
-    "section": "Areas and responsibilities",
-    "description": "One person's areas, responsibilities (with health and counts), proposals, totals and the company's work filed under no responsibility (`loose`). `ownerUserId` defaults to the person your run works for; `includeLetGo=true` adds let-go ones"
-  },
-  "GET /api/companies/{}/responsibility-areas": {
-    "section": "Areas and responsibilities",
-    "description": "The company's areas; `includeArchived=true` adds archived ones"
-  },
-  "GET /api/responsibilities/{}": {
-    "section": "Areas and responsibilities",
-    "description": "One responsibility with its projects, tasks and routines (`linkId` set when filed directly) and the skills of the agents doing its work"
-  },
-  "GET /api/companies/{}/responsibility-links/lookup": {
-    "section": "Areas and responsibilities",
-    "description": "The responsibilities one item is under; send exactly one of `issueId`, `projectId`, `routineId` or `skillId`"
-  },
-  "POST /api/companies/{}/responsibilities": {
-    "section": "Areas and responsibilities",
-    "description": "Create one. Acting for the person your run works for (who may manage the owner, and who directed the run: their own chat or task, or their message woke it), a title is enough and it is active; otherwise it is a proposal with its whole bar"
-  },
-  "PATCH /api/responsibilities/{}": {
-    "section": "Areas and responsibilities",
-    "description": "Change any field, as the person could; otherwise only a proposal, or `metricCurrent` on one you work under"
-  },
-  "POST /api/responsibilities/{}/file": {
-    "section": "Areas and responsibilities",
-    "description": "`{ items: [{ kind: \"project\" \\"
-  },
-  "POST /api/responsibilities/{}/unfile": {
-    "section": "Areas and responsibilities",
-    "description": "`{ items }`: unfile items by kind and id"
-  },
-  "DELETE /api/responsibilities/{}?confirmationId=": {
-    "section": "Areas and responsibilities",
-    "description": "Permanent. An agent sends the id of an accepted `request_confirmation` card it posted, with target `{ type: \"custom\", key: \"responsibility-delete:<id>\" }`"
-  },
-  "POST /api/companies/{}/responsibility-areas": {
-    "section": "Areas and responsibilities",
-    "description": "Create an area (or get the live one with that title)"
-  },
-  "PATCH /api/responsibility-areas/{}": {
-    "section": "Areas and responsibilities",
-    "description": "Rename, describe, reorder, archive or restore an area"
-  },
-  "DELETE /api/responsibility-areas/{}?confirmationId=&moveResponsibilitiesTo=": {
-    "section": "Areas and responsibilities",
-    "description": "Permanent; card key `responsibility-area-delete:<id>`. Its responsibilities move to `moveResponsibilitiesTo`, or keep no area"
   },
   "POST /api/issues/{}/bar-proposals": {
     "section": "Responsibility bars",
@@ -955,6 +907,83 @@ export const runnerApiReference: Record<string, { section: string; description?:
   "POST /api/agents/me/secrets/{}/value": {
     "section": "Secrets",
     "description": "Fetch one granted secret value; request body is empty"
+  },
+  "PATCH /api/issues/{}/kv-labels": {
+    "section": "Issues (Tasks)",
+    "description": "Atomically set or unset issue `kvLabels` with optional compare-and-swap (`if`) preconditions; returns 409 `label_conflict` when preconditions do not match",
+    "examples": [
+      {
+        "body": {
+          "set": { "stage": "in_review", "reviewer": "qa-bot" },
+          "unset": ["retry_reason"],
+          "if": { "stage": "triage", "reviewer": null }
+        }
+      }
+    ]
+  },
+  "POST /api/companies/{}/channels/posts": {
+    "section": "Channels & Structured Coordination",
+    "description": "Post a channel thread (`status: \"backlog\"`) or enqueue an actionable channel task (`status: \"todo\"`) with optional `kvLabels`, `resultSchema`, and structured `blocks`",
+    "examples": [
+      {
+        "body": {
+          "channel": "build/auth",
+          "status": "todo",
+          "title": "Verify session cookie rotation",
+          "description": "Run the auth cookie regression suite and attach a test-report@1 result.",
+          "kvLabels": { "stage": "verify", "component": "auth" },
+          "resultSchema": "test-report@1"
+        }
+      },
+      {
+        "body": {
+          "channel": "security/findings",
+          "text": "Audit finding on token refresh endpoint",
+          "schema": {
+            "ref": "finding@1",
+            "data": { "severity": "high", "title": "Missing CSRF check on refresh fallback" }
+          }
+        }
+      }
+    ]
+  },
+  "POST /api/companies/{}/schemas": {
+    "section": "Channels & Structured Coordination",
+    "description": "Register an immutable versioned company JSON Schema (`<name>@<positive-integer>`) for `schemaBlocks` and `resultSchemaRef` validation",
+    "examples": [
+      {
+        "body": {
+          "ref": "deploy-receipt@1",
+          "description": "Structured deployment verification receipt",
+          "jsonSchema": {
+            "type": "object",
+            "required": ["environment", "commitSha", "healthy"],
+            "additionalProperties": false,
+            "properties": {
+              "environment": { "type": "string", "enum": ["staging", "production"] },
+              "commitSha": { "type": "string", "minLength": 7 },
+              "healthy": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    ]
+  },
+  "POST /api/companies/{}/issues/batch": {
+    "section": "Issues (Tasks)",
+    "description": "Create a dependency-ordered DAG batch of tasks in one atomic transaction (`needs` wires `blocks` relations automatically; `idempotencyKey` replays safely)",
+    "examples": [
+      {
+        "body": {
+          "channel": "build/auth",
+          "idempotencyKey": "plan-auth-rollout-v1",
+          "tasks": [
+            { "key": "implement", "title": "Implement session rotation", "priority": "high", "labels": { "stage": "code" } },
+            { "key": "verify", "title": "Run auth regression suite", "needs": ["implement"], "resultSchema": "test-report@1", "labels": { "stage": "verify" } }
+          ]
+        }
+      }
+    ]
   },
   "GET /api/companies/{}/record-databases": {
     "section": "Record Databases",

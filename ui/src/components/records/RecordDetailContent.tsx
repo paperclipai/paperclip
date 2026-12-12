@@ -258,7 +258,7 @@ export interface RecordDetailContentProps {
   onUnlinkRelation: (columnKey: string, targetRecordId: string) => void;
   onLinkTask: (taskIdentifierOrId: string, relationship: RecordIssueLinkRelationship) => void;
   onUnlinkTask: (taskId: string) => void;
-  onSaveDocumentBody: (body: string, changeSummary: string | null) => void;
+  onSaveDocumentBody: (body: string, changeSummary: string | null) => void | Promise<void>;
   onToggleArchive: (archived: boolean) => void;
 }
 

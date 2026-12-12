@@ -1,4 +1,5 @@
 import type {
+  CompanyRecord,
   CompanyRecordDetail,
   CreateCompanyRecordDto,
   CreateRecordColumnDto,
@@ -14,8 +15,15 @@ import type {
   PutRecordDocumentBodyResponse,
   QueryCompanyRecordsDto,
   QueryCompanyRecordsResponse,
+  RecordColumn,
+  RecordColumnConfig,
+  RecordColumnConfigInput,
   RecordDatabaseDetail,
   RecordDatabasePermissionsResponse,
+  RecordFilterClause,
+  RecordSelectOption,
+  RecordStatusGroup,
+  RecordStatusOption,
   RecordView,
   RenameRecordDatabaseFolderDto,
   RenameRecordDatabaseFolderResponse,
@@ -242,16 +250,27 @@ export function createRecordsClient(deps: RecordsClientDeps): PaperclipRecordsHa
       );
     },
 
-    async get(dbOrRecordId: string, recordRef?: string) {
+    async get(
+      dbOrRecordId: string,
+      recordRefOrOptions?: string | { includeArchived?: boolean },
+      maybeOptions?: { includeArchived?: boolean },
+    ) {
       const companyId = await resolveCompanyId();
+      const recordRef =
+        typeof recordRefOrOptions === "string" ? recordRefOrOptions : undefined;
+      const options =
+        typeof recordRefOrOptions === "object" && recordRefOrOptions !== null
+          ? recordRefOrOptions
+          : maybeOptions;
+      const qs = options?.includeArchived ? "?includeArchived=true" : "";
       if (recordRef !== undefined) {
         return requestJson<CompanyRecordDetail>(
-          `/api/companies/${encodeRef(companyId)}/record-databases/${encodeRef(dbOrRecordId)}/records/${encodeRef(recordRef)}`,
+          `/api/companies/${encodeRef(companyId)}/record-databases/${encodeRef(dbOrRecordId)}/records/${encodeRef(recordRef)}${qs}`,
           { method: "GET" },
         );
       }
       return requestJson<CompanyRecordDetail>(
-        `/api/companies/${encodeRef(companyId)}/records/${encodeRef(dbOrRecordId)}`,
+        `/api/companies/${encodeRef(companyId)}/records/${encodeRef(dbOrRecordId)}${qs}`,
         { method: "GET" },
       );
     },
@@ -433,4 +452,193 @@ export function createRecordsClient(deps: RecordsClientDeps): PaperclipRecordsHa
       return Array.isArray(res) ? res : res.records;
     },
   };
+}
+
+export function matchesMemoryRecordClause(
+  rec: CompanyRecord,
+  dbCols: readonly RecordColumn[],
+  clause: RecordFilterClause,
+): boolean {
+  const { field, operator, value } = clause;
+  const col = dbCols.find((c) => c.key === field || c.id === field);
+
+  let actual: unknown;
+  if (field === "title") actual = rec.title;
+  else if (field === "recordKey") actual = rec.recordKey;
+  else if (field === "createdAt") actual = rec.createdAt;
+  else if (field === "updatedAt") actual = rec.updatedAt;
+  else if (field === "hasLinkedTasks") actual = (rec.linkedIssueCount ?? 0) > 0;
+  else if (col) {
+    if (col.kind === "relation") {
+      const items = rec.relationsByColumnId?.[col.id] ?? [];
+      const tokens = items.flatMap((it) =>
+        [it.id, it.recordKey, it.title].filter((x): x is string => Boolean(x)),
+      );
+      if (operator === "is_empty") return items.length === 0;
+      if (operator === "is_not_empty") return items.length > 0;
+      const needle = String(value ?? "").toLowerCase();
+      const exactMatch = tokens.some((t) => t.toLowerCase() === needle);
+      const substrMatch = tokens.some((t) => t.toLowerCase().includes(needle));
+      if (operator === "eq") return exactMatch;
+      if (operator === "neq") return !exactMatch;
+      if (operator === "contains") return substrMatch;
+      if (operator === "not_contains") return !substrMatch;
+      if (operator === "in" && Array.isArray(value)) {
+        return value.some((v) => tokens.some((t) => t.toLowerCase() === String(v).toLowerCase()));
+      }
+      if (operator === "not_in" && Array.isArray(value)) {
+        return !value.some((v) => tokens.some((t) => t.toLowerCase() === String(v).toLowerCase()));
+      }
+      return false;
+    }
+    actual = rec.properties[col.key];
+  } else {
+    actual = rec.properties[field];
+  }
+
+  const isEmpty =
+    actual === null ||
+    actual === undefined ||
+    actual === "" ||
+    (Array.isArray(actual) && actual.length === 0);
+  if (operator === "is_empty") return isEmpty;
+  if (operator === "is_not_empty") return !isEmpty;
+
+  if (Array.isArray(actual)) {
+    const lowerItems = actual.map((v) => String(v).toLowerCase());
+    const needle = String(value ?? "").toLowerCase();
+    if (operator === "contains" || operator === "eq") return lowerItems.includes(needle);
+    if (operator === "not_contains" || operator === "neq") return !lowerItems.includes(needle);
+    if (operator === "in" && Array.isArray(value)) {
+      return value.some((v) => lowerItems.includes(String(v).toLowerCase()));
+    }
+    if (operator === "not_in" && Array.isArray(value)) {
+      return !value.some((v) => lowerItems.includes(String(v).toLowerCase()));
+    }
+    return false;
+  }
+
+  const eqMatch = () => {
+    if (actual === value) return true;
+    if (actual === null || actual === undefined || value === null || value === undefined) return false;
+    if (col && (col.kind === "select" || col.kind === "status")) {
+      const opt = (col.config.options ?? []).find((o) => o.id === rec.rawValues[col.id]);
+      const needle = String(value).toLowerCase();
+      if (opt) {
+        return (
+          opt.id.toLowerCase() === needle ||
+          opt.key.toLowerCase() === needle ||
+          opt.label.toLowerCase() === needle
+        );
+      }
+    }
+    return String(actual).toLowerCase() === String(value).toLowerCase();
+  };
+
+  switch (operator) {
+    case "eq":
+      return eqMatch();
+    case "neq":
+      return !eqMatch();
+    case "contains":
+      return actual != null && String(actual).toLowerCase().includes(String(value ?? "").toLowerCase());
+    case "not_contains":
+      return actual == null || !String(actual).toLowerCase().includes(String(value ?? "").toLowerCase());
+    case "in":
+      return (
+        Array.isArray(value) &&
+        actual != null &&
+        value.some((item) => String(actual).toLowerCase() === String(item).toLowerCase())
+      );
+    case "not_in":
+      return (
+        Array.isArray(value) &&
+        (actual == null ||
+          !value.some((item) => String(actual).toLowerCase() === String(item).toLowerCase()))
+      );
+    case "gt":
+    case "gte":
+    case "lt":
+    case "lte": {
+      if (actual == null || value == null) return false;
+      const aNum = typeof actual === "number" ? actual : Number(actual);
+      const bNum = typeof value === "number" ? value : Number(value);
+      const cmp =
+        Number.isFinite(aNum) && Number.isFinite(bNum)
+          ? aNum - bNum
+          : String(actual).localeCompare(String(value));
+      if (operator === "gt") return cmp > 0;
+      if (operator === "gte") return cmp >= 0;
+      if (operator === "lt") return cmp < 0;
+      return cmp <= 0;
+    }
+  }
+}
+
+export function buildMemoryRecordColumnConfig(params: {
+  kind: RecordColumn["kind"];
+  inputCfg: RecordColumnConfigInput | undefined;
+  existingCfg?: RecordColumnConfig;
+  nextUuid: () => string;
+  slugifyOptionKey: (label: string) => string;
+  inferStatusGroup: (key: string, idx: number) => RecordStatusGroup;
+}): RecordColumnConfig {
+  const { kind, inputCfg, existingCfg, nextUuid, slugifyOptionKey, inferStatusGroup } = params;
+  const cfg: RecordColumnConfig = { ...(existingCfg ?? {}) };
+  if (!inputCfg) {
+    if (kind === "relation" && !cfg.cardinality) cfg.cardinality = "many";
+    return cfg;
+  }
+  if (inputCfg.multiline !== undefined) cfg.multiline = inputCfg.multiline;
+  if (inputCfg.format !== undefined) cfg.format = inputCfg.format;
+  if (inputCfg.currencyCode !== undefined) cfg.currencyCode = inputCfg.currencyCode;
+  if (inputCfg.precision !== undefined) cfg.precision = inputCfg.precision;
+  if (inputCfg.includeTime !== undefined) cfg.includeTime = inputCfg.includeTime;
+  if (inputCfg.multiple !== undefined) cfg.multiple = inputCfg.multiple;
+  if (inputCfg.accept !== undefined) cfg.accept = inputCfg.accept;
+  if (inputCfg.cardinality !== undefined) cfg.cardinality = inputCfg.cardinality;
+  if (kind === "relation" && !cfg.cardinality) cfg.cardinality = "many";
+
+  if (inputCfg.options !== undefined) {
+    const prevOptions = existingCfg?.options ?? [];
+    cfg.options = inputCfg.options.map((opt, idx) => {
+      const optKey = opt.key ?? slugifyOptionKey(opt.label);
+      const prev = prevOptions.find(
+        (p) => (opt.id && p.id === opt.id) || p.key.toLowerCase() === optKey.toLowerCase(),
+      );
+      const id = opt.id ?? prev?.id ?? nextUuid();
+      if (kind === "status") {
+        const prevGroup = prev && "group" in prev ? prev.group : undefined;
+        const statusOpt: RecordStatusOption = {
+          id,
+          key: optKey,
+          label: opt.label.trim(),
+          group: opt.group ?? prevGroup ?? inferStatusGroup(optKey, idx),
+          ...(opt.tone ? { tone: opt.tone } : prev?.tone ? { tone: prev.tone } : {}),
+        };
+        return statusOpt;
+      }
+      const selOpt: RecordSelectOption = {
+        id,
+        key: optKey,
+        label: opt.label.trim(),
+        ...(opt.tone ? { tone: opt.tone } : prev?.tone ? { tone: prev.tone } : {}),
+      };
+      return selOpt;
+    });
+  }
+
+  if (kind === "status") {
+    const opts = cfg.options ?? [];
+    if (inputCfg.defaultOptionId === null || inputCfg.defaultOptionKey === null) {
+      cfg.defaultOptionId = null;
+    } else if (inputCfg.defaultOptionId || inputCfg.defaultOptionKey) {
+      const needle = (inputCfg.defaultOptionId ?? inputCfg.defaultOptionKey ?? "").toLowerCase();
+      const found = opts.find((o) => o.id.toLowerCase() === needle || o.key.toLowerCase() === needle);
+      cfg.defaultOptionId = found?.id ?? opts[0]?.id ?? null;
+    } else if (cfg.defaultOptionId === undefined && opts[0]) {
+      cfg.defaultOptionId = opts[0].id;
+    }
+  }
+  return cfg;
 }

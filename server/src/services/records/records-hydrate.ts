@@ -11,6 +11,7 @@ import {
   recordRelations,
   records,
   type CompanyRecordRow,
+  type Db,
   type RecordColumnRow,
   type RecordDatabasePermissionRow,
   type RecordDatabaseRow,
@@ -30,6 +31,7 @@ import {
   type RecordLinkedIssueSummary,
 } from "@paperclipai/shared";
 import { notFound } from "../../errors.js";
+import { authorizationService, issueReadSqlCondition } from "../authorization.js";
 import {
   assertDatabasePermission,
   decodeRefParam,
@@ -37,6 +39,7 @@ import {
   isUuid,
   loadDatabasePermissionRows,
   mapDocumentSummary,
+  toAuthorizationActorForRecords,
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
@@ -210,28 +213,26 @@ async function loadHydratedRelationsForRecords(params: {
 
   const unreadableDbIds = new Set<string>();
   if (actor && rawTargets.length > 0) {
-    const restrictedDbs = new Map<
+    const targetDbs = new Map<
       string,
       { accessMode: RecordDatabaseRow["accessMode"]; createdByUserId: string | null }
     >();
     for (const edge of rawTargets) {
-      if (edge.targetDatabaseAccessMode === "restricted") {
-        restrictedDbs.set(edge.targetDatabaseId, {
-          accessMode: edge.targetDatabaseAccessMode,
-          createdByUserId: edge.targetDatabaseCreatedByUserId,
-        });
-      }
+      targetDbs.set(edge.targetDatabaseId, {
+        accessMode: edge.targetDatabaseAccessMode,
+        createdByUserId: edge.targetDatabaseCreatedByUserId,
+      });
     }
 
-    if (restrictedDbs.size > 0) {
-      const restrictedDbIds = [...restrictedDbs.keys()];
+    if (targetDbs.size > 0) {
+      const targetDbIds = [...targetDbs.keys()];
       const permRows = await tx
         .select()
         .from(recordDatabasePermissions)
         .where(
           and(
             eq(recordDatabasePermissions.companyId, companyId),
-            inArray(recordDatabasePermissions.databaseId, restrictedDbIds),
+            inArray(recordDatabasePermissions.databaseId, targetDbIds),
           ),
         );
       const permsByDbId = new Map<string, RecordDatabasePermissionRow[]>();
@@ -240,7 +241,7 @@ async function loadHydratedRelationsForRecords(params: {
         list.push(p);
         permsByDbId.set(p.databaseId, list);
       }
-      for (const [dbId, dbMeta] of restrictedDbs.entries()) {
+      for (const [dbId, dbMeta] of targetDbs.entries()) {
         const canRead = evaluateEffectivePermissions(
           actor,
           dbMeta,
@@ -299,8 +300,17 @@ export async function hydrateCompanyRecordsInTx(params: {
   activeColumns?: readonly RecordColumnRow[];
   includeBody?: boolean;
   actor?: RecordServiceActor;
+  preloadedAttachments?: Awaited<ReturnType<typeof loadHydratedAttachmentsForRecordsInTx>>;
 }): Promise<CompanyRecord[]> {
-  const { tx, companyId, database, recordRows, includeBody = false, actor } = params;
+  const {
+    tx,
+    companyId,
+    database,
+    recordRows,
+    includeBody = false,
+    actor,
+    preloadedAttachments,
+  } = params;
   if (recordRows.length === 0) return [];
 
   const activeColumns =
@@ -309,10 +319,15 @@ export async function hydrateCompanyRecordsInTx(params: {
   const documentIds = recordRows
     .map((r) => r.documentId)
     .filter((id): id is string => Boolean(id));
+  const issueReadCond = actor
+    ? await issueReadSqlCondition(tx as Db, toAuthorizationActorForRecords(actor, companyId))
+    : undefined;
 
   const [relationsByRecordId, attachmentsResult, issueCountRows, docRows] = await Promise.all([
     loadHydratedRelationsForRecords({ tx, companyId, recordIds, activeColumns, actor }),
-    loadHydratedAttachmentsForRecordsInTx({ tx, companyId, recordRows, activeColumns }),
+    preloadedAttachments
+      ? Promise.resolve(preloadedAttachments)
+      : loadHydratedAttachmentsForRecordsInTx({ tx, companyId, recordRows, activeColumns }),
     tx
       .select({
         recordId: recordIssueLinks.recordId,
@@ -321,7 +336,11 @@ export async function hydrateCompanyRecordsInTx(params: {
       .from(recordIssueLinks)
       .innerJoin(
         issues,
-        and(eq(issues.id, recordIssueLinks.issueId), isNull(issues.hiddenAt)),
+        and(
+          eq(issues.id, recordIssueLinks.issueId),
+          isNull(issues.hiddenAt),
+          ...(issueReadCond ? [issueReadCond] : []),
+        ),
       )
       .where(
         and(
@@ -414,24 +433,32 @@ export async function hydrateCompanyRecordDetailInTx(params: {
   const activeColumns =
     params.activeColumns ?? (await loadActiveColumnsForDatabase(tx, companyId, database.id));
 
-  const [hydratedBase, attachmentsResult, permRows] = await Promise.all([
-    hydrateCompanyRecordsInTx({
-      tx,
-      companyId,
-      database,
-      recordRows: [recordRow],
-      activeColumns,
-      includeBody: false,
-      actor,
-    }).then((items) => items[0]!),
-    loadHydratedAttachmentsForRecordsInTx({
-      tx,
-      companyId,
-      recordRows: [recordRow],
-      activeColumns,
-    }),
+  const attachmentsPromise = loadHydratedAttachmentsForRecordsInTx({
+    tx,
+    companyId,
+    recordRows: [recordRow],
+    activeColumns,
+  });
+
+  const [hydratedBase, attachmentsResult, permRows, issueReadCond] = await Promise.all([
+    attachmentsPromise.then((preloadedAttachments) =>
+      hydrateCompanyRecordsInTx({
+        tx,
+        companyId,
+        database,
+        recordRows: [recordRow],
+        activeColumns,
+        includeBody: false,
+        actor,
+        preloadedAttachments,
+      }).then((items) => items[0]!),
+    ),
+    attachmentsPromise,
     database.accessMode
       ? loadDatabasePermissionRows(tx, companyId, database.id)
+      : Promise.resolve(undefined),
+    actor
+      ? issueReadSqlCondition(tx as Db, toAuthorizationActorForRecords(actor, companyId))
       : Promise.resolve(undefined),
   ]);
 
@@ -486,7 +513,11 @@ export async function hydrateCompanyRecordDetailInTx(params: {
     .from(recordIssueLinks)
     .innerJoin(
       issues,
-      and(eq(issues.id, recordIssueLinks.issueId), isNull(issues.hiddenAt)),
+      and(
+        eq(issues.id, recordIssueLinks.issueId),
+        isNull(issues.hiddenAt),
+        ...(issueReadCond ? [issueReadCond] : []),
+      ),
     )
     .where(
       and(
@@ -602,6 +633,7 @@ export async function upsertRecordDocumentInTx(params: {
     .select()
     .from(documents)
     .where(and(eq(documents.companyId, companyId), eq(documents.id, existingDocumentId)))
+    .for("update")
     .limit(1);
 
   if (!existingDoc) {
@@ -665,14 +697,16 @@ export async function resolveIssueInCompanyOrThrow(
   tx: DbOrTx,
   companyId: string,
   issueRef: string,
+  actor?: RecordServiceActor,
 ): Promise<{ id: string; companyId: string; identifier: string | null }> {
   const decoded = decodeRefParam(issueRef);
   if (!decoded) {
     throw notFound("Task not found");
   }
 
+  let found: { id: string; companyId: string; identifier: string | null } | undefined;
   if (isUuid(decoded)) {
-    const [found] = await tx
+    [found] = await tx
       .select({
         id: issues.id,
         companyId: issues.companyId,
@@ -687,29 +721,43 @@ export async function resolveIssueInCompanyOrThrow(
         ),
       )
       .limit(1);
-    if (!found) throw notFound(`Task "${issueRef}" not found`);
-    return found;
+  } else {
+    [found] = await tx
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        identifier: issues.identifier,
+      })
+      .from(issues)
+      .where(
+        and(
+          eq(issues.companyId, companyId),
+          sql`upper(${issues.identifier}) = ${decoded.toUpperCase()}`,
+          isNull(issues.hiddenAt),
+        ),
+      )
+      .limit(1);
   }
-
-  const [found] = await tx
-    .select({
-      id: issues.id,
-      companyId: issues.companyId,
-      identifier: issues.identifier,
-    })
-    .from(issues)
-    .where(
-      and(
-        eq(issues.companyId, companyId),
-        sql`upper(${issues.identifier}) = ${decoded.toUpperCase()}`,
-        isNull(issues.hiddenAt),
-      ),
-    )
-    .limit(1);
 
   if (!found) {
     throw notFound(`Task "${issueRef}" not found`);
   }
+
+  if (actor) {
+    const decision = await authorizationService(tx as Db).decide({
+      actor: toAuthorizationActorForRecords(actor, companyId),
+      action: "issue:read",
+      resource: {
+        type: "issue",
+        companyId,
+        issueId: found.id,
+      },
+    });
+    if (!decision.allowed) {
+      throw notFound(`Task "${issueRef}" not found`);
+    }
+  }
+
   return found;
 }
 
@@ -729,7 +777,7 @@ export async function linkIssuesToRecordInTx(params: {
   const now = new Date();
 
   for (const item of items) {
-    const issue = await resolveIssueInCompanyOrThrow(tx, companyId, item.issueRef);
+    const issue = await resolveIssueInCompanyOrThrow(tx, companyId, item.issueRef, actor);
     const relationship = item.relationship ?? "related";
     const note = item.note ?? null;
 
@@ -800,7 +848,7 @@ export async function unlinkIssueFromRecordInTx(params: {
   const { tx, companyId, database, recordRow, issueRef, actor } = params;
   await assertDatabasePermission(tx, database, actor, "update");
 
-  const issue = await resolveIssueInCompanyOrThrow(tx, companyId, issueRef);
+  const issue = await resolveIssueInCompanyOrThrow(tx, companyId, issueRef, actor);
   await tx
     .delete(recordIssueLinks)
     .where(
