@@ -75,9 +75,15 @@ export function createDeliveryWorkCoordinator(input: {
         const finish = beginIdleTrackedWork();
         const attempt = new AbortController();
         let runFailed = false;
+        let runStarted = false;
         controller = attempt;
         running = withDatabaseOperation(`delivery.${queue}`, () => Promise.resolve().then(() => reconcileDatabaseWork(input.owner, queue))
-          .then(() => workerStopped || !(input.canRun() || (task.runDuringDrain && input.canReconcile?.())) ? undefined : task.run(attempt.signal).catch(error => { runFailed = true; throw error; })).then(() => workerStopped ? false : task.hasPending(input.canRun() || Boolean(task.runDuringDrain && input.canReconcile?.()))).then(pending => {
+          .then(() => {
+            if (workerStopped || !(input.canRun() || (task.runDuringDrain && input.canReconcile?.()))) return undefined;
+            dirty = false;
+            runStarted = true;
+            return task.run(attempt.signal).catch(error => { runFailed = true; throw error; });
+          }).then(() => workerStopped ? false : task.hasPending(input.canRun() || Boolean(task.runDuringDrain && input.canReconcile?.()))).then(pending => {
           pendingWork = pending || databaseWorkPending(input.owner, queue);
           if (pendingWork) schedule(task.retryMs);
           else { finishIntent?.(); finishIntent = undefined; }
@@ -87,6 +93,7 @@ export function createDeliveryWorkCoordinator(input: {
             schedule(delay === 0 && !input.canRun() ? task.retryMs : delay, delay > 0 ? next : undefined);
           }
         }).catch(error => {
+          if (!runStarted) dirty = false;
           let failure = error;
           let scheduled = false;
           try {
