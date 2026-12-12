@@ -332,6 +332,7 @@ import {
   finishToolAppSchema,
   reconnectToolAppSchema,
   startToolOAuthSchema,
+  completeToolOAuthCodeSchema,
   updateToolConnectionSchema,
   putToolConnectionInstallsSchema,
   toolConnectionTestCallSchema,
@@ -13492,6 +13493,14 @@ registerCurrentRoute({
   path: "/api/tools/oauth/callback",
   tags: ["tool-access"],
   summary: "Handle a tool app OAuth callback",
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/tools/oauth/{connectionId}/complete-code",
+  tags: ["tool-access"],
+  summary: "Complete a direct tool app OAuth flow from a pasted authorization code or callback URL",
+  body: completeToolOAuthCodeSchema,
 });
 
 registerCurrentRoute({

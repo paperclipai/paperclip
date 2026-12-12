@@ -29,6 +29,7 @@ import { useConnectorAvailability } from "@/hooks/useConnectorAvailability";
 import { AiConnectionCredentialStep } from "@/components/ai-connections/AiConnectionCredentialStep";
 import { ConnectionChoiceList } from "./ConnectionChoiceList";
 import { GenericMcpConnectStep } from "./GenericMcpConnectStep";
+import { ManualOAuthCodePanel, type ManualOAuthCodeCompletionProps } from "./ManualOAuthCodePanel";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -861,6 +862,8 @@ function StandardConnectionSetupFlow({
     setDialogOAuthConnectionId(connection.id);
   }, []);
   const [authorizationFallbackUrl, setAuthorizationFallbackUrl] = useState<string | null>(null);
+  const [manualOAuthContext, setManualOAuthContext] = useState<{ connectionId: string; state: string } | null>(null);
+  const [manualOAuthError, setManualOAuthError] = useState<string | null>(null);
   const oauthHandoffAbortRef = useRef<AbortController | null>(null);
   const oauthLookupScope = JSON.stringify([selectedCompanyId, requestedAppKey, resumeConnectionId, connectionIntentId, credentialSource, host, createNewConnection]);
   const oauthLookupScopeRef = useRef(oauthLookupScope);
@@ -986,9 +989,10 @@ function StandardConnectionSetupFlow({
   }, [dialogOAuthConnectionId, host, oauthPhase, onPhaseChange]);
 
   const prepareAndOpenOAuth = useCallback(async (
-    start: Pick<ToolOAuthStartResult, "authorizationUrl" | "handoff">,
+    start: Pick<ToolOAuthStartResult, "authorizationUrl" | "handoff"> & { connectionId?: string },
   ) => {
     setIntentGitHubRecovery(null);
+    setManualOAuthError(null);
     oauthHandoffAbortRef.current?.abort();
     const controller = new AbortController();
     oauthHandoffAbortRef.current = controller;
@@ -1000,9 +1004,24 @@ function StandardConnectionSetupFlow({
           throw new Error("Paperclip couldn’t preserve this sign-in while refreshing your account.");
         }
         savePendingCloudHandoff(start.handoff.session, destination.sessionStorage);
+        setManualOAuthContext(null);
         setOAuthPhase("starting");
       } else {
         setAuthorizationHost(target.host);
+        let parsedState: string | null = null;
+        if (!start.handoff) {
+          try {
+            parsedState = new URL(target.url).searchParams.get("state");
+          } catch {
+            parsedState = null;
+          }
+        }
+        const activeConnectionId = start.connectionId ?? dialogOAuthConnectionId ?? null;
+        setManualOAuthContext(
+          !start.handoff && activeConnectionId && parsedState
+            ? { connectionId: activeConnectionId, state: parsedState }
+            : null,
+        );
         setOAuthPhase("redirecting");
       }
       openAuthorization(target.url);
@@ -1011,13 +1030,14 @@ function StandardConnectionSetupFlow({
       if (controller.signal.aborted) return;
       oauthPopupRef.current?.close();
       oauthPopupRef.current = null;
+      setManualOAuthContext(null);
       setOAuthPhase("error");
       setOAuthError(describeError(error).body);
       onPhaseChange?.("needs_retry");
     } finally {
       if (oauthHandoffAbortRef.current === controller) oauthHandoffAbortRef.current = null;
     }
-  }, [host, onPhaseChange, openAuthorization]);
+  }, [dialogOAuthConnectionId, host, onPhaseChange, openAuthorization]);
 
   useEffect(() => () => oauthHandoffAbortRef.current?.abort(), []);
 
@@ -1636,6 +1656,55 @@ function StandardConnectionSetupFlow({
       setOAuthError(oauthStartFailureMessage(error, describeError(error).body));
     },
   });
+  const completeOAuthCodeMutation = useMutation({
+    mutationFn: async (input: string) => {
+      if (!manualOAuthContext) {
+        throw new Error("Start sign-in again before entering a code.");
+      }
+      return toolsApi.completeOAuthCode(manualOAuthContext.connectionId, {
+        input,
+        state: manualOAuthContext.state,
+      });
+    },
+    onSuccess: (result) => {
+      oauthPopupRef.current?.close();
+      oauthPopupRef.current = null;
+      firstSignInDraftRef.current = null;
+      setDialogOAuthConnectionId(null);
+      setAuthorizationFallbackUrl(null);
+      setManualOAuthContext(null);
+      setManualOAuthError(null);
+      setGenericOAuthPending(false);
+      setOAuthPhase("entry");
+      if (selectedCompanyId) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.tools.applications(selectedCompanyId) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(selectedCompanyId) });
+      }
+      if (connectionIntentId) {
+        if (onComplete) onComplete({ resolvedByCallback: true });
+        else navigate(`/apps/${result.connection.id}/permissions?success=1`);
+        return;
+      }
+      if (onComplete) onComplete({ connectionId: result.connection.id });
+      else navigate(`/apps/${result.connection.id}/permissions?success=1`);
+    },
+    onError: (error) => {
+      setManualOAuthError(describeError(error).body);
+    },
+  });
+  const manualCodeCompletionProp: ManualOAuthCodeCompletionProps | undefined = manualOAuthContext
+    ? {
+        state: manualOAuthContext.state,
+        submitting: completeOAuthCodeMutation.isPending,
+        error: manualOAuthError,
+        onClearError: () => setManualOAuthError(null),
+        onSubmit: (input) => {
+          setManualOAuthError(null);
+          completeOAuthCodeMutation.mutate(input);
+        },
+      }
+    : undefined;
   const mutateOAuthStart = oauthStartMutation.mutate;
   const startOAuth = useCallback((connection: ToolConnection) => {
     trackFirstSignInDraft(connection);
@@ -1837,7 +1906,11 @@ function StandardConnectionSetupFlow({
         if (startUrl && !connectionIntentId) {
           trackFirstSignInDraft(result.connection);
           beginDialogOAuthTracking(result.connection);
-          void prepareAndOpenOAuth({ authorizationUrl: startUrl, handoff: result.auth.handoff });
+          void prepareAndOpenOAuth({
+            connectionId: result.connection.id,
+            authorizationUrl: startUrl,
+            handoff: result.auth.handoff,
+          });
         } else startOAuth(result.connection);
         return;
       }
@@ -2847,6 +2920,7 @@ function StandardConnectionSetupFlow({
         } : intentGitHubRecovery ?? undefined}
         authorizationHost={authorizationHost}
         authorizationUrl={authorizationFallbackUrl}
+        manualCodeCompletion={manualCodeCompletionProp}
         guidance={entry && SIGN_IN_GUIDANCE_SLUGS.has(entry.slug) && accessStepMethod ? (
           <div className="space-y-3 text-sm text-muted-foreground">
             <p>{accessStepMethod.guidanceMd}</p>
@@ -2893,6 +2967,7 @@ function StandardConnectionSetupFlow({
         error={oauthError}
         authorizationHost={authorizationHost}
         authorizationUrl={authorizationFallbackUrl}
+        manualCodeCompletion={manualCodeCompletionProp}
         defaults={connectionDefaults}
         onOpenAuthorization={openAuthorizationTab}
         cancelling={cancellingSignIn}
@@ -3356,6 +3431,7 @@ export function OAuthConnectStateScreen({
   recoveryActions,
   authorizationHost,
   authorizationUrl,
+  manualCodeCompletion,
   steps = { labels: OAUTH_SIGN_IN_STEP_LABELS, activeIndex: 0 },
   guidance,
   defaults,
@@ -3383,6 +3459,8 @@ export function OAuthConnectStateScreen({
   authorizationHost?: string | null;
   /** Already validated by prepareOAuthNavigation; used for a native browser link. */
   authorizationUrl?: string | null;
+  /** Optional fallback for completing direct OAuth by pasting a code or callback URL. */
+  manualCodeCompletion?: ManualOAuthCodeCompletionProps;
   /**
    * Step model of the flow that opened this screen, so the stepper keeps the
    * shape it had on the previous screen. Defaults to the two-step curated
@@ -3509,6 +3587,9 @@ export function OAuthConnectStateScreen({
           ) : null}
           <Button type="button" variant="ghost" onClick={onBack} disabled={cancelling}>Back</Button>
         </div>
+        {manualCodeCompletion && (phase === "redirecting" || (phase === "error" && Boolean(authorizationUrl))) ? (
+          <ManualOAuthCodePanel {...manualCodeCompletion} />
+        ) : null}
       </div>
     </div>
   );
