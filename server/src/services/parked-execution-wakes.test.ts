@@ -10,10 +10,7 @@ import {
 import { enrichWakeContextSnapshot, mergeCoalescedContextSnapshot } from "./heartbeat/run-preparation.js";
 import { withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import {
-  decideExecutionWakeFreshness,
   decideParkedStageScan,
-  EXECUTION_STAGE_WAKE_REASONS,
-  INTERACTION_CONTINUATION_CONTEXT_KEYS,
   settleWakeAfterDeliveredComments,
   withoutStaleStageOnResumedReceipt,
 } from "../modules/wake-queue/index.js";
@@ -111,39 +108,6 @@ const commentIdsOf = (payload: Record<string, unknown>) => {
   return Array.isArray(ids) ? ids : [];
 };
 
-function parkedStagePredicate(payload: Record<string, unknown>) {
-  const seed = seedOf(payload);
-  const stageId = (payload.executionStage as { stageId?: string } | undefined)?.stageId ??
-    (seed.executionStage as { stageId?: string } | undefined)?.stageId;
-  return (EXECUTION_STAGE_WAKE_REASONS as readonly string[]).includes(String(seed.wakeReason)) && stageId != null &&
-    commentIdsOf(payload).length === 0 && payload.mutation !== "interaction" && String(seed.resumeIntent) !== "true" &&
-    !INTERACTION_CONTINUATION_CONTEXT_KEYS.some(key => key in seed);
-}
-
-type Row = { id: string; agentId: string; status: string; updatedAt: number; payload: Record<string, unknown> };
-
-function scanPass(rows: Row[], issue: ReturnType<typeof reviewIssue>, now: number) {
-  const selected = rows
-    .filter(row => row.status === "deferred_issue_execution")
-    .filter(row => issue.assigneeAgentId === row.agentId || seedOf(row.payload).wakeReason === "issue_comment_mentioned" ||
-      parkedStagePredicate(row.payload))
-    .filter(row => commentIdsOf(row.payload).length > 0 || row.payload.mutation === "interaction" || parkedStagePredicate(row.payload))
-    .sort((a, b) => a.updatedAt - b.updatedAt)
-    .slice(0, 50);
-  const wentOn: string[] = [];
-  for (const row of selected) {
-    const promotesOtherWork = commentIdsOf(row.payload).length > 0;
-    const action = decideParkedStageScan({ wake: row, issue }, promotesOtherWork);
-    if (action.kind === "cancel") { row.status = "cancelled"; continue; }
-    if (action.kind === "store") { row.payload = action.payload; row.updatedAt = now; continue; }
-    const current = decideExecutionWakeFreshness({ wake: row, issue }) === "current";
-    if (!current && !promotesOtherWork) continue;
-    row.updatedAt = now;
-    wentOn.push(row.id);
-  }
-  return wentOn;
-}
-
 describe("stranded-queue scan: a stale stage merged with a run liveness continuation", () => {
   const issue = reviewIssue("stage-current");
 
@@ -158,7 +122,6 @@ describe("stranded-queue scan: a stale stage merged with a run liveness continua
     expect(seedOf(action.payload)).not.toHaveProperty("executionStage");
     expect(seedOf(action.payload)).toMatchObject({ wakeReason: "run_liveness_continuation", livenessContinuationSourceRunId: "run-0" });
     expect(action.payload).toMatchObject({ sourceRunId: "run-0", livenessState: "plan_only" });
-    expect(parkedStagePredicate(action.payload)).toBe(false);
   });
 
   it("leaves a stale stage to the drain when the scan promotes other work on the wake", () => {
@@ -173,37 +136,6 @@ describe("stranded-queue scan: a stale stage merged with a run liveness continua
       .toEqual({ kind: "none" });
     expect(decideParkedStageScan({ wake: { agentId: reviewer, payload: merged(livenessArrival(), stageArrival("stage-current")) }, issue }, false))
       .toEqual({ kind: "none" });
-  });
-
-  it("reaches a current stage behind 60 stale mixed wakes in consecutive passes, without replaying or dropping work", () => {
-    const rows: Row[] = [];
-    for (let i = 0; i < 60; i += 1) {
-      rows.push({ id: `mixed-${i}`, agentId: reviewer, status: "deferred_issue_execution", updatedAt: i,
-        payload: merged(livenessArrival(), stageArrival("stage-old")) });
-    }
-    const untouched = merged(stageArrival("stage-old"), livenessArrival());
-    rows.push({ id: "liveness-last", agentId: reviewer, status: "deferred_issue_execution", updatedAt: 59.5, payload: untouched });
-    for (let i = 0; i < 5; i += 1) {
-      rows.push({ id: `stale-${i}`, agentId: reviewer, status: "deferred_issue_execution", updatedAt: 60 + i, payload: unmerged(stageArrival("stage-old")) });
-    }
-    rows.push({ id: "current", agentId: reviewer, status: "deferred_issue_execution", updatedAt: 100, payload: unmerged(stageArrival("stage-current")) });
-
-    const first = scanPass(rows, issue, 1_000);
-    expect(first).toEqual([]);
-    const second = scanPass(rows, issue, 2_000);
-    expect(second).toEqual(["current"]);
-
-    const mixed = rows.filter(row => row.id.startsWith("mixed-"));
-    expect(mixed.every(row => row.status === "deferred_issue_execution")).toBe(true);
-    expect(mixed.every(row => !("executionStage" in row.payload) && !("executionStage" in seedOf(row.payload)))).toBe(true);
-    expect(mixed.every(row => seedOf(row.payload).wakeReason === "run_liveness_continuation" &&
-      seedOf(row.payload).livenessContinuationSourceRunId === "run-0")).toBe(true);
-    expect(rows.filter(row => row.id.startsWith("stale-")).every(row => row.status === "cancelled")).toBe(true);
-    const before = mixed.map(row => row.updatedAt);
-    scanPass(rows, issue, 3_000);
-    expect(mixed.map(row => row.updatedAt)).toEqual(before);
-    const lastRow = rows.find(row => row.id === "liveness-last")!;
-    expect(lastRow).toMatchObject({ status: "deferred_issue_execution", updatedAt: 59.5, payload: untouched });
   });
 });
 
@@ -230,7 +162,6 @@ describe("pause-lifted pass: comments a completed run already received", () => {
     expect(settled.judgedStage).toBe(true);
     expect(seedOf(settled.payload)).toMatchObject({ wakeReason: "execution_review_requested", executionStage: stageOf("stage-current") });
     expect(commentIdsOf(settled.payload)).toEqual([]);
-    expect(parkedStagePredicate(settled.payload)).toBe(true);
   });
 
   it.each([

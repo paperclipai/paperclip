@@ -134,9 +134,15 @@ describePostgres("paused messages that share a receipt with a review stage", () 
     expect(deliveries(comment.id)).toHaveLength(1);
     const first = deliveries(comment.id)[0];
     expect(first.context.wakeCommentIds).not.toContain(other.id);
-    const after = await readWake(mixed.id);
-    expect(after.status === "coalesced" && after.runId === first.runId).toBe(false);
-    expect(deliveries(other.id).length).toBeLessThanOrEqual(1);
+    expect(first.context).not.toHaveProperty("executionStage");
+
+    // The first run completes the issue, so the second comment outlives its stage.
+    const otherDeliveries = deliveries(other.id);
+    expect(otherDeliveries).toHaveLength(1);
+    const [second] = otherDeliveries;
+    expect(second.runId).not.toBe(first.runId);
+    expect(second.context).not.toHaveProperty("executionStage");
+    expect(await readWake(mixed.id)).toMatchObject({ status: "completed", runId: second.runId });
   }, 180_000);
 
 });

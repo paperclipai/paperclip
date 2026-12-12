@@ -3,8 +3,7 @@ import { createAdmitWakeBehindIssueExecution, createReleaseIssueExecution } from
 import { mergeCoalescedContextSnapshot } from "../../../services/heartbeat/run-preparation.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../../services/issue-queued-comment-queue.js";
 import { extractWakeCommentIds } from "../../run-dispatch/index.js";
-import { deferredWakePreservesIndependentContinuation, hasInteractionContinuationWakeContext } from "../domain/context.js";
-import { EXECUTION_STAGE_WAKE_REASONS } from "../domain/execution-wake-freshness.js";
+import { deferredWakePreservesIndependentContinuation } from "../domain/context.js";
 import type { AdmitWakeBehindIssueExecutionInput } from "./use-cases.js";
 import { WakeQueueApplicationError } from "./types.js";
 import type {
@@ -1311,15 +1310,6 @@ describe("releaseIssueExecution: execution-stage wake freshness under the issue 
       }
     });
 
-    function strandedScanSelects(payload: Record<string, unknown>) {
-      const seed = (payload._paperclipWakeContext ?? {}) as Record<string, unknown>;
-      const comments = Array.isArray(seed.wakeCommentIds) ? seed.wakeCommentIds : [];
-      if (comments.length > 0 || payload.mutation === "interaction") return true;
-      const stage = (payload.executionStage ?? seed.executionStage ?? {}) as Record<string, unknown>;
-      return (EXECUTION_STAGE_WAKE_REASONS as readonly unknown[]).includes(seed.wakeReason) && typeof stage.stageId === "string" &&
-        seed.resumeIntent !== true && !hasInteractionContinuationWakeContext(seed);
-    }
-
     describe("kept deferred for a paused agent, then drained again", () => {
       async function pauseThenResume(first: Arrival, second: Arrival, comment: keyof typeof COMMENT, issue = REVIEW_ISSUE) {
         const writer = createFakeAdmissionWriter();
@@ -1365,7 +1355,6 @@ describe("releaseIssueExecution: execution-stage wake freshness under the issue 
           const seed = stored._paperclipWakeContext as Record<string, unknown>;
           expect(seed).toMatchObject({ wakeReason: "execution_review_requested", executionStage: STAGE_CURRENT, source: "issue.execution_stage" });
           expect(seed).not.toHaveProperty("wakeCommentIds");
-          expect(strandedScanSelects(stored)).toBe(true);
 
           expect(resumed.cancelDeferredWake).not.toHaveBeenCalled();
           expect(resumed.claimDeferredWakeForPromotion).toHaveBeenCalledWith(expect.objectContaining({ wakeId: "wake-merged" }));
@@ -1390,7 +1379,6 @@ describe("releaseIssueExecution: execution-stage wake freshness under the issue 
         expect(seed).not.toHaveProperty("executionStage");
         expect(stored).not.toHaveProperty("executionStage");
         expect(seed).toMatchObject({ wakeReason: "issue_commented", wakeCommentIds: ["c1"] });
-        expect(strandedScanSelects(stored)).toBe(true);
 
         const { context } = promotedContext(resumed);
         expect(context).not.toHaveProperty("executionStage");

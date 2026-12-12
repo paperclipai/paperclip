@@ -6,6 +6,7 @@ import {
   carriesWorkBeyondQueuedComments,
   EXECUTION_STAGE_WAKE_REASONS,
   INTERACTION_CONTINUATION_CONTEXT_KEYS,
+  QUEUED_MESSAGES_DELIVERED_REASON,
   settleWakeAfterDeliveredComments,
   STALE_EXECUTION_WAKE_REASON,
 } from "../modules/wake-queue/index.js";
@@ -54,11 +55,9 @@ export function cancelStaleParkedWake(db: Pick<Db, "update">, input: ParkedWakeV
   return writeParkedWakeIfUnchanged(db, input, { status: "cancelled", error: STALE_EXECUTION_WAKE_REASON, finishedAt: input.now });
 }
 
-export const QUEUED_MESSAGES_DELIVERED_ERROR = "Queued messages were already delivered to a completed run";
-
 export function cancelDeliveredParkedWake(db: Pick<Db, "update">, input: ParkedWakeVersions): Promise<boolean> {
   return writeParkedWakeIfUnchanged(db, input,
-    { status: "cancelled", error: QUEUED_MESSAGES_DELIVERED_ERROR, finishedAt: input.now });
+    { status: "cancelled", error: QUEUED_MESSAGES_DELIVERED_REASON, finishedAt: input.now });
 }
 
 export function storeParkedWakePayload(

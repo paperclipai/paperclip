@@ -1561,13 +1561,20 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       expect(deps.releaseIssueExecutionAndPromote).not.toHaveBeenCalled();
     });
 
-  it("does not let more than a page of stale parked wakes hide a valid one", async () => {
+  it.each([false, true])("reaches a valid wake behind a page of stale stages (with liveness: %s)", async withLiveness => {
     const { company, issue, reviewer, agent, run, pending } = await parkedReviewWake();
     const base = Date.now() - 600_000;
-    const stale = await db.insert(agentWakeupRequests).values(Array.from({ length: 55 }, (_, index) => ({
+    function stalePayload(index: number) {
+      const payload = parkedReviewPayload(issue.id, `old-stage-${index}`);
+      if (!withLiveness) return payload;
+      return { ...payload, sourceRunId: run.id, livenessState: "plan_only", continuationAttempt: 1,
+        _paperclipWakeContext: { ...payload._paperclipWakeContext, livenessContinuationSourceRunId: run.id,
+          livenessContinuationAttempt: 1, livenessContinuationInstruction: "Take the next step." } };
+    }
+    const stale = await db.insert(agentWakeupRequests).values(Array.from({ length: 60 }, (_, index) => ({
       companyId: company.id, agentId: reviewer.id, source: "assignment", triggerDetail: "system",
       reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "agent",
-      requestedByActorId: agent.id, payload: parkedReviewPayload(issue.id, `old-stage-${index}`),
+      requestedByActorId: agent.id, payload: stalePayload(index),
       requestedAt: new Date(base + index), updatedAt: new Date(base + index),
     }))).returning({ id: agentWakeupRequests.id });
     const deps = callbacks(db);
@@ -1579,8 +1586,17 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       expect.objectContaining({ id: run.id }), { suppressImmediateRecovery: true, resumeStrandedQueue: true },
     );
     const staleRows = await db.select().from(agentWakeupRequests).where(inArray(agentWakeupRequests.id, stale.map(row => row.id)));
-    expect(staleRows).toHaveLength(55);
-    expect(staleRows.every(row => row.status === "cancelled" && row.runId === null)).toBe(true);
+    expect(staleRows).toHaveLength(60);
+    for (const row of staleRows) {
+      expect(row).toMatchObject({ status: withLiveness ? "deferred_issue_execution" : "cancelled", runId: null });
+      if (withLiveness) {
+        expect(row.payload).not.toHaveProperty("executionStage");
+        expect(row.payload?._paperclipWakeContext).not.toHaveProperty("executionStage");
+        expect(row.payload?._paperclipWakeContext).toMatchObject({
+          wakeReason: "run_liveness_continuation", livenessContinuationSourceRunId: run.id,
+        });
+      }
+    }
     expect(await readWake(pending.id)).toMatchObject({ status: "deferred_issue_execution" });
   });
 
