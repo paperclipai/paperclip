@@ -189,12 +189,15 @@ describe("runner API catalog", () => {
     expect(operation.authorization.actor).toBeTruthy();
   });
 
-  it("adds the deployment prefix to internal Runner API requests when it matches /api", () => {
-    vi.stubEnv("PAPERCLIP_BASE_PATH", "/api");
+  it.each([
+    ["/api", "/api/api/companies/company-a/projects"],
+    ["/paperclip", "/paperclip/api/companies/company-a/projects"],
+  ])("adds the %s deployment prefix to internal Runner API requests", (prefix, expectedPath) => {
+    vi.stubEnv("PAPERCLIP_BASE_PATH", prefix);
     try {
       const operation = runnerApiOperation(projects);
       const url = runnerApiUrl(operation, { operationId: projects }, context, "http://127.0.0.1:3100");
-      expect(url.pathname).toBe("/api/api/companies/company-a/projects");
+      expect(url.pathname).toBe(expectedPath);
     } finally {
       vi.unstubAllEnvs();
     }
