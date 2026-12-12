@@ -1808,6 +1808,12 @@ export async function startSandboxCallbackBridgeServer(input: {
       ? readyData.baseUrl.trim()
       : `http://${host}:${port}`;
 
+  const readyPid =
+    typeof readyData.pid === "number" && Number.isInteger(readyData.pid) && readyData.pid > 0
+      ? String(readyData.pid)
+      : "";
+  const entrypointBasename = path.posix.basename(remoteEntrypoint);
+
   return {
     baseUrl,
     host,
@@ -1819,8 +1825,24 @@ export async function startSandboxCallbackBridgeServer(input: {
         command: shellCommand,
         args: shellCommandArgs(
           [
+            "pid=\"\"",
             `if [ -s ${shellQuote(directories.pidFile)} ]; then`,
             `  pid="$(cat ${shellQuote(directories.pidFile)})"`,
+            "fi",
+            // The session runtime directory can be removed before stop()
+            // runs, leaving nothing to read. Fall back to the pid the
+            // bridge reported at readiness, after verifying the process is
+            // still running this bridge's entrypoint.
+            ...(readyPid
+              ? [
+                  "if [ -z \"$pid\" ] || ! kill -0 \"$pid\" 2>/dev/null; then",
+                  `  if ps -p ${shellQuote(readyPid)} -o args= 2>/dev/null | grep -F -e ${shellQuote(entrypointBasename)} > /dev/null 2>&1; then`,
+                  `    pid=${shellQuote(readyPid)}`,
+                  "  fi",
+                  "fi",
+                ]
+              : []),
+            "if [ -n \"$pid\" ]; then",
             "  kill \"$pid\" 2>/dev/null || true",
             "  i=0",
             "  while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 40 ]; do",
