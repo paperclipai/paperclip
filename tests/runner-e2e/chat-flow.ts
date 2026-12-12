@@ -359,7 +359,7 @@ export function assertChatHandoff(
     );
   }
 }
-export async function sendChatMessage(page: Page, message: string, remainingBudget?: () => number) {
+export async function sendChatMessage(page: Page, message: string, remainingBudget?: () => number, beforeSubmit?: () => Promise<void>) {
   const options = () => remainingBudget ? { timeout: remainingBudget() } : {};
   const composer = page.getByTestId("task-chat-composer-input").last();
   await expect(composer).toBeVisible(options());
@@ -367,7 +367,12 @@ export async function sendChatMessage(page: Page, message: string, remainingBudg
     .locator('[contenteditable="true"], textarea')
     .first()
     .fill(message, options());
-  await page.getByTestId("task-chat-composer-send").last().click(options());
+  const send = page.getByTestId("task-chat-composer-send").last();
+  if (beforeSubmit) {
+    await send.click({ ...options(), trial: true });
+    await beforeSubmit();
+  }
+  await send.click(options());
   remainingBudget?.();
 }
 

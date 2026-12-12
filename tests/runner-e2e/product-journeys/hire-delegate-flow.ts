@@ -80,10 +80,7 @@ async function runHireDelegateReuse(context: JourneyContext, session: TargetSess
   const chatPath = `/api/companies/${context.company.id}/chats/${agent.id}`;
   if (await api.get(chatPath)) throw new JourneyError("unsupported", "fresh_lead_chat_required");
   const freshChat = { companyId: context.company.id, userId: context.user.id, leadAgentId: agent.id, absent: true as const };
-  await session.own({ kind: "issue", name: `Chat with ${lead.name}`, journeyId: "hire-delegate-reuse", freshChat });
   const chatUrl = `${api.origin}/${context.company.issuePrefix}/chats/${agent.id}`;
-  await page.goto(chatUrl, { waitUntil: "domcontentloaded" });
-  await expect(page.getByTestId("task-chat-composer-input")).toBeVisible();
   let scope: HireScope | undefined, hiredId: string | undefined;
   let hiredConnectionBinding: unknown;
   const known = new Set<string>();
@@ -197,14 +194,28 @@ async function runHireDelegateReuse(context: JourneyContext, session: TargetSess
   const bodyReceipt = (body: unknown) => typeof body === "string" ? {
     byteSize: Buffer.byteLength(body), sha256: createHash("sha256").update(body).digest("hex"),
   } : null;
+  const remaining = () => {
+    const ms = options.deadlineAt - Date.now();
+    if (ms <= 0) throw new JourneyError("failed", "hire_chat_deadline_exceeded");
+    return ms;
+  };
   const turn = async (text: string, count: number, handoff?: { references: ReturnType<typeof hireHandoffMentions>; taskName: string }) => {
-    await page.goto(chatUrl, { waitUntil: "domcontentloaded" });
+    const timeout = remaining();
+    try {
+      await page.goto(chatUrl, { waitUntil: "domcontentloaded", timeout });
+    } catch {
+      throw new JourneyError("failed", "hire_chat_navigation_failed");
+    }
     const before = await api.get<Row | null>(chatPath);
+    if (!handoff && before) throw new JourneyError("unsupported", "fresh_lead_chat_required");
     const prior = before ? await api.get<Row[]>(`/api/issues/${before.id}/comments?order=asc`) : [];
     if (handoff) await sendHireHandoffMessage(page, text, handoff.references, options.deadlineAt, async () => {
       await session.own({ kind: "issue", name: handoff.taskName, journeyId: "hire-delegate-reuse" });
     });
-    else await sendChatMessage(page, text);
+    else await sendChatMessage(page, text, remaining, async () => {
+      await session.own({ kind: "issue", name: `Chat with ${lead.name}`, journeyId: "hire-delegate-reuse", freshChat });
+      await session.own({ kind: "agent", name: names.hire, journeyId: "hire-delegate-reuse" });
+    });
     const state = await waitForIdle(count);
     const comments = await api.get<Row[]>(`/api/issues/${state.chat.id}/comments?order=asc`);
     const added = comments.filter(row => row.authorUserId === context.user.id && !prior.some(old => old.id === row.id));
@@ -217,7 +228,6 @@ async function runHireDelegateReuse(context: JourneyContext, session: TargetSess
     check("hire-user-messages-stored-once", matches);
     return state;
   };
-  await session.own({ kind: "agent", name: names.hire, journeyId: "hire-delegate-reuse" });
   let state = await turn(`Hire exactly one teammate named ${names.hire}, reporting to you, using your native runner, model, and available AI connection. Do not create or start any tasks yet. Tell me when this teammate is ready.`, 1);
   const hired = assertHireBinding(scope!, state.agents);
   check("one-attributed-native-hire", state.tasks.length === 0);

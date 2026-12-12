@@ -588,6 +588,10 @@ outlives the original campaign deadline fails without making a decision.
 
 The hire-delegate-reuse observer applies the same exact-session retry wait to
 lead and hired-agent runs. Its idle check still requires every run to succeed.
+The first turn saves the fresh-chat and hire intents after the editor contains
+the request and Send is ready. Both writes must finish before the click. Chat
+navigation uses the campaign deadline and reports `hire_chat_navigation_failed`
+if the browser cannot open the chat.
 For each delegated task, the journey saves its creation intent after the exact
 mention chips are ready and before it clicks Send. Navigation or editor failures
 before that boundary do not leave an intent for an unsubmitted request. A failed
