@@ -112,7 +112,7 @@ export function SpekoPhoneLineForm({configuration, callbackPhoneNumber, loading,
 export function SpekoPhoneLine({companyId, endpointId}: {companyId: string; endpointId: string}) {
   const queryClient = useQueryClient(), key = ["speko-phone-line", companyId, endpointId];
   const query = useQuery({queryKey: key, queryFn: () => voicePhoneApi.configuration(companyId, endpointId)});
-  const callbackQuery = useQuery({queryKey: ["speko-callback-preference", companyId, endpointId], queryFn: () => voiceCallbacksApi.get(companyId, endpointId)});
+  const callbackQuery = useQuery({queryKey: ["speko-callback", companyId, endpointId], queryFn: () => voiceCallbacksApi.get(companyId, endpointId)});
   const mutation = useMutation({mutationFn: (input: {numberId: string; enabled: boolean; guestIntake?: boolean; lowTrustEnvironmentId?: string | null; callerAllowlistEnabled?: boolean; allowedCallerNumbers?: string[]}) => voicePhoneApi.save(companyId, endpointId, input), onSuccess: data => queryClient.setQueryData(key, data)});
   return <SpekoPhoneLineForm configuration={query.data} callbackPhoneNumber={callbackQuery.data?.phoneNumber ?? null} loading={query.isLoading} saving={mutation.isPending} saved={mutation.isSuccess} error={(mutation.error ?? query.error)?.message} onRefresh={() => void query.refetch()} onSave={input => mutation.mutate(input)} />;
 }
