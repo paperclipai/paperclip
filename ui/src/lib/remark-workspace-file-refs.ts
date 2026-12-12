@@ -17,6 +17,7 @@ type MarkdownNode = {
   type: string;
   value?: string;
   url?: string;
+  identifier?: string;
   children?: MarkdownNode[];
 };
 
@@ -75,6 +76,40 @@ function createWorkspaceFileLinkNode(ref: ParsedWorkspaceFileRef): MarkdownNode 
   };
 }
 
+const WINDOWS_ABSOLUTE_PATH_RE = /^[A-Za-z]:[\\/]/;
+const URI_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+const POSIX_FILESYSTEM_ROOT_RE =
+  /^\/(?:Applications|Library|Network|System|Users|Volumes|boot|cores|dev|etc|home|media|mnt|net|opt|private|root|srv|tmp|usr|var)(?:\/|$)/;
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+export function localFilesystemPathFromHref(href: string | null | undefined): string | null {
+  if (typeof href !== "string") return null;
+  const trimmed = href.trim();
+  if (!trimmed) return null;
+  if (trimmed.toLowerCase().startsWith("file://")) {
+    try {
+      const parsed = new URL(trimmed);
+      const pathname = safeDecodeURIComponent(parsed.pathname);
+      const display = parsed.hostname ? `//${parsed.hostname}${pathname}` : pathname;
+      return display.length > 1 ? display : null;
+    } catch {
+      return null;
+    }
+  }
+  const decoded = safeDecodeURIComponent(trimmed);
+  if (WINDOWS_ABSOLUTE_PATH_RE.test(decoded) || decoded.startsWith("\\\\")) return decoded;
+  if (decoded === "~" || decoded.startsWith("~/")) return decoded;
+  if (URI_SCHEME_RE.test(decoded)) return null;
+  return POSIX_FILESYSTEM_ROOT_RE.test(decoded) ? decoded : null;
+}
+
 function parseSingleInlineCodeFileRef(node: MarkdownNode): ParsedWorkspaceFileRef | null {
   if (!Array.isArray(node.children) || node.children.length !== 1) return null;
   const [child] = node.children;
@@ -128,6 +163,11 @@ function rewriteMarkdownTree(node: MarkdownNode, resolve: WorkspaceFileRefResolv
 
   const nextChildren: MarkdownNode[] = [];
   for (const child of node.children) {
+    if (child.type === "link" && typeof child.url === "string") {
+      const destRef = parseWorkspaceFileRef(safeDecodeURIComponent(child.url));
+      const resolvedDest = destRef ? openableRef(destRef, resolve) : null;
+      if (resolvedDest) child.url = buildWorkspaceFileHref(resolvedDest);
+    }
     if (child.type === "inlineCode" && typeof child.value === "string") {
       const ref = parseWorkspaceFileRef(child.value);
       const resolved = ref ? openableRef(ref, resolve) : null;
@@ -153,6 +193,49 @@ export function createRemarkWorkspaceFileRefs(resolve: WorkspaceFileRefResolver)
   return function remarkWorkspaceFileRefs() {
     return (tree: MarkdownNode) => {
       rewriteMarkdownTree(tree, resolve);
+    };
+  };
+}
+
+function collectLinkDefinitions(node: MarkdownNode, out: Map<string, string>) {
+  if (node.type === "definition" && typeof node.identifier === "string" && typeof node.url === "string") {
+    const key = node.identifier.toLowerCase();
+    if (!out.has(key)) out.set(key, node.url);
+  }
+  node.children?.forEach((child) => collectLinkDefinitions(child, out));
+}
+
+function demoteLocalFileLinkChildren(node: MarkdownNode, definitions: Map<string, string>) {
+  if (!Array.isArray(node.children) || node.children.length === 0) return;
+  const nextChildren: MarkdownNode[] = [];
+  for (const child of node.children) {
+    const destination = child.type === "link" && typeof child.url === "string"
+      ? child.url
+      : child.type === "linkReference" && typeof child.identifier === "string"
+        ? definitions.get(child.identifier.toLowerCase())
+        : undefined;
+    const localPath = destination === undefined ? null : localFilesystemPathFromHref(destination);
+    if (localPath) {
+      nextChildren.push(
+        ...(child.children ?? []),
+        { type: "text", value: " (" },
+        { type: "inlineCode", value: localPath },
+        { type: "text", value: ")" },
+      );
+      continue;
+    }
+    demoteLocalFileLinkChildren(child, definitions);
+    nextChildren.push(child);
+  }
+  node.children = nextChildren;
+}
+
+export function createRemarkLocalFileLinkDemotion() {
+  return function remarkLocalFileLinkDemotion() {
+    return (tree: MarkdownNode) => {
+      const definitions = new Map<string, string>();
+      collectLinkDefinitions(tree, definitions);
+      demoteLocalFileLinkChildren(tree, definitions);
     };
   };
 }
