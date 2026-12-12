@@ -40,10 +40,20 @@ describe.skipIf(process.platform !== "linux")("artifact filesystem installation"
     }
   });
 
-  it.each(["../escape", "/tmp/escape", "a/../escape", "a//escape", "a\\escape", ".paperclip/state", ".git/config", ".paperclip-artifact-owned"])("rejects destination %s before dispatch", async destination => {
+  it.each(["../escape", "/tmp/escape", "a/../escape", "a//escape", "a\\escape", ".paperclip/state", ".git/config", ".paperclip-artifact-owned", ".paperclip-inbound/section-removal.png", ".PAPERCLIP-INBOUND/run/file.png", "docs/.paperclip-inbound/file.png"])("rejects destination %s before dispatch", async destination => {
     const runner = { execute: vi.fn(execute) };
     await expect(createArtifactInstaller(root, runner)({ ...request(), destination })).rejects.toThrow("path_denied");
     expect(runner.execute).not.toHaveBeenCalled();
+  });
+
+  it("still verifies a saved download under the staging directory during recovery", async () => {
+    await mkdir(join(root, "docs", ".paperclip-inbound"), { recursive: true });
+    await writeFile(join(root, "docs", ".paperclip-inbound", "file.png"), bytes);
+    const runner = { execute: vi.fn(execute) };
+    const install = createArtifactInstaller(root, runner);
+    await expect(install({ ...request(), destination: "docs/.paperclip-inbound/file.png", verifyOnly: true })).resolves.toBeUndefined();
+    expect(runner.execute).toHaveBeenCalled();
+    await expect(install({ ...request(), destination: "docs/.paperclip-inbound/other.png" })).rejects.toThrow("path_denied");
   });
 
   it("rejects parent and destination symlinks and preserves their targets", async () => {
@@ -138,7 +148,7 @@ describe("plugin workspace artifact installation", () => {
     expect(input.authorize).toHaveBeenCalledTimes(2);
   });
 
-  it.each(["../escape", "/tmp/escape", "a/../escape", "a//escape", "a\\escape", ".paperclip/state", ".git/config", ".paperclip-artifact-owned"])("rejects destination %s before dispatch", async destination => {
+  it.each(["../escape", "/tmp/escape", "a/../escape", "a//escape", "a\\escape", ".paperclip/state", ".git/config", ".paperclip-artifact-owned", ".paperclip-inbound/section-removal.png", "docs/.PAPERCLIP-INBOUND/file.png"])("rejects destination %s before dispatch", async destination => {
     const write = vi.fn(async () => "created" as const);
     await expect(createPluginArtifactInstaller(write)({ ...request(), destination })).rejects.toThrow("path_denied");
     expect(write).not.toHaveBeenCalled();
@@ -158,6 +168,12 @@ describe("plugin workspace artifact installation", () => {
     const lateDenial = request();
     lateDenial.authorize.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("revoked"));
     await expect(createPluginArtifactInstaller(async () => "created")(lateDenial)).rejects.toBeInstanceOf(SemanticToolOutcomeUnknownError);
+  });
+
+  it("verifies a saved download under the staging directory during recovery", async () => {
+    const write = vi.fn(async () => "identical" as const);
+    await createPluginArtifactInstaller(write)({ ...request(), destination: "docs/.paperclip-inbound/file.png", verifyOnly: true });
+    expect(write).toHaveBeenCalledWith(expect.objectContaining({ path: "docs/.paperclip-inbound/file.png", mode: "verify" }));
   });
 
   it("verifies a retry without creating", async () => {

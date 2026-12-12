@@ -99,8 +99,9 @@ const localRunner: Pick<CommandManagedRuntimeRunner, "execute"> = {
   }),
 };
 
-const deniedDestination = (destination: string) => posix.isAbsolute(destination) || /[\u0000-\u001f\u007f\\]/u.test(destination)
-  || destination.split("/").some(part => !part || part === "." || part === ".." || part.toLowerCase() === ".paperclip" || part === ".git" || part.startsWith(".paperclip-artifact-"));
+const deniedDestination = (destination: string, verifyOnly?: boolean) => posix.isAbsolute(destination) || /[\u0000-\u001f\u007f\\]/u.test(destination)
+  || destination.split("/").some(part => !part || part === "." || part === ".." || part.toLowerCase() === ".paperclip" || part === ".git" || part.startsWith(".paperclip-artifact-"))
+  || (!verifyOnly && destination.split("/").some(part => part.toLowerCase() === ".paperclip-inbound"));
 const assertArtifactIdentity = (input: ArtifactInstall) => {
   if (input.bytes.length !== input.byteSize || createHash("sha256").update(input.bytes).digest("hex") !== input.sha256) throw new Error("artifact_install_identity_mismatch");
 };
@@ -110,7 +111,7 @@ const unconfirmed = (error: unknown) => new SemanticToolOutcomeUnknownError("Art
 export function createArtifactInstaller(workspaceRoot: string, runner: Pick<CommandManagedRuntimeRunner, "execute"> = localRunner): ArtifactInstaller {
   return async input => {
     if (!posix.isAbsolute(workspaceRoot) || workspaceRoot.split("/").some(part => part === ".." || part === ".") || /[\u0000-\u001f\u007f\\]/u.test(workspaceRoot)
-      || deniedDestination(input.destination)) throw new Error("artifact_install_path_denied");
+      || deniedDestination(input.destination, input.verifyOnly)) throw new Error("artifact_install_path_denied");
     assertArtifactIdentity(input);
     const scratch = `.paperclip-artifact-${randomUUID()}`;
     const run = async (phase: string) => {
@@ -147,7 +148,7 @@ export type PluginWorkspaceFileWrite = (file: { path: string; bytes: Buffer; byt
  */
 export function createPluginArtifactInstaller(write: PluginWorkspaceFileWrite): ArtifactInstaller {
   return async input => {
-    if (deniedDestination(input.destination)) throw new Error("artifact_install_path_denied");
+    if (deniedDestination(input.destination, input.verifyOnly)) throw new Error("artifact_install_path_denied");
     assertArtifactIdentity(input);
     const send = async (mode: "create" | "verify") => {
       const outcome = await write({ path: input.destination, bytes: input.bytes, byteSize: input.byteSize, sha256: input.sha256, mode })
