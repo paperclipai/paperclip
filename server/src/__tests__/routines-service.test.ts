@@ -3495,4 +3495,151 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
 
     expect(run).toMatchObject({ source: "webhook", status: "issue_created" });
   });
+
+  async function runBeforeDeadlockTimeout<T>(operation: Promise<T>, timeoutMs = 5_000): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        void db
+          .execute(
+            sql`select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname = current_database() and state <> 'idle'`,
+          )
+          .catch(() => undefined);
+        reject(new Error(`Routine dispatch timed out after ${timeoutMs}ms (possible database pool deadlock)`));
+      }, timeoutMs);
+    });
+    try {
+      return await Promise.race([operation, timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      await operation.catch(() => undefined);
+    }
+  }
+
+  it("dispatches a manual agent-run routine with a parent task without deadlocking", async () => {
+    const { companyId, agentId, issueSvc, projectId, svc } = await seedFixture();
+    const parent = await issueSvc.create(companyId, {
+      projectId,
+      title: "Parent task",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    const childRoutine = await svc.create(
+      companyId,
+      {
+        projectId,
+        goalId: null,
+        parentIssueId: parent.id,
+        title: "Child routine",
+        description: "Run under parent task",
+        assigneeAgentId: agentId,
+        priority: "medium",
+        status: "active",
+        concurrencyPolicy: "coalesce_if_active",
+        catchUpPolicy: "skip_missed",
+        variables: [],
+      },
+      { agentId },
+    );
+
+    const run = await runBeforeDeadlockTimeout(
+      svc.runRoutine(childRoutine.id, { source: "manual" }, { agentId }),
+    );
+
+    expect(run.status).toBe("issue_created");
+    expect(run.linkedIssueId).toBeTruthy();
+    const [createdIssue] = await db
+      .select({ id: issues.id, parentId: issues.parentId })
+      .from(issues)
+      .where(eq(issues.id, run.linkedIssueId!));
+    expect(createdIssue).toMatchObject({ id: run.linkedIssueId, parentId: parent.id });
+
+    await expect(
+      db.update(issues).set({ title: "Parent task updated" }).where(eq(issues.id, parent.id)),
+    ).resolves.toBeDefined();
+  });
+
+  it("dispatches a scheduled agent-authored routine with a parent task without deadlocking", async () => {
+    const { companyId, agentId, issueSvc, projectId, svc } = await seedFixture();
+    const authorAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: authorAgentId,
+      companyId,
+      name: "RoutineAuthor",
+      role: "engineer",
+      status: "active",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const parent = await issueSvc.create(companyId, {
+      projectId,
+      title: "Scheduled parent task",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    const scheduledRoutine = await svc.create(
+      companyId,
+      {
+        projectId,
+        goalId: null,
+        parentIssueId: parent.id,
+        title: "Scheduled child routine",
+        description: "Scheduled run under parent task",
+        assigneeAgentId: agentId,
+        priority: "medium",
+        status: "active",
+        concurrencyPolicy: "always_enqueue",
+        catchUpPolicy: "skip_missed",
+        variables: [],
+      },
+      { agentId: authorAgentId },
+    );
+    const { trigger } = await svc.createTrigger(
+      scheduledRoutine.id,
+      {
+        kind: "schedule",
+        enabled: true,
+        cronExpression: "* * * * *",
+        timezone: "UTC",
+      },
+      { agentId: authorAgentId },
+    );
+    const tickAt = new Date();
+    await db
+      .update(routineTriggers)
+      .set({ nextRunAt: new Date(tickAt.getTime() - 1_000) })
+      .where(eq(routineTriggers.id, trigger.id));
+
+    const result = await runBeforeDeadlockTimeout(svc.tickScheduledTriggers(tickAt));
+    expect(result).toEqual({ triggered: 1 });
+
+    const [createdRun] = await db
+      .select()
+      .from(routineRuns)
+      .where(eq(routineRuns.routineId, scheduledRoutine.id));
+    expect(createdRun).toMatchObject({ source: "schedule", status: "issue_created" });
+    expect(createdRun?.linkedIssueId).toBeTruthy();
+
+    const [createdIssue] = await db
+      .select({ id: issues.id, parentId: issues.parentId })
+      .from(issues)
+      .where(eq(issues.id, createdRun!.linkedIssueId!));
+    expect(createdIssue).toMatchObject({ id: createdRun!.linkedIssueId, parentId: parent.id });
+
+    await db
+      .update(agents)
+      .set({ permissions: { interactions: { canAssignTasksToAgents: false } } })
+      .where(eq(agents.id, authorAgentId));
+    await expect(
+      svc.runRoutine(scheduledRoutine.id, { source: "api" }, {}),
+    ).rejects.toMatchObject({
+      status: 403,
+      details: expect.objectContaining({
+        permission: "canAssignTasksToAgents",
+        actorAgentId: authorAgentId,
+      }),
+    });
+  });
 });
