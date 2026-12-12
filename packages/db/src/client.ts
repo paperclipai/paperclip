@@ -793,6 +793,44 @@ async function runInTransaction(sql: SqlExecutor, action: () => Promise<void>): 
   }
 }
 
+const DEADLOCK_DETECTED = "40P01";
+const MIGRATION_DEADLOCK_MAX_ATTEMPTS = 5;
+const MIGRATION_DEADLOCK_BASE_DELAY_MS = 250;
+const MIGRATION_DEADLOCK_MAX_DELAY_MS = 4_000;
+
+export type MigrationTransactionRetryOptions = {
+  maxAttempts?: number;
+  sleep?: (ms: number) => Promise<void>;
+};
+
+/**
+ * Runs one migration transaction. Migrations can run while the app serves
+ * traffic. PostgreSQL can then choose the migration as a deadlock victim. The
+ * victim's whole transaction rolls back, including its history row, so it is
+ * safe to run again from its start. Other failures are not retried.
+ */
+export async function runMigrationTransaction(
+  sql: SqlExecutor,
+  action: () => Promise<void>,
+  options: MigrationTransactionRetryOptions = {},
+): Promise<void> {
+  const maxAttempts = Math.max(1, options.maxAttempts ?? MIGRATION_DEADLOCK_MAX_ATTEMPTS);
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await runInTransaction(sql, action);
+      return;
+    } catch (error) {
+      const code = typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined;
+      if (code !== DEADLOCK_DETECTED || attempt >= maxAttempts) throw error;
+      const backoff = Math.min(MIGRATION_DEADLOCK_MAX_DELAY_MS, MIGRATION_DEADLOCK_BASE_DELAY_MS * 2 ** (attempt - 1));
+      const delay = backoff + Math.floor(Math.random() * MIGRATION_DEADLOCK_BASE_DELAY_MS);
+      console.warn(`Migration transaction was a deadlock victim; retrying (${attempt}/${maxAttempts - 1}) in ${delay}ms`);
+      await sleep(delay);
+    }
+  }
+}
+
 async function latestMigrationCreatedAt(
   sql: SqlExecutor,
   qualifiedTable: string,
@@ -1048,7 +1086,7 @@ async function applyPendingMigrationsManually(
             || await migrationHistoryEntryExists(sql, qualifiedTable, columnNames, repairFile, repairHash)) {
             throw new Error("Project environment migration pair does not match the qualified overlap repair");
           }
-          await runInTransaction(sql, async () => {
+          await runMigrationTransaction(sql, async () => {
             await sql.unsafe('LOCK TABLE "public"."projects" IN ACCESS EXCLUSIVE MODE');
             await sql.unsafe(`CREATE TEMP TABLE paperclip_project_environment_overlap ON COMMIT DROP AS
               SELECT id, environment_id FROM "public"."projects" WHERE environment_id IS NOT NULL`);
@@ -1062,7 +1100,7 @@ async function applyPendingMigrationsManually(
         } else if (MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS.has(migrationFile)) {
           await applyMigration();
         } else {
-          await runInTransaction(sql, applyMigration);
+          await runMigrationTransaction(sql, applyMigration);
         }
       }
     } finally {
