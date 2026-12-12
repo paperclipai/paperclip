@@ -53,7 +53,7 @@ export function formatDate(date: Date | string): string {
 
 export function formatDateTime(
   date: Date | string,
-  options: { includeSeconds?: boolean; includeYear?: boolean } = {},
+  options: { includeSeconds?: boolean; includeYear?: boolean; includeTimeZone?: boolean } = {},
 ): string {
   return new Date(date).toLocaleString("en-US", {
     month: "short",
@@ -62,6 +62,7 @@ export function formatDateTime(
     hour: "numeric",
     minute: "2-digit",
     ...(options.includeSeconds ? { second: "2-digit" as const } : {}),
+    ...(options.includeTimeZone ? { timeZoneName: "short" as const } : {}),
   });
 }
 
@@ -250,6 +251,10 @@ export function financeDirectionDisplayName(direction: FinanceDirection): string
 /** Build an issue URL using the human-readable identifier when available. */
 export function issueUrl(issue: { id: string; identifier?: string | null }): string {
   return `/issues/${issue.identifier ?? issue.id}`;
+}
+
+export function issueOriginRoutineId(issue: { originKind?: string | null; originId?: string | null } | undefined): string | null {
+  return issue?.originKind === "routine_execution" ? issue.originId || null : null;
 }
 
 /** Build an agent route URL using the short URL key when available. */

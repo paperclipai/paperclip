@@ -21,7 +21,9 @@ import { formatAssigneeUserLabel } from "../lib/assignees";
 import type { InboxIssueColumn } from "../lib/inbox";
 import { cn } from "../lib/utils";
 import { timeAgo } from "../lib/timeAgo";
+import { issueUpdatedTime } from "../lib/issue-filters";
 import { Identity } from "./Identity";
+import { UnifiedRowLabelsCell } from "./UnifiedLabels";
 import { StatusIcon } from "./StatusIcon";
 import { Badge } from "@/components/ui/badge";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
@@ -43,8 +45,8 @@ const issueColumnLabels: Record<InboxIssueColumn, string> = {
 const issueColumnDescriptions: Record<InboxIssueColumn, string> = {
   status: "Task state chip on the left edge.",
   id: "Ticket identifier like PAP-1009.",
-  assignee: "Responsible agent or board user.",
-  kickedOffBy: "Board user or agent who created the task.",
+  assignee: "Responsible agent or user.",
+  kickedOffBy: "User or agent who created the task.",
   project: "Linked project pill with its color.",
   workspace: "Execution or project workspace used for the task.",
   parent: "Parent task identifier and title.",
@@ -66,7 +68,7 @@ export function issueColumnDescription(
 }
 
 export function issueActivityTimestamp(issue: Issue): string {
-  return timeAgo(issue.lastActivityAt ?? issue.lastExternalCommentAt ?? issue.updatedAt);
+  return timeAgo(issueUpdatedTime(issue));
 }
 
 export function issueActivityText(issue: Issue): string {
@@ -437,27 +439,13 @@ export function InboxIssueTrailingColumns({
         }
 
         if (column === "labels") {
-          if ((issue.labels ?? []).length > 0) {
+          const hasUnifiedLabels =
+            (issue.labels ?? []).length > 0 ||
+            Object.keys(issue.kvLabels ?? {}).length > 0;
+          if (hasUnifiedLabels) {
             return (
               <span key={column} className="flex min-w-0 items-center gap-1 overflow-hidden">
-                {(issue.labels ?? []).slice(0, 2).map((label) => (
-                  <Badge variant="outline"
-                    key={label.id}
-                    className="min-w-0 max-w-full px-1.5 py-0 text-(length:--text-nano)"
-                    style={{
-                      borderColor: label.color,
-                      color: pickTextColorForPillBg(label.color, 0.12),
-                      backgroundColor: `${label.color}1f`,
-                    }}
-                  >
-                    <span className="truncate">{label.name}</span>
-                  </Badge>
-                ))}
-                {(issue.labels ?? []).length > 2 ? (
-                  <span className="shrink-0 text-(length:--text-nano) font-medium text-muted-foreground">
-                    +{(issue.labels ?? []).length - 2}
-                  </span>
-                ) : null}
+                <UnifiedRowLabelsCell issue={issue} maxVisible={2} />
               </span>
             );
           }

@@ -35,6 +35,7 @@ export interface ExecutionAgentQueue {
   agentName: string;
   /** The agent's concurrency limit (runtimeConfig.heartbeat.maxConcurrentRuns, as enforced). */
   maxConcurrentRuns: number;
+  concurrencyConfigurable?: boolean;
   /** The agent's runs that are running now. */
   runningCount: number;
   /** 1-based place among the agent's queued runs; 1 starts when the next slot frees. */
@@ -143,6 +144,7 @@ export interface ExecutionReconciliation {
 export interface TaskInterruptionPresentation {
   providerFailure?: import("../provider-failure.generated.js").ProviderFailure;
   workspaceFailure?: { message: string };
+  runtimeSecretFailure?: { body: string; nextAction: string };
   /**
    * A configured workspace setup command exited non-zero before the agent
    * started (`setup_failed`). Bounded and redacted: the step, the configured
@@ -165,7 +167,7 @@ export interface TaskInterruptionPresentation {
   nextRetryAt: string | null;
   canRetry: boolean;
   retryAction?: "move_forward";
-  userAction: "approval" | "reconnect" | "assign_agent" | "choose_model" | "resume" | "budget" | "project_access"
+  userAction: "approval" | "question" | "reconnect" | "provider_billing" | "assign_agent" | "choose_model" | "resume" | "budget" | "project_access"
     /** Board confirms that a previous server, which can no longer report, stopped its workspace copyback. */
     | "confirm_owner_stop"
     /** Board confirms that a run whose server restarted before it recorded the agent's process has stopped. */
@@ -174,6 +176,8 @@ export interface TaskInterruptionPresentation {
   projectAccess?: { agentId: string; projectId: string | null; ready: boolean };
   sourceRunIds: string[];
   observedRunId: string | null;
+  /** Run status when this interruption was projected. Run history can refresh independently. */
+  observedRunStatus?: string;
   /** The saved-work recovery step that must finish before the task continues. */
   recoveryStep?: "checking_previous_run" | "saving_previous_files" | "finishing_recovery";
 }

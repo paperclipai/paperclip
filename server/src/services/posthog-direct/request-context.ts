@@ -1,6 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Request, RequestHandler } from "express";
 import { isPostHogDirectDeliveryEnabled, resolveCloudPostHogConfig } from "../cloud-posthog-config.js";
+import {
+  scopedTelemetryCompanyId,
+  scopedTelemetryPerson,
+  scopedTelemetryRunId,
+  scopedTelemetryTaskId,
+} from "../../telemetry-company-scope.js";
 
 /**
  * Request-scoped analytics context for Paperclip Cloud direct delivery.
@@ -20,9 +26,16 @@ type PostHogRequestStore = {
   active: boolean;
 };
 
+export type PostHogAttribution = "request" | "task_creator" | "task_assigner" | "run_owner" | "none";
+
 export type PostHogEventContext = {
   userId?: string;
+  attributedVia?: PostHogAttribution;
   companyId?: string;
+  // The task and run an event is about. Cloud-only: never part of the
+  // telemetry contract or the self-hosted collector payload.
+  taskId?: string;
+  runId?: string;
   sessionId?: string;
   windowId?: string;
 };
@@ -98,13 +111,32 @@ function knownCompanyId(req: Request): string | undefined {
 /** Snapshot of the current request's analytics context, taken at track time. */
 export function capturePostHogEventContext(): PostHogEventContext | undefined {
   const store = storage.getStore();
-  if (!store || !store.active) return undefined;
   const context: PostHogEventContext = {};
-  const userId = actingUserId(store.req);
-  const companyId = knownCompanyId(store.req);
-  if (userId) context.userId = userId;
-  if (companyId) context.companyId = companyId;
-  if (store.sessionId) context.sessionId = store.sessionId;
-  if (store.windowId) context.windowId = store.windowId;
+  if (store?.active) {
+    const userId = actingUserId(store.req);
+    const companyId = knownCompanyId(store.req);
+    if (userId) {
+      context.userId = userId;
+      context.attributedVia = "request";
+    }
+    if (companyId) context.companyId = companyId;
+    if (store.sessionId) context.sessionId = store.sessionId;
+    if (store.windowId) context.windowId = store.windowId;
+  }
+  if (!context.userId) {
+    const person = scopedTelemetryPerson();
+    if (person) {
+      context.userId = person.userId;
+      context.attributedVia = person.attributedVia;
+    }
+  }
+  if (!context.companyId) {
+    const scopedCompanyId = scopedTelemetryCompanyId();
+    if (scopedCompanyId) context.companyId = scopedCompanyId;
+  }
+  const scopedTaskId = scopedTelemetryTaskId();
+  if (scopedTaskId) context.taskId = scopedTaskId;
+  const scopedRunId = scopedTelemetryRunId();
+  if (scopedRunId) context.runId = scopedRunId;
   return Object.keys(context).length > 0 ? context : undefined;
 }

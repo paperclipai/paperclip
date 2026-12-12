@@ -8,13 +8,13 @@
 import { loadConfig } from "../config.js";
 
 // Board route roots after the company prefix: every root in
-// ui/src/lib/company-routes.ts (a test keeps them aligned), plus the case and
-// status pages agents are told to link.
+// ui/src/lib/company-routes.ts (a test keeps them aligned), plus the status
+// pages agents are told to link.
 export const BOARD_ROUTE_ROOTS = new Set([
   "dashboard", "companies", "company", "skills", "teams-catalog", "org", "agents", "chats", "apps",
   "projects", "workspaces", "execution-workspaces", "issues", "tasks", "responsibilities", "routines", "goals", "artifacts",
   "tools", "approvals", "costs", "usage", "activity", "audit", "decisions", "inbox", "board-chat", "u",
-  "design-guide", "search", "settings", "timeline", "cases", "status", "status-cards",
+  "design-guide", "search", "settings", "timeline", "status", "status-cards", "records",
 ]);
 
 const URL_PATTERN = /https?:\/\/(?:\[[0-9A-Fa-f:.]+\](?::\d+)?|[^\s/?#()<>[\]"'`]+)[^\s()<>[\]"'`]*/gi;

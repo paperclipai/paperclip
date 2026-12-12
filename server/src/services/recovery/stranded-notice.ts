@@ -1,5 +1,12 @@
-import type { IssueCommentMetadata, IssueCommentPresentation } from "@paperclipai/shared";
+import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation } from "@paperclipai/shared";
+import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
+import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
+import {
+  workspaceProviderFailureMessage,
+  type WorkspaceProviderFailureSummary,
+} from "../workspace-provider-failure.js";
 import {
   agentLinkRow,
   keyValueRow,
@@ -75,6 +82,9 @@ const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string
   remote_workspace_prepare_timeout: { title: "Workspace setup timed out", nextAction: TEMPORARY_SETUP_NEXT_ACTION },
   remote_workspace_restore_failed: { title: "Saved workspace could not be restored", nextAction: REMOTE_WORKSPACE_RESTORE_NEXT_ACTION },
   plugin_worker_unavailable: { title: "Environment plugin was not running", nextAction: "The plugin that starts this agent's sandbox was not running, so no agent work started. Press Retry once it is running again." },
+  workspace_storage_pending: { title: "Project storage was still being prepared", nextAction: "The project's workspace storage was not ready yet, so no agent work started. Press Retry once the project's storage is ready." },
+  workspace_storage_incomplete: { title: "Workspace storage operation did not finish", nextAction: "Preparing the task's workspace storage did not finish, so no agent work started. Press Retry to try the same workspace again." },
+  workspace_runtime_updating: { title: "Agent computer was still updating", nextAction: "The agent computer was applying an update and did not accept new work, so no agent work started. Paperclip waited up to an hour for the update. Press Retry once the computer has finished updating." },
   environment_provider_unavailable: { title: "Environment provider was temporarily unavailable", nextAction: "Paperclip kept retrying automatically for 30 minutes, but the provider was still unavailable. No agent work started. Retry the task once the provider is available." },
   reusable_sandbox_resume_failed: { title: "Saved sandbox could not be resumed", nextAction: "The sandbox service did not start the saved sandbox in time. "
     + "The saved sandbox and its files were kept, and no agent work started. Paperclip tries again automatically." },
@@ -92,19 +102,35 @@ const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
     nextAction: "Check that the remote Runner received the update for this release, then retry the task.",
     tone: "danger",
   },
+  binding_not_allowed: {
+    title: "Secret not allowed by the low-trust boundary",
+    body: "This task runs under a low-trust boundary, and its agent, project, routine or environment settings use a secret "
+      + "that the boundary does not allow, so the agent was not started. Running it again with the same settings is refused again.",
+    nextAction: "Remove that secret from the settings, allow it in the low-trust boundary, or change the trust preset, then retry the task.",
+    tone: "danger",
+  },
 };
 
 export const NO_RUNNING_EXECUTION_NOTICE_TITLE = "Task could not continue";
 
+export type StrandedWorkspaceProviderFailureInput =
+  | WorkspaceProviderFailureSummary
+  | PluginWorkspaceOperationFailureReason
+  | null
+  | undefined;
+
 export function buildNoRunningExecutionNoticeSeed(input: {
   status: "todo" | "in_progress";
   attempts?: number;
+  workspaceProviderFailure?: StrandedWorkspaceProviderFailureInput;
 }): StrandedRecoveryNoticeSeed {
   const tries = input.attempts && input.attempts > 1 ? ` after ${input.attempts} tries` : "";
+  const resolvedReason = workspaceProviderFailureMessage(input.workspaceProviderFailure);
+  const detail = resolvedReason ? ` ${resolvedReason.replace(/[.!?]+$/, "")}.` : "";
   return {
     body: input.status === "todo"
-      ? `Paperclip tried to start this task again, but it still could not start${tries}. Press Retry to start it again.`
-      : `Paperclip tried to continue this task again, but it still could not continue${tries}. `
+      ? `Paperclip tried to start this task again, but it still could not start${tries}.${detail} Press Retry to start it again.`
+      : `Paperclip tried to continue this task again, but it still could not continue${tries}.${detail} `
         + "Press Retry to start it again from the saved work.",
     title: NO_RUNNING_EXECUTION_NOTICE_TITLE,
     tone: "danger",
@@ -113,6 +139,7 @@ export function buildNoRunningExecutionNoticeSeed(input: {
 
 export function buildImmediateExecutionPathRecoveryNoticeSeed(input: {
   status: "todo" | "in_progress";
+  workspaceProviderFailure?: StrandedWorkspaceProviderFailureInput;
 }): StrandedRecoveryNoticeSeed {
   return buildNoRunningExecutionNoticeSeed(input);
 }
@@ -128,6 +155,8 @@ export function buildWorkspaceValidationRecoveryNoticeSeed(): StrandedRecoveryNo
 }
 
 export const SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON = "sandbox_provider_plugin_not_ready";
+export const REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION = "Assign the task to an agent whose environment can use this saved workspace, or change this agent's environment, then press Retry.";
+export const PROJECT_STORAGE_ENVIRONMENT_NEXT_ACTION = "Assign the task to an agent whose environment can use this project's workspace storage, or choose a workspace from a project for this agent's environment, then press Retry.";
 
 function readNonEmptyStringField(payload: Record<string, unknown> | null | undefined, key: string): string | null {
   const value = payload?.[key];
@@ -157,9 +186,57 @@ export function sandboxProviderPluginRemedy(pluginStatus: string): string {
  * names the specific gap for the reasons this notice knows, and falls back to
  * the secret/env-binding wording (the original and most common reason).
  */
+export const DOT_CONFIGURATION_INCOMPLETE_REASONS = new Set([
+  "dot_subscription_expired",
+  "dot_pairing_required",
+  "dot_disabled",
+  "dot_config_invalid",
+]);
+
+/** Recognize an old dangling company secret without echoing run diagnostics. */
+export function describeUnavailableCompanySecret(configuration: unknown) {
+  if (!configuration || typeof configuration !== "object" ||
+      !("reason" in configuration) || configuration.reason !== "secret_binding_missing" ||
+      !("missingBindings" in configuration) || !Array.isArray(configuration.missingBindings)) return null;
+
+  const settings = new Set<string>();
+  let hasAdapterSetting = false;
+  let hasOtherMissingBindings = false;
+  for (const binding of configuration.missingBindings) {
+    if (binding?.bindingType !== "secret_ref" || binding.secretName !== null ||
+        typeof binding.envKey !== "string" || binding.envKey.length > 128 || !ENV_VAR_NAME_RE.test(binding.envKey)) {
+      hasOtherMissingBindings = true;
+      continue;
+    }
+    const scope = binding.consumerType;
+    if (!["agent", "project", "environment", "routine"].includes(scope)) {
+      hasOtherMissingBindings = true;
+      continue;
+    }
+    const adapterSetting = scope === "agent" && binding.configPath === binding.envKey;
+    hasAdapterSetting ||= adapterSetting;
+    settings.add(`${binding.envKey} (${adapterSetting ? "agent adapter configuration" : `${scope} environment variables`})`);
+  }
+  if (!settings.size) return null;
+  const names = [...settings].slice(0, 5).join(", ");
+  const more = settings.size > 5 ? ` and ${settings.size - 5} more` : "";
+  const setting = hasAdapterSetting ? "setting" : "environment variable";
+  const otherMissing = hasOtherMissingBindings ? " The run also reported other missing secret bindings." : "";
+  const otherRepairs = hasOtherMissingBindings ? " Fix the other missing bindings shown in the run details." : "";
+  return {
+    body: `The agent could not start because these settings reference an unavailable secret — ${names}${more}.${otherMissing}`,
+    nextAction: `Remove the affected ${setting} or replace its secret in the listed settings.${otherRepairs} Then press Retry.`,
+  };
+}
+
 export function buildConfigurationIncompleteRecoveryNoticeSeed(
   configurationIncomplete?: Record<string, unknown> | null,
 ): StrandedRecoveryNoticeSeed {
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === "project_git_authorization_required") {
+    return { title: "Choose GitHub access", tone: "danger",
+      body: "Paperclip needs permission to prepare this project's private repositories. Choose a connection in the GitHub authorization card on this task.",
+      nextAction: "Authorize your GitHub connection in the task. Paperclip will prepare the repositories and resume automatically." };
+  }
   if (readNonEmptyStringField(configurationIncomplete, "reason") === "workspace_base_ref_unresolved") {
     return {
       title: "Workspace base ref unavailable",
@@ -226,6 +303,55 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
       tone: "danger",
     };
   }
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE) {
+    return {
+      title: "Workspace storage unavailable",
+      body: "The agent did not start because the project that stores this task's files uses workspace storage that the agent's environment cannot use.",
+      nextAction: PROJECT_STORAGE_ENVIRONMENT_NEXT_ACTION,
+      tone: "danger",
+    };
+  }
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE) {
+    return {
+      title: "Saved workspace needs a compatible environment",
+      body: "The agent did not start because this task's saved workspace is kept in remote workspace storage, "
+        + "and the agent's environment cannot use it. Only a Paperclip Runner agent in a sandbox environment, or a supported agent in an SSH environment, can continue this workspace.",
+      nextAction: REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION,
+      tone: "danger",
+    };
+  }
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === "dot_subscription_expired") {
+    return {
+      title: "Dot event subscription expired",
+      body: "Paperclip stopped before starting the run because this Dot's event subscription expired. Event subscriptions last up to 24 hours; the existing pairing is still valid.",
+      nextAction: "Ask the Dot to subscribe to paperclip.dot.mailbox_updated again (no new pairing is needed), then press Retry.",
+      tone: "danger",
+    };
+  }
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === "dot_pairing_required") {
+    return {
+      title: "Dot connection needs pairing",
+      body: "Paperclip stopped before starting the run because this Dot is not paired with a verified event subscription and completed event test. Automatic retries cannot repair a missing connection.",
+      nextAction: "Pair the Dot and complete the event test in the agent's connection settings, then press Retry.",
+      tone: "danger",
+    };
+  }
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === "dot_disabled") {
+    return {
+      title: "OpenAI Dot is disabled",
+      body: "Paperclip stopped before starting the run because OpenAI Dot is disabled in experimental settings. Automatic retries cannot enable it.",
+      nextAction: "Enable OpenAI Dot in Instance settings → Experimental, then press Retry.",
+      tone: "danger",
+    };
+  }
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === "dot_config_invalid") {
+    return {
+      title: "Dot configuration needs attention",
+      body: "Paperclip stopped before starting the run because this Dot agent's configuration is invalid (it requires per-turn lifecycle, externally billed provider acknowledgement, no custom model, and a paired binding).",
+      nextAction: "Update this Dot agent's configuration in its settings, then press Retry.",
+      tone: "danger",
+    };
+  }
   if (readNonEmptyStringField(configurationIncomplete, "reason") === SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON) {
     const pluginKey = readNonEmptyStringField(configurationIncomplete, "pluginKey") ?? "the sandbox provider plugin";
     const pluginStatus = readNonEmptyStringField(configurationIncomplete, "pluginStatus") ?? "not ready";
@@ -238,6 +364,10 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
       title: "Configuration incomplete",
       tone: "danger",
     };
+  }
+  const unavailableSecret = describeUnavailableCompanySecret(configurationIncomplete);
+  if (unavailableSecret) {
+    return { ...unavailableSecret, title: "Configuration incomplete", tone: "danger" };
   }
   return {
     body:
@@ -345,7 +475,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     metadata: {
       version: 1,
       recoveryResponsibility: input.recoveryCause === "configuration_incomplete" ||
-        ["provider_quota", "claude_auth_required", "acpx_auth_required"].includes(input.sourceRun?.errorCode ?? "")
+        ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed"].includes(input.sourceRun?.errorCode ?? "")
         ? "user" : "system",
       sourceRunId: input.sourceRun?.id ?? null,
       sections,

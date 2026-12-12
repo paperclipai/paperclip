@@ -221,22 +221,24 @@ If `@cryppadotta` is not the right reviewer identity in the public repo, change 
 
 ## 8.1. Let the Lockfile Bot Merge Lockfile Refreshes
 
-`.github/workflows/refresh-lockfile.yml` regenerates `pnpm-lock.yaml` from the manifests on `master` and merges the result without CI or review. It also regenerates the sandbox provider lockfiles, `scripts/typecheck-sandbox-providers/pnpm-lock.yaml` and `packages/plugins/sandbox-providers/daytona/pnpm-lock.yaml`, in the same pull request. `LOCKFILES` in `.github/scripts/lockfile-trust.mjs` and in the workflow lists all three. Only trusted environments write lock content, and contributors never commit it. Two writers can change these lockfiles:
+`.github/workflows/refresh-lockfile.yml` regenerates `pnpm-lock.yaml` from the manifests on `master` and requests auto-merge after its package-age gate passes. Required PR checks must pass before GitHub merges it. It also regenerates the sandbox provider lockfiles, `scripts/typecheck-sandbox-providers/pnpm-lock.yaml` and `packages/plugins/sandbox-providers/daytona/pnpm-lock.yaml`, in the same pull request. `LOCKFILES` in `.github/scripts/lockfile-trust.mjs` and in the workflow lists all three. Only trusted environments write lock content, and contributors never commit it. Two writers can change these lockfiles:
 
 - this workflow, on its `chore/refresh-lockfile` branch
 - Dependabot, but only when the lockfile in its pull request matches a verified Dependabot commit
 
-The reporting-lock proof (`tests/runner-e2e/report-lock.json` and `report-lock.patch`) controls the lock that paid evaluation jobs install, so it counts as lock content too. Only this workflow writes it. The same refresh commit also resyncs `tests/runner-e2e/source-sdk-public-inputs.json` with `node tests/runner-e2e/source-sdk-public-inputs.mjs <HEAD> --write`, because that registry pins the committed lock blob and copies `lockSha256` from the reviewed `report-lock.json` output. The refresh merges without CI, so a missing resync would turn the Runner support suite red on `master`.
+The reporting-lock proof (`tests/runner-e2e/report-lock.json` and `report-lock.patch`) controls the lock that paid evaluation jobs install, so it counts as lock content too. Only this workflow writes it. The same refresh commit also resyncs `tests/runner-e2e/source-sdk-public-inputs.json` with `node tests/runner-e2e/source-sdk-public-inputs.mjs <HEAD> --write`, because that registry pins the committed lock blob and copies `lockSha256` from the reviewed `report-lock.json` output. The workflow checks those pins before publishing its PR, and PR CI verifies them again.
 
 `.github/scripts/lockfile-trust.mjs` enforces these rules in the `pr-trusted.yml` policy job. The job runs the copy of the script from the current tip of the base branch, which is the first parent of GitHub's merge commit. A pull request therefore cannot change the check that judges it. The job does not use `pull_request.base.sha`, because GitHub does not update it on every push. To update a Dependabot pull request that is behind `master`, comment `@dependabot recreate`. Do not merge `master` into its branch, because a merged lockfile no longer matches Dependabot's commit.
 
 After a Dependabot lockfile merges, this workflow renews the proof. It first confirms three things: GitHub signed the merge commit, Dependabot opened the pull request, and the lockfile at the pull request head matches a verified Dependabot commit. It then records the merged lockfile in the proof and merges the refresh like any other. Paid evaluation jobs refuse the new lockfile until that refresh merges.
 
-Resolution keeps locked versions, but it picks the newest matching version for an added or widened dependency. A release-age gate (`.github/scripts/check-lockfile-release-age.mjs`) therefore checks every package version that the refresh adds to any of the lockfiles. The bot merges only when each one has been on npm for at least 3 days. If any version is newer, or the gate cannot verify it, the bot leaves a comment on the PR and does not merge. A maintainer can review and merge it, or the daily scheduled refresh merges it after the versions are old enough. A held run saves its lockfiles, and the hashes of the `master` lockfiles it started from, as an artifact. The next run resolves from those lockfiles only while `master` still has every one of them unchanged. Held versions therefore stay put while their manifests are unchanged, even when newer releases appear, and a lockfile change on `master` replaces them. The gate also holds any added entry whose resolution is not a plain npm registry tarball. Change the age with `--min-age-days` in the workflow.
+Resolution keeps locked versions, but it picks the newest matching version for an added or widened dependency. A release-age gate (`.github/scripts/check-lockfile-release-age.mjs`) therefore checks every package version that the refresh adds to any of the lockfiles. The gate requires a verified npm publish time for each added version. Versions outside the exact-name harness allowlist must also be at least 3 days old. If a version fails either requirement, the bot holds the PR and posts a comment. A maintainer can review and merge it, or the daily scheduled refresh can merge it once it passes the gate. A held run saves its lockfiles, and the hashes of the `master` lockfiles it started from, as an artifact. The next run resolves from those lockfiles only while `master` still has every one of them unchanged. Held versions therefore stay put while their manifests are unchanged, even when newer releases appear, and a lockfile change on `master` replaces them. The gate also holds any added entry whose resolution is not a plain npm registry tarball. Change the age with `--min-age-days` in the workflow.
 
-The merge uses a dedicated GitHub App. Do not reuse `commitperclip` or bypass the built-in `github-actions` app. Those identities are available to other workflows, including release jobs that run dependency install scripts, so a bypass for them would let any of those workflows land code on `master`.
+The allowlist covers the Codex CLI and Claude Agent SDK, their provider-specific ACP bridges, the OpenCode CLI, and the Copilot binaries pinned in the Runner manifest. Claude and OpenCode publish separate npm names for their platform binaries. Codex publishes its locked binaries under the `@openai/codex` name with platform suffixes on the versions. When a harness adds a platform package to a managed lockfile, review its exact npm name for inclusion in the allowlist. Pi and Kimi use separate npm lockfiles. The Gemini CLI package, Grok downloads, Cursor, and Antigravity use separate install paths outside the managed pnpm lockfiles.
 
-1. Create an organization-owned GitHub App, for example `paperclip-lockfile-bot`:
+The workflow publishes and merges PRs with a dedicated GitHub App. App-authenticated pushes and PR creation let normal CI start automatically. Creating PRs with `GITHUB_TOKEN` can require a person to approve their workflow runs. The App does not need a ruleset bypass or administrator permission. Keep the existing PR auto-merge setting enabled.
+
+1. Create an organization-owned GitHub App named `paperclip-lockfile-bot`:
    - Disable the webhook.
    - Repository permissions: `Contents: Read and write`, `Pull requests: Read and write`. Leave everything else at `No access`.
    - Allow installation only on this account.
@@ -245,9 +247,19 @@ The merge uses a dedicated GitHub App. Do not reuse `commitperclip` or bypass th
 4. In that environment, add:
    - variable `LOCKFILE_BOT_CLIENT_ID`: the app's client ID
    - secret `LOCKFILE_BOT_PRIVATE_KEY`: a private key generated for the app
-5. In the `master` ruleset, add the app as a bypass actor with bypass mode `For pull requests only`. The app can then merge PRs past required checks and code owner review, but it cannot push to `master` directly.
+5. Keep the app out of ruleset bypass lists. Retain required PR checks. To allow unattended merges without a second maintainer, require zero approvals and disable mandatory code-owner and last-push approval. CODEOWNERS can remain for review notifications.
 
-The workflow mints the app token after dependency resolution finishes and merges only the commit it pushed (`--match-head-commit`). A commit anyone else pushes to `chore/refresh-lockfile` makes the merge fail.
+The workflow mints the app token after dependency resolution and local proof generation finish. Checkout credentials are not persisted. Only the publication step's git credential helper uses the App token. New PRs are authored by `paperclip-lockfile-bot[bot]`. The trust policy also admits existing `github-actions[bot]` refresh PRs on the same repository and branch during migration. When a refresh is still needed, the publisher validates and closes a legacy PR before publishing its replacement with the App. This happens once. App-authenticated PR creation starts CI even if the generated files or commit SHA are unchanged; editing an old PR body would not.
+
+Before another publication, the workflow disables a prior auto-merge request. It retains an existing head when all generated files are identical and the PR contains only managed files, so an unrelated master push does not restart its CI. Changed output is pushed with a lease on the observed branch head. The package-age gate then decides whether to request auto-merge again. If master no longer needs a refresh, any pending request is disabled. An unexpected PR author, file, or changed branch fails publication.
+
+When a reused refresh becomes eligible, the workflow checks the latest canonical PR run for that exact head. If the run has completed and its most recent `ci / policy` execution failed only on package ages, it retries that job and its dependent jobs. It includes policy results retained from earlier attempts when unrelated jobs were retried. Running or successful attempts, unrelated policy failures, changed heads, and ambiguous evidence are left alone. It rechecks the run attempt and the App-owned PR before the retry. The master-only refresh job uses its workflow token's `Actions: write` permission for this request; the App installation does not need Actions permission. This lets packages age out of a held state without resetting other passing CI jobs or weakening the required age check.
+
+`--match-head-commit` guards the head when auto-merge is requested. It does not freeze a branch against later changes by a repository writer; keep this branch bot-managed. Required PR CI rechecks the package-age gate on every refresh head, including later pushes after auto-merge was requested. It reads the checker from the current protected base and compares all three managed lockfiles against the exact PR head. Failed, missing, or silent evidence fails the required policy job. The generator can report a held refresh without failing its own run, but required CI rejects an ineligible refresh. An age exception requires an explicit administrator policy override; a review approval alone does not clear failed CI. A queued or deferred auto-merge request is not proof of a completed merge.
+
+A separate required policy step validates the reporting-lock proof from protected code. An unchanged proof must still cover the head's lockfile and match its patch. A changed proof must bind its input to the protected base lockfile and its output to the exact, age-checked head lockfile. Its patch must change only `pnpm-lock.yaml` and reproduce those exact head bytes in an isolated directory. The same step preserves protected SDK runtime identities, derives the SDK input map from the exact head Git tree using protected path rules, and binds its lock pin to the verified proof output. A forged proof cannot install a different paid-report dependency set by updating its own hashes or SDK pins. Already-reviewed corrections on master remain valid, and a trusted merged lock can renew its proof with an empty correction. Reporting-proof failures are not automatically retried as package-age failures.
+
+Merge queue is optional. With it disabled, GitHub merges eligible refreshes after normal required PR checks pass. If administrators enable it later, the same command uses the queue. This workflow does not enable the queue or change repository rules.
 
 ## 9. Protect Release Infrastructure Specifically
 
@@ -402,10 +414,11 @@ Rust cache step in both workflows.
 
 Workspace crates and installed Cargo binaries are excluded from this entry.
 Every run runs all assigned checks, including on a cache hit. In release
-verification, only an own-repository master-push run verifying that push's exact
-SHA can restore the cache, and only a successful Rust lane saves it. The PR
-workflow restores master's cache read only. Tag and manual candidate release
-verification compile without this cache. A miss or eviction costs compilation
+verification, candidates can restore dependency entries read only. Only a
+successful canonical master-push Rust lane verifying that push's exact SHA
+saves the shared Runner cache. The typecheck dependency cache retains its own
+successful exact-master-push writer. PR, merge-group, tag, and manual candidate
+jobs rebuild workspace crates and rerun their checks. A miss or eviction costs compilation
 time but does not change the checks. To discard old dependency caches, increment
 the shared-key version and let the next successful master verification warm it.
 

@@ -76,6 +76,7 @@ import { AdapterStopTimeoutError } from "./services/adapter-stop-timeout.js";
 import { CloudPortfolioError } from "./services/cloud-portfolio-error.js";
 import { SecretSensitiveRequestError } from "./middleware/secret-sensitive-request-error.js";
 import { storageFailureDiagnosticsFor } from "./storage/failure-diagnostics.js";
+import { oauthProviderFailureDiagnosticsFor } from "./services/tool-access/oauth/provider-failure-diagnostics.js";
 import { directoryMergeLockTimeoutDiagnosticsFor } from "@paperclipai/adapter-utils/directory-merge-lock-diagnostics";
 import type { RunFailureDiagnostics } from "./services/run-failure-diagnostics.js";
 import { readBuildCommit } from "./build-commit.js";
@@ -84,6 +85,8 @@ import { resolveSentryDsns } from "./sentry-dsn.js";
 import { readRunFailureReportingMode } from "./sentry-run-failure-policy.js";
 import { addSentryRunLinks, type SentryRunReference } from "./sentry-links.js";
 import { addDynamicImportProvenance, type ProvenanceHint } from "./sentry-dynamic-import-provenance.js";
+import { redactSensitiveText } from "./redaction.js";
+import { redactCredentialQueryParameters, stripSecretBearingUrlParts } from "./credential-names.js";
 
 const { backend: dsn, legacyFallbackUsed } = resolveSentryDsns();
 
@@ -137,6 +140,7 @@ export function captureException(error: unknown, reference?: SentryRunReference)
     } : {};
     const storageFailure = storageFailureDiagnosticsFor(error);
     const lockTimeout = directoryMergeLockTimeoutDiagnosticsFor(error);
+    const oauthProviderFailure = oauthProviderFailureDiagnosticsFor(error);
     if (error instanceof AdapterStopTimeoutError) {
       // Event-local, fixed-shape context: no ambient scope or raw error fields.
       const exception = new Error(error.message);
@@ -185,6 +189,20 @@ export function captureException(error: unknown, reference?: SentryRunReference)
       sentryHandle.captureException(error, {
         tags: { ...tags, error_code: "workspace_restore_lock_timeout" },
         contexts: { directory_merge_lock: { ...lockTimeout } },
+        fingerprint: ["{{ default }}"],
+      });
+    } else if (oauthProviderFailure) {
+      sentryHandle.captureException(error, {
+        tags: {
+          ...tags,
+          oauth_operation: oauthProviderFailure.operation,
+          oauth_provider_status: String(oauthProviderFailure.httpStatus),
+          ...(oauthProviderFailure.providerError ? { oauth_provider_error: oauthProviderFailure.providerError } : {}),
+          ...(oauthProviderFailure.responseBody ? { oauth_provider_response: oauthProviderFailure.responseBody } : {}),
+          ...(oauthProviderFailure.responseContentType ? { oauth_provider_content_type: oauthProviderFailure.responseContentType } : {}),
+          ...(oauthProviderFailure.connector ? { oauth_connector: oauthProviderFailure.connector } : {}),
+        },
+        contexts: { oauth_provider_failure: { ...oauthProviderFailure } },
         fingerprint: ["{{ default }}"],
       });
     } else if (reference) {
@@ -480,7 +498,49 @@ type ServerEvent = Parameters<typeof addSentryRunLinks>[0] & Parameters<typeof a
 
 /** The server's `beforeSend`: run navigation links, then dynamic-import provenance. */
 export async function enrichServerEvent<T extends ServerEvent>(event: T, hint?: ProvenanceHint): Promise<T> {
-  return addDynamicImportProvenance(await addSentryRunLinks(event), hint);
+  return scrubServerEventCredentials(await addDynamicImportProvenance(await addSentryRunLinks(event), hint));
+}
+
+const MAX_SCRUB_DEPTH = 8;
+
+export function scrubSentryText(text: string): string {
+  return redactCredentialQueryParameters(redactSensitiveText(text));
+}
+
+function scrubStrings(value: unknown, depth = 0): unknown {
+  if (typeof value === "string") return scrubSentryText(value);
+  if (!value || typeof value !== "object" || depth >= MAX_SCRUB_DEPTH) return value;
+  if (Array.isArray(value)) return value.map((entry) => scrubStrings(entry, depth + 1));
+  return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, scrubStrings(entry, depth + 1)]));
+}
+
+interface ScrubbableEvent {
+  message?: unknown;
+  exception?: { values?: Array<{ value?: unknown }> };
+  request?: { url?: unknown; query_string?: unknown };
+  contexts?: unknown;
+  extra?: unknown;
+  tags?: unknown;
+  breadcrumbs?: unknown;
+}
+
+export function scrubServerEventCredentials<T>(event: T): T {
+  if (!event || typeof event !== "object") return event;
+  const scrubbable = event as T & ScrubbableEvent;
+  if (typeof scrubbable.message === "string") scrubbable.message = scrubSentryText(scrubbable.message);
+  for (const value of scrubbable.exception?.values ?? []) {
+    if (typeof value.value === "string") value.value = scrubSentryText(value.value);
+  }
+  if (scrubbable.request) {
+    if (typeof scrubbable.request.url === "string") {
+      scrubbable.request.url = stripSecretBearingUrlParts(scrubbable.request.url);
+    }
+    if (scrubbable.request.query_string !== undefined) delete scrubbable.request.query_string;
+  }
+  for (const key of ["contexts", "extra", "tags", "breadcrumbs"] as const) {
+    if (scrubbable[key] !== undefined) scrubbable[key] = scrubStrings(scrubbable[key]);
+  }
+  return event;
 }
 
 /**

@@ -27,16 +27,28 @@ import {
   ANALYTICS_MASK_TEXT_SELECTOR,
   ANALYTICS_NO_CAPTURE_CLASS,
   maskReplayAttribute,
+  maskReplayText,
   redactAnalyticsUrl,
 } from "./privacy";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 /** The posthog-js calls this module makes. */
 export interface ProductAnalyticsClient {
   init(token: string, config: PostHogInitOptions): unknown;
   register(properties: Record<string, unknown>): void;
-  identify(distinctId: string, personProperties?: Record<string, unknown>): void;
+  identify(
+    distinctId: string,
+    personProperties?: Record<string, unknown>,
+    personPropertiesSetOnce?: Record<string, unknown>,
+  ): void;
   group(groupType: string, groupKey: string): void;
   reset(): void;
+  capture?(event: string, properties?: Record<string, unknown>, options?: { timestamp?: Date }): unknown;
+  opt_out_capturing?(): void;
+  opt_in_capturing?(): void;
+  has_opted_out_capturing?(): boolean;
+  startSessionRecording?(): void;
+  stopSessionRecording?(): void;
 }
 
 /** An event as posthog-js hands it to `before_send`. */
@@ -63,6 +75,7 @@ export type PostHogInitOptions = {
   session_recording: {
     maskAllInputs: boolean;
     maskTextSelector: string;
+    maskTextFn: (text: string, element?: HTMLElement | null) => string;
     maskAttributeFn: (name: string, value: string, element?: Element | null) => string;
     blockClass: string;
   };
@@ -172,6 +185,8 @@ export function buildPostHogInitOptions(
       // Text shows; only marked customer content and secrets mask (privacy.ts).
       maskAllInputs: true,
       maskTextSelector: ANALYTICS_MASK_TEXT_SELECTOR,
+      // Shows work content only when the company holds no Google or Slack data.
+      maskTextFn: maskReplayText,
       // Attributes too (title, aria-label, alt, src, ...): deny by default.
       maskAttributeFn: maskReplayAttribute,
       blockClass: ANALYTICS_NO_CAPTURE_CLASS,
@@ -191,10 +206,32 @@ export function buildPostHogInitOptions(
   };
 }
 
-function superProperties(config: BrowserAnalyticsConfig) {
+type BrowserAnalyticsConfigCompat = BrowserAnalyticsConfig & {
+  onboardingVariant?: string;
+};
+
+function resolvedOnboardingVariant(config: BrowserAnalyticsConfigCompat): string | undefined {
+  const raw = config.onboardingVariant?.trim();
+  return raw || undefined;
+}
+
+function superProperties(config: BrowserAnalyticsConfigCompat) {
+  const onboardingVariant = resolvedOnboardingVariant(config);
   return {
     deployment_source: "cloud",
     environment: config.environment,
+    ...(typeof config.cloudTrialInferenceEnabled === "boolean"
+      ? {
+          cloud_trial_inference_enabled: config.cloudTrialInferenceEnabled,
+          "$feature/cloud-trial-inference": config.cloudTrialInferenceEnabled ? "treatment" : "control",
+        }
+      : {}),
+    ...(onboardingVariant
+      ? {
+          onboarding_variant: onboardingVariant,
+          "$feature/onboarding-flow": onboardingVariant,
+        }
+      : {}),
   };
 }
 
@@ -203,20 +240,58 @@ type State = {
   client: ProductAnalyticsClient | null;
   cancelSchedule: (() => void) | null;
   loading: boolean;
+  optedOutAtLoad: boolean;
+  queued: QueuedProductEvent[];
 };
+
+type CaptureScope = { userId: string; onceKey: string };
+const capturedThisPage = new Set<string>();
+
+type QueuedProductEvent = {
+  scope?: CaptureScope;
+  event: string;
+  properties: Record<string, string>;
+  timestamp: Date;
+};
+
+const MAX_QUEUED_PRODUCT_EVENTS = 50;
 
 let state: State | null = null;
 let wantedUser: ProductAnalyticsUser | null = null;
 let identifiedUserId: string | null = null;
+let preStartQueued: QueuedProductEvent[] = [];
 
-function applyIdentity(client: ProductAnalyticsClient, config: BrowserAnalyticsConfig) {
+function createAnalyticsState(config: BrowserAnalyticsConfig): State {
+  return {
+    config,
+    client: null,
+    cancelSchedule: null,
+    loading: false,
+    optedOutAtLoad: false,
+    queued: [],
+  };
+}
+
+function applyIdentity(client: ProductAnalyticsClient, config: BrowserAnalyticsConfigCompat) {
   const user = wantedUser;
   if (user) {
     if (identifiedUserId === user.id) return;
     const personProperties: Record<string, string> = {};
     if (user.email) personProperties.email = user.email;
     if (user.name) personProperties.name = user.name;
-    client.identify(user.id, personProperties);
+    const personPropertiesSetOnce: Record<string, string> = {};
+    if (typeof config.cloudTrialInferenceEnabled === "boolean") {
+      personPropertiesSetOnce.cloud_trial_inference_cohort = config.cloudTrialInferenceEnabled ? "treatment" : "control";
+    }
+    const onboardingVariant = resolvedOnboardingVariant(config);
+    if (onboardingVariant) {
+      personPropertiesSetOnce.initial_onboarding_variant = onboardingVariant;
+    }
+    if (Object.keys(personPropertiesSetOnce).length > 0) {
+      client.identify(user.id, personProperties, personPropertiesSetOnce);
+    } else {
+      client.identify(user.id, personProperties);
+    }
     client.group(WORKSPACE_GROUP_TYPE, config.stackId);
     identifiedUserId = user.id;
     return;
@@ -229,6 +304,73 @@ function applyIdentity(client: ProductAnalyticsClient, config: BrowserAnalyticsC
   }
 }
 
+export function hasCapturedProductEvent(onceKey: string) {
+  if (capturedThisPage.has(onceKey)) return true;
+  try { return window.localStorage.getItem(onceKey) === "1"; } catch { return false; }
+}
+
+function scopedCaptureAllowed() {
+  const nav = navigator as Navigator & { globalPrivacyControl?: boolean };
+  if (state?.optedOutAtLoad || nav.globalPrivacyControl || nav.doNotTrack === "1") return false;
+  try {
+    const choice = window.localStorage.getItem(DEVICE_STORAGE_KEYS.analyticsConsent);
+    return choice !== "denied" && (!state?.config.consentRequired || choice === "granted");
+  } catch {
+    return false;
+  }
+}
+
+function sendProductEvent(client: ProductAnalyticsClient, queued: QueuedProductEvent) {
+  const scope = queued.scope;
+  if (scope) {
+    if (scope.userId !== identifiedUserId || !scopedCaptureAllowed() || client.has_opted_out_capturing?.() || !client.capture) return;
+    if (hasCapturedProductEvent(scope.onceKey)) return;
+  }
+  client.capture?.(queued.event, queued.properties, { timestamp: queued.timestamp });
+  if (scope) {
+    capturedThisPage.add(scope.onceKey);
+    try { window.localStorage.setItem(scope.onceKey, "1"); } catch { return; }
+  }
+}
+
+export function captureProductAnalyticsEvent(event: string, properties: Record<string, string> = {}, scope?: CaptureScope): void {
+  if (scope && (!scopedCaptureAllowed() || hasCapturedProductEvent(scope.onceKey))) return;
+  const queued = { scope, event, properties: { ...properties }, timestamp: new Date() };
+  const current = state;
+  if (!current) {
+    if (preStartQueued.length < MAX_QUEUED_PRODUCT_EVENTS) preStartQueued.push(queued);
+    return;
+  }
+  if (current.client) {
+    sendProductEvent(current.client, queued);
+    return;
+  }
+  if (scope && current.queued.some(entry => entry.scope?.onceKey === scope.onceKey)) return;
+  if (current.queued.length < MAX_QUEUED_PRODUCT_EVENTS) current.queued.push(queued);
+}
+
+function optIn(client: ProductAnalyticsClient, config: BrowserAnalyticsConfig) {
+  client.opt_in_capturing?.();
+  if (config.replayEnabled) client.startSessionRecording?.();
+}
+
+function flushQueuedProductEvents(current: State, client: ProductAnalyticsClient) {
+  const queued = current.queued;
+  current.queued = [];
+  for (const event of queued) sendProductEvent(client, event);
+}
+
+function initialize(current: State, client: ProductAnalyticsClient) {
+  const { config } = current;
+  client.init(config.token, buildPostHogInitOptions(config, window.location.hostname));
+  current.optedOutAtLoad = client.has_opted_out_capturing?.() === true;
+  if (current.optedOutAtLoad) optIn(client, config);
+  client.register(superProperties(config));
+  current.client = client;
+  applyIdentity(client, config);
+  flushQueuedProductEvents(current, client);
+}
+
 /**
  * Start browser analytics for this page session. Idempotent: posthog-js is a
  * page-wide singleton, so later calls (session refetches) keep the first
@@ -239,7 +381,11 @@ export function startProductAnalytics(
   options: ProductAnalyticsOptions,
 ): void {
   if (state) return;
-  const current: State = { config, client: null, cancelSchedule: null, loading: false };
+  const current = createAnalyticsState(config);
+  if (preStartQueued.length > 0) {
+    current.queued.push(...preStartQueued.slice(0, MAX_QUEUED_PRODUCT_EVENTS));
+    preStartQueued = [];
+  }
   state = current;
   const load = options.load ?? loadPostHog;
   current.cancelSchedule = options.schedule(() => {
@@ -249,13 +395,10 @@ export function startProductAnalytics(
     cancel?.();
     if (state !== current || current.loading) return;
     current.loading = true;
-    load(config)
+    load(current.config)
       .then((client) => {
         if (state !== current) return;
-        client.init(config.token, buildPostHogInitOptions(config, window.location.hostname));
-        client.register(superProperties(config));
-        current.client = client;
-        applyIdentity(client, config);
+        initialize(current, client);
       })
       .catch(() => {
         // Analytics must never break the board. A failed script load leaves it
@@ -265,8 +408,25 @@ export function startProductAnalytics(
   });
 }
 
+/**
+ * Record the page again from a fresh snapshot. rrweb decides masking when it
+ * records a node, so text recorded masked stays masked until it re-renders.
+ * `ReplayWorkContentVisibility` calls this when work content becomes visible.
+ * It does nothing when replay is off or not loaded yet.
+ */
+export function refreshSessionReplay(): void {
+  const current = state;
+  if (!current?.client || !current.config.replayEnabled) return;
+  current.client.stopSessionRecording?.();
+  current.client.startSessionRecording?.();
+}
+
 /** Set (or clear, on sign-out) the signed-in user. Safe to call before posthog-js loads. */
 export function setProductAnalyticsUser(user: ProductAnalyticsUser | null): void {
+  if (wantedUser && wantedUser.id !== user?.id) {
+    preStartQueued = [];
+    if (state) state.queued = [];
+  }
   wantedUser = user;
   if (state?.client) applyIdentity(state.client, state.config);
 }
@@ -292,8 +452,10 @@ export function cancelPendingProductAnalytics(): void {
 }
 
 export function resetProductAnalyticsForTest(): void {
+  capturedThisPage.clear();
   state?.cancelSchedule?.();
   state = null;
   wantedUser = null;
   identifiedUserId = null;
+  preStartQueued = [];
 }

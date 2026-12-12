@@ -632,7 +632,7 @@ describe("MarkdownBody", () => {
       "| 2026-04-30T14:31:35Z | PAP-2505 | in_review_without_action_path | PAP-2779 | PAP-2910 |",
     ].join("\n"));
 
-    expect(html).toContain('class="paperclip-markdown-table-scroll"');
+    expect(html).toContain('class="paperclip-markdown-table-scroll max-w-full overflow-x-auto"');
     expect(html).toContain('aria-label="Scrollable table"');
     expect(html).toContain('tabindex="0"');
     expect(html).toContain("<table>");
@@ -870,6 +870,28 @@ describe("MarkdownBody", () => {
     ]);
 
     expect(html).toContain('href="/ACME/issues/ACME-1"');
+  });
+
+  it("renders queued pull request links with queued state and icon instead of open green", () => {
+    const href = "https://github.com/paperclipai/paperclip/pull/24438";
+    const html = renderMarkdown(`[PR #24438](${href})`, [], {
+      externalReferences: {
+        [href]: {
+          providerKey: "github",
+          objectType: "pull_request",
+          displayKey: "GitHub Pull Request",
+          displayTitle: "paperclipai/paperclip#24438: Queued change",
+          statusCategory: "waiting",
+          statusLabel: "Queued",
+          statusIconKey: "git-merge-queue",
+          liveness: "fresh",
+        },
+      },
+    });
+
+    expect(html).toContain('data-link-state="queued"');
+    expect(html).toContain('data-state="queued"');
+    expect(html).toContain("lucide-git-pull-request-arrow");
   });
 
 });

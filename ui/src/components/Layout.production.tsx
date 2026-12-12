@@ -1,6 +1,7 @@
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
 import { DesignSandboxSidebar } from "./DesignSandboxSidebar";
 import { BoardDialogs } from "./BoardDialogs";
+import { CloudTrialGate } from "./CloudTrialGate";
 import { ChatSetupSidebarProvider } from "@/context/ChatSetupSidebarContext";
 import { PluginAppShellOverlays } from "./PluginAppShellOverlays";
 import {
@@ -24,6 +25,7 @@ import { Sidebar } from "./Sidebar.production";
 import { CompanySettingsSidebar } from "./CompanySettingsSidebar.production";
 import { CompanySettingsNav } from "./access/CompanySettingsNav";
 import { AppsSidebar } from "./AppsSidebar.production";
+import { appsRouteHasRail } from "../pages/apps/apps-rail";
 import { AppDetailSidebar } from "./AppConnectionSidebar.production";
 import { BreadcrumbBar } from "./BreadcrumbBar.production";
 import { PropertiesPanel } from "./PropertiesPanel";
@@ -46,6 +48,7 @@ import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { useCompanyPageMemory } from "../hooks/useCompanyPageMemory";
 import { useMobileNavVisibility } from "../hooks/useMobileNavVisibility";
 import { useMobileVisualViewport } from "../hooks/useMobileVisualViewport";
+import { useMobileDrawerFocusAndEscape } from "../hooks/useMobileDrawerFocusAndEscape";
 import { healthApi } from "../api/health";
 import {
   resolveArchivedCompanyBounce,
@@ -69,6 +72,7 @@ import {
   resolveRouteSidebarSlot,
   usePluginSlots,
 } from "../plugins/slots";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 function getCompanyRouteSegment(
   pathname: string,
@@ -91,6 +95,8 @@ function getCompanyPathSegments(
 }
 
 const RESERVED_APP_SUBPATHS = new Set([
+  "plugin",
+  "category",
   "browse",
   "connections",
   "connect",
@@ -141,12 +147,6 @@ export function Layout() {
   );
   const isToolsRoute = companyPathSegments[0]?.toLowerCase() === "tools";
   const isAppsRoute = companyPathSegments[0]?.toLowerCase() === "apps";
-  const appDetailConnectionId =
-    isAppsRoute &&
-    companyPathSegments[1] &&
-    !RESERVED_APP_SUBPATHS.has(companyPathSegments[1].toLowerCase())
-      ? companyPathSegments[1]
-      : null;
   const appDetailApplicationId =
     isAppsRoute &&
     companyPathSegments[1]?.toLowerCase() === "app" &&
@@ -160,6 +160,15 @@ export function Layout() {
   const activeScrollKey = useRef<string>(location.key);
   const mobileNavVisible = useMobileNavVisibility(isMobile, location.pathname);
   const mobileViewportRef = useMobileVisualViewport(true);
+  const mobileDrawerRef = useRef<HTMLDivElement | null>(null);
+  useMobileDrawerFocusAndEscape({
+    isMobile,
+    sidebarOpen,
+    setSidebarOpen,
+    drawerRef: mobileDrawerRef,
+    shellRef: mobileViewportRef,
+    pathname: location.pathname,
+  });
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const matchedCompany = useMemo(() => {
     if (!companyPrefix) return null;
@@ -201,14 +210,12 @@ export function Layout() {
   );
   const secondarySidebar = isCompanySettingsRoute ? (
     <CompanySettingsSidebar />
-  ) : appDetailConnectionId ? (
-    <AppDetailSidebar kind="connection" connectionId={appDetailConnectionId} />
   ) : appDetailApplicationId ? (
     <AppDetailSidebar
       kind="application"
       applicationId={appDetailApplicationId}
     />
-  ) : isAppsRoute || isToolsRoute ? (
+  ) : appsRouteHasRail(companyPathSegments, true) ? (
     <AppsSidebar />
   ) : routeSidebarSlot ? (
     <PluginSlotMount
@@ -488,6 +495,7 @@ export function Layout() {
           {isMobile && sidebarOpen && (
             <button
               type="button"
+              data-slot="mobile-drawer-backdrop"
               className="fixed inset-0 z-40 bg-black/50"
               onClick={() => setSidebarOpen(false)}
               aria-label="Close sidebar"
@@ -496,6 +504,9 @@ export function Layout() {
 
           {isMobile ? (
             <div
+              ref={mobileDrawerRef}
+              data-mobile-drawer="true"
+              inert={!sidebarOpen}
               className={cn(
                 "fixed inset-y-0 left-0 z-50 flex flex-col overflow-hidden pt-(--sz-safe-top) transition-transform duration-100 ease-out",
                 sidebarOpen ? "translate-x-0" : "-translate-x-full",
@@ -512,7 +523,7 @@ export function Layout() {
             <SidebarShell
               open={sidebarOpen}
               resizable
-              storageKey={designSandbox ? "paperclip.design-proposals.sandbox.sidebar-width" : undefined}
+              storageKey={designSandbox ? DEVICE_STORAGE_KEYS.designSandboxSidebarWidth : undefined}
             >
               {designSandbox ? <DesignSandboxSidebar /> : <>
                 <div className="flex flex-1 min-h-0">
@@ -552,6 +563,7 @@ export function Layout() {
               <main
                 id="main-content"
                 ref={mainContentRef}
+                data-mobile-nav={isMobile ? (mobileNavVisible ? "visible" : "hidden") : undefined}
                 tabIndex={-1}
                 // Publish the pinned-composer bottom offset to descendants
                 // (PAP-495): while the auto-hiding mobile nav is on screen, raise
@@ -605,6 +617,7 @@ export function Layout() {
         {isMobile && <MobileBottomNav visible={mobileNavVisible} />}
         <CommandPalette />
         <BoardDialogs />
+        <CloudTrialGate />
         <KeyboardShortcutsCheatsheet
           open={shortcutsOpen}
           onOpenChange={setShortcutsOpen}

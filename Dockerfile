@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1.20
-FROM node:24-trixie-slim AS base
+FROM node:24.24.0-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS base
 ARG USER_UID=1000
 ARG USER_GID=1000
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates gosu curl gh git wget ripgrep python3 tini \
+  && apt-get install -y --no-install-recommends ca-certificates gosu curl gh git wget ripgrep python3 tini lsof procps \
   && rm -rf /var/lib/apt/lists/* \
   && corepack enable
 
@@ -127,8 +127,9 @@ COPY scripts/create-provider-pack-archive.mjs scripts/link-plugin-dev-sdk.mjs sc
 COPY packages/paperclip-eval-kernel /packages/paperclip-eval-kernel
 COPY packages/paperclip-runner /packages/paperclip-runner
 # build:typescript checks the Runner's generated provider-failure contract
-# against this copy, which @paperclipai/shared owns.
-COPY packages/shared/src/provider-failure.generated.ts /packages/shared/src/
+# and the Antigravity model catalog against these copies, which
+# @paperclipai/shared owns.
+COPY packages/shared/src/provider-failure.generated.ts packages/shared/src/antigravity-models.generated.ts /packages/shared/src/
 
 # Debian bookworm is the oldest glibc any consumer runs, so a daemon compiled
 # here also runs on trixie. The pack copies this Node binary as its own
@@ -314,7 +315,7 @@ COPY --link --from=runner-artifacts-build /out-transport/ /
 FROM base AS build
 WORKDIR /app
 COPY --from=deps /app /app
-COPY . .
+COPY --exclude=docker/remote-runtimes . .
 COPY --from=runner-artifacts /runner-package/dist /app/packages/paperclip-runner/dist
 COPY --from=runner-artifacts /runner-package/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
 ARG PAPERCLIP_RUNNER_EXPECT_INPUTS_DIGEST=""
@@ -341,6 +342,9 @@ RUN PAPERCLIP_TSC_EMIT_ONLY=1 pnpm --filter @paperclipai/server build
 RUN test -f server/dist/index.js || (echo "ERROR: server build output missing" && exit 1)
 RUN pnpm --filter @paperclipai/server build:runtime \
   && test -f server/dist-runtime/index.mjs || (echo "ERROR: server runtime bundle missing" && exit 1)
+# Drop non-runtime test suites, documentation, maps, and Rust sources so the
+# per-commit /app layer stays small and fast to pull on deploy.
+RUN rm -rf tests doc docs maps packages/paperclip-runner/runner
 
 # Remote OpenCode and ACPX runs require a controller-owned provider pack to
 # verify the sandbox installation or stage matching assets. Ship it in the
@@ -352,20 +356,28 @@ FROM base AS runner-provider-pack
 # Never invent a source revision to make an unqualified pack look verified.
 # The pack is ~2.5 GB of provider binaries that change only when a provider
 # version does, next to small files that change on every commit (the manifest
-# carries the source revision). Move the large files to their own tree so
-# production can copy them as a layer that stays identical between commits.
-# Normalized mtimes keep that layer's bytes identical when this stage reruns.
+# carries the source revision). Move both the large pack files and their
+# corresponding stable transport archives (.tar.zst for non-dist/ files) to
+# their own trees so production can copy them as linked layers that stay
+# identical between commits. Normalized mtimes keep those layers' bytes
+# identical when this stage reruns.
 RUN --mount=type=bind,from=runner-artifacts,target=/runner-artifacts \
-  mkdir -p /provider-pack /provider-pack-large /provider-pack-transport \
+  mkdir -p /provider-pack /provider-pack-large /provider-pack-archives-stable/provider-pack.archives /provider-pack-transport \
   && if [ -f /runner-artifacts/provider-pack/provider-pack.json ]; then \
     cp -a /runner-artifacts/provider-pack/. /provider-pack/ \
       && cp -a /runner-artifacts/provider-pack.archives /runner-artifacts/provider-pack.archive.json /provider-pack-transport/; \
   else \
     echo "Skipping remote provider pack: supply a full PAPERCLIP_BUILD_COMMIT to enable remote OpenCode/ACPX execution"; \
   fi \
+  && if [ -f /provider-pack-transport/provider-pack.archive.json ]; then \
+    node -e 'for (const [index, file] of require("/provider-pack-transport/provider-pack.archive.json").files.entries()) if (!file.path.startsWith("dist/")) console.log(index)' > /tmp/stable-archives \
+      && while read -r index; do mv "/provider-pack-transport/provider-pack.archives/$index.tar.zst" /provider-pack-archives-stable/provider-pack.archives/; done < /tmp/stable-archives \
+      && rm /tmp/stable-archives; \
+  fi \
   && cd /provider-pack \
   && find . -type f -size +1048575c -exec sh -c 'mkdir -p "/provider-pack-large/$(dirname "$1")" && mv "$1" "/provider-pack-large/$1"' _ {} \; \
-  && find /provider-pack-large -exec touch -h -d @0 {} +
+  && find /provider-pack-large -exec touch -h -d @0 {} + \
+  && find /provider-pack-archives-stable -exec touch -h -d @0 {} +
 
 FROM base AS production
 ARG USER_UID=1000
@@ -395,17 +407,27 @@ COPY scripts/docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 # Installed dependencies are ~2.9 GB of /app and change only with the lockfile.
-# Copied from the deps stage as their own layer, a commit that leaves the
-# lockfile alone does not push or pull them again. The build stage writes
-# nothing under the root node_modules, so the rest of /app is copied without it.
-COPY --chown=node:node --from=deps /app/node_modules /app/node_modules
+# Copied from the deps stage as their own linked layer so a commit that leaves
+# the lockfile alone neither re-copies 2.9 GB onto the parent layer nor pushes
+# or pulls them again. The build stage writes nothing under the root
+# node_modules, so the rest of /app is copied without it.
+COPY --link --chown=${USER_UID}:${USER_GID} --from=deps /app/node_modules /app/node_modules
 COPY --chown=node:node --exclude=node_modules --from=build /app /app
 
-# Large provider binaries first, linked so the layer does not depend on the
-# per-commit /app layer above; then the small per-commit remainder of the pack.
+# Large provider binaries and their stable transport archives first, linked so
+# neither layer depends on the per-commit /app layer above; then the small
+# per-commit remainder of the pack and its transport overlay/receipt.
 COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-large/ /opt/paperclip-runner/provider-pack/
+COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-archives-stable/ /opt/paperclip-runner/
 COPY --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack
-COPY --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/
+COPY --chown=0:0 --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/
+ARG PAPERCLIP_BUILD_COMMIT=""
+ARG PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=""
+RUN --mount=type=bind,source=docker/remote-runtimes,target=/tmp/paperclip-remote-runtimes \
+  mkdir -p /opt/paperclip-runner/remote-runtimes \
+  && node scripts/macos-runner-runtime.mjs install /tmp/paperclip-remote-runtimes /opt/paperclip-runner/remote-runtimes "${PAPERCLIP_BUILD_COMMIT}" "${PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST}" \
+  && chmod -R a+rX /opt/paperclip-runner/remote-runtimes \
+  && find /opt/paperclip-runner/remote-runtimes -exec touch -h -d @0 {} +
 # Managed deployments can remap node's UID at startup. This immutable pack
 # contains public code and integrity metadata, never credentials; it must remain
 # readable afterward. The Runner build grants a+rX, and every copy up to this
@@ -422,7 +444,6 @@ ENV PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH=/opt/paperclip-runner/provider-pa
 # The build stage still receives the commit before writing dist/build-info.json.
 # Empty for local builds, preserving the server's normal version fallbacks.
 ARG PAPERCLIP_BUILD_VERSION=""
-ARG PAPERCLIP_BUILD_COMMIT=""
 ENV NODE_ENV=production \
   HOME=/paperclip \
   HOST=0.0.0.0 \
@@ -482,7 +503,8 @@ RUN set -eu; \
     pnpm -C "$dir" install --ignore-workspace --no-lockfile; \
     pnpm -C "$dir" build; \
     test -f "$dir/dist/manifest.js" || { echo "ERROR: $dir is missing dist/manifest.js after build" >&2; exit 1; }; \
-  done
+  done; \
+  find /app/packages/plugins/sandbox-providers -exec touch -h -d @0 {} +
 
 # The hosted image variant ships selected optional peer packages
 # pre-installed. A managed tenant then needs no separate install step.
@@ -525,7 +547,10 @@ RUN set -eu; \
 # - an automated check asserts the installed direct version after every
 #   build, so a transitive drift that breaks the package still fails the
 #   build
-FROM build AS cloud-server-deps
+FROM base AS cloud-server-deps
+WORKDIR /app
+COPY package.json .npmrc ./
+COPY server/package.json server/
 WORKDIR /app/.cloud-server-deps
 ARG CLOUD_BUNDLED_SERVER_DEPS="@sentry/node"
 RUN set -eu; \
@@ -538,12 +563,15 @@ RUN set -eu; \
     specifiers="$specifiers ${name}@${version}"; \
   done; \
   test -n "$specifiers" || { echo "ERROR: CLOUD_BUNDLED_SERVER_DEPS names no package" >&2; exit 1; }; \
-  pnpm add --ignore-workspace --no-lockfile $specifiers
+  pnpm add --ignore-workspace --no-lockfile $specifiers; \
+  find /app/.cloud-server-deps/node_modules -exec touch -h -d @0 {} +
 
 FROM production AS cloud
-COPY --chown=node:node --from=cloud-plugins /app/packages/plugins/sandbox-providers /app/packages/plugins/sandbox-providers
+ARG USER_UID=1000
+ARG USER_GID=1000
+COPY --link --chown=${USER_UID}:${USER_GID} --from=cloud-plugins /app/packages/plugins/sandbox-providers /app/packages/plugins/sandbox-providers
 # Land the isolated install inside the server's own `node_modules`, the
 # directory Node's module resolution walks up to from `/app/server` for
 # both a CommonJS `require.resolve` and an ECMAScript `import` — an entry
 # on `NODE_PATH` would satisfy only the first and silently fail the second.
-COPY --chown=node:node --from=cloud-server-deps /app/.cloud-server-deps/node_modules /app/server/node_modules
+COPY --link --chown=${USER_UID}:${USER_GID} --from=cloud-server-deps /app/.cloud-server-deps/node_modules /app/server/node_modules

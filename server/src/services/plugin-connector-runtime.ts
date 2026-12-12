@@ -9,6 +9,7 @@
 import { and, eq } from "drizzle-orm";
 import { plugins, type Db } from "@paperclipai/db";
 import {
+  PLUGIN_CONNECTOR_TOOL_DEFAULT_TIMEOUT_MS,
   PLUGIN_CONNECTOR_TOOL_NAME,
   getConnectableAppDefinition,
   parsePluginAppSlug,
@@ -22,6 +23,7 @@ import type {
   ToolResult,
   ToolRunContext,
 } from "@paperclipai/plugin-sdk";
+import type { PaperclipDefinedToolDefinition } from "./connectors/paperclip-defined-tools.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 
@@ -104,6 +106,18 @@ export function pluginCatalogEntryCurrent(
   return tools.list.some((tool) => tool.name === entry.toolName && tool.risk === entry.riskLevel);
 }
 
+export function pluginConnectionToolTimeoutMs(
+  connection: { config: Record<string, unknown> },
+  toolName: string,
+): number {
+  const method = pluginConnectionMethod(connection)?.method;
+  const tools = method?.tools;
+  const tool = tools?.kind === "static" ? tools.list.find((candidate) => candidate.name === toolName) : undefined;
+  return tool?.timeoutMs ?? method?.timeoutMs ?? PLUGIN_CONNECTOR_TOOL_DEFAULT_TIMEOUT_MS;
+}
+
+const PLUGIN_CONNECTOR_RPC_GRACE_MS = 1_000;
+
 /**
  * A health check for a plugin connection: its tools run in the plugin's
  * worker, so the connection is healthy only while that worker runs (static
@@ -118,12 +132,13 @@ export async function assertPluginConnectionWorker(
   await runningWorker(db, identity.pluginKey);
 }
 
-function toolDescriptor(tool: ConnectorToolDescriptor | PluginConnectorToolDef) {
+function toolDescriptor(tool: ConnectorToolDescriptor | PluginConnectorToolDef): PaperclipDefinedToolDefinition {
   return {
     name: tool.name,
-    ...(tool.displayName ? { title: tool.displayName } : {}),
+    title: tool.displayName ?? null,
     description: tool.description ?? tool.displayName ?? tool.name,
     inputSchema: tool.parametersSchema,
+    outputSchema: null,
     // The declared risk travels with the catalog entry; the connector tool
     // policy reads it (see `connectors/tool-policy.ts`).
     annotations: {
@@ -132,6 +147,16 @@ function toolDescriptor(tool: ConnectorToolDescriptor | PluginConnectorToolDef) 
       ...(tool.risk === "destructive" ? { destructiveHint: true } : {}),
     },
   };
+}
+
+export function pluginConnectionToolDefinition(
+  connection: { config: Record<string, unknown> },
+  toolName: string,
+): PaperclipDefinedToolDefinition | null {
+  const tools = pluginConnectionMethod(connection)?.method.tools;
+  if (tools?.kind !== "static") return null;
+  const tool = tools.list.find((candidate) => candidate.name === toolName);
+  return tool ? toolDescriptor(tool) : null;
 }
 
 /** The tools of one plugin connection, for its catalog. */
@@ -183,6 +208,7 @@ export async function executePluginConnectionTool(
     toolName: string;
     parameters: unknown;
     runContext: ToolRunContext & { connection: NonNullable<ToolRunContext["connection"]> };
+    timeoutMs: number;
   },
 ): Promise<ToolResult> {
   const pluginDbId = await runningWorker(db, input.pluginKey);
@@ -191,5 +217,5 @@ export async function executePluginConnectionTool(
     appSlug: input.appSlug,
     parameters: input.parameters,
     runContext: input.runContext,
-  });
+  }, input.timeoutMs + PLUGIN_CONNECTOR_RPC_GRACE_MS);
 }

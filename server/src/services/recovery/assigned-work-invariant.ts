@@ -7,8 +7,7 @@ import { SERVER_RESTART_RETRY_MAX_ATTEMPTS, SERVER_RESTART_RETRY_WINDOW_MS } fro
  *
  * 1. a live run (queued or running) whose owner is not proven gone;
  * 2. a durable pending intent that will start one (a queued wake, a scheduled
- *    retry, a monitor check, a native recovery the coordinator still owns, a
- *    pending hand-off);
+ *    retry, a monitor check, a native recovery the coordinator still owns);
  * 3. a named, user-visible reason it is waiting that is truly someone else's
  *    move. The list is closed (`WAITING_REASONS`): anything not on it is not a
  *    reason to wait.
@@ -23,7 +22,6 @@ export const PENDING_INTENTS = [
   "scheduled_retry",
   "scheduled_monitor",
   "native_recovery",
-  "pending_handoff",
   "session_goal",
   "system_recovery_working",
   "saved_work_recovery",
@@ -83,6 +81,7 @@ export const NATIVE_STALL_MS = 5 * 60_000;
 /** Interruption presentation `userAction`s that are a person's move. */
 const PERSON_ACTIONS: Readonly<Record<string, WaitingReason>> = {
   approval: "approval",
+  question: "question",
   reconnect: "credential",
   choose_model: "credential",
   project_access: "credential",
@@ -148,6 +147,7 @@ export type AssignedWorkFacts = {
   latestRun: {
     id: string;
     status: string;
+    runtimeMode?: string | null;
     errorCode: string | null;
     finishedAt: Date | null;
     /** Another server still holds this run's controller lease to settle it. */
@@ -156,7 +156,6 @@ export type AssignedWorkFacts = {
   } | null;
   pendingWakes: number;
   nativeRecoveryPending: boolean;
-  pendingHandoff: boolean;
   sessionGoal: "active" | "paused" | null;
   /** The user-visible interruption projection (task-interruption-presentation.ts). */
   interruption: {
@@ -178,7 +177,8 @@ export type AssignedWorkFacts = {
   /** A saved-work recovery the recovery queue still owes this task: the
    * task's saved files must be recovered before any run can start. */
   savedWorkRecovery?: SavedWorkRecoveryFact | null;
-  agent: { status: string; invokable: boolean; updatedAt?: Date } | null;
+  workspaceWriterRefused?: boolean;
+  agent: { status: string; invokable: boolean; updatedAt?: Date; configDigest?: string } | null;
   companyPaused: boolean;
   pauseHold: boolean;
   budgetStop: boolean;
@@ -286,7 +286,6 @@ function pendingIntent(facts: AssignedWorkFacts, now: Date, queuedRunStalled = f
   if (facts.pendingWakes > 0) return "queued_wake";
   if (facts.activeRuns.some(run => run.status === "scheduled_retry")) return "scheduled_retry";
   if (facts.nativeRecoveryPending) return "native_recovery";
-  if (facts.pendingHandoff) return "pending_handoff";
   if (facts.sessionGoal === "active") return "session_goal";
   if (facts.issue.monitorNextCheckAt && facts.issue.monitorNextCheckAt.getTime() > now.getTime()) return "scheduled_monitor";
   if (facts.savedWorkRecovery && savedWorkRecoveryPending(facts.savedWorkRecovery, now)) return "saved_work_recovery";
@@ -358,10 +357,12 @@ function waitingReason(facts: AssignedWorkFacts, now: Date): WaitingReason | nul
 }
 
 /** Spacing and cap for automatic continuations of one task. `recent` are the
- * times of its earlier automatic continuations. At most CONTINUATION_CAP per
- * rolling hour (the server-restart lane's bound). Below the cap the spacing
- * doubles with each continuation in the hour, 2, 4, 8 and then 15 minutes at
- * most. At the cap the next one waits until the oldest leaves the hour. */
+ * times of its earlier started automatic continuations and `spacedBy` includes
+ * refused attempts too. At most CONTINUATION_CAP per rolling hour apply to both
+ * started and total attempts so repeated refusals cannot loop unboundedly.
+ * Below the cap the spacing doubles with each attempt in the hour, 2, 4, 8 and
+ * then 15 minutes at most. At the cap the next one waits until the oldest
+ * leaves the hour. */
 export function continuationAllowance(recent: Date[], now: Date = new Date(), spacedBy: Date[] = recent):
   { allowed: true } | { allowed: false; retryAt: Date; capped: boolean } {
   const windowed = (dates: Date[]) => dates.filter(at => at.getTime() > now.getTime() - CONTINUATION_CAP_WINDOW_MS)
@@ -372,6 +373,10 @@ export function continuationAllowance(recent: Date[], now: Date = new Date(), sp
     return { allowed: false, capped: true, retryAt: new Date(oldest.getTime() + CONTINUATION_CAP_WINDOW_MS) };
   }
   const spacingWindow = windowed(spacedBy);
+  if (spacingWindow.length >= CONTINUATION_CAP) {
+    const oldest = spacingWindow[CONTINUATION_CAP - 1];
+    return { allowed: false, capped: true, retryAt: new Date(oldest.getTime() + CONTINUATION_CAP_WINDOW_MS) };
+  }
   if (spacingWindow.length > 0) {
     const spacing = Math.min(CONTINUATION_MAX_BACKOFF_MS, CONTINUATION_BASE_BACKOFF_MS * 2 ** (spacingWindow.length - 1));
     const next = spacingWindow[0].getTime() + spacing;

@@ -416,6 +416,7 @@ export interface PaperclipPluginManifestV1 {
       agentEnvironmentDriver?: string;
       taskSidePanel?: {
         availabilityPath: string;
+        closePath?: string;
         /** Match runtime.activity.recorded for automatic opening; manual views need no mapping. */
         activation?: { namespace: string; activityKey: string };
       };
@@ -433,6 +434,13 @@ An agent with no explicit environment inherits the instance default. Missing or
 unavailable configuration hides the restricted view. A transient connection
 failure preserves the last known configuration. Eligibility does not depend
 on runtime readiness, agent lifecycle state, or automatic panel activation.
+
+A task side panel can declare an optional `closePath` with the same path rules as
+`availabilityPath`. The host sends a POST to it when the person closes the panel
+tab, also when the tab is in the background. The host does not send it on a tab
+switch, when the person leaves the task, or when the host removes a panel that is
+no longer available. The manifest must declare the path as a board POST route
+scoped to agent `:entityId`.
 
 Rules:
 
@@ -519,6 +527,16 @@ apps?: AppDefinition[];
   It declares `tools` (`{ kind: "static", list }` with a `risk` per tool, or
   `{ kind: "dynamic" }` served by `ctx.connectors.listTools`) and optionally a
   `settingsSchema` for per-connection settings. Tool names use `[a-z0-9_]`.
+  The method, or a single static tool, can declare `timeoutMs` (an integer
+  from 1000 to 60000) for how long the gateway waits for a tool call; a
+  tool's value overrides its method's. Without one the gateway waits 30000 ms
+  for plugin-served tools. A caller's explicit timeout still wins, capped at
+  the same 60 s ceiling. An "ask first" call that a person has approved runs
+  with the gateway's fixed 60 s approved-execution budget instead of the
+  declared value. The gateway enforces the deadline and gives the worker call
+  1 s more, so callers always see the gateway's `tool_timeout`. Worker calls
+  cannot be cancelled, so a timed-out call may still finish in the worker;
+  write tools should be idempotent on their arguments so a retry is safe.
   Authentication is `none` or `api_key`. The gateway keeps every decision
   (grant, policy, approval, rate limit, audit) and calls the worker's
   `executeTool` with `runContext.connection` (`id`, `appSlug`, `methodKey`,
@@ -610,6 +628,24 @@ The plugin worker is responsible for:
 - serving data and handling actions for the plugin's own UI via `getData` and `performAction`
 - invoking host services through the SDK
 - reporting health information
+
+### 12.3.1 Invocation Scope And Work That Outlives A Handler
+
+A host→worker request or notification may carry an invocation. While its
+handler runs, the SDK stamps that invocation's id on every worker→host call,
+and the host resolves the call's company from the invocation.
+
+Node propagates the ambient context into a timer callback, so a `setTimeout`
+or `setInterval` armed inside a handler still sees the invocation after the
+handler has returned. The SDK drops the stamp at that point: a call made from
+work that outlives its handler goes out **unstamped**, because the host cannot
+resolve an invocation it has already finished and refuses the call rather than
+reading the company the call itself names.
+
+An unstamped call is a proactive call. It still requires its own capability and
+still passes the host's governed-access gate, and it resolves only against the
+companies the plugin is authorized to act on proactively — so a plugin that
+needs company-scoped work from a timer must be authorized for that company.
 
 ## 12.4 Failure Policy
 
@@ -782,6 +818,7 @@ Required SDK clients:
 - `ctx.secrets`
 - `ctx.assets`
 - `ctx.activity`
+- `ctx.environmentTasks`
 - `ctx.state`
 - `ctx.entities`
 - `ctx.projects`
