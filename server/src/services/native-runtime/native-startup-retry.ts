@@ -197,7 +197,7 @@ export async function agentProviderLimitCooldown(db: Db, input: {
   const activeGrantRows = recordedGrantIds.length === 0 ? [] : await db
     .select({
       id: connectionGrants.id,
-      paidCreditsEnabledAt: sql<string | null>`${toolConnections.config} ->> 'aiPaidCreditsEnabledAt'`,
+      paidCreditsEnabledAt: sql<string | null>`case when (${toolConnections.config} -> 'ai' ->> 'usePaidCredits') is distinct from 'false' then ${toolConnections.config} ->> 'aiPaidCreditsEnabledAt' else null end`,
     })
     .from(connectionGrants)
     .innerJoin(toolConnections, eq(toolConnections.id, connectionGrants.connectionId))

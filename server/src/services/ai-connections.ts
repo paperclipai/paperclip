@@ -1330,11 +1330,12 @@ export function aiConnectionService(db: Db) {
       throw forbidden("Missing connections:configure permission");
     }
     const now = new Date();
+    const { aiPaidCreditsEnabledAt: _previousEnabledAt, ...restConfig } = connection.config;
     await db
       .update(toolConnections)
       .set({
         config: {
-          ...connection.config,
+          ...restConfig,
           ai: {
             ...metadata.data,
             usePaidCredits: input.usePaidCredits,

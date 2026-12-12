@@ -184,5 +184,15 @@ describe("native provider limit cooldown", () => {
       },
     }).where(eq(toolConnections.id, connectionId));
     expect(await agentProviderLimitCooldown(db, { companyId, agentId, credential, now })).toBeNull();
+    await db.update(toolConnections).set({
+      config: {
+        ai: { provider: "google", method: "subscription", usePaidCredits: false },
+        aiPaidCreditsEnabledAt: now.toISOString(),
+      },
+    }).where(eq(toolConnections.id, connectionId));
+    expect(await agentProviderLimitCooldown(db, { companyId, agentId, credential, now })).toMatchObject({
+      category: "quota_exhausted",
+      grantId,
+    });
   });
 });
