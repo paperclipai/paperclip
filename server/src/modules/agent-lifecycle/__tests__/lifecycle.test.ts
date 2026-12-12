@@ -6,7 +6,7 @@ import { createAgentLifecycleEffects } from "../../../services/agent-lifecycle.j
 import { deleteCompany } from "../../../services/company-deletion.js";
 import { agentLifecycleCompanyDeletion } from "../company-deletion.js";
 import { requireServerAdapter } from "../../../adapters/index.js";
-import { agentExecutionsHaveStopped } from "../../../services/agent-execution-stop.js";
+import { agentExecutionStopBlocker, agentExecutionsHaveStopped } from "../../../services/agent-execution-stop.js";
 import { remoteTerminationReceipt } from "../../../services/remote-execution-termination.js";
 import { approvalService } from "../../../services/approvals.js";
 import { updateAgentConfigurationInTransaction } from "../../../services/agent-configuration-transaction.js";
@@ -851,6 +851,26 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       await Promise.allSettled([deletion, hiring]);
       pause.mockRestore();
     }
+  });
+
+  it("keeps a never-started cancelled run whose only evidence is a released remote lease", async () => {
+    const [agent] = await db.insert(agents).values({ companyId, name: "Long history agent",
+      adapterType: "claude_local", status: "idle", lifecycleState: "ready" }).returning();
+    await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "succeeded",
+      startedAt: new Date("2000-01-01T00:00:00Z"), finishedAt: new Date("2000-01-01T00:00:05Z"),
+      resultJson: { summary: "finished" } });
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "cancelled",
+      startedAt: null, finishedAt: new Date("2000-01-02T00:00:00Z") }).returning();
+    const [lease] = await db.insert(environmentLeases).values({ companyId, heartbeatRunId: run.id,
+      provider: "ssh", providerLeaseId: "synthetic-remote", status: "released",
+      releasedAt: new Date("2000-01-02T00:00:01Z"), cleanupStatus: "success" }).returning();
+
+    expect(await agentExecutionStopBlocker(db, [agent.id])).toBe("remote_stop_unconfirmed");
+
+    await db.update(environmentLeases).set({ metadata: { remoteExecutionTermination:
+      remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "stopped" }) } })
+      .where(eq(environmentLeases.id, lease.id));
+    expect(await agentExecutionStopBlocker(db, [agent.id])).toBeNull();
   });
 
   it("requires cleanup proof after a remote run is already cancelled", async () => {
