@@ -6,7 +6,8 @@ import { reserveInitialSkillWork, settleInitialSkillWork } from './skill-source-
 import { admitDeferredSkillImports, lockSkillImportQueue, SKILL_IMPORT_CAPACITY_WAIT } from './skill-source-import-queue.js';
 import { randomUUID } from 'node:crypto';
 import { skillSourceRetryAt } from './skill-source-retry.js';
-import { and, asc, eq, inArray, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, notInArray, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
+import { trackIdleWork } from './task-admission.js';
 import { activityLog, agents, authUsers, heartbeatRuns, companies, companyMemberships, companySkillSources, companySkillSourceEntries,
   projectSkillSources, projectWorkspaces, projects, type Db } from '@paperclipai/db';
 import type { ProjectSkillRepository } from '@paperclipai/shared';
@@ -155,14 +156,18 @@ export async function skillSourceSetupContext(db: Db, setup: Setup): Promise<Ski
 export function skillSourceSyncService(db: Db, options: { context?: (setup: Setup) => Promise<SkillSourceContext> } = {}) {
   const contextFor = options.context ?? (setup => skillSourceSetupContext(db, setup));
   const sources = skillSourceService(db);
-  let running: Promise<{ imported: number; checked: number }> | null = null;
+  let running: Promise<{ imported: number; refreshes: Promise<number>[] }> | null = null;
+  let ticking: Promise<{ imported: number; checked: number }> | null = null;
+  const refreshing = new Map<string, Promise<number>>();
+  const activeRefreshes = new Set<Promise<number>>();
+  const refreshFailures: unknown[] = [];
   const shutdown = new AbortController();
   const reconciliationId = randomUUID();
   let revision = 0, requested = 0, completed = -1, manual = 0;
   let started = false, reconciling = false;
   let requestReconciliation: (() => void) | undefined;
   const reconciliationSnapshot = (): DeadlineReconciliationSnapshot => ({ revision: `${reconciliationId}:${revision}`,
-    reconciled: started && !shutdown.signal.aborted && !reconciling && !running && manual === 0 && requested === completed });
+    reconciled: started && !shutdown.signal.aborted && !reconciling && !running && refreshing.size === 0 && manual === 0 && requested === completed });
 
   async function recoverSetup(source: typeof companySkillSources.$inferSelect) {
     if (source.refreshUserId || source.refreshLocalTrusted || source.refreshAgentId) return source;
@@ -256,49 +261,71 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
   async function sweep(now: Date) {
     const activeCompanies = await db.select({ id: companies.id }).from(companies).where(eq(companies.status, 'active'));
     const ids = activeCompanies.map(company => company.id);
-    if (!ids.length) return { imported: 0, checked: 0 };
+    if (!ids.length) return { imported: 0, refreshes: [] };
     for (const id of ids) await admitDeferredSkillImports(db, id, now);
     const pending = await db.select().from(projectSkillSources).where(and(inArray(projectSkillSources.companyId, ids),
       eq(projectSkillSources.active, true), isNull(projectSkillSources.sourceId), lte(projectSkillSources.nextSyncAt, now),
       or(isNull(projectSkillSources.leaseToken), lte(projectSkillSources.leaseExpiresAt, now))))
       .orderBy(asc(projectSkillSources.nextSyncAt)).limit(10);
-    let imported = 0, checked = 0;
+    let imported = 0;
     for (const binding of pending) { if (shutdown.signal.aborted) break; if (await importBinding(binding, now)) imported++; }
     const due = await db.select().from(companySkillSources).where(and(inArray(companySkillSources.companyId, ids),
       eq(companySkillSources.enabled, true), eq(companySkillSources.automaticUpdates, true), lte(companySkillSources.nextSyncAt, now),
+      refreshing.size ? notInArray(companySkillSources.id, [...refreshing.keys()]) : undefined,
       or(isNull(companySkillSources.leaseToken), lte(companySkillSources.leaseExpiresAt, now)),
       or(eq(companySkillSources.accessScope, 'company'), sql`exists (select 1 from ${projectSkillSources} b where b.source_id = ${companySkillSources.id} and b.company_id = ${companySkillSources.companyId} and b.active)`)))
       .orderBy(asc(companySkillSources.nextSyncAt)).limit(10);
+    const refreshes: Promise<number>[] = [];
     for (const entry of due) {
       if (shutdown.signal.aborted) break;
-      const source = await recoverSetup(entry);
-      try {
-        const context = await contextFor(source);
-        if (!options.context) {
-          try { await skillAccessService(db, setupActor(source)).assertSource(source.companyId, source.id); }
-          catch (error) {
-            if (!(error instanceof Error && 'status' in error && error.status === 404)) throw error;
-            throw forbidden('The person who connected this source no longer has project access. Choose another GitHub connection.');
-          }
-        }
-        await sources.refresh(source.companyId, source.id, context, undefined, undefined, { checkCommit: true, automatic: true, now, signal: shutdown.signal });
-        checked++;
-      } catch (error) {
-        if (error instanceof Error && 'status' in error && error.status === 409) continue;
-        // Failures in context or policy authorization precede the refresh lease.
-        // Compare the attempt and revision so another worker's result wins.
-        if (!shutdown.signal.aborted) {
-          await db.update(companySkillSources).set({ lastError: error instanceof Error && 'status' in error ? error.message : 'Automatic update failed. The installed skills were kept.',
-            failureCount: source.failureCount + 1, nextSyncAt: skillSourceRetryAt(error, source.failureCount, now), lastAttemptAt: now })
-            .where(and(eq(companySkillSources.id, source.id), eq(companySkillSources.revision, source.revision),
-              eq(companySkillSources.failureCount, source.failureCount),
-              source.lastAttemptAt ? eq(companySkillSources.lastAttemptAt, source.lastAttemptAt) : isNull(companySkillSources.lastAttemptAt),
-              or(isNull(companySkillSources.leaseToken), lte(companySkillSources.leaseExpiresAt, now))));
-        }
-      }
+      const work = trackIdleWork(runRefresh(entry, now)).finally(() => {
+        refreshing.delete(entry.id);
+        requested++; revision++;
+        requestReconciliation?.();
+      });
+      refreshing.set(entry.id, work);
+      refreshes.push(work);
+      void work.catch(error => { refreshFailures.push(error); });
     }
     for (const id of ids) await admitDeferredSkillImports(db, id, new Date());
-    return { imported, checked };
+    return { imported, refreshes };
+  }
+  async function runRefresh(entry: typeof companySkillSources.$inferSelect, now: Date) {
+    while (activeRefreshes.size >= 4) await Promise.race(activeRefreshes);
+    if (shutdown.signal.aborted) return 0;
+    const work = refreshEntry(entry, now);
+    const settled = work.then(() => 0, () => 0);
+    activeRefreshes.add(settled);
+    try { return await work; }
+    finally { activeRefreshes.delete(settled); }
+  }
+  async function refreshEntry(entry: typeof companySkillSources.$inferSelect, now: Date) {
+    const source = await recoverSetup(entry);
+    try {
+      const context = await contextFor(source);
+      if (!options.context) {
+        try { await skillAccessService(db, setupActor(source)).assertSource(source.companyId, source.id); }
+        catch (error) {
+          if (!(error instanceof Error && 'status' in error && error.status === 404)) throw error;
+          throw forbidden('The person who connected this source no longer has project access. Choose another GitHub connection.');
+        }
+      }
+      await sources.refresh(source.companyId, source.id, context, undefined, undefined, { checkCommit: true, automatic: true, now, signal: shutdown.signal });
+      return 1;
+    } catch (error) {
+      if (error instanceof Error && 'status' in error && error.status === 409) return 0;
+      // Failures in context or policy authorization precede the refresh lease.
+      // Compare the attempt and revision so another worker's result wins.
+      if (!shutdown.signal.aborted) {
+        await db.update(companySkillSources).set({ lastError: error instanceof Error && 'status' in error ? error.message : 'Automatic update failed. The installed skills were kept.',
+          failureCount: source.failureCount + 1, nextSyncAt: skillSourceRetryAt(error, source.failureCount, now), lastAttemptAt: now })
+          .where(and(eq(companySkillSources.id, source.id), eq(companySkillSources.revision, source.revision),
+            eq(companySkillSources.failureCount, source.failureCount),
+            source.lastAttemptAt ? eq(companySkillSources.lastAttemptAt, source.lastAttemptAt) : isNull(companySkillSources.lastAttemptAt),
+            or(isNull(companySkillSources.leaseToken), lte(companySkillSources.leaseExpiresAt, now))));
+      }
+    }
+    return 0;
   }
   async function performRefreshSource(companyId: string, sourceId: string, initiator: SkillSourceContext) {
     const [source] = await db.select().from(companySkillSources).where(and(eq(companySkillSources.companyId, companyId), eq(companySkillSources.id, sourceId)));
@@ -319,8 +346,8 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
       audit: async (tx, id, action, details) => initiator.audit(tx, id, action, { ...details, refreshUserId: source.refreshUserId }),
     });
   }
-  function tick(now = new Date()) {
-    if (shutdown.signal.aborted) return Promise.resolve({ imported: 0, checked: 0 });
+  function dispatch(now: Date) {
+    if (shutdown.signal.aborted) return Promise.resolve({ imported: 0, refreshes: [] });
     if (running) return running;
     revision++;
     requested++;
@@ -329,6 +356,25 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
       if (!reconciling) requestReconciliation?.();
     });
     return running;
+  }
+  function tick(now = new Date()) {
+    if (ticking) return ticking;
+    ticking = (async () => {
+      let result;
+      const refreshes = new Set(refreshing.values());
+      try {
+        result = await dispatch(now);
+        for (const refresh of result.refreshes) refreshes.add(refresh);
+      } finally {
+        for (const refresh of refreshing.values()) refreshes.add(refresh);
+        const results = await Promise.allSettled(refreshes);
+        const failure = results.find(result => result.status === 'rejected');
+        if (failure?.status === 'rejected') throw failure.reason;
+      }
+      const counts = await Promise.all(refreshes);
+      return { imported: result.imported, checked: counts.reduce((sum, count) => sum + count, 0) };
+    })().finally(() => { ticking = null; });
+    return ticking;
   }
   function start(coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>, 'register'>) {
     started = true; revision++;
@@ -341,7 +387,8 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
       async run() {
         reconciling = true; revision++;
         try {
-          const pending = tick();
+          if (refreshFailures.length) throw refreshFailures.shift();
+          const pending = dispatch(new Date());
           const generation = requested;
           await pending;
           const [row] = await db.execute<{ next_at: string | Date | null }>(sql`
@@ -353,6 +400,7 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
               SELECT greatest(s.next_sync_at, CASE WHEN s.lease_token IS NOT NULL THEN s.lease_expires_at END) AS at
               FROM company_skill_sources s JOIN companies c ON c.id = s.company_id
               WHERE c.status = 'active' AND s.enabled AND s.automatic_updates
+                AND ${refreshing.size ? sql`s.id NOT IN (${sql.join([...refreshing.keys()].map(id => sql`${id}`), sql`, `)})` : sql`true`}
                 AND (s.access_scope = 'company' OR EXISTS (
                   SELECT 1 FROM project_skill_sources b WHERE b.source_id = s.id AND b.company_id = s.company_id AND b.active))
             ) deadlines`);
@@ -377,5 +425,9 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
     finally { manual--; revision++; requestReconciliation?.(); }
   }
   return { tick, start, refreshSource, reconciliationSnapshot,
-    stop: async () => { revision++; shutdown.abort(); await running; } };
+    stop: async () => {
+      revision++; shutdown.abort();
+      try { await running; }
+      finally { await Promise.allSettled([...refreshing.values()]); }
+    } };
 }

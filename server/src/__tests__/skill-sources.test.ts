@@ -19,6 +19,8 @@ import { skillSourceService, type SkillSourceContext } from '../services/skill-s
 import { companySkillService } from '../services/company-skills.js';
 import { skillFileBytes } from '../services/skill-snapshot.js';
 import { deleteCompany } from '../services/company-deletion.js';
+import { skillSourceSyncService } from '../services/skill-source-sync.js';
+import { idleWorkSnapshot } from '../services/task-admission.js';
 
 const externalUrl = resolveExternalTestDatabaseUrl('PAPERCLIP_SKILL_SOURCES_TEST_DATABASE_URL');
 const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -49,6 +51,96 @@ describe.skipIf(!support.supported)('skill source persistence', () => {
     if (originalHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = originalHome;
     await db?.$client.end({ timeout: 1 });
     await testDb?.cleanup(); if (home) await fs.rm(home, { recursive: true, force: true });
+  });
+  it('keeps coordinator checks moving while another source scan is open', async () => {
+    await db.update(companySkillSources).set({ automaticUpdates: false });
+    const service = skillSourceService(db);
+    const content = { 'parallel/SKILL.md': md('parallel') };
+    const initial = { ...context, read: () => githubFixture(content) };
+    const slow = await service.create(companyId, { repositoryUrl: 'https://github.com/acme/skills', trackingRef: 'parallel-slow',
+      commitSha: 'a'.repeat(40), selectedPaths: ['parallel/SKILL.md'] }, initial);
+    const fast = await service.create(companyId, { repositoryUrl: 'https://github.com/acme/skills', trackingRef: 'parallel-fast',
+      commitSha: 'a'.repeat(40), selectedPaths: ['parallel/SKILL.md'] }, initial);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const fastRead = vi.fn(githubFixture(content));
+    const slowRead = githubFixture({ 'parallel/SKILL.md': md('changed') }, {}, 'b'.repeat(40));
+    const open = slowRead.openSnapshot!;
+    slowRead.openSnapshot = vi.fn(async (...args: Parameters<typeof open>) => { await held; return open(...args); });
+    const worker = skillSourceSyncService(db, { context: async setup => ({ ...context,
+      read: () => 'id' in setup && setup.id === slow.source.id ? slowRead : fastRead }) });
+    let task!: Parameters<Parameters<typeof worker.start>[0]['register']>[1];
+    const wake = vi.fn();
+    worker.start({ register: (_queue, registered) => { task = registered; return { wake, ready: Promise.resolve(), stop: async () => {} }; } });
+    let sweep: Promise<unknown> | undefined;
+    const idleBefore = idleWorkSnapshot().active;
+    try {
+      await db.update(companySkillSources).set({ nextSyncAt: new Date(0) }).where(eq(companySkillSources.id, slow.source.id));
+      await db.update(companySkillSources).set({ nextSyncAt: new Date(1) }).where(eq(companySkillSources.id, fast.source.id));
+      let settled = false;
+      sweep = task.run(new AbortController().signal).then(() => { settled = true; });
+      await vi.waitFor(() => expect(settled).toBe(true), { timeout: 1000 });
+      await vi.waitFor(async () => {
+        const [source] = await db.select().from(companySkillSources).where(eq(companySkillSources.id, fast.source.id));
+        expect(source!.leaseToken).toBeNull();
+        expect(source!.nextSyncAt.getTime()).toBeGreaterThan(Date.now());
+      });
+      expect(idleWorkSnapshot().active).toBeGreaterThan(idleBefore);
+      const [source] = await db.select().from(companySkillSources).where(eq(companySkillSources.id, fast.source.id));
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(source!.nextSyncAt.getTime() + 100);
+      fastRead.mockClear();
+      await task.run(new AbortController().signal);
+      await vi.waitFor(() => expect(fastRead).toHaveBeenCalled());
+      expect(slowRead.openSnapshot).toHaveBeenCalledTimes(1);
+      let stopped = false;
+      const stopping = worker.stop().then(() => { stopped = true; });
+      await Promise.resolve();
+      expect(stopped).toBe(false);
+      release();
+      await stopping;
+      expect(idleWorkSnapshot().active).toBe(idleBefore);
+    } finally {
+      vi.useRealTimers();
+      release();
+      await sweep;
+      await worker.stop();
+    }
+    expect(wake).toHaveBeenCalled();
+  });
+  it('bounds refresh concurrency and lets direct ticks wait for their results', async () => {
+    await db.update(companySkillSources).set({ automaticUpdates: false });
+    const content = { 'bounded/SKILL.md': md('bounded') };
+    const service = skillSourceService(db);
+    for (let index = 0; index < 5; index++) {
+      const created = await service.create(companyId, { repositoryUrl: 'https://github.com/acme/skills', trackingRef: `bounded-${index}`,
+        commitSha: 'a'.repeat(40), selectedPaths: ['bounded/SKILL.md'] }, { ...context, read: () => githubFixture(content) });
+      await db.update(companySkillSources).set({ nextSyncAt: new Date(0) }).where(eq(companySkillSources.id, created.source.id));
+    }
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let active = 0, maximum = 0, scans = 0, settled = false;
+    const worker = skillSourceSyncService(db, { context: async () => ({ ...context, read: () => {
+      const fixture = githubFixture({ 'bounded/SKILL.md': md('bounded changed') }, {}, 'c'.repeat(40));
+      const open = fixture.openSnapshot!;
+      fixture.openSnapshot = async (...args) => {
+        scans++; active++; maximum = Math.max(maximum, active);
+        try { await held; return await open(...args); } finally { active--; }
+      };
+      return fixture;
+    } }) });
+    const pending = worker.tick().then(result => { settled = true; return result; });
+    try {
+      await vi.waitFor(() => expect(scans).toBe(4));
+      expect(settled).toBe(false);
+      release();
+      expect((await pending).checked).toBe(5);
+      expect(maximum).toBe(4);
+    } finally {
+      release();
+      await pending;
+      await worker.stop();
+    }
   });
   it('tracks repositories with no selected valid skills without saving their contents', async () => {
     for (const repository of [{ 'README.md': 'No skills here' }, { 'one/SKILL.md': md('one'), 'shared.txt': 'Unused package content' }] as Record<string, string>[]) {
