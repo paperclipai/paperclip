@@ -97,6 +97,18 @@ export function TelegramSetup() {
   const resumeView = useQueryView(resumeQuery);
 
   useEffect(() => {
+    setViewedStep(null);
+    setIdentityReady(false);
+    setBotToken("");
+    setSetupError(null);
+    if (!resumeEndpointId) {
+      setEndpoint(null);
+      setAgentId("");
+      setAvatarDone(false);
+    }
+  }, [resumeEndpointId]);
+
+  useEffect(() => {
     if (!resumeQuery.data) return;
     setEndpoint(resumeQuery.data);
     setAgentId(resumeQuery.data.assignedAgentId);
@@ -132,7 +144,7 @@ export function TelegramSetup() {
         identity.status === "linked" &&
         identity.paperclipUserId === currentUserId,
     );
-    if (linked) setIdentityReady(true);
+    setIdentityReady(linked);
   }, [principalsQuery.data, currentUserId]);
 
   const activeAgents = useMemo(
@@ -247,10 +259,15 @@ export function TelegramSetup() {
       ? viewedStep
       : navState.defaultStep;
 
+  const setupAlreadyComplete =
+    endpoint?.setup?.step === "complete" && endpoint.status === "active";
+
   const testStatusQuery = useQuery({
     queryKey: ["chat-endpoint-setup-test-status", endpoint?.id],
     queryFn: () => chatEndpointsApi.setupTestStatus(endpoint!.id),
-    enabled: Boolean(endpoint?.id && step === 4 && identityReady),
+    enabled: Boolean(
+      endpoint?.id && step === 4 && identityReady && !setupAlreadyComplete,
+    ),
     refetchInterval: 2_000,
   });
 
@@ -314,7 +331,13 @@ export function TelegramSetup() {
     );
   }
 
-  const credentialsSaved = Boolean(endpoint?.providerAccountId);
+  const hasPersistedCredentials = Boolean(
+    endpoint?.providerAccountId &&
+      (endpoint.status !== "attention" ||
+        endpoint.setup?.webhookVerifiedAt ||
+        endpoint.botUsername),
+  );
+  const credentialsSaved = hasPersistedCredentials;
   const canContinueWithSavedCredentials =
     !repairing && credentialsSaved && !botToken.trim();
 
@@ -486,7 +509,7 @@ export function TelegramSetup() {
               autoComplete="off"
               spellCheck={false}
               placeholder={
-                repairing || credentialsSaved
+                credentialsSaved
                   ? "Saved — leave blank to keep"
                   : "123456789:ABCdef..."
               }
@@ -517,7 +540,7 @@ export function TelegramSetup() {
                 setupAction.isPending ||
                 webhookSupport === "unsupported" ||
                 Boolean(tokenValidation.error) ||
-                (!repairing && !credentialsSaved && !tokenValidation.valid)
+                (!credentialsSaved && !tokenValidation.valid)
               }
               onClick={() => {
                 if (canContinueWithSavedCredentials) {
@@ -657,15 +680,16 @@ export function TelegramSetup() {
             </li>
           </ol>
 
-          {testStatusQuery.data?.messageReceivedAt ? (
+          {setupAlreadyComplete || testStatusQuery.data?.messageReceivedAt ? (
             <div
               role="status"
               className="flex items-center gap-2 rounded-lg border border-(--status-task-done)/30 bg-(--status-task-done)/10 p-3 text-sm"
             >
               <CheckCircle2 className="size-4 shrink-0 text-(--status-task-done)" />
               <span>
-                Message received from your Telegram account. Your connection is
-                working.
+                {setupAlreadyComplete
+                  ? "This Telegram connection is active and ready to use."
+                  : "Message received from your Telegram account. Your connection is working."}
               </span>
             </div>
           ) : (

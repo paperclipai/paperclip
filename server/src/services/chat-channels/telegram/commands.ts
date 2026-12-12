@@ -6,6 +6,7 @@ import {
   telegramMessageId,
   telegramMessageSentAt,
 } from "./messages.js";
+import { telegramReplyToMessageId } from "./interaction-cards.js";
 
 import { type ChatRuntime } from "../../chat-runtime.js";
 import type { ChatEndpointRuntime } from "../../voice/voice-runtime.js";
@@ -38,9 +39,15 @@ import type { EndpointRecord } from "../runtime-types.js";
 
 export function telegramGuidanceCommand(
   text: string,
+  botUsername?: string | null,
 ): "start" | "task" | "unknown" | null {
-  const match = /^\/([a-z][\w-]*)(?:@[\w.-]+)?(?:\s|$)/i.exec(text.trim());
+  const match = /^\/([a-z][\w-]*)(?:@([\w.-]+))?(?:\s|$)/i.exec(text.trim());
   const command = match?.[1]?.toLowerCase();
+  const targetBot = match?.[2]?.toLowerCase();
+  const normalizedOwnBot = botUsername?.replace(/^@/, "").trim().toLowerCase();
+  if (targetBot && normalizedOwnBot && targetBot !== normalizedOwnBot) {
+    return null;
+  }
   if (
     !command ||
     command === "new" ||
@@ -269,6 +276,21 @@ export function createTelegramCommands(db: Db, options: TelegramCommandsOptions)
       }
       const parsedCommandMessage =
         endpointRuntime.parseTelegramCommandMessage?.(event.event.raw) ?? null;
+      const rawRecord =
+        event.event.raw && typeof event.event.raw === "object"
+          ? (event.event.raw as { text?: unknown; caption?: unknown })
+          : null;
+      const rawText =
+        typeof rawRecord?.text === "string"
+          ? rawRecord.text
+          : typeof rawRecord?.caption === "string"
+            ? rawRecord.caption
+            : null;
+      const isReplyToMessage = telegramReplyToMessageId(event.event.raw) !== null;
+      const normalizedTaskBody = command === "/task" && text ? text : null;
+      const syntheticText =
+        normalizedTaskBody ??
+        (isReplyToMessage && rawText ? rawText : command);
       const synthetic = {
         id:
           telegramMessageId(event.event.raw) ??
@@ -286,8 +308,9 @@ export function createTelegramCommands(db: Db, options: TelegramCommandsOptions)
         // Telegram privacy mode does not deliver an ordinary @mention in a
         // group. /task@bot <request> is therefore the provider-native root
         // activation path; direct replies and later /task commands can
-        // continue the same active group/topic task.
-        text: command === "/task" && text ? text : command,
+        // continue the same active group/topic task. Preserve full raw text on
+        // replies so Q01/Q05/Q06 answers starting with "/" are never truncated.
+        text: syntheticText,
         formatted: { type: "root", children: [] },
         raw: event.event.raw,
         author: event.event.user,
@@ -342,14 +365,47 @@ export function telegramForumControlResponse(command: "new" | "close", taskLabel
     : "No task is active. Send a message to start one.";
 }
 
-export function telegramInboundControls(text: string, surfaceKind: ReturnType<typeof chatSurfaceKind>) {
+export function telegramInboundControls(
+  text: string,
+  surfaceKind: ReturnType<typeof chatSurfaceKind>,
+  options?: {
+    botUsername?: string | null;
+    raw?: unknown;
+    hasAttachments?: boolean;
+  },
+) {
+  const isForumTopic = surfaceKind === "native_thread";
+  const rawRecord =
+    options?.raw && typeof options.raw === "object"
+      ? (options.raw as { text?: unknown; caption?: unknown })
+      : null;
+  const rawText =
+    typeof rawRecord?.text === "string"
+      ? rawRecord.text.trim()
+      : typeof rawRecord?.caption === "string"
+        ? rawRecord.caption.trim()
+        : null;
+  // When /task@bot <request> was already unwrapped by handleTelegramSlashCommand,
+  // or when bare /task@bot carries media attachments, do not re-parse the body
+  // as a Telegram slash command (e.g. `/task@bot /deploy prod` or `/task@bot /close`).
+  const isUnwrappedTaskCommand =
+    rawText !== null &&
+    /^\/task(?:@[\w.-]+)?(?:\s+|$)/i.test(rawText) &&
+    (text.trim() !== rawText || options?.hasAttachments === true);
+  if (isUnwrappedTaskCommand) {
+    return {
+      controlCommand: null,
+      guidanceCommand: null,
+      isForumTopic,
+      bypassesControlChronology: false,
+    };
+  }
   // Telegram exposes its small command vocabulary in forum topics too.
   // A forum topic is a native provider thread and therefore stays bound to
   // one immutable Paperclip task, but the command must still be consumed
   // as control-plane input instead of becoming a task comment/wakeup.
-  const controlCommand = linearControlCommand(text);
-  const guidanceCommand = telegramGuidanceCommand(text);
-  const isForumTopic = surfaceKind === "native_thread";
+  const controlCommand = linearControlCommand(text, options?.botUsername);
+  const guidanceCommand = telegramGuidanceCommand(text, options?.botUsername);
   const bypassesControlChronology = controlCommand === "status" ||
     (controlCommand === "new" && isForumTopic) || guidanceCommand !== null;
   return { controlCommand, guidanceCommand, isForumTopic, bypassesControlChronology };

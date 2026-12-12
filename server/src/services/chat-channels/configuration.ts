@@ -110,7 +110,11 @@ type ChatConfigurationOptions = Pick<ReturnType<typeof createChatCredentials>, "
 export function createChatConfiguration(db: Db, options: ChatConfigurationOptions) {
   const { endpointRecord, get, withCredentialMutationLease, getWebhookPublicBaseUrl, invalidateRuntime, nativeBotIdentityMatches, assertNativeBotIdentityAvailable, isNativeBotIdentityUniqueViolation, nativeBotIdentityConflict, legacyGitHubLabelsMatchVerifiedCredentials, normalizedCredentials, verifyCredentials, persistCredentials, clearCredentials, resolveCredentials, prepareProviderInventory, reconcileProviderResourceRows, reconcileDiscordCommands, runtimeFor, runtimeContextForRecord, stageTelegramMaintenance, processTelegramMaintenance, recordTelegramStopSubscription, fetchImpl, redactError, runtimeGeneration, PROVIDER_LABELS, SUPPLIED_CREDENTIAL_KEYS, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS, isSupportedTelegramWebhookBaseUrl } = options;
   const { persistPhotonConfiguration } = createPhotonConfiguration(db, { invalidateRuntime });
-  const { registerTelegramWebhook, configureTelegramPolling } = createTelegramSetup(db, { fetchImpl, getWebhookPublicBaseUrl, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS, runtimeContextForRecord, recordTelegramStopSubscription, stageTelegramMaintenance, processTelegramMaintenance });
+  const {
+    registerTelegramWebhook,
+    configureTelegramPolling,
+    dropTelegramPendingUpdatesOnResume,
+  } = createTelegramSetup(db, { fetchImpl, getWebhookPublicBaseUrl, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS, runtimeContextForRecord, recordTelegramStopSubscription, stageTelegramMaintenance, processTelegramMaintenance });
   const { repairGitHubCloudSetup, repairGitHubWebhookSetup } = createGitHubSetup(db, { fetchImpl, getWebhookPublicBaseUrl, get githubWizard() { return options.githubWizard; } });
   const { installSpekoVoiceTools, configureSpekoTools } = createSpekoSetup(db, { fetchImpl, getWebhookPublicBaseUrl, get allowLocalVoiceBoard() { return options.allowLocalVoiceBoard; } });
 
@@ -394,6 +398,12 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         await invalidateRuntime(endpoint.id);
         if (activatedEndpoint.provider === "discord")
           await reconcileDiscordCommands(endpoint.id, credentialLease, true);
+        if (activatedEndpoint.provider === "telegram")
+          await dropTelegramPendingUpdatesOnResume(
+            activatedEndpoint,
+            credentials,
+            credentialLease,
+          );
         await runtimeFor(activatedEndpoint, {
           requireDiscordOwnership: isLeasedChatEndpoint(activatedEndpoint),
           waitForDiscordOwnership: isLeasedChatEndpoint(activatedEndpoint),

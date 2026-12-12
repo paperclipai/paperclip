@@ -1,7 +1,8 @@
 diff --git a/dist/index.d.ts b/dist/index.d.ts
+index 5825898f8867a47a3c24d59559ae8b6ac2dfbe44..c5742c3873dea660b4f8bf43bc8a07e67aa5b75a 100644
 --- a/dist/index.d.ts
 +++ b/dist/index.d.ts
-@@ -53,6 +53,8 @@
+@@ -53,6 +53,8 @@ interface TelegramAdapterConfig {
      botToken?: string | (() => string | Promise<string>);
      /** Logger instance for error reporting. Defaults to ConsoleLogger. */
      logger?: Logger;
@@ -10,7 +11,7 @@ diff --git a/dist/index.d.ts b/dist/index.d.ts
      /** Optional long-polling configuration for getUpdates flow. */
      longPolling?: TelegramLongPollingConfig;
      /**
-@@ -646,6 +648,7 @@
+@@ -646,6 +648,7 @@ declare class TelegramAdapter implements Adapter<TelegramThreadId, TelegramRawMe
      protected readonly botTokenProvider: () => Promise<string>;
      protected readonly staticBotToken?: string;
      protected readonly apiBaseUrl: string;
@@ -18,7 +19,7 @@ diff --git a/dist/index.d.ts b/dist/index.d.ts
      protected readonly secretToken?: string;
      protected readonly mentionOnReply: boolean;
      private botIdentityPromise;
-@@ -669,6 +672,8 @@
+@@ -669,6 +672,8 @@ declare class TelegramAdapter implements Adapter<TelegramThreadId, TelegramRawMe
      private pollingTask;
      private pollingActive;
      private nextDraftId;
@@ -28,9 +29,23 @@ diff --git a/dist/index.d.ts b/dist/index.d.ts
      get botUserId(): string | undefined;
      get userName(): string;
 diff --git a/dist/index.js b/dist/index.js
+index d2ed8e4495099e36c457174cb239f002d2a1ca70..113e313fbec8a71b11aca849a65b90493e753a8d 100644
 --- a/dist/index.js
 +++ b/dist/index.js
-@@ -771,9 +771,10 @@
+@@ -248,6 +248,12 @@ function truncateForTelegram(text2, limit, parseMode) {
+   }
+   const ellipsis = isMarkdownV2 ? MARKDOWN_V2_ELLIPSIS : PLAIN_ELLIPSIS;
+   let slice = text2.slice(0, limit - ellipsis.length);
++  if (slice.length > 0) {
++    const lastCodeUnit = slice.charCodeAt(slice.length - 1);
++    if (lastCodeUnit >= 55296 && lastCodeUnit <= 56319) {
++      slice = slice.slice(0, -1);
++    }
++  }
+   if (isMarkdownV2) {
+     slice = trimToMarkdownV2SafeBoundary(slice);
+   }
+@@ -771,9 +777,10 @@ function richMessageMedia(message) {
  var TELEGRAM_API_BASE = "https://api.telegram.org";
  var TELEGRAM_FILE_LIMIT = 25 * 1024 * 1024;
  var TELEGRAM_FILE_TIMEOUT_MS = 3e4;
@@ -43,7 +58,7 @@ diff --git a/dist/index.js b/dist/index.js
      await response.body?.cancel();
      throw new NetworkError(
        "telegram",
-@@ -792,7 +793,7 @@
+@@ -792,7 +799,7 @@ async function readTelegramFile(response, fileId) {
        break;
      }
      size += value.length;
@@ -52,7 +67,7 @@ diff --git a/dist/index.js b/dist/index.js
        await reader.cancel();
        throw new NetworkError(
          "telegram",
-@@ -989,6 +990,7 @@
+@@ -989,6 +996,7 @@ var TelegramAdapter = class {
    botTokenProvider;
    staticBotToken;
    apiBaseUrl;
@@ -60,7 +75,7 @@ diff --git a/dist/index.js b/dist/index.js
    secretToken;
    mentionOnReply;
    botIdentityPromise = null;
-@@ -1012,6 +1014,7 @@
+@@ -1012,6 +1020,7 @@ var TelegramAdapter = class {
    pollingTask = null;
    pollingActive = false;
    nextDraftId = Math.max(1, Date.now() % 2147483647);
@@ -68,7 +83,7 @@ diff --git a/dist/index.js b/dist/index.js
    richMessagesAvailable = true;
    get botUserId() {
      return this._botUserId;
-@@ -1038,6 +1041,12 @@
+@@ -1038,6 +1047,12 @@ var TelegramAdapter = class {
      this.apiBaseUrl = trimTrailingSlashes(
        config.apiUrl ?? config.apiBaseUrl ?? process.env.TELEGRAM_API_BASE_URL ?? TELEGRAM_API_BASE
      );
@@ -81,7 +96,7 @@ diff --git a/dist/index.js b/dist/index.js
      this.secretToken = config.secretToken ?? process.env.TELEGRAM_WEBHOOK_SECRET_TOKEN;
      this.allowUnverifiedWebhooks = config.allowUnverifiedWebhooks ?? process.env.TELEGRAM_ALLOW_UNVERIFIED_WEBHOOKS === "true";
      this.mentionOnReply = config.mentionOnReply ?? process.env.TELEGRAM_MENTION_ON_REPLY === "true";
-@@ -1949,6 +1958,9 @@
+@@ -1949,6 +1964,9 @@ var TelegramAdapter = class {
      });
    }
    async stream(threadId, textStream, options) {
@@ -91,7 +106,7 @@ diff --git a/dist/index.js b/dist/index.js
      if (this.nativeStreaming && this.isDM(threadId)) {
        return await this.nativeDraftStream(threadId, textStream, options);
      }
-@@ -2089,6 +2101,29 @@
+@@ -2089,6 +2107,29 @@ var TelegramAdapter = class {
    }
    async nativeDraftStream(threadId, textStream, options) {
      const parsedThread = this.resolveThreadId(threadId);
@@ -121,7 +136,7 @@ diff --git a/dist/index.js b/dist/index.js
      const updateIntervalMs = this.clampInteger(
        options?.updateIntervalMs,
        TELEGRAM_DEFAULT_STREAM_UPDATE_INTERVAL_MS,
-@@ -2096,7 +2131,7 @@
+@@ -2096,7 +2137,7 @@ var TelegramAdapter = class {
        Number.MAX_SAFE_INTEGER
      );
      const renderer = new StreamingMarkdownRenderer2();
@@ -130,7 +145,7 @@ diff --git a/dist/index.js b/dist/index.js
      let accumulated = "";
      let lastDraftText = null;
      let lastFlushAt = 0;
-@@ -2124,7 +2159,7 @@
+@@ -2124,7 +2165,7 @@ var TelegramAdapter = class {
        let draftText = text2;
        if (streamUsesRich) {
          try {
@@ -139,7 +154,7 @@ diff --git a/dist/index.js b/dist/index.js
              chat_id: parsedThread.chatId,
              message_thread_id: parsedThread.messageThreadId,
              draft_id: draftId,
-@@ -2136,6 +2171,7 @@
+@@ -2136,6 +2177,7 @@ var TelegramAdapter = class {
            lastFlushAt = Date.now();
            return;
          } catch (error) {
@@ -147,7 +162,7 @@ diff --git a/dist/index.js b/dist/index.js
            if (!this.canFallbackFromRichMessage(error, "sendRichMessageDraft")) {
              draftStreamingEnabled = false;
              this.logger.warn("Telegram rich draft streaming update failed", {
-@@ -2158,7 +2194,7 @@
+@@ -2158,7 +2200,7 @@ var TelegramAdapter = class {
        }
        try {
          if (useMarkdown) {
@@ -156,7 +171,7 @@ diff --git a/dist/index.js b/dist/index.js
              chat_id: parsedThread.chatId,
              message_thread_id: parsedThread.messageThreadId,
              draft_id: draftId,
-@@ -2166,7 +2202,7 @@
+@@ -2166,7 +2208,7 @@ var TelegramAdapter = class {
              parse_mode: toBotApiParseMode("MarkdownV2")
            });
          } else {
@@ -165,7 +180,7 @@ diff --git a/dist/index.js b/dist/index.js
              chat_id: parsedThread.chatId,
              message_thread_id: parsedThread.messageThreadId,
              draft_id: draftId,
-@@ -2176,11 +2212,12 @@
+@@ -2176,11 +2218,12 @@ var TelegramAdapter = class {
          lastDraftText = draftText;
          lastFlushAt = Date.now();
        } catch (error) {
@@ -179,7 +194,7 @@ diff --git a/dist/index.js b/dist/index.js
                chat_id: parsedThread.chatId,
                message_thread_id: parsedThread.messageThreadId,
                draft_id: draftId,
-@@ -2189,6 +2226,7 @@
+@@ -2189,6 +2232,7 @@ var TelegramAdapter = class {
              lastDraftText = plainDraftText;
              lastFlushAt = Date.now();
            } catch (retryError) {
@@ -187,7 +202,7 @@ diff --git a/dist/index.js b/dist/index.js
              draftStreamingEnabled = false;
              this.logger.warn("Telegram draft streaming update failed", {
                error: String(retryError),
-@@ -2230,6 +2268,7 @@
+@@ -2230,6 +2274,7 @@ var TelegramAdapter = class {
        renderer.push(text2);
        if (Date.now() - lastFlushAt >= updateIntervalMs) {
          await flushDraft();
@@ -195,7 +210,7 @@ diff --git a/dist/index.js b/dist/index.js
        }
      }
      if (!accumulated.trim()) {
-@@ -2240,6 +2279,9 @@
+@@ -2240,6 +2285,9 @@ var TelegramAdapter = class {
      }
      const finalMarkdown = renderer.finish();
      await flushDraft();
@@ -205,7 +220,7 @@ diff --git a/dist/index.js b/dist/index.js
      if (streamUsesRich) {
        const markdown = truncateRichMarkdown(finalMarkdown);
        try {
-@@ -2625,7 +2667,7 @@
+@@ -2625,7 +2673,7 @@ var TelegramAdapter = class {
        );
      }
      try {
@@ -214,7 +229,24 @@ diff --git a/dist/index.js b/dist/index.js
      } catch (error) {
        if (error instanceof NetworkError) {
          throw error;
-@@ -3439,6 +3481,12 @@
+@@ -3262,14 +3310,14 @@ var TelegramAdapter = class {
+   canFallbackFromRichMessage(error, method) {
+     const message = error instanceof ValidationError2 ? error.message.toLowerCase() : "";
+     const missingMethod = message.includes("method") && message.includes("not found");
+-    const unsupportedRich = message.includes("rich message") && message.includes("unsupported");
++    const unsupportedRich = message.includes("rich message") && message.includes("unsupported") || method === "editMessageText" && message.includes("message text is empty");
+     const rejectedReplyParameters = message.includes("reply_parameters");
+     return method.startsWith("sendRichMessage") && error instanceof ResourceNotFoundError || error instanceof ValidationError2 && (message.includes("can't parse") || missingMethod || unsupportedRich || rejectedReplyParameters);
+   }
+   rememberRichMessageFailure(error, method) {
+     const message = error instanceof ValidationError2 ? error.message.toLowerCase() : "";
+     const missingMethod = message.includes("method") && message.includes("not found");
+-    const unsupportedRich = message.includes("rich message") && message.includes("unsupported");
++    const unsupportedRich = message.includes("rich message") && message.includes("unsupported") || method === "editMessageText" && message.includes("message text is empty");
+     if (method.startsWith("sendRichMessage") && error instanceof ResourceNotFoundError || error instanceof ValidationError2 && (missingMethod || unsupportedRich)) {
+       this.richMessagesAvailable = false;
+     }
+@@ -3439,15 +3487,30 @@ var TelegramAdapter = class {
    async telegramFetch(method, payload, request) {
      const botToken = this.staticBotToken ?? await this.resolveBotToken();
      const url = `${this.apiBaseUrl}/bot${botToken}/${method}`;
@@ -224,15 +256,40 @@ diff --git a/dist/index.js b/dist/index.js
 +      request.signal,
 +      timeoutSignal
 +    ]) : timeoutSignal;
++    let normalizedPayload = payload;
++    if (payload instanceof FormData) {
++      if (payload.get("message_thread_id") === "1") {
++        payload.delete("message_thread_id");
++      }
++    } else if (payload && typeof payload === "object" && payload.message_thread_id === 1) {
++      const { message_thread_id: _generalTopicId, ...rest } = payload;
++      normalizedPayload = rest;
++    }
      let response;
      try {
        response = await fetch(url, {
-@@ -3447,7 +3495,7 @@
+         method: "POST",
+-        headers: payload instanceof FormData ? void 0 : {
++        headers: normalizedPayload instanceof FormData ? void 0 : {
            "Content-Type": "application/json"
          },
-         body: payload instanceof FormData ? payload : JSON.stringify(payload ?? {}),
+-        body: payload instanceof FormData ? payload : JSON.stringify(payload ?? {}),
 -        signal: request?.signal
++        body: normalizedPayload instanceof FormData ? normalizedPayload : JSON.stringify(normalizedPayload ?? {}),
 +        signal
        });
      } catch (error) {
        if (this.isAbortError(error)) {
+@@ -3495,7 +3558,11 @@ var TelegramAdapter = class {
+       throw new ResourceNotFoundError("telegram", method);
+     }
+     if (errorCode >= 400 && errorCode < 500) {
+-      throw new ValidationError2("telegram", description);
++      const validationError = new ValidationError2("telegram", description);
++      if (typeof data.parameters?.migrate_to_chat_id === "number") {
++        validationError.migrateToChatId = String(data.parameters.migrate_to_chat_id);
++      }
++      throw validationError;
+     }
+     throw new NetworkError(
+       "telegram",

@@ -1576,6 +1576,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     if (
       message.author.isMe ||
       message.author.isBot === true ||
+      message.author.isBot === "unknown" ||
       message.author.isSystem
     )
       return;
@@ -1619,6 +1620,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     ) {
       lostDiscordOwnership.stopping = true;
       void stopDiscordGatewayOwnership(lostDiscordOwnership);
+    }
+    if (lostDiscordOwnership && endpoint.provider === "telegram") {
+      throw conflict("Telegram polling lease ownership lost during admission", {
+        code: "telegram_polling_lease_lost",
+      });
     }
     if (!admittedDeliveryId && admission?.candidate) {
       recordChatWebhookReceipt(
@@ -1882,7 +1888,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               : undefined,
         });
       const telegramControls = endpoint.provider === "telegram"
-        ? telegramInboundControls(message.text, surfaceKind)
+        ? telegramInboundControls(message.text, surfaceKind, {
+            botUsername: endpoint.botUsername,
+            raw: message.raw,
+            hasAttachments: Boolean(message.attachments?.length),
+          })
         : null;
       const controlCommand = telegramControls
         ? telegramControls.controlCommand
@@ -3226,14 +3236,16 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     }
     if (provider === "telegram" && response.ok && !endpoint.setup.webhookVerifiedAt) {
       const verifiedAt = new Date();
+      const verifiedPatch = JSON.stringify({
+        webhookVerifiedAt: verifiedAt.toISOString(),
+        ...(endpoint.setup.telegramTransport
+          ? {}
+          : { telegramTransport: "webhook" }),
+      });
       await db
         .update(chatEndpoints)
         .set({
-          setup: {
-            ...endpoint.setup,
-            webhookVerifiedAt: verifiedAt.toISOString(),
-            telegramTransport: endpoint.setup.telegramTransport ?? "webhook",
-          } as InternalSetupState,
+          setup: sql`${chatEndpoints.setup} || ${verifiedPatch}::jsonb`,
           updatedAt: verifiedAt,
         })
         .where(
@@ -3677,6 +3689,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   });
   const { ensureDurablePublicationTransport } = createChatPublicationPreparation(db, {
     runPublicationToReplace,
+    inboundWakePublicationToReplace,
     get publicationTransportPreparationBarrier() { return options.publicationTransportPreparationBarrier; },
   });
   const publicationWorker = createChatPublicationWorker(db, {

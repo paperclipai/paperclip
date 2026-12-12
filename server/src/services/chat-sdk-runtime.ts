@@ -68,6 +68,7 @@ import { normalizeTelegramVideoNoteAttachments } from "./chat-telegram-video-not
 import {
   hasTelegramMediaProvenance,
   normalizeTelegramMediaAttachments,
+  rebindTelegramMediaGroupOrigins,
   retainTelegramMediaProvenance,
   telegramMediaLocator,
   validateTelegramMediaLocator,
@@ -1555,6 +1556,10 @@ function createProviderAdapter(
         // Remove the rich tree before the legacy converter can recursively
         // traverse it. Keep provider identity/raw only for verified source
         // binding; exported text/AST contains the bounded readable projection.
+        const rawReply =
+          raw && typeof raw === "object" && "reply_to_message" in raw
+            ? (raw as { reply_to_message?: { message_id?: unknown; from?: unknown; chat?: unknown } }).reply_to_message
+            : undefined;
         const safeRaw = {
           ...raw,
           rich_message: undefined,
@@ -1562,7 +1567,17 @@ function createProviderAdapter(
           caption: undefined,
           entities: [],
           caption_entities: [],
-          reply_to_message: undefined,
+          // Preserve minimal reply identity so group replies to the bot with
+          // rich_message retain isMention / replyTo without exposing nested
+          // rich_message trees to the legacy converter.
+          reply_to_message:
+            rawReply && typeof rawReply === "object"
+              ? {
+                  message_id: rawReply.message_id,
+                  from: rawReply.from,
+                  chat: rawReply.chat,
+                }
+              : undefined,
         } as TelegramRawMessage;
         const message = parseTelegramMessage(safeRaw, threadId, {
           text: rich.text,
@@ -1913,6 +1928,9 @@ function registerCallbacks(
       context?: MessageContext,
     ): Promise<void> => {
       if (!acceptsProviderScope(message.raw)) return;
+      if (provider === "telegram") {
+        rebindTelegramMediaGroupOrigins(message);
+      }
       if (provider === "github" && message.attachments.length === 0) {
         message.attachments.push(
           ...githubPublicAttachmentsFromMessage(message),

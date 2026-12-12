@@ -331,7 +331,12 @@ export function createChatPublicationReplacement(db: Db, options: ChatPublicatio
     publication: typeof chatPublications.$inferSelect,
     payload: SafeChatPublicationPayload,
   ): Promise<string | null> {
-    if (payload.attachmentIds?.length) return null;
+    if (
+      payload.attachmentIds?.length ||
+      payload.transportPart?.mode === "telegram_markdown_attachment" ||
+      payload.transportPart?.mode === "discord_markdown_attachment"
+    )
+      return null;
     const currentRunId =
       runIdFromMilestonePublication(publication) ??
       (publication.commentId
@@ -463,7 +468,12 @@ export function createChatPublicationReplacement(db: Db, options: ChatPublicatio
     publication: typeof chatPublications.$inferSelect,
     payload: SafeChatPublicationPayload,
   ): Promise<string | null> {
-    if (payload.attachmentIds?.length) return null;
+    if (
+      payload.attachmentIds?.length ||
+      payload.transportPart?.mode === "telegram_markdown_attachment" ||
+      payload.transportPart?.mode === "discord_markdown_attachment"
+    )
+      return null;
     const notice = parseInboundWakePublicationKey(publication.idempotencyKey);
     let wakeId: string | null =
       notice && notice.state !== "queued" ? notice.wakeId : null;

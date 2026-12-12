@@ -139,48 +139,60 @@ export function shouldStreamSafePublicationText(text: string): boolean {
 export function splitTelegramPublicationText(text: string): string[] {
   if (fitsSingleTelegramMessage(text)) return [text];
   const points = Array.from(text);
-  if (points.length <= TELEGRAM_DURABLE_PART_CODE_POINTS) return [text];
 
-  const parts: string[] = [];
-  let offset = 0;
-  while (offset < points.length) {
-    const hardEnd = Math.min(
-      points.length,
-      offset + TELEGRAM_DURABLE_PART_CODE_POINTS,
-    );
-    if (hardEnd === points.length) {
-      parts.push(points.slice(offset).join(""));
-      break;
-    }
-
-    // Long ordinary prose remains native Telegram text. Prefer paragraph,
-    // line, then word boundaries without dropping their separators. A text
-    // run with no usable boundary still falls back to the hard, code-point
-    // safe ceiling.
-    const minimumPreferredEnd =
-      offset + Math.floor(TELEGRAM_DURABLE_PART_CODE_POINTS / 2);
-    let end = hardEnd;
-    for (const separator of ["\n\n", "\n", " ", "\t"] as const) {
-      const separatorPoints = Array.from(separator);
-      for (
-        let candidate = hardEnd - separatorPoints.length;
-        candidate >= minimumPreferredEnd;
-        candidate -= 1
-      ) {
-        if (
-          separatorPoints.every(
-            (point, index) => points[candidate + index] === point,
-          )
-        ) {
-          end = candidate + separatorPoints.length;
-          break;
-        }
+  const splitWithBudget = (maxCodePoints: number): string[] => {
+    const parts: string[] = [];
+    let offset = 0;
+    while (offset < points.length) {
+      const hardEnd = Math.min(points.length, offset + maxCodePoints);
+      if (hardEnd === points.length) {
+        parts.push(points.slice(offset).join(""));
+        break;
       }
-      if (end !== hardEnd) break;
+
+      // Long ordinary prose remains native Telegram text. Prefer paragraph,
+      // line, then word boundaries without dropping their separators. A text
+      // run with no usable boundary still falls back to the hard, code-point
+      // safe ceiling.
+      const minimumPreferredEnd = offset + Math.floor(maxCodePoints / 2);
+      let end = hardEnd;
+      for (const separator of ["\n\n", "\n", " ", "\t"] as const) {
+        const separatorPoints = Array.from(separator);
+        for (
+          let candidate = hardEnd - separatorPoints.length;
+          candidate >= minimumPreferredEnd;
+          candidate -= 1
+        ) {
+          if (
+            separatorPoints.every(
+              (point, index) => points[candidate + index] === point,
+            )
+          ) {
+            end = candidate + separatorPoints.length;
+            break;
+          }
+        }
+        if (end !== hardEnd) break;
+      }
+      const safeEnd = escapeSafeTelegramBoundary(points, offset, end);
+      const nextEnd = safeEnd > offset ? safeEnd : hardEnd;
+      parts.push(points.slice(offset, nextEnd).join(""));
+      offset = nextEnd;
     }
-    const safeEnd = escapeSafeTelegramBoundary(points, offset, end);
-    parts.push(points.slice(offset, safeEnd).join(""));
-    offset = safeEnd;
+    return parts;
+  };
+
+  let budget = Math.min(
+    TELEGRAM_DURABLE_PART_CODE_POINTS,
+    points.length > 1 ? Math.max(1, points.length - 1) : 1,
+  );
+  let parts = splitWithBudget(budget);
+  while (
+    budget > 200 &&
+    parts.some((part) => !fitsSingleTelegramMessage(part))
+  ) {
+    budget = Math.max(200, Math.floor(budget / 2));
+    parts = splitWithBudget(budget);
   }
   return parts;
 }
@@ -194,8 +206,6 @@ export function splitTelegramPublicationText(text: string): string[] {
  */
 export function telegramMarkdownRequiresAttachment(text: string): boolean {
   if (fitsSingleTelegramMessage(text)) return false;
-  if (Array.from(text).length <= TELEGRAM_DURABLE_PART_CODE_POINTS)
-    return false;
   const isPlainMarkdownDocument = (document: string): boolean => {
     const root = parseMarkdown(document) as unknown;
     const pending: unknown[] = [root];

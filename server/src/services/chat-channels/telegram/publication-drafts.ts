@@ -10,6 +10,7 @@ import { type CredentialMutationLeaseGuard } from "../../chat-credential-mutatio
 import {
   and,
   eq,
+  inArray,
   sql,
 } from "drizzle-orm";
 
@@ -458,4 +459,45 @@ export function createTelegramPublicationDrafts(db: Db, options: TelegramPublica
     };
   }
   return { handleTelegramGenerationStopped, reserveTelegramPublicationDraft };
+}
+
+/**
+ * Transitions any reserved or in-flight Telegram private draft for a
+ * publication attempt out of issued/processing when the attempt ends in a
+ * definite failure, retry, or cancellation. Callers must skip this for
+ * `delivery_unknown` so an uncertain final send cannot be withdrawn by Stop.
+ */
+export async function abortTelegramPublicationDraftAttempt(
+  tx: DbTransaction,
+  input: {
+    companyId: string;
+    endpointId: string;
+    publicationId: string;
+    attempts: number;
+    publicationState: string;
+  },
+): Promise<void> {
+  await tx
+    .update(chatActions)
+    .set({
+      status: "cancelled",
+      result: {
+        phase: "aborted",
+        code: "telegram_draft_attempt_aborted",
+        publicationState: input.publicationState,
+      },
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(chatActions.companyId, input.companyId),
+        eq(chatActions.endpointId, input.endpointId),
+        eq(chatActions.kind, TELEGRAM_DRAFT_ACTION_KIND),
+        eq(
+          chatActions.providerActionId,
+          `telegram-draft-publication:${input.publicationId}:${input.attempts}`,
+        ),
+        inArray(chatActions.status, ["issued", "processing"]),
+      ),
+    );
 }

@@ -18,9 +18,10 @@ import {
 } from "../../chat-publication-stream.js";
 type PublicationPreparationOptions = {
   runPublicationToReplace: ReturnType<typeof createChatPublicationReplacement>["runPublicationToReplace"];
+  inboundWakePublicationToReplace?: ReturnType<typeof createChatPublicationReplacement>["inboundWakePublicationToReplace"];
 };
 export function createTelegramPublicationPreparation(db: Db, options: PublicationPreparationOptions) {
-  const { runPublicationToReplace } = options;
+  const { runPublicationToReplace, inboundWakePublicationToReplace } = options;
   async function prepareTelegramPublication(publication: typeof chatPublications.$inferSelect, persisted: SafeChatPublicationPayload): Promise<typeof chatPublications.$inferSelect> {if (
       persisted.transportPart ||
       persisted.card ||
@@ -34,11 +35,13 @@ export function createTelegramPublicationPreparation(db: Db, options: Publicatio
       // turn the second half of a code fence, link, or list into unrelated
       // plain text even though concatenating the source parts is lossless.
       // Preserve structured long Markdown as one document. When this is a run
-      // final, first complete its existing progress placeholder, then send the
-      // file through a separate ordered outbox row because Telegram cannot add
-      // an attachment while editing that placeholder.
+      // final (or replaces an inbound-wake queued placeholder), first complete
+      // its existing placeholder, then send the file through a separate ordered
+      // outbox row because Telegram cannot add an attachment while editing that
+      // placeholder.
       const replacesProgressMessage = Boolean(
-        await runPublicationToReplace(publication, persisted),
+        (await runPublicationToReplace(publication, persisted)) ??
+          (await inboundWakePublicationToReplace?.(publication, persisted)),
       );
       return db.transaction(async (tx) => {
         const current = await tx

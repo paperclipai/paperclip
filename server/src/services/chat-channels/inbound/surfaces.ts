@@ -154,11 +154,19 @@ function nonDirectDestinationAllowed(
   return resource.enabled;
 }
 
-function linearControlCommand(text: string): "new" | "close" | "status" | null {
-  const match = /^\/(new|close|status)(?:@[\w.-]+)?\s*$/i.exec(text.trim());
+function linearControlCommand(
+  text: string,
+  botUsername?: string | null,
+): "new" | "close" | "status" | null {
+  const match = /^\/(new|close|status)(?:@([\w.-]+))?\s*$/i.exec(text.trim());
+  if (!match) return null;
+  const targetBot = match[2]?.toLowerCase();
+  const normalizedOwnBot = botUsername?.replace(/^@/, "").trim().toLowerCase();
+  if (targetBot && normalizedOwnBot && targetBot !== normalizedOwnBot) {
+    return null;
+  }
   return (
-    (match?.[1]?.toLowerCase() as "new" | "close" | "status" | undefined) ??
-    null
+    (match[1]?.toLowerCase() as "new" | "close" | "status" | undefined) ?? null
   );
 }
 
