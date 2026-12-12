@@ -693,6 +693,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   // agent's secrets or its trust preset.
   "binding_not_allowed",
   ...TRUST_PRESET_DENY_REASONS,
+  "binding_not_allowed",
 ]);
 
 // A continuation cancelled with this code is a *deliberate wait* (the latest run

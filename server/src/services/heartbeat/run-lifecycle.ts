@@ -282,6 +282,7 @@ export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   "low_trust_runtime_services_denied",
   "binding_not_allowed",
   ...TRUST_PRESET_DENY_REASONS,
+  "binding_not_allowed",
   "chat_failed_run_retry_not_authorized",
   CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
   // A requested /swarm that cannot run waits for the user (send /swarm again or Retry).

@@ -7,7 +7,8 @@ import {
 } from "@paperclipai/shared";
 import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../services/heartbeat/run-lifecycle.js";
-import { PERMANENT_FAILURE_CODES } from "../services/continuation-cause.js";
+import { isSystemOwnedFailureCode, PERMANENT_FAILURE_CODES } from "../services/continuation-cause.js";
+import { buildStrandedRecoveryEscalationNotice } from "../services/recovery/stranded-notice.js";
 import {
   isIssueWithinLowTrustBoundary,
   resolveCoreTrustPreset,
@@ -238,5 +239,23 @@ describe("resolveCoreTrustPreset", () => {
   it("classifies missing_low_trust_boundary_scope as a non-retryable preflight and permanent failure", () => {
     expect(NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has("missing_low_trust_boundary_scope")).toBe(true);
     expect((PERMANENT_FAILURE_CODES as readonly string[]).includes("missing_low_trust_boundary_scope")).toBe(true);
+  });
+
+  it("classifies binding_not_allowed as a non-retryable preflight and permanent failure", () => {
+    expect(NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has("binding_not_allowed")).toBe(true);
+    expect((PERMANENT_FAILURE_CODES as readonly string[]).includes("binding_not_allowed")).toBe(true);
+    expect(isSystemOwnedFailureCode("binding_not_allowed")).toBe(false);
+  });
+
+  it("tells the operator how to fix a low-trust secret binding refusal", () => {
+    const notice = buildStrandedRecoveryEscalationNotice({
+      recoveryActionId: "action",
+      recoveryOwner: null,
+      retryOffered: true,
+      sourceRun: { id: "run", status: "failed", errorCode: "binding_not_allowed" },
+    });
+    expect(notice.body).toContain("low-trust boundary");
+    // "system" notices are hidden from the issue thread.
+    expect(notice.metadata?.recoveryResponsibility).toBe("user");
   });
 });

@@ -50,6 +50,7 @@ export const PERMANENT_FAILURE_CODES = [
   "binding_not_allowed",
   WORKSPACE_PROVIDER_FAILED_CODE,
   ...TRUST_PRESET_DENY_REASONS,
+  "binding_not_allowed",
 ] as const;
 
 /**
