@@ -15,7 +15,6 @@ import { issueService } from "../issues.js";
 import type { VoiceInboundCall, VoicePhoneConfiguration, VoiceSession } from "@paperclipai/shared";
 import { conflict, forbidden, HttpError, notFound } from "../../errors.js";
 import { authorizationService } from "../authorization.js";
-import { instanceSettingsService } from "../instance-settings.js";
 import { voiceSessionStore, voiceTokenHash, type VoiceCaller, type VoiceTransaction } from "./voice-session-store.js";
 import { createSpekoProvider } from "./speko-provider.js";
 import { verifySpekoSignature, type SpekoToolEnvelope } from "./speko-protocol.js";
@@ -52,7 +51,6 @@ export function voiceInboundService(db: Db, options: {
     const [row] = await db.select().from(chatEndpoints).where(and(eq(chatEndpoints.companyId, companyId), eq(chatEndpoints.id, endpointId), eq(chatEndpoints.provider, "speko")));
     if (!row) throw notFound("Voice connection not found"); return row;
   }
-  async function enabled() { if (!(await instanceSettingsService(db).getExperimental()).enableChatConnectors) throw forbidden("Voice connections are disabled"); }
   async function manager(companyId: string, caller: VoiceCaller, transaction?: VoiceTransaction) {
     const check = async (tx: VoiceTransaction) => {
       await boardStore.authorizeCaller(tx, companyId, caller);
@@ -62,14 +60,14 @@ export function voiceInboundService(db: Db, options: {
     return transaction ? check(transaction) : db.transaction(check);
   }
   async function configuration(companyId: string, endpointId: string, caller: VoiceCaller): Promise<VoicePhoneConfiguration> {
-    await enabled(); await manager(companyId, caller);
+    await manager(companyId, caller);
     const row = await endpoint(companyId, endpointId), credentials = await options.credentials(row);
     const numbers = await provider(credentials.apiKey).listPhoneNumbers();
     const [line] = await db.select().from(chatVoicePhoneLines).where(and(eq(chatVoicePhoneLines.companyId, companyId), eq(chatVoicePhoneLines.endpointId, endpointId)));
     return { number: line ? { id: line.providerNumberId, phoneNumber: line.phoneNumber, enabled: line.enabled, guestIntake: line.guestIntake, lowTrustEnvironmentId: line.lowTrustEnvironmentId } : null, sandboxEnvironments: await sandboxChoices(companyId), inventory: numbers.filter(n => n.organizationId === row.providerAccountId).map(n => ({ id: n.id, phoneNumber: n.e164, label: n.label, available: (!n.agentId || n.agentId === credentials.agentId) && !n.routeToBrokerId && !n.suspendedAt && n.direction !== "outbound", inboundReady: n.setupStatus.inboundReady, outboundReady: n.setupStatus.outboundReady, issues: n.setupStatus.issues })) };
   }
   async function saveConfiguration(companyId: string, endpointId: string, caller: VoiceCaller, input: { numberId: string; enabled: boolean; guestIntake?: boolean; lowTrustEnvironmentId?: string | null }) {
-    await enabled(); await manager(companyId, caller);
+    await manager(companyId, caller);
     const row = await endpoint(companyId, endpointId);
     if (input.lowTrustEnvironmentId) {
       await assertEnvironmentSelectionForCompany(environments, companyId, input.lowTrustEnvironmentId, {allowedDrivers: ["sandbox"]});
@@ -99,7 +97,6 @@ export function voiceInboundService(db: Db, options: {
     return createHmac("sha256", secret).update(JSON.stringify(["paperclip-inbound-v1", row.companyId, row.id, providerSessionId, generation])).digest("base64url");
   }
   async function lifecycle(publicId: string, body: Buffer, headers: Record<string, string | string[] | undefined>) {
-    await enabled();
     const [row] = await db.select().from(chatEndpoints).where(and(eq(chatEndpoints.publicId, publicId), eq(chatEndpoints.provider, "speko")));
     if (!row) throw notFound("Voice connection not found");
     const credentials = await options.credentials(row);
@@ -230,13 +227,11 @@ export function voiceInboundService(db: Db, options: {
     });
   }
   async function list(companyId: string, endpointId: string, caller: VoiceCaller) {
-    await enabled();
     await db.transaction(async tx => { await boardStore.authorizeCaller(tx, companyId, caller); const context = await boardStore.endpointContext(tx, companyId, endpointId); await boardStore.authorizeConnection(tx, context, caller); });
     const rows = await db.select().from(chatVoiceInboundCalls).where(and(eq(chatVoiceInboundCalls.companyId, companyId), eq(chatVoiceInboundCalls.endpointId, endpointId), inArray(chatVoiceInboundCalls.state, ["guest_intake", "awaiting_approval", "approving"]))).orderBy(desc(chatVoiceInboundCalls.createdAt)).limit(20);
     return rows.filter(row => !row.approvedByUserId || row.approvedByUserId === caller.id).map(projection);
   }
   async function history(companyId: string, endpointId: string, caller: VoiceCaller) {
-    await enabled();
     return db.transaction(async tx => {
       await boardStore.authorizeCaller(tx, companyId, caller);
       const context = await boardStore.endpointContext(tx, companyId, endpointId);
@@ -246,7 +241,6 @@ export function voiceInboundService(db: Db, options: {
     });
   }
   async function decide(companyId: string, endpointId: string, callId: string, caller: VoiceCaller, input: {approve: boolean; approvalCode: string; issueId?: string}) {
-    await enabled();
     let admission = await db.transaction(async tx => {
       await boardStore.authorizeCaller(tx, companyId, caller);
       const context = await boardStore.endpointContext(tx, companyId, endpointId); await boardStore.authorizeConnection(tx, context, caller);
