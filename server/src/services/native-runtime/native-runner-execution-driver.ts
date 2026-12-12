@@ -15,6 +15,7 @@ import type { NativeRunTrace } from "./native-run-trace.js";
 import type { Db } from "@paperclipai/db";
 import { nativeRunnerCheckpointRegistration } from "./native-runner-checkpoint.js";
 import { readEnvironmentRunnerIngressFailure, type PluginEnvironmentRunnerIngressFailure } from "@paperclipai/plugin-sdk";
+import { logger } from "../../middleware/logger.js";
 
 export class NativeRunnerIngressAcquisitionError extends Error {
   constructor(readonly failure: PluginEnvironmentRunnerIngressFailure) {
@@ -27,6 +28,12 @@ type ConnectionRegistration = NonNullable<RunnerExecutionDriver["controlPlaneReg
 type RunnerIdentity = Parameters<ConnectionRegistration>[1];
 
 export type RemoteRunnerTransportMode = "listen_ws" | "listen_ws_loopback" | "dial_wss";
+
+export interface NativeRunnerAttachmentContext {
+  checkpoint?: Awaited<ReturnType<ConnectionRegistration>>["checkpoint"];
+  trace?: NativeRunTrace;
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+}
 
 export interface NativeRunnerExecutionDriverInput {
   target: AdapterExecutionTarget;
@@ -46,11 +53,7 @@ export interface NativeRunnerExecutionDriverInput {
   process?: Omit<RunnerExecutionDriver, "controlPlaneRegistration">;
   trace?: NativeRunTrace;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
-  resolveAttachmentRegistrationContext?: (runId: string) => {
-    checkpoint?: Awaited<ReturnType<ConnectionRegistration>>["checkpoint"];
-    trace?: NativeRunTrace;
-    onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
-  } | undefined;
+  resolveAttachmentRegistrationContext?: (runId: string) => NativeRunnerAttachmentContext | undefined;
 }
 
 async function measureNativeRunnerSpan<T>(
@@ -142,6 +145,16 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
     controlPlaneRegistration: async (authority, attachmentIdentity) => {
       const effectiveRunId = attachmentIdentity?.runId ?? input.binding.runId;
       const attachmentContext = input.resolveAttachmentRegistrationContext?.(effectiveRunId);
+      if (input.resolveAttachmentRegistrationContext && effectiveRunId !== input.binding.runId && !attachmentContext) {
+        logger.warn(
+          {
+            initialRunId: input.binding.runId,
+            attachedRunId: effectiveRunId,
+            sessionId: attachmentIdentity?.normalizedSessionId ?? null,
+          },
+          "native runner attachment registration context missing; falling back to initial run registration context",
+        );
+      }
       const effectiveTrace = attachmentContext?.trace ?? input.trace;
       const effectiveOnLog = attachmentContext?.onLog ?? input.onLog;
       const effectiveCheckpoint = attachmentContext?.checkpoint ?? input.checkpoint;

@@ -28,6 +28,7 @@ import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisiti
 import { createOwnedSandbox, recoverSandboxCreations, recoverablePluginCreation } from "./sandbox-creation-operations.js";
 import { dueRunLeaseReleaseCondition, pendingRunLeaseReleaseCondition } from "./environment-lease-release-state.js";
 import { flushDeferredEnvironmentCleanup, registerDeferredEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { pendingCleanupDeadlineSql } from "./environment-cleanup-state.js";
 import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatchedEnvironmentTask } from "./environment-task-runtime.js";
 import { allowLegacyShutdownWorkspaceCleanup, legacyShutdownWorkspaceResourceProtected } from "./legacy-shutdown-workspace-settlement.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
@@ -1109,6 +1110,7 @@ async function waitForSettlingReusableLease(db: Db, input: {
 }) {
   const deadline = Date.now() + SETTLING_REUSABLE_LEASE_WAIT_MS;
   for (;;) {
+    const nowMs = Date.now();
     const [settling] = await db.select({ id: environmentLeases.id }).from(environmentLeases)
       .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
         eq(heartbeatRuns.companyId, environmentLeases.companyId)))
@@ -1130,6 +1132,7 @@ async function waitForSettlingReusableLease(db: Db, input: {
             eq(environmentLeases.status, "pending_cleanup"),
             sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${SANDBOX_STOP_AND_RETAIN_KEY}`,
             sql`${environmentLeases.metadata}->>'pendingCleanupInFlight' = 'true'`,
+            sql`${pendingCleanupDeadlineSql(nowMs)} > ${nowMs}`,
           ),
         ),
       )).limit(1);

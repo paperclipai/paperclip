@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, eq, gt, inArray, ne, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
-import { retiredReusableLeasePredecessors, supersedeReusableSandboxLease } from "../environment-lease-handoff.js";
+import { retiredReusableLeasePredecessors, supersedeReusableSandboxLease, SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { hasConfirmedSandboxStopAndRetain, readStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { LEGACY_WORKSPACE_RECOVERY_KEY, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
@@ -95,8 +95,9 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     if (later.length) return false;
     if (!idleSource) return true;
     if (await supersedeIdleWarmSource(db, lease, input)) return true;
-    // A background stop-only settlement (pending_cleanup -> released) can race
-    // the CAS on the first read; re-read once and fail closed if another run claimed it.
+    // Retry once only if a background stop-only settlement (pending_cleanup ->
+    // released) raced the CAS on the first read.
+    if (lease.status !== "pending_cleanup") return false;
   }
   return false;
 }
@@ -127,6 +128,8 @@ const TERMINAL_SOURCE_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled"
  * workspace export or cleanup on the allocation keeps it ambiguous.
  */
 async function idleWarmSourceRetiresBackup(db: Db, lease: typeof environmentLeases.$inferSelect, currentRunId: string) {
+  const superseded = lease.metadata?.[SUPERSEDED_REUSABLE_SANDBOX_KEY] as { reason?: unknown } | undefined;
+  if (superseded?.reason === "harness_backup_restored_elsewhere") return false;
   const idleRetainedOrReleased = ["released", "retained"].includes(lease.status)
     && lease.metadata?.pendingCleanupInFlight !== true;
   const stopOnlyPending = lease.status === "pending_cleanup"

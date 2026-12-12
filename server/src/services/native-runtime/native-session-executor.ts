@@ -272,7 +272,8 @@ import { discoverRemoteExecutable, parseRemoteExecutableCandidate } from "./code
 export { parseRemoteExecutableCandidate } from "./codex-model-fallback.js";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { readRemoteUserHome } from "./remote-user-home.js";
-import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, resolveRemoteRunnerTransportMode, type RemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
+import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, resolveRemoteRunnerTransportMode, type NativeRunnerAttachmentContext, type RemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
+import { NativeRunnerAttachmentRegistry } from "./native-runner-attachment-contexts.js";
 import type { Db } from "@paperclipai/db";
 import {
   and,
@@ -2593,8 +2594,7 @@ export class SessionAuthorityEpoch {
 
 const sessionToolAuthorityEpochs = new Map<string, SessionAuthorityEpoch>();
 const sessionHarnessBackupOwners = new WeakMap<SessionAuthorityEpoch, Awaited<ReturnType<typeof nativeHarnessBackupOwner>>>();
-type NativeAttachmentRegistrationContext = Parameters<typeof createNativeRunnerExecutionDriver>[0]["resolveAttachmentRegistrationContext"] extends ((runId: string) => infer R) | undefined ? NonNullable<R> : never;
-const sessionAttachmentRegistrationContexts = new Map<string, Map<string, NativeAttachmentRegistrationContext>>();
+const sessionAttachmentRegistrationContexts = new NativeRunnerAttachmentRegistry();
 const initializingSessionToolAuthorities = new Set<string>();
 const executingRunnerdSessionScopes = new Map<string, string>();
 const executingNativeOwnerScopes = new Map<string, symbol>();
@@ -2606,7 +2606,7 @@ const settlingNativeSessionScopes = new Map<string, string>();
 function releaseIdleSessionToolAuthority(scope: string): void {
   if (executingRunnerdSessionScopes.has(scope) || initializingSessionToolAuthorities.has(scope)
     || settlingNativeSessionScopes.has(scope) || warmNativeSessions.has(scope) || closingWarmNativeSessions.has(scope)) return;
-  sessionAttachmentRegistrationContexts.delete(scope);
+  sessionAttachmentRegistrationContexts.clearScope(scope);
   const epoch = sessionToolAuthorityEpochs.get(scope);
   if (!epoch) return;
   sessionToolAuthorityEpochs.delete(scope);
@@ -19370,21 +19370,12 @@ async function createRunnerdBackendWithinSessionClaim(
     }
     return true;
   };
-  let scopeAttachmentContexts = sessionAttachmentRegistrationContexts.get(sessionScopeId);
-  if (!scopeAttachmentContexts) {
-    scopeAttachmentContexts = new Map();
-    sessionAttachmentRegistrationContexts.set(sessionScopeId, scopeAttachmentContexts);
-  }
-  scopeAttachmentContexts.set(input.execution.binding.runId, {
+  const attachmentContext: NativeRunnerAttachmentContext = {
     checkpoint: checkpointRemoteRunner,
     trace: input.trace,
     onLog: input.onLog,
-  });
-  while (scopeAttachmentContexts.size > 4) {
-    const oldestRunId = scopeAttachmentContexts.keys().next().value;
-    if (!oldestRunId) break;
-    scopeAttachmentContexts.delete(oldestRunId);
-  }
+  };
+  sessionAttachmentRegistrationContexts.set(sessionScopeId, input.execution.binding.runId, attachmentContext);
 
   const prepareExternalRunnerState =
     remoteTarget && remoteCommandRunner
@@ -20028,7 +20019,7 @@ async function createRunnerdBackendWithinSessionClaim(
           trace: input.trace,
           onLog: input.onLog,
           resolveAttachmentRegistrationContext: runId =>
-            sessionAttachmentRegistrationContexts.get(sessionScopeId)?.get(runId),
+            sessionAttachmentRegistrationContexts.get(sessionScopeId, runId),
           mapCaBundle: sourcePath => {
             if (!remoteBinary) return sourcePath;
             const targetPath = posix.join(posix.dirname(remoteBinary), "runner-ca-bundle.pem");

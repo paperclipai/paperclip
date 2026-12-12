@@ -328,4 +328,62 @@ suite("retiredSourceAuthorizesNativeBackupRestore (embedded postgres)", () => {
     expect(await prepareSupersededWarmSandboxStop(db, activeLease!, { warmWindowExpired: true })).not.toBeNull();
     await expect(authorize(activeRun)).resolves.toBe(false);
   });
+
+  it("rejects a second concurrent backup restore when a competitor commits between read and supersede CAS", async () => {
+    const seeded = await seedWarmRetainedLease();
+    expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 1 });
+    const competitorRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: competitorRunId,
+      companyId,
+      agentId,
+      issueId,
+      invocationSource: "automation",
+      status: "running",
+      nextEventSeq: 1,
+    });
+
+    let competitorRan = false;
+    const racingDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop !== "update") return Reflect.get(target, prop, receiver);
+        return (table: unknown) => {
+          const builder = target.update(table as Parameters<typeof db.update>[0]);
+          if (table !== environmentLeases || competitorRan) return builder;
+          return {
+            set: (values: Parameters<typeof builder.set>[0]) => {
+              const setBuilder = builder.set(values);
+              return {
+                where: (condition: Parameters<typeof setBuilder.where>[0]) => {
+                  const whereBuilder = setBuilder.where(condition);
+                  return {
+                    returning: async (...args: Parameters<typeof whereBuilder.returning>) => {
+                      if (!competitorRan) {
+                        competitorRan = true;
+                        await expect(authorize({
+                          ...seeded,
+                          currentRunId: competitorRunId,
+                          targetProviderLeaseId: `sandbox-competitor-${randomUUID()}`,
+                        })).resolves.toBe(true);
+                      }
+                      return whereBuilder.returning(...args);
+                    },
+                  };
+                },
+              };
+            },
+          };
+        };
+      },
+    });
+
+    await expect(authorize(seeded, racingDb)).resolves.toBe(false);
+    expect(competitorRan).toBe(true);
+
+    const [superseded] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, seeded.leaseId));
+    expect(superseded?.metadata?.reusableSandboxLeaseSuperseded).toMatchObject({
+      reason: "harness_backup_restored_elsewhere",
+      supersededByRunId: competitorRunId,
+    });
+  });
 });

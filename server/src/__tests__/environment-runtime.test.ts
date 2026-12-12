@@ -7228,4 +7228,97 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       expect.any(Number),
     );
   });
+
+  it("does not wait for an expired warm-window-expired stop-and-retain claim when pendingCleanupLeaseExpiresAtMs is in the past", async () => {
+    const seeded = await seedReusablePluginSandboxLease("paperclip_runner");
+    await environmentService(db).releaseLease(seeded.reusableLease.id, "expired");
+    let acquisitions = 0;
+    const call = vi.fn(async (_pluginId: string, method: string) => {
+      if (method === "environmentAcquireLease") {
+        acquisitions += 1;
+        return {
+          providerLeaseId: `fresh-after-expired-claim-${acquisitions}`,
+          metadata: {
+            provider: "fake-plugin",
+            image: "fake:test",
+            timeoutMs: 1234,
+            reuseLease: true,
+            remoteCwd: "/workspace",
+          },
+        };
+      }
+      throw new Error(`Unexpected plugin method: ${method}`);
+    });
+    const runtimeWithPlugin = environmentRuntimeService(db, {
+      pluginWorkerManager: {
+        isRunning: () => true,
+        call,
+        getWorker: () => ({
+          supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease"],
+        }),
+      } as unknown as PluginWorkerManager,
+    });
+    const acquireInput = {
+      companyId: seeded.companyId,
+      environment: seeded.environment,
+      issueId: null,
+      agentId: seeded.agentId,
+      adapterType: "paperclip_runner",
+      persistedExecutionWorkspace: {
+        id: seeded.executionWorkspaceId,
+        mode: "shared_workspace" as const,
+      },
+    };
+    const initial = await runtimeWithPlugin.acquireRunLease({
+      ...acquireInput,
+      heartbeatRunId: seeded.runId,
+    });
+    const lease = initial.lease;
+    await db.update(heartbeatRuns).set({
+      status: "succeeded",
+      finishedAt: new Date(Date.now() - 8 * 60_000),
+    }).where(eq(heartbeatRuns.id, seeded.runId));
+    await db.update(environmentLeases).set({
+      status: "pending_cleanup",
+      cleanupStatus: "failed",
+      failureReason: "sandbox_stop_pending",
+      metadata: {
+        ...lease.metadata,
+        sandboxStopAndRetain: {
+          schema: "paperclip.sandbox-stop-and-retain.v1",
+          requestId: randomUUID(),
+          companyId: seeded.companyId,
+          runId: seeded.runId,
+          leaseId: lease.id,
+          provider: lease.provider,
+          providerLeaseId: lease.providerLeaseId,
+          pluginId: seeded.pluginId,
+          warmWindowExpired: true,
+        },
+        pendingCleanupAttemptId: randomUUID(),
+        pendingCleanupInFlight: true,
+        pendingCleanupLeaseExpiresAtMs: Date.now() - 60_000,
+      },
+    }).where(eq(environmentLeases.id, lease.id));
+
+    const nextRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: nextRunId,
+      companyId: seeded.companyId,
+      agentId: seeded.agentId,
+      issueId: null,
+      invocationSource: "automation",
+      status: "running",
+      nextEventSeq: 1,
+    });
+
+    const startedAt = Date.now();
+    const acquired = await runtimeWithPlugin.acquireRunLease({
+      ...acquireInput,
+      heartbeatRunId: nextRunId,
+    });
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+    expect(acquired.lease.providerLeaseId).toBe("fresh-after-expired-claim-2");
+    expect(acquired.lease.metadata?.sandboxLeaseAcquisition).toEqual({ outcome: "created" });
+  });
 });
