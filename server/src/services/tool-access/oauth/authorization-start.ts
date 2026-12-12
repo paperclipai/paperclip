@@ -24,6 +24,7 @@ import { assertSupportedConnection } from "../connections/setup-policy.js";
 
 import { actorBinding } from "../actor.js";
 import { assertOAuthRedirectConstraints, randomOauthToken, base64UrlSha256 } from "./authorization-constraints.js";
+import { hasOAuthRedirectOverride, resolveOAuthRedirectUri } from "./redirect-overrides.js";
 import type { createPersonalConnectionIdentity } from "../connections/personal-identity.js";
 import { connectionRemovedOrSignInCancelled } from "../connections/first-sign-in.js";
 
@@ -108,6 +109,10 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
     await assertExperimentalConnectorSetupEnabled(connection.config.sourceTemplateKey, connection.status !== "draft");
     if (connectionRemovedOrSignInCancelled(connection))
       throw conflict("Archived app connections cannot start sign in");
+    input = {
+      ...input,
+      redirectUri: resolveOAuthRedirectUri(connection.config.url, input.redirectUri),
+    };
     const sourceTemplateKey =
       typeof connection.config.sourceTemplateKey === "string"
         ? connection.config.sourceTemplateKey
@@ -519,7 +524,10 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
       (typeof storedOAuth.clientRedirectUri === "string" &&
         storedOAuth.clientRedirectUri !== input.redirectUri);
     let advertisedRelay: PaperclipCloudMcpOAuthRelayConfig | null = null;
-    if (!galleryEntry && !isSmokeLabOAuthFixture(connection) && manualEligibleForRelay) {
+    // An operator redirect override (PAPERCLIP_OAUTH_REDIRECT_OVERRIDES) is an
+    // explicit choice for this server, so it is never replaced by the relay.
+    if (!galleryEntry && !isSmokeLabOAuthFixture(connection) && manualEligibleForRelay &&
+      !hasOAuthRedirectOverride(connection.config.url)) {
       try {
         advertisedRelay = currentMcpOAuthRelay
           ? await currentMcpOAuthRelay()
