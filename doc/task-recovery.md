@@ -243,6 +243,15 @@ which keeps its export and parked-file protections. Then it restores on a new
 sandbox. A sandbox created for the run has nothing from an earlier run, and a
 new one has the same disk, so a full disk there still goes to the board.
 
+When a final workspace save on a managed sandbox needs the read-only fallback
+or finishes with less than 2 GiB free, Paperclip also retires the reusable
+sandbox lease after the snapshot commits so the next run starts on a fresh
+sandbox. During disk-full save recovery on managed sandboxes, if inactive
+provider-pack reclamation does not free space, Paperclip also reclaims
+well-known package-manager caches under `$HOME` and untracked dependency
+directories (`node_modules` next to `package.json`, Python virtualenvs with
+`pyvenv.cfg`) that workspace snapshots already exclude before retrying the save.
+
 Known publication receipts and exact API mutation receipts carry forward.
 Uncertain API mutations and upstream tool mutations remain fenced across run
 replacement. Reads and independent work remain available. Generic upstream

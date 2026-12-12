@@ -18,6 +18,7 @@ import {
   execute as claudeExecute,
   listClaudeSkills,
   syncClaudeSkills,
+  canDiscoverClaudeModels,
   listClaudeModels,
   refreshClaudeModels,
   testEnvironment as claudeTestEnvironment,
@@ -646,7 +647,7 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
         )
       : buildNpmRuntimeCommandSpec(config, "codex", "@openai/codex@0.170.0"),
   agentConfigurationDoc:
-    "# Paperclip Runner\n\nAdapter: paperclip_runner\n\nRuns Codex, OpenCode, Claude Managed, AWS AgentCore, or ACPX Claude/Grok Build/Cursor/Pi through the Rust Paperclip runner and authenticated PRP transport. Pi accepts an explicit provider/model ID and uses the company credentials bound to the agent environment. GitHub Copilot requires a saved GitHub token and an explicitly selected available model. Managed providers use company-scoped qualified profiles, explicit retention acknowledgement, and spend limits. A board operator creates each Claude Managed (Anthropic managed agent) profile through POST /api/companies/{companyId}/managed-agent-profiles; agent credentials cannot create, qualify or list one.\n",
+    "# Paperclip Runner\n\nAdapter: paperclip_runner\n\nRuns Codex, OpenCode, Claude Managed, AWS AgentCore, or ACPX Claude/Grok Build/Cursor/Pi through the Rust Paperclip runner and authenticated PRP transport. Pi accepts an explicit provider/model ID and uses the company credentials bound to the agent environment. GitHub Copilot requires a saved GitHub token and an explicitly selected available model. Managed providers use company-scoped qualified profiles, explicit retention acknowledgement, and spend limits. A user creates each Claude Managed (Anthropic managed agent) profile through POST /api/companies/{companyId}/managed-agent-profiles; agent credentials cannot create, qualify or list one.\n",
   getConfigSchema: () => ({
     fields: [
       {
@@ -1227,6 +1228,14 @@ function declaredModelsForAdapter(type: string): { id: string; label: string }[]
   return declared?.length
     ? declared.map((model) => ({ id: model.id, label: model.label ?? model.id }))
     : null;
+}
+
+export function canRefreshAdapterModels(type: string): boolean {
+  if (getDeclaredAdapterModels()?.[type]?.length) return false;
+  const adapter = findActiveServerAdapter(type);
+  if (adapter === claudeLocalAdapter) return canDiscoverClaudeModels();
+  if (adapter === codexLocalAdapter) return false;
+  return Boolean(adapter?.refreshModels || adapter?.listModels);
 }
 
 export async function listAdapterModels(type: string): Promise<{ id: string; label: string }[]> {

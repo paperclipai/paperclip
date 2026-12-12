@@ -9,8 +9,7 @@ import { agents, createDb } from "@paperclipai/db";
 import { type ChatProvider } from "@paperclipai/shared";
 import type { Attachment, Author, Message, Thread } from "chat";
 import { errorHandler } from "../../middleware/index.js";
-import { createChatWebhookDiagnostics, type ChatWebhookDiagnosticEvent } from "../../services/chat-webhook-diagnostics.js";
-import { chatChannelRoutes, chatWebhookRoutes } from "../../routes/chat-channels.js";
+import { chatChannelRoutes } from "../../routes/chat-channels.js";
 import { type ChatChannelService } from "../../services/chat-channels.js";
 import type { CreateChatSdkEndpointRuntimeOptions, ChatSdkEndpointRuntime, ChatSdkProvider } from "../../services/chat-sdk-runtime.js";
 import type { TelegramDraftControl } from "../../services/chat-telegram-draft-stop.js";
@@ -642,7 +641,10 @@ export function fakeSlackFetch(botId = `U-BOT-${randomUUID()}`) {
     if (url === "https://slack.com/api/users.info") {
       return Promise.resolve(Response.json({ ok: true, user: { id: args.get("user"), team_id: "T-PAPERCLIP" } }));
     }
-    if (url === "https://slack.com/api/agents.sessions.setStatus") {
+    if (
+      url === "https://slack.com/api/agents.sessions.setStatus" ||
+      url === "https://slack.com/api/assistant.threads.setStatus"
+    ) {
       return Promise.resolve(Response.json({ ok: true }));
     }
     throw new Error(`Unexpected provider request: ${url}`);
@@ -733,15 +735,6 @@ export function fakeTelegramFetch(
 export function chatSdkProvider(provider: ChatProvider): ChatSdkProvider {
   if (provider === "agentmail" || provider === "speko") throw new Error(`${provider} has no Chat SDK runtime`);
   return provider;
-}
-
-export function wizardStoreApp(service: ChatChannelService) {
-  return (
-    endpointId: string,
-    userId: string,
-    credentials: Record<string, string>,
-    managementContext?: Parameters<ChatChannelService["storeGitHubApp"]>[4],
-  ) => service.storeGitHubApp(endpointId, userId, credentials, "manifest", managementContext);
 }
 
 export function makeThread(input: {
@@ -840,18 +833,6 @@ export function routesApp(
       service,
     }),
   );
-  app.use(errorHandler);
-  return app;
-}
-
-export function webhookApp(
-  service: ChatChannelService,
-  diagnostics?: (event: ChatWebhookDiagnosticEvent) => void,
-) {
-  const app = express();
-  if (diagnostics) app.use(createChatWebhookDiagnostics({ emit: diagnostics }));
-  app.use(express.raw({ type: "*/*" }));
-  app.use(chatWebhookRoutes(service));
   app.use(errorHandler);
   return app;
 }

@@ -108,17 +108,35 @@ Lists headless tasks/issues (when `headless=1`, `channel`, `ready`, `after`, `as
 
 Claims either an explicit `issueId` or the next ready unblocked task from the pool via `FOR UPDATE SKIP LOCKED`, issuing a single-use `claimToken` (`claimTokenHash` stored at rest) and bumping `claimEpoch`. Supports long-poll `?wait` / `waitSec` on event wakeups.
 
+- **Filters**: Defaults to `status = ["todo"]` and `assignee = "unassigned"`. Callers may opt into `status` / `statuses` (`"todo" | "backlog" | "in_review"`; `in_review` automatically excludes tasks with pending `issue_thread_interactions`) and `assignee` (`"unassigned" | "me" | "any"`; `"me"`/`"any"` only ever matches the caller's own `agentId`/`userId` and never steals another principal's assigned task).
 - **Gates**: `tasks.claim` scope, non-viewer member, canonical `issueReadSqlCondition`, channel access & queue eligibility (`allowedRoles`, `allowedAgentIds`), active subtree pause holds (`409 issue_paused`), paused projects (`projects.paused_at` -> `409 project_paused`), and `sourceTrust` filtering unless `includeUntrusted: true`.
-- **Response (`200` claimed, `204` timeout on empty pool)**: `{ task, claimToken, claimEpoch, leaseExpiresAt, channel }`.
+- **Response (`200` claimed, `204` timeout on empty pool)**: `{ issue, claimToken, claimEpoch, leaseExpiresAt, cursor }`.
 
 ### Claim Lifecycle (`POST /api/issues/:id/claim/...`)
 
 Requires `claimToken` (body `claimToken` or `X-Paperclip-Claim-Token` header) and optional matching `claimEpoch` (`409 claim_lost` on mismatch, expiration, or non-`in_progress` state):
 
 - `POST /api/issues/:id/claim/renew`: Extends `claimLeaseExpiresAt` up to channel `maxLeaseSec` and emits `task.lease_renewed`.
-- `POST /api/issues/:id/claim/release`: Returns task to `todo`, clears holder/token, bumps `claimEpoch`, emits `task.lease_released` + `task.ready`.
-- `POST /api/issues/:id/claim/complete`: Validates required `resultSchemaRef` against `blocks`/`schema` (`422 result_schema_validation_failed`), marks `done`, clears lease fields, acquires dependent issue locks before advisory event locks, and emits `task.completed` plus `task.unblocked`/`task.ready` for unblocked DAG dependents.
+- `POST /api/issues/:id/claim/release`: Returns task to `todo` (or optional `status`: `todo | backlog | in_review`), optionally moves `channel` and updates `labels`/`unsetLabels` atomically, clears holder/token, bumps `claimEpoch`, emits `task.lease_released` (+ `task.ready` when `todo`), and triggers managed-pool dispatch.
+- `POST /api/issues/:id/claim/complete`: Validates required `resultSchemaRef` against `blocks`/`schema` (`422 result_schema_validation_failed`), marks `done`, clears lease fields, acquires dependent issue locks before advisory event locks, emits `task.completed` plus `task.unblocked`/`task.ready` for unblocked DAG dependents, and triggers managed-pool dispatch.
 - `POST /api/issues/:id/claim/fail`: Fails the claim (`reason`). Requeues up to channel `maxClaimAttempts` unless `requeue: false`; moves to `blocked` and emits `task.lease_poison_blocked` when exhausted.
+
+### Task Workflows (`assign`, `handoff`, `cancel`, `reopen`, `dependencies`)
+
+- `POST /api/issues/:id/assign`: Push-assigns an existing issue or passive channel post (`{ assignee?, assigneeAgentId?, unassign?, keepStatus?, force?, comment? }`). Promotes `backlog` -> `todo` automatically unless `keepStatus: true`, wakes the assigned agent via `heartbeat.wakeup`, and rejects `409 task_claimed` if another worker holds an active lease unless `force: true` (which bumps `claimEpoch` to fence the old worker). Emits `task.assigned` (and `task.ready` when unassigned into `todo`).
+- `POST /api/issues/:id/handoff`: Atomically moves `channel`, mutates `labels`/`unsetLabels` with optional CAS `ifLabels` (`409 label_conflict`), updates `status` (`todo | backlog | in_review`), `assignee`/`unassign`, `priority`, and `resultSchema`, posts an optional `comment`, and releases any active fenced lease (`409 claim_lost` on stale token/epoch) in one transaction. Emits `task.handed_off` (+ `task.ready` when unassigned `todo`) and triggers wakeup or managed-pool dispatch.
+- `POST /api/issues/:id/cancel`: Marks an issue `cancelled` (`{ reason?, force?, claimToken?, claimEpoch? }`). Rejects `409 task_claimed` if another worker holds an active lease (unless `force: true`) and rejects `409 claim_lost` if stale claim credentials are supplied after lease expiry/completion. Emits `task.cancelled` and triggers managed-pool dispatch to fill freed capacity.
+- `POST /api/issues/:id/reopen`: Reopens a `done`, `cancelled`, or `blocked` issue back to `todo` or `backlog` (`{ status?, comment? }`). Rejects `409 task_claimed` if leased. Emits `task.reopened` (+ `task.ready` when unassigned `todo`).
+- `GET /api/issues/:id/dependencies`: Returns `{ issueId, identifier, status, blockedBy, blocks, cursor }`, filtering both lists to channels/issues readable by the caller.
+- `POST /api/issues/:id/dependencies`: Atomically adds/removes `blocks` edges (`{ add?, remove?, releaseLease?, claimToken?, claimEpoch?, comment? }`) under a company dependency advisory lock, enforcing channel access on every referenced issue, rejecting cycles (`400 cyclic_dependencies`), and validating claim credentials (`409 claim_lost`) when `releaseLease: true` or claim credentials are supplied.
+
+### Channel Administration (`PATCH /channels`, `/channels/members`)
+
+Requires `channels.manage` scope plus channel-creator, company owner/admin, or instance-admin authorization (`403 channel_manage_denied` for ordinary channel members):
+
+- `PATCH /api/companies/:companyId/channels`: Locks the channel row (`FOR UPDATE`) and updates supplied fields (`description`, `defaultProjectId`, `archived`, `queueConfig`, or `managedPool: { agent, maxConcurrency } | null`). When `managedPool` is configured, triggers event-driven `dispatchManagedChannelPool` (serialized by channel row lock) to assign up to `maxConcurrency` ready unassigned tasks and wake the pool agent.
+- `GET /api/companies/:companyId/channels/members?channel=<path>`: Lists explicit `channel_access_members` (requires channel read access).
+- `POST /api/companies/:companyId/channels/members` & `DELETE /api/companies/:companyId/channels/members`: Adds or revokes an agent (`agent: "@name"`) or user (`userId`) on a channel (requires `channels.manage` + creator/admin authorization).
 
 ### Interactions (`ask`, `confirm`, `approve`, `reject`)
 

@@ -81,5 +81,9 @@ export const issueRecoveryActions = pgTable(
     activeFingerprintIdx: uniqueIndex("issue_recovery_actions_active_fingerprint_uq")
       .on(table.companyId, table.sourceIssueId, table.cause, table.fingerprint)
       .where(sql`${table.status} in ('active', 'escalated')`),
+    companySourceRestoreHoldIdx: index("issue_recovery_actions_company_source_restore_hold_idx")
+      .on(table.companyId, table.sourceIssueId, table.updatedAt.desc().nullsFirst(), table.id.desc().nullsFirst())
+      .where(sql`${table.cause} IN ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted') OR (${table.evidence} ->> 'workspaceRestoreFailure') = 'restore_unsafe_archive' OR ((${table.evidence} -> 'workspaceRestoreRecovery') ->> 'schema') = 'paperclip.workspace-restore-recovery.v1'`)
+      .concurrently(),
   }),
 );

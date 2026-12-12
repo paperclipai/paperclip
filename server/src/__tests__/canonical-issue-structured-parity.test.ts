@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   activityLog,
   agentApiKeys,
@@ -28,6 +28,7 @@ import { errorHandler } from "../middleware/error-handler.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { headlessIdentityRoutes } from "../routes/headless-identity.js";
 import { issueRoutes } from "../routes/issues.js";
+import { getTaskDrainStatus, heartbeatService } from "../services/heartbeat.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import {
@@ -62,6 +63,11 @@ describeEmbeddedPostgres(
 
     afterAll(async () => {
       await tempDb?.cleanup();
+    });
+
+    afterEach(async () => {
+      await heartbeatService(db).drainActiveRunExecutions();
+      expect(getTaskDrainStatus()).toMatchObject({ activeRuns: 0, pendingWakes: 0, quiescent: true });
     });
 
     function buildApp() {

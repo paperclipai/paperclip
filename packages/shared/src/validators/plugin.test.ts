@@ -26,6 +26,16 @@ function buildSandboxProviderManifest(driver: Record<string, unknown>) {
   };
 }
 
+it("validates ordered login drivers against the same manifest", () => {
+  const manifest = buildSandboxProviderManifest({ kind: "environment_driver", supportsTasks: true, supportsLoginPty: true, creationOperationVersion: 1 });
+  const key = manifest.environmentDrivers[0]!.driverKey;
+  expect(pluginManifestV1Schema.safeParse({ ...manifest, loginDriverPreference: [key] }).success).toBe(true);
+  for (const preference of [[], [key, key], ["undeclared"]]) {
+    expect(pluginManifestV1Schema.safeParse({ ...manifest, loginDriverPreference: preference }).success).toBe(false);
+  }
+  expect(pluginManifestV1Schema.safeParse({ ...buildSandboxProviderManifest({}), loginDriverPreference: [key] }).success).toBe(false);
+});
+
 describe("plugin capability constants", () => {
   it("exposes each capability once", () => {
     expect(new Set(PLUGIN_CAPABILITIES).size).toBe(PLUGIN_CAPABILITIES.length);
@@ -342,6 +352,16 @@ describe("plugin UI slot validators", () => {
 });
 
 describe("sandbox provider capability declaration validators", () => {
+  it("bounds an optional per-agent concurrency default", () => {
+    for (const value of [1, 2, 50]) {
+      const parsed = pluginManifestV1Schema.parse(buildSandboxProviderManifest({ defaultMaxConcurrentRuns: value }));
+      expect(parsed.environmentDrivers?.[0]?.defaultMaxConcurrentRuns).toBe(value);
+    }
+    for (const value of [0, 51, 1.5, "2"]) {
+      expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ defaultMaxConcurrentRuns: value })).success).toBe(false);
+    }
+  });
+
   it("preserves a declared acquisition budget and keeps it optional", () => {
     const parsed = pluginManifestV1Schema.parse(
       buildSandboxProviderManifest({ defaultAcquireTimeoutMs: 300_000 }),
@@ -556,6 +576,26 @@ describe("plugin task side-panel declarations", () => {
   });
   it.each([[], [{ ...route, method: "POST" }], [{ ...route, auth: "agent" }], [{ ...route, companyResolution: { from: "query", key: "companyId" } }]].map(apiRoutes => ({ apiRoutes })))("requires a declared board GET route scoped to the supplied agent", ({ apiRoutes }) => {
     expect(pluginManifestV1Schema.safeParse({ ...manifest, apiRoutes }).success).toBe(false);
+  });
+  describe("close path", () => {
+    const closePath = "/agents/:entityId/view/close";
+    const closing = { ...slot, taskSidePanel: { ...slot.taskSidePanel, closePath } };
+    const closeRoute = { ...route, routeKey: "view.close", method: "POST", path: closePath };
+    const withClose = { ...manifest, ui: { slots: [closing] }, apiRoutes: [route, closeRoute] };
+    it("accepts an optional close path backed by an authorized POST route", () => {
+      expect(pluginManifestV1Schema.parse(withClose).ui?.slots?.[0]?.taskSidePanel?.closePath).toBe(closePath);
+      expect(pluginManifestV1Schema.parse(manifest).ui?.slots?.[0]?.taskSidePanel?.closePath).toBeUndefined();
+    });
+    it("accepts a close path that shares the availability path", () => {
+      const shared = { ...slot, taskSidePanel: { ...slot.taskSidePanel, closePath: slot.taskSidePanel.availabilityPath } };
+      expect(pluginManifestV1Schema.safeParse({ ...manifest, ui: { slots: [shared] }, apiRoutes: [route, { ...route, routeKey: "view.close", method: "POST" }] }).success).toBe(true);
+    });
+    it.each(["https://example.test/:entityId", "//example/:entityId", "/../:entityId", "/agents/:entityId?redirect=elsewhere", "/agents/:agentId/close", ""])("rejects unsafe or unsupported close path %j", closePath => {
+      expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, taskSidePanel: { ...slot.taskSidePanel, closePath } }).success).toBe(false);
+    });
+    it.each([[route], [route, { ...closeRoute, method: "GET" }], [route, { ...closeRoute, method: "DELETE" }], [route, { ...closeRoute, auth: "agent" }], [route, { ...closeRoute, companyResolution: { from: "query", key: "companyId" } }], [route, { ...closeRoute, companyResolution: { from: "agent", param: "agentId" } }], [closeRoute]].map(apiRoutes => ({ apiRoutes })))("requires a declared board POST route scoped to the supplied agent", ({ apiRoutes }) => {
+      expect(pluginManifestV1Schema.safeParse({ ...withClose, apiRoutes }).success).toBe(false);
+    });
   });
 });
 

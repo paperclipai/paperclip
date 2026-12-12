@@ -108,7 +108,7 @@ describe("Codex ACPX runtime adapter", () => {
     const options = openOptions({ spawn: () => child, close: async () => undefined });
     options.profile = { ...options.profile, agent: "claude" };
     options.claudeEffort = "high";
-    options.restoringSession = restoring;
+    options.resumeIdentity = restoring ? { acpxRecordId: options.providerSessionKey, backendSessionId: "backend-1", agentSessionId: "agent-1" } : undefined;
     options.refreshConsumedCommand = vi.fn(async () => undefined);
     let created!: AcpRuntimeOptions;
     const spawnProvider = () => created.spawnAgent!({ command: "ignored", args: [], options: {} });
@@ -142,7 +142,7 @@ describe("Codex ACPX runtime adapter", () => {
     const options = openOptions({ spawn: () => child, close: async () => undefined });
     options.profile = resolveQualifiedAcpxProfile("grok", "grok-4.7");
     options.grokEffort = "high";
-    options.restoringSession = restoring;
+    options.resumeIdentity = restoring ? { acpxRecordId: options.providerSessionKey, backendSessionId: "backend-1", agentSessionId: "agent-1" } : undefined;
     options.refreshConsumedCommand = vi.fn(async () => undefined);
     let created!: AcpRuntimeOptions;
     const spawnProvider = () => created.spawnAgent!({ command: "ignored", args: [], options: {} });
@@ -265,62 +265,6 @@ describe("Codex ACPX runtime adapter", () => {
     await expect(created.onPermissionRequest!({ sessionId: "backend-1", raw: { sessionId: "backend-1", toolCall: { kind: "read" } }, inferredKind: "read" } as never, { signal: new AbortController().signal }))
       .resolves.toEqual({ outcome: "allow_once" });
     expect(handler).not.toHaveBeenCalled();
-    pending.settle();
-    await turn.result;
-    exit();
-    await port.close({ reason: "test finished" });
-  });
-
-  it.each([true, false])("keeps an Antigravity Plan-mode run read-only at the permission boundary (readOnly=%s)", async readOnly => {
-    const pending = pendingExtensionTurn("plan-turn");
-    const runtime = fakeRuntime();
-    vi.mocked(runtime.startTurn).mockReturnValue(pending.turn);
-    const command = fakeCommand();
-    vi.mocked(command.spawn).mockReturnValue(fakeChild());
-    let exit!: () => void;
-    const providerExit = new Promise<void>(resolve => { exit = resolve; });
-    let created!: AcpRuntimeOptions;
-    const options = openOptions(command);
-    options.profile = resolveQualifiedAcpxProfile("antigravity", "gemini-3.8-flash-low");
-    options.permissionMode = "approve-all";
-    options.readOnly = readOnly;
-    options.mcpServers = [{ name: "paperclip", url: "http://127.0.0.1:3212/mcp", bearerToken: "bridge-fixture", runnerOwned: true },
-      { name: "runner_extra", url: "http://127.0.0.1:3213/mcp", bearerToken: "extra-fixture", runnerOwned: true }];
-    options.paperclipTools = ["write_document"];
-    vi.mocked(runtime.ensureSession).mockImplementationOnce(async () => {
-      created.spawnAgent?.({ command: "ignored", args: [], options: {} });
-      const guard = created.protocolGuardFactory!();
-      guard("outbound", { id: 0, method: "initialize", params: {} });
-      guard("inbound", { id: 0, result: { agentInfo: { name: "antigravity-acp", version: "1.5.2" },
-        agentCapabilities: { _meta: { antigravity: { paperclipAdmission: 1 } } } } });
-      const open = { id: 1, method: "session/new", params: { cwd: "/workspace" } as Record<string, any> };
-      guard("outbound", open);
-      const admission = open.params._meta.antigravity.paperclipAdmission;
-      guard("inbound", { id: 1, result: { sessionId: "backend-1", modes: { currentModeId: "default" },
-        _meta: { paperclipAntigravityAdmission: { ...admission, sessionId: "backend-1", connectionId: "owned-connection" } } } });
-      return HANDLE;
-    });
-    const port = await openQualifiedAcpxRuntime(options, {
-      createRegistry: () => registry(), createStore: () => store(),
-      awaitProviderOwnership: providerOwnershipEstablished, awaitProviderExit: () => providerExit,
-      createRuntime: value => { created = value; return runtime; },
-    });
-    const turn = port.startTurn({ text: "Plan it", requestId: "plan-turn", onPermissionRequest: vi.fn() });
-    await turn.promptStarted;
-    const ask = (toolCall: Record<string, unknown>) => created.onPermissionRequest!({ sessionId: "backend-1",
-      raw: { sessionId: "backend-1", toolCall }, inferredKind: "other" } as never, { signal: new AbortController().signal });
-    const write = { toolCallId: "w", title: "Run write_to_file?", kind: "edit", rawInput: { TargetFile: "/workspace/greeting.txt" } };
-    const command_ = { toolCallId: "c", title: "touch greeting.txt", kind: "execute", rawInput: { CommandLine: "touch greeting.txt" } };
-    const paperclip = { toolCallId: "p", title: "paperclip_write_document", kind: "other", rawInput: {},
-      _meta: { mcp: { tool: "write_document", server: "paperclip" }, is_mcp_tool_call: true } };
-    const refused = readOnly ? "reject_once" : "allow_once";
-    await expect(ask(write)).resolves.toEqual({ outcome: refused });
-    await expect(ask(command_)).resolves.toEqual({ outcome: refused });
-    // Paperclip's own tools stay governed by Paperclip's Plan-mode rules.
-    await expect(ask(paperclip)).resolves.toEqual({ outcome: "allow_once" });
-    // Another runner-owned server is not Paperclip's bridge.
-    await expect(ask({ ...paperclip, title: "runner_extra_write_file",
-      _meta: { mcp: { tool: "write_file", server: "runner_extra" }, is_mcp_tool_call: true } })).resolves.toEqual({ outcome: refused });
     pending.settle();
     await turn.result;
     exit();
@@ -3063,6 +3007,55 @@ describe("Codex ACPX runtime adapter", () => {
       expect(sessions.save).not.toHaveBeenCalled();
     });
 
+    it("loads the checkpoint's backend session through ACPX when its local record is missing", async () => {
+      const root = await mkdtemp(join(tmpdir(), "acpx-cold-resume-"));
+      const peer = `
+        require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+          const { id, method, params } = JSON.parse(line);
+          if (id === undefined) return;
+          const result = method === "initialize" ? { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] }
+            : method === "session/new" ? { sessionId: "unexpected-new-session" } : {};
+          const reply = method === "session/load" && params.sessionId !== "saved-backend"
+            ? { error: { code: -32002, message: "unknown session" } } : { result };
+          console.log(JSON.stringify({ jsonrpc: "2.0", id, ...reply }));
+        });
+      `;
+      const command: VerifiedAcpxCommandLease = {
+        spawn: (_args, input) => spawn(process.execPath, ["-e", peer], { ...input, detached: true, stdio: ["pipe", "pipe", "pipe"] }),
+        close: async () => undefined,
+      };
+      const options = { ...openOptions(command), cwd: root, stateDirectory: join(root, "state"),
+        profile: resolveQualifiedAcpxProfile("claude", "claude-sonnet-5") };
+      const resumeIdentity = { acpxRecordId: options.providerSessionKey, backendSessionId: "saved-backend", agentSessionId: "saved-backend" };
+      let port: Awaited<ReturnType<typeof openQualifiedAcpxRuntime>> | undefined;
+      try {
+        port = await openQualifiedAcpxRuntime({ ...options, resumeIdentity }, {
+          awaitProviderOwnership: providerOwnershipEstablished, awaitProviderExit: providerOwnershipEstablished,
+        });
+        expect(await port.identity()).toMatchObject(resumeIdentity);
+      } finally {
+        try { await port?.close({ reason: "test complete" }); }
+        finally { await rm(root, { recursive: true, force: true }); }
+      }
+    });
+
+    it.each(["acpxRecordId", "backendSessionId", "agentSessionId", "reset_on_next_ensure"])("refuses a conflicting %s before opening or writing a session", async field => {
+      const command = fakeCommand();
+      const options = openOptions(command);
+      const sessions = store();
+      vi.mocked(sessions.load).mockResolvedValue(savedRecord(field === "reset_on_next_ensure" ? { acpx: { reset_on_next_ensure: true } } : {}));
+      const resumeIdentity = { acpxRecordId: field === "acpxRecordId" ? "other-key" : options.providerSessionKey,
+        backendSessionId: field === "backendSessionId" ? "other-backend" : "never-prompted",
+        agentSessionId: field === "agentSessionId" ? "other-agent" : "never-prompted" };
+      const runtime = fakeRuntime();
+      await expect(openQualifiedAcpxRuntime({ ...options, resumeIdentity }, {
+        createRegistry: registry, createStore: () => sessions, createRuntime: () => runtime,
+      })).rejects.toMatchObject({ code: "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH", message: expect.stringContaining(`(${field})`) });
+      expect(runtime.ensureSession).not.toHaveBeenCalled();
+      expect(sessions.save).not.toHaveBeenCalled();
+      expect(command.spawn).not.toHaveBeenCalled();
+    });
+
     it.each([false, true])("resets it before a fresh open only (restoring=%s)", async (restoring) => {
       const sessions = store();
       vi.mocked(sessions.load).mockResolvedValue(savedRecord());
@@ -3072,7 +3065,7 @@ describe("Codex ACPX runtime adapter", () => {
       const runtime = fakeRuntime();
       const order: string[] = [];
       vi.mocked(sessions.save).mockImplementation(async () => { order.push("save"); });
-      const port = await openQualifiedAcpxRuntime({ ...openOptions(command), restoringSession: restoring }, {
+      const port = await openQualifiedAcpxRuntime({ ...openOptions(command), resumeIdentity: restoring ? { acpxRecordId: "provider-key", backendSessionId: "never-prompted", agentSessionId: "never-prompted" } : undefined }, {
         createRegistry: () => registry(),
         createStore: () => sessions,
         awaitProviderOwnership: providerOwnershipEstablished,

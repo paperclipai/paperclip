@@ -5,6 +5,7 @@ import type { BrowserAnalyticsConfig } from "@paperclipai/shared";
 import {
   buildPostHogInitOptions,
   cancelPendingProductAnalytics,
+  captureProductAnalyticsEvent,
   resetProductAnalyticsForTest,
   scrubCapturedEvent,
   setProductAnalyticsUser,
@@ -117,6 +118,42 @@ describe("product analytics", () => {
     expect(client.register).toHaveBeenCalledWith({ deployment_source: "cloud", environment: "staging" });
     setProductAnalyticsUser({ id: "user-2", email: null, name: null });
     expect(client.identify).toHaveBeenLastCalledWith("user-2", {});
+  });
+
+  it("binds queued first displays to the original identity and honors consent and reload receipts", async () => {
+    const capture = vi.fn();
+    const optedOut = vi.fn(() => false);
+    Object.assign(client, { capture, has_opted_out_capturing: optedOut });
+    const scope = { userId: "owner", onceKey: "fixture:first-display" };
+    const send = () => captureProductAnalyticsEvent("display", {}, scope);
+    const start = async (userId: string) => {
+      setProductAnalyticsUser({ id: userId, email: null, name: null });
+      startProductAnalytics(config, { load, schedule });
+      scheduled!();
+      await flush();
+    };
+    try {
+      send();
+      await start("other");
+      expect(capture).not.toHaveBeenCalled();
+      setProductAnalyticsUser({ id: "owner", email: null, name: null });
+      localStorage.setItem("paperclip.analyticsConsent", "denied");
+      send();
+      localStorage.removeItem("paperclip.analyticsConsent");
+      optedOut.mockReturnValue(true);
+      send();
+      expect(capture).not.toHaveBeenCalled();
+      optedOut.mockReturnValue(false);
+      send();
+      send();
+      resetProductAnalyticsForTest();
+      await start("owner");
+      send();
+      expect(capture).toHaveBeenCalledTimes(1);
+    } finally {
+      localStorage.removeItem(scope.onceKey);
+      localStorage.removeItem("paperclip.analyticsConsent");
+    }
   });
 
   it("does not reset an anonymous visitor", async () => {

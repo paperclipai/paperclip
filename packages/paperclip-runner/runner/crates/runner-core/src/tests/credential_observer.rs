@@ -23,7 +23,9 @@ impl Fixture {
             revision: 0,
             armed: false,
             pending: None,
+            notify_after_ack: false,
             host_file: None,
+            write_intent: None,
             silent: false,
         });
         observer.save(observer.state.as_ref().unwrap()).unwrap();
@@ -457,7 +459,7 @@ fn host_file_binding_seeds_the_baseline_and_needs_an_acpx_file_session() {
             observer.configure_with_host_file(&json!({"provider":provider}), Some(host.clone()));
         if !accepted {
             let error = result.unwrap_err();
-            assert!(error.to_string().contains("Codex or Grok ACPX"), "{error}");
+            assert!(error.to_string().contains("supported ACPX"), "{error}");
             assert!(observer.state.is_none());
             continue;
         }
@@ -559,7 +561,7 @@ fn recovery_rejects_a_host_file_for_a_native_codex_home() {
         .restore_with_host_file(|| Ok(Some(f.root.join("host/auth.json"))))
         .err()
         .expect("a native home has no file credential");
-    assert!(error.to_string().contains("Codex or Grok ACPX"), "{error}");
+    assert!(error.to_string().contains("supported ACPX"), "{error}");
 }
 
 static CLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -594,4 +596,110 @@ fn a_kept_refresh_is_decided_again_once_its_decision_expires() {
     }
     f.observer.poll(true).unwrap();
     assert_eq!(fs::read(&host).unwrap(), bytes(&ahead));
+}
+
+#[test]
+fn antigravity_reports_only_refresh_rotation_for_both_native_formats() {
+    for cli in [false, true] {
+        let f = Fixture::new("codex", &codex("unused"));
+        let state_dir = f.root.join("state");
+        fs::create_dir(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let seed = json!({"refresh_token":"seed-token","client_id":"selected-client"});
+        f.write("host.json", &seed);
+        let host = f.root.join("host.json");
+        let mut observer = CredentialObserver::new(&state_dir, "session");
+        observer.restore().unwrap();
+        observer.configure_with_host_file(&json!({"observeCredentials":true,"provider":{
+            "kind":"acpx","agent":"antigravity","runtimeDirectory":f.root.join("runtime"),"normalizedSessionId":"session"
+        }}), Some(host.clone())).unwrap();
+        let path = observer.state.as_ref().unwrap().path.clone();
+        let path = if cli {
+            path.parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("antigravity-cli/antigravity-oauth-token")
+        } else {
+            path
+        };
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let write = |refresh: &str, access: &str| {
+            let token = json!({"refresh_token":refresh,"access_token":access});
+            let payload = if cli {
+                json!({"token":token})
+            } else {
+                json!({"refresh_token":refresh,"token":access})
+            };
+            fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write("seed-token", "renewed-access");
+        observer.activate().unwrap();
+        assert!(observer.pending().is_none());
+        write("rotated-token", "renewed-access");
+        observer.poll(true).unwrap();
+        assert_eq!(observer.pending(), Some(update_event("antigravity", 1)));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&host).unwrap()).unwrap(),
+            json!({"refresh_token":"rotated-token","client_id":"selected-client"})
+        );
+        // Shutdown can poll the sidecar's final handoff before Core acknowledges revision 1.
+        let acp = observer
+            .state
+            .as_ref()
+            .unwrap()
+            .path
+            .parent()
+            .unwrap()
+            .to_owned();
+        fs::create_dir_all(&acp).unwrap();
+        let final_file = acp.join("auth-refresh.json");
+        write("second-token", "next-access");
+        observer.poll(true).unwrap();
+        assert_eq!(observer.pending(), Some(update_event("antigravity", 1)));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&host).unwrap()).unwrap(),
+            json!({"refresh_token":"second-token","client_id":"selected-client"})
+        );
+        // A restart between the host rename and the observer journal commit must
+        // recover that rotation and still read a newer final file in the same poll.
+        let mut interrupted = observer.state.clone().unwrap();
+        interrupted.write_intent = Some(antigravity_snapshot("intermediate").fingerprint);
+        observer.save(&interrupted).unwrap();
+        f.write(
+            "host.json",
+            &json!({"client_id":"selected-client","refresh_token":"intermediate"}),
+        );
+        fs::remove_file(&path).unwrap();
+        fs::write(&final_file, bytes(&json!({"refresh_token":"last-token"}))).unwrap();
+        fs::set_permissions(&final_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut resumed = CredentialObserver::new(&state_dir, "session");
+        resumed
+            .restore_with_host_file(|| Ok(Some(host.clone())))
+            .unwrap();
+        resumed.poll(true).unwrap();
+        assert_eq!(resumed.pending(), Some(update_event("antigravity", 1)));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&host).unwrap()).unwrap(),
+            json!({"refresh_token":"last-token","client_id":"selected-client"})
+        );
+        fs::remove_file(&final_file).unwrap();
+        let mut resumed = CredentialObserver::new(&state_dir, "session");
+        resumed
+            .restore_with_host_file(|| Ok(Some(host.clone())))
+            .unwrap();
+        resumed.acknowledge(1).unwrap();
+        assert_eq!(resumed.pending(), Some(update_event("antigravity", 2)));
+        resumed.acknowledge(1).unwrap();
+        assert!(resumed.pending().is_none());
+        f.write("host.json", &json!({"refresh_token":"reconnected"}));
+        write("stale-run", "access");
+        resumed.poll(true).unwrap();
+        assert!(resumed.pending().is_none());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&host).unwrap()).unwrap()["refresh_token"],
+            "reconnected"
+        );
+    }
 }

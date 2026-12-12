@@ -380,12 +380,6 @@
       "measuredMs": 1291
     },
     {
-      "path": "server/src/services/case-handoffs.test.ts",
-      "category": "restart-lease-soak",
-      "reason": "Heavy native-runtime continuation, lease, handoff, or multi-turn soak (59.6s in run 45238253588)",
-      "measuredMs": 59635
-    },
-    {
       "path": "server/src/services/chat-sdk-runtime.adapters.test.ts",
       "category": "channel-integration-soak",
       "reason": "External chat/voice/connector channel integration soak (7.0s in run 45238253588)",
@@ -462,12 +456,6 @@
       "category": "restart-lease-soak",
       "reason": "Long-running external chat wait & native restart soak (85 cases, 181s)",
       "measuredMs": 181027
-    },
-    {
-      "path": "server/src/services/native-runtime/native-case-tools.integration.test.ts",
-      "category": "integration-soak",
-      "reason": "Heavy multi-component integration suite (covered on master/release-verify/full-ci) (41.7s in run 45238253588)",
-      "measuredMs": 41747
     },
     {
       "path": "server/src/services/native-runtime/native-codex-runner.integration.test.ts",

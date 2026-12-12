@@ -64,7 +64,15 @@ export interface VoicePhoneNumber {
 }
 /** guestIntake is the legacy wire name for explicitly enabled, task-scoped low-trust incoming conversations. */
 export interface VoicePhoneConfiguration {
-  number: { id: string; phoneNumber: string; enabled: boolean; guestIntake?: boolean; lowTrustEnvironmentId?: string | null } | null;
+  number: {
+    id: string;
+    phoneNumber: string;
+    enabled: boolean;
+    guestIntake?: boolean;
+    lowTrustEnvironmentId?: string | null;
+    callerAllowlistEnabled?: boolean;
+    allowedCallerNumbers?: string[];
+  } | null;
   inventory: VoicePhoneNumber[];
   sandboxEnvironments?: {id: string; name: string}[];
 }

@@ -40,7 +40,8 @@ export async function continueSweepTaskFromSavedWork(db: Db, task: SweepTask, at
   }
   const [run] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
     retryOfRunId: heartbeatRuns.retryOfRunId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
-    contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
+    contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
+    resultJson: sql<Record<string, unknown> | null>`jsonb_build_object('providerFailure', ${heartbeatRuns.resultJson}->'providerFailure')` }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.id, source.id)));
   if (!run || !canContinueRecoveryRunAutomatically(run)) return null;
   return continueAndSettleClaim(db, task, source.id, at, claim)

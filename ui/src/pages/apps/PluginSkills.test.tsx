@@ -40,6 +40,18 @@ describe("PluginSkills", () => {
     await view.unmount();
   });
 
+  it("shows the built-in Slack skill on Slackbot and not on the Slack MCP tool connector", async () => {
+    api.published.mockResolvedValue([]);
+    const slackbot = await render("slackbot", []);
+    expect(slackbot.host.textContent).toContain("slack");
+    expect(slackbot.host.textContent).toContain("How to read and post in Slack through the governed Slack tools.");
+    await slackbot.unmount();
+
+    const slack = await render("slack", []);
+    expect(slack.host.textContent).toBe("");
+    await slack.unmount();
+  });
+
   it("shows a failed read with a retry, where it used to show nothing", async () => {
     api.published.mockRejectedValue(new Error("boom"));
     const view = await render("linear", ["connection-1"]);

@@ -53,7 +53,6 @@ const { WebSocket, WebSocketServer } = require("ws") as {
 
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
-import { canActorReadCase } from "../services/case-access.js";
 
 interface UpgradeContext {
   actor: AuthorizationActor;
@@ -288,8 +287,18 @@ export function setupLiveEventsWebSocketServer(
 
     const access = authorizationService(db);
     async function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
-      if (event.payload.entityType === "case" && (typeof event.payload.entityId !== "string"
-        || !(await canActorReadCase(db, context!.actor, { id: event.payload.entityId, companyId: event.companyId })))) return null;
+      if (event.payload.entityType === "case") return null;
+      if (event.type === "activity.logged" && String(event.payload.action ?? "").startsWith("recent_tasks.")) {
+        // Recents receipts are personal: only the owner's connections receive
+        // them, with no details, so the owner's other clients refetch the list.
+        const details = event.payload.details && typeof event.payload.details === "object" && !Array.isArray(event.payload.details)
+          ? event.payload.details as Record<string, unknown> : {};
+        const viewerId = context!.actor.type === "board" ? context!.actor.userId : null;
+        if (!viewerId || details.userId !== viewerId) return null;
+        return { ...event, payload: {
+          action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId,
+        } };
+      }
       if (context!.actor.source === "local_implicit") {
         if (event.type === "activity.logged" && event.payload.entityType === "issue") {
           const identity = await readActivityIdentity(event);
@@ -377,9 +386,6 @@ export function setupLiveEventsWebSocketServer(
       if (event.type === "agent.session.goal.changed") return issueId ? event : null;
       if (event.type === "activity.logged") return { ...event, payload: {
         action: payload.action, entityType: payload.entityType, entityId: payload.entityId,
-        // A handoff can attach the first case to a task. Its already-authorized
-        // task identity lets an empty cases panel refresh without exposing content.
-        ...(payload.entityType === "case" && String(payload.action).startsWith("case.handoff_") && issueId ? { issueId } : {}),
         // A closed boolean derived from details, so task pickers can tell a
         // created, deleted, hidden or renamed task from routine progress.
         ...(payload.entityType === "issue"

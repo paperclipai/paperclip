@@ -81,11 +81,12 @@ describe("the connect step's cards", () => {
     ["displayed_code", "OpenAI", "Waiting…"],
   ] as const)("keeps waiting and retry inside the %s card", (mode, providerName, waitingLabel) => {
     const open = vi.fn();
+    const reopen = vi.fn();
     const retry = vi.fn();
     const card = (failure?: "expired") => (
       <OnboardingSignInMark.Provider value={<span />}>
         <ProviderSubscriptionCard providerName={providerName} mode={mode} failure={failure}
-          authorizationUrl="https://example.test/login" onOpenAuthorization={open} onRetry={retry}>
+          authorizationUrl="https://example.test/login" onOpenAuthorization={open} onReopenAuthorization={reopen} onRetry={retry}>
           {failure ? null : <input aria-label="Code" />}
         </ProviderSubscriptionCard>
       </OnboardingSignInMark.Provider>
@@ -95,12 +96,22 @@ describe("the connect step's cards", () => {
     expect(open).toHaveBeenCalledOnce();
     expect(container.querySelector("button")?.disabled).toBe(true);
     expect(container.textContent).toContain(waitingLabel);
-    expect(container.querySelector("a")).toBeNull();
     expect(container.querySelector("input")?.disabled).toBe(false);
-    const reopenButton = [...container.querySelectorAll("button")].find((b) => b.textContent === "Open sign-in link again");
-    expect(reopenButton).toBeTruthy();
-    flushSync(() => reopenButton!.click());
-    expect(open).toHaveBeenCalledTimes(2);
+    const reopenLink = container.querySelector("a");
+    expect(reopenLink?.textContent).toBe("Open sign-in link again");
+    expect(reopenLink?.href).toBe("https://example.test/login");
+    expect(reopenLink?.target).toBe("_blank");
+    expect(reopenLink?.relList.contains("noreferrer")).toBe(true);
+    expect(reopen).not.toHaveBeenCalled();
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+    reopenLink!.dispatchEvent(click);
+    expect(click.defaultPrevented).toBe(false);
+    expect(reopen).toHaveBeenCalledOnce();
+    const middleClick = new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true });
+    reopenLink!.dispatchEvent(middleClick);
+    expect(middleClick.defaultPrevented).toBe(false);
+    expect(reopen).toHaveBeenCalledTimes(2);
+    expect(open).toHaveBeenCalledOnce();
     flushSync(() => root!.render(card("expired")));
     expect(container.textContent).toContain("Your setup is saved.");
     const button = container.querySelector("button")!;
@@ -111,18 +122,31 @@ describe("the connect step's cards", () => {
     expect(container.querySelector("button")?.textContent).toBe("Sign in");
   });
 
-  it("opens the provider URL from the sign-in button without a caller handler", () => {
+  it("opens OpenAI device sign-in and offers the same URL as a native link", () => {
+    const authorizationUrl = "https://auth.example.test/device";
+    const onAuthorizationOpened = vi.fn();
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     try {
       render(
         <OnboardingSignInMark.Provider value={<span />}>
-          <ProviderSubscriptionCard providerName="OpenAI" mode="displayed_code"
-            authorizationUrl="https://example.test/login">{null}</ProviderSubscriptionCard>
+          <LocalProviderLoginInstructions
+            adapterType="codex_local"
+            onAuthorizationOpened={onAuthorizationOpened}
+            login={{ authorizationUrl, code: "WXYZ-1234", preparing: false, error: null, retry: vi.fn() }}
+          />
         </OnboardingSignInMark.Provider>,
       );
       flushSync(() => container.querySelector("button")!.click());
-      expect(open).toHaveBeenCalledWith("https://example.test/login", "_blank", "noopener,noreferrer");
-      expect(container.querySelector("a")).toBeNull();
+      expect(open).toHaveBeenCalledWith(authorizationUrl, "_blank", "noopener,noreferrer");
+      expect(onAuthorizationOpened).toHaveBeenCalledOnce();
+      const link = container.querySelector("a");
+      expect(link?.textContent).toBe("Open sign-in link again");
+      expect(link?.href).toBe(authorizationUrl);
+      expect(link?.target).toBe("_blank");
+      expect(container.textContent).toContain("WXYZ-1234");
+      link!.click();
+      expect(onAuthorizationOpened).toHaveBeenCalledTimes(2);
+      expect(open).toHaveBeenCalledOnce();
     } finally {
       open.mockRestore();
     }
@@ -220,6 +244,15 @@ describe("the connect step's cards", () => {
     const descriptionId = described!.getAttribute("aria-describedby");
     expect(document.getElementById(descriptionId ?? "")?.textContent).toBe("Account details");
     expect(plain!.hasAttribute("aria-describedby")).toBe(false);
+  });
+
+  it.each([false, true])("shares the dialog sizing rule across card layouts (loading=%s)", (loading) => {
+    render(<>
+      <OnboardingLoginCard instruction="Enter API key" loading={loading}><input /></OnboardingLoginCard>
+      <OnboardingLoginCard instruction="Sign in" revealTogether loading={loading}><button>Sign in</button></OnboardingLoginCard>
+    </>);
+    expect(Array.from(container.children).every(card => card.matches("[data-login-card]"))).toBe(true);
+    expect(container.children).toHaveLength(2);
   });
 
   it("holds one height across the card's waiting and ready states", () => {
@@ -370,9 +403,17 @@ describe("session replay", () => {
     expect(isBlockedFromReplay("MNPL-48WQD", document.body)).toBe(true);
   });
 
-  it("blocks the terminal sign-in command", async () => {
-    await render(<LocalProviderLoginInstructions adapterType="grok_local" login={{ ...login, command: "grok login --token-hint vexmoor-9182" }} />);
-    expect(isBlockedFromReplay("grok login --token-hint vexmoor-9182", document.body)).toBe(true);
+  it("shows Grok's Cursor-hosted sign-in as a browser link with no terminal command", async () => {
+    const url = "https://cursor.com/api/auth/login?redirect_uri=%2FloginDeepControl";
+    const container = await render(<LocalProviderLoginInstructions adapterType="grok_local" login={{ ...login, authorizationUrl: url }} />);
+    expect(container.querySelector(`a[href="${url}"]`)?.textContent).toBe("Sign in to Grok");
+    expect(container.textContent).toContain("Finish signing in in the browser window, then return here.");
+    expect(container.textContent).not.toMatch(/terminal|grok login/);
+  });
+
+  it("blocks Grok's displayed device code", async () => {
+    await render(<LocalProviderLoginInstructions adapterType="grok_local" login={{ ...login, authorizationUrl: "https://accounts.x.ai/oauth2/device?user_code=VXMR-9182", code: "VXMR-9182" }} />);
+    expect(isBlockedFromReplay("VXMR-9182", document.body)).toBe(true);
   });
 
   it("masks the signed-in account label", async () => {
@@ -398,9 +439,9 @@ describe("session replay", () => {
     expect(link!.getAttribute("target")).toBe("_blank");
     expect(link!.getAttribute("rel")).toBe("noreferrer noopener");
     expect(container.textContent).toContain("Sign in to Antigravity");
-    expect(container.textContent).toContain("127.0.0.1");
+    expect(container.textContent).toContain("authorization code or full callback URL");
 
-    const input = container.querySelector('input[aria-label="Antigravity redirect URL"]') as HTMLInputElement | null;
+    const input = container.querySelector('input[aria-label="Antigravity authorization code or callback URL"]') as HTMLInputElement | null;
     expect(input).not.toBeNull();
     expect(input!.getAttribute("autocomplete")).toBe("off");
     expect(input!.getAttribute("spellcheck")).toBe("false");
@@ -411,22 +452,49 @@ describe("session replay", () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "http://127.0.0.1:41234/?state=bad&code=abc");
       input!.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit redirect URL") as HTMLButtonElement;
+    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit") as HTMLButtonElement;
     await act(async () => { submitButton.click(); });
     await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toContain("does not match"));
     expect(submitCode).toHaveBeenCalledWith("http://127.0.0.1:41234/?state=bad&code=abc");
     // Input stays open after a retryable bad paste.
-    const retryInput = container.querySelector('input[aria-label="Antigravity redirect URL"]') as HTMLInputElement | null;
+    const retryInput = container.querySelector('input[aria-label="Antigravity authorization code or callback URL"]') as HTMLInputElement | null;
     expect(retryInput).not.toBeNull();
 
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(retryInput, "http://127.0.0.1:41234/?state=good&code=xyz");
       retryInput!.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    const retrySubmit = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit redirect URL") as HTMLButtonElement;
+    const retrySubmit = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit") as HTMLButtonElement;
     await act(async () => { retrySubmit.click(); });
     await vi.waitFor(() => expect(container.textContent).toContain("Finishing sign-in"));
     expect(submitCode).toHaveBeenCalledWith("http://127.0.0.1:41234/?state=good&code=xyz");
+  });
+
+  it("prompts for an authorization code with a Submit button for antigravity.google/oauth-callback", async () => {
+    const submitCode = vi.fn().mockResolvedValueOnce(undefined);
+    const container = await render(
+      <LocalProviderLoginInstructions
+        adapterType="antigravity_runtime"
+        hostedRedirect
+        login={{
+          ...login,
+          authorizationUrl: "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=test-state",
+          submitCode,
+        }}
+      />,
+    );
+    expect(container.textContent).toContain("then paste the authorization code below");
+    expect(container.textContent).toContain("copy the authorization code shown on the page");
+    const input = container.querySelector('input[aria-label="Antigravity authorization code"]') as HTMLInputElement | null;
+    expect(input).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "4/0code-value");
+      input!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit") as HTMLButtonElement | undefined;
+    expect(submitButton).toBeDefined();
+    await act(async () => { submitButton!.click(); });
+    expect(submitCode).toHaveBeenCalledWith("4/0code-value");
   });
 
   it("validates and normalizes pasted Claude codes in LocalProviderLoginInstructions", async () => {
@@ -477,26 +545,27 @@ describe("session replay", () => {
         }}
       />,
     );
-    expect(container.querySelector('input[aria-label="Antigravity redirect URL"]')).toBeNull();
+    expect(container.querySelector('input[aria-label="Antigravity authorization code or callback URL"]')).toBeNull();
     expect(container.textContent).toContain("Finish signing in in the Antigravity browser window");
   });
 
   it("hides the inline error retry link only when primaryHandlesRetry is enabled", async () => {
     const failedLogin = {
       ...login,
+      isolated: true,
       status: "expired" as const,
       error: "Google sign-in did not complete. Start sign-in again.",
     };
     const standalone = await render(
       <LocalProviderLoginInstructions adapterType="antigravity_runtime" hostedRedirect login={failedLogin} />,
     );
-    expect(standalone.textContent).toContain("Start sign-in again");
+    expect(standalone.textContent).toContain("Restart sign-in");
 
     const footerOwned = await render(
       <LocalProviderLoginInstructions adapterType="antigravity_runtime" hostedRedirect primaryHandlesRetry login={failedLogin} />,
     );
     expect(footerOwned.textContent).toContain("Google sign-in did not complete.");
-    expect(Array.from(footerOwned.querySelectorAll("button")).find(b => b.textContent === "Start sign-in again")).toBeUndefined();
+    expect(Array.from(footerOwned.querySelectorAll("button")).find(b => b.textContent === "Restart sign-in")).toBeUndefined();
   });
 
   it("maps local/hosted sign-in state to the expected primary footer CTA", () => {

@@ -134,6 +134,8 @@ export interface IssueLabel {
   id: string;
   companyId: string;
   name: string;
+  labelKey?: string | null;
+  labelValue?: string | null;
   color: string;
   createdAt: Date;
   updatedAt: Date;
@@ -840,6 +842,8 @@ export interface IssueReviewRequest {
 export interface IssueExecutionState {
   status: IssueExecutionStateStatus;
   currentStageId: string | null;
+  /** Unique token minted each time a stage enters pending (or changes active participant). */
+  currentStageAttemptId?: string | null;
   currentStageIndex: number | null;
   currentStageType: IssueExecutionStageType | null;
   currentParticipant: IssueExecutionStagePrincipal | null;
@@ -915,6 +919,11 @@ export type IssueSummary = Pick<
   parentId?: string | null;
   /** Viewer participates under the Mine rule, regardless of inbox archive state. Navigation only. */
   isParticipantForMe?: boolean;
+  /**
+   * Viewer participates, opened the task, or started the manual routine run
+   * that created it. Gates Recents without adding the task to Mine. Navigation only.
+   */
+  isRecentEligibleForMe?: boolean;
   isArchivedForMe?: boolean;
   isUnreadForMe?: boolean;
   subtaskCount?: number;
@@ -1158,6 +1167,8 @@ export interface IssueComment {
   /** Server-generated receipt provenance; not writable by comment callers. */
   origin?: "comment" | "fast_response";
   fastResponseRequestId?: string | null;
+  /** Server-derived source comment that triggered this fast-response receipt, if any. */
+  fastResponseSourceCommentId?: string | null;
   authorAgentId: string | null;
   authorUserId: string | null;
   /** Responsible user attribution. Legacy and plugin-provided comment values may omit it. */
@@ -1455,7 +1466,7 @@ export interface PaperclipQuestionSetQuestion {
   initialText?: string;
   options?: PaperclipQuestionSetOption[];
   customAnswer?: {
-    enabled: true;
+    enabled: boolean;
     label?: string;
     placeholder?: string;
   };
@@ -1496,6 +1507,8 @@ export interface AskUserQuestionsAnswer {
 }
 
 export interface AskUserQuestionsResult {
+  /** Public search evidence for the owner of an onboarding chat. */
+  workLookup?: { sources: string | null; name: string; domain: string };
   version: 1;
   outcome?: "skipped" | "withdrawn" | "issue_closed" | "addressee_deleted";
   reason?: string | null;
@@ -1672,6 +1685,7 @@ export interface ConnectionIntentResult {
 }
 
 export interface RequestConfirmationPayload {
+  projectGitAuthorization?: { version: 1; projectId: string };
   qualityReview?: QualityReviewBinding;
   version: 1;
   prompt: string;

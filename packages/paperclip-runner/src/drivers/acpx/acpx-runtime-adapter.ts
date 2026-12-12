@@ -1,3 +1,4 @@
+import { AcpxRecoveryIdentityMismatch, assertAcpxProviderSessionIds } from "./recovery-identity.js";
 import { admitAcpxSessionContext } from "./session-context-admission.js";
 import { createKimiInstructionAdmission } from "./kimi-instructions.js";
 import { kimiReadOnlyPermissionAllowed } from "./kimi-config.js";
@@ -51,9 +52,8 @@ import { createAcpxEffectiveModelGate, type AcpxEffectiveModelGate, type AcpxMod
 import { AcpxApprovalRequiredError, decideAcpxPermission } from "./permission-policy.js";
 import { ACPX_CAPABILITY_PROFILES } from "./capability-profiles.js";
 import { createCursorInstructionAdmission } from "./cursor-instructions.js";
-import { antigravitySavedStateIncompatible, createAntigravityAdmission } from "./antigravity-admission.js";
-import { ANTIGRAVITY_PAPERCLIP_MCP_SERVER, antigravityPlanModeAllows } from "./antigravity-plan-mode.js";
 import { createAcpxModeBinding } from "./provider-mode.js";
+import { openAntigravityAcpRuntime } from "./antigravity-acp-runtime.js";
 import { openAntigravitySwarmRuntime } from "./antigravity-swarm-runtime.js";
 import { isAntigravitySwarmRoute } from "./antigravity-swarm-route.js";
 import { isAcpPromptRequest, type AcpxTurnDispatchJournal } from "./turn-dispatch-journal.js";
@@ -226,9 +226,11 @@ export async function openQualifiedAcpxRuntime(
   // tree when Node cannot safely signal a verified provider process group.
   assertVerifiedAcpxProviderPlatform(dependencies.platform ?? process.platform);
   options.signal?.throwIfAborted();
-  // A trusted /swarm turn runs the pinned Antigravity CLI through its own
-  // verified ACP client (antigravity-swarm-runtime.ts), never through ACPX.
+  // Antigravity runs Google's pinned `agy acp` CLI directly (never through ACPX):
+  // trusted `/swarm` turns use `antigravity-swarm-runtime.ts`, and ordinary turns
+  // use `antigravity-acp-runtime.ts`.
   if (isAntigravitySwarmRoute(options.profile.agent, options.mode)) return openAntigravitySwarmRuntime(options);
+  if (options.profile.agent === "antigravity") return openAntigravityAcpRuntime(options);
   const credentialFenceFds = options.credentialFenceFds;
   if (
     !Array.isArray(credentialFenceFds) ||
@@ -364,10 +366,6 @@ export async function openQualifiedAcpxRuntime(
       .filter((server) => server.runnerOwned)
       .map((server) => server.name),
   );
-  const antigravityPlanPolicy = {
-    paperclipServerOwned: options.mcpServers.some(server => server.runnerOwned && server.name === ANTIGRAVITY_PAPERCLIP_MCP_SERVER),
-    paperclipTools: new Set(options.paperclipTools ?? []),
-  };
   const permissionBoundary: {
     active: AbortController | null;
     hasAdmittedTurn: boolean;
@@ -423,7 +421,7 @@ export async function openQualifiedAcpxRuntime(
   const commandLaunches = { count: 0, refreshConsumedCommand: options.refreshConsumedCommand };
   const modeBinding = createAcpxModeBinding(options.profile.agent, options.mode);
   const selectedPiThinkingLevel = resolvePiThinkingLevel(options.profile.agent, options.piThinkingLevel);
-  const piThinking = selectedPiThinkingLevel ? createPiThinkingAdmission(selectedPiThinkingLevel, { restoring: options.restoringSession }) : undefined;
+  const piThinking = selectedPiThinkingLevel ? createPiThinkingAdmission(selectedPiThinkingLevel, { restoring: options.resumeIdentity !== undefined }) : undefined;
   const selectedClaudeEffort = resolveClaudeEffort(options.profile.agent, options.claudeEffort);
   const selectedGrokEffort = resolveGrokEffort(options.profile.agent, options.grokEffort);
   const grokDisableWebSearch = resolveGrokDisableWebSearch(options.profile.agent, options.grokDisableWebSearch);
@@ -434,10 +432,7 @@ export async function openQualifiedAcpxRuntime(
     : options.profile.agent === "cursor"
     ? createCursorInstructionAdmission(options.systemInstructions)
     : null;
-  const antigravityAdmission = options.profile.agent === "antigravity"
-    ? createAntigravityAdmission(options.systemInstructions, options.profile.reportedModelId)
-    : null;
-  const contextAdmission = instructionAdmission ?? antigravityAdmission;
+  const contextAdmission = instructionAdmission;
   const mcpBearerVariable = (index: number): string | undefined =>
     options.profile.agent === "claude" ? `PAPERCLIP_ACPX_MCP_BEARER_${index}` : undefined;
   const mcpBearerEnvironment = Object.fromEntries(options.mcpServers.flatMap((server, index) => {
@@ -481,7 +476,6 @@ export async function openQualifiedAcpxRuntime(
       const effort = effortAdmission?.createGuard();
       return (direction: "inbound" | "outbound", message: unknown) => { open(direction, message); effort?.(direction, message); };
     } } : effortAdmission ? { protocolGuardFactory: () => effortAdmission.createGuard() } : {}),
-    ...(antigravityAdmission ? { protocolGuardFactory: () => antigravityAdmission.createGuard() } : {}),
     sessionStore,
     agentRegistry: createRegistry({
       // Preserve Claude's ACP capability identity. This is metadata only: the
@@ -571,8 +565,6 @@ export async function openQualifiedAcpxRuntime(
       }
       if (options.profile.agent === "kimi" && options.readOnly === true
         && !kimiReadOnlyPermissionAllowed(request, runnerOwnedMcpServerNames)) return { outcome: "reject_once" };
-      if (options.profile.agent === "antigravity" && options.readOnly === true
-        && !antigravityPlanModeAllows(request, antigravityPlanPolicy)) return { outcome: "reject_once" };
       const disposition = decideAcpxPermission(
         options.profile.agent,
         options.permissionMode,
@@ -673,10 +665,24 @@ export async function openQualifiedAcpxRuntime(
 
   let handle: AcpRuntimeHandle | null = null;
   const ensuredSession = Promise.resolve()
-    .then(() => options.restoringSession ? undefined : resetAbandonedBootstrapRecord(baseStore, options.providerSessionKey))
+    .then(async () => {
+      const expected = options.resumeIdentity;
+      if (!expected) return resetAbandonedBootstrapRecord(baseStore, options.providerSessionKey);
+      if (expected.acpxRecordId !== options.providerSessionKey) {
+        throw new AcpxRecoveryIdentityMismatch("acpxRecordId");
+      }
+      const saved = await baseStore.load(options.providerSessionKey);
+      if (saved) {
+        assertPersistedSessionIdentity(saved, expected);
+        if (saved.acpx?.reset_on_next_ensure === true) {
+          throw new AcpxRecoveryIdentityMismatch("reset_on_next_ensure");
+        }
+      }
+    })
     .then(() =>
       runtime.ensureSession({
         sessionKey: options.providerSessionKey,
+        ...(options.resumeIdentity ? { resumeSessionId: options.resumeIdentity.backendSessionId } : {}),
         agent: options.profile.agent,
         mode: "persistent",
         cwd: options.cwd,
@@ -769,10 +775,6 @@ export async function openQualifiedAcpxRuntime(
         return ensuredHandle;
       }) : ensuredSession)
     .catch((error: unknown) => {
-      // A refused Antigravity reload is saved state this build cannot reopen,
-      // not ACPX's retryable "resume required"; the Runner names its class.
-      const savedState = options.profile.agent === "antigravity" ? antigravitySavedStateIncompatible(error) : null;
-      if (savedState) throw savedState;
       // The closed code below cannot say why the provider session did not
       // start, so every ensure rejection keeps its redacted explanation. An
       // abort reason is Runner cancellation, not a provider explanation.
@@ -1960,6 +1962,14 @@ async function* eventsAfterLifetimeOwnership<T>(
   yield* events;
 }
 
+function assertPersistedSessionIdentity(record: AcpSessionRecord, identity: AcpxRuntimePortIdentity): void {
+  assertAcpxProviderSessionIds(identity, {
+    acpxRecordId: record.acpxRecordId,
+    backendSessionId: record.acpSessionId,
+    agentSessionId: nonEmptyRuntimeIdentity(record.agentSessionId) ?? record.acpSessionId,
+  });
+}
+
 async function persistedRuntimeStatus(
   sessionStore: AcpSessionStore,
   handle: AcpRuntimeHandle,
@@ -1973,30 +1983,19 @@ async function persistedRuntimeStatus(
       { code: "ACPX_PERSISTED_SESSION_MISSING" },
     );
   }
-  const persistedAgentSessionId =
-    nonEmptyRuntimeIdentity(record.agentSessionId) ?? record.acpSessionId;
-  if (
-    record.acpxRecordId !== identity.acpxRecordId ||
-    record.acpSessionId !== identity.backendSessionId ||
-    persistedAgentSessionId !== identity.agentSessionId
-  ) {
-    throw Object.assign(
-      new Error("The persisted ACPX session identity changed after admission"),
-      { code: "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH" },
-    );
-  }
+  assertPersistedSessionIdentity(record, identity);
   const currentModelId = record.acpx?.current_model_id;
   const availableModelIds = record.acpx?.available_models;
   return {
     summary: [
       `session=${record.acpxRecordId}`,
       `backendSessionId=${record.acpSessionId}`,
-      `agentSessionId=${persistedAgentSessionId}`,
+      `agentSessionId=${identity.agentSessionId}`,
       record.closed === true ? "closed" : "open",
     ].join(" "),
     acpxRecordId: record.acpxRecordId,
     backendSessionId: record.acpSessionId,
-    agentSessionId: persistedAgentSessionId,
+    agentSessionId: identity.agentSessionId,
     lastRequestId: record.lastRequestId,
     requestTokenUsage: structuredClone(record.request_token_usage ?? {}),
     promptMessageIds: (record.messages ?? []).flatMap(message => typeof message === "object" && message !== null && "User" in message ? [message.User.id] : []),

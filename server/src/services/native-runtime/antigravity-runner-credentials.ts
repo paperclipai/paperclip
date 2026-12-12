@@ -58,6 +58,17 @@ export function antigravityAccountDigest(email: string): string {
   return createHash("sha256").update(`paperclip.antigravity-account.v1:${email.trim().toLowerCase()}`, "utf8").digest("hex");
 }
 
+/** Read the connection's paid-credit setting from the prepared Antigravity home (defaults to true). */
+export async function readAntigravityUsePaidCredits(home: string): Promise<boolean> {
+  try {
+    const raw = await readLocalAiCredentialFile(join(home, "antigravity-acp", "settings.json"));
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    return parsed?.usePaidCredits !== false;
+  } catch {
+    return true;
+  }
+}
+
 /** Only explicit run credentials may enter Antigravity's isolated runtime. */
 export async function prepareAntigravityRunnerCredentials(input: {
   environment: NodeJS.ProcessEnv;
@@ -96,16 +107,26 @@ export async function prepareAntigravityRunnerCredentials(input: {
   } catch {
     throw new Error("The selected Google Antigravity account is unavailable. Reconnect the Google account, then retry.");
   }
+  const usePaidCredits = await readAntigravityUsePaidCredits(home);
   if (input.remote) {
-    environment[AUTH_SECRET] = credential;
+    if (usePaidCredits === false) {
+      const facts = readGeneratedAntigravitySwarmCredentialFacts({ usePaidCredits: false });
+      if (!facts) throw new Error("Antigravity credential facts do not match the sidecar contract");
+      environment[AUTH_SECRET] = JSON.stringify({ ...JSON.parse(credential) as Record<string, unknown>, [GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD]: facts });
+    } else {
+      environment[AUTH_SECRET] = credential;
+    }
     return { environment, home, credential };
   }
-  // Run facts bound to this credential for the swarm route (channel, account
-  // digest). The Runner's credential sanitizer drops them before any write, so
+  // Run facts bound to this credential (channel, account digest, paid credits).
+  // The Runner's credential sanitizer drops them before any write, so
   // the staged token and its writeback comparison are unchanged.
   // Facts follow the declared sidecar schema (antigravitySwarmCredentialFacts); the reader proves the shape.
-  const facts = readGeneratedAntigravitySwarmCredentialFacts({ swarmChannel: antigravitySwarmChannel(),
-    ...(input.accountEmail ? { accountSha256: antigravityAccountDigest(input.accountEmail) } : {}) });
+  const facts = readGeneratedAntigravitySwarmCredentialFacts({
+    swarmChannel: antigravitySwarmChannel(),
+    ...(input.accountEmail ? { accountSha256: antigravityAccountDigest(input.accountEmail) } : {}),
+    ...(usePaidCredits === false ? { usePaidCredits: false } : {}),
+  });
   if (!facts) throw new Error("Antigravity swarm credential facts do not match the sidecar contract");
   environment[AUTH_SECRET] = JSON.stringify({ ...JSON.parse(credential) as Record<string, unknown>, [GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD]: facts });
   return { environment, home, credential };
@@ -178,6 +199,7 @@ export function antigravityCredentialTurn(input: {
   managedHome: string;
   runtimeHome: string;
   credential: string;
+  saveRotation?: () => Promise<void>;
   /** Remote Core sandbox runs export and scrub rotated tokens over the sandbox runner. */
   runtimeStore?: { read: () => Promise<string>; remove: () => Promise<void> };
 }) {
@@ -376,7 +398,8 @@ export function bindAntigravityCredentialTurn(session: NativeSession, input: Par
     await proveRetirement();
     retired = true;
   };
-  const retain = () => retainGoogleCredentialCleanupForHome(input.managedHome, {
+  let retryHandoff: (() => Promise<void>) | undefined;
+  const retain = () => retryHandoff ??= retainGoogleCredentialCleanupForHome(input.managedHome, {
     cleanup: handoff, ...(retired ? {} : { retired: retirement, ...(proveRetirement ? { retryRetirement } : {}) }),
   });
   const retire: NativeSession["close"] = options => retirement ??= Promise.resolve().then(() => close(options)).catch(error => {
@@ -395,7 +418,7 @@ export function bindAntigravityCredentialTurn(session: NativeSession, input: Par
         await retire({ reason: "Google Antigravity subscription credential handoff" });
         retired = true;
       }
-      if (!copied) { await callbacks.copyBack(); copied = true; }
+      if (!copied) { await (input.saveRotation ?? callbacks.copyBack)(); copied = true; }
       if (!removed) { await callbacks.remove(); removed = true; }
     } catch (error) {
       // Until copy-back succeeds, this private runtime can hold the only valid
@@ -416,7 +439,7 @@ export function bindAntigravityCredentialTurn(session: NativeSession, input: Par
     await managedClose(options);
     // The shared turn manager settles a failed turn once. Google retains its
     // failed handoff, so a later close also retries the original private files.
-    if (!removed) await handoff();
+    if (!removed) await (retryHandoff ?? handoff)();
   };
   return session;
 }

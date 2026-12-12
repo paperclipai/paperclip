@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockAgentService = vi.hoisted(() => ({
   getById: vi.fn(),
+  getIdentityById: vi.fn((id: string) => mockAgentService.getById(id)),
 }));
 
 const mockHeartbeatService = vi.hoisted(() => ({

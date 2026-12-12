@@ -5,14 +5,70 @@
 export const ANTIGRAVITY_GENERATED_MODEL_CATALOG = {
   "schema": "paperclip.antigravity.model_catalog.v1",
   "source": {
-    "runtimeVersion": "1.5.2",
+    "runtimeVersion": "1.5.19",
     "platform": "darwin-arm64",
-    "archiveSha256": "123a16d5c40a8ac99e20f01a62b68dd860fd96b1c528dfb8eaa37ca8733d4845",
-    "vendorClosureSha256": "d03a6f593b6400c4b41d33a1732f842b6ff887a50727fadecb38ee67eac7336b"
+    "archiveSha256": "4f1603c9de8c993a83a12ec06b7342b6fb7c27853e9d9fb6c786286461d1ff50",
+    "closureSha256": "83d5143264b2f6e944eae9dda9dbdb489e2a7805b2c5246990bf4756e0f6502c"
   },
   "apiKey": {
-    "defaultModelId": "gemini-3.8-flash-high",
+    "defaultModelId": "gemini-3.1-pro-low",
     "models": [
+      {
+        "id": "gemini-4-neon-high",
+        "label": "Gemini 4 Neon (High)"
+      },
+      {
+        "id": "gemini-4-neon-xhigh",
+        "label": "Gemini 4 Neon (XHigh)"
+      },
+      {
+        "id": "gemini-4-neon-medium",
+        "label": "Gemini 4 Neon (Medium)"
+      },
+      {
+        "id": "gemini-4-neon-low",
+        "label": "Gemini 4 Neon (Low)"
+      },
+      {
+        "id": "gemini-4-carbon-high",
+        "label": "Gemini 4 Carbon (High)"
+      },
+      {
+        "id": "gemini-4-carbon-medium",
+        "label": "Gemini 4 Carbon (Medium)"
+      },
+      {
+        "id": "gemini-4-carbon-low",
+        "label": "Gemini 4 Carbon (Low)"
+      },
+      {
+        "id": "gemini-4-hydrogen-high",
+        "label": "Gemini 4 Hydrogen (High)"
+      },
+      {
+        "id": "gemini-4-hydrogen-xhigh",
+        "label": "Gemini 4 Hydrogen (XHigh)"
+      },
+      {
+        "id": "gemini-4-hydrogen-medium",
+        "label": "Gemini 4 Hydrogen (Medium)"
+      },
+      {
+        "id": "gemini-4-hydrogen-low",
+        "label": "Gemini 4 Hydrogen (Low)"
+      },
+      {
+        "id": "gemini-4-argon-high",
+        "label": "Gemini 4 Argon (High)"
+      },
+      {
+        "id": "gemini-4-argon-medium",
+        "label": "Gemini 4 Argon (Medium)"
+      },
+      {
+        "id": "gemini-4-argon-low",
+        "label": "Gemini 4 Argon (Low)"
+      },
       {
         "id": "gemini-3.8-flash-high",
         "label": "Gemini 3.8 Flash (High)"
@@ -50,18 +106,6 @@ export const ANTIGRAVITY_GENERATED_MODEL_CATALOG = {
         "label": "Gemini 3.6 Flash (Low)"
       },
       {
-        "id": "gemini-3.5-flash-high",
-        "label": "Gemini 3.5 Flash (High)"
-      },
-      {
-        "id": "gemini-3.5-flash-medium",
-        "label": "Gemini 3.5 Flash (Medium)"
-      },
-      {
-        "id": "gemini-3.5-flash-low",
-        "label": "Gemini 3.5 Flash (Low)"
-      },
-      {
         "id": "gemini-3.1-pro-high",
         "label": "Gemini 3.1 Pro (High)"
       },
@@ -73,27 +117,27 @@ export const ANTIGRAVITY_GENERATED_MODEL_CATALOG = {
   },
   "families": [
     {
-      "id": "gemini-4-carbon",
-      "label": "Gemini 4 Carbon",
-      "baseModelId": "gemini-4-carbon",
-      "levels": [
-        "medium",
-        "high",
-        "low"
-      ],
-      "agentPlatformOnly": true
-    },
-    {
       "id": "gemini-4-neon",
       "label": "Gemini 4 Neon",
       "baseModelId": "gemini-4-neon",
       "levels": [
         "high",
-        "extra_high",
+        "xhigh",
         "medium",
         "low"
       ],
-      "agentPlatformOnly": true
+      "agentPlatformOnly": false
+    },
+    {
+      "id": "gemini-4-carbon",
+      "label": "Gemini 4 Carbon",
+      "baseModelId": "gemini-4-carbon",
+      "levels": [
+        "high",
+        "medium",
+        "low"
+      ],
+      "agentPlatformOnly": false
     },
     {
       "id": "gemini-4-hydrogen",
@@ -101,11 +145,11 @@ export const ANTIGRAVITY_GENERATED_MODEL_CATALOG = {
       "baseModelId": "gemini-4-hydrogen",
       "levels": [
         "high",
-        "extra_high",
+        "xhigh",
         "medium",
         "low"
       ],
-      "agentPlatformOnly": true
+      "agentPlatformOnly": false
     },
     {
       "id": "gemini-4-argon",
@@ -116,7 +160,7 @@ export const ANTIGRAVITY_GENERATED_MODEL_CATALOG = {
         "medium",
         "low"
       ],
-      "agentPlatformOnly": true
+      "agentPlatformOnly": false
     },
     {
       "id": "gemini-3.8-flash",
@@ -152,20 +196,9 @@ export const ANTIGRAVITY_GENERATED_MODEL_CATALOG = {
       "agentPlatformOnly": false
     },
     {
-      "id": "gemini-3.5-flash",
-      "label": "Gemini 3.5 Flash",
-      "baseModelId": "gemini-3.5-flash",
-      "levels": [
-        "high",
-        "medium",
-        "low"
-      ],
-      "agentPlatformOnly": false
-    },
-    {
       "id": "gemini-3.1-pro",
       "label": "Gemini 3.1 Pro",
-      "baseModelId": "gemini-3.1-pro-preview",
+      "baseModelId": "gemini-3.1-pro",
       "levels": [
         "high",
         "low"

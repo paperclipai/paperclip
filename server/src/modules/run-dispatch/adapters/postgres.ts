@@ -181,7 +181,7 @@ async function continuesNoWorkRunOnBlockedTask(dbOrTx: Db,
 function classifyRetryReasonKind(retryReason: string | null): RetryReasonKind {
   if (retryReason === MAX_TURN_CONTINUATION_RETRY_REASON) return "max_turn_continuation";
   if (retryReason === ISSUE_DISPOSITION_REPAIR_RETRY_REASON) return "disposition_repair";
-  if ((retryReason === "ai_connection_busy" || retryReason === "ai_connection_pool_wait")) return "ai_connection_wait";
+  if ((retryReason === "ai_connection_busy" || retryReason === "ai_connection_pool_wait" || retryReason === "provider_limit_wait")) return "ai_connection_wait";
   if (["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
     "native_resume_refused_continuation", "interrupted_preparation"].includes(retryReason ?? "")) return "native_safe_replacement";
   return "other";
@@ -191,14 +191,15 @@ function buildReviewParticipantFacts(input: {
   isInReview: boolean;
   executionState: ReturnType<typeof parseIssueExecutionState>;
 }): ReviewParticipantFacts {
-  const currentParticipant = input.executionState?.currentParticipant ?? null;
+  const isPending = input.executionState?.status === "pending";
+  const currentParticipant = isPending ? (input.executionState?.currentParticipant ?? null) : null;
   return {
     isInReview: input.isInReview,
     hasParticipant: currentParticipant !== null,
     participantIsAgent: currentParticipant?.type === "agent",
     participantAgentId:
       currentParticipant?.type === "agent" ? (currentParticipant.agentId ?? null) : null,
-    currentStageType: input.executionState?.currentStageType ?? null,
+    currentStageType: isPending ? (input.executionState?.currentStageType ?? null) : null,
     currentParticipant: currentParticipant as Record<string, unknown> | null,
   };
 }
@@ -428,6 +429,7 @@ export function createPostgresRunDispatchAdapter(
         status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
+        responsibleUserId: issues.responsibleUserId,
         executionRunId: issues.executionRunId,
         checkoutRunId: issues.checkoutRunId,
         executionPolicy: issues.executionPolicy,
@@ -639,6 +641,7 @@ export function createPostgresRunDispatchAdapter(
         companyId: issues.companyId,
         projectId: issues.projectId,
         assigneeUserId: issues.assigneeUserId,
+        responsibleUserId: issues.responsibleUserId,
         status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
         executionRunId: issues.executionRunId,

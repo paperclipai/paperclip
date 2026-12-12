@@ -309,5 +309,17 @@ export const heartbeatRuns = pgTable(
         nullif(${table.contextSnapshot}->>'taskKey', '')
       )`)
       .concurrently(),
+    companyAgentUnkeyedCreatedIdx: index("heartbeat_runs_company_agent_unkeyed_created_idx")
+      .on(table.companyId, table.agentId, table.createdAt.desc())
+      .where(sql`coalesce(${table.contextSnapshot} ->> 'issueId', ${table.contextSnapshot} ->> 'taskId', '') = ''`)
+      .concurrently(),
+    companyNativeIssueCreatedIdx: index("heartbeat_runs_company_native_issue_created_idx")
+      .on(table.companyId, table.nativeIssueId, table.createdAt.desc().nullsFirst(), table.id.desc().nullsFirst())
+      .where(sql`${table.nativeIssueId} IS NOT NULL`)
+      .concurrently(),
+    companyLiveCtxIssueIdx: index("heartbeat_runs_company_live_ctx_issue_idx")
+      .on(table.companyId, sql`(coalesce(${table.contextSnapshot} ->> 'issueId', ${table.contextSnapshot} ->> 'taskId'))`)
+      .where(sql`${table.status} IN ('queued', 'running', 'scheduled_retry')`)
+      .concurrently(),
   }),
 );

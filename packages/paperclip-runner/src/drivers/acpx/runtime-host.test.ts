@@ -606,7 +606,7 @@ describe("ACPX runtime host", () => {
         launches.push({
           env: options.launchEnvironment,
           settings: JSON.parse(await readFile(join(options.launchEnvironment.CLAUDE_CONFIG_DIR!, "settings.json"), "utf8")),
-          restoring: options.restoringSession === true,
+          restoring: options.resumeIdentity !== undefined,
         });
         return runtimePort({ getStatus: async () => ({ models: { currentModelId: "claude-sonnet-5" } }) });
       },
@@ -629,6 +629,9 @@ describe("ACPX runtime host", () => {
     await mkdir(join(claudeHome, "projects", "workspace"), { recursive: true });
     await writeFile(transcript, "{\"type\":\"user\",\"message\":\"saved by the previous release\"}\n");
 
+    await expect(open({ ...savedIdentity, providerLifetimeFenceCandidates: [51000, 51001, 51002] }))
+      .rejects.toMatchObject({ code: "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH" });
+    expect(launches).toHaveLength(1);
     const resumed = await open(savedIdentity);
     try {
       expect(resumed.identity()).toEqual(first.identity());
@@ -1516,6 +1519,33 @@ describe("ACPX runtime host", () => {
       await expect(readFile(join(home, filename))).rejects.toMatchObject({ code: "ENOENT" });
     }
     expect(fixture.commandClose).toHaveBeenCalledOnce();
+  });
+
+  it("seeds Antigravity from its private host file and keeps both the secret and source path out of the harness environment", async () => {
+    const fixture = await hostFixture();
+    const source = join(fixture.root, "host-auth.json");
+    const credential = {
+      client_id: "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
+      client_secret: "fixture-client", refresh_token: "fixture-refresh", token_uri: "https://oauth2.googleapis.com/token",
+      scopes: ["https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/aicode"],
+    };
+    await writeFile(source, JSON.stringify(credential), { mode: 0o600 });
+    const openRuntime = vi.fn(async (options: Parameters<AcpxRuntimeHostDependencies["openRuntime"]>[0]) => {
+      const home = options.launchEnvironment.GEMINI_HOME!;
+      const unified = options.launchEnvironment.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === "1";
+      const file = unified ? join(home, "antigravity-cli", "antigravity-oauth-token") : join(home, "antigravity-acp", "acp_token.json");
+      const saved = JSON.parse(await readFile(file, "utf8"));
+      expect((unified ? saved.token : saved).refresh_token).toBe(credential.refresh_token);
+      expect((await stat(file)).mode & 0o777).toBe(0o600);
+      expect(JSON.stringify(options.launchEnvironment)).not.toContain(source);
+      expect(JSON.stringify(options.launchEnvironment)).not.toContain(credential.refresh_token);
+      throw new Error("fixture finished");
+    });
+    await expect(AcpxRuntimeHost.open({ ...fixture.options, agent: "antigravity", model: "gemini-3.8-flash-low",
+      permissionMode: "approve-all", providerPolicy: { readOnly: false },
+      environment: { PAPERCLIP_ACPX_AUTH_JSON_FILE: source }, managedCredentialSourcePath: source,
+    }, fixture.dependencies({ openRuntime }))).rejects.toThrow("fixture finished");
+    expect(openRuntime).toHaveBeenCalledOnce();
   });
 
   const hostCredentialFiles = {

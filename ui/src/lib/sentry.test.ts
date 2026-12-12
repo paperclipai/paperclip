@@ -659,6 +659,29 @@ describe("buildBrowserSentryInitOptions", () => {
     expect(host?.tags).not.toHaveProperty("browser_plugin_module");
   });
 
+  it("tags a chunk-load error with the reload recovery step that gave up", async () => {
+    const { buildBrowserSentryInitOptions } = await importFreshSentry();
+    const recovery = await import("./chunk-load-recovery");
+    window.sessionStorage.clear();
+    const beforeSend = buildBrowserSentryInitOptions(DSN).beforeSend!;
+    const eventFor = () => ({
+      exception: { values: [{ type: "TypeError", mechanism: { type: "generic", handled: true } }] },
+    });
+
+    // Earlier reloads in this tab already used every retry in the guard window.
+    const exhaustedPage = new TypeError("Importing a module script failed.");
+    const seeded = Date.now();
+    window.sessionStorage.setItem("paperclip:chunk-load-reload-at", String(seeded));
+    window.sessionStorage.setItem("paperclip:chunk-load-reload-attempts", `${seeded}:3`);
+    expect(recovery.reloadForChunkLoadError(exhaustedPage)).toBe(false);
+    const tagged = await beforeSend(eventFor() as never, { originalException: exhaustedPage });
+    expect(tagged?.tags).toMatchObject({ browser_chunk_reload: "retries_exhausted" });
+
+    const renderError = await beforeSend(eventFor() as never, { originalException: new Error("boom") });
+    expect(renderError?.tags).not.toHaveProperty("browser_chunk_reload");
+    window.sessionStorage.clear();
+  });
+
   it("adds diagnostics without a transaction filter", async () => {
     const { buildBrowserSentryInitOptions } = await importFreshSentry();
 
@@ -848,6 +871,71 @@ describe("captured event shape against the real @sentry/browser SDK", () => {
     } finally {
       await Sentry.close();
     }
+  });
+
+  describe("scripts evaluated into the page", () => {
+    function typeErrorWithStack(message: string, frames: string[]): TypeError {
+      const error = new TypeError(message);
+      error.stack = [`TypeError: ${message}`, ...frames.map((frame) => `    at ${frame}`)].join("\n");
+      return error;
+    }
+    const reject = (reason: unknown) =>
+      window.onunhandledrejection?.call(window, { reason } as PromiseRejectionEvent);
+    const messagesOf = (events: Record<string, unknown>[]) => events.map((event) =>
+      (event.exception as { values: Array<{ value: string }> }).values[0]?.value,
+    );
+
+    it("drops uncaught errors whose every frame is a URL-less evaluated script", async () => {
+      const captured: Record<string, unknown>[] = [];
+      const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
+      try {
+        // The recorded shapes of PAPERCLIP-FRONTEND-1T, -1V and -1X.
+        reject(typeErrorWithStack("Cannot read properties of undefined (reading 'David')", [
+          "<anonymous>:12:30",
+          "<anonymous>:11:301",
+        ]));
+        reject(typeErrorWithStack("Cannot read properties of undefined (reading 'status')", [
+          "<anonymous>:3:40",
+          "Array.map (<anonymous>)",
+          "<anonymous>:3:58",
+        ]));
+        reject(typeErrorWithStack("Cannot read properties of undefined (reading 'Nina')", [
+          "<anonymous>:1:327",
+          "<anonymous>:1:34",
+        ]));
+        const consoleError = typeErrorWithStack("console snippet failed", ["<anonymous>:2:7"]);
+        window.onerror?.call(window, `Uncaught ${consoleError.message}`, undefined, 2, 7, consoleError);
+        await Sentry.flush(2000);
+        expect(captured).toEqual([]);
+      } finally {
+        await Sentry.close();
+      }
+    });
+
+    it("still reports app frames, built-in-only stacks, eval from the bundle, and captured errors", async () => {
+      const captured: Record<string, unknown>[] = [];
+      const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
+      try {
+        reject(typeErrorWithStack("app frame under evaluated code", [
+          "<anonymous>:1:20",
+          "loadIssue (https://paperclip.staging.paperclip.app/assets/index-DmlKhyw1.js:12:34)",
+        ]));
+        reject(typeErrorWithStack("built-in only", ["JSON.parse (<anonymous>)"]));
+        reject(typeErrorWithStack("eval from the bundle", [
+          "eval (eval at compile (https://paperclip.staging.paperclip.app/assets/index-DmlKhyw1.js:9:8), <anonymous>:3:9)",
+        ]));
+        Sentry.captureException(typeErrorWithStack("caught by app code", ["<anonymous>:1:5"]));
+        await Sentry.flush(2000);
+        expect(messagesOf(captured)).toEqual([
+          "app frame under evaluated code",
+          "built-in only",
+          "eval from the bundle",
+          "caught by app code",
+        ]);
+      } finally {
+        await Sentry.close();
+      }
+    });
   });
 
   describe("posthog-js request timeouts", () => {

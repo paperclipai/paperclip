@@ -12,13 +12,15 @@ import { environmentLeases, executionWorkspaces, environments, heartbeatRuns, is
 import { freshWorkspaceSchema, environmentTaskOperationSchema, parseEnvironmentTaskResult,
   environmentTaskErrorData, readEnvironmentTaskErrorDiagnostic, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES,
   environmentTaskErrorCodeData, PluginEnvironmentTaskError, readEnvironmentTaskErrorCode, ENVIRONMENT_TASK_ERROR_CODES,
+  PluginWorkspaceOperationError, readWorkspaceOperationFailureReason, WORKSPACE_OPERATION_FAILURE_REASONS,
+  workspaceOperationErrorData,
   type HostToWorkerMethodName, type HostToWorkerMethods, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult,
-  type PluginEnvironmentTaskErrorCode } from "@paperclipai/plugin-sdk";
+  type PluginEnvironmentTaskErrorCode, type PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
+import { workspaceProviderFailureMessage } from "./workspace-provider-failure.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { NativeExecutionContext } from "./native-runtime/native-execution-context.js";
-import { assertPluginTaskSourceAttachment, assertPluginTaskSourceRecovery } from "./native-runtime/plugin-task-source-recovery.js";
 import { pluginAgentRuntimeIdentity } from "./plugin-agent-runtime-state.js";
 import { runnerLaunchPreparationDigest, runnerLaunchRunDigest } from "../vendor/paperclip-runner/index.js";
 import { assertPluginTaskOwnershipDispatch, PluginTaskOwnershipPendingError, readyPortableTaskSource, reconcilePluginTaskAdmission } from "./plugin-task-ownership.js";
@@ -57,6 +59,7 @@ export interface PluginTaskOperationErrorMetadata {
   operation: PluginEnvironmentTaskOperation["kind"];
   errorCode?: PluginEnvironmentTaskErrorCode;
   rpcErrorCode?: PluginTaskRpcErrorCodeName;
+  workspaceFailureReason?: PluginWorkspaceOperationFailureReason;
 }
 
 export interface PluginTaskCheckpointStatusMetadata {
@@ -117,10 +120,14 @@ export function readPluginTaskError(error: unknown): PluginTaskOperationErrorMet
         const rpcErrorCode = typeof record.rpcErrorCode === "string"
           && PLUGIN_RPC_ERROR_CODE_NAME_SET.has(record.rpcErrorCode)
           ? record.rpcErrorCode as PluginTaskRpcErrorCodeName : undefined;
+        const workspaceFailureReason = typeof record.workspaceFailureReason === "string"
+          && (WORKSPACE_OPERATION_FAILURE_REASONS as readonly string[]).includes(record.workspaceFailureReason)
+          ? record.workspaceFailureReason as PluginWorkspaceOperationFailureReason : undefined;
         return {
           operation,
           ...(errorCode ? { errorCode } : {}),
           ...(rpcErrorCode ? { rpcErrorCode } : {}),
+          ...(workspaceFailureReason ? { workspaceFailureReason } : {}),
         };
       }
     }
@@ -212,16 +219,13 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     }
     assertPluginTaskOwnershipDispatch(lease, operation);
   }
-  // A different launch identity is authorized by the saved consumer claim, never by the mismatch alone.
-  const sourceRecovery = run && ((operation.kind === "prepare" && operation.requirements.identity.runId !== run.id && metadata.runnerTaskSourceRecovery) ||
-      (operation.kind === "submit" && operation.runner.runId !== run.id && metadata.runnerTaskSourceRecovery))
-    ? await assertPluginTaskSourceRecovery(db, { companyId: input.companyId, leaseId: lease.id,
-      context: context instanceof NativeExecutionContext ? context : undefined, operation }) : undefined;
   const probe = metadata.runnerTaskProbe as { runId?: unknown; sessionId?: unknown; expiresAtMs?: unknown } | undefined;
   const activeProbe = lease.heartbeatRunId === null && lease.issueId === null && probe
     && typeof probe.runId === "string" && typeof probe.sessionId === "string"
     && typeof probe.expiresAtMs === "number" && probe.expiresAtMs > Date.now();
-  const checkpointIdentity = operation.kind === "read_state" || operation.kind === "read_file" ? operation.identity
+  // write_file shares read_file's authority: the submitted Runner identity of the running task.
+  const fileOperation = operation.kind === "read_file" || operation.kind === "write_file";
+  const checkpointIdentity = operation.kind === "read_state" || fileOperation ? operation.identity
     : operation.kind === "archive_state" ? operation.priorIdentity : null;
   const runner = checkpointIdentity ? { runnerId: checkpointIdentity.runnerInstanceId, leaseId: checkpointIdentity.environmentLeaseId,
     runId: checkpointIdentity.runId, sessionId: checkpointIdentity.normalizedSessionId } : operation.kind === "submit" ? operation.runner : operation.kind === "prepare" ? {
@@ -230,7 +234,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     runId: operation.requirements.identity.runId, sessionId: operation.requirements.identity.normalizedSessionId,
   } : null;
   const launches = operation.kind === "submit" || operation.kind === "prepare";
-  const scopesProjects = launches || operation.kind === "check_project_auth" || operation.kind === "read_file";
+  const scopesProjects = launches || operation.kind === "check_project_auth" || fileOperation;
   const retainedTask = operation.kind === "release" || operation.kind === "resume";
   const resumeFrom = launches || checkpointIdentity ? (operation as { resumeFrom?: string }).resumeFrom : undefined;
   const savedIdentity = metadata.runnerTaskIdentity as Record<string, unknown> | undefined;
@@ -250,7 +254,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     metadata.portableTaskPredecessor !== undefined
     ? (await readyPortableTaskSource(db, input.companyId, lease.id, operation.identity))?.taskId : undefined;
   const ownCheckpoint = checkpointIdentity && !resumeFrom &&
-    (portableCheckpoint || matches(checkpointIdentity,savedIdentity) || operation.kind !== "read_file" && matches(checkpointIdentity,priorSaved));
+    (portableCheckpoint || matches(checkpointIdentity,savedIdentity) || !fileOperation && matches(checkpointIdentity,priorSaved));
   if (checkpointIdentity && !resumeFrom && !ownCheckpoint) throw new Error("Plugin Runner state identity mismatch");
   const retainedCheckpointRead = operation.kind === "read_state" && ownCheckpoint &&
     lease.leasePolicy === "reuse_by_environment" && ["retained", "expired"].includes(lease.status) &&
@@ -262,17 +266,13 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     metadata.runnerTaskDispatched === true && metadata.runnerTaskExecutionStopped !== true &&
     metadata.runnerTaskRetiring !== true && (!lease.expiresAt || lease.expiresAt.getTime() > Date.now()) &&
     (metadata.runnerTaskLifecyclePolicy as { mode?: unknown } | undefined)?.mode === "warm";
-  if ((operation.kind === "read_file" || operation.kind === "describe" || operation.kind === "prepare" || operation.kind === "submit" || (operation.kind === "connection" && !retainedConnection) || (operation.kind === "read_state" && metadata.runnerTaskExecutionStopped !== true && !retainedCheckpointRead) || operation.kind === "archive_state" || operation.kind === "check_project_auth" || operation.kind === "copilot_metadata") &&
+  if ((fileOperation || operation.kind === "describe" || operation.kind === "prepare" || operation.kind === "submit" || (operation.kind === "connection" && !retainedConnection) || (operation.kind === "read_state" && metadata.runnerTaskExecutionStopped !== true && !retainedCheckpointRead) || operation.kind === "archive_state" || operation.kind === "check_project_auth" || operation.kind === "copilot_metadata") &&
       (metadata.runnerTaskRetiring === true || !environment || (!activeProbe && run?.status !== "running") || lease.status !== "active" || (lease.expiresAt && lease.expiresAt.getTime() <= Date.now()))) throw new Error("Plugin-provided Runner execution lease is not active");
   if (operation.kind === "copilot_metadata" && !activeProbe) throw new Error("Copilot metadata requires a private setup lease");
-  const sourceReference = metadata.runnerTaskSourceRecovery as { identity?: { runId?: unknown } } | undefined;
-  const sourceAttachment = operation.kind === "prepare" && prior && sourceReference?.identity?.runId === prior.runId
-    ? await assertPluginTaskSourceAttachment(db, { companyId: input.companyId, leaseId: lease.id,
-      context: context instanceof NativeExecutionContext ? context : undefined, operation }) : undefined;
-  const portableAttachment = prior && !sourceAttachment && metadata.runnerTaskReused !== true &&
+  const portableAttachment = prior && metadata.runnerTaskReused !== true &&
     metadata.portableTaskPredecessor !== undefined
     ? (await readyPortableTaskSource(db, input.companyId, lease.id, prior))?.taskId : undefined;
-  const warmAttachment = !!prior && (metadata.runnerTaskReused === true || !!sourceAttachment || !!portableAttachment) &&
+  const warmAttachment = !!prior && (metadata.runnerTaskReused === true || !!portableAttachment) &&
     (portableAttachment && !savedIdentity || matches(prior, savedIdentity) ||
       matches(prior, priorSaved) && operation.kind === "prepare" && matches(operation.requirements.identity, savedIdentity)) &&
     runner?.runnerId === prior.runnerInstanceId &&
@@ -284,12 +284,12 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
         and coalesce(${environmentLeases.metadata}->>'portableTaskCheckpointUnavailable', 'false') != 'true'
         and ${environmentLeases.metadata}->'portableTaskPredecessor' = ${JSON.stringify(metadata.portableTaskPredecessor)}::jsonb`
     : undefined;
-  if (runner && !sourceRecovery && ((!checkpointIdentity || !resumeFrom) && !(ownCheckpoint && operation.kind !== "read_file") && runner.runId !== (activeProbe ? probe.runId : run?.id) || (!resumeFrom && runner.leaseId !== lease.id && !ownCheckpoint && !warmAttachment)
+  if (runner && ((!checkpointIdentity || !resumeFrom) && !(ownCheckpoint && !fileOperation) && runner.runId !== (activeProbe ? probe.runId : run?.id) || (!resumeFrom && runner.leaseId !== lease.id && !ownCheckpoint && !warmAttachment)
     || (activeProbe && (runner.sessionId !== probe.sessionId || (launches && operation.projectIds.length > 0))))) {
     throw new Error("Plugin-provided Runner execution identity mismatch");
   }
   let stoppedSourceCheckpoint = false;
-  if (runner && resumeFrom && !sourceRecovery) {
+  if (runner && resumeFrom) {
     const inspectCheckpoint = operation.kind === "read_state";
     const sources = await db.select({ id: environmentLeases.id, runId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata }).from(environmentLeases).where(and(
       eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.provider, lease.provider!),
@@ -405,7 +405,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   const driverConfig = config.pluginKey === plugin.pluginKey && config.driverKey === metadata.driverKey
     ? (config.driverConfig as Record<string, unknown> | undefined) ?? {} : {};
   let requiredProjectAuthProof: Record<string, unknown> | undefined;
-  if (operation.kind === "read_file") {
+  if (fileOperation) {
     const proof = metadata.runnerTaskProjectAuthValidation as { projectIds?: string[] } | undefined;
     if (metadata.runnerTaskExecutionStopped === true || !Array.isArray(proof?.projectIds) ||
       JSON.stringify([...proof.projectIds].sort()) !== JSON.stringify([...operation.projectIds].sort()))
@@ -633,8 +633,12 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     const parsed = parseEnvironmentTaskResult(operation, taskId, result);
     if (operation.kind === "submit" && parsed.kind === "admission_rejected") {
       const recorded = await db.update(environmentLeases).set({
-        metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskIdentity') || ${JSON.stringify({
-          runnerTaskAdmissionRejection: { taskId, reason: parsed.reason },
+        metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskIdentity' - 'runnerTaskResumeFrom') || ${JSON.stringify({
+          runnerTaskAdmissionRejection: {
+            taskId,
+            reason: parsed.reason,
+            ...(operation.resumeFrom ? { resumeFrom: operation.resumeFrom } : {}),
+          },
           runnerTaskDispatched: false, runnerTaskExecutionStopped: true, runnerTaskSessionRetained: false,
         })}::jsonb`,
       }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, input.companyId),
@@ -648,20 +652,12 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     if (stoppedSourceCheckpoint && parsed.kind === "state" && isSettledReadyRunnerState(parsed.state)) {
       parsed.state = { ...parsed.state, lifecycle: "suspended" };
     }
-    if (sourceRecovery && (operation.kind === "prepare" || operation.kind === "submit")) {
-      await assertPluginTaskSourceRecovery(db, { companyId: input.companyId, leaseId: lease.id,
-        context: context instanceof NativeExecutionContext ? context : undefined, operation });
-    }
-    if (sourceAttachment && operation.kind === "prepare") {
-      await assertPluginTaskSourceAttachment(db, { companyId: input.companyId, leaseId: lease.id,
-        context: context instanceof NativeExecutionContext ? context : undefined, operation });
-    }
     if (portableCheckpoint && operation.kind === "read_state" || portableAttachment && operation.kind === "prepare") {
       const identity = operation.kind === "read_state" ? operation.identity : operation.priorIdentity;
       const sourceTaskId = (await readyPortableTaskSource(db, input.companyId, lease.id, identity))?.taskId;
       if (sourceTaskId !== (portableCheckpoint || portableAttachment)) throw new Error("Plugin Runner session ownership changed");
     }
-    if (operation.kind === "read_file") {
+    if (fileOperation) {
       const [current] = await db.select({ lease: environmentLeases, run: heartbeatRuns }).from(environmentLeases)
         .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, environmentLeases.companyId)))
         .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, input.companyId))).limit(1);
@@ -731,14 +727,24 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     // Worker errors and schema diagnostics can contain request credentials.
     const code = readEnvironmentTaskErrorCode(error);
     const rpcErrorCode = readPluginRpcErrorCodeName(error);
+    const workspaceFailureReason = readWorkspaceOperationFailureReason(error);
     const pluginTaskError: PluginTaskOperationErrorMetadata = {
       operation: operation.kind,
       ...(code ? { errorCode: code } : {}),
       ...(rpcErrorCode ? { rpcErrorCode } : {}),
+      ...(workspaceFailureReason ? { workspaceFailureReason } : {}),
     };
-    throw Object.assign(new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+    const message = !code && workspaceFailureReason
+      ? (workspaceProviderFailureMessage(workspaceFailureReason)
+        ?? "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying")
+      : "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying";
+    throw Object.assign(new Error(message),
       {
-        ...(code ? { data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError(code)) } : {}),
+        ...(code
+          ? { data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError(code)) }
+          : workspaceFailureReason
+            ? { data: workspaceOperationErrorData(new PluginWorkspaceOperationError(workspaceFailureReason)) }
+            : {}),
         pluginTaskError,
       });
   }

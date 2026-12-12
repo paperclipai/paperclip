@@ -387,8 +387,17 @@ export const issuesApi = {
   },
   listLabels: (companyId: string) =>
     api.get<IssueLabel[]>(`/companies/${companyId}/labels`),
-  createLabel: (companyId: string, data: { name: string; color: string }) =>
-    api.post<IssueLabel>(`/companies/${companyId}/labels`, data),
+  createLabel: (
+    companyId: string,
+    data: {
+      name?: string;
+      labelKey?: string;
+      labelValue?: string | null;
+      color: string;
+    },
+  ) => api.post<IssueLabel>(`/companies/${companyId}/labels`, data),
+  updateLabel: (id: string, data: { name?: string; color?: string }) =>
+    api.patch<IssueLabel>(`/labels/${encodeURIComponent(id)}`, data),
   deleteLabel: (id: string) => api.delete<IssueLabel>(`/labels/${id}`),
   getCore: (id: string, options?: RequestOptions) => api.get<Issue>(`/issues/${id}?view=core`, options),
   recentComments: (id: string, options?: RequestOptions) => api.get<IssueRecentComments>(`/issues/${id}/recent-comments`, options),
@@ -799,11 +808,15 @@ export const issuesApi = {
     issueId: string,
     file: File,
     issueCommentId?: string | null,
+    // Marks a file attached to the task itself, not a comment-composer upload.
+    options?: { issueLevel?: boolean },
   ) => {
     const form = new FormData();
     form.append("file", file);
     if (issueCommentId) {
       form.append("issueCommentId", issueCommentId);
+    } else if (options?.issueLevel) {
+      form.append("issueLevel", "true");
     }
     return api.postForm<IssueAttachment>(
       `/companies/${companyId}/issues/${issueId}/attachments`,

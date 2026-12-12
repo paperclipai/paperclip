@@ -21,6 +21,42 @@ describe("healthFailureHttpStatus", () => {
     expect(healthFailureHttpStatus(failure)).toBe(502);
   });
 
+  it("answers 1Password refusals of the customer's service account token with 422, so they are not reported as server crashes", () => {
+    for (const [code, status] of [
+      ["onepassword_credential_invalid", 422],
+      ["onepassword_auth_expired", 401],
+      ["onepassword_access_denied", 403],
+    ] as const) {
+      const failure = sanitizeHttpFailure(new HttpError(status, "1Password message", { code }));
+      expect(failure).toEqual({ status: "error", message: "1Password message", code });
+      expect(healthFailureHttpStatus(failure)).toBe(422);
+    }
+  });
+
+  it("keeps 1Password outages, timeouts and rate limits as gateway failures", () => {
+    for (const [code, status] of [
+      ["onepassword_request_failed", 502],
+      ["onepassword_timeout", 504],
+      ["onepassword_rate_limited", 429],
+    ] as const) {
+      const failure = sanitizeHttpFailure(new HttpError(status, "1Password message", { code }));
+      expect(healthFailureHttpStatus(failure)).toBe(502);
+    }
+  });
+
+  it("answers a missing or refused OAuth client setup with 422, so it is not reported as a server crash", () => {
+    for (const code of [
+      "oauth_client_not_configured",
+      "oauth_client_registration_unavailable",
+      "oauth_manual_client_required",
+      "oauth_instance_client_endpoint_mismatch",
+    ]) {
+      const failure = sanitizeHttpFailure(new HttpError(422, "OAuth client message", { code }));
+      expect(failure).toEqual({ status: "error", message: "OAuth client message", code });
+      expect(healthFailureHttpStatus(failure)).toBe(422);
+    }
+  });
+
   it("preserves upstream MCP and OAuth failure codes with 502 status", () => {
     for (const code of [
       "mcp_remote_http_error",

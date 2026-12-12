@@ -43,6 +43,7 @@ export interface AdapterInfo {
   label: string;
   source: "builtin" | "external";
   modelsCount: number;
+  modelCatalogRefreshable?: boolean;
   loaded: boolean;
   disabled: boolean;
   capabilities: AdapterCapabilities;

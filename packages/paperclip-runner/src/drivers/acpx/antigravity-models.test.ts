@@ -7,7 +7,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodexAcpxDriver } from "./codex-acpx-driver.js";
 import { acpxCapabilities, acpxDriverDescriptor, validateAcpxDriverConfig } from "./driver-profile.js";
 import { verifyQualifiedAcpxInstallation } from "./installation-integrity.js";
-import { verifyAcpxProfileInstallation } from "./profile-installation.js";
 import { assertAcpxProfileReleased, resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
 
 const setup = vi.hoisted(() => ({ spawn: vi.fn(), close: vi.fn(async () => undefined), verify: vi.fn(), uncertainRetirement: false, spec: vi.fn((..._args: unknown[]) => ({ pinned: true })) }));
@@ -47,23 +46,22 @@ const reply=(id,result)=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,r
 reader.on('line',line=>{
  const request=JSON.parse(line);requests.push(request);fs.writeFileSync(path.join(home,'requests.json'),JSON.stringify(requests));
  if(request.method==='initialize') {
-  reply(request.id,{protocolVersion:1,agentInfo:{name:'antigravity-acp',version:'1.5.2'},agentCapabilities:{_meta:{antigravity:{paperclipAdmission:1,paperclipModels:mode==='old-patch'?0:1}}},authMethods:[{id:'oauth-personal'}]});
- } else if(request.method==='_paperclip/models') {
+  reply(request.id,{protocolVersion:1,agentInfo:{name:mode==='wrong-agent'?'other-acp':'Antigravity ACP Server',version:mode==='wrong-version'?'1.5.2':'1.5.19'},agentCapabilities:{_meta:{antigravity:{systemPrompt:{append:true}}}},authMethods:[{id:'oauth-personal'}]});
+ } else if(request.method==='session/new') {
   if(mode==='blocked'||mode==='stubborn') return;
   if(mode==='error') {process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:request.id,error:{code:-32000,message:'private-token-do-not-expose'}})+'\\n');return;}
   if(mode==='bad-utf8') {process.stdout.write(Buffer.from([255,10]));return;}
-  if(mode==='overflow') {process.stdout.write('x'.repeat(1048577));return;}
-  const result={schema:request.params.schema,nonce:request.params.nonce,authMethod:'oauth-personal',models:[{id:'gemini-pro-agent',label:'Gemini Pro (High)'},{id:'gemini-3.1-pro-low',label:'Gemini Pro (Low)'}],defaultModelId:'gemini-pro-agent',ignoredPrivateData:'private-token-do-not-expose'};
-  if(mode==='wrong-nonce') result.nonce='stale-nonce';
-  if(mode==='wrong-auth') result.authMethod='gemini-api-key';
-  if(mode==='wrong-schema') result.schema='another-schema';
-  if(mode==='duplicate') result.models.push(result.models[0]);
-  if(mode==='unknown-default') result.defaultModelId='unavailable-model';
-  if(mode==='bad-label') result.models[0].label='bad\\u0000label';
-  if(mode==='auto-model') result.models[0].id='auto';
-  if(mode==='many-models') result.models=Array.from({length:201},(_,i)=>({id:'gemini-'+i,label:'Gemini '+i}));
-  reply(mode==='wrong-id'?91:request.id,result);
- } else throw new Error('setup sent forbidden authentication/session/prompt method');
+  if(mode==='overflow') {process.stdout.write('x'.repeat(2*1024*1024+10));return;}
+  const models=[{modelId:'gemini-4-neon-high',name:'Gemini 4 Neon (High)'},{modelId:'gemini-3.8-flash-low',name:'Gemini 3.8 Flash (Low)'}];
+  let currentModelId='gemini-4-neon-high';
+  if(mode==='duplicate') models.push(models[0]);
+  if(mode==='unknown-default') currentModelId='unavailable-model';
+  if(mode==='bad-label') models[0].name='bad\\u0000label';
+  if(mode==='auto-model') models[0].modelId='auto';
+  if(mode==='many-models') models.splice(0,models.length,...Array.from({length:201},(_,i)=>({modelId:'gemini-'+i,name:'Gemini '+i})));
+  if(mode==='empty-models') models.splice(0,models.length);
+  reply(mode==='wrong-id'?91:request.id,{sessionId:'s-catalog',models:{availableModels:models,currentModelId}});
+ } else throw new Error('unexpected method '+request.method);
 });
 reader.on('close',()=>mode==='stubborn'||mode==='blocked'?setInterval(()=>{},1000):process.exit(0));
 `);
@@ -74,24 +72,29 @@ reader.on('close',()=>mode==='stubborn'||mode==='blocked'?setInterval(()=>{},100
   return home;
 }
 
-describe("Antigravity session-free account model discovery", () => {
-  it("returns only nonce-bound account models after process retirement with no ambient auth or direct account requests", async () => {
+describe("Antigravity prompt-free account model discovery", () => {
+  it("returns account models from agy acp session/new after process retirement with no ambient auth", async () => {
     const home = await fixture(), fetch = vi.fn(() => { throw new Error("direct account requests forbidden"); }); vi.stubGlobal("fetch", fetch);
     const result = await discoverAntigravityModels(home);
-    expect(result).toEqual({ models: [{ id: "gemini-pro-agent", label: "Gemini Pro (High)" }, { id: "gemini-3.1-pro-low", label: "Gemini Pro (Low)" }], defaultModelId: "gemini-pro-agent" });
+    expect(result).toEqual({
+      models: [{ id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" }, { id: "gemini-3.8-flash-low", label: "Gemini 3.8 Flash (Low)" }],
+      defaultModelId: "gemini-4-neon-high",
+    });
     const requests = JSON.parse(await readFile(join(home, "requests.json"), "utf8"));
-    expect(requests.map((value: { method: string }) => value.method)).toEqual(["initialize", "_paperclip/models"]);
-    expect(requests[1].params).toEqual({ schema: "paperclip.antigravity.models.v1", nonce: expect.any(String), authMethod: "oauth-personal" });
-    expect(setup.spawn.mock.calls[0]![1]).toMatchObject({ detached: true, env: { GEMINI_HOME: home, AGY_ACP_FORCE_FILE_STORAGE: "1", BROWSER: "/usr/bin/true" } });
+    expect(requests.map((value: { method: string }) => value.method)).toEqual(["initialize", "session/new"]);
+    expect(setup.spawn.mock.calls[0]![1]).toMatchObject({
+      detached: true,
+      env: { GEMINI_HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "1", BROWSER: "/usr/bin/true" },
+    });
     expect(Object.keys(setup.spawn.mock.calls[0]![1].env).some(key => /^(?:GOOGLE_|GEMINI_API|ANTIGRAVITY_|PYTHON|NODE_OPTIONS|HTTP_PROXY)/.test(key))).toBe(false);
     expect(children[0]!.exitCode).toBe(0); expect(setup.close).toHaveBeenCalledOnce(); expect(fetch).not.toHaveBeenCalled();
   });
 
-  it.each(["old-patch", "wrong-nonce", "wrong-auth", "wrong-schema", "wrong-id", "duplicate", "unknown-default", "bad-label", "auto-model", "many-models", "bad-utf8", "overflow", "error"])("rejects %s and retires the process without exposing native text", async mode => {
+  it.each(["wrong-agent", "wrong-version", "wrong-id", "duplicate", "unknown-default", "bad-label", "auto-model", "many-models", "empty-models", "bad-utf8", "overflow", "error"])("rejects %s and retires the process without exposing native text", async mode => {
     const home = await fixture(mode);
     await expect(discoverAntigravityModels(home)).rejects.toThrow("Could not load models for this Google account");
     expect(children[0]!.exitCode).toBe(0); expect(setup.close).toHaveBeenCalledOnce();
-    if (mode === "old-patch") expect(JSON.parse(await readFile(join(home, "requests.json"), "utf8"))).toHaveLength(1);
+    if (mode === "wrong-agent" || mode === "wrong-version") expect(JSON.parse(await readFile(join(home, "requests.json"), "utf8"))).toHaveLength(1);
   });
 
   it("reports a missing runtime by its own error without launching", async () => {
@@ -144,7 +147,7 @@ describe("Antigravity session-free account model discovery", () => {
     expect(Date.now() - start).toBeGreaterThanOrEqual(29_500);
     expect(Date.now() - start).toBeLessThan(35_000);
     expect(children[0]!.signalCode).toBe("SIGTERM"); expect(setup.close).toHaveBeenCalledOnce();
-    expect(JSON.parse(await readFile(join(home, "requests.json"), "utf8")).map((value: { method: string }) => value.method)).toEqual(["initialize", "_paperclip/models"]);
+    expect(JSON.parse(await readFile(join(home, "requests.json"), "utf8")).map((value: { method: string }) => value.method)).toEqual(["initialize", "session/new"]);
   }, 40_000);
 });
 
@@ -156,10 +159,10 @@ describe("Antigravity qualified release boundaries", () => {
     expect(acpxCapabilities("copilot")).toMatchObject({ typedEvents: true, dynamicTools: true });
   });
 
-  it("preserves the caller's exact model under the qualified revision 2 profile", () => {
+  it("preserves the caller's exact model under the qualified revision 3 profile", () => {
     const profile = resolveQualifiedAcpxProfile("antigravity", "caller-exact-model");
     expect(profile).toMatchObject({
-      agent: "antigravity", agentProfileVersion: 2, qualificationModel: "caller-exact-model", reportedModelId: "caller-exact-model",
+      agent: "antigravity", agentProfileVersion: 3, qualificationModel: "caller-exact-model", reportedModelId: "caller-exact-model",
     });
     expect(profile.qualificationStatus).toBeUndefined();
     expect(validateAcpxDriverConfig({ agent: "antigravity", model: "caller-exact-model" }))

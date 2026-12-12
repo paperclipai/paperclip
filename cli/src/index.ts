@@ -44,6 +44,7 @@ import { registerRoutineApiCommands } from "./commands/client/routine-api.js";
 import { registerAdapterCommands } from "./commands/client/adapter.js";
 import { registerManagedAgentCommands } from "./commands/managed-agent.js";
 import { registerAssetCommands } from "./commands/client/asset.js";
+import { registerComputerCommands } from "./commands/client/computer.js";
 import { registerSkillCommands } from "./commands/client/skill.js";
 import { cliVersion } from "./version.js";
 import { installCommand } from "./commands/install.js";
@@ -97,6 +98,8 @@ program
   .alias("upgrade")
   .description("Check, update, or roll back the Paperclip CLI")
   .option("--latest", "Switch to the latest stable channel")
+  .option("--beta", "Switch to the beta channel")
+  .option("--nightly", "Switch to the nightly channel")
   .option("--canary", "Switch to the canary channel")
   .option("--version <version>", "Install an exact published version")
   .option("--rollback", "Flip back to the retained previous managed payload")
@@ -197,7 +200,7 @@ program
 
 program
   .command("allowed-hostname")
-  .description("Allow a hostname for authenticated/private mode access")
+  .description("Allow a hostname to reach a private Paperclip instance")
   .argument("<host>", "Hostname to allow (for example dotta-macbook-pro)")
   .option("-c, --config <path>", "Path to config file")
   .option("-d, --data-dir <path>", DATA_DIR_OPTION_HELP)
@@ -262,6 +265,7 @@ registerRoutineApiCommands(program);
 registerAdapterCommands(program);
 registerManagedAgentCommands(program);
 registerAssetCommands(program);
+registerComputerCommands(program);
 registerSkillCommands(program);
 registerRoutineCommands(program);
 registerFeedbackCommands(program);

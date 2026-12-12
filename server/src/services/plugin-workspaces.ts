@@ -1,3 +1,4 @@
+import { ensureProjectGitAuthorization } from "./project-git-authorization-request.js";
 import { isDeepStrictEqual } from "node:util";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { assertProjectStorageEnvironment, effectiveProjectWorkspacePolicy, requireWorkspaceProviderWorker, type WorkspaceWorkers } from "./project-workspace-provider.js";
@@ -28,6 +29,7 @@ import {
   type PluginFreshWorkspace,
 } from "@paperclipai/plugin-sdk";
 import { callWorkspaceProvider } from "./plugin-workspace-preparation.js";
+import { findWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { withPluginWorkspaceReplay } from "./plugin-workspace-replay-context.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
@@ -62,6 +64,13 @@ export async function pluginWorkspaceSupportsMergeAncestry(db: Db, workers: Work
   if (!pluginId) return true;
   const selected = await requireWorkspaceProviderWorker(db, workers, workspace.companyId, pluginId);
   return selected.manifestJson.workspaceProvider?.supportsMergeAncestry !== false;
+}
+
+function disambiguatePluginWorkspaceBranchName(base: string, workspaceId: string): string {
+  const suffix = `-${workspaceId.slice(0, 8)}`;
+  const maxBaseLength = Math.max(1, 120 - suffix.length);
+  const trimmed = base.slice(0, maxBaseLength).replace(/[-/.]+$/, "") || "paperclip-work";
+  return `${trimmed}${suffix}`;
 }
 
 export async function preparePluginWorkspace(
@@ -166,6 +175,10 @@ export async function preparePluginWorkspace(
     );
   const selectedProvider = await requireWorkspaceProviderWorker(db, workers, input.companyId, pluginId, true);
   if (input.environment) assertProjectStorageEnvironment(selectedProvider, input.environment);
+  if (selectedProvider.manifestJson.capabilities.includes("projects.git-credentials")) {
+    await ensureProjectGitAuthorization(db, { companyId: input.companyId, issueId: input.issueId,
+      projectId: project.id, agentId: input.agentId, runId: input.runId });
+  }
   const declaration = selectedProvider.manifestJson.workspaceProvider!;
   if (input.verifyExisting && declaration.workspaceVerificationVersion !== 1) return null;
   if (input.fresh && declaration.freshWorkspaceVersion !== 1)
@@ -298,6 +311,24 @@ export async function preparePluginWorkspace(
       if (!task || (input.fresh ? task.executionWorkspaceId !== input.fresh.previousWorkspaceId || task.workspaceBindingRevision !== input.expectedBindingRevision : Boolean(task.executionWorkspaceId)))
         throw conflict("Task workspace binding changed; retry preparation");
       const id = randomUUID();
+      const branchMode = input.fresh ? "create" : input.branchMode ?? "create";
+      let resolvedBranchName = branchName;
+      if (!input.fresh && strategy === "git_worktree" && branchMode === "create" && resolvedBranchName) {
+        const [colliding] = await tx
+          .select({ id: executionWorkspaces.id })
+          .from(executionWorkspaces)
+          .where(
+            and(
+              eq(executionWorkspaces.companyId, input.companyId),
+              eq(executionWorkspaces.projectId, project.id),
+              eq(executionWorkspaces.branchName, resolvedBranchName),
+            ),
+          )
+          .limit(1);
+        if (colliding) {
+          resolvedBranchName = disambiguatePluginWorkspaceBranchName(resolvedBranchName, id);
+        }
+      }
       await notifyTerminalWorkspaceWork(tx, `workspace:${id}`);
       const [row] = await tx
         .insert(executionWorkspaces)
@@ -309,11 +340,11 @@ export async function preparePluginWorkspace(
           sourceIssueId: input.issueId,
           mode,
           strategyType: strategy,
-          name: branchName ?? source.name,
+          name: resolvedBranchName ?? source.name,
           providerType: "plugin",
           providerRef: null,
           cwd: null,
-          branchName,
+          branchName: resolvedBranchName,
           repoUrl: source.repoUrl,
           baseRef: input.baseRef ?? source.repoRef,
           status: "idle",
@@ -321,7 +352,7 @@ export async function preparePluginWorkspace(
             workspaceProviderOwner: pluginId,
             workspaceProviderReservationRunId: input.runId,
             workspaceProviderSource: sourceInput,
-            workspaceProviderBranchMode: input.fresh ? "create" : input.branchMode ?? "create",
+            workspaceProviderBranchMode: branchMode,
             ...(input.fresh ? { workspaceProviderFresh: input.fresh } : {}),
           },
         })
@@ -365,7 +396,7 @@ export async function preparePluginWorkspace(
       (current.metadata?.lifecycleGeneration ?? 0) !==
         (workspace.metadata?.lifecycleGeneration ?? 0)
     ) {
-      throw conflict("Workspace lifecycle changed; reopen before preparing");
+      throw conflict("Workspace lifecycle changed; reopen before preparing", { code: "plugin_workspace_lifecycle_changed" });
     }
     if (taskLease) await authorize(replacement ? workspace.id : undefined);
     const replacementScope = replacement && taskLease ? and(
@@ -688,6 +719,72 @@ const removedInspection = () => ({
   remotelyRecoverable: true,
 });
 
+function isUnsupportedWorkspaceProviderOperation(error: unknown): boolean {
+  const failure = findWorkspaceProviderFailure(error);
+  return failure?.kind === "provider" && failure.reason === "unsupported_operation";
+}
+
+function isRemovedInspection(inspection: {
+  headSha: string | null;
+  branchName: string | null;
+  hasDirtyTrackedFiles: boolean;
+  hasUntrackedFiles: boolean;
+  hasLocalOnlyData: boolean;
+}): boolean {
+  return (
+    inspection.headSha === null &&
+    inspection.branchName === null &&
+    !inspection.hasDirtyTrackedFiles &&
+    !inspection.hasUntrackedFiles &&
+    !inspection.hasLocalOnlyData
+  );
+}
+
+async function settleRemovedAfterUnsupportedRestoration(
+  db: Db,
+  workers: WorkspaceWorkers | undefined,
+  workspace: Workspace,
+  generation: number,
+): Promise<{ removed: boolean; workspace: Workspace }> {
+  const binding = readWorkspaceProviderBinding(workspace.metadata);
+  if (!binding) return { removed: false, workspace };
+  const inspection = await inspectBinding(db, workers, workspace);
+  if (!isRemovedInspection(inspection)) return { removed: false, workspace };
+  const operation = workspaceProviderOperationSchema.parse({
+    kind: "remove",
+    binding,
+    expectedHeadSha: null,
+  });
+  const operationId = createHash("sha256")
+    .update(JSON.stringify([workspace.id, generation, operation]))
+    .digest("hex");
+  const [pending] = await db.transaction(async (tx) => {
+    await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
+    return tx
+      .update(executionWorkspaces)
+      .set({
+        metadata: {
+          ...workspace.metadata,
+          workspaceProviderRemoval: { generation, operation, operationId },
+        },
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(executionWorkspaces.id, workspace.id),
+          eq(executionWorkspaces.companyId, workspace.companyId),
+          sql`coalesce((${executionWorkspaces.metadata}->>'lifecycleGeneration')::int, 0) = ${generation}`,
+          eq(executionWorkspaces.providerRef, binding.workspaceRef),
+        ),
+      )
+      .returning();
+  });
+  if (!pending)
+    throw conflict("Workspace changed before removal could be recorded");
+  const settled = await finishPendingRemoval(db, workers, pending);
+  return { removed: true, workspace: settled };
+}
+
 async function finishPendingRestoration(
   db: Db,
   workers: WorkspaceWorkers | undefined,
@@ -711,11 +808,47 @@ async function finishPendingRestoration(
     !["archived", "cleanup_failed"].includes(workspace.status)
   )
     throw conflict("Workspace restoration intent is unavailable or stale");
-  const result = await callWorkspaceProvider(db, workers, {
-    workspace,
-    operation: operation.data,
-    advanceGeneration: true,
-  });
+  let result: Awaited<ReturnType<typeof callWorkspaceProvider>>;
+  try {
+    result = await callWorkspaceProvider(db, workers, {
+      workspace,
+      operation: operation.data,
+      advanceGeneration: true,
+    });
+  } catch (error) {
+    if (!isUnsupportedWorkspaceProviderOperation(error)) throw error;
+    const [cleared] = await db.transaction(async (tx) => {
+      await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
+      return tx
+        .update(executionWorkspaces)
+        .set({
+          updatedAt: new Date(),
+          metadata: {
+            ...workspace.metadata,
+            workspaceProviderRestoration: null,
+          },
+        })
+        .where(
+          and(
+            eq(executionWorkspaces.id, workspace.id),
+            eq(executionWorkspaces.companyId, workspace.companyId),
+            eq(executionWorkspaces.status, workspace.status),
+            sql`coalesce((${executionWorkspaces.metadata}->>'lifecycleGeneration')::int, 0) = ${generation}`,
+            sql`${executionWorkspaces.metadata}->'workspaceProviderRestoration' = ${JSON.stringify(pending)}::jsonb`,
+          ),
+        )
+        .returning();
+    });
+    if (!cleared)
+      throw conflict("Workspace changed during restoration reconciliation");
+    const settled = await settleRemovedAfterUnsupportedRestoration(
+      db,
+      workers,
+      cleared,
+      generation,
+    );
+    return settled.workspace;
+  }
   if (result.kind !== "prepared")
     throw conflict("Workspace restoration is incomplete");
   const [updated] = await db.transaction(async (tx) => {
@@ -792,8 +925,10 @@ async function finishPendingRemoval(
     return tx
       .update(executionWorkspaces)
       .set({
+        // Drop the failure detail but keep a terminal-reaper origin: reopening
+        // the task restores only workspaces whose reason says the reaper closed them.
         ...(workspace.status === "cleanup_failed"
-          ? { status: "archived", cleanupReason: null }
+          ? { status: "archived", cleanupReason: workspace.cleanupReason?.startsWith("issue_terminal") ? "issue_terminal" : null }
           : {}),
         metadata: {
           ...workspace.metadata,
@@ -946,6 +1081,9 @@ export async function restorePluginWorkspace(
   const source = workspace.metadata?.workspaceProviderSource;
   if (!binding || !source)
     throw conflict("Workspace restoration recipe is unavailable");
+  const priorRemoved = workspace.metadata?.workspaceProviderRemoved === true;
+  const generation =
+    (workspace.metadata?.lifecycleGeneration as number | undefined) ?? 0;
   const operation = workspaceProviderOperationSchema.parse({
     kind: "prepare",
     source,
@@ -957,6 +1095,10 @@ export async function restorePluginWorkspace(
     existing: binding,
     ...(workspace.metadata?.workspaceProviderFresh ? { fresh: workspace.metadata.workspaceProviderFresh as PluginFreshWorkspace } : {}),
   });
+  const pendingRestoration = {
+    generation: generation + 1,
+    operation,
+  };
   const [pending] = await db.transaction(async (tx) => {
     await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
     return tx
@@ -965,11 +1107,7 @@ export async function restorePluginWorkspace(
         metadata: {
           ...workspace.metadata,
           workspaceProviderRemoved: false,
-          workspaceProviderRestoration: {
-            generation:
-              ((workspace.metadata?.lifecycleGeneration as number) ?? 0) + 1,
-            operation,
-          },
+          workspaceProviderRestoration: pendingRestoration,
         },
         updatedAt: new Date(),
       })
@@ -977,7 +1115,7 @@ export async function restorePluginWorkspace(
         and(
           eq(executionWorkspaces.id, workspace.id),
           eq(executionWorkspaces.companyId, workspace.companyId),
-          sql`coalesce((${executionWorkspaces.metadata}->>'lifecycleGeneration')::int, 0) = ${workspace.metadata?.lifecycleGeneration ?? 0}`,
+          sql`coalesce((${executionWorkspaces.metadata}->>'lifecycleGeneration')::int, 0) = ${generation}`,
         ),
       )
       .returning();
@@ -985,19 +1123,60 @@ export async function restorePluginWorkspace(
   if (!pending)
     throw conflict("Workspace changed before restoration could be recorded");
   workspace = pending;
-  const result = await callWorkspaceProvider(db, workers, {
-    workspace,
-    operation,
-    advanceGeneration: true,
-  });
+  let result: Awaited<ReturnType<typeof callWorkspaceProvider>>;
+  try {
+    result = await callWorkspaceProvider(db, workers, {
+      workspace,
+      operation,
+      advanceGeneration: true,
+    });
+  } catch (error) {
+    if (!isUnsupportedWorkspaceProviderOperation(error)) throw error;
+    const [rolledBack] = await db.transaction(async (tx) => {
+      await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
+      return tx
+        .update(executionWorkspaces)
+        .set({
+          metadata: {
+            ...workspace.metadata,
+            workspaceProviderRemoved: priorRemoved,
+            workspaceProviderRestoration: null,
+          },
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(executionWorkspaces.id, workspace.id),
+            eq(executionWorkspaces.companyId, workspace.companyId),
+            sql`coalesce((${executionWorkspaces.metadata}->>'lifecycleGeneration')::int, 0) = ${generation}`,
+            sql`${executionWorkspaces.metadata}->'workspaceProviderRestoration' = ${JSON.stringify(pendingRestoration)}::jsonb`,
+          ),
+        )
+        .returning();
+    });
+    if (!rolledBack)
+      throw conflict("Workspace changed during restoration rollback");
+    if (priorRemoved) return { kind: "detached" as const };
+    const settled = await settleRemovedAfterUnsupportedRestoration(
+      db,
+      workers,
+      rolledBack,
+      generation,
+    );
+    if (settled.removed) return { kind: "detached" as const };
+    return { kind: "deferred" as const, metadata: settled.workspace.metadata ?? {} };
+  }
   if (result.kind !== "prepared")
     throw conflict("Workspace restoration is incomplete");
   return {
-    ...workspace.metadata,
-    workspaceProvider: result.binding,
-    workspaceProviderRemoved: false,
-    workspaceProviderRestoration: null,
-    workspaceProviderBaseSha: result.baseSha,
-    ...(result.destinationRef !== undefined ? { workspaceProviderDestinationRef: result.destinationRef } : {}),
+    kind: "restored" as const,
+    metadata: {
+      ...workspace.metadata,
+      workspaceProvider: result.binding,
+      workspaceProviderRemoved: false,
+      workspaceProviderRestoration: null,
+      workspaceProviderBaseSha: result.baseSha,
+      ...(result.destinationRef !== undefined ? { workspaceProviderDestinationRef: result.destinationRef } : {}),
+    },
   };
 }
