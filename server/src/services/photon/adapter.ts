@@ -309,7 +309,10 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
             )),
         };
       });
-    const text = raw.content.text ?? "";
+    const rawText = raw.content.text ?? "";
+    const text = rawText.includes("\uFFFC")
+      ? rawText.replace(/\uFFFC/g, "").trim()
+      : rawText;
     return new Message({
       id: raw.guid,
       threadId,

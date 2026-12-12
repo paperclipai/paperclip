@@ -98,7 +98,7 @@ export function createPhotonConfiguration(db: Db, options: { invalidateRuntime: 
        const readCurrent = async (tx: Db) => {
          await credentialLease.assertOwned(tx);
          const [current] = await tx.select().from(chatEndpoints).where(and(eq(chatEndpoints.companyId, endpoint.companyId),
-           eq(chatEndpoints.id, endpoint.id))).for("no key update", { skipLocked: true });
+           eq(chatEndpoints.id, endpoint.id))).for("no key update");
          const [connection] = await tx.select().from(toolConnections).where(and(eq(toolConnections.companyId, endpoint.companyId),
            eq(toolConnections.id, endpoint.connectionId))).for("share");
          if (!current || !connection || current.provider !== "imessage-photon" || current.connectionId !== endpoint.connectionId
