@@ -754,4 +754,169 @@ function signWebhook(
     expect(secondBody.voice).toBe("marin");
     expect(secondBody.runMode).toBe("s2s");
   });
+
+  it("reassigns a disabled phone number to another connection in the same company and returns 409 for active or cross-company conflicts", async () => {
+    const h = await createHarness();
+    const secondEndpointId = randomUUID();
+    const secondAppId = randomUUID();
+    const secondConnId = randomUUID();
+    const secondProviderAgentId = `agent_${randomUUID().slice(0, 8)}`;
+
+    await db.insert(toolApplications).values({
+      id: secondAppId,
+      companyId: h.companyId,
+      applicationKey: `chat:speko:${secondEndpointId}`,
+      name: "Speko 2",
+      type: "chat",
+      status: "active",
+    });
+    await db.insert(toolConnections).values({
+      id: secondConnId,
+      companyId: h.companyId,
+      applicationId: secondAppId,
+      name: "Speko Second",
+      uid: secondEndpointId,
+      connectionPurpose: "channel",
+      transport: "voice",
+      config: { provider: "speko" },
+      status: "active",
+      enabled: true,
+    });
+    await db.insert(chatEndpoints).values({
+      id: secondEndpointId,
+      companyId: h.companyId,
+      connectionId: secondConnId,
+      provider: "speko",
+      providerAccountId: h.providerAccountId,
+      publicId: randomBytes(32).toString("base64url"),
+      assignedAgentId: h.agentId,
+      status: "active",
+      setup: { step: "complete", runtimeGeneration: 1 } as InternalSetupState,
+    });
+
+    let spekoAssignedAgentId: string | null = null;
+    const listNumbers = vi.fn(async () => [{
+      id: h.providerNumberId,
+      organizationId: h.providerAccountId,
+      e164: h.phoneNumber,
+      label: "Staging line",
+      agentId: spekoAssignedAgentId,
+      routeToBrokerId: null,
+      suspendedAt: null,
+      direction: "both" as const,
+      setupStatus: { status: "ready" as const, inboundReady: true, outboundReady: true, issues: [] },
+    }]);
+    const assignNumber = vi.fn(async (_numberId: string, targetAgentId: string) => {
+      spekoAssignedAgentId = targetAgentId;
+    });
+
+    const service = voiceSessionService(db, {
+      allowLocalBoard: true,
+      credentials: async (endpoint) => ({
+        apiKey: "sk_test",
+        agentId: endpoint.id === secondEndpointId ? secondProviderAgentId : h.providerAgentId,
+        signingSecret: h.signingSecret,
+      }),
+      provider: () => ({ ...h.mockProvider, listPhoneNumbers: listNumbers, assignPhoneNumber: assignNumber }) as unknown as ReturnType<typeof createSpekoProvider>,
+      onQuestionAnswered: vi.fn(),
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as unknown as { actor: { type: "board"; userId: string; source: "local_implicit"; isInstanceAdmin: true } }).actor = {
+        type: "board",
+        userId: h.callerId,
+        source: "local_implicit",
+        isInstanceAdmin: true,
+      };
+      next();
+    });
+    app.use("/api", voiceSessionRoutes(db, service));
+    app.use(errorHandler);
+
+    // 1. Endpoint A is still enabled -> saving on Endpoint B returns 409 Conflict (never 500) and does NOT mutate Speko.
+    const activeConflict = await request(app)
+      .put(`/api/companies/${h.companyId}/voice-phone/${secondEndpointId}`)
+      .send({ numberId: h.providerNumberId, enabled: true });
+    expect(activeConflict.status).toBe(409);
+    expect(activeConflict.body.error).toMatch(/already enabled on another voice connection/i);
+    expect(assignNumber).not.toHaveBeenCalled();
+
+    // 2. Disable Endpoint A, then save on Endpoint B -> releases Endpoint A's disabled row and binds Endpoint B cleanly.
+    await db
+      .update(chatVoicePhoneLines)
+      .set({ enabled: false })
+      .where(and(eq(chatVoicePhoneLines.companyId, h.companyId), eq(chatVoicePhoneLines.endpointId, h.endpointId)));
+
+    const reassigned = await request(app)
+      .put(`/api/companies/${h.companyId}/voice-phone/${secondEndpointId}`)
+      .send({ numberId: h.providerNumberId, enabled: true });
+    expect(reassigned.status).toBe(200);
+    expect(reassigned.body.number).toMatchObject({
+      id: h.providerNumberId,
+      phoneNumber: h.phoneNumber,
+      enabled: true,
+    });
+    expect(assignNumber).toHaveBeenCalledTimes(1);
+    expect(assignNumber).toHaveBeenCalledWith(h.providerNumberId, secondProviderAgentId);
+
+    const oldLine = await db
+      .select()
+      .from(chatVoicePhoneLines)
+      .where(eq(chatVoicePhoneLines.endpointId, h.endpointId));
+    expect(oldLine).toHaveLength(0);
+
+    // 3. Cross-company conflict: even if Endpoint B is disabled, another company cannot steal the number (returns 409, not 500).
+    await db
+      .update(chatVoicePhoneLines)
+      .set({ enabled: false })
+      .where(and(eq(chatVoicePhoneLines.companyId, h.companyId), eq(chatVoicePhoneLines.endpointId, secondEndpointId)));
+    spekoAssignedAgentId = null;
+    assignNumber.mockClear();
+
+    const otherCompany = await createHarness();
+    // Point otherCompany's endpoint at the same Speko org so inventory matches h.providerNumberId
+    await db
+      .update(chatEndpoints)
+      .set({ providerAccountId: h.providerAccountId })
+      .where(eq(chatEndpoints.id, otherCompany.endpointId));
+    const otherService = voiceSessionService(db, {
+      allowLocalBoard: true,
+      credentials: async () => ({
+        apiKey: "sk_test",
+        agentId: otherCompany.providerAgentId,
+        signingSecret: otherCompany.signingSecret,
+      }),
+      provider: () => ({ ...otherCompany.mockProvider, listPhoneNumbers: listNumbers, assignPhoneNumber: assignNumber }) as unknown as ReturnType<typeof createSpekoProvider>,
+      onQuestionAnswered: vi.fn(),
+    });
+    const otherApp = express();
+    otherApp.use(express.json());
+    otherApp.use((req, _res, next) => {
+      (req as unknown as { actor: { type: "board"; userId: string; source: "local_implicit"; isInstanceAdmin: true } }).actor = {
+        type: "board",
+        userId: otherCompany.callerId,
+        source: "local_implicit",
+        isInstanceAdmin: true,
+      };
+      next();
+    });
+    otherApp.use("/api", voiceSessionRoutes(db, otherService));
+    otherApp.use(errorHandler);
+
+    const crossCompanyConflict = await request(otherApp)
+      .put(`/api/companies/${otherCompany.companyId}/voice-phone/${otherCompany.endpointId}`)
+      .send({ numberId: h.providerNumberId, enabled: true });
+    expect(crossCompanyConflict.status).toBe(409);
+    expect(crossCompanyConflict.body.error).toMatch(/already configured on another voice connection/i);
+    expect(assignNumber).not.toHaveBeenCalled();
+
+    const stillOwnedByCompanyA = await db
+      .select()
+      .from(chatVoicePhoneLines)
+      .where(eq(chatVoicePhoneLines.endpointId, secondEndpointId));
+    expect(stillOwnedByCompanyA).toHaveLength(1);
+    expect(stillOwnedByCompanyA[0]?.companyId).toBe(h.companyId);
+  });
 });
