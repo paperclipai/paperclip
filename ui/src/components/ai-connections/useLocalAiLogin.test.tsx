@@ -53,7 +53,7 @@ it.each(["anthropic", "openai"] as const)("waits for the %s authorization card b
 
   api.checkLocalLogin.mockResolvedValue({ status: "sign_in_required", authorizationUrl: "https://example.test/authorize", code: "ABCD-12345" });
   window.dispatchEvent(new Event("focus"));
-  await vi.waitFor(() => expect(Array.from(host.querySelectorAll("button")).find(b => b.textContent?.trim() === "Sign in")).toBeTruthy());
+  await vi.waitFor(() => expect(Array.from(host.querySelectorAll("a")).find(a => a.textContent?.trim() === "Sign in")).toBeTruthy());
   if (provider === "anthropic") expect(host.querySelector('input[aria-label="Authorization code"]')).not.toBeNull();
   else expect(host.textContent).toContain("ABCD-12345");
   const retry = Array.from(host.querySelectorAll("button")).find(button => button.textContent === "Restart sign-in");

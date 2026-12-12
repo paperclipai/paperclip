@@ -341,6 +341,8 @@ describe("AgentBasicsDialog single-modal New Agent flow", () => {
         env: {
           CUSTOM_FLAG: { type: "plain", value: "keep-me" },
           ANTHROPIC_API_KEY: { type: "plain", value: "stale-key" },
+          ANTHROPIC_BASE_URL: { type: "plain", value: "https://old-proxy.example" },
+          CLAUDE_CODE_USE_BEDROCK: { type: "plain", value: "1" },
         },
       },
       runtimeConfig: {
@@ -389,7 +391,10 @@ describe("AgentBasicsDialog single-modal New Agent flow", () => {
         CUSTOM_FLAG: { type: "plain", value: "keep-me" },
       },
     });
-    expect((hireBody.adapterConfig.env as Record<string, unknown>).ANTHROPIC_API_KEY).toBeUndefined();
+    const mergedEnv = hireBody.adapterConfig.env as Record<string, unknown>;
+    expect(mergedEnv.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(mergedEnv.ANTHROPIC_BASE_URL).toBeUndefined();
+    expect(mergedEnv.CLAUDE_CODE_USE_BEDROCK).toBeUndefined();
     expect(hireBody.runtimeConfig).toMatchObject({
       customSetting: true,
       aiConnection: { provider: "anthropic", method: "api_key", mode: "responsible_user" },

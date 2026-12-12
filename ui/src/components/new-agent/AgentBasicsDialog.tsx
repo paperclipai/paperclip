@@ -5,13 +5,11 @@ import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
 import { DEFAULT_CODEX_LOCAL_MODEL } from "@paperclipai/adapter-codex-local";
 import {
   ANTIGRAVITY_API_KEY_DEFAULT_MODEL,
-  agentHarnessType,
   environmentLoginRequiresAgent,
   environmentSupportsLoginPty,
   preferredLoginEnvironmentId,
   type Agent,
   type AiConnectionBinding,
-  type EnvBinding,
 } from "@paperclipai/shared";
 import { getUIAdapter } from "@/adapters";
 import { getAdapterDisplay } from "@/adapters/adapter-display-registry";
@@ -38,8 +36,14 @@ import { CONNECT_SOURCE_NAMES } from "../AdapterLoginChrome";
 import { AdapterMark } from "../AdapterMark";
 import { AgentCharacter } from "../AgentCharacter";
 import { defaultCreateValues } from "../agent-config-defaults";
-import { CLAUDE_OAUTH_TOKEN_ENV_KEY } from "../environment-variables-editor/model";
 import { AiConnectionField } from "../ai-connections/AiConnectionField";
+import {
+  isCoreProviderAdapter,
+  isSameHarnessSetupDraft,
+  mergeResumedDraftAdapterConfig,
+  mergeResumedDraftRuntimeConfig,
+  resolveWireAdapterSelection,
+} from "./agent-basics-config";
 import {
   ProviderAuthStep,
   type ProviderAuthAdapterType,
@@ -63,28 +67,9 @@ export type AgentBasics = {
   setupAgentId: string;
 };
 export { AdapterMark } from "../AdapterMark";
+export { isCoreProviderAdapter } from "./agent-basics-config";
 
 export type AgentBasicsStep = "name" | "adapter" | "connect";
-
-const CORE_PROVIDER_ADAPTERS = new Set<ProviderAuthAdapterType>([
-  "claude_local",
-  "codex_local",
-  "grok_local",
-  "antigravity_runtime",
-]);
-
-const MANAGED_AUTH_ENV_KEYS = new Set([
-  "ANTHROPIC_API_KEY",
-  CLAUDE_OAUTH_TOKEN_ENV_KEY,
-  "OPENAI_API_KEY",
-  "CODEX_HOME",
-  "XAI_API_KEY",
-  "GEMINI_API_KEY",
-]);
-
-export function isCoreProviderAdapter(value: string): value is ProviderAuthAdapterType {
-  return CORE_PROVIDER_ADAPTERS.has(value as ProviderAuthAdapterType);
-}
 
 function AgentBasicsCharacter() {
   const { selectedCompanyId } = useCompany();
@@ -99,39 +84,6 @@ function AgentBasicsCharacter() {
       trackingScope="page"
     />
   );
-}
-
-function resolveWireAdapterSelection(adapterType: string, cloud: boolean) {
-  const hostedCursor = cloud && adapterType === "cursor_cloud";
-  const nextAdapter =
-    hostedCursor ||
-    ["openai_dot", "copilot_runtime", "antigravity_runtime", "kimi_runtime"].includes(adapterType)
-      ? "paperclip_runner"
-      : adapterType;
-  const nextProvider = hostedCursor
-    ? "cursor_cloud"
-    : adapterType === "kimi_runtime"
-      ? "kimi"
-      : adapterType === "antigravity_runtime"
-        ? "antigravity"
-        : adapterType === "copilot_runtime"
-          ? "copilot"
-          : adapterType === "openai_dot"
-            ? "openai_dot"
-            : "codex";
-  const nextRunner = hostedCursor ? ("paperclip" as const) : ("auto" as const);
-  const adapterConfig =
-    nextAdapter === "paperclip_runner"
-      ? {
-          provider: ["copilot", "antigravity", "kimi"].includes(nextProvider)
-            ? "acpx"
-            : nextProvider,
-          ...(["copilot", "antigravity", "kimi"].includes(nextProvider)
-            ? { acpxAgent: nextProvider }
-            : {}),
-        }
-      : {};
-  return { nextAdapter, nextProvider, nextRunner, adapterConfig };
 }
 
 export function AgentBasicsDialog({
@@ -604,31 +556,16 @@ export function AgentBasicsDialog({
         (activeDraftId ? await agentsApi.get(activeDraftId, companyId) : null);
       if (!created) throw new Error("Agent draft could not be found.");
 
-      const sameHarness =
-        created.metadata?.setupAdapterPending !== true &&
-        agentHarnessType(created.adapterType, created.adapterConfig) === connectionAdapter;
+      const sameHarness = isSameHarnessSetupDraft(created, connectionAdapter);
       const existingAdapterConfig =
         sameHarness && created.adapterConfig && typeof created.adapterConfig === "object"
           ? (created.adapterConfig as Record<string, unknown>)
           : undefined;
-      const existingEnv =
-        existingAdapterConfig?.env &&
-        typeof existingAdapterConfig.env === "object" &&
-        !Array.isArray(existingAdapterConfig.env)
-          ? (existingAdapterConfig.env as Record<string, EnvBinding>)
-          : {};
-
-      const runtimeConfig: Record<string, unknown> = {
-        ...buildNewAgentRuntimeConfig({ heartbeatEnabled: false }),
-        ...(sameHarness && created.runtimeConfig && typeof created.runtimeConfig === "object"
-          ? (created.runtimeConfig as Record<string, unknown>)
-          : {}),
-      };
-      if (connection.aiConnection) {
-        runtimeConfig.aiConnection = connection.aiConnection;
-      } else {
-        delete runtimeConfig.aiConnection;
-      }
+      const runtimeConfig = mergeResumedDraftRuntimeConfig({
+        created,
+        sameHarness,
+        connection,
+      });
 
       const isAntigravity = connectionAdapter === "antigravity_runtime";
       const unreleasedAntigravity =
@@ -695,30 +632,11 @@ export function AgentBasicsDialog({
         });
       }
 
-      let adapterConfig: Record<string, unknown> = builtAdapterConfig;
-      if (existingAdapterConfig) {
-        const preserved = Object.fromEntries(
-          Object.entries(existingAdapterConfig).filter(([key, value]) => {
-            if (key === "env") return false;
-            if (key === "model" && (typeof value !== "string" || !value.trim())) return false;
-            return value !== undefined;
-          }),
-        );
-        const mergedEnv: Record<string, EnvBinding> = {};
-        for (const [key, value] of Object.entries(existingEnv)) {
-          if (!MANAGED_AUTH_ENV_KEYS.has(key)) mergedEnv[key] = value;
-        }
-        Object.assign(mergedEnv, connection.env);
-        adapterConfig = {
-          ...builtAdapterConfig,
-          ...preserved,
-        };
-        if (Object.keys(mergedEnv).length > 0) {
-          adapterConfig.env = mergedEnv;
-        } else {
-          delete adapterConfig.env;
-        }
-      }
+      const adapterConfig = mergeResumedDraftAdapterConfig({
+        existingAdapterConfig,
+        builtAdapterConfig,
+        connection,
+      });
 
       const hired = await agentsApi.hire(companyId, {
         setupAgentId: created.id,
