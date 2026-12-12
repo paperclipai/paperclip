@@ -745,6 +745,36 @@ export function canonicalizeRecordViewFilters(
     }
     const isOptionKind =
       col.kind === "select" || col.kind === "status" || col.kind === "multi_select";
+    if (
+      isOptionKind &&
+      clause.value !== undefined &&
+      clause.value !== null &&
+      (clause.operator === "eq" ||
+        clause.operator === "neq" ||
+        clause.operator === "in" ||
+        clause.operator === "not_in")
+    ) {
+      const opts = col.config?.options ?? [];
+      const items = Array.isArray(clause.value) ? clause.value : [clause.value];
+      for (const item of items) {
+        if (typeof item !== "string") continue;
+        const trimmed = item.trim();
+        if (!trimmed) continue;
+        const lowerOpt = trimmed.toLowerCase();
+        const exists = opts.some(
+          (o) =>
+            o.id === trimmed ||
+            o.key.toLowerCase() === lowerOpt ||
+            o.label.trim().toLowerCase() === lowerOpt,
+        );
+        if (!exists) {
+          return {
+            ok: false,
+            message: `Unknown option "${item}" for column "${col.key}"`,
+          };
+        }
+      }
+    }
     const nextValue = isOptionKind
       ? mapOptionValueForViewRule(col.config?.options, clause.value, "id")
       : clause.value;

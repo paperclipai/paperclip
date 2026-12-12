@@ -240,7 +240,7 @@ export function RecordViewSettingsPopover({
                       commitViewName();
                     }
                   }}
-                  className="h-7 text-xs font-medium"
+                  className="h-7 text-base font-medium md:text-xs"
                 />
               </div>
             ) : null}
@@ -507,7 +507,7 @@ export function RecordViewSettingsPopover({
                   onChange={(e) =>
                     onUpdateSettings({ openMode: e.target.value as RecordViewOpenMode })
                   }
-                  className="h-7 w-auto shrink-0 py-0.5 text-xs whitespace-nowrap"
+                  className="h-7 w-auto shrink-0 py-0.5 text-base whitespace-nowrap md:text-xs"
                 >
                   <option value="side_peek">Side peek</option>
                   <option value="full_page">Full page</option>
@@ -525,7 +525,7 @@ export function RecordViewSettingsPopover({
                     onChange={(e) =>
                       onUpdateSettings({ cardPreview: e.target.value as RecordViewCardPreview })
                     }
-                    className="h-7 w-auto shrink-0 py-0.5 text-xs whitespace-nowrap"
+                    className="h-7 w-auto shrink-0 py-0.5 text-base whitespace-nowrap md:text-xs"
                   >
                     <option value="none">None</option>
                     <option value="document">Document content</option>
@@ -541,7 +541,7 @@ export function RecordViewSettingsPopover({
                     onChange={(e) =>
                       onUpdateSettings({ cardSize: e.target.value as RecordViewCardSize })
                     }
-                    className="h-7 w-auto shrink-0 py-0.5 text-xs whitespace-nowrap"
+                    className="h-7 w-auto shrink-0 py-0.5 text-base whitespace-nowrap md:text-xs"
                   >
                     <option value="small">Small</option>
                     <option value="medium">Medium</option>
@@ -604,7 +604,7 @@ export function RecordViewSettingsPopover({
                 value={propQuery}
                 onChange={(e) => setPropQuery(e.target.value)}
                 placeholder="Search for a property…"
-                className="h-7 pl-7 text-xs"
+                className="h-7 pl-7 text-base md:text-xs"
               />
             </div>
 

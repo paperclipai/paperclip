@@ -555,7 +555,7 @@ export function DatabaseShareDialog({
                       onChange={(e) =>
                         setInviteLevel(e.target.value as DatabaseShareLevel)
                       }
-                      className="h-9 w-auto shrink-0 py-1 text-xs whitespace-nowrap"
+                      className="h-9 w-auto shrink-0 py-1 text-base whitespace-nowrap md:text-xs"
                     >
                       <option value="edit">Can edit</option>
                       <option value="view">Can view</option>
@@ -671,7 +671,7 @@ export function DatabaseShareDialog({
                                   e.target.value as DatabaseShareLevel,
                                 )
                               }
-                              className="h-7 w-auto shrink-0 py-0.5 text-xs whitespace-nowrap"
+                              className="h-7 w-auto shrink-0 py-0.5 text-base whitespace-nowrap md:text-xs"
                             >
                               <option value="edit">Can edit</option>
                               <option value="view">Can view</option>

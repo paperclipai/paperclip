@@ -24,7 +24,9 @@ import { isUniqueViolation } from "../../db-errors.js";
 import {
   assertDatabasePermission,
   decodeRefParam,
+  evaluateEffectivePermissions,
   isUuid,
+  loadDatabasePermissionRows,
   RecordGenerationConflictError,
   RecordPropertiesValidationError,
   type DbOrTx,
@@ -96,7 +98,7 @@ export async function findRecordWithDatabaseByIdOrThrow(
     ? await baseQuery.for("update", { of: records }).limit(1)
     : await baseQuery.limit(1);
 
-  if (!found || found.database.archivedAt !== null) {
+  if (!found || (!opts?.includeArchived && found.database.archivedAt !== null)) {
     throw notFound("Record not found");
   }
 
@@ -104,6 +106,24 @@ export async function findRecordWithDatabaseByIdOrThrow(
     recordRow: found.record,
     databaseRow: found.database,
   };
+}
+
+async function lockDatabaseForRecordWriteInTx(
+  tx: DbOrTx,
+  companyId: string,
+  databaseId: string,
+  opts?: { includeArchived?: boolean },
+): Promise<RecordDatabaseRow> {
+  const [locked] = await tx
+    .select()
+    .from(recordDatabases)
+    .where(and(eq(recordDatabases.companyId, companyId), eq(recordDatabases.id, databaseId)))
+    .for("share")
+    .limit(1);
+  if (!locked || (!opts?.includeArchived && locked.archivedAt !== null)) {
+    throw notFound("Record database not found");
+  }
+  return locked;
 }
 
 async function ensureNullObjectTypeExternalRefUniqueInTx(params: {
@@ -201,7 +221,8 @@ export async function createRecord(
 ): Promise<CompanyRecordDetail> {
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
-    const database = await resolveDatabaseOrThrow(tx, companyId, dbRef);
+    const prelimDb = await resolveDatabaseOrThrow(tx, companyId, dbRef);
+    const database = await lockDatabaseForRecordWriteInTx(tx, companyId, prelimDb.id);
     await assertDatabasePermission(tx, database, actor, "create");
 
     const allColumns = await loadAllColumnsForDatabase(tx, companyId, database.id);
@@ -567,7 +588,19 @@ export async function updateRecord(
 ): Promise<CompanyRecordDetail> {
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
-    const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
+    const prelim = await findRecordWithDatabaseByIdOrThrow(
+      tx,
+      companyId,
+      recordId,
+      { includeArchived: input.archived === false },
+    );
+    const databaseRow = await lockDatabaseForRecordWriteInTx(
+      tx,
+      companyId,
+      prelim.databaseRow.id,
+      { includeArchived: input.archived === false },
+    );
+    const { recordRow } = await findRecordWithDatabaseByIdOrThrow(
       tx,
       companyId,
       recordId,
@@ -610,7 +643,7 @@ async function findExistingRecordForUpsertInTx(params: {
 }): Promise<CompanyRecordRow | null> {
   const { tx, companyId, database, input, candidateNaturalKeyHash } = params;
 
-  // Tier 1: explicit id
+  // Tier 1: explicit id (strictly scoped to caller's company and target database)
   if (input.id) {
     const [byId] = await tx
       .select()
@@ -625,19 +658,10 @@ async function findExistingRecordForUpsertInTx(params: {
       )
       .for("update")
       .limit(1);
-    if (byId) return byId;
-
-    // Ensure id does not belong to another database or company
-    const [crossScope] = await tx
-      .select({ id: records.id })
-      .from(records)
-      .where(eq(records.id, input.id))
-      .limit(1);
-    if (crossScope) {
-      throw conflict(`Record ID "${input.id}" already exists outside active database "${database.path}"`, {
-        code: "record_id_conflict",
-      });
+    if (!byId) {
+      throw notFound("Record not found");
     }
+    return byId;
   }
 
   // Tier 2: explicit recordKey
@@ -714,7 +738,15 @@ export async function upsertRecord(
 ): Promise<UpsertCompanyRecordResponse> {
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
-    const database = await resolveDatabaseOrThrow(tx, companyId, dbRef);
+    const prelimDb = await resolveDatabaseOrThrow(tx, companyId, dbRef);
+    const database = await lockDatabaseForRecordWriteInTx(tx, companyId, prelimDb.id);
+    if (actor) {
+      const permRows = await loadDatabasePermissionRows(tx, companyId, database.id);
+      const effective = evaluateEffectivePermissions(actor, database, permRows);
+      if (!effective.create && !effective.update) {
+        await assertDatabasePermission(tx, database, actor, "update");
+      }
+    }
     const allColumns = await loadAllColumnsForDatabase(tx, companyId, database.id);
     const activeColumns = allColumns.filter((c) => c.archivedAt === null);
 
@@ -855,7 +887,6 @@ export async function upsertRecord(
         const [inserted] = await sp
           .insert(records)
           .values({
-            ...(input.id ? { id: input.id } : {}),
             companyId,
             databaseId: database.id,
             title,

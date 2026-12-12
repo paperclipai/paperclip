@@ -171,7 +171,7 @@ export function RecordLinkedTasksSection({
               placeholder="PAP-142"
               aria-label="Task identifier to link"
               autoFocus
-              className="h-7 w-32 font-mono text-xs"
+              className="h-7 w-32 font-mono text-base md:text-xs"
             />
             <NativeSelect
               aria-label="Task link relationship"
@@ -179,7 +179,7 @@ export function RecordLinkedTasksSection({
               onChange={(e) =>
                 setRelationship(e.target.value as RecordIssueLinkRelationship)
               }
-              className="h-7 w-auto shrink-0 py-0.5 text-xs whitespace-nowrap"
+              className="h-7 w-auto shrink-0 py-0.5 text-base whitespace-nowrap md:text-xs"
             >
               {RECORD_ISSUE_LINK_RELATIONSHIPS.map((rel) => (
                 <option key={rel} value={rel}>

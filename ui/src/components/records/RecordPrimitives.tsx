@@ -578,7 +578,7 @@ export function RecordViewToolbarActions({
                     setDraftValue("");
                   }
                 }}
-                className="h-8 text-xs"
+                className="h-8 text-base md:text-xs"
               >
                 <option value="title">Title</option>
                 <option value="hasLinkedTasks">Has linked tasks</option>
@@ -598,7 +598,7 @@ export function RecordViewToolbarActions({
                 id="record-filter-op"
                 value={draftOperator}
                 onChange={(e) => setDraftOperator(e.target.value as RecordFilterOperator)}
-                className="h-8 text-xs"
+                className="h-8 text-base md:text-xs"
               >
                 {INTERACTIVE_OPERATORS.map((op) => (
                   <option key={op} value={op}>
@@ -618,7 +618,7 @@ export function RecordViewToolbarActions({
                     id="record-filter-val"
                     value={draftValue || "true"}
                     onChange={(e) => setDraftValue(e.target.value)}
-                    className="h-8 text-xs"
+                    className="h-8 text-base md:text-xs"
                   >
                     <option value="true">True</option>
                     <option value="false">False</option>
@@ -628,7 +628,7 @@ export function RecordViewToolbarActions({
                     id="record-filter-val"
                     value={draftValue}
                     onChange={(e) => setDraftValue(e.target.value)}
-                    className="h-8 text-xs"
+                    className="h-8 text-base md:text-xs"
                   >
                     {(selectedColumn.config?.options ?? []).map((opt) => (
                       <option key={opt.id} value={opt.key}>
@@ -643,7 +643,7 @@ export function RecordViewToolbarActions({
                     value={draftValue}
                     onChange={(e) => setDraftValue(e.target.value)}
                     placeholder="Value…"
-                    className="h-8 text-xs"
+                    className="h-8 text-base md:text-xs"
                   />
                 )}
               </div>
@@ -691,7 +691,7 @@ export function RecordViewToolbarActions({
               onChange={(e) =>
                 onSortsChange([{ field: e.target.value, direction: activeSort.direction }])
               }
-              className="h-8 flex-1 py-1 text-xs"
+              className="h-8 flex-1 py-1 text-base md:text-xs"
             >
               <option value="position">Manual order</option>
               <option value="title">Title</option>
@@ -770,7 +770,7 @@ export function RecordViewToolbarActions({
             }}
             placeholder="Type to search…"
             aria-label="Search records"
-            className="h-7 w-44 pr-6 pl-7 text-xs"
+            className="h-7 w-44 pr-6 pl-7 text-base md:text-xs"
           />
           {search ? (
             <button

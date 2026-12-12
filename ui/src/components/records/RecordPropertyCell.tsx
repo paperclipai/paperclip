@@ -202,7 +202,7 @@ export function RecordRelationPicker({
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search…"
                 aria-label={`Search records for ${column.name}`}
-                className="h-7 pl-7 text-xs"
+                className="h-7 pl-7 text-base md:text-xs"
                 autoFocus
               />
             </div>
@@ -626,7 +626,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
           onKeyDown={handleKeyDown}
           rows={2}
           autoFocus
-          className={cn("min-h-14 py-1 text-xs", column.kind === "json" && "font-mono")}
+          className={cn("min-h-14 py-1 text-base md:text-xs", column.kind === "json" && "font-mono")}
         />
       );
     }
@@ -650,7 +650,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
         onKeyDown={handleKeyDown}
         autoFocus
         className={cn(
-          "h-7 px-2 py-0.5 text-xs",
+          "h-7 px-2 py-0.5 text-base md:text-xs",
           (column.kind === "number" || column.kind === "date") && "font-mono",
         )}
       />

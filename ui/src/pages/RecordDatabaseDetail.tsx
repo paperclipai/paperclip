@@ -633,18 +633,16 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
 
   const handleUpdateViewSettings = useCallback(
     (patch: Partial<RecordViewSettings>) => {
-      setLocalViewSettings((prev) => {
-        const merged = { ...(activeSavedView?.settings ?? {}), ...prev, ...patch };
-        if (activeSavedView && canManageSchema) {
-          updateViewMutation.mutate({
-            viewId: activeSavedView.id,
-            dto: { settings: merged },
-          });
-        }
-        return merged;
-      });
+      const merged = { ...(activeSavedView?.settings ?? {}), ...localViewSettings, ...patch };
+      setLocalViewSettings(merged);
+      if (activeSavedView && canManageSchema) {
+        updateViewMutation.mutate({
+          viewId: activeSavedView.id,
+          dto: { settings: merged },
+        });
+      }
     },
-    [activeSavedView, canManageSchema, updateViewMutation],
+    [activeSavedView, canManageSchema, localViewSettings, updateViewMutation],
   );
 
   if (databaseQuery.isLoading || dbQueryView.kind === "reconnecting") {

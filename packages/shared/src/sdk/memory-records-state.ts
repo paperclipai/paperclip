@@ -467,6 +467,7 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
   const hydrateRelationsByColumnId = (
     recordId: string,
     dbCols: readonly RecordColumn[],
+    actor?: MemoryRecordsActor,
   ): Record<string, RecordHydratedRelationItem[]> => {
     const out: Record<string, RecordHydratedRelationItem[]> = {};
     for (const col of dbCols) {
@@ -490,13 +491,26 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
       for (const target of matching) {
         if (!target || target.archivedAt !== null) continue;
         const targetDb = databases.get(target.databaseId);
-        items.push({
-          id: target.id,
-          recordKey: target.recordKey,
-          title: target.title,
-          databaseId: target.databaseId,
-          databasePath: targetDb?.path,
-        });
+        const canReadTarget =
+          !actor || !targetDb || computeEffectivePermissions(targetDb, actor).read;
+        if (!canReadTarget) {
+          items.push({
+            id: target.id,
+            recordKey: null,
+            title: "Private record",
+            databaseId: target.databaseId,
+            databasePath: undefined,
+            redacted: true,
+          });
+        } else {
+          items.push({
+            id: target.id,
+            recordKey: target.recordKey,
+            title: target.title,
+            databaseId: target.databaseId,
+            databasePath: targetDb?.path,
+          });
+        }
       }
       out[col.id] = items;
     }
@@ -568,10 +582,14 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
     return { attachmentsByColumnId, allAttachments };
   };
 
-  const toCompanyRecord = (row: StoredRecordRow, includeBody: boolean): CompanyRecord => {
+  const toCompanyRecord = (
+    row: StoredRecordRow,
+    includeBody: boolean,
+    actor?: MemoryRecordsActor,
+  ): CompanyRecord => {
     const db = databases.get(row.databaseId);
     const dbCols = getDbColumns(row.databaseId, false);
-    const rels = hydrateRelationsByColumnId(row.id, dbCols);
+    const rels = hydrateRelationsByColumnId(row.id, dbCols, actor);
     const { attachmentsByColumnId } = hydrateAttachmentsForRecord(row, dbCols);
     const props = projectRecordPropertiesOutput(
       dbCols,
@@ -610,11 +628,11 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
     };
   };
 
-  const toRecordDetail = (row: StoredRecordRow): CompanyRecordDetail => {
+  const toRecordDetail = (row: StoredRecordRow, actor?: MemoryRecordsActor): CompanyRecordDetail => {
     const dbCols = getDbColumns(row.databaseId, false);
     const { allAttachments } = hydrateAttachmentsForRecord(row, dbCols);
     return {
-      ...toCompanyRecord(row, true),
+      ...toCompanyRecord(row, true, actor),
       body: row.document?.body ?? null,
       document: row.document ? { ...row.document } : null,
       linkedIssues: hydrateLinkedIssues(row.id),
@@ -623,14 +641,30 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
   };
 
   const resolveTargetRecordsInDb = (
+    sourceDbId: string,
     targetDbId: string,
     targetRefs: readonly string[],
+    actor?: MemoryRecordsActor,
+    unlinkOnly = false,
   ): { ok: true; targets: StoredRecordRow[] } | { ok: false; response: Response } => {
+    if (targetRefs.length === 0) return { ok: true, targets: [] };
     const targetDb = databases.get(targetDbId);
     if (!targetDb || targetDb.archivedAt !== null) {
       return {
         ok: false,
         response: errRes(404, "record_database_not_found", "Relation target database not found"),
+      };
+    }
+    const canReadTarget =
+      !actor || targetDbId === sourceDbId || computeEffectivePermissions(targetDb, actor).read;
+    if (!canReadTarget && !unlinkOnly) {
+      return {
+        ok: false,
+        response: errRes(
+          403,
+          "record_database_permission_denied",
+          `Actor lacks "read" permission on relation target database`,
+        ),
       };
     }
     const candidates = [...records.values()].filter(
@@ -642,30 +676,22 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
     for (const rawRef of targetRefs) {
       const ref = rawRef.trim();
       const byId = candidates.find((r) => r.id === ref);
-      const byKey =
-        byId ??
-        candidates.find((r) => r.recordKey !== null && r.recordKey === ref) ??
-        candidates.find(
-          (r) => r.recordKey !== null && r.recordKey.toLowerCase() === ref.toLowerCase(),
-        );
-      const byTitle =
-        byKey ??
-        candidates.find((r) => r.title === ref) ??
-        candidates.find((r) => r.title.toLowerCase() === ref.toLowerCase());
-
-      if (!byTitle) {
+      const matched = !canReadTarget
+        ? byId
+        : (byId ??
+          candidates.find((r) => r.recordKey !== null && r.recordKey === ref) ??
+          candidates.find((r) => r.recordKey !== null && r.recordKey.toLowerCase() === ref.toLowerCase()) ??
+          candidates.find((r) => r.title === ref) ??
+          candidates.find((r) => r.title.toLowerCase() === ref.toLowerCase()));
+      if (!matched) {
         return {
           ok: false,
-          response: errRes(
-            400,
-            "invalid_relation_target",
-            `Target record "${ref}" not found in database "${targetDb.path}"`,
-          ),
+          response: errRes(400, "invalid_relation_target", `Target record "${ref}" not found`),
         };
       }
-      if (!seen.has(byTitle.id)) {
-        seen.add(byTitle.id);
-        resolved.push(byTitle);
+      if (!seen.has(matched.id)) {
+        seen.add(matched.id);
+        resolved.push(matched);
       }
     }
     return { ok: true, targets: resolved };
@@ -675,6 +701,7 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
     recordRow: StoredRecordRow,
     dbCols: readonly RecordColumn[],
     opsByColId: Readonly<Record<string, RecordRelationInputOperation>>,
+    actor?: MemoryRecordsActor,
   ): Response | null => {
     const resolvedOps: Array<{
       col: RecordColumn;
@@ -690,45 +717,38 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
       if (!col || col.kind !== "relation" || !col.relationTargetDatabaseId) continue;
       const canonicalColumnId = col.isCanonicalEdgeOwner ? col.id : col.pairedColumnId;
       if (!canonicalColumnId) continue;
+      const isForward = col.isCanonicalEdgeOwner;
+      const currentIds = relations
+        .filter((e) =>
+          e.canonicalColumnId === canonicalColumnId &&
+          (isForward ? e.fromRecordId === recordRow.id : e.toRecordId === recordRow.id),
+        )
+        .map((e) => (isForward ? e.toRecordId : e.fromRecordId));
 
       if (op.mode === "replace") {
-        const check = resolveTargetRecordsInDb(col.relationTargetDatabaseId, op.targets);
+        const check = resolveTargetRecordsInDb(recordRow.databaseId, col.relationTargetDatabaseId, op.targets, actor);
         if (!check.ok) return check.response;
+        if (col.required && check.targets.length === 0) {
+          return errRes(400, "required", `Required relation column "${col.key}" cannot be empty`);
+        }
         if ((col.config.cardinality ?? "many") === "one" && check.targets.length > 1) {
-          return errRes(
-            400,
-            "cardinality_exceeded",
-            `Relation column "${col.key}" accepts at most one target record`,
-          );
+          return errRes(400, "cardinality_exceeded", `Relation column "${col.key}" accepts at most one target record`);
         }
-        resolvedOps.push({
-          col,
-          canonicalColumnId,
-          isForward: col.isCanonicalEdgeOwner,
-          op,
-          addRows: check.targets,
-          removeIds: new Set(),
-        });
+        resolvedOps.push({ col, canonicalColumnId, isForward, op, addRows: check.targets, removeIds: new Set() });
       } else {
-        const addCheck = resolveTargetRecordsInDb(col.relationTargetDatabaseId, op.add);
+        const addCheck = resolveTargetRecordsInDb(recordRow.databaseId, col.relationTargetDatabaseId, op.add, actor);
         if (!addCheck.ok) return addCheck.response;
-        const rmCheck = resolveTargetRecordsInDb(col.relationTargetDatabaseId, op.remove);
+        const rmCheck = resolveTargetRecordsInDb(recordRow.databaseId, col.relationTargetDatabaseId, op.remove, actor, true);
         if (!rmCheck.ok) return rmCheck.response;
-        if ((col.config.cardinality ?? "many") === "one" && addCheck.targets.length > 1) {
-          return errRes(
-            400,
-            "cardinality_exceeded",
-            `Relation column "${col.key}" accepts at most one target record`,
-          );
+        const rmIds = new Set(rmCheck.targets.map((t) => t.id));
+        const nextCount = currentIds.filter((id) => !rmIds.has(id)).length + addCheck.targets.filter((t) => !currentIds.includes(t.id)).length;
+        if (col.required && nextCount === 0) {
+          return errRes(400, "required", `Required relation column "${col.key}" cannot be empty`);
         }
-        resolvedOps.push({
-          col,
-          canonicalColumnId,
-          isForward: col.isCanonicalEdgeOwner,
-          op,
-          addRows: addCheck.targets,
-          removeIds: new Set(rmCheck.targets.map((t) => t.id)),
-        });
+        if ((col.config.cardinality ?? "many") === "one" && addCheck.targets.length > 1) {
+          return errRes(400, "cardinality_exceeded", `Relation column "${col.key}" accepts at most one target record`);
+        }
+        resolvedOps.push({ col, canonicalColumnId, isForward, op, addRows: addCheck.targets, removeIds: rmIds });
       }
     }
 
@@ -914,11 +934,12 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
       limit: number;
       cursor?: string | null;
     },
+    actor?: MemoryRecordsActor,
   ): QueryCompanyRecordsResponse =>
     executeMemoryRecordQuery({
       rows: [...records.values()].filter((r) => r.databaseId === db.id),
       dbCols: getDbColumns(db.id, false),
-      toCompanyRecord,
+      toCompanyRecord: (r, inc) => toCompanyRecord(r, inc, actor),
       ...opts,
     });
 

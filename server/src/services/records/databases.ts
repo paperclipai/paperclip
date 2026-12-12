@@ -551,9 +551,18 @@ export async function updateDatabase(
 ): Promise<RecordDatabaseDetail> {
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
-    const existing = await resolveDatabaseOrThrow(tx, companyId, dbRef, {
+    const prelim = await resolveDatabaseOrThrow(tx, companyId, dbRef, {
       includeArchived: input.archived === false,
     });
+    const [existing] = await tx
+      .select()
+      .from(recordDatabases)
+      .where(and(eq(recordDatabases.companyId, companyId), eq(recordDatabases.id, prelim.id)))
+      .for("update")
+      .limit(1);
+    if (!existing || (existing.archivedAt !== null && input.archived !== false)) {
+      throw notFound(`Record database "${dbRef}" not found`);
+    }
     await assertDatabasePermission(tx, existing, actor, "manage_schema");
 
     const nextPath = input.path ?? existing.path;
@@ -670,7 +679,8 @@ export async function updateDatabase(
             eq(records.databaseId, existing.id),
             isNull(records.archivedAt),
           ),
-        );
+        )
+        .for("update");
 
       try {
         if (activeRecords.length > 0) {

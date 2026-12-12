@@ -261,7 +261,7 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
           relationship: link.relationship,
           note: link.note,
           createdAt: link.createdAt,
-          record: toCompanyRecord(recRow, false),
+          record: toCompanyRecord(recRow, false, actor),
           database: {
             id: db.id,
             path: db.path,

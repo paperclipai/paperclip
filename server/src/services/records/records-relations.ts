@@ -447,6 +447,17 @@ export async function applyRelationOperationsInTx(params: {
     }
 
     const thisCardinality = col.config?.cardinality ?? "many";
+    if (col.required && desiredTargetIds.length === 0) {
+      throw new RecordPropertiesValidationError([
+        {
+          path: `properties.${col.key}`,
+          columnKey: col.key,
+          columnId: col.id,
+          code: "required",
+          message: `Required relation column "${col.name}" (${col.key}) must have at least one linked record`,
+        },
+      ]);
+    }
     if (thisCardinality === "one" && desiredTargetIds.length > 1) {
       throw new RecordPropertiesValidationError([
         {

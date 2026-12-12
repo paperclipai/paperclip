@@ -16,6 +16,7 @@ import {
   documents,
   issues,
   projects,
+  recordDatabases,
   recordRelations,
   records,
   type Db,
@@ -2506,5 +2507,128 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       .expect(400);
     expect(rejectEmptyReq.body.error).toBe("invalid_record_properties");
     expect(rejectEmptyReq.body.errors[0].code).toBe("required");
+
+    // Explicit canRead:false denial on a company_open database ALSO blocks cross-database asset exfiltration via file-property write
+    const openDeniedDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "public/explicitly-denied-files",
+        name: "Company Open With Explicit Read Denial",
+        accessMode: "company_open",
+        columns: [{ key: "docs", name: "Docs", kind: "files" }],
+      })
+      .expect(201);
+
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${openDeniedDbRes.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "company_open",
+        permissions: [
+          {
+            principalType: "user",
+            principalId: uninvitedUserId,
+            canRead: false,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+
+    const openDeniedRecRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${openDeniedDbRes.body.id}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Denied File Holder" })
+      .expect(201);
+
+    const openDeniedUploadRes = await request(app)
+      .post(`/api/companies/${companyId}/records/${openDeniedRecRes.body.id}/attachments`)
+      .set("x-test-user-id", ownerUserId)
+      .field("column", "docs")
+      .attach("file", Buffer.from("%PDF-1.4\nCOMPANY_OPEN_DENIED\n%%EOF"), {
+        filename: "company-open-denied.pdf",
+        contentType: "application/pdf",
+      })
+      .expect(201);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${openDbRes.body.id}/records`)
+      .set("x-test-user-id", uninvitedUserId)
+      .send({
+        title: "Attempted Company-Open Denied Exfiltration",
+        properties: { files: [openDeniedUploadRes.body.attachment.assetId] },
+      })
+      .expect(403);
+
+    // Required relation columns cannot be emptied via DELETE /relations or patch remove
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${reqDbRes.body.id}/columns`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        key: "required_note",
+        name: "Required Note",
+        kind: "relation",
+        required: true,
+        relationTargetDatabase: openDbRes.body.id,
+      })
+      .expect(201);
+    const targetNote = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${openDbRes.body.id}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Target Note" })
+      .expect(201);
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${reqRecRes.body.id}/relations`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ column: "required_note", targetRecords: [targetNote.body.id] })
+      .expect(200);
+    const rejectUnlinkReqRel = await request(app)
+      .delete(`/api/companies/${companyId}/records/${reqRecRes.body.id}/relations`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ column: "required_note", targetRecords: [targetNote.body.id] })
+      .expect(400);
+    expect(rejectUnlinkReqRel.body.errors[0].code).toBe("required");
+
+    // Cross-company record UUID passed to upsert returns 403 when caller has no access to target DB and generic 404 when authorized (never 409)
+    const [otherCo] = await db
+      .insert(companies)
+      .values({
+        name: "Other Tenant Co",
+        issuePrefix: `OT${randomUUID().slice(0, 4).toUpperCase()}`,
+      })
+      .returning();
+    const [otherCoDb] = await db
+      .insert(recordDatabases)
+      .values({
+        companyId: otherCo!.id,
+        path: "ext/secrets",
+        name: "Other Tenant Secrets",
+      })
+      .returning();
+    const [otherCoRec] = await db
+      .insert(records)
+      .values({
+        companyId: otherCo!.id,
+        databaseId: otherCoDb!.id,
+        title: "Other Tenant Secret Record",
+        values: {},
+      })
+      .returning();
+
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${privateDbRes.body.id}/records/upsert`)
+      .set("x-test-user-id", uninvitedUserId)
+      .send({ id: otherCoRec!.id, title: "No Access Probe" })
+      .expect(403);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${openDbRes.body.id}/records/upsert`)
+      .set("x-test-user-id", uninvitedUserId)
+      .send({ id: otherCoRec!.id, title: "Cross Tenant ID Probe" })
+      .expect(404);
   });
 });

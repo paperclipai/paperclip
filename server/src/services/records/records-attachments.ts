@@ -18,6 +18,7 @@ import {
   type UploadRecordAttachmentResponse,
 } from "@paperclipai/shared";
 import { badRequest, forbidden, unprocessable } from "../../errors.js";
+import { canActorReadAssetContent } from "../asset-content-access.js";
 import {
   assertDatabasePermission,
   decodeRefParam,
@@ -25,6 +26,7 @@ import {
   isUuid,
   RecordGenerationConflictError,
   RecordPropertiesValidationError,
+  toAuthorizationActorForRecords,
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
@@ -305,22 +307,18 @@ export async function validateAndSyncRecordFileColumnsInTx(params: {
           ),
         );
 
-      const restrictedDbIds = [
-        ...new Set(
-          existingRecBindings
-            .filter((b) => b.database.accessMode === "restricted")
-            .map((b) => b.database.id),
-        ),
+      const boundDbIds = [
+        ...new Set(existingRecBindings.map((b) => b.database.id)),
       ];
       const permsByDbId = new Map<string, RecordDatabasePermissionRow[]>();
-      if (restrictedDbIds.length > 0) {
+      if (boundDbIds.length > 0) {
         const permRows = await tx
           .select()
           .from(recordDatabasePermissions)
           .where(
             and(
               eq(recordDatabasePermissions.companyId, companyId),
-              inArray(recordDatabasePermissions.databaseId, restrictedDbIds),
+              inArray(recordDatabasePermissions.databaseId, boundDbIds),
             ),
           );
         for (const p of permRows) {
@@ -337,6 +335,7 @@ export async function validateAndSyncRecordFileColumnsInTx(params: {
         bindingsByAsset.set(b.assetId, list);
       }
 
+      const authActor = toAuthorizationActorForRecords(actor, companyId);
       for (const asset of foundAssets) {
         const ns = assetNamespace(asset.objectKey);
         if (ns === "runner-api" || ns === "cases") {
@@ -364,6 +363,9 @@ export async function validateAndSyncRecordFileColumnsInTx(params: {
           if (!isCreator) {
             throw forbidden(`Permission denied for asset "${asset.id}"`);
           }
+        }
+        if (!(await canActorReadAssetContent(tx as Db, authActor, asset))) {
+          throw forbidden(`Permission denied for asset "${asset.id}"`);
         }
       }
     }

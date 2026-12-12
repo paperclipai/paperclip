@@ -1139,23 +1139,34 @@ describe("@paperclipai/shared/sdk board.records", () => {
       ],
     });
 
-    // Unmatched explicit `id` + `expectedGeneration` creates with the supplied UUID (matching server)
-    const explicitId = "11111111-2222-4333-8444-555555555555";
+    // Upsert with unknown/out-of-scope explicit `id` fails with 403 when denied and 404 when authorized (never reveals cross-scope existence)
+    const unknownId = "11111111-2222-4333-8444-555555555555";
+    await expect(
+      otherUser.records.upsert("hiring/private-notes", {
+        id: unknownId,
+        title: "Probe",
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      researcherClient.records.upsert("hiring/private-notes", {
+        id: unknownId,
+        title: "Alex Rivera",
+      }),
+    ).rejects.toMatchObject({ status: 404 });
+
     const createdViaUpsert = await researcherClient.records.upsert("hiring/private-notes", {
-      id: explicitId,
       recordKey: "cand-1",
       title: "Alex Rivera",
-      expectedGeneration: 1,
     });
     expect(createdViaUpsert.created).toBe(true);
-    expect(createdViaUpsert.record.id).toBe(explicitId);
+    const createdId = createdViaUpsert.record.id;
 
     // Update-only agent upserts existing record whose natural key includes defaulted `status` omitted from properties
     const matchedDefaultNk = await editorClient.records.upsert("hiring/private-notes", {
       title: "Alex Rivera",
     });
     expect(matchedDefaultNk.created).toBe(false);
-    expect(matchedDefaultNk.record.id).toBe(explicitId);
+    expect(matchedDefaultNk.record.id).toBe(createdId);
 
     // Adding a relation column targeting a restricted database requires manage_schema on the target database
     await otherUser.records.databases.create({
@@ -1171,15 +1182,60 @@ describe("@paperclipai/shared/sdk board.records", () => {
       }),
     ).rejects.toMatchObject({ status: 403 });
 
+    // Owner links open-candidates -> private-notes (required relation), uninvited user sees redacted "Private record", cannot link, and required relation cannot be emptied
+    await owner.records.databases.addColumn("hiring/open-candidates", {
+      key: "private_note",
+      name: "Private Note",
+      kind: "relation",
+      required: true,
+      relationTargetDatabase: "hiring/private-notes",
+    });
+    // Failed issueIds on create leaves no partial relation edges behind
+    await expect(
+      owner.records.create("hiring/open-candidates", {
+        title: "Atomic Rollback Candidate",
+        properties: { private_note: [createdId] },
+        issueIds: ["99999999-9999-4999-8999-999999999999"],
+      }),
+    ).rejects.toMatchObject({ status: 404 });
+    const privAfterFailedCreate = await owner.records.get(createdId);
+    expect(Object.values(privAfterFailedCreate.relationsByColumnId ?? {}).flat()).toHaveLength(0);
+
+    const openCand = await owner.records.create("hiring/open-candidates", {
+      title: "Public Candidate",
+      properties: { private_note: [createdId] },
+    });
+    await expect(
+      owner.records.unlinkRelations(openCand.id, {
+        column: "private_note",
+        targetRecords: [createdId],
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    const seenByOther = await otherUser.records.get(openCand.id);
+    const redactedItems = Object.values(seenByOther.relationsByColumnId ?? {}).flat();
+    expect(redactedItems).toHaveLength(1);
+    expect(redactedItems[0]).toMatchObject({
+      id: createdId,
+      title: "Private record",
+      recordKey: null,
+      redacted: true,
+    });
+    await expect(
+      otherUser.records.linkRelations(openCand.id, {
+        column: "private_note",
+        targetRecords: ["Alex Rivera"],
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+
     // Archiving excludes from default get, while `{ includeArchived: true }` finds it for restore
-    await owner.records.update(explicitId, { archived: true });
+    await owner.records.update(createdId, { archived: true });
     await expect(owner.records.get("hiring/private-notes", "cand-1")).rejects.toMatchObject({
       status: 404,
     });
     const archivedFound = await owner.records.get("hiring/private-notes", "cand-1", {
       includeArchived: true,
     });
-    expect(archivedFound.id).toBe(explicitId);
+    expect(archivedFound.id).toBe(createdId);
     expect(archivedFound.archivedAt).not.toBeNull();
   });
 });

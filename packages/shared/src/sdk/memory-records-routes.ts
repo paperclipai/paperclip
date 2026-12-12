@@ -106,6 +106,16 @@ export function handleDatabaseRecordsSubroute(
     executeRecordQuery,
   } = state;
 
+  const validateIssueRefs = (issueRefs?: readonly string[]): Response | null => {
+    if (!issueRefs) return null;
+    for (const ref of issueRefs) {
+      if (!ctx.findIssue(ref)) {
+        return errRes(404, "issue_not_found", `Issue "${ref}" not found`);
+      }
+    }
+    return null;
+  };
+
   // GET /record-databases/:dbRef/records
   if (segments.length === 2 && method === "GET") {
     const denied = assertPermission(db, actor, "read");
@@ -125,15 +135,19 @@ export function handleDatabaseRecordsSubroute(
       }
     }
     return jsonRes(
-      executeRecordQuery(db, {
-        search: q.search ?? q.q,
-        filters,
-        sorts: [],
-        includeBody: q.includeBody,
-        includeArchived: q.includeArchived,
-        limit: q.limit,
-        cursor: q.cursor,
-      }),
+      executeRecordQuery(
+        db,
+        {
+          search: q.search ?? q.q,
+          filters,
+          sorts: [],
+          includeBody: q.includeBody,
+          includeArchived: q.includeArchived,
+          limit: q.limit,
+          cursor: q.cursor,
+        },
+        actor,
+      ),
     );
   }
 
@@ -143,7 +157,7 @@ export function handleDatabaseRecordsSubroute(
     if (denied) return denied;
     const parsed = parseWithSchema(queryCompanyRecordsSchema, bodyJson);
     if (!parsed.ok) return parsed.response;
-    return jsonRes(executeRecordQuery(db, parsed.data));
+    return jsonRes(executeRecordQuery(db, parsed.data, actor));
   }
 
   // POST /record-databases/:dbRef/records
@@ -182,6 +196,8 @@ export function handleDatabaseRecordsSubroute(
       externalRef: input.externalRef ?? null,
     });
     if (uniqueErr) return uniqueErr;
+    const issueCheckErr = validateIssueRefs(input.issueIds);
+    if (issueCheckErr) return issueCheckErr;
 
     const ts = ctx.nowIso();
     const row: StoredRecordRow = {
@@ -206,7 +222,7 @@ export function handleDatabaseRecordsSubroute(
     };
     records.set(row.id, row);
 
-    const relErr = applyRelationOperations(row, activeCols, norm.relations);
+    const relErr = applyRelationOperations(row, activeCols, norm.relations, actor);
     if (relErr) {
       records.delete(row.id);
       return relErr;
@@ -221,11 +237,16 @@ export function handleDatabaseRecordsSubroute(
         return linkErr;
       }
     }
-    return jsonRes(toRecordDetail(row), 201);
+    return jsonRes(toRecordDetail(row, actor), 201);
   }
 
   // POST /record-databases/:dbRef/records/upsert
   if (segments.length === 3 && segments[2] === "upsert" && method === "POST") {
+    const effPerms = state.computeEffectivePermissions(db, actor);
+    if (!effPerms.create && !effPerms.update) {
+      const denied = assertPermission(db, actor, "update");
+      if (denied) return denied;
+    }
     const parsed = parseWithSchema(upsertCompanyRecordSchema, bodyJson);
     if (!parsed.ok) return parsed.response;
     const input = parsed.data;
@@ -258,12 +279,8 @@ export function handleDatabaseRecordsSubroute(
     let matched: StoredRecordRow | undefined;
     if (input.id) {
       matched = dbRecords.find((r) => r.id === input.id);
-      if (!matched && records.has(input.id)) {
-        return errRes(
-          409,
-          "record_id_conflict",
-          `Record ID "${input.id}" already exists outside active database "${db.path}"`,
-        );
+      if (!matched) {
+        return errRes(404, "record_not_found", "Record not found");
       }
     }
     if (!matched && input.recordKey) {
@@ -308,7 +325,7 @@ export function handleDatabaseRecordsSubroute(
           {
             expectedGeneration: input.expectedGeneration,
             currentGeneration: matched.generation,
-            record: toRecordDetail(matched),
+            record: toRecordDetail(matched, actor),
           },
         );
       }
@@ -332,8 +349,10 @@ export function handleDatabaseRecordsSubroute(
         externalRef: nextExt,
       });
       if (uniqueErr) return uniqueErr;
+      const issueCheckErr = validateIssueRefs(input.issueIds);
+      if (issueCheckErr) return issueCheckErr;
 
-      const relErr = applyRelationOperations(matched, activeCols, patchNorm.relations);
+      const relErr = applyRelationOperations(matched, activeCols, patchNorm.relations, actor);
       if (relErr) return relErr;
       if (input.issueIds && input.issueIds.length > 0) {
         const linkErr = linkIssuesToRecord(matched.id, input.issueIds);
@@ -354,7 +373,7 @@ export function handleDatabaseRecordsSubroute(
       matched.updatedByUserId = actor.userId;
       matched.updatedByAgentId = actor.agentId;
 
-      return jsonRes({ record: toRecordDetail(matched), created: false }, 200);
+      return jsonRes({ record: toRecordDetail(matched, actor), created: false }, 200);
     }
 
     const denied = assertPermission(db, actor, "create");
@@ -375,10 +394,12 @@ export function handleDatabaseRecordsSubroute(
       externalRef: input.externalRef ?? null,
     });
     if (uniqueErr) return uniqueErr;
+    const issueCheckErr = validateIssueRefs(input.issueIds);
+    if (issueCheckErr) return issueCheckErr;
 
     const ts = ctx.nowIso();
     const createdRow: StoredRecordRow = {
-      id: input.id ?? ctx.nextUuid(),
+      id: ctx.nextUuid(),
       companyId: ctx.companyId,
       databaseId: db.id,
       title: input.title,
@@ -399,7 +420,7 @@ export function handleDatabaseRecordsSubroute(
     };
     records.set(createdRow.id, createdRow);
 
-    const relErr = applyRelationOperations(createdRow, activeCols, createNorm.relations);
+    const relErr = applyRelationOperations(createdRow, activeCols, createNorm.relations, actor);
     if (relErr) {
       records.delete(createdRow.id);
       return relErr;
@@ -414,7 +435,7 @@ export function handleDatabaseRecordsSubroute(
         return linkErr;
       }
     }
-    return jsonRes({ record: toRecordDetail(createdRow), created: true }, 201);
+    return jsonRes({ record: toRecordDetail(createdRow, actor), created: true }, 201);
   }
 
   // GET /record-databases/:dbRef/records/:recordRef
@@ -446,7 +467,7 @@ export function handleDatabaseRecordsSubroute(
         `Record "${recordRef}" not found in database "${db.path}"`,
       );
     }
-    return jsonRes(toRecordDetail(found));
+    return jsonRes(toRecordDetail(found, actor));
   }
 
   return null;
@@ -496,7 +517,7 @@ export function handleRecordItemRoute(
     }
     const denied = assertPermission(db, actor, "read");
     if (denied) return denied;
-    return jsonRes(toRecordDetail(row));
+    return jsonRes(toRecordDetail(row, actor));
   }
 
   // PATCH /records/:recordId
@@ -531,7 +552,7 @@ export function handleRecordItemRoute(
         {
           expectedGeneration: input.expectedGeneration,
           currentGeneration: row.generation,
-          record: toRecordDetail(row),
+          record: toRecordDetail(row, actor),
         },
       );
     }
@@ -586,7 +607,7 @@ export function handleRecordItemRoute(
     }
 
     if (Object.keys(relationOps).length > 0) {
-      const relErr = applyRelationOperations(row, activeCols, relationOps);
+      const relErr = applyRelationOperations(row, activeCols, relationOps, actor);
       if (relErr) return relErr;
     }
     if (input.body !== undefined) {
@@ -605,7 +626,7 @@ export function handleRecordItemRoute(
     row.updatedByUserId = actor.userId;
     row.updatedByAgentId = actor.agentId;
 
-    return jsonRes(toRecordDetail(row));
+    return jsonRes(toRecordDetail(row, actor));
   }
 
   // PUT /records/:recordId/document
@@ -627,7 +648,7 @@ export function handleRecordItemRoute(
         {
           expectedGeneration: input.expectedGeneration,
           currentGeneration: row.generation,
-          record: toRecordDetail(row),
+          record: toRecordDetail(row, actor),
         },
       );
     }
@@ -639,7 +660,7 @@ export function handleRecordItemRoute(
     row.updatedByAgentId = actor.agentId;
 
     return jsonRes({
-      record: toRecordDetail(row),
+      record: toRecordDetail(row, actor),
       document: { ...row.document! },
     });
   }
@@ -667,7 +688,7 @@ export function handleRecordItemRoute(
         {
           expectedGeneration: input.expectedGeneration,
           currentGeneration: row.generation,
-          record: toRecordDetail(row),
+          record: toRecordDetail(row, actor),
         },
       );
     }
@@ -688,14 +709,14 @@ export function handleRecordItemRoute(
       method === "POST"
         ? { mode: "patch", add: input.targetRecords, remove: [] }
         : { mode: "patch", add: [], remove: input.targetRecords };
-    const relErr = applyRelationOperations(row, activeCols, { [col.id]: op });
+    const relErr = applyRelationOperations(row, activeCols, { [col.id]: op }, actor);
     if (relErr) return relErr;
 
     row.generation += 1;
     row.updatedAt = ctx.nowIso();
     row.updatedByUserId = actor.userId;
     row.updatedByAgentId = actor.agentId;
-    return jsonRes(toRecordDetail(row));
+    return jsonRes(toRecordDetail(row, actor));
   }
 
   // POST /records/:recordId/issues
@@ -713,7 +734,7 @@ export function handleRecordItemRoute(
     );
     if (linkErr) return linkErr;
     row.updatedAt = ctx.nowIso();
-    return jsonRes(toRecordDetail(row));
+    return jsonRes(toRecordDetail(row, actor));
   }
 
   // DELETE /records/:recordId/issues/:issueId
@@ -730,7 +751,7 @@ export function handleRecordItemRoute(
       }
     }
     row.updatedAt = ctx.nowIso();
-    return jsonRes(toRecordDetail(row));
+    return jsonRes(toRecordDetail(row, actor));
   }
 
   // POST /records/:recordId/attachments
@@ -754,7 +775,7 @@ export function handleRecordItemRoute(
           409,
           "record_generation_conflict",
           `Expected generation ${parsedExp}, but record is at generation ${row.generation}`,
-          { record: toRecordDetail(row) },
+          { record: toRecordDetail(row, actor) },
         );
       }
     }
@@ -814,7 +835,7 @@ export function handleRecordItemRoute(
       state.inlineRecordAttachments.set(row.id, list);
     }
 
-    return jsonRes({ attachment, record: toRecordDetail(row) }, 201);
+    return jsonRes({ attachment, record: toRecordDetail(row, actor) }, 201);
   }
 
   // DELETE /records/:recordId/attachments/:assetId
@@ -875,7 +896,7 @@ export function handleRecordItemRoute(
       row.updatedByUserId = actor.userId;
       row.updatedByAgentId = actor.agentId;
     }
-    return jsonRes(toRecordDetail(row));
+    return jsonRes(toRecordDetail(row, actor));
   }
 
   return null;
