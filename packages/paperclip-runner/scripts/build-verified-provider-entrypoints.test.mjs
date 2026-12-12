@@ -4,11 +4,28 @@ import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import {
   bundleVerifiedProviderEntrypoints,
   verifiedProviderEntrypoints,
+  withVerifiedProviderBuildLock,
 } from "./build-verified-provider-entrypoints.mjs";
+
+test("verified provider build lock serializes concurrent writers", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-provider-build-lock-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const lockPath = join(root, "dist/.build.lock");
+  let activeWriters = 0;
+  let maximumActiveWriters = 0;
+  await Promise.all(Array.from({ length: 4 }, () => withVerifiedProviderBuildLock(async () => {
+    activeWriters++;
+    maximumActiveWriters = Math.max(maximumActiveWriters, activeWriters);
+    await delay(20);
+    activeWriters--;
+  }, lockPath)));
+  assert.equal(maximumActiveWriters, 1);
+});
 
 test("provider entrypoints include self-contained ESM and descriptor-safe CommonJS bundles", async () => {
   const bundles = await bundleVerifiedProviderEntrypoints({ write: false });

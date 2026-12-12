@@ -1,4 +1,4 @@
-import { chmod, copyFile, cp, mkdir } from "node:fs/promises";
+import { chmod, copyFile, cp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { builtinModules } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -6,6 +6,58 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+export async function withVerifiedProviderBuildLock(task, lockPath = resolve(packageRoot, "dist/.verified-provider-entrypoints.lock")) {
+  await mkdir(dirname(lockPath), { recursive: true });
+  const waitStartedAt = Date.now();
+  while (true) {
+    try {
+      await mkdir(lockPath);
+      try {
+        await writeFile(resolve(lockPath, "owner"), `${process.pid} ${Date.now()}\n`, { flag: "wx" });
+      } catch (error) {
+        await rm(lockPath, { recursive: true, force: true });
+        throw error;
+      }
+      break;
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+      let stale = false;
+      try {
+        const owner = (await readFile(resolve(lockPath, "owner"), "utf8")).trim().split(/\s+/);
+        const ownerPid = Number(owner[0]);
+        const startedAt = Number(owner[1]);
+        if (!Number.isInteger(ownerPid) || ownerPid < 1 || !Number.isFinite(startedAt)) {
+          stale = Date.now() - (await stat(lockPath)).mtimeMs > 30_000;
+        } else if (Date.now() - startedAt > 10 * 60_000) {
+          stale = true;
+        } else {
+          try {
+            process.kill(ownerPid, 0);
+          } catch (probeError) {
+            if (probeError?.code === "ESRCH") stale = true;
+            else if (probeError?.code !== "EPERM") throw probeError;
+          }
+        }
+      } catch (readError) {
+        if (readError?.code !== "ENOENT") throw readError;
+      }
+      if (stale) {
+        await rm(lockPath, { recursive: true, force: true });
+        continue;
+      }
+      if (Date.now() - waitStartedAt > 10 * 60_000) {
+        throw new Error("Timed out waiting for verified provider entrypoint build lock");
+      }
+      await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+    }
+  }
+  try {
+    return await task();
+  } finally {
+    await rm(lockPath, { recursive: true, force: true });
+  }
+}
 
 export const verifiedProviderEntrypoints = Object.freeze([
   Object.freeze({
@@ -85,7 +137,15 @@ function assertSelfContainedBundle(entrypoint, result) {
   }
 }
 
-export async function bundleVerifiedProviderEntrypoints({ write = true } = {}) {
+export async function bundleVerifiedProviderEntrypoints(options = {}) {
+  const { write = true } = options;
+  if (write) {
+    return withVerifiedProviderBuildLock(() => bundleVerifiedProviderEntrypointsUnlocked({ write }));
+  }
+  return bundleVerifiedProviderEntrypointsUnlocked({ write });
+}
+
+async function bundleVerifiedProviderEntrypointsUnlocked({ write = true } = {}) {
   if (write) {
     await mkdir(resolve(packageRoot, "dist/providers"), { recursive: true });
     await cp(resolve(packageRoot, "src/providers"), resolve(packageRoot, "dist/providers"), { recursive: true });
@@ -142,13 +202,19 @@ export async function bundleVerifiedProviderEntrypoints({ write = true } = {}) {
     }
     results.push({ entrypoint, result, verifiedResult });
   }
-  await bundlePiProvisioner({ write });
-  await bundleKimiProvisioner({ write });
+  await bundlePiProvisionerUnlocked({ write });
+  await bundleKimiProvisionerUnlocked({ write });
   return results;
 }
 
 /** Explicit setup tooling; no provider payload is included in the npm tarball. */
-export async function bundlePiProvisioner({ write = true, outputRoot = resolve(packageRoot, "dist/cli") } = {}) {
+export async function bundlePiProvisioner(options = {}) {
+  const { write = true } = options;
+  if (write) return withVerifiedProviderBuildLock(() => bundlePiProvisionerUnlocked(options));
+  return bundlePiProvisionerUnlocked(options);
+}
+
+async function bundlePiProvisionerUnlocked({ write = true, outputRoot = resolve(packageRoot, "dist/cli") } = {}) {
   const entrypoint = { name: "provision-pi", source: resolve(packageRoot, "scripts/provision-pi.mjs") };
   const result = await build({
     entryPoints: [entrypoint.source], outfile: resolve(outputRoot, "provision-pi.cjs"),
@@ -173,7 +239,13 @@ export async function bundlePiProvisioner({ write = true, outputRoot = resolve(p
   return result;
 }
 
-export async function bundleKimiProvisioner({ write = true, outputRoot = resolve(packageRoot, "dist/cli") } = {}) {
+export async function bundleKimiProvisioner(options = {}) {
+  const { write = true } = options;
+  if (write) return withVerifiedProviderBuildLock(() => bundleKimiProvisionerUnlocked(options));
+  return bundleKimiProvisionerUnlocked(options);
+}
+
+async function bundleKimiProvisionerUnlocked({ write = true, outputRoot = resolve(packageRoot, "dist/cli") } = {}) {
   const entrypoint = { name: "provision-kimi", source: resolve(packageRoot, "scripts/provision-kimi.mjs") };
   const result = await build({
     entryPoints: [entrypoint.source], outfile: resolve(outputRoot, "provision-kimi.cjs"),
