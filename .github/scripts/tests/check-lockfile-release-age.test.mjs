@@ -95,6 +95,27 @@ test('the CLI rejects unpaired lockfiles before any registry lookup', () => {
   }
 });
 
+test('required-CI mode rejects a held refresh while generation can still report a hold', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'release-age-required-'));
+  try {
+    const base = path.join(root, 'base.yaml');
+    const head = path.join(root, 'head.yaml');
+    const output = path.join(root, 'output');
+    writeFileSync(base, lockfile([]));
+    writeFileSync(head, lockfile([['unsafe@1.0.0', '{tarball: https://example.invalid/unsafe.tgz}']]));
+    const args = [path.resolve('.github/scripts/check-lockfile-release-age.mjs'),
+      '--base', base, '--head', head, '--min-age-days', '3'];
+    assert.equal(spawnSync(process.execPath, args, { encoding: 'utf8' }).status, 0);
+    const held = spawnSync(process.execPath, [...args, '--require-eligible'], {
+      encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: output },
+    });
+    assert.equal(held.status, 1, held.stderr);
+    assert.match(held.stdout, /not a registry resolution/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('lists an existing version whose resolution changed', () => {
   const swapped = ['left-pad@1.3.0', '{tarball: https://example.com/left-pad-1.3.0.tgz}'];
   assert.deepEqual(addedPackageVersions(lockfile(['left-pad@1.3.0']), lockfile([swapped])), [

@@ -939,9 +939,12 @@ Only fixed official provider endpoints receive control-plane key checks. Custom
 endpoints and Bedrock are exercised by the selected harness in the selected
 execution environment, through **Run test**. Saving a custom connection records
 configuration; it is not proof that the model can respond. HTTPS is required for
-remote URLs; loopback endpoints may use HTTP. Localhost refers to the agent’s
-execution environment, including when it is a sandbox. URLs cannot contain user
-credentials, query parameters, or fragments.
+remote gateway URLs; local endpoints may use HTTP for loopback and literal
+private-network IP addresses (RFC 1918 LAN and IPv6 ULA, excluding CGNAT,
+link-local, and cloud metadata addresses such as `169.254.0.0/16`,
+`100.100.100.200`, `fe80::/10`, and `fd00:ec2::254`). Local addresses refer to
+the agent’s execution environment, including when it is a sandbox. URLs cannot
+contain user credentials, query parameters, or fragments.
 
 Managed Grok uses a disposable runtime home. Paperclip does not retain or restore
 Grok transcript files into host temporary directories: private file modes do not

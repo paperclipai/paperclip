@@ -2,7 +2,8 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { queryKeys } from "../lib/queryKeys";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ASANA_LABEL_SWATCHES,
@@ -337,5 +338,112 @@ describe("IssueUnifiedLabelsRow & UnifiedRowLabelsCell", () => {
     // Rerender with unchanged catalog data; index must not be rebuilt.
     await renderRow(true);
     expect(buildIndexSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps newly added key=value visible immediately when issue detail is cached by identifier and catalog updates", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const issueUuid = "00000000-0000-4000-8000-000000000042";
+    const identifier = "TEST-42";
+    const initialIssue = {
+      id: issueUuid,
+      identifier,
+      companyId: "comp-1",
+      title: "Staging label test",
+      status: "todo",
+      priority: "medium",
+      kvLabels: {},
+      labels: [],
+      labelIds: [],
+      createdAt: EPOCH,
+      updatedAt: EPOCH,
+    } as unknown as Issue;
+
+    queryClient.setQueryData(queryKeys.issues.detail(identifier), initialIssue);
+    queryClient.setQueryData([...queryKeys.issues.detail(identifier), "core"], initialIssue);
+    queryClient.setQueryData(queryKeys.issues.labels("comp-1"), SAMPLE_CATALOG);
+
+    function IssueDetailHarness() {
+      const { data: issue } = useQuery<Issue>({
+        queryKey: queryKeys.issues.detail(identifier),
+        queryFn: () => initialIssue,
+        staleTime: Infinity,
+      });
+      const { data: catalog } = useQuery<IssueLabel[]>({
+        queryKey: queryKeys.issues.labels("comp-1"),
+        queryFn: () => SAMPLE_CATALOG,
+        staleTime: Infinity,
+      });
+      if (!issue) return null;
+      return (
+        <IssueUnifiedLabelsRow
+          issue={issue}
+          companyId="comp-1"
+          catalog={catalog}
+          onUpdateKvLabels={async (payload) => ({
+            kvLabels: { ...(issue.kvLabels ?? {}), ...(payload.set ?? {}) },
+          })}
+          onSaveLabelColor={async (input) => ({
+            id: "lbl-env-staging",
+            companyId: "comp-1",
+            name: input.name,
+            labelKey: input.labelKey,
+            labelValue: input.labelValue,
+            color: input.color,
+            createdAt: EPOCH,
+            updatedAt: EPOCH,
+          })}
+        />
+      );
+    }
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <IssueDetailHarness />
+        </QueryClientProvider>,
+      );
+    });
+
+    const emptyTrigger = container.querySelector(
+      '[data-testid="issue-unified-labels-empty-trigger"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      emptyTrigger.click();
+    });
+
+    const input = document.body.querySelector(
+      'input[aria-label="Search labels or type key=value"]',
+    ) as HTMLInputElement;
+    const valueSetter = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )?.set;
+    await act(async () => {
+      valueSetter?.call(input, "env=staging");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const newPill = container.querySelector('[data-testid="unified-pill-env"]');
+    expect(newPill).not.toBeNull();
+    expect(newPill?.textContent).toBe("env=staging");
+
+    const cachedByIdentifier = queryClient.getQueryData<Issue>(
+      queryKeys.issues.detail(identifier),
+    );
+    expect(cachedByIdentifier?.kvLabels).toEqual({ env: "staging" });
+    const cachedCore = queryClient.getQueryData<Issue>([
+      ...queryKeys.issues.detail(identifier),
+      "core",
+    ]);
+    expect(cachedCore?.kvLabels).toEqual({ env: "staging" });
   });
 });

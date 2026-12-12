@@ -543,8 +543,10 @@ export function projectExecution(
     projection.nextAction = "Waiting for the AI subscription's current execution to finish; the scheduled check will revalidate access.";
     return set("retry_scheduled", "Waiting for AI subscription");
   }
-  if (run.status === "scheduled_retry" && run.scheduledRetryReason === "ai_connection_pool_wait"
-      && run.contextSnapshot?.wakeReason === "provider_limit_retry") {
+  if (run.status === "scheduled_retry"
+      && (run.scheduledRetryReason === "provider_limit_wait"
+        || (run.scheduledRetryReason === "ai_connection_pool_wait"
+          && run.contextSnapshot?.wakeReason === "provider_limit_retry"))) {
     const recheckAt = run.scheduledRetryAt ? ` at ${new Date(run.scheduledRetryAt).toISOString()}` : " when its scheduled check is due";
     projection.nextAction = `Paperclip will recheck the agent's provider usage limit${recheckAt} before starting work. The provider may still refuse it. To continue sooner, restore the provider allowance or change the agent's AI connection, then start a manual run.`;
     return set("retry_scheduled", "Waiting for provider usage");

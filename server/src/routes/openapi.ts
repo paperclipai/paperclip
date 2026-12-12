@@ -29,6 +29,7 @@ import {
   experimentalApiPaths,
   experimentalApiQueries,
 } from "./experimental-api-paths.js";
+import { registerRecordOpenApiRoutes } from "./openapi-records.js";
 import { Router } from "express";
 import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema, onboardingTelemetryEventSchema } from "@paperclipai/shared";
 import { z } from "zod";
@@ -332,6 +333,7 @@ import {
   finishToolAppSchema,
   reconnectToolAppSchema,
   startToolOAuthSchema,
+  completeToolOAuthCodeSchema,
   updateToolConnectionSchema,
   putToolConnectionInstallsSchema,
   toolConnectionTestCallSchema,
@@ -12641,6 +12643,17 @@ registerCurrentRoute({
 
 registerCurrentRoute({
   "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "patch",
+  path: "/api/companies/{companyId}/ai-connections/{connectionId}/settings",
+  tags: ["ai-connections"],
+  summary: "Update Google Antigravity AI connection settings",
+  body: z.object({ usePaidCredits: z.boolean() }),
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
   "x-paperclip-connection-management": "connections:read",
   method: "get",
   path: "/api/companies/{companyId}/ai-connections/{connectionId}/active-runs",
@@ -13492,6 +13505,14 @@ registerCurrentRoute({
   path: "/api/tools/oauth/callback",
   tags: ["tool-access"],
   summary: "Handle a tool app OAuth callback",
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/tools/oauth/{connectionId}/complete-code",
+  tags: ["tool-access"],
+  summary: "Complete a direct tool app OAuth flow from a pasted authorization code or callback URL",
+  body: completeToolOAuthCodeSchema,
 });
 
 registerCurrentRoute({
@@ -14981,3 +15002,5 @@ for (const route of [
     },
   });
 }
+
+registerRecordOpenApiRoutes(registerCurrentRoute, r);

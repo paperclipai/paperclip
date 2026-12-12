@@ -24,6 +24,8 @@ jobs:
       actions: read
     outputs:
       admitted: ${{ steps.admission.outputs.admitted }}
+      merge_group_verified: ${{ steps.merge_group.outputs.verified }}
+      merge_group_run_id: ${{ steps.merge_group.outputs.run_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -36,16 +38,24 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/cloud-release-admission.mjs
+      - name: Check exact-SHA merge-queue verification receipt
+        id: merge_group
+        if: steps.admission.outputs.admitted == 'true' && github.event_name == 'push'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN_SOURCE: github.token
+        run: node scripts/cloud-merge-group-receipt.mjs
 
   verify:
     needs: admission
-    if: github.repository == 'paperclipai/paperclip' && github.ref == 'refs/heads/master' && needs.admission.outputs.admitted == 'true'
+    if: github.repository == 'paperclipai/paperclip' && github.ref == 'refs/heads/master' && needs.admission.outputs.admitted == 'true' && needs.admission.outputs.merge_group_verified != 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/release-verify.yml
     with:
       ref: ${{ github.sha }}
       runner_chaos_evals: false
+      vitest_retry: ${{ vars.CI_VITEST_RETRY || '1' }}
 
   # Owner decision (2026-11-12): the Runner chaos evals are NOT a publication
   # prerequisite. They still run on every admitted master commit and still
@@ -67,16 +77,28 @@ jobs:
   source_verified:
     # npm canary publication reuses this exact-source verification proof.
     # Keep it independent of image/migrator availability, and fail closed when
-    # any source check fails, is cancelled, or is skipped.
+    # any source check fails, is cancelled, or is skipped without a verified
+    # exact-SHA merge-queue receipt.
     name: Cloud source verified v1
-    needs: [verify]
-    if: github.repository == 'paperclipai/paperclip' && github.ref == 'refs/heads/master'
+    needs: [admission, verify]
+    if: >-
+      !cancelled() &&
+      github.repository == 'paperclipai/paperclip' &&
+      github.repository_id == '1170821064' &&
+      github.ref == 'refs/heads/master' &&
+      needs.admission.result == 'success' &&
+      needs.admission.outputs.admitted == 'true' &&
+      (needs.verify.result == 'success' ||
+        (needs.verify.result == 'skipped' &&
+          github.event_name == 'push' &&
+          needs.admission.outputs.merge_group_verified == 'true'))
     # Keep the final proof off the shared hosted queue too. The protected
     # fleet has a separate job ceiling and launches Spot workers on demand.
     runs-on: ${{ vars.AWS_POST_MERGE_CI_ENABLED == 'true' && github.run_attempt >= 1 && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'runs-on/fleet=paperclip-post-merge-x64/env=public-ci' || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -85,8 +107,14 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 24
-      - name: Check the source verification consumer
-        run: node --test scripts/cloud-source-verification.test.mjs scripts/github-actions-rate-limit.test.mjs scripts/docker-image-metadata.test.mjs
+      - name: Re-verify exact-SHA merge-queue receipt when full verification was skipped
+        if: needs.verify.result == 'skipped'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN_SOURCE: github.token
+        run: node scripts/cloud-merge-group-receipt.mjs --require
+      - name: Check the source verification consumer and release-only evalbook contract
+        run: node --test scripts/cloud-source-verification.test.mjs scripts/cloud-merge-group-receipt.test.mjs scripts/github-actions-rate-limit.test.mjs scripts/docker-image-metadata.test.mjs packages/paperclip-runner/scripts/render-runner-workflow-evalbook.test.mjs
       - name: Record source verification
         env:
           SOURCE_SHA: ${{ github.sha }}

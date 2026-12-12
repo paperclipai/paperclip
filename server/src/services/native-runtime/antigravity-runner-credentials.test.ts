@@ -167,6 +167,25 @@ describe("Antigravity managed Runner credentials", () => {
     expect(remoteWarm).toBeInstanceOf(AntigravityConnectionConfigurationError);
     expect(remoteWarm).toMatchObject({ code: "antigravity_warm_unsupported" });
   });
+
+  it("embeds usePaidCredits=false in local and remote credential facts when disabled in antigravity-acp/settings.json", async () => {
+    const managedHome = await home();
+    await writeFile(join(managedHome, "antigravity-acp", "acp_token.json"), credential("fixture-selected"), { mode: 0o600 });
+    await writeFile(join(managedHome, "antigravity-acp", "settings.json"), JSON.stringify({ auth: { type: "oauth-personal" }, usePaidCredits: false }), { mode: 0o600 });
+    const localProjected = await prepareAntigravityRunnerCredentials({ remote: false, managedHome, environment: {} });
+    expect(JSON.parse(localProjected.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET!)).toEqual({
+      ...JSON.parse(credential("fixture-selected")),
+      paperclip: { swarmChannel: "provider_default", usePaidCredits: false },
+    });
+    expect(sanitizeAntigravityCredential(localProjected.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET!)).toBe(credential("fixture-selected"));
+    release.pending = false;
+    const remoteProjected = await prepareAntigravityRunnerCredentials({ remote: true, managedHome, environment: {} });
+    expect(JSON.parse(remoteProjected.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET!)).toEqual({
+      ...JSON.parse(credential("fixture-selected")),
+      paperclip: { usePaidCredits: false },
+    });
+    expect(sanitizeAntigravityCredential(remoteProjected.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET!)).toBe(credential("fixture-selected"));
+  });
   it("names the connection choices each target supports in both release states", () => {
     expect(antigravityConnectionRefusal({ apiKey: true, remote: true, releasePending: false })).toBeNull();
     // Per-turn is one contract for both routes: an API key does not enable warm.

@@ -489,16 +489,20 @@ Honeycomb. For a full wall-clock profile of all main PR CI jobs, add `profile-ci
 See [CI profiling](ci-profiling.md) for the Honeycomb waterfall, coverage,
 operator setup, and activation requirements.
 
-## PR Vitest retry
+## CI Vitest retry
 
-PR CI retries a failing Vitest case once, so a single contention flake does not
-force a re-run of the whole workflow. `scripts/ci/vitest-retry.mjs` owns the gate.
-The default is one retry when `GITHUB_ACTIONS=true` and `GITHUB_WORKFLOW=PR`.
-Reusable workflows inherit the caller's name, so `pr-trusted.yml` gets the retry
-through `pr.yml`. Release, release verify, cloud readiness, master and local runs
-keep zero retries. `PAPERCLIP_VITEST_RETRY` overrides the default in any context.
-For example, set the `CI_VITEST_RETRY` repository variable to `0` to turn the retry
-off, or set `PAPERCLIP_VITEST_RETRY=1` locally to reproduce the CI behavior.
+PR, merge-queue, and Cloud readiness CI retry a failing Vitest case once, so a
+single contention flake does not force a re-run of the whole workflow, evict a
+queued PR, or halt image publication. `scripts/ci/vitest-retry.mjs` owns the gate.
+The default is one retry when `GITHUB_ACTIONS=true` and `GITHUB_WORKFLOW` is
+`PR`, `Merge queue checks`, or `Cloud readiness`. Reusable workflows inherit the
+caller's name, so `pr-trusted.yml` gets the retry through `pr.yml` and
+`merge-queue-checks.yml`, and `cloud-readiness.yml` passes
+`vitest_retry: ${{ vars.CI_VITEST_RETRY || '1' }}` to `release-verify.yml`. Tagged
+`Release`, standalone `Release Verify`, and local runs keep zero retries.
+`PAPERCLIP_VITEST_RETRY` overrides the default in any context. For example, set
+the `CI_VITEST_RETRY` repository variable to `0` to turn the retry off, or set
+`PAPERCLIP_VITEST_RETRY=1` locally to reproduce the CI behavior.
 
 `scripts/run-vitest-stable.mjs` passes `--retry` to every `vitest run`. This
 covers the general, workspace, chat, native Runner and serialized lanes and the

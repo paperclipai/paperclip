@@ -25,6 +25,7 @@ import { CHAT_FEATURE_SUITE } from "./chat-feature-cases.js";
 import { runChatFeatureFlow } from "./chat-feature-flow.js";
 import { needsChatCompletionProof, verifyChatCompletion, type ChatCompletionEvidence } from "./chat-completion-proof.js";
 import { chatRunEvidenceApi, readChatRuns, type OwnedChatRunEvidenceObserver } from "./chat-run-evidence-observer.js";
+import { submitChatComposer } from "./user-actions.js";
 
 export function retryChatCompletionObservation(error: unknown) {
   return !(error instanceof Error && error.message.startsWith("Chat completion proof:"));
@@ -359,7 +360,7 @@ export function assertChatHandoff(
     );
   }
 }
-export async function sendChatMessage(page: Page, message: string, remainingBudget?: () => number) {
+export async function sendChatMessage(page: Page, message: string, remainingBudget?: () => number, beforeSubmit?: () => Promise<void>) {
   const options = () => remainingBudget ? { timeout: remainingBudget() } : {};
   const composer = page.getByTestId("task-chat-composer-input").last();
   await expect(composer).toBeVisible(options());
@@ -367,7 +368,7 @@ export async function sendChatMessage(page: Page, message: string, remainingBudg
     .locator('[contenteditable="true"], textarea')
     .first()
     .fill(message, options());
-  await page.getByTestId("task-chat-composer-send").last().click(options());
+  await submitChatComposer(page, remainingBudget, beforeSubmit);
   remainingBudget?.();
 }
 
