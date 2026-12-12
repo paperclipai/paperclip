@@ -134,6 +134,31 @@ describePg("decisionService", () => {
     expect(wakes).toHaveLength(1);
   });
 
+  it.each(["target", "explicit"] as const)("creates a child of the %s parent without waiting on its own effect transaction", async parent => {
+    const parentId = parent === "explicit" ? originIssueId : targetIssueId;
+    const boundedDb = createDb(externalUrl ?? tempDb!.connectionString, {
+      maxConnections: 2, statementTimeoutMs: 1_000, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0,
+    });
+    try {
+      const svc = decisionService(boundedDb, { wakeOriginAgent: async () => {} });
+      const created = await svc.create({
+        companyId, actor: agentActor(), agentId, runId, title: "Create child?", body: "Body",
+        options: [{ id: "yes", label: "Yes", effects: [{ type: "create_issue", targetIssueId, staleness: "lenient",
+          draft: { title: "Child", ...(parent === "explicit" ? { parentId } : {}) } }] }],
+      });
+      const input = { id: created.id, optionId: "yes", decidedByUserId, userActor: boardActor() };
+      const result = await svc.decide(input);
+      expect(result.executionStatus).toBe("succeeded");
+      expect(result.executions[0]).toMatchObject({ status: "executed", result: { issueId: expect.any(String) } });
+      const children = await db.select().from(issues).where(eq(issues.parentId, parentId));
+      expect(children).toHaveLength(1);
+      expect(children[0]).toMatchObject({ id: result.executions[0]?.result?.issueId, companyId, title: "Child" });
+      const replay = await svc.decide(input);
+      expect(replay.executions[0]?.result).toEqual(result.executions[0]?.result);
+      expect(await db.select().from(issues).where(eq(issues.parentId, parentId))).toHaveLength(1);
+    } finally { await boundedDb.$client.end({ timeout: 1 }); }
+  });
+
   it("allows one double-decide winner and rejects the loser", async () => {
     // Repeating the same option is a valid replay if the first request already
     // won. Distinct choices exercise contention regardless of query scheduling.
