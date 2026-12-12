@@ -6,7 +6,7 @@ export interface LinkPreviewTarget {
   label: string;
 }
 
-export type LinkPreviewState = "unknown" | "open" | "draft" | "merged" | "closed" | "conflicts";
+export type LinkPreviewState = "unknown" | "open" | "draft" | "queued" | "merged" | "closed" | "conflicts";
 
 export interface LinkPreview {
   target: LinkPreviewTarget;

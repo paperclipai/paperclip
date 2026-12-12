@@ -645,6 +645,7 @@ const support = await getEmbeddedPostgresTestSupport();
         .from(executionWorkspaces)
         .where(eq(executionWorkspaces.id, workspace!.id));
       expect(failed.status).toBe("cleanup_failed");
+      expect(failed.cleanupReason).toMatch(/^issue_terminal \| /);
       expect(failed.metadata?.workspaceProviderRemoval).toBeUndefined();
       expect(failed.metadata?.terminalCleanupRetry).toMatchObject({ failures: 1, failure: { kind: "transport" },
         retryAt: new Date(clock + 300_000).toISOString() });
@@ -657,7 +658,26 @@ const support = await getEmbeddedPostgresTestSupport();
         .where(eq(executionWorkspaces.id, workspace!.id));
       expect(removed.metadata?.workspaceProviderRemoved).toBe(true);
       expect(removed.status).toBe("archived");
+      // The settled row still says the terminal reaper closed it. Reopening
+      // the task relies on this to restore the workspace before preparation.
+      expect(removed.cleanupReason).toBe("issue_terminal");
       expect(removed.metadata).not.toHaveProperty("terminalCleanupRetry");
+    });
+    it("settles a manually closed workspace's retried removal without marking it terminal-reaped", async () => {
+      const f = await fixture();
+      const workspace = await preparePluginWorkspace(db, f.workers, f.input);
+      f.loseRemoval();
+      await db
+        .update(executionWorkspaces)
+        .set({ status: "cleanup_failed", closedAt: new Date(), cleanupReason: "storage provider timed out" })
+        .where(eq(executionWorkspaces.id, workspace!.id));
+      await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, f.runId));
+      const [closed] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace!.id));
+      await expect(removePluginWorkspace(db, f.workers, closed!, "a".repeat(40))).rejects.toThrow("incomplete");
+      const [pending] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace!.id));
+      await removePluginWorkspace(db, f.workers, pending!, "a".repeat(40));
+      const [row] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace!.id));
+      expect(row).toMatchObject({ status: "archived", cleanupReason: null, metadata: { workspaceProviderRemoved: true } });
     });
     it("prepares a durable reference without a local checkout or agent allocation", async () => {
       const f = await fixture();
@@ -1784,6 +1804,125 @@ const support = await getEmbeddedPostgresTestSupport();
         .from(issues)
         .where(eq(issues.id, f.issueId));
       expect(detachedIssue.executionWorkspaceId).toBeNull();
+    });
+
+    it("disambiguates create branchName when an archived, active, or unmaterialized workspace in the same project already uses it", async () => {
+      const f = await fixture();
+      const baseBranch = "TASK-101-long-issue-title-branch-name-padded-to-exact-maximum-sanitized-length-for-collision-disambiguation-regression-0";
+      expect(baseBranch).toHaveLength(120);
+
+      // 1. First reservation gets the requested branchName verbatim.
+      const first = await preparePluginWorkspace(db, f.workers, {
+        ...f.input,
+        branchName: baseBranch,
+        branchMode: "create",
+      });
+      expect(first!.branchName).toBe(baseBranch);
+      expect(first!.name).toBe(baseBranch);
+      expect(f.calls.at(-1).operation.branchName).toBe(baseBranch);
+
+      // 2. Archive & remove the first workspace and detach it from the issue (reopen flow).
+      await db
+        .update(executionWorkspaces)
+        .set({
+          status: "archived",
+          closedAt: new Date(),
+          cleanupReason: "issue_terminal",
+          metadata: { ...first!.metadata, workspaceProviderRemoved: true },
+        })
+        .where(eq(executionWorkspaces.id, first!.id));
+      await db
+        .update(issues)
+        .set({ executionWorkspaceId: null })
+        .where(eq(issues.id, f.issueId));
+
+      const second = await preparePluginWorkspace(db, f.workers, {
+        ...f.input,
+        branchName: baseBranch,
+        branchMode: "create",
+      });
+      expect(second!.id).not.toBe(first!.id);
+      expect(second!.branchName).not.toBe(baseBranch);
+      expect(second!.branchName).toMatch(new RegExp(`-${second!.id.slice(0, 8)}$`));
+      expect(second!.branchName!.length).toBeLessThanOrEqual(120);
+      expect(second!.name).toBe(second!.branchName);
+      expect(f.calls.at(-1).operation.branchName).toBe(second!.branchName);
+
+      // 3. Re-preparing an existing workspace keeps its persisted branchName unchanged.
+      const reused = await preparePluginWorkspace(db, f.workers, {
+        ...f.input,
+        existingWorkspaceId: second!.id,
+        branchName: baseBranch,
+        branchMode: "create",
+      });
+      expect(reused!.branchName).toBe(second!.branchName);
+
+      // 4. An unmaterialized prior reservation (providerRef: null) also forces disambiguation
+      //    so fresh-continuation recovery after a remote branch_already_exists refusal picks a new name.
+      await db
+        .update(issues)
+        .set({ executionWorkspaceId: null })
+        .where(eq(issues.id, f.issueId));
+      const collidingBranch = "TASK-102-reopened-collision";
+      const [unmaterialized] = await db
+        .insert(executionWorkspaces)
+        .values({
+          companyId: f.companyId,
+          projectId: f.input.projectId,
+          projectWorkspaceId: f.input.projectWorkspaceId,
+          sourceIssueId: f.issueId,
+          mode: "isolated_workspace",
+          strategyType: "git_worktree",
+          name: collidingBranch,
+          providerType: "plugin",
+          providerRef: null,
+          branchName: collidingBranch,
+          status: "idle",
+          metadata: { workspaceProviderOwner: f.pluginId, workspaceProviderBranchMode: "create" },
+        })
+        .returning();
+      const third = await preparePluginWorkspace(db, f.workers, {
+        ...f.input,
+        branchName: collidingBranch,
+        branchMode: "create",
+      });
+      expect(third!.id).not.toBe(unmaterialized!.id);
+      expect(third!.branchName).toBe(`${collidingBranch}-${third!.id.slice(0, 8)}`);
+      expect(f.calls.at(-1).operation.branchName).toBe(third!.branchName);
+    });
+
+    it("keeps requested branchName unchanged for existing branchMode or collisions in another project", async () => {
+      const f1 = await fixture();
+      const sharedBranch = "TASK-103-shared-name";
+      const first = await preparePluginWorkspace(db, f1.workers, {
+        ...f1.input,
+        branchName: sharedBranch,
+        branchMode: "create",
+      });
+      expect(first!.branchName).toBe(sharedBranch);
+
+      // Different project in the same company has its own repository volume, so no disambiguation.
+      const f2 = await fixture(f1.companyId);
+      const otherProject = await preparePluginWorkspace(db, f2.workers, {
+        ...f2.input,
+        branchName: sharedBranch,
+        branchMode: "create",
+      });
+      expect(otherProject!.branchName).toBe(sharedBranch);
+
+      // Same project with branchMode: "existing" intentionally targets the existing branch.
+      await db
+        .update(issues)
+        .set({ executionWorkspaceId: null })
+        .where(eq(issues.id, f1.issueId));
+      const existingBranchWs = await preparePluginWorkspace(db, f1.workers, {
+        ...f1.input,
+        branchName: sharedBranch,
+        branchMode: "existing",
+      });
+      expect(existingBranchWs!.branchName).toBe(sharedBranch);
+      expect(f1.calls.at(-1).operation.branchName).toBe(sharedBranch);
+      expect(f1.calls.at(-1).operation.branchMode).toBe("existing");
     });
   },
 );

@@ -23,6 +23,7 @@ concurrency:
 
 jobs:
   macos_runner_runtime:
+    if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event.merge_group.base_ref == 'refs/heads/master'
     uses: ./.github/workflows/macos-runner-runtime.yml
     permissions:
       contents: read

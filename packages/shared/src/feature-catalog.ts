@@ -158,7 +158,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableChatConnectors: {
     title: "Chat connectors",
     description:
-      "Show experimental chat connector setup and task conversation controls. Existing connections keep running when hidden; AgentMail, GitHub review bots, and tool connectors are unaffected.",
+      "Show experimental chat connector setup and task conversation controls. Existing connections keep running when hidden; AgentMail, GitHub review bots, Speko voice, and tool connectors are unaffected.",
     tier: "managed",
     cloudDefault: true,
     selfHostedDefault: false,
@@ -197,14 +197,6 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     tier: "managed",
     cloudDefault: true,
     selfHostedDefault: true,
-  },
-  enableCases: {
-    title: "Cases",
-    description:
-      "Durable work products that tasks create and iterate on. Adds the Cases tab and the agent case API.",
-    tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
   },
   enableAgentChat: {
     title: "Agent Chat (compatibility)",

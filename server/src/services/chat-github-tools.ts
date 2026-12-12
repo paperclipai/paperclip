@@ -101,7 +101,7 @@ export const GITHUB_BOT_TOOLS = [
     name: "submit_review",
     title: "Submit a review assessment",
     description:
-      "Submit a structured assessment for this task's exact PR head. Use begin_review before starting an explicitly requested review. Paperclip validates coverage and score, publishes allowed summary/findings, and computes the Paperclip Review check. Coverage reviewedPaths and omittedPaths name only allowed changed files from read_pull_request(files); describe additional context in the rationale. Follow the schema length limits. Incomplete analysis cannot pass. This never formally approves a PR. Transient publication failures retry automatically. A received result or failed result with receipt.retryable=true remains queued; do not claim publication yet. After a timeout, repeat the exact call to recover its durable receipt. Do not begin another review or revise the assessment just to retry publication.",
+      "Submit a structured assessment for this task's exact PR head. Use begin_review before starting an explicitly requested review. Paperclip validates coverage and score, publishes allowed summary/findings, and computes the Paperclip Review check. Coverage reviewedPaths and omittedPaths name only allowed changed files from read_pull_request(files); describe additional context in the rationale. For complete: true, coverage.reviewedPaths must include every non-excluded changed file from read_pull_request(files) (including files inspected and deemed out-of-scope) and coverage.omittedPaths must be empty; submit complete: false if any changed files could not be reviewed. Follow the schema length limits. Incomplete analysis cannot pass. This never formally approves a PR. Transient publication failures retry automatically. A received result or failed result with receipt.retryable=true remains queued; do not claim publication yet. After a timeout, repeat the exact call to recover its durable receipt. Do not begin another review or revise the assessment just to retry publication.",
     risk: "write",
     // Share the input contract with server validation so discovery includes every
     // length/array bound; hidden limits caused real agents to abandon publication.
@@ -298,31 +298,41 @@ export async function githubBotToolsForSession(
     }).onConflictDoNothing().returning();
     if (entry) rows.push({ ...row, entry });
   }
-  return rows
-    .filter(
-      (row) =>
-        row.configuration.toolsEnabled &&
-        ["active", "verifying"].includes(row.endpoint.status) &&
-        GITHUB_BOT_TOOLS.some(
-          (tool) => row.entry.name === `github_bot:${tool.name}`,
-        ),
-    )
-    .map(({ endpoint, connection, entry }) => ({
-      name: `github-bot.${endpoint.id}:${entry.toolName}`,
-      displayName: entry.title ?? entry.toolName,
-      description: entry.description ?? "",
-      parametersSchema: entry.inputSchema,
-      pluginId: `github-bot:${endpoint.id}`,
-      providerType: "paperclip_github_chat",
-      risk: entry.riskLevel === "read" ? "read" : "write",
-      applicationId: connection.applicationId,
-      applicationKey: "github-chat",
-      applicationDisplayName: "GitHub bot",
-      connectionId: connection.id,
-      catalogEntryId: entry.id,
-      upstreamToolName: entry.toolName,
-      providerMetadata: { endpointId: endpoint.id },
-    }));
+  // Serve canonical in-code titles and descriptions for active builtin tools
+  // so existing bots pick up updated guidance without re-saving bot config or
+  // mutating saved permissions/quarantine, while keeping parametersSchema
+  // pinned to the reviewed catalog entry so it matches stored schemaHash.
+  const builtinByName = new Map<string, (typeof GITHUB_BOT_TOOLS)[number]>(
+    GITHUB_BOT_TOOLS.map((tool) => [`github_bot:${tool.name}`, tool] as const),
+  );
+  return rows.flatMap(({ endpoint, connection, entry, configuration }) => {
+    const builtin = builtinByName.get(entry.name);
+    if (
+      !builtin ||
+      !configuration.toolsEnabled ||
+      !["active", "verifying"].includes(endpoint.status)
+    ) {
+      return [];
+    }
+    return [
+      {
+        name: `github-bot.${endpoint.id}:${entry.toolName}`,
+        displayName: builtin.title,
+        description: builtin.description,
+        parametersSchema: entry.inputSchema,
+        pluginId: `github-bot:${endpoint.id}`,
+        providerType: "paperclip_github_chat" as const,
+        risk: entry.riskLevel === "read" ? ("read" as const) : ("write" as const),
+        applicationId: connection.applicationId,
+        applicationKey: "github-chat",
+        applicationDisplayName: "GitHub bot",
+        connectionId: connection.id,
+        catalogEntryId: entry.id,
+        upstreamToolName: entry.toolName,
+        providerMetadata: { endpointId: endpoint.id },
+      },
+    ];
+  });
 }
 
 /** Only a run on the endpoint's bound task may realize its channel tools. */

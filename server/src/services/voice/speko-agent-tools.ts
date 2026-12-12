@@ -7,7 +7,6 @@ import { boundRunIssueId } from "../run-task-binding.js";
 import { chatVoiceCallbacks, instanceUserRoles, companyMemberships } from "@paperclipai/db";
 import type { VoiceCaller } from "./voice-session-store.js";
 import { z } from "zod";
-import { instanceSettingsService } from "../instance-settings.js";
 const SPEKO_TOOLS = [{
   name: "call_my_phone",
   description: "Call the responsible person's saved, opted-in phone number to tell them something or discuss this task with the assigned Paperclip agent. Pass message with the concise update or question to speak immediately when they answer. Requires that person's callback opt-in. Never chooses another recipient, cancels work or grants approvals. Do not redial an uncertain attempt.",
@@ -37,7 +36,6 @@ export function registerSpekoVoiceRuntime(db: Db, start: (binding: Binding, invo
   return () => { if (runtimes.get(db) === start) runtimes.delete(db); };
 }
 async function resolveAuthority(db: Db, session: SpekoTaskSession, endpointId: string) {
-  if (!(await instanceSettingsService(db).getExperimental()).enableChatConnectors) throw forbidden("Voice connections are disabled");
   if (!runtimes.has(db) || !session.agentId || !session.runId || !session.issueId) throw forbidden("Speko tools require an active task run");
   const { run, context } = await captureRunIdentity(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId }, { readScope: "task_authorization" });
   if (boundRunIssueId(run) !== session.issueId || !run.responsibleUserId || session.identityContextId && session.identityContextId !== context?.id) throw forbidden("The accepted requester or task changed");
@@ -276,7 +274,6 @@ export async function spekoToolsForSession(db: Db, session: SpekoTaskSession): P
 /** Instructions are assigned for browser voice as well as phone callbacks.
  * No caller phone number, provider identity, or credential enters the bundle. */
 export async function spekoAssignedResources(db: Db, binding: { companyId: string; agentId: string }) {
-  if (!(await instanceSettingsService(db).getExperimental()).enableChatConnectors) return [];
   return db.select({ id: chatEndpoints.id, connectionId: chatEndpoints.connectionId })
     .from(chatEndpoints)
     .innerJoin(toolConnections, and(eq(toolConnections.id, chatEndpoints.connectionId), eq(toolConnections.companyId, binding.companyId), eq(toolConnections.enabled, true), eq(toolConnections.status, "active")))

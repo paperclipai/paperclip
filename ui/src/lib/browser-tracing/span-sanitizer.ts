@@ -150,7 +150,6 @@ const API_ROUTE_RULES: ReadonlyArray<{ readonly pattern: string; readonly route:
   { pattern: "/issues/:id/external-objects", route: "/issues/:id/external-objects" },
   { pattern: "/issues/:id/runner-goal", route: "/issues/:id/runner-goal" },
   { pattern: "/issues/:id/watchdog", route: "/issues/:id/watchdog" },
-  { pattern: "/issues/:id/cases", route: "/issues/:id/cases" },
   { pattern: "/issues/:id/browsers", route: "/issues/:id/browsers" },
   { pattern: "/issues/:id/*", route: "/issues/:id/other" },
 
@@ -195,8 +194,6 @@ const API_ROUTE_RULES: ReadonlyArray<{ readonly pattern: string; readonly route:
   { pattern: "/decisions/:id/*", route: "/decisions/:id/other" },
   { pattern: "/projects/:id", route: "/projects/:id" },
   { pattern: "/projects/:id/*", route: "/projects/:id/other" },
-  { pattern: "/cases/:id", route: "/cases/:id" },
-  { pattern: "/cases/:id/*", route: "/cases/:id/other" },
   { pattern: "/routines/:id", route: "/routines/:id" },
   { pattern: "/routines/:id/*", route: "/routines/:id/other" },
   { pattern: "/execution-workspaces/:id", route: "/execution-workspaces/:id" },

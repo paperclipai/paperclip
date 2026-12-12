@@ -4954,7 +4954,10 @@ fn codex_question_set(
             "answerMode": if canonical_options.is_empty() { "text" } else { "single_select" },
             "options": canonical_options,
         });
-        if question.get("isOther").and_then(Value::as_bool) == Some(true) {
+        if !options.is_empty()
+            && question.get("isOther").and_then(Value::as_bool) != Some(false)
+            && question.get("allowOther").and_then(Value::as_bool) != Some(false)
+        {
             canonical_question
                 .as_object_mut()
                 .expect("canonical question is an object")
@@ -5071,7 +5074,10 @@ fn codex_question_response(
         let custom = answer.get("customText");
         let values = if question.get("answerMode").and_then(Value::as_str) == Some("single_select")
         {
-            if text.is_some() || (selected.is_some() && custom.is_some()) {
+            if text.is_some()
+                || (custom.is_some()
+                    && selected.is_some_and(|ids| ids.as_array().is_none_or(|ids| !ids.is_empty())))
+            {
                 return Err(LocalRunnerError::invalid(format!(
                     "{id} must contain one selected option or one custom answer"
                 )));
@@ -6608,6 +6614,22 @@ done
         )
         .unwrap();
         assert_eq!(native["answers"]["environment"]["answers"][0], "Staging");
+        let written = codex_question_response(
+            &pending,
+            &json!({
+                "schema": "paperclip.question_response.v1",
+                "answers": {"environment": {"selectedOptionIds": [], "customText": "Preview only"}}
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            written["answers"]["environment"]["answers"],
+            json!(["Preview only"])
+        );
+        let (_, closed, _) = codex_question_set(&json!(42), &json!({"questions":[{
+            "id": "where", "question": "Where?", "isOther": false, "options": [{"label": "Staging"}]
+        }]})).unwrap();
+        assert!(closed["questions"][0].get("customAnswer").is_none());
         assert!(codex_question_response(
             &pending,
             &json!({

@@ -12,7 +12,7 @@ export const QUERY_CACHE_MAX_AGE = 24 * 60 * 60 * 1000;
 export const QUERY_CACHE_MAX_ISSUES = 20;
 const MAX_LINK_PREVIEWS = 100;
 const MAX_RECORD_BYTES = 2 * 1024 * 1024;
-const REVISION_PREFIX = "paperclip:query-cache-revision:";
+export const REVISION_PREFIX = "paperclip:query-cache-revision:";
 const controllers = new WeakMap<QueryClient, { clear: () => void; open?: (issueId: string) => void }>();
 /** Per client: each restored query's hash and the read time it was restored with. */
 const restoredReads = new WeakMap<QueryClient, Map<string, number>>();
@@ -149,6 +149,48 @@ export function isRestoredSavedRead(client: QueryClient, key: readonly unknown[]
 /** Records that the task page opened this task, which ranks it for the saved recent tasks. */
 export function recordTaskOpen(client: QueryClient, issue: { id: string }) {
   controllers.get(client)?.open?.(issue.id);
+}
+
+/**
+ * Revokes the saved reads of every account except `keepUserId` (all of them
+ * when it is null) through the same protocol as sign-out: each revoked account
+ * gets a new revision and a published clear token, so no tab can restore or
+ * re-save its records, and the records are removed. Use it when the server
+ * reports another account, or none, than the one whose reads are saved.
+ */
+export function revokeSavedReads(
+  keepUserId: string | null,
+  previousOwners: Iterable<string> = [],
+  storage: CacheStorage | null = browserStorage(),
+) {
+  if (!storage) return;
+  try {
+    // A tab's own session listener can remove a previous owner's records
+    // before this runs, so the caller names that owner explicitly: its
+    // revision and clear token are still published to the other tabs.
+    const users = new Set<string>(previousOwners);
+    // The active owner is read before anything is removed: its records may
+    // already be gone, but its revision and clear token must still change.
+    const active = storage.getItem(QUERY_CACHE_ACTIVE);
+    if (active) users.add(active);
+    for (const key of storageKeys(storage)) {
+      if (!key.startsWith(QUERY_CACHE_PREFIX) || key === QUERY_CACHE_ACTIVE) continue;
+      const encoded = key.slice(QUERY_CACHE_PREFIX.length).split(":")[0];
+      try { users.add(decodeURIComponent(encoded!)); } catch { storage.removeItem(key); }
+    }
+    for (const userId of users) {
+      if (userId === keepUserId) continue;
+      const token = createUuid();
+      try {
+        storage.setItem(`${REVISION_PREFIX}${encodeURIComponent(userId)}`, token);
+        storage.setItem(QUERY_CACHE_CLEARED, JSON.stringify({ token, userId }));
+      } catch { /* Records are still removed below. */ }
+      removeUserRecords(storage, userId);
+    }
+    if (active !== null && active !== keepUserId) storage.removeItem(QUERY_CACHE_ACTIVE);
+  } catch {
+    // Storage can be unavailable (private windows). Nothing was saved then.
+  }
 }
 
 export function clearPersistedQueryCache(client: QueryClient) {

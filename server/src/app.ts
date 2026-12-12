@@ -148,9 +148,6 @@ import { createManagedChannelPoolWorker } from "./services/headless-channel-admi
 import { createScheduledBoardPostsWorker } from "./services/headless-events-schedules-interactions.js";
 import { linkPreviewRoutes } from "./routes/link-previews.js";
 import { issueTreeControlRoutes } from "./routes/issue-tree-control.js";
-import { caseRoutes } from "./routes/cases.js";
-import { caseHandoffRoutes } from "./routes/case-handoffs.js";
-import { workflowRoutes } from "./routes/workflows.js";
 import { fileResourceRoutes } from "./routes/file-resources.js";
 import { createRemoteWorkspaceFiles } from "./services/remote-workspace-files.js";
 import { createSavedWorkspaceLoader } from "./services/remote-workspaces.js";
@@ -938,9 +935,6 @@ export async function createApp(
   api.use(projectToolRoutes(db));
   api.use(taskWorkspaceRoutes(db));
   api.use(projectRoutes(db));
-  api.use(caseRoutes(db, opts.storageService));
-  api.use(caseHandoffRoutes(db));
-  api.use(workflowRoutes(db));
   api.use(issueTreeControlRoutes(db, { pluginWorkerManager: workerManager }));
   api.use(fileResourceRoutes(db, { remoteFiles: createRemoteWorkspaceFiles(db, {
     environmentRuntime: environmentRuntimeService(db, { pluginWorkerManager: workerManager }),
@@ -1052,6 +1046,12 @@ export async function createApp(
   const toolGateway = createToolGatewayService(db, {
     budgetHooks: { cancelWorkForScope: heartbeatService(db, { pluginWorkerManager: workerManager }).cancelBudgetScopeWork },
     onToolActionSettled: (id) => toolActionDeliveries.deliver(id),
+    // Suppress synthetic recovery of the superseded review. The normal Stop
+    // lifecycle still releases and reconsiders saved inputs.
+    stopSupersededGitHubReviewRun: (runId) => heartbeatService(db, { pluginWorkerManager: workerManager }).cancelRun(
+      runId, "A replacement GitHub review is queued for the current head",
+      { errorCode: "github_review_superseded", expectedStatus: "running", suppressImmediateRecovery: true },
+    ),
     pluginToolDispatcher: toolDispatcher,
     deploymentMode: opts.deploymentMode,
     deploymentExposure: opts.deploymentExposure,

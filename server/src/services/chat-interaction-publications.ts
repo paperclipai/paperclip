@@ -190,7 +190,7 @@ export function nativeChatQuestion(
 export function nativeChatCustomQuestion(interaction: AskUserQuestionsInteraction): AskUserQuestionsQuestion | null {
   const question = interaction.payload.questions[0];
   if (interaction.payload.questions.length !== 1 || !question || question.selectionMode !== "single" || !question.allowOther ||
-      !interaction.payload.questionSet?.questions[0]?.customAnswer) return null;
+      !interaction.payload.questionSet?.questions[0]?.customAnswer?.enabled) return null;
   const options = question.options.filter(option => !option.freeText);
   return options.length > 0 && options.length <= 100 ? { ...question, options } : null;
 }

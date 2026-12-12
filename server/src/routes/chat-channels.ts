@@ -136,7 +136,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     provider: string,
     experimental: { enableChatConnectors: boolean },
   ) {
-    const enabled = provider === "agentmail" || provider === "github" || experimental.enableChatConnectors;
+    const enabled = provider === "agentmail" || provider === "github" || provider === "speko" || experimental.enableChatConnectors;
     if (!enabled) throw forbidden("This connector is not enabled on this instance");
   }
 
@@ -144,7 +144,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     provider: string,
     experimental: { enableChatConnectors: boolean },
   ) {
-    if (provider === "agentmail" || provider === "github") return;
+    if (provider === "agentmail" || provider === "github" || provider === "speko") return;
     if (experimental.enableChatConnectors) return;
     throw forbidden("Chat connectors is turned off on this instance, so this chat endpoint cannot be created. An instance admin turns it on in Experimental settings at /<prefix>/company/settings/instance/experimental. Agents cannot change instance settings.");
   }

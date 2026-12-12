@@ -46,3 +46,27 @@ overrides:
   # Parsers and highlighters must share NodeProp IDs from one Lezer instance.
   # Mixed copies can interpret unrelated node metadata as highlighting tags.
   "@lezer/common": "^1.5.2"
+  # Patched floors for transitive dependencies whose parents pin an older
+  # release. Remove an entry once every parent allows the patched version.
+  # Exact versions (qs, ws) are the newest releases old enough for the
+  # lockfile refresh's release-age check; widen them once newer ones qualify.
+  "body-parser@>=2.0.0 <2.4.0": "^2.4.0"
+  "follow-redirects@<1.16.2": "^1.16.2"
+  "undici@>=6.0.0 <6.29.1": "^6.29.1"
+  "undici@>=7.0.0 <7.30.1": "^7.30.1"
+  "undici@>=8.0.0 <8.12.2": "^8.12.2"
+  "js-yaml@>=4.0.0 <4.3.2": "^4.3.2"
+  "zod@>=4.0.0 <4.6.6": "^4.6.6"
+  "react-router@>=7.0.0 <7.18.5": "^7.18.5"
+  "react-router-dom@>=7.0.0 <7.18.5": "^7.18.5"
+  "proxy-addr@<2.0.8": "^2.0.8"
+  "path-to-regexp@>=8.0.0 <8.4.0": "^8.4.0"
+  "fast-uri@>=3.0.0 <3.1.7": "^3.1.7"
+  "cross-spawn@>=7.0.0 <7.1.1": "^7.1.1"
+  "source-map-js@<1.2.2": "^1.2.2"
+  "hono@<4.13.16": "^4.13.16"
+  "@hono/node-server@>=2.0.0 <2.1.6": "^2.1.6"
+  "fast-copy@>=4.0.0 <4.1.0": "^4.1.0"
+  "ip-address@>=10.0.0 <10.7.4": "^10.7.4"
+  "qs@>=6.0.0 <6.16.1": "6.17.1"
+  "ws@>=8.0.0 <9.0.0": "8.23.1"
