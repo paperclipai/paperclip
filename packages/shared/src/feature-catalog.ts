@@ -276,6 +276,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableRecords: {
+    title: "Record Databases",
+    description:
+      "Show the experimental Record Databases web UI (/records) for browsing and editing typed company databases, Table and Board views, two-way relations, files, and Markdown record pages. Agent APIs, CLI commands, and Runner access remain available when hidden.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableExternalObjects: {
     title: "External Objects",
     description:

@@ -1223,7 +1223,10 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   background: transparent;
 }
 .scrollbar-while-scrolling::-webkit-scrollbar-track,
-.scrollbar-while-scrolling::-webkit-scrollbar-thumb {
+.scrollbar-while-scrolling::-webkit-scrollbar-thumb,
+.dark .scrollbar-while-scrolling:not([data-scroll-active="true"])::-webkit-scrollbar-track,
+.dark .scrollbar-while-scrolling:not([data-scroll-active="true"])::-webkit-scrollbar-thumb,
+.dark .scrollbar-while-scrolling:not([data-scroll-active="true"])::-webkit-scrollbar-thumb:hover {
   background: transparent;
 }
 .scrollbar-while-scrolling[data-scroll-active="true"] {

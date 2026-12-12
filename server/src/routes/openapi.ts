@@ -29,6 +29,7 @@ import {
   experimentalApiPaths,
   experimentalApiQueries,
 } from "./experimental-api-paths.js";
+import { registerRecordOpenApiRoutes } from "./openapi-records.js";
 import { Router } from "express";
 import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema, onboardingTelemetryEventSchema } from "@paperclipai/shared";
 import { z } from "zod";
@@ -14990,3 +14991,5 @@ for (const route of [
     },
   });
 }
+
+registerRecordOpenApiRoutes(registerCurrentRoute, r);
