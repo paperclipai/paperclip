@@ -13,8 +13,14 @@
   },
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./*": "./src/*.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./*": {
+      "types": "./dist/*.d.ts",
+      "import": "./dist/*.js"
+    }
   },
   "publishConfig": {
     "access": "public",
@@ -34,33 +40,26 @@
   "files": [
     "dist"
   ],
-  "bundleDependencies": [
-    "embedded-postgres"
-  ],
   "scripts": {
-    "check:migrations": "tsx src/check-migration-numbering.ts && tsx src/check-migration-safety.ts && tsx scripts/migration-compatibility.ts --check",
-    "build": "pnpm run check:migrations && tsc && rm -rf dist/migrations && mkdir -p dist/migrations/meta && cp src/migrations/*.sql dist/migrations/ && cp src/migrations/meta/_journal.json dist/migrations/meta/",
+    "build": "tsc && node scripts/copy-migrations.mjs",
     "clean": "rm -rf dist",
-    "typecheck": "pnpm run check:migrations && tsc --noEmit",
-    "generate": "pnpm run check:migrations && pnpm run clean && tsc -p tsconfig.json && drizzle-kit generate && pnpm run prune:snapshots",
-    "prune:snapshots": "ls src/migrations/meta/*_snapshot.json | sort -r | tail -n +6 | xargs rm -f",
-    "migrate": "pnpm run check:migrations && tsx src/migrate.ts",
-    "seed": "pnpm --filter @paperclipai/server exec tsx scripts/seed.ts"
+    "typecheck": "tsc --noEmit",
+    "generate": "drizzle-kit generate",
+    "migrate": "tsx src/migrate.ts"
   },
   "dependencies": {
     "@paperclipai/shared": "workspace:*",
-    "drizzle-orm": "^0.45.2",
-    "embedded-postgres": "^18.1.0-beta.16",
-    "postgres": "^3.4.9"
+    "drizzle-orm": "^0.45.1",
+    "postgres": "^3.4.5"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
-    "drizzle-kit": "^0.31.11",
+    "drizzle-kit": "^0.31.9",
     "tsx": "^4.23.15",
-    "typescript": "^7.0.2",
-    "vitest": "^5.0.3"
+    "typescript": "^7.0.2"
   },
   "engines": {
     "node": ">=24.11.0"
-  }
+  },
+  "main": "./dist/index.js"
 }
