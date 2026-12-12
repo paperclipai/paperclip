@@ -118,12 +118,12 @@ export interface SandboxManagedRuntimeAssetProvisionContext {
  * builds per asset: `stageFiles` become additional `files` mappings placed
  * alongside the asset tar, and `postUploadCommand` becomes the operation's
  * ordered `postUploadCommands`. See {@link SandboxPostUploadCommand} for the
- * command-origin / confinement security contract (C1–C3).
+ * command-origin / confinement security contract (C1â€“C3).
  */
 export interface SandboxManagedRuntimeAssetProvision {
   /**
    * Extra files placed into `runtimeRootDir` (alongside the asset tar) before
-   * the post-upload command runs — typically helper scripts the command
+   * the post-upload command runs â€” typically helper scripts the command
    * invokes. Contents may be raw bytes or a UTF-8 string.
    */
   stageFiles?: { name: string; contents: Buffer | string }[];
@@ -181,9 +181,9 @@ export interface SandboxManagedRuntimeAsset {
  *   today's fixed heavy-directory excludes.
  * - `failed`: the Git read failed, timed out, breached a parse bound, or
  *   returned output the resolver could not safely re-relativize. The project
- *   is NOT staged (fail closed) — every site records it as a per-project
+ *   is NOT staged (fail closed) â€” every site records it as a per-project
  *   failure instead of shipping it unfiltered. `reason` is always one of
- *   {@link REFERENCED_SOURCE_IGNORE_FAILURE_REASONS} — never a raw Git or tar
+ *   {@link REFERENCED_SOURCE_IGNORE_FAILURE_REASONS} â€” never a raw Git or tar
  *   diagnostic, an absolute host path, or a basename.
  */
 export type ReferencedSourceIgnoreResolution =
@@ -195,7 +195,7 @@ export type ReferencedSourceIgnoreResolution =
  * The fixed, allowlisted failure categories a `failed`
  * {@link ReferencedSourceIgnoreResolution} reports as `reason`. This is the
  * ENTIRE vocabulary: no absolute host path, no basename, no opaque token, and
- * no raw Git or tar stderr ever reaches `reason` — only one of these three
+ * no raw Git or tar stderr ever reaches `reason` â€” only one of these three
  * stable strings, chosen once at the single construction point in
  * `resolveReferencedSourceIgnore`. A `failed` resolution always prevents
  * staging and is always re-resolved before its next use, so two different
@@ -204,7 +204,7 @@ export type ReferencedSourceIgnoreResolution =
  * fail-closed decision.
  */
 export const REFERENCED_SOURCE_IGNORE_FAILURE_REASONS = {
-  /** A Git read failed, timed out, was cancelled, or returned malformed output — including a saturated scan queue that never recovered after its retries. */
+  /** A Git read failed, timed out, was cancelled, or returned malformed output â€” including a saturated scan queue that never recovered after its retries. */
   scanFailed: "git-ignore-scan-failed",
   /** The parsed ignored-entry count or total UTF-8 byte size breached its bound (see `readReferencedSourceGitIgnoredPaths`). */
   limitExceeded: "git-ignore-scan-limit-exceeded",
@@ -221,10 +221,10 @@ export const REFERENCED_SOURCE_IGNORE_FAILURE_REASONS = {
  *
  * Additional sources are plain trees only. They never carry the anchor
  * workspace's git-history, overlay, or `.paperclip-runtime` preservation
- * semantics — those stay anchor-only.
+ * semantics â€” those stay anchor-only.
  *
  * `ignoreResolution` is required so every construction site must supply it
- * explicitly — a caller cannot default to the unfiltered legacy behavior by
+ * explicitly â€” a caller cannot default to the unfiltered legacy behavior by
  * omission. Resolve it once per project with `resolveReferencedSourceIgnore`.
  */
 export interface SandboxAdditionalSource {
@@ -240,7 +240,7 @@ export interface SandboxAdditionalSource {
  * path containing e.g. `*` could exclude unrelated sibling files that
  * happen to match the resulting glob. GNU tar and bsdtar both honor a
  * backslash as a `fnmatch` escape character, so this is not command
- * injection — `createTarballFromDirectory` and the SSH tar equivalent both
+ * injection â€” `createTarballFromDirectory` and the SSH tar equivalent both
  * pass `--exclude` values as argument-vector entries, never through a shell.
  */
 export function escapeTarExcludeLiteral(entry: string): string {
@@ -262,18 +262,18 @@ export function referencedSourceIgnoreExcludeEntries(resolution: ReferencedSourc
  * Compute the relative position of `localPath` under a Git `toplevel`
  * directory, as a POSIX path with no leading or trailing slash. Returns `""`
  * when `localPath` IS the toplevel. Returns `null` when the relation is not a
- * plain descendant — `localPath` escapes upward from `toplevel`, resolves to
+ * plain descendant â€” `localPath` escapes upward from `toplevel`, resolves to
  * an absolute/rooted result (a different filesystem root), or the two paths
  * are otherwise not comparable. The caller treats `null` as a resolution
  * failure (fail closed), never as "nothing to exclude".
  */
 /**
  * Physical (symlink-resolved) form of a path, falling back to the plain
- * resolved form when realpath fails (e.g. the path vanished mid-run — the
+ * resolved form when realpath fails (e.g. the path vanished mid-run â€” the
  * downstream descendant check then fails closed on the string form).
  * Git prints physical toplevels, so both sides of the descendant comparison
  * must be physical too; comparing a logical path against a physical one makes
- * any symlinked project or temp directory (macOS `/var` → `/private/var`)
+ * any symlinked project or temp directory (macOS `/var` â†’ `/private/var`)
  * fail resolution spuriously.
  */
 async function physicalPath(input: string): Promise<string> {
@@ -298,8 +298,8 @@ function relativizeUnderGitToplevel(input: { toplevel: string; localPath: string
  * Re-relativize root-relative ignored paths (as `readReferencedSourceGitIgnoredPaths`
  * reports them, from the repository toplevel) to `offset`, the position of
  * the referenced project's `localPath` under that toplevel. Keeps only the
- * entries that are `offset` itself or a descendant of it — an ignored path
- * elsewhere in the repository does not apply to this project's staged tree —
+ * entries that are `offset` itself or a descendant of it â€” an ignored path
+ * elsewhere in the repository does not apply to this project's staged tree â€”
  * and strips the `offset` prefix so the result matches the tar member
  * namespace, which is `localPath`-relative.
  */
@@ -318,7 +318,7 @@ function reRelativizeIgnoredPathsToLocalPath(input: { ignoredPaths: string[]; of
  * Bounded backoff before each retry of a saturated Git scan: none before the
  * first attempt, 1 second before the second, 2 seconds before the third. Three
  * total attempts (the first plus these two retries) is a liveness parameter,
- * not a security control — the retry only ever fires for the scheduler's
+ * not a security control â€” the retry only ever fires for the scheduler's
  * typed saturation code (see {@link isWorkspaceGitScanSaturatedError}).
  */
 const REFERENCED_SOURCE_IGNORE_SCAN_RETRY_DELAYS_MS = [1_000, 2_000] as const;
@@ -361,7 +361,7 @@ async function retryWorkspaceRestoreBeforeHostWrite(
 /**
  * True only when `error` carries the workspace Git scan scheduler's typed
  * saturation code on its `code` property. Matches the code alone, never
- * message text — a message can change wording without changing meaning, and
+ * message text â€” a message can change wording without changing meaning, and
  * matching text would silently stop retrying (or start retrying the wrong
  * failure) the moment it did.
  */
@@ -390,19 +390,19 @@ function isCheckpointCaptureCapacityError(error: unknown): boolean {
  *
  * Fails closed: a Git read error, a timeout, malformed output, a parse-bound
  * breach, or a `localPath` that is not a plain descendant of its own Git
- * toplevel all return `failed`, never an empty ignore list — an empty list
+ * toplevel all return `failed`, never an empty ignore list â€” an empty list
  * means "resolved, nothing extra to exclude", which is a different claim than
  * "the resolution did not run".
  *
  * Retries ONLY a saturated scan queue (the shared workspace Git operation
- * scheduler rejecting before spawn because it is at capacity) — a liveness
+ * scheduler rejecting before spawn because it is at capacity) â€” a liveness
  * condition, not an integrity one. Three attempts total, with the bounded
  * backoff in {@link REFERENCED_SOURCE_IGNORE_SCAN_RETRY_DELAYS_MS}, retried
  * through the same registered scheduler every time. No direct-spawn fallback
  * exists: bypassing the scheduler would defeat the process-wide concurrency
- * limit it enforces. Every other failure — timeout, cancellation, an output
+ * limit it enforces. Every other failure â€” timeout, cancellation, an output
  * limit, a permission error, malformed output, a real Git failure, or a bound
- * breach — makes exactly one attempt and fails closed immediately.
+ * breach â€” makes exactly one attempt and fails closed immediately.
  */
 export async function resolveReferencedSourceIgnore(localPath: string): Promise<ReferencedSourceIgnoreResolution> {
   let scan: Awaited<ReturnType<typeof readReferencedSourceGitIgnoredPaths>> = null;
@@ -459,7 +459,7 @@ export interface SandboxSyncOptions {
 }
 
 /**
- * A single source→target file or directory transfer within a sync operation.
+ * A single sourceâ†’target file or directory transfer within a sync operation.
  * Mirrors the plugin SDK `PluginSyncFileMapping`; kept as a local structural
  * type so `adapter-utils` does not depend on the plugin SDK. For `syncIn`,
  * `sourcePath` is a host path and `targetPath` a sandbox path; for `syncOut` the
@@ -508,13 +508,13 @@ export interface SandboxSyncFileMapping {
  * within {@link SandboxSyncOperation.postUploadCommands} and executed in array
  * order, fail-fast (first non-zero exit or timeout aborts the operation).
  *
- * SECURITY — command origin (Stage-1 design review, condition C1). `command` is
+ * SECURITY â€” command origin (Stage-1 design review, condition C1). `command` is
  * a **Paperclip/adapter-authored control operation**: it may be supplied ONLY by
  * core/adapter code. No server route, issue/comment content, project/workspace
  * file content, provider-plugin callback, or arbitrary adapter config may supply
  * a raw `command` string; any path embedded in it MUST be built by adapter/core
  * helpers from already-confined paths and shell-quoted (C3). Providers treat the
- * command as **opaque** — execute or reject, never rewrite/concatenate/append.
+ * command as **opaque** â€” execute or reject, never rewrite/concatenate/append.
  */
 export interface SandboxPostUploadCommand {
   /** The opaque, adapter-authored shell command to run after upload. */
@@ -522,7 +522,7 @@ export interface SandboxPostUploadCommand {
   /**
    * Working directory for the command. When present, MUST be an absolute POSIX
    * path confined under the operation's allowed sandbox target root (C2). When
-   * absent, defaults to the runtime's stable command cwd — never a process
+   * absent, defaults to the runtime's stable command cwd â€” never a process
    * default cwd.
    */
   cwd?: string;
@@ -541,9 +541,9 @@ export interface SandboxSyncOperation {
   files: SandboxSyncFileMapping[];
   /**
    * Optional ordered control commands run after this operation's files land, in
-   * array order, fail-fast. Absent means "no commands" — byte-identical to a
+   * array order, fail-fast. Absent means "no commands" â€” byte-identical to a
    * pre-contract operation. See {@link SandboxPostUploadCommand} for the command
-   * origin/confinement security contract (C1–C4).
+   * origin/confinement security contract (C1â€“C4).
    */
   postUploadCommands?: SandboxPostUploadCommand[];
 }
@@ -584,7 +584,7 @@ export interface SandboxManagedRuntimeClient {
 
 /**
  * Host-side complete-mediation guard for native sync operations. The orchestrator
- * authors every `targetPath`, but the native transport crosses the host↔sandbox
+ * authors every `targetPath`, but the native transport crosses the hostâ†”sandbox
  * trust boundary, so we canonicalize and confine each mapping's source and target
  * to an orchestrator-owned root before handing the operation to a provider.
  * Absolute escapes and `..` traversal are rejected fail-closed. Sandbox and host
@@ -595,14 +595,20 @@ export function assertSyncOperationsConfined(
   roots: { sourceRoots: string[]; targetRoots: string[] },
 ): void {
   const confine = (candidate: string, allowed: string[], label: string): void => {
-    const normalized = path.posix.normalize(candidate);
-    if (!path.posix.isAbsolute(normalized) || normalized === ".." || normalized.includes("/../") || normalized.endsWith("/..")) {
+    const isWin = process.platform === "win32" && (path.win32.isAbsolute(candidate) || candidate.includes("\\"));
+    const normalized = isWin
+      ? path.win32.normalize(candidate).replace(/\\/g, "/")
+      : path.posix.normalize(candidate);
+    const isAbs = isWin ? path.win32.isAbsolute(candidate) : path.posix.isAbsolute(normalized);
+    if (!isAbs || normalized === ".." || normalized.includes("/../") || normalized.endsWith("/..")) {
       throw new Error(`sync operation ${label} path is not a confined absolute path: ${candidate}`);
     }
     const within = allowed.some((root) => {
-      const normalizedRoot = path.posix.normalize(root);
+      const normalizedRoot = isWin
+        ? path.win32.normalize(root).replace(/\\/g, "/")
+        : path.posix.normalize(root);
       const prefix = normalizedRoot.endsWith("/") ? normalizedRoot : `${normalizedRoot}/`;
-      return normalized === normalizedRoot || normalized.startsWith(prefix);
+      return normalized.toLowerCase() === normalizedRoot.toLowerCase() || normalized.toLowerCase().startsWith(prefix.toLowerCase());
     });
     if (!within) {
       throw new Error(`sync operation ${label} path escapes its confinement root: ${candidate}`);
@@ -1330,7 +1336,7 @@ export async function prepareSandboxManagedRuntime(input: {
     }
   }
   // A workspace directory that does not exist on this host has nothing to
-  // stage, no files for ignore rules to govern, and nothing to restore into —
+  // stage, no files for ignore rules to govern, and nothing to restore into â€”
   // callers that only stage credential assets (the adapter env tests) hand
   // the runtime a fresh path. Treat that one case as "do not sync" rather
   // than letting the ignore scan or the staging walk die on ENOENT. Any other
@@ -1365,8 +1371,8 @@ export async function prepareSandboxManagedRuntime(input: {
   // the caller injects a runtime span runner. The runner defaults to a no-op, so
   // a caller with no injected runner keeps the current control flow, and a
   // throwing runner never changes it (see `createRuntimeSpanRunner`). The two
-  // pre-`pack` operations — the git enumeration and the baseline content-hash
-  // walk — parent under the `stage.sync` step, so they stop showing up as a
+  // pre-`pack` operations â€” the git enumeration and the baseline content-hash
+  // walk â€” parent under the `stage.sync` step, so they stop showing up as a
   // hidden gap at the head of the step. Each inbound task (`stage.workspace`,
   // `stage.asset.<key>`, `stage.project.<id>`) and each outbound restore task
   // (`restore.workspace`, `restore.asset.<key>`) opens its own span, so two
@@ -1489,7 +1495,7 @@ export async function prepareSandboxManagedRuntime(input: {
   // Every inbound staging step delegates to the provider through `client.syncIn`:
   // the orchestrator no longer inlines `writeFile`+`run` or chooses a transport,
   // and there is no `usesCustomProvision` native-diversion gate. `syncIn` is
-  // ALWAYS present in production — the command-managed client exposes a native
+  // ALWAYS present in production â€” the command-managed client exposes a native
   // transport (Daytona/Kubernetes `uploadFiles` + provider-executed post-upload
   // commands) or a byte-identical base64-tar fallback that reproduces the prior
   // `writeFile`+`run` sequence. Require it explicitly so a misconfigured client
@@ -1504,7 +1510,7 @@ export async function prepareSandboxManagedRuntime(input: {
   }
   const nativeSyncOut = typeof input.client.syncOut === "function";
   let syncOperationSeq = 0;
-  // Opaque, ordered, non-sensitive operation tokens — never a caller/asset id.
+  // Opaque, ordered, non-sensitive operation tokens â€” never a caller/asset id.
   const nextSyncOperationId = () => `sync-op-${++syncOperationSeq}`;
 
   // Remote directory of each additional (referenced) project that stages
@@ -1515,16 +1521,16 @@ export async function prepareSandboxManagedRuntime(input: {
   // projects going; this list makes each failure a first-class, reported outcome.
   const additionalSourceFailures: AdditionalSourceStagingFailure[] = [];
   // Additional projects stage as plain trees. Drop the heavy build/cache dirs a
-  // reference tree does not need, and `.git` — additional sources never carry
+  // reference tree does not need, and `.git` â€” additional sources never carry
   // git-history semantics (anchor-only). Each project also drops its OWN
   // resolved Git-ignored paths (or keeps this fixed set as-is for a non-Git
-  // source) — see `resolveReferencedSourceIgnore` and the per-project merge
+  // source) â€” see `resolveReferencedSourceIgnore` and the per-project merge
   // below.
   const additionalSourceBaseExclude = mergeExcludes(SANDBOX_WORKSPACE_HEAVY_DIR_EXCLUDES, [".git"]);
 
   // Every delegated post-upload command (extract/wipe/remove-deleted/asset merge)
   // must run under the run-specific timeout (`spec.timeoutMs`), not the provider
-  // sync client's default timeout — the two can differ, and before staging was
+  // sync client's default timeout â€” the two can differ, and before staging was
   // routed through `syncIn` each of these ran via
   // `client.run(cmd, { timeoutMs: spec.timeoutMs })`. When they mismatch, a
   // command left without a `timeoutMs` outlives (or is killed under) the wrong
@@ -1615,8 +1621,8 @@ export async function prepareSandboxManagedRuntime(input: {
       inboundTasks.push(() =>
         runStepSpan("stage.workspace", async () => {
           // A git-backed workspace and a plain workspace both stage through ONE
-          // confined `syncIn` operation. A git-backed workspace carries TWO host tars —
-          // the git-history clone and the working-tree overlay — as two `file` mappings
+          // confined `syncIn` operation. A git-backed workspace carries TWO host tars â€”
+          // the git-history clone and the working-tree overlay â€” as two `file` mappings
           // on the SAME operation, with their extract commands as ordered
           // `postUploadCommands`. One operation shares one mkdir, one confine guard, one
           // `uploadFiles`, and one rename exec, so the second `syncIn` round trip is
@@ -1829,8 +1835,8 @@ export async function prepareSandboxManagedRuntime(input: {
           await emitRuntimeStatus(input.onRuntimeProgress, "config_sync", "Syncing runtime assets to environment");
           const remoteAssetDir = path.posix.join(runtimeRootDir, asset.key);
           const remoteAssetTar = path.posix.join(runtimeRootDir, `${asset.key}-upload.tar`);
-          // Every asset — default OR custom-provisioned (e.g. an adapter credential
-          // merge) — rides one `syncIn` operation: the asset tar plus any staged
+          // Every asset â€” default OR custom-provisioned (e.g. an adapter credential
+          // merge) â€” rides one `syncIn` operation: the asset tar plus any staged
           // helper files as `files` mappings, and the extract/merge command as the
           // ordered post-upload command. There is no native-diversion gate; a
           // custom-provisioned asset's bytes now ride native `uploadFiles` and its
@@ -1888,8 +1894,8 @@ export async function prepareSandboxManagedRuntime(input: {
 
     // Stage each referenced (additional) project as a plain, read-only tree in
     // its OWN isolated remote directory (`project-<projectId>`). An additional
-    // project rides one confined `syncIn` directory mapping — a native directory
-    // transfer, or the base64-tar fallback — with source and target confined to
+    // project rides one confined `syncIn` directory mapping â€” a native directory
+    // transfer, or the base64-tar fallback â€” with source and target confined to
     // their own roots. No workspace, git-history, or `.paperclip-runtime`
     // semantics apply; those stay anchor-only. Per-project failure isolation: one
     // project's confinement or sync failure logs a warning and is skipped, and
