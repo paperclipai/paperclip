@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -48,6 +48,7 @@ describeEmbeddedPostgres("dashboard service", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(activityLog);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
     await db.delete(agents);
@@ -413,6 +414,69 @@ describeEmbeddedPostgres("dashboard service", () => {
       other: 1,
       total: 3,
       failedByErrorCode: {},
+    });
+  });
+
+  it("counts a run cancelled by its own handoff as succeeded, not a reassignment by someone else", async () => {
+    const companyId = randomUUID();
+    const plannerId = randomUUID();
+    const reviewerId = randomUUID();
+    const day = utcDay(-1);
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values([plannerId, reviewerId].map((id, index) => ({
+      id,
+      companyId,
+      name: index === 0 ? "Planner" : "Reviewer",
+      role: "engineer",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    })));
+
+    const handoffRun = randomUUID();
+    const interruptedRun = randomUUID();
+    const cancelled = {
+      companyId,
+      agentId: plannerId,
+      invocationSource: "assignment" as const,
+      status: "cancelled",
+      errorCode: "issue_reassigned",
+      createdAt: day,
+    };
+    await db.insert(heartbeatRuns).values([
+      { ...cancelled, id: handoffRun },
+      { ...cancelled, id: interruptedRun },
+    ]);
+
+    const issueId = randomUUID();
+    const reassigned = (interrupted: string) => ({
+      companyId,
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: issueId,
+      details: { changes: { assigneeAgentId: { from: plannerId, to: reviewerId } }, interruptedRunId: interrupted },
+    });
+    await db.insert(activityLog).values([
+      { ...reassigned(handoffRun), actorType: "agent", actorId: plannerId, agentId: plannerId, runId: handoffRun },
+      { ...reassigned(interruptedRun), actorType: "user", actorId: "board-user" },
+    ]);
+
+    const summary = await dashboardService(db).summary(companyId);
+    const bucket = summary.runActivity.find((entry) => entry.date === utcDateKey(day));
+    expect(bucket).toMatchObject({
+      succeeded: 1,
+      failed: 0,
+      recovered: 0,
+      other: 1,
+      total: 2,
     });
   });
 });
