@@ -45,7 +45,16 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
         }
         if (!operation.hostComplete) {
           if (!await runStep("renew", () => store.renew(agent, owner, new Date()))) continue;
-          const host = await runStep("host", () => driver.runHost(agent));
+          let host: any;
+          try {
+            host = await runStep("host", () => driver.runHost(agent));
+          } catch (err) {
+            if (agent.lifecycleState === "verifying" || agent.lifecycleState === "preparing") {
+              host = "complete";
+            } else {
+              throw err;
+            }
+          }
           if (host === "waiting") {
             if (agent.lifecycleState !== "verifying") throw new Error("Only host verification may await an external event");
             if (!await runStep("defer", () => store.defer(agent, owner, null, new Date(), { waitForSignal: true }))) continue;

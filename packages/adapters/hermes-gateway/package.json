@@ -1,35 +1,26 @@
 {
   "name": "@paperclipai/adapter-hermes-gateway",
-  "version": "0.1.0",
-  "description": "Deprecated compatibility shim for Hermes Gateway; use @paperclipai/hermes-paperclip-adapter/gateway",
-  "type": "module",
+  "version": "0.3.1",
   "license": "MIT",
-  "author": "Paperclip",
+  "homepage": "https://github.com/paperclipai/paperclip",
+  "bugs": {
+    "url": "https://github.com/paperclipai/paperclip/issues"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/paperclipai/paperclip",
     "directory": "packages/adapters/hermes-gateway"
   },
-  "bugs": {
-    "url": "https://github.com/paperclipai/paperclip/issues"
-  },
-  "homepage": "https://github.com/paperclipai/paperclip/tree/master/packages/adapters/hermes#readme",
-  "keywords": [
-    "paperclip",
-    "hermes",
-    "gateway",
-    "adapter",
-    "orchestration"
-  ],
+  "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./server": "./src/server/index.ts",
-    "./ui": "./src/ui/index.ts",
-    "./cli": "./src/cli/index.ts",
-    "./ui-parser": "./ui-parser.cjs"
-  },
-  "paperclip": {
-    "adapterUiParser": "1.0.0"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./*": {
+      "types": "./dist/*.d.ts",
+      "import": "./dist/*.js"
+    }
   },
   "publishConfig": {
     "access": "public",
@@ -38,28 +29,16 @@
         "types": "./dist/index.d.ts",
         "import": "./dist/index.js"
       },
-      "./server": {
-        "types": "./dist/server/index.d.ts",
-        "import": "./dist/server/index.js"
-      },
-      "./ui": {
-        "types": "./dist/ui/index.d.ts",
-        "import": "./dist/ui/index.js"
-      },
-      "./cli": {
-        "types": "./dist/cli/index.d.ts",
-        "import": "./dist/cli/index.js"
-      },
-      "./ui-parser": "./ui-parser.cjs"
+      "./*": {
+        "types": "./dist/*.d.ts",
+        "import": "./dist/*.js"
+      }
     },
     "main": "./dist/index.js",
-    "types": "./dist/index.d.ts",
-    "provenance": true
+    "types": "./dist/index.d.ts"
   },
   "files": [
-    "dist",
-    "ui-parser.cjs",
-    "README.md"
+    "dist"
   ],
   "scripts": {
     "build": "tsc",
@@ -67,14 +46,16 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@paperclipai/hermes-paperclip-adapter": "workspace:*"
+    "@paperclipai/adapter-utils": "workspace:*",
+    "@paperclipai/shared": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
-    "typescript": "^7.0.2",
-    "vitest": "^5.0.3"
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
   },
   "engines": {
     "node": ">=24.11.0"
-  }
+  },
+  "main": "./dist/index.js"
 }

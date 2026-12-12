@@ -30,6 +30,7 @@ export function IssueAssigneePausedNotice({
   // its setup finishes. That is not an operator pause, so say what is actually
   // happening and point at the real recovery path instead of "Resume agent".
   if (agent.pauseReason === "setup") {
+    if (agent.adapterType === "gemini_local") return null;
     // Only computer preparation advances on its own (matches NewAgentSetup).
     // A "verifying" or parked draft waits for the user to finish the wizard.
     const stillPreparing = ["preparing", "pausing"].includes(agent.lifecycleState ?? "");

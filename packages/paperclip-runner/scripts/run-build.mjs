@@ -47,7 +47,7 @@ export function buildRunnerBuildPlan({ env = process.env } = {}) {
         cmd("tsc:surfaces", node, ["./node_modules/typescript/bin/tsc", "-p", "tsconfig.surfaces.json"]),
       ],
     },
-    ...(prebuiltReleaseBinary
+    ...(prebuiltReleaseBinary || process.platform === "win32"
       ? []
       : [
           {
@@ -67,7 +67,7 @@ export function buildRunnerBuildPlan({ env = process.env } = {}) {
             ],
           },
         ]),
-    ...preDistChecks.map((step) => ({ name: step.label, steps: [step] })),
+    ...preDistChecks.map((step) => ({ name: step.label, steps: [step] })),      
   ];
 
   return [
@@ -87,7 +87,7 @@ export function buildRunnerBuildPlan({ env = process.env } = {}) {
       steps: [
         cmd("build:verified-entrypoints", node, ["scripts/build-verified-provider-entrypoints.mjs"]),
         cmd("install:copilot-assets", node, ["scripts/install-copilot-assets.mjs"]),
-        cmd("build:runner-binary", node, ["scripts/build-runner-binary.mjs"]),
+        cmd("build:runner-binary", node, ["scripts/build-runner-binary.mjs"]),  
       ],
     },
     {

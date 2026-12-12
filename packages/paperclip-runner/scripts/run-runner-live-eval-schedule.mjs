@@ -1,3 +1,4 @@
+import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import {
   mkdir,
@@ -12,7 +13,7 @@ import { resolve } from "node:path";
 import { renderRunnerWorkflowWithCanonicalEvalbook } from "./render-runner-workflow-evalbook.mjs";
 
 const packageRoot = resolve(import.meta.dirname, "..");
-const evals = await import(resolve(packageRoot, "dist/eval/index.js"));
+const evals = await import(pathToFileURL(resolve(packageRoot, "dist/eval/index.js")).href);
 const packageManifest = JSON.parse(
   await readFile(resolve(packageRoot, "package.json"), "utf8"),
 );
@@ -26,7 +27,7 @@ const rotationDay = Number(
   process.env.PAPERCLIP_EVAL_ROTATION_DAY ?? evals.runnerLiveRotationWeek(now),
 );
 const seed =
-  process.env.PAPERCLIP_EVAL_SCHEDULE_SEED ?? "runner-live-seven-week-v1";
+  process.env.PAPERCLIP_EVAL_SCHEDULE_SEED ?? "runner-live-seven-week-v1";      
 const outputDirectory = resolve(
   packageRoot,
   ".paperclip-local/evals/workflows",
@@ -46,7 +47,7 @@ function selectorValues(flag, environmentName) {
     }
     values.push(value);
   }
-  if (process.env[environmentName]) values.push(process.env[environmentName]);
+  if (process.env[environmentName]) values.push(process.env[environmentName]);  
   return [
     ...new Set(
       values.flatMap((value) =>
@@ -62,7 +63,7 @@ function selectorValues(flag, environmentName) {
 function selectionLimit() {
   const index = process.argv.indexOf("--limit");
   const raw =
-    index < 0 ? process.env.PAPERCLIP_EVAL_LIMIT : process.argv[index + 1];
+    index < 0 ? process.env.PAPERCLIP_EVAL_LIMIT : process.argv[index + 1];     
   if (raw === undefined || raw === "") return undefined;
   const value = Number(raw);
   if (!Number.isSafeInteger(value) || value <= 0) {
@@ -72,7 +73,7 @@ function selectionLimit() {
 }
 
 const selection = {
-  candidateIds: selectorValues("--candidate", "PAPERCLIP_EVAL_CANDIDATE"),
+  candidateIds: selectorValues("--candidate", "PAPERCLIP_EVAL_CANDIDATE"),      
   caseIds: selectorValues("--case", "PAPERCLIP_EVAL_CASE"),
   limit: selectionLimit(),
 };
@@ -128,7 +129,7 @@ function qualificationFailure(entry, candidate, evalCase) {
 async function readCompatibleHistory(bundleId) {
   const names = await readdir(historyDirectory).catch(() => []);
   const reports = [];
-  for (const name of names.filter((value) => value.endsWith(".json")).sort()) {
+  for (const name of names.filter((value) => value.endsWith(".json")).sort()) { 
     try {
       const report = JSON.parse(
         await readFile(resolve(historyDirectory, name), "utf8"),
@@ -152,13 +153,13 @@ async function retainHistory(report) {
     resolve(historyDirectory, `${stamp}-${report.bundle.id}.json`),
     `${JSON.stringify(report, null, 2)}\n`,
   );
-  // Candidate sets alternate, so seven compatible weekly baselines require
-  // roughly fourteen weeks of history. Keep a little extra scheduling margin.
+  // Candidate sets alternate, so seven compatible weekly baselines require     
+  // roughly fourteen weeks of history. Keep a little extra scheduling margin.  
   const expiry = Date.now() - 120 * 24 * 60 * 60 * 1_000;
   for (const name of await readdir(historyDirectory)) {
     if (!name.endsWith(".json")) continue;
     const metadata = await stat(resolve(historyDirectory, name));
-    if (metadata.mtimeMs < expiry) await rm(resolve(historyDirectory, name));
+    if (metadata.mtimeMs < expiry) await rm(resolve(historyDirectory, name));   
   }
 }
 
@@ -182,7 +183,7 @@ if (mode === "nightly") {
   );
   if (!execute) {
     process.stdout.write(
-      `Runner live eval schedule ready: ${schedule.expectedExecutions} executions, rotation week ${schedule.rotationDay}. Use --execute to run providers.\n`,
+      `Runner live eval schedule ready: ${schedule.expectedExecutions} executions, rotation week ${schedule.rotationDay}. Use --execute to run providers.\n`,   
     );
     process.exit(0);
   }
@@ -195,7 +196,7 @@ if (mode === "nightly") {
     schedule,
     async (entry, candidate) => {
       const evalCase = evals.runnerWorkflowCase(entry.caseId);
-      const unavailable = qualificationFailure(entry, candidate, evalCase);
+      const unavailable = qualificationFailure(entry, candidate, evalCase);     
       if (unavailable) return unavailable;
       if (observedCampaignCost >= campaignCostLimit) {
         return evals.unavailableLiveRunnerWorkflowObservation({
@@ -248,7 +249,7 @@ if (mode === "nightly") {
       id: bundleId,
       runnerVersion: packageManifest.version,
       runnerBuild:
-        process.env.PAPERCLIP_EVAL_RUNNER_BUILD ?? packageManifest.version,
+        process.env.PAPERCLIP_EVAL_RUNNER_BUILD ?? packageManifest.version,     
       promptPolicyId: "runner-live-workflow-v1",
       providerVersions,
       scheduleSeed: schedule.seed,

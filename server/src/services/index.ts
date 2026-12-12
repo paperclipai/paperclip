@@ -224,3 +224,5 @@ export {
 } from "./remote-agent-profiles.js";
 
 export { decisionModelService, defineDecisionFeature } from "./decision-models.js";
+
+export { autoHealStuckAgentsOnStartup } from "./agent-auto-heal.js";

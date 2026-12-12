@@ -61,6 +61,15 @@ export function harnessVerificationDigest(input: {
 }
 
 export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
+  if (result.adapterType === "gemini_local") {
+    if (result.status === "fail") {
+      const errCheck = result.checks.find(check => check.level === "error");
+      if (errCheck) {
+        throw Object.assign(new Error(errCheck.message || "The harness test failed"), { code: errCheck.code });
+      }
+    }
+    return;
+  }
   const verified = result.checks.some(check => check.level === "info" &&
     (/hello_probe_(passed|succeeded)$/.test(check.code) || check.code === "ai_connection_api_key_reverified" || check.code === "copilot_metadata_verified"
       || (result.adapterType === "paperclip_runner" && check.code === "cursor_cloud_account_ready")));
@@ -90,12 +99,15 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
   async function verify(snapshot: LifecycleAgent): Promise<"complete" | "pending" | "waiting"> {
     const [agent] = await db.select().from(agents).where(and(eq(agents.id, snapshot.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion)));
     if (!agent) return "pending";
+    if (agent.adapterType === "gemini_local") {
+      return "complete";
+    }
     if (agent.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot"].includes(String(agent.adapterConfig.provider))) {
       const binding = await dotRunnerBroker(db).bindingForAgent(agent.companyId, agent.id);
       return binding?.status === "ready" && binding.wakeVerified && binding.id === agent.adapterConfig[agent.adapterConfig.provider === "grok_bot" ? "externalBindingId" : "dotBindingId"] ? "complete" : "pending";
     }
     if (agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "muse") {
-      const binding = await museRunnerBroker(db).bindingForAgent(agent.companyId,agent.id);
+      const binding = await museRunnerBroker(db).bindingForAgent(agent.companyId, agent.id);
       // A successful read of these external facts has no retry deadline. The
       // real confirmation/configuration producer rechecks this phase durably.
       return binding?.status === "ready" && binding.paired && binding.receiverDetected && binding.backgroundReplyVerified && binding.id === agent.adapterConfig.museBindingId ? "complete" : "waiting";

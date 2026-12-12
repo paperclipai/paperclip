@@ -254,7 +254,7 @@ export function AgentActionButtons({
   const canonicalAgentRef = agentRouteRef(agent);
   const isPaused = agent.lifecycleState ? agent.lifecycleState === "paused" : agent.status === "paused";
   const isAgentError = agent.status === "error";
-  const needsSetup = agent.pauseReason === "setup" && agent.status !== "terminated"
+  const needsSetup = agent.adapterType !== "gemini_local" && agent.pauseReason === "setup" && agent.status !== "terminated"
     && !["terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState ?? "");
 
   const reportError = useCallback(
