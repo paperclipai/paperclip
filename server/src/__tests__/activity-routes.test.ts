@@ -9,6 +9,7 @@ const mockActivityService = vi.hoisted(() => ({
   runsForIssue: vi.fn(),
   issuesForRun: vi.fn(),
   create: vi.fn(),
+  withActorNames: vi.fn(),
 }));
 
 const mockHeartbeatService = vi.hoisted(() => ({
@@ -28,11 +29,6 @@ const mockAccessService = vi.hoisted(() => ({
 
 const mockAgentActionAuditService = vi.hoisted(() => ({
   list: vi.fn(),
-}));
-
-const caseReadCondition = vi.hoisted(() => ({ policy: "authorized-cases" }));
-vi.mock("../services/case-activity-access.js", () => ({
-  caseActivityReadSqlCondition: vi.fn(async () => caseReadCondition),
 }));
 
 vi.mock("../services/activity.js", () => ({
@@ -120,6 +116,7 @@ async function requestApp(
 describe("activity routes", () => {
   beforeEach(() => {
     for (const mock of Object.values(mockActivityService)) mock.mockReset();
+    mockActivityService.withActorNames.mockImplementation(async (rows: unknown[]) => rows);
     for (const mock of Object.values(mockHeartbeatService)) mock.mockReset();
     mockHeartbeatService.getRun.mockImplementation(() => {
       throw new Error("Run issue links must use the narrow authorization read");
@@ -149,7 +146,7 @@ describe("activity routes", () => {
     expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
       action: "issue:read", resource: expect.objectContaining({ companyId: "company-1", issueId: "issue-1" }),
     }));
-    expect(mockActivityService.forIssue).toHaveBeenCalledWith("issue-1");
+    expect(mockActivityService.forIssue).toHaveBeenCalledWith("issue-1", undefined, "company-1");
     expect(res.body).toEqual([{ action: "issue.recovery_action_resolved", actorType: "system" }]);
   });
 
@@ -210,9 +207,9 @@ describe("activity routes", () => {
     expect(res.status).toBe(200);
     expect(mockAgentActionAuditService.list).toHaveBeenCalledWith({
       companyId: "company-1",
+      dashboardUserId: "user-1",
       actorScope: "all",
       limit: 50,
-      caseReadCondition,
     });
     expect(res.body.items[0]).toMatchObject({
       actorType: "plugin",
@@ -259,10 +256,10 @@ describe("activity routes", () => {
     expect(res.status).toBe(200);
     expect(mockAgentActionAuditService.list).toHaveBeenCalledWith({
       companyId: "company-1",
+      dashboardUserId: "user-1",
       actorScope: "all",
       actorType: "system",
       limit: 50,
-      caseReadCondition,
     });
     expect(res.body.items[0]).toMatchObject({
       agentId: "agent-1",
@@ -282,13 +279,38 @@ describe("activity routes", () => {
     expect(res.status).toBe(200);
     expect(mockActivityService.list).toHaveBeenCalledWith({
       companyId: "company-1",
+      dashboardUserId: "user-1",
       agentId: undefined,
       entityType: undefined,
       entityId: undefined,
       limit: 100,
       readCondition: expect.anything(),
-      caseReadCondition,
     });
+  });
+
+  it("rejects malformed agentId filters on company activity lists", async () => {
+    mockActivityService.list.mockResolvedValue([]);
+
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) =>
+      request(baseUrl).get("/api/companies/company-1/activity?agentId=dc04285a-"),
+    );
+
+    expect(res.status).toBe(400);
+    expect(mockActivityService.list).not.toHaveBeenCalled();
+  });
+
+  it("passes valid agentId filters to company activity lists", async () => {
+    mockActivityService.list.mockResolvedValue([]);
+    const agentId = "dc04285a-1b2c-4d3e-8f90-123456789abc";
+
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) =>
+      request(baseUrl).get(`/api/companies/company-1/activity?agentId=${agentId}`),
+    );
+
+    expect(res.status).toBe(200);
+    expect(mockActivityService.list).toHaveBeenCalledWith(expect.objectContaining({ agentId }));
   });
 
   it("caps requested company activity list limits", async () => {
@@ -302,12 +324,12 @@ describe("activity routes", () => {
     expect(res.status).toBe(200);
     expect(mockActivityService.list).toHaveBeenCalledWith({
       companyId: "company-1",
+      dashboardUserId: "user-1",
       agentId: undefined,
       entityType: "issue",
       entityId: undefined,
       limit: 500,
       readCondition: expect.anything(),
-      caseReadCondition,
     });
   });
 

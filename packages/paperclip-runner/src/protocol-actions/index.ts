@@ -15,6 +15,18 @@ import { createSkillAction } from "./create-skill.js";
 import { updateSkillAction } from "./update-skill.js";
 import { createProjectAction } from "./create-project.js";
 import { listProjectRepositoriesAction } from "./list-project-repositories.js";
+import { updateRoutineAction } from "./update-routine.js";
+import { updateSkillDetailsAction } from "./update-skill-details.js";
+import {
+  createAreaAction, createResponsibilityAction, deleteAreaAction, deleteResponsibilityAction, fileUnderResponsibilityAction,
+  findResponsibilitiesForAction, getResponsibilityAction, listResponsibilitiesAction, removeFromResponsibilityAction,
+  updateAreaAction, updateResponsibilityAction,
+} from "./responsibilities.js";
+import {
+  attachRecordFileAction, createRecordDatabaseAction, getRecordAction, getRecordDatabaseAction,
+  listRecordDatabasesAction, queryRecordsAction, updateRecordAction,
+  updateRecordDatabaseAction, upsertRecordAction,
+} from "./records.js";
 import { searchApiAction } from "./search-api.js";
 import { callApiAction } from "./call-api.js";
 import { administerCompanyAction } from "./administer-company.js";
@@ -23,9 +35,6 @@ import { blockTaskAction } from "./block-task.js";
 import { commentOnApprovalAction } from "./comment-on-approval.js";
 import { controlWorkspaceServiceAction } from "./control-workspace-service.js";
 import { createTaskAction } from "./create-task.js";
-import { handoffCaseAction } from "./handoff-case.js";
-import { createCaseAction, readCaseAction, updateCaseAction } from "./case-data.js";
-import { listWorkflowsAction, readWorkflowAction, createWorkflowAction, updateWorkflowAction } from "./workflows.js";
 import { decideApprovalAction } from "./decide-approval.js";
 import { exportCompanyAction } from "./export-company.js";
 import { finishTaskAction } from "./finish-task.js";
@@ -40,7 +49,6 @@ import { inspectOperationResultAction } from "./inspect-operation-result.js";
 import { listAgentsAction } from "./list-agents.js";
 import { hireAgentAction } from "./hire-agent.js";
 import { listApprovalsAction } from "./list-approvals.js";
-import { listCasesAction } from "./list-cases.js";
 import { listCompanySkillsAction } from "./list-company-skills.js";
 import { listDocumentRevisionsAction } from "./list-document-revisions.js";
 import { listDocumentsAction } from "./list-documents.js";
@@ -60,7 +68,6 @@ import { scheduleWakeAction } from "./schedule-wake.js";
 import { searchTasksAction } from "./search-tasks.js";
 import { setDependenciesAction } from "./set-dependencies.js";
 import { syncCompanySkillsAction } from "./sync-company-skills.js";
-import { upsertCaseAction } from "./upsert-case.js";
 import { writeDocumentAction } from "./write-document.js";
 import { deepFreezeProtocolAction } from "./freeze.js";
 
@@ -84,6 +91,28 @@ export const PAPERCLIP_PROTOCOL_ACTIONS = deepFreezeProtocolAction([
   updateSkillAction,
   createProjectAction,
   listProjectRepositoriesAction,
+  listResponsibilitiesAction,
+  getResponsibilityAction,
+  findResponsibilitiesForAction,
+  createAreaAction,
+  updateAreaAction,
+  deleteAreaAction,
+  createResponsibilityAction,
+  updateResponsibilityAction,
+  deleteResponsibilityAction,
+  fileUnderResponsibilityAction,
+  removeFromResponsibilityAction,
+  updateRoutineAction,
+  updateSkillDetailsAction,
+  listRecordDatabasesAction,
+  getRecordDatabaseAction,
+  createRecordDatabaseAction,
+  updateRecordDatabaseAction,
+  queryRecordsAction,
+  getRecordAction,
+  upsertRecordAction,
+  updateRecordAction,
+  attachRecordFileAction,
   searchApiAction,
   callApiAction,
   administerCompanyAction,
@@ -92,11 +121,6 @@ export const PAPERCLIP_PROTOCOL_ACTIONS = deepFreezeProtocolAction([
   commentOnApprovalAction,
   controlWorkspaceServiceAction,
   createTaskAction,
-  handoffCaseAction,
-  readCaseAction,
-  updateCaseAction,
-  createCaseAction,
-  listWorkflowsAction, readWorkflowAction, createWorkflowAction, updateWorkflowAction,
   decideApprovalAction,
   exportCompanyAction,
   finishTaskAction,
@@ -111,7 +135,6 @@ export const PAPERCLIP_PROTOCOL_ACTIONS = deepFreezeProtocolAction([
   listAgentsAction,
   hireAgentAction,
   listApprovalsAction,
-  listCasesAction,
   listCompanySkillsAction,
   listDocumentRevisionsAction,
   listDocumentsAction,
@@ -132,7 +155,6 @@ export const PAPERCLIP_PROTOCOL_ACTIONS = deepFreezeProtocolAction([
   setDependenciesAction,
   reassignTaskAction,
   syncCompanySkillsAction,
-  upsertCaseAction,
   writeDocumentAction,
 ] as const);
 

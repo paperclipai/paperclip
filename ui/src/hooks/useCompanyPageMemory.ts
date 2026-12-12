@@ -5,35 +5,22 @@ import { toCompanyRelativePath } from "../lib/company-routes";
 import {
   getRememberedPathOwnerCompanyId,
   isRememberableCompanyPath,
+  readRememberedCompanyPaths,
+  rememberCompanyPath,
   sanitizeRememberedPathForCompany,
 } from "../lib/company-page-memory";
-
-const STORAGE_KEY = "paperclip.companyPaths";
-
-function getCompanyPaths(): Record<string, string> {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) return JSON.parse(raw);
-  } catch {
-    /* ignore */
-  }
-  return {};
-}
-
-function saveCompanyPath(companyId: string, path: string) {
-  const paths = getCompanyPaths();
-  paths[companyId] = path;
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(paths));
-}
+import { useCompanyHomePath } from "./useCompanyHomePath";
 
 /**
  * Remembers the last visited page per company and navigates to it on company switch.
- * Falls back to /dashboard if no page was previously visited for a company.
+ * Falls back to the company home (see `lib/company-home`) if no page was
+ * previously visited for a company.
  */
 export function useCompanyPageMemory() {
   const { companies, selectedCompanyId, selectedCompany, selectionSource } = useCompany();
   const location = useLocation();
   const navigate = useNavigate();
+  const { path: homePath } = useCompanyHomePath();
   const prevCompanyId = useRef<string | null>(selectedCompanyId);
   const rememberedPathOwnerCompanyId = useMemo(
     () =>
@@ -53,7 +40,7 @@ export function useCompanyPageMemory() {
     const companyId = rememberedPathOwnerCompanyId;
     const relativePath = toCompanyRelativePath(fullPath);
     if (companyId && isRememberableCompanyPath(relativePath)) {
-      saveCompanyPath(companyId, relativePath);
+      rememberCompanyPath(companyId, relativePath);
     }
   }, [fullPath, rememberedPathOwnerCompanyId]);
 
@@ -66,14 +53,15 @@ export function useCompanyPageMemory() {
       selectedCompanyId !== prevCompanyId.current
     ) {
       if (selectionSource !== "route_sync" && selectedCompany) {
-        const paths = getCompanyPaths();
+        const paths = readRememberedCompanyPaths();
         const targetPath = sanitizeRememberedPathForCompany({
           path: paths[selectedCompanyId],
           companyPrefix: selectedCompany.issuePrefix,
+          homePath,
         });
         navigate(`/${selectedCompany.issuePrefix}${targetPath}`, { replace: true });
       }
     }
     prevCompanyId.current = selectedCompanyId;
-  }, [selectedCompany, selectedCompanyId, selectionSource, navigate]);
+  }, [selectedCompany, selectedCompanyId, selectionSource, navigate, homePath]);
 }

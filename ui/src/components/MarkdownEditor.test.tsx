@@ -193,7 +193,7 @@ vi.mock("@mdxeditor/editor", async () => {
         }}
       >
         {/* The real editor paints resolved text, never the escapes that carried it in. */}
-        {content.replace(/\\</g, "<") || placeholder || ""}
+        {content.replace(/\\</g, "<").replace(/(?:&#x20;)+$/, (suffix) => " ".repeat(suffix.length / 6)) || placeholder || ""}
       </div>
     );
   });
@@ -202,6 +202,8 @@ vi.mock("@mdxeditor/editor", async () => {
     CodeMirrorEditor: () => null,
     MDXEditor,
     codeBlockPlugin: () => ({}),
+    addExportVisitor$: Symbol("addExportVisitor$"),
+    addImportVisitor$: Symbol("addImportVisitor$"),
     codeMirrorPlugin: () => ({}),
     createRootEditorSubscription$: Symbol("createRootEditorSubscription$"),
     headingsPlugin: () => ({}),
@@ -376,6 +378,55 @@ describe("MarkdownEditor", () => {
     await act(() => root.unmount());
   });
 
+  it("supports bullet and numbered list editing in the raw fallback textarea", async () => {
+    mdxEditorMockState.emitMountParseError = true;
+    let currentValue = "1. first";
+    const root = createRoot(container);
+    const renderEditor = () => {
+      root.render(
+        <MarkdownEditor
+          value={currentValue}
+          onChange={(next) => {
+            currentValue = next;
+            renderEditor();
+          }}
+          onSubmit={vi.fn()}
+          submitKey="enter"
+        />,
+      );
+    };
+    await act(async () => { renderEditor(); });
+    await flush();
+    await vi.waitFor(() => expect(container.querySelector("textarea")).not.toBeNull());
+
+    const textarea = container.querySelector("textarea")!;
+    textarea.setSelectionRange(currentValue.length, currentValue.length);
+    await act(() => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(currentValue).toBe("1. first\n2. ");
+
+    textarea.setSelectionRange(currentValue.length, currentValue.length);
+    await act(() => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+    });
+    expect(currentValue).toBe("1. first\n   1. ");
+
+    textarea.setSelectionRange(currentValue.length, currentValue.length);
+    await act(() => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(currentValue).toBe("1. first\n2. ");
+
+    textarea.setSelectionRange(currentValue.length, currentValue.length);
+    await act(() => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
+    });
+    expect(currentValue).toBe("1. first\n");
+
+    await act(() => root.unmount());
+  });
+
   it("keeps ordinary document editors on Command/Ctrl+Enter", async () => {
     const onSubmit = vi.fn();
     const root = createRoot(container);
@@ -477,9 +528,14 @@ describe("MarkdownEditor", () => {
     const stores = LinkExtension.build(editor, { validateUrl: validator, attributes: undefined }, undefined as never);
     const unregister = [registerLink(editor, stores)];
     for (const definition of mdxEditorMockState.pluginDefinitions) {
-      const plugin = definition as { init?: (realm: { pub: (signal: unknown, subscriptions: Array<(editor: LexicalEditor) => () => void>) => void }) => void };
-      plugin.init?.({ pub: (_signal, subscriptions) => {
-        for (const subscription of subscriptions) unregister.push(subscription(editor));
+      const plugin = definition as { init?: (realm: { pub: (signal: unknown, value: unknown) => void }) => void };
+      plugin.init?.({ pub: (_signal, value) => {
+        if (!Array.isArray(value)) return;
+        for (const subscription of value) {
+          if (typeof subscription === "function") {
+            unregister.push((subscription as (editor: LexicalEditor) => () => void)(editor));
+          }
+        }
       } });
     }
     unregister.push(registerRichText(editor));
@@ -1710,14 +1766,14 @@ describe("MarkdownEditor", () => {
   it("places the caret after a plain action command", () => {
     const editable = document.createElement("div");
     editable.contentEditable = "true";
-    editable.textContent = "/goal\u00a0";
+    editable.innerHTML = '<p><span data-lexical-text="true">/goal </span></p>';
     document.body.appendChild(editable);
 
     expect(placeCaretAtEditableEnd(editable)).toBe(true);
 
     const selection = window.getSelection();
-    expect(selection?.anchorNode).toBe(editable);
-    expect(selection?.anchorOffset).toBe(1);
+    expect(selection?.anchorNode).toBe(editable.querySelector("span")?.firstChild);
+    expect(selection?.anchorOffset).toBe("/goal ".length);
 
     editable.remove();
   });

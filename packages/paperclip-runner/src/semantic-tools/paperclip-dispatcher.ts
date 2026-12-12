@@ -1,3 +1,4 @@
+import { toolInputVariantError } from "../contracts/tool-input-variants.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import type { ValidateFunction } from "ajv/dist/2020.js";
 
@@ -221,6 +222,11 @@ export class PaperclipSemanticDispatcher {
       );
       return this.#denial(call, "input_invalid", descriptor, context, decision);
     }
+    const variantError = toolInputVariantError(descriptor.operationId, call.input);
+    if (variantError !== null) {
+      decision = deniedDecision(decision, "input_invalid", variantError);
+      return this.#denial(call, "input_invalid", descriptor, context, decision);
+    }
 
     const inputReceipt = createPaperclipSemanticInputReceipt({
       operationId: descriptor.operationId,
@@ -409,6 +415,9 @@ export class PaperclipSemanticDispatcher {
     }
     const outputSafety = inspectPaperclipSemanticValue(executed.value);
     const safeValue = redactPaperclipSemanticValue(executed.value);
+    const liveValue = redactPaperclipSemanticValue(executed.value, {
+      preserveTransferCapabilities: true,
+    });
     const outputValidator = this.#outputValidators.get(descriptor.operationId);
     if (
       !outputSafety.withinBounds ||
@@ -416,7 +425,8 @@ export class PaperclipSemanticDispatcher {
       !validOptionalRevision(executed.stateRevision) ||
       !validOptionalStableId(executed.auditReceiptId) ||
       outputValidator === undefined ||
-      !outputValidator(safeValue)
+      !outputValidator(safeValue) ||
+      !outputValidator(liveValue)
     ) {
       decision = deniedDecision(
         decision,
@@ -509,7 +519,7 @@ export class PaperclipSemanticDispatcher {
       ok: true,
       operationId: descriptor.operationId,
       callId: call.callId,
-      value: safeValue,
+      value: liveValue,
       code,
       duplicate: false,
       ...(validRevision(executed.stateRevision)

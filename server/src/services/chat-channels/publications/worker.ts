@@ -1,3 +1,10 @@
+import { CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT } from "../progress-reasons.js";
+import {
+  classifyOutboundChatMessageKind,
+  emitChatChannelMessageAfterCommit,
+} from "../telemetry.js";
+import { slackAnswerNeedsFreshReply, enqueueSlackProgressCompletion } from "../slack/public-progress.js";
+import { notifyChatNativeProgress } from "../../chat-native-progress-notifications.js";
 import type { ChatPublicationPreparationWait } from "./preparation.js";
 import { notifyChatResponseAvailability } from "../../chat-response-availability.js";
 import { notifyVoicePublication } from "../../voice/voice-reply-notifications.js";
@@ -50,6 +57,7 @@ import {
   chatMessageLinks,
   chatPublications,
   chatTeamsFileTransfers,
+  issueComments,
   issueThreadInteractions,
 } from "@paperclipai/db";
 import type {
@@ -640,7 +648,7 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
         // because it now occupies the next FIFO slot.
         const progressSupersessionReason =
           (await runOwnershipMilestoneSupersessionReason(publication)) ??
-          ((await progressSupersededByFastResponse(publication)) ? "Acknowledged by contextual fast response" : null) ??
+          ((await progressSupersededByFastResponse(publication)) ? CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT : null) ??
           ((await runProgressSupersededByPublishedInteraction(publication))
             ? "Run progress was superseded by its provider interaction"
             : null);
@@ -648,6 +656,9 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
           await publicationLease.assertOwned();
           await db.transaction(async (tx) => {
             await notifyChatPublicationWork(tx, publication);
+            if (progressSupersessionReason === CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT) {
+              await notifyChatNativeProgress(tx, { companyId: publication.companyId, issueId: publication.issueId });
+            }
             return tx
               .update(chatPublications)
               .set({
@@ -691,7 +702,8 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                 publication,
                 endpoint,
               );
-              const replaceProviderMessageId = endpoint.provider !== "imessage-photon" && CAPABILITIES[endpoint.provider]
+              const freshSlackAnswer = endpoint.provider === "slack" && slackAnswerNeedsFreshReply(publication, payload);
+              const replaceProviderMessageId = !freshSlackAnswer && endpoint.provider !== "imessage-photon" && CAPABILITIES[endpoint.provider]
                 .messageEdits
                 ? (closedProgress?.providerMessageId ??
                   (await interactionResolutionPublicationToReplace(
@@ -881,6 +893,9 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                 await credentialLease.assertOwned(tx);
                 const committedAt = new Date();
                 await notifyChatPublicationWork(tx, publication);
+                if (publication.payload.progressState === "working") {
+                  await notifyChatNativeProgress(tx, { companyId: publication.companyId, issueId: publication.issueId });
+                }
                 await notifyVoicePublication(tx, authorizationClaim.endpoint, publication.conversationId);
                 const [completedPublication] = await tx
                   .update(chatPublications)
@@ -905,6 +920,7 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                     "Chat publication ownership changed before commit",
                   );
                 }
+                if (freshSlackAnswer) await enqueueSlackProgressCompletion(tx, publication);
                 await stageSlackForm?.(tx);
                 if (telegramDraft) {
                   const completedDraft = await tx
@@ -1015,6 +1031,56 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                       ),
                     );
                 }
+                const isControlPublication =
+                  publication.idempotencyKey.startsWith("control:");
+                const isInboundWakeNotice = Boolean(
+                  parseInboundWakePublicationKey(publication.idempotencyKey),
+                );
+                const authoredComment =
+                  !isControlPublication && !isInboundWakeNotice && publication.commentId
+                    ? await tx
+                        .select({
+                          authorType: issueComments.authorType,
+                          authorUserId: issueComments.authorUserId,
+                        })
+                        .from(issueComments)
+                        .where(
+                          and(
+                            eq(issueComments.companyId, publication.companyId),
+                            eq(issueComments.id, publication.commentId),
+                          ),
+                        )
+                        .limit(1)
+                        .then((rows) => rows[0] ?? null)
+                    : null;
+                const outboundActorKind =
+                  isControlPublication || isInboundWakeNotice
+                    ? "system"
+                    : authoredComment?.authorType === "user"
+                      ? "linked_user"
+                      : authoredComment?.authorType === "system"
+                        ? "system"
+                        : "agent";
+                const outboundActorUserId =
+                  authoredComment?.authorType === "user"
+                    ? authoredComment.authorUserId
+                    : authorizationClaim.endpoint.sponsorUserId;
+                emitChatChannelMessageAfterCommit({
+                  endpoint: authorizationClaim.endpoint,
+                  direction: "outbound",
+                  messageKind: classifyOutboundChatMessageKind({
+                    provider: authorizationClaim.endpoint.provider,
+                    idempotencyKey: publication.idempotencyKey,
+                    payload,
+                  }),
+                  conversationId: publication.conversationId,
+                  issueId: publication.issueId,
+                  actorKind: outboundActorKind,
+                  actorUserId: outboundActorUserId,
+                  hasAttachments: Boolean(payload.attachmentIds && payload.attachmentIds.length > 0),
+                  isTest: authorizationClaim.endpoint.status === "verifying",
+                  isEdit: Boolean(replaceProviderMessageId),
+                });
                 if (authorizationActionId) {
                   const processedAuthorization = await tx
                     .update(chatActions)

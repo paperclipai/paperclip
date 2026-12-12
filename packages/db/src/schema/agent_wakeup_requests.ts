@@ -59,6 +59,10 @@ export const agentWakeupRequests = pgTable(
       table.agentId,
       table.requestedAt,
     ),
+    companyRunIdx: index("agent_wakeup_requests_company_run_idx")
+      .on(table.companyId, table.runId)
+      .concurrently()
+      .where(sql`${table.runId} IS NOT NULL`),
     reviewPathRecoveryIdempotencyUq: uniqueIndex(
       "agent_wakeup_requests_review_path_recovery_idempotency_uq",
     )
@@ -110,5 +114,21 @@ export const agentWakeupRequests = pgTable(
       table.companyId,
       sql`(${table.payload} ->> 'issueId')`,
     ),
+    companyActiveIssueIdx: index("agent_wakeup_requests_company_active_issue_idx")
+      .on(table.companyId, sql`(${table.payload} ->> 'issueId')`)
+      .where(sql`${table.status} IN ('queued', 'deferred_issue_execution', 'claimed')`)
+      .concurrently(),
+    companyActiveNullIssueIdx: index("agent_wakeup_requests_company_active_null_issue_idx")
+      .on(table.companyId, table.status)
+      .where(
+        sql`${table.status} IN ('queued', 'deferred_issue_execution', 'claimed') AND (${table.payload} ->> 'issueId') IS NULL`,
+      )
+      .concurrently(),
+    companyActiveRecoveryActionIdx: index("agent_wakeup_requests_company_active_recovery_action_idx")
+      .on(table.companyId, sql`(${table.payload} ->> 'recoveryActionId')`)
+      .where(
+        sql`${table.status} IN ('queued', 'deferred_issue_execution', 'claimed') AND (${table.payload} ->> 'recoveryActionId') IS NOT NULL`,
+      )
+      .concurrently(),
   }),
 );

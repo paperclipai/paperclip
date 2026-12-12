@@ -10,6 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import type { NativeAcpxPermissionMode } from "../../contracts/native-execution.js";
 import type { AcpxExpectedSessionIdentity } from "./sidecar-protocol.js";
 import type { QualifiedAcpxProfile } from "./qualified-profiles.js";
+import { harnessStateSessionDirectoryName, resolveHarnessStateDirectory } from "../harness-state-directory.js";
 
 export const ACPX_IDENTITY_RECORD_SCHEMA =
   "paperclip.runner.acpx-identity.v2" as const;
@@ -19,6 +20,7 @@ export interface AcpxRecoveryBinding {
   workspacePath: string;
   workspaceDigest: string;
   runtimeRoot: string;
+  harnessStateRoot?: string;
   commandDigest: string;
   profileDigest: string;
   requestedModel: string;
@@ -30,6 +32,23 @@ export interface AcpxRecoveryBinding {
   grokEffort?: "minimal" | "low" | "medium" | "high" | "xhigh";
   grokDisableWebSearch?: boolean;
   profileSessionKey: string;
+}
+
+export class AcpxRecoveryIdentityMismatch extends Error {
+  readonly code = "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH";
+
+  constructor(field: string) {
+    super(`ACPX recovery identity does not match the persisted runtime record (${field})`);
+  }
+}
+
+const sessionIdFields = ["acpxRecordId", "backendSessionId", "agentSessionId"] as const;
+type ProviderSessionIds = Pick<AcpxExpectedSessionIdentity, typeof sessionIdFields[number]>;
+
+export function assertAcpxProviderSessionIds(expected: ProviderSessionIds, observed: ProviderSessionIds): void {
+  for (const field of sessionIdFields) {
+    if (expected[field] !== observed[field]) throw new AcpxRecoveryIdentityMismatch(field);
+  }
 }
 
 export interface AcpxIdentityRecord {
@@ -51,8 +70,15 @@ export interface AcpxIdentityRecord {
   providerLifetimeFenceCandidates: readonly [number, number, number];
 }
 
+// ACPX upgrades carry saved sessions forward: the current ACPX loads the
+// session records earlier releases wrote. Session keys and persisted identity
+// records first hashed ACPX 0.13.1, so the identity keeps that value and they
+// still match after an upgrade.
+const SESSION_IDENTITY_ACPX_VERSION = "0.13.1";
+
 export async function createAcpxRecoveryBinding(input: {
   runtimeDirectory: string;
+  harnessStateDirectory?: string;
   normalizedSessionId: string;
   workingDirectory: string;
   profile: QualifiedAcpxProfile;
@@ -65,6 +91,7 @@ export async function createAcpxRecoveryBinding(input: {
   grokDisableWebSearch?: boolean;
   providerConfigurationDigest?: string;
   homeBinding?: Readonly<Record<string, string>>;
+  expectedRecordId?: string;
   providerPolicy?: { readOnly: boolean; readRoots?: readonly string[]; protectedPaths?: readonly string[] };
 }): Promise<AcpxRecoveryBinding> {
   validateIdentity(input.normalizedSessionId, "normalized session");
@@ -87,11 +114,14 @@ export async function createAcpxRecoveryBinding(input: {
     input.runtimeDirectory,
     input.normalizedSessionId,
   );
-  const profileDigest = digest(
+  const harnessStateRoot = input.harnessStateDirectory === undefined
+    ? undefined
+    : await resolveAcpxHarnessStateRoot(input.harnessStateDirectory, input.normalizedSessionId);
+  const digestProfile = (homeBinding: typeof input.homeBinding) => digest(
     canonicalJson({
       driverKind: input.profile.driverKind,
       protocolVersion: input.profile.protocolVersion,
-      acpxVersion: input.profile.acpxVersion,
+      acpxVersion: SESSION_IDENTITY_ACPX_VERSION,
       agent: input.profile.agent,
       agentProfileVersion: input.profile.agentProfileVersion,
       agentServerPackage: input.profile.agentServerPackage,
@@ -100,7 +130,7 @@ export async function createAcpxRecoveryBinding(input: {
       agentRuntimeVersion: input.profile.agentRuntimeVersion,
       commandDigest: input.profile.commandDigest,
       qualificationModel: input.profile.qualificationModel,
-      ...(input.homeBinding === undefined ? {} : { homeMode: "preconfigured", homeBinding: input.homeBinding }),
+      ...(homeBinding === undefined ? {} : { homeMode: "preconfigured", homeBinding }),
       reportedModelId: input.profile.reportedModelId,
       permissionPolicy: input.profile.permissionPolicy,
       ...(input.providerConfigurationDigest === undefined ? {} : { providerConfigurationDigest: input.providerConfigurationDigest }),
@@ -111,7 +141,7 @@ export async function createAcpxRecoveryBinding(input: {
       } }),
     }),
   );
-  const profileSessionKey = digest(
+  const sessionKey = (profileDigest: string) => digest(
     canonicalJson({
       normalizedSessionId: input.normalizedSessionId,
       workspacePath,
@@ -126,11 +156,28 @@ export async function createAcpxRecoveryBinding(input: {
       ...(grokDisableWebSearch === undefined ? {} : { grokDisableWebSearch }),
     }),
   ).replace("sha256:", "paperclip-");
+  const home = input.homeBinding;
+  const { XDG_CACHE_HOME: configuredCache, ...durableHome } = home ?? {};
+  let profileDigest = digestProfile(home === undefined ? undefined : durableHome);
+  let profileSessionKey = sessionKey(profileDigest);
+  if (home?.HOME && input.expectedRecordId && profileSessionKey !== input.expectedRecordId) {
+    // Old records hashed the cache path. Reopen one only when its entire key matches.
+    for (const cache of new Set([configuredCache, join(home.HOME, ".cache")])) {
+      if (cache === undefined) continue;
+      const legacyDigest = digestProfile({ ...durableHome, XDG_CACHE_HOME: cache });
+      if (sessionKey(legacyDigest) === input.expectedRecordId) {
+        profileDigest = legacyDigest;
+        profileSessionKey = input.expectedRecordId;
+        break;
+      }
+    }
+  }
   return {
     normalizedSessionId: input.normalizedSessionId,
     workspacePath,
     workspaceDigest,
     runtimeRoot,
+    ...(harnessStateRoot === undefined ? {} : { harnessStateRoot }),
     commandDigest: input.profile.commandDigest,
     profileDigest,
     requestedModel: input.requestedModel,
@@ -226,17 +273,14 @@ export function verifyExpectedAcpxIdentity(
     expected.claudeEffort !== binding.claudeEffort ||
     expected.grokEffort !== binding.grokEffort || expected.grokDisableWebSearch !== binding.grokDisableWebSearch
   ) {
-    throw new Error(
-      "ACPX recovery identity conflicts with the immutable session configuration",
-    );
+    throw new AcpxRecoveryIdentityMismatch("immutable session configuration");
   }
   if (persisted === null) return;
 
   const record = parsePersistedRecord(persisted);
+  assertAcpxProviderLifetimeFence(expected.providerLifetimeFenceCandidates, record.providerLifetimeFenceCandidates);
+  assertAcpxProviderSessionIds(expected, record);
   if (
-    record.acpxRecordId !== expected.acpxRecordId ||
-    record.backendSessionId !== expected.backendSessionId ||
-    record.agentSessionId !== expected.agentSessionId ||
     record.normalizedSessionId !== binding.normalizedSessionId ||
     record.profileDigest !== binding.profileDigest ||
     record.workspaceDigest !== binding.workspaceDigest ||
@@ -246,15 +290,9 @@ export function verifyExpectedAcpxIdentity(
     record.mode !== binding.mode ||
     record.piThinkingLevel !== binding.piThinkingLevel ||
     record.claudeEffort !== binding.claudeEffort ||
-    record.grokEffort !== binding.grokEffort || record.grokDisableWebSearch !== binding.grokDisableWebSearch ||
-    !sameFenceCandidates(
-      record.providerLifetimeFenceCandidates,
-      expected.providerLifetimeFenceCandidates,
-    )
+    record.grokEffort !== binding.grokEffort || record.grokDisableWebSearch !== binding.grokDisableWebSearch
   ) {
-    throw new Error(
-      "ACPX recovery identity does not match the persisted runtime record",
-    );
+    throw new AcpxRecoveryIdentityMismatch("session configuration");
   }
 }
 
@@ -356,11 +394,13 @@ function validateFenceCandidates(
   }
 }
 
-function sameFenceCandidates(
-  left: readonly [number, number, number],
-  right: readonly [number, number, number],
-): boolean {
-  return left.every((port, index) => port === right[index]);
+export function assertAcpxProviderLifetimeFence(
+  expected: readonly [number, number, number],
+  observed: readonly [number, number, number],
+): void {
+  if (!expected.every((port, index) => port === observed[index])) {
+    throw new AcpxRecoveryIdentityMismatch("providerLifetimeFenceCandidates");
+  }
 }
 
 async function resolveWorkspace(value: string): Promise<string> {
@@ -392,20 +432,23 @@ export async function resolveAcpxRuntimeRoot(
   );
 }
 
+export async function resolveAcpxHarnessStateRoot(
+  harnessStateDirectory: string,
+  sessionId: string,
+): Promise<string> {
+  return join(
+    await resolveHarnessStateDirectory(harnessStateDirectory),
+    "acpx",
+    acpxRuntimeSessionDirectoryName(sessionId),
+  );
+}
+
 /**
  * Return the stable, filesystem-safe directory name used for one normalized
  * ACPX session below the runtime's `acpx` namespace.
  */
 export function acpxRuntimeSessionDirectoryName(sessionId: string): string {
-  const readable = sessionId
-    .replace(/[^a-zA-Z0-9._-]/g, "_")
-    .replace(/^\.+$/, "session")
-    .slice(0, 80);
-  const suffix = createHash("sha256")
-    .update(sessionId)
-    .digest("hex")
-    .slice(0, 16);
-  return `${readable || "session"}-${suffix}`;
+  return harnessStateSessionDirectoryName(sessionId);
 }
 
 function validateIdentity(

@@ -9,13 +9,12 @@ completion feedback.
 Dot supports a self-hosted instance with a local Runner controller and a stable
 public HTTPS origin, or a Cloud instance with a managed sandbox Runner and the
 tenant Dot ingress. The feature is off by default. Cloud requires the native
-Runner setting in addition to Dot and Assistant connections (MCP).
+Runner setting in addition to Dot.
 
 ## Enable and pair
 
 1. Configure `PAPERCLIP_PUBLIC_URL` to the instance's stable HTTPS origin and
-   enable **Assistant connections (MCP)** and **OpenAI Dot**
-   in **Instance settings → Experimental**. The instance must use authenticated
+   enable **OpenAI Dot** in **Instance settings → Experimental**. The instance must use authenticated
    sign-in. These settings are saved and take effect without a restart; the old
    `PAPERCLIP_ENABLE_OPENAI_DOT` environment flag no longer enables the provider.
 2. In **Add agent**, choose the standalone **OpenAI Dot** option.
@@ -45,6 +44,16 @@ Runner setting in addition to Dot and Assistant connections (MCP).
    HTTP acknowledgement from the callback.
 6. Assign a task to the agent. Normal scheduling, checkout, company access,
    budgets and approval rules still determine admission.
+
+If the default computer cannot run Dot, an invitation uses the active managed
+Runner sandbox when one is available. This choice applies to the invited agent.
+
+The setup prompt asks Dot to handle routine text replies to your direct Paperclip
+chat messages in the same chat. This includes checking task status, assignees,
+or comment counts when you ask and Dot already has access. If Dot needs to confirm
+that instruction, it can ask during setup. For an existing connection, give the
+same instruction directly in your Dot conversation. Approval requirements for
+tools and governed actions still apply.
 
 Only the operator's one-use pairing code is displayed. OAuth tokens and callback
 signing secrets stay on the server and never enter the Runner descriptor,
@@ -133,8 +142,11 @@ is required. Events also notify work queued behind another active assignment.
 
 Dot calls `paperclip_finish` or `paperclip_block` through the tool bridge, then
 ends the external turn with `paperclip_dot_finish` using exactly the accepted
-structured report. Paperclip's ordinary result and status finalizers decide
-the task disposition. Dot can also discover its assigned tasks and request
+structured report. Every accepted assignment, including a chat reply, follows
+this completion exchange. `paperclip_dot_read` includes the steps in
+`completionInstructions` so they remain available when the saved instructions
+reach their display limit. Paperclip's ordinary result and status finalizers
+decide the task disposition. Dot can also discover its assigned tasks and request
 normal admission with `paperclip_dot_tasks` and `paperclip_dot_request_work`.
 
 The completion tool returns its canonical accepted report. The final turn can
@@ -431,7 +443,7 @@ status `paused` does not require an operator resume in these states. The live
 checks continue until the binding and agent lifecycle are both ready. A manual
 pause or pending hire approval still blocks setup.
 
-Enable **OpenAI Dot** and **Assistant connections (MCP)**, then choose **New Agent → Invite an external agent → Dot**. Copy the setup prompt into your Dot. Paperclip creates a scoped Runner agent and watches connection, event subscription, and a harmless event round trip. If your company requires hire approval, approve the agent before copying its pairing prompt. The test event is sent automatically after the callback is verified; Retry test event remains available if confirmation times out.
+Enable **OpenAI Dot**, then choose **New Agent → Invite an external agent → Dot**. Copy the setup prompt into your Dot. Paperclip creates a scoped Runner agent and watches connection, event subscription, and a harmless event round trip. If your company requires hire approval, approve the agent before copying its pairing prompt. The test event is sent automatically after the callback is verified; Retry test event remains available if confirmation times out.
 
 Reopening setup resumes the operator's unfinished invitation. Pairing codes are not stored in browser persistence. After refreshing or when an open prompt expires, setup automatically prepares a fresh prompt to copy. It first checks current connection state and replaces only the pending capability, without revoking an established connection. A failed renewal offers a retry rather than looping. If another browser window replaces the prompt, the current window asks before replacing it again. Hermes and Other continue to use the ordinary external-agent invitation flow.
 

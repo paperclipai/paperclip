@@ -7,8 +7,13 @@ import { createS3StorageProvider } from "../storage/s3-provider.js";
 import path from "node:path";
 import express from "express";
 import type { Server } from "node:http";
+import pino from "pino";
 import sharp from "sharp";
 import { AGENT_PALETTE_IDS, appearanceForPalette, PAPERCLIP_DARK_AVATAR_BACKGROUND } from "@paperclipai/shared";
+import { idleAdmissionMiddleware } from "../middleware/idle-admission.js";
+import { createHttpLogger } from "../middleware/logger.js";
+import { authorizationReadScope } from "../services/authorization-read-scope.js";
+import { postHogRequestContextMiddleware } from "../services/posthog-direct/request-context.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createAgentAvatarService, avatarCacheKey, type AgentAvatarRequest } from "../services/agent-avatars.js";
 import { createAgentAvatarPool } from "../services/agent-avatar-pool.js";
@@ -114,6 +119,24 @@ describe("on-demand agent avatars", () => {
     const png = await pool.render(request);
     expect(await sharp(png).metadata()).toMatchObject({ width: 48, height: 48, format: "png", hasAlpha: true });
   }, 20_000);
+  it("serves angled portraits separately while keeping the default front cache intact", async () => {
+    const service = createAgentAvatarService(await storage()); cleanups.push(() => service.close());
+    const url = await serve(service);
+    const front = await fetch(url + "?size=256&scale=2");
+    const portrait = await fetch(url + "?size=256&scale=2&view=portrait");
+    expect(portrait.status).toBe(200);
+    expect(portrait.headers.get("etag")).not.toBe(front.headers.get("etag"));
+    await front.arrayBuffer();
+    const bytes = Buffer.from(await portrait.arrayBuffer());
+    expect(await sharp(bytes).metadata()).toMatchObject({ width: 512, height: 512, format: "png", hasAlpha: true });
+    const explicitFront = await fetch(url + "?size=256&scale=2&view=front");
+    expect(explicitFront.headers.get("etag")).toBe(front.headers.get("etag"));
+    await explicitFront.arrayBuffer();
+    const cached = await fetch(url + "?size=256&scale=2&view=portrait", { headers: { "If-None-Match": portrait.headers.get("etag")! } });
+    expect(cached.status).toBe(304);
+    expect(avatarCacheKey({ ...request, view: "portrait" })).not.toBe(avatarCacheKey(request));
+    expect(avatarCacheKey({ ...request, view: "front" })).toBe(avatarCacheKey(request));
+  }, 20_000);
   it("preserves transparent background pixels in ordinary 512px avatars", async () => {
     const pool = createAgentAvatarPool(1); cleanups.push(() => pool.close());
     const png = await pool.render({ ...request, size: 512, scale: 1 });
@@ -155,7 +178,7 @@ describe("on-demand agent avatars", () => {
     await first.arrayBuffer();
     const second = await fetch(url + "?size=24&scale=2", { headers: { "If-None-Match": first.headers.get("etag")! } });
     expect(second.status).toBe(304);
-    for (const suffix of ["?size=99999", "?scale=3", "?color=red", "?size=24&size=32"]) {
+    for (const suffix of ["?size=99999", "?scale=3", "?color=red", "?size=24&size=32", "?view=invalid"]) {
       const invalid = await fetch(url + suffix); expect(invalid.status).toBe(400); await invalid.text();
     }
     expect(render).toHaveBeenCalledTimes(1);
@@ -177,5 +200,33 @@ describe("on-demand agent avatars", () => {
     const url = await serve(createAgentAvatarService(await storage(), render));
     const first = await fetch(url); expect(first.status).toBe(503); expect(first.headers.get("cache-control")).toBe("no-store"); await first.text();
     const retry = await fetch(url); expect(retry.status).toBe(200); await retry.arrayBuffer();
+  });
+  it("streams through the global request middleware chain without emitting MaxListenersExceededWarning", async () => {
+    const service = createAgentAvatarService(await storage(), async () => Buffer.from("png-bytes"));
+    const app = express();
+    app.use(idleAdmissionMiddleware);
+    app.use(createHttpLogger(pino({ level: "silent" })));
+    app.use(postHogRequestContextMiddleware());
+    app.use(authorizationReadScope);
+    app.use("/api", agentAvatarRoutes(service).router);
+    const server = await new Promise<Server>(resolve => { const running = app.listen(0, "127.0.0.1", () => resolve(running)); });
+    cleanups.push(() => {
+      server.closeAllConnections();
+      return new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    });
+    const warnings: Error[] = [];
+    const onWarning = (warning: Error) => {
+      if (warning.name === "MaxListenersExceededWarning") warnings.push(warning);
+    };
+    process.on("warning", onWarning);
+    try {
+      const response = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/api/agent-avatars/cap-v1/arctic-blue/rest.png`);
+      expect(response.status).toBe(200);
+      expect(Buffer.from(await response.arrayBuffer())).toEqual(Buffer.from("png-bytes"));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(warnings).toEqual([]);
+    } finally {
+      process.off("warning", onWarning);
+    }
   });
 });

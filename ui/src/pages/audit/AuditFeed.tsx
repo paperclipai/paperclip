@@ -2,8 +2,8 @@ import { AgentAvatar } from "@/components/AgentAvatar";
 import { useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Download, ScrollText, ShieldAlert } from "lucide-react";
-import type { Agent, CaseWorkflowTransition } from "@paperclipai/shared";
-import { Link, useCaseHref } from "@/lib/router";
+import type { Agent, AiSignInRemoval, ManagedGoogleAccessRemoval } from "@paperclipai/shared";
+import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -18,7 +18,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Identity } from "@/components/Identity";
 import { cn, relativeTime } from "@/lib/utils";
 import { queryKeys } from "@/lib/queryKeys";
-import { formatActivityVerb } from "@/lib/activity-format";
+import { formatActivityEntityLabel, formatActivityOutcome, formatActivityVerb } from "@/lib/activity-format";
 import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
 import { auditApi, type AuditActionRecord, type AuditActionFilters } from "@/api/audit";
 import { agentsApi } from "@/api/agents";
@@ -27,7 +27,7 @@ import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useToastActions } from "@/context/ToastContext";
-import { instanceSettingsApi } from "@/api/instanceSettings";
+import { aiSignInRemovalNotice, googleAccessRemovalNotice } from "@/features/connections/googleAccessRemoval";
 
 const PAGE_SIZE = 50;
 const ALL = "__all";
@@ -36,7 +36,6 @@ const ALL = "__all";
 const ACTION_DOMAINS: { value: string; label: string }[] = [
   { value: ALL, label: "All actions" },
   { value: "issue.", label: "Tasks" },
-  { value: "case.", label: "Cases" },
   { value: "agent.", label: "Agents" },
   { value: "heartbeat.", label: "Runs" },
   { value: "approval.", label: "Approvals" },
@@ -51,7 +50,6 @@ const ACTION_DOMAINS: { value: string; label: string }[] = [
 const ENTITY_TYPES: { value: string; label: string }[] = [
   { value: ALL, label: "All entities" },
   { value: "issue", label: "Task" },
-  { value: "case", label: "Case" },
   { value: "agent", label: "Agent" },
   { value: "heartbeat_run", label: "Run" },
   { value: "routine", label: "Routine" },
@@ -94,8 +92,6 @@ export interface AuditFeedProps {
   /** Shareable resource filter, independent of attribution permission. */
   entityType?: string;
   onEntityTypeChange?: (entityType: string) => void;
-  entityId?: string;
-  onEntityIdChange?: (entityId: string) => void;
   /** Reset controlled URL filters together, preserving any locked agent/run. */
   onClearFilters?: () => void;
 }
@@ -170,15 +166,6 @@ function AuditActor({
  * that would duplicate the verb.
  */
 function AuditEntityNode({ record }: { record: AuditActionRecord }) {
-  const caseHref = useCaseHref();
-  if (record.entityType === "case") {
-    const caseRef = record.entity.case;
-    return (
-      <Link to={caseHref(caseRef?.identifier ?? record.entityId)} className="font-medium text-primary hover:underline">
-        {caseRef ? `${caseRef.identifier} · ${caseRef.title}` : "the case"}
-      </Link>
-    );
-  }
   const { issue, document } = record.entity;
   const issueRef = issue?.identifier ?? issue?.id ?? null;
 
@@ -200,26 +187,35 @@ function AuditEntityNode({ record }: { record: AuditActionRecord }) {
   if (connectionId) {
     return (
       <Link to={`/apps/${connectionId}/permissions`} className="font-medium text-primary hover:underline">
-        the connection
+        {formatActivityEntityLabel("tool_connection", record.details)}
       </Link>
     );
   }
   // Non-linkable entities (company, agent, goal, …) — show a plain descriptor.
-  return <span className="text-muted-foreground">{record.entityType}</span>;
+  return <span className="text-muted-foreground">{formatActivityEntityLabel(record.entityType, record.details)}</span>;
+}
+
+function auditOutcome(record: AuditActionRecord): string | null {
+  if (record.action === "tool_connection.archived" || record.action === "tool_connection.grant_revoked") {
+    return (googleAccessRemovalNotice(
+      record.details?.providerAccess as ManagedGoogleAccessRemoval | undefined,
+      record.action === "tool_connection.grant_revoked" ? "credentials" : "connection",
+    ) ?? aiSignInRemovalNotice(record.details?.signInRemoval as AiSignInRemoval | undefined))?.body ?? null;
+  }
+  return formatActivityOutcome(record.action, record.details);
 }
 
 function AuditRow({
   record,
   agentMap,
   userProfileMap,
-  casesEnabled,
 }: {
   record: AuditActionRecord;
   agentMap: Map<string, Agent>;
   userProfileMap: Map<string, CompanyUserProfile>;
-  casesEnabled: boolean;
 }) {
   const verb = formatActivityVerb(record.action, record.details, { agentMap, userProfileMap });
+  const outcome = auditOutcome(record);
   const responsible = record.responsibleUserId ? userProfileMap.get(record.responsibleUserId) : null;
   // Suppress the "on behalf of" chip when the human actor *is* the responsible user.
   const showOnBehalf = Boolean(
@@ -230,8 +226,6 @@ function AuditRow({
   const excerpt = record.entity.comment?.excerpt?.trim();
   // Show the document key only when it isn't already the linked entity node.
   const documentKey = record.entity.issue && record.entity.document ? record.entity.document.key : null;
-  const workflowTransition = casesEnabled && record.action.startsWith("case.handoff_")
-    ? record.details?.workflowTransition as CaseWorkflowTransition | null | undefined : null;
 
   return (
     <li className="px-4 py-3 text-sm">
@@ -242,15 +236,12 @@ function AuditRow({
             <span className="text-muted-foreground">{verb}</span>
             <AuditEntityNode record={record} />
           </div>
+          {outcome ? <p className="text-muted-foreground">{outcome}</p> : null}
           {excerpt ? (
             <p className="line-clamp-2 border-l-2 border-border pl-2 text-muted-foreground">
               “{excerpt}”
             </p>
           ) : null}
-          {workflowTransition?.from && workflowTransition?.to ? <p className="text-xs text-muted-foreground">
-            {workflowTransition.from.name ?? "Case instructions"}{workflowTransition.from.phase ? ` · ${workflowTransition.from.phase}` : ""}
-            {" → "}{workflowTransition.to.name ?? "Case instructions"} · {workflowTransition.to.phase}
-          </p> : null}
           {documentKey ? (
             <p className="text-xs text-muted-foreground">
               Document <span className="font-mono text-(length:--text-micro)">{documentKey}</span>
@@ -318,11 +309,8 @@ export function AuditFeed({
   onActionDomainChange,
   entityType: controlledEntityType,
   onEntityTypeChange,
-  entityId: controlledEntityId,
-  onEntityIdChange,
   onClearFilters,
 }: AuditFeedProps) {
-  const caseHref = useCaseHref();
   const { pushToast } = useToastActions();
   const [agent, setAgent] = useState<string>(ALL);
   const [responsibleUser, setResponsibleUser] = useState<string>(ALL);
@@ -337,15 +325,6 @@ export function AuditFeed({
   const setEntityType = (next: string) => {
     setLocalEntityType(next);
     onEntityTypeChange?.(next);
-  };
-  const [localEntityId, setLocalEntityId] = useState("");
-  const entityId = controlledEntityId ?? localEntityId;
-  const [entityIdDraft, setEntityIdDraft] = useState(entityId);
-  useEffect(() => setEntityIdDraft(entityId), [entityId]);
-  const setEntityId = (next: string) => {
-    setLocalEntityId(next);
-    setEntityIdDraft(next);
-    onEntityIdChange?.(next);
   };
   const [dateFrom, setDateFrom] = useState<string>("");
   const [dateTo, setDateTo] = useState<string>("");
@@ -383,7 +362,7 @@ export function AuditFeed({
     responsibleUserId: responsibleUser === ALL ? undefined : responsibleUser,
     action: actionDomain === ALL ? undefined : actionDomain,
     entityType: lockedEntity?.type ?? (entityType === ALL ? undefined : entityType),
-    entityId: lockedEntity?.id ?? (entityType === "case" ? entityId.trim() || undefined : undefined),
+    entityId: lockedEntity?.id,
     from: toStartIso(dateFrom),
     to: toEndIso(dateTo),
   };
@@ -434,15 +413,9 @@ export function AuditFeed({
     const visible = hasBasicPage ? pages.filter((page) => page.accessTier !== "full") : pages;
     return visible.flatMap((page) => page.items);
   }, [feed.data, hasBasicPage]);
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-    enabled: items.some(item => Boolean(item.details?.workflowTransition)),
-  });
   // Access may be revoked between cursor requests. Treat the least-privileged
   // page as authoritative until every cached page has been fetched again.
   const accessTier = hasBasicPage ? "basic" : feed.data?.pages[0]?.accessTier;
-  const scopedCase = lockedEntity?.type === "case" ? items.find(item => item.entity.case)?.entity.case : null;
   const hasMixedAccessTiers = hasBasicPage && hasFullPage;
   const canUseAdvancedControls = lockedAgentId || lockedRunId
     ? true
@@ -506,15 +479,12 @@ export function AuditFeed({
     setResponsibleUser(ALL);
     setLocalActionDomain(ALL);
     setLocalEntityType(ALL);
-    setLocalEntityId("");
-    setEntityIdDraft("");
     setDateFrom("");
     setDateTo("");
     if (onClearFilters) onClearFilters();
     else {
       onActionDomainChange?.(ALL);
       onEntityTypeChange?.(ALL);
-      onEntityIdChange?.("");
     }
   };
 
@@ -564,10 +534,13 @@ export function AuditFeed({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 className="text-lg font-semibold text-foreground">Activity</h2>
-            <p className="mt-1 max-w-2xl text-sm text-muted-foreground">
-              {resolvedMode === "agents"
-                ? "Every recorded agent action, newest first — with the responsible person and run behind each one."
-                : "Everything happening in your organization, newest first — people, agents, and the system. Each line is one recorded action."}
+            <p className="mt-1 grid max-w-2xl text-sm text-muted-foreground">
+              <span className="col-start-1 row-start-1" style={{ visibility: resolvedMode === "agents" ? "hidden" : "visible" }}>
+                Everything happening in your organization, newest first — people, agents, and the system. Each line is one recorded action.
+              </span>
+              <span className="col-start-1 row-start-1" style={{ visibility: resolvedMode === "agents" ? "visible" : "hidden" }}>
+                Every recorded agent action, newest first — with the responsible person and run behind each one.
+              </span>
             </p>
           </div>
         </div>
@@ -575,16 +548,18 @@ export function AuditFeed({
 
       {showModeToggle ? (
         <Tabs data-canonical-toolbar="audit-scope" value={resolvedMode} onValueChange={(value) => onModeChange?.(value as AuditFeedMode)}>
-          <TabsList className="design-view-toggle" aria-label="Activity scope">
-            <TabsTrigger value="all">Activity</TabsTrigger>
-            <TabsTrigger
-              value="agents"
-              disabled={accessTier === "basic"}
-              title={accessTier === "basic" ? "Agent Actions requires audit access" : undefined}
-            >
-              Agent Actions
-            </TabsTrigger>
-          </TabsList>
+          <div className="design-view-toggle">
+            <TabsList aria-label="Activity scope">
+              <TabsTrigger value="all">Activity</TabsTrigger>
+              <TabsTrigger
+                value="agents"
+                disabled={accessTier === "basic"}
+                title={accessTier === "basic" ? "Agent Actions requires audit access" : undefined}
+              >
+                Agent Actions
+              </TabsTrigger>
+            </TabsList>
+          </div>
         </Tabs>
       ) : null}
 
@@ -594,9 +569,7 @@ export function AuditFeed({
             ? `Scoped to run ${lockedRunId.slice(0, 8)}`
             : lockedAgentId
               ? "Scoped to one agent"
-              : scopedCase
-                ? <>Case <Link to={caseHref(scopedCase.identifier)} className="font-medium text-primary hover:underline">{scopedCase.identifier} · {scopedCase.title}</Link></>
-                : `Scoped to ${lockedEntity?.label ?? lockedEntity?.type ?? "entity"}`}
+              : `Scoped to ${lockedEntity?.label ?? lockedEntity?.type ?? "entity"}`}
         </div>
       ) : null}
 
@@ -668,29 +641,6 @@ export function AuditFeed({
                 ))}
               </SelectContent>
             </Select>
-          </label>
-        ) : null}
-        {!lockedEntity && entityType === "case" ? (
-          <label className="grid gap-1 text-(length:--text-micro) font-medium text-muted-foreground">
-            <span>Case</span>
-            <Input
-              type="search"
-              aria-label="Case ID or identifier"
-              placeholder="CAS-C1"
-              value={entityIdDraft}
-              onChange={event => {
-                setEntityIdDraft(event.target.value);
-                if (!event.target.value) setEntityId("");
-              }}
-              onBlur={() => setEntityId(entityIdDraft.trim())}
-              onKeyDown={event => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  setEntityId(entityIdDraft.trim());
-                }
-              }}
-              className="w-44 font-mono"
-            />
           </label>
         ) : null}
         <label className="grid gap-1 text-(length:--text-micro) font-medium text-muted-foreground">
@@ -783,7 +733,6 @@ export function AuditFeed({
                 record={record}
                 agentMap={agentMap}
                 userProfileMap={userProfileMap}
-                casesEnabled={experimentalSettings?.enableCases === true}
               />
             ))}
           </ul>

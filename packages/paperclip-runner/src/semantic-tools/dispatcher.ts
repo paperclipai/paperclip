@@ -1,3 +1,4 @@
+import { toolInputVariantError } from "../contracts/tool-input-variants.js";
 import { Ajv2020, type ValidateFunction } from "ajv/dist/2020.js";
 import type {
   CapabilityCommandOutcome,
@@ -133,11 +134,13 @@ export class CapabilitySemanticDispatcher {
     }
 
     const validator = this.#validators.get(descriptor.operationId);
-    if (validator === undefined || !validator(call.input)) {
+    const schemaValid = validator !== undefined && validator(call.input);
+    const variantError = schemaValid ? toolInputVariantError(descriptor.operationId, call.input) : null;
+    if (!schemaValid || variantError !== null) {
       const decision = deniedDecision(
         invocation,
         "input_invalid",
-        formatValidationError(validator),
+        variantError ?? formatValidationError(validator),
       );
       const result = this.#denial(call, descriptor.operationId, denialCode(decision), decision.reason);
       this.#record(policyContext, decision, call.callId, call.input, result);
@@ -154,7 +157,9 @@ export class CapabilitySemanticDispatcher {
         ok: true,
         operationId: descriptor.operationId,
         callId: call.callId,
-        result: redactSemanticValue(executed.result),
+        result: redactSemanticValue(executed.result, "", {
+          preserveTransferCapabilities: true,
+        }),
         stateRevision: executed.stateRevision,
       } as const);
       this.#record(policyContext, invocation, call.callId, call.input, result);
@@ -184,7 +189,7 @@ export class CapabilitySemanticDispatcher {
         {
           ...scenario,
           // These descriptors belong to the server's authenticated authority.
-          // This mock command port has no project, repository, or case binding;
+          // This mock command port has no project or repository binding;
           // it must neither advertise nor accept them merely for lacking claims.
           denyOperations: [...new Set([
             ...(scenario.denyOperations ?? []),
@@ -195,14 +200,28 @@ export class CapabilitySemanticDispatcher {
             "create_project" as const,
             "list_project_repositories" as const,
             "list_projects" as const,
-            "handoff_case" as const,
-            "read_case" as const,
-            "update_case" as const,
-            "create_case" as const,
-            "list_workflows" as const,
-            "read_workflow" as const,
-            "create_workflow" as const,
-            "update_workflow" as const,
+            "list_responsibilities" as const,
+            "get_responsibility" as const,
+            "find_responsibilities_for" as const,
+            "create_area" as const,
+            "update_area" as const,
+            "delete_area" as const,
+            "create_responsibility" as const,
+            "update_responsibility" as const,
+            "delete_responsibility" as const,
+            "file_under_responsibility" as const,
+            "remove_from_responsibility" as const,
+            "update_routine" as const,
+            "update_skill_details" as const,
+            "list_record_databases" as const,
+            "get_record_database" as const,
+            "create_record_database" as const,
+            "update_record_database" as const,
+            "query_records" as const,
+            "get_record" as const,
+            "upsert_record" as const,
+            "update_record" as const,
+            "attach_record_file" as const,
           ])],
         },
         this.options.explicitClaims ?? context.capabilities,
@@ -590,7 +609,10 @@ function approvalById(
 }
 
 function readSuccess(revision: number, value: unknown): OperationSuccess {
-  return { result: redactSemanticValue(value), stateRevision: revision };
+  return {
+    result: redactSemanticValue(value, "", { preserveTransferCapabilities: true }),
+    stateRevision: revision,
+  };
 }
 
 function requiredString(value: unknown): string {

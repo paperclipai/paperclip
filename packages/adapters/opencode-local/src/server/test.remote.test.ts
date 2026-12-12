@@ -119,6 +119,29 @@ describe("opencode remote environment diagnostics", () => {
     },
   );
 
+  it.each(["Missing Authentication header", "User not found."])(
+    "reports a provider 401 as missing authentication, not a generic failure (%s)", async message => {
+      const successfulProbe = await runAdapterExecutionTargetProcess.getMockImplementation()!();
+      runAdapterExecutionTargetProcess.mockResolvedValueOnce({ ...successfulProbe, exitCode: 1, stderr: "",
+        stdout: JSON.stringify({ type: "error", sessionID: "session-1", error: { name: "APIError",
+          data: { message, statusCode: 401, isRetryable: false, responseHeaders: { "access-control-expose-headers": "WWW-Authenticate" } } } }) });
+      const result = await testEnvironment({ companyId: "company-1", adapterType: "paperclip_runner",
+        config: { model: "openrouter/deepseek/deepseek-v4-flash-0731", env: { XDG_CONFIG_HOME: configHome } } });
+      expect(result.status).toBe("warn");
+      expect(result.checks.map(check => [check.code, check.level])).toContainEqual(["opencode_hello_probe_auth_required", "warn"]);
+      expect(result.checks.some(check => check.level === "error")).toBe(false);
+    },
+  );
+
+  it.each([500, 429])("keeps other provider statuses a generic probe failure (%s)", async statusCode => {
+    const successfulProbe = await runAdapterExecutionTargetProcess.getMockImplementation()!();
+    runAdapterExecutionTargetProcess.mockResolvedValueOnce({ ...successfulProbe, exitCode: 1, stderr: "",
+      stdout: JSON.stringify({ type: "error", error: { name: "APIError", data: { message: "Upstream error", statusCode } } }) });
+    const result = await testEnvironment({ companyId: "company-1", adapterType: "paperclip_runner",
+      config: { model: "openrouter/deepseek/deepseek-v4-flash-0731", env: { XDG_CONFIG_HOME: configHome } } });
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: "opencode_hello_probe_failed", level: "error" }));
+  });
+
   it("gives each concurrent native probe its own OpenCode data directory", async () => {
     vi.stubEnv("HOME", "/host/user");
     vi.stubEnv("XDG_DATA_HOME", "/host/user/.local/share");
@@ -242,5 +265,45 @@ describe("opencode remote environment diagnostics", () => {
     expect(probeCall?.[4].env.XDG_CONFIG_HOME).toBe(
       "/remote/workspace/.paperclip-runtime/runs/test/workspace/.paperclip-runtime/opencode/xdgConfig",
     );
+  });
+
+  it("reports a failed upload to an SSH environment as a failed check instead of throwing", async () => {
+    // An SSH transport that drops during the probe upload (for example a
+    // Tailscale-proxied host closing the connection) is an environment
+    // finding. Throwing turned the Test request into an unhandled 500.
+    prepareAdapterExecutionTargetRuntime.mockRejectedValueOnce(
+      new Error("Connection closed by UNKNOWN port 65535"),
+    );
+    const remoteTarget: AdapterExecutionTarget = {
+      kind: "remote",
+      transport: "ssh",
+      remoteCwd: "/home/agent/workspace",
+      spec: {
+        host: "agent-host",
+        port: 22,
+        username: "agent",
+        remoteWorkspacePath: "/home/agent/workspace",
+        remoteCwd: "/home/agent/workspace",
+        privateKey: null,
+        knownHosts: null,
+        strictHostKeyChecking: false,
+      },
+    };
+
+    const result = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "paperclip_runner",
+      config: { model: "openrouter/deepseek/deepseek-v4-flash-0731", env: { XDG_CONFIG_HOME: configHome } },
+      executionTarget: remoteTarget,
+      environmentName: "Tailnet host",
+    });
+
+    expect(result.status).toBe("fail");
+    const check = result.checks.find(entry => entry.code === "opencode_environment_unprepared");
+    expect(check).toMatchObject({ level: "error" });
+    // The raw transport text can name hosts and ports; keep it out of the result.
+    expect(JSON.stringify(result.checks)).not.toContain("65535");
+    expect(runAdapterExecutionTargetProcess).not.toHaveBeenCalled();
+    expect(ensureAdapterExecutionTargetCommandResolvable).not.toHaveBeenCalled();
   });
 });

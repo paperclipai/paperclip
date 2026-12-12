@@ -15,6 +15,7 @@ export const PAPERCLIP_RUNNER_DEFAULT_MODELS = {
   acpx: "claude-opus-5-5",
   opencode: "openrouter/deepseek/deepseek-v4-flash-0731",
 } as const;
+export const PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL = "grok-4.7" as const;
 
 export interface PaperclipRunnerPermissionOption<
   TMode extends string = string,
@@ -233,7 +234,7 @@ export function paperclipRunnerTransitionConfig(
   const converted: Record<string, unknown> = {
     provider,
     model: provider === "acpx" && previousAdapterType === "grok_local"
-      ? typeof previousModel === "string" && previousModel.trim() && previousModel.trim() !== "grok-build" ? previousModel.trim() : "grok-4.7"
+      ? typeof previousModel === "string" && previousModel.trim() && previousModel.trim() !== "grok-build" ? previousModel.trim() : PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL
       : provider === "acpx" && previousAdapterType === "pi_local"
       ? typeof previousModel === "string" ? previousModel.trim() : ""
       : resolvePaperclipRunnerModel(
@@ -268,7 +269,7 @@ export const PAPERCLIP_RUNNER_ACPX_PROFILES = Object.freeze([
   { value: "copilot", label: "GitHub Copilot", qualified: true, credentialEnvironment: ["COPILOT_GITHUB_TOKEN"] },
   { value: "pi", label: "Pi", qualified: true, credentialEnvironment: ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"] },
   { value: "kimi", label: "Kimi Code", qualified: true, credentialEnvironment: ["KIMI_API_KEY"] },
-  { value: "antigravity", label: "Google Antigravity", qualified: false, credentialEnvironment: ["GEMINI_API_KEY"] },
+  { value: "antigravity", label: "Google Antigravity", qualified: true, credentialEnvironment: ["GEMINI_API_KEY"] },
 ] as const);
 
 /** Exact Pi native thinking levels; aliases that silently clamp are not configuration. */

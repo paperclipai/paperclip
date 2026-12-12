@@ -1,4 +1,5 @@
 import { hasMigratedLegacyWorkspaceSource } from "./legacy-workspace-recovery-migration.js";
+import { nativeEffectiveRunTerminalStateSql } from "./native-runtime/native-accepted-outcome.js";
 import { retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
@@ -26,13 +27,15 @@ export function workspaceSourceBindingFailure(reason: WorkspaceSourceVerificatio
 
 export class WorkspaceSourceInspectionLimit extends Error {}
 
+// A resolved hold that a sibling's save settled has nothing left to recover,
+// so it is never selected again, even when it names a historical source.
 export function workspaceRecoverySourceEligible(includeCompleted = false) {
   const actionEligible = sql`(${issueRecoveryActions.status} in ('active', 'escalated') or
     (${issueRecoveryActions.status} = 'cancelled'
       and ${inArray(issueRecoveryActions.cause, workspaceExportCauses)}
       and jsonb_typeof(${issueRecoveryActions.evidence}#>'{workspaceRecovery,requestIds}') = 'array'
       and ${issueRecoveryActions.evidence}#>'{workspaceRecovery,requestIds}' <> '[]'::jsonb) or
-    (${issueRecoveryActions.status} = 'resolved' and (
+    (${issueRecoveryActions.status} = 'resolved' and ${issueRecoveryActions.evidence}->'siblingWorkspaceRecovery' is null and (
       (${issueRecoveryActions.evidence}#>>'{automaticRecovery,policy}' = 'preserve_without_replay_v1'
         and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,replay}' = 'blocked'
         and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,runId}' = ${heartbeatRuns.id}::text) or
@@ -149,7 +152,7 @@ export async function inspectWorkspaceRecoverySource(db: Db, input: WorkspaceRec
       eq(nativeRunResults.runId, run.id), eq(nativeRunResults.id, coordinator.resultId),
       eq(nativeRunResults.completionContractId, run.completionContractId),
       eq(nativeRunResults.schemaStatus, "accepted"),
-      sql`${nativeRunResults.resultJson}#>>'{terminal,runTerminalState}' = 'succeeded'`,
+      sql`${nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson)} = 'succeeded'`,
     )).limit(1))[0] : null;
   const sources = [];
   for (const leaseId of leaseIds as string[]) {

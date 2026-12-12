@@ -79,6 +79,7 @@ export type LockedQueuedCommentState = {
   queueRun: QueuedCommentRunRow | null;
   activeRun: QueuedCommentRunRow | null;
   queue: QueuedCommentQueueSnapshot;
+  savedResponse?: boolean;
 };
 
 /**
@@ -117,6 +118,7 @@ export interface QueuedCommentQueueTransaction {
     commentId: string;
   }): Promise<IssueComment | null>;
   cancelWake(input: { wakeId: string; reason: string; now: Date }): Promise<void>;
+  settleSavedResponseDelivery(input: { interactionId: string; now: Date }): Promise<void>;
   /**
    * Guarded on the run's current `queued` status. Returns `null` when a
    * concurrent writer already moved the run off `queued`; returns just the
@@ -178,4 +180,35 @@ export interface QueuedCommentIssueLockWriter {
     },
     fn: (locked: LockedQueuedCommentState, transaction: QueuedCommentQueueTransaction) => Promise<T>,
   ): Promise<T>;
+}
+
+export type SteerQueuedCommentInput = {
+  issue: Pick<QueuedCommentIssueContext, "id" | "companyId">;
+  actor: QueuedCommentActor;
+  queueId: string;
+  commentId: string;
+  targetRunId: string;
+  revision: string;
+};
+
+interface QueuedCommentSteeringTransaction<Identity> {
+  previousAcknowledgement: { status?: unknown; queueId?: unknown; turnId?: unknown };
+  readReplayQueue(): Promise<QueuedCommentQueueSnapshot>;
+  readPendingQueue(): Promise<QueuedCommentQueueSnapshot>;
+  assertDeliveryAllowed(): Promise<void>;
+  deliver(message: string, identity: Identity | null): Promise<{ turnId: string }>;
+  /** Locks the run after provider acknowledgement and commits the receipt and queue change together. */
+  acceptAcknowledgement(input: {
+    identity: Identity | null;
+    turnId: string;
+    remainingIds: string[];
+  }): Promise<QueuedCommentQueueSnapshot | null>;
+}
+
+export interface QueuedCommentSteeringPort<Identity> {
+  /** Persists the identity independently so a late provider acknowledgement can survive rollback. */
+  reserveIdentity(input: SteerQueuedCommentInput): Promise<Identity | null>;
+  rejectIdentity(identity: Identity): Promise<void>;
+  isDeliveryUncertain(error: unknown, attempted: boolean): boolean;
+  withLockedTarget<T>(input: SteerQueuedCommentInput, apply: (tx: QueuedCommentSteeringTransaction<Identity>) => Promise<T>): Promise<T>;
 }

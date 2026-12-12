@@ -19,6 +19,9 @@ describe("codex model CLI floors", () => {
     expect(minimumCodexCliVersionForModel(" gpt-6.1-sol ")).toBe("0.159.0");
     expect(minimumCodexCliVersionForModel("gpt-6-sol")).toBe("0.157.0");
     expect(minimumCodexCliVersionForModel("gpt-6-luna")).toBe("0.157.0");
+    // 0.169.1 is the first stable release whose bundled catalog lists GPT-6.2.
+    expect(minimumCodexCliVersionForModel("gpt-6.2-sol")).toBe("0.169.1");
+    expect(minimumCodexCliVersionForModel("gpt-6.2-astra")).toBe("0.169.1");
   });
 
   it("gates the default model on its CLI floor and keeps the compatibility fallback floor-free", () => {
@@ -46,23 +49,50 @@ describe("codex model CLI floors", () => {
     expect(modelIds).toEqual(expect.arrayContaining(["gpt-5.5", "gpt-5.4", "gpt-5.4-mini"]));
   });
 
-  it("compares stable versions numerically and rejects prerelease or ambiguous input", () => {
+  it("compares stable versions numerically", () => {
     expect(codexCliVersionAtLeast("0.159.0", "0.159.0")).toBe(true);
     expect(codexCliVersionAtLeast("0.160.1", "0.159.0")).toBe(true);
     expect(codexCliVersionAtLeast("1.0.0", "0.159.0")).toBe(true);
     expect(codexCliVersionAtLeast("0.156.1", "0.159.0")).toBe(false);
     expect(codexCliVersionAtLeast("0.16.0", "0.159.0")).toBe(false);
-    expect(codexCliVersionAtLeast("0.160.0-alpha.1", "0.159.0")).toBe(false);
     expect(codexCliVersionAtLeast("", "0.159.0")).toBe(false);
   });
 
-  it("parses only a single stable `codex-cli x.y.z` line from --version output", () => {
+  it.each([
+    ["0.164.0-alpha.11.1", "0.157.0", true],
+    ["0.157.1-alpha.1", "0.157.0", true],
+    ["1.0.0-rc.1", "0.159.0", true],
+    ["0.157.0-alpha.1", "0.157.0", false],
+    ["0.156.9-alpha.1", "0.157.0", false],
+    ["0.164.0-alpha.11.1", "0.164.0", false],
+    ["0.164.0", "0.164.0-alpha.1", false],
+  ])("compares %s with the stable floor %s", (version, minimum, compatible) => {
+    expect(codexCliVersionAtLeast(version, minimum)).toBe(compatible);
+  });
+
+  it("parses a single stable or prerelease codex-cli version line", () => {
     expect(parseCodexCliVersionOutput("codex-cli 0.160.0\n")).toBe("0.160.0");
     expect(parseCodexCliVersionOutput("WARNING: PATH unchanged\r\ncodex-cli 0.156.0\r\n")).toBe("0.156.0");
-    expect(parseCodexCliVersionOutput("codex-cli 0.162.0-alpha.17")).toBeNull();
+    expect(parseCodexCliVersionOutput("codex-cli 0.164.0-alpha.11.1")).toBe("0.164.0-alpha.11.1");
+    expect(parseCodexCliVersionOutput("WARNING: PATH unchanged\r\ncodex-cli 0.166.0-alpha.5.1\r\n")).toBe("0.166.0-alpha.5.1");
     expect(parseCodexCliVersionOutput("codex 0.160.0")).toBeNull();
     expect(parseCodexCliVersionOutput("codex-cli 0.149.0\ncodex-cli 0.160.0")).toBeNull();
     expect(parseCodexCliVersionOutput("")).toBeNull();
+    expect(parseCodexCliVersionOutput("codex-cli 0.164.0-alpha.1\ncodex-cli 0.164.0")).toBeNull();
+  });
+
+  it.each([
+    "0.164.0-",
+    "0.164.0-alpha..1",
+    "0.164.0-alpha.01",
+    "0.164.0-alpha_1",
+    "01.164.0",
+    "0.0164.0",
+    "0.164.00",
+    "9007199254740992.0.0",
+  ])("rejects malformed version %s", (version) => {
+    expect(parseCodexCliVersionOutput(`codex-cli ${version}`)).toBeNull();
+    expect(codexCliVersionAtLeast(version, "0.157.0")).toBe(false);
   });
 
   it("matches the backend's ChatGPT model rejection and captures the model", () => {
@@ -83,7 +113,9 @@ describe("codex local adapter metadata", () => {
     expect(DEFAULT_CODEX_LOCAL_MODEL).toBe("gpt-6.1-sol");
     expect(CODEX_LOCAL_COMPATIBILITY_FALLBACK_MODEL).toBe("gpt-5.6-sol");
     // Ordered like the ChatGPT app: newest version first, then by capability within a version (#14878).
-    expect(modelIds.slice(0, 13)).toEqual([
+    expect(modelIds.slice(0, 15)).toEqual([
+      "gpt-6.2-sol",
+      "gpt-6.2-astra",
       "gpt-6.1-sol",
       "gpt-6-astra",
       "gpt-6-sol",
@@ -103,11 +135,13 @@ describe("codex local adapter metadata", () => {
     expect(isCodexLocalFastModeSupported("gpt-6-astra")).toBe(true);
     expect(isCodexLocalFastModeSupported("gpt-6.1-sol")).toBe(true);
     expect(isCodexLocalFastModeSupported("gpt-6-sol")).toBe(true);
+    expect(isCodexLocalFastModeSupported("gpt-6.2-sol")).toBe(true);
+    expect(isCodexLocalFastModeSupported("gpt-6.2-astra")).toBe(true);
     expect(modelIds).not.toContain("gpt-5.3-codex");
     expect(modelIds).not.toContain("gpt-5.3-codex-spark");
   });
 
-  it.each(["gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", " gpt-6-sol ", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6"])("uses the reasoning efforts advertised for %s", (model) => {
+  it.each(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", " gpt-6-sol ", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6"])("uses the reasoning efforts advertised for %s", (model) => {
     expect(codexLocalReasoningEffortsForModel(model)).toEqual([
       "low",
       "medium",

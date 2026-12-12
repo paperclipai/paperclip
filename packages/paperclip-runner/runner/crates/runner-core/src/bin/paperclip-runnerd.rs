@@ -132,7 +132,7 @@ fn build_metadata() -> serde_json::Value {
             "minimumVersion": 1,
             "maximumVersion": 2
         },
-        "prpTransportModes": ["dial_ws_loopback", "dial_wss", "listen_ws"]
+        "prpTransportModes": ["dial_ws_loopback", "dial_wss", "listen_ws", "listen_ws_loopback"]
     });
     if cfg!(unix) {
         metadata["privateHostControlVersion"] = json!(1);
@@ -407,9 +407,9 @@ fn durable_connect_url(args: &[String], run_id: &str) -> Result<String, LocalRun
                 ));
             }
             let path = value(args, "--listen-path")?;
-            if address != "0.0.0.0" {
+            if address != "0.0.0.0" && address != "127.0.0.1" {
                 return Err(LocalRunnerError::invalid(
-                    "runner listener requires --listen-address 0.0.0.0",
+                    "runner listener requires --listen-address 0.0.0.0 or 127.0.0.1",
                 ));
             }
             if path != format!("/api/runner/v1/connect/{run_id}") {
@@ -460,6 +460,28 @@ fn run_durable(args: &[String]) -> Result<(), LocalRunnerError> {
     } else {
         None
     };
+    let host_control = if args.iter().any(|arg| arg == "--acpx-park-relaunch") {
+        #[cfg(unix)]
+        {
+            Some(
+                host_control
+                    .ok_or_else(|| {
+                        LocalRunnerError::invalid(
+                            "ACPX park relaunch requires private host control",
+                        )
+                    })?
+                    .with_acpx_park_relaunch(),
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(LocalRunnerError::invalid(
+                "ACPX park relaunch requires private host control",
+            ));
+        }
+    } else {
+        host_control
+    };
     let ticket = capture_bootstrap_ticket()
         .map_err(|error| LocalRunnerError::invalid(error.to_string()))?
         .ok_or_else(|| {
@@ -505,6 +527,7 @@ fn run_durable(args: &[String]) -> Result<(), LocalRunnerError> {
         reconnect_grace: optional_u64(args, "--reconnect-grace-ms")?.map(Duration::from_millis),
         max_runtime: duration("--max-runtime-ms", 0)?,
         turn_scoped: turn_scoped(args)?,
+        controller_silence: paperclip_runner_core::durable::DEFAULT_CONTROLLER_SILENCE,
     };
     if host_control.is_some() && !config.connect_url.starts_with("listen://") {
         return Err(LocalRunnerError::invalid(
@@ -810,6 +833,36 @@ mod tests {
             "wss://example.test/connect".to_owned(),
         ]);
         assert!(durable_connect_url(&mixed, "run_1").is_err());
+
+        let loopback: Vec<String> = [
+            "--listen-address",
+            "127.0.0.1",
+            "--listen-port",
+            "43128",
+            "--listen-path",
+            "/api/runner/v1/connect/run_1",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            durable_connect_url(&loopback, "run_1").unwrap(),
+            "listen://127.0.0.1:43128/api/runner/v1/connect/run_1"
+        );
+        for address in ["192.168.1.50", "127.0.0.2", "::1", "localhost"] {
+            let invalid: Vec<String> = [
+                "--listen-address",
+                address,
+                "--listen-port",
+                "43128",
+                "--listen-path",
+                "/api/runner/v1/connect/run_1",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            assert!(durable_connect_url(&invalid, "run_1").is_err());
+        }
     }
 
     #[test]
@@ -850,7 +903,12 @@ mod tests {
         );
         assert_eq!(
             metadata["prpTransportModes"],
-            json!(["dial_ws_loopback", "dial_wss", "listen_ws"])
+            json!([
+                "dial_ws_loopback",
+                "dial_wss",
+                "listen_ws",
+                "listen_ws_loopback"
+            ])
         );
     }
 
@@ -869,7 +927,13 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     fn candidate_startup_requires_a_complete_trusted_launch_profile() {
         let profiles: serde_json::Value =
             serde_json::from_str(include_str!("../../../../../acpx-profiles.json")).unwrap();
@@ -877,11 +941,18 @@ mod tests {
             "../../../../../antigravity-distributions.json"
         ))
         .unwrap();
+        let (platform, architecture) = if cfg!(target_os = "macos") {
+            ("darwin", "arm64")
+        } else if cfg!(target_arch = "x86_64") {
+            ("linux", "x64")
+        } else {
+            ("linux", "arm64")
+        };
         let encoded = json!({
             "schema":"paperclip.acpx-candidate-admission.v1", "companyId":"company-1", "agent":"antigravity", "model":"exact-model",
             "profileDigest":profiles["profiles"]["antigravity"]["commandDigest"],
-            "nativeClosureDigest":format!("sha256:{}",distributions["platforms"]["darwin-arm64"]["closureSha256"].as_str().unwrap()),
-            "platform":"darwin", "architecture":"arm64", "expiresAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 60_000,
+            "nativeClosureDigest":format!("sha256:{}",distributions["platforms"][format!("{platform}-{architecture}")]["closureSha256"].as_str().unwrap()),
+            "platform":platform, "architecture":architecture, "expiresAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 60_000,
             "runId":"run-1", "normalizedSessionId":"session-1"
         }).to_string();
         let mut args = vec!["--acpx-candidate-admission-json".to_owned(), encoded];
@@ -899,8 +970,9 @@ mod tests {
             "--acpx-sidecar-script-sha256".to_owned(),
             format!("sha256:{}", "c".repeat(64)),
         ]);
-        let parsed = acpx_launch_profile(&args).unwrap().unwrap();
-        assert_eq!(parsed.candidate_admission.unwrap().run_id, "run-1");
+        // Released Antigravity refuses any candidate startup grant even with a
+        // complete launch profile.
+        assert!(acpx_launch_profile(&args).is_err());
         assert!(acpx_launch_profile(&[]).unwrap().is_none());
     }
 

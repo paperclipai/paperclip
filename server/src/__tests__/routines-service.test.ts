@@ -251,6 +251,26 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(f.wakeups).toEqual([]);
   });
 
+  it("lets only a person choose an unauthenticated public webhook trigger", async () => {
+    const f = await seedFixture();
+    const webhook = { kind: "webhook", enabled: true, replayWindowSec: 300 } as const;
+    const agent = { agentId: f.agentId };
+    await expect(f.svc.createTrigger(f.routine.id, { ...webhook, signingMode: "none" }, agent))
+      .rejects.toMatchObject({ status: 403, message: expect.stringContaining("Agents can only create authenticated webhook triggers") });
+    const signed = await f.svc.createTrigger(f.routine.id, { ...webhook, signingMode: "bearer" }, agent);
+    expect(signed.trigger.signingMode).toBe("bearer");
+    await expect(f.svc.updateTrigger(signed.trigger.id, { signingMode: "none" }, agent)).rejects.toMatchObject({ status: 403 });
+    const open = await f.svc.createTrigger(f.routine.id, { ...webhook, signingMode: "none" }, { userId: "board-user" });
+    expect(open.trigger.signingMode).toBe("none");
+    await expect(f.svc.updateTrigger(open.trigger.id, { label: "Inbound", signingMode: "none" }, agent))
+      .resolves.toMatchObject({ trigger: { label: "Inbound", signingMode: "none" } });
+    await f.svc.updateTrigger(signed.trigger.id, { signingMode: "none" }, { userId: "board-user" });
+    const unsafeRevision = (await f.svc.listRevisions(f.routine.id))[0]!.id;
+    await f.svc.updateTrigger(signed.trigger.id, { signingMode: "bearer" }, { userId: "board-user" });
+    await expect(f.svc.restoreRevision(f.routine.id, unsafeRevision, agent)).rejects.toMatchObject({ status: 403 });
+    expect((await f.svc.getTrigger(signed.trigger.id))!.signingMode).toBe("bearer");
+  });
+
   it("preserves creation ancestry through regular webhooks, child tasks, and standalone follow-ups", async () => {
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID().repeat(2));
     const f = await seedFixture();
@@ -869,6 +889,48 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     });
   });
 
+  it("excludes system cleanup of the routine's own execution workspaces", async () => {
+    const { companyId, projectId, routine, svc } = await seedFixture();
+    const windowStart = new Date(Date.now() - 60_000);
+    const now = new Date();
+    await insertDispatchedRun({ companyId, routineId: routine.id, triggeredAt: windowStart });
+    const [ownIssueId, otherIssueId] = [randomUUID(), randomUUID()];
+    await db.insert(issues).values([
+      {
+        id: ownIssueId,
+        companyId,
+        projectId,
+        title: "Routine execution",
+        originKind: "routine_execution",
+        originId: routine.id,
+      },
+      { id: otherIssueId, companyId, projectId, title: "Board task" },
+    ]);
+    const reaperEntry = (sourceIssueId: string, offsetMs: number) => ({
+      companyId,
+      actorType: "system",
+      actorId: "workspace_terminality_reaper",
+      action: "execution_workspace.issue_terminal_archived",
+      entityType: "execution_workspace",
+      entityId: randomUUID(),
+      details: { sourceIssueId },
+      createdAt: new Date(windowStart.getTime() + offsetMs),
+    });
+    await db.insert(activityLog).values(reaperEntry(ownIssueId, 1_000));
+
+    await expect(svc.evaluateActivityGate(activityGateRow(routine), now)).resolves.toMatchObject({
+      fire: false,
+      windowStart,
+      matchedActivity: null,
+    });
+
+    const [otherEntry] = await db.insert(activityLog).values(reaperEntry(otherIssueId, 2_000)).returning();
+    await expect(svc.evaluateActivityGate(activityGateRow(routine), now)).resolves.toMatchObject({
+      fire: true,
+      matchedActivity: { id: otherEntry!.id },
+    });
+  });
+
   it("fires for another agent running a child of the routine issue", async () => {
     const { agentId, companyId, projectId, routine, svc } = await seedFixture();
     const windowStart = new Date(Date.now() - 60_000);
@@ -1176,6 +1238,23 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(serialized).not.toContain(sentinelSecret);
     expect(serialized).not.toContain("adapterConfig");
     expect(serialized).not.toContain("runtimeConfig");
+  });
+
+  it("returns only the same agent's earlier api receipt when it retries its key as a manual run", async () => {
+    const { companyId, routine, svc, agentId } = await seedFixture();
+    await db.update(routines).set({ concurrencyPolicy: "always_enqueue" }).where(eq(routines.id, routine.id));
+    const boardApi = await svc.runRoutine(routine.id, { source: "api", idempotencyKey: "shared-key" }, { userId: "operator" });
+    await db.insert(activityLog).values({ companyId, actorType: "user", actorId: "operator", action: "routine.run_triggered", entityType: "routine_run", entityId: boardApi.id });
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, boardApi.linkedIssueId!));
+    const agentRun = await svc.runRoutine(routine.id, { source: "manual", idempotencyKey: "shared-key" }, { agentId });
+    expect(agentRun.id).not.toBe(boardApi.id);
+    const earlier = await svc.runRoutine(routine.id, { source: "api", idempotencyKey: "agent-retry" }, { agentId });
+    await db.insert(activityLog).values({ companyId, actorType: "agent", actorId: agentId, agentId, action: "routine.run_triggered", entityType: "routine_run", entityId: earlier.id });
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, earlier.linkedIssueId!));
+    const retry = await svc.runRoutine(routine.id, { source: "manual", idempotencyKey: "agent-retry" }, { agentId });
+    expect(retry.id).toBe(earlier.id);
+    const board = await svc.runRoutine(routine.id, { source: "manual", idempotencyKey: "agent-retry" }, { userId: "operator" });
+    expect(board.id).not.toBe(earlier.id);
   });
 
   it("versions responsibility transfers and uses the new person only for future automatic tasks", async () => {
@@ -1691,7 +1770,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
           payload: { issueId: run.linkedIssueId, mutation: "create" },
           requestedByActorType: undefined,
           requestedByActorId: null,
-          contextSnapshot: { issueId: run.linkedIssueId, source: "routine.dispatch" },
+          contextSnapshot: { issueId: run.linkedIssueId, source: "routine.dispatch", responsibleUserId: routine.responsibleUserId },
         },
       },
     ]);
@@ -2867,6 +2946,54 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
 
   });
 
+  it.each([
+    "both signature headers",
+    "SHA-256 header only",
+    "legacy header only",
+  ])("accepts a signed app webhook with %s", async (headers) => {
+    const { svc, routine, trigger, secretMaterial } = await firefliesFixture(false, "app_webhook");
+    const payload = { event: "deployment.completed", deployment_id: "deploy-headers" };
+    const rawBody = Buffer.from(JSON.stringify(payload));
+    const secret = secretMaterial!.webhookSecret;
+    const signature = `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`;
+    const result = await svc.firePublicTrigger(trigger.publicId!, {
+      rawBody,
+      payload,
+      hubSignatureHeader: headers === "legacy header only" ? undefined : signature,
+      firefliesSignatureHeader: headers === "SHA-256 header only"
+        ? undefined
+        : headers === "legacy header only"
+          ? signature
+          : `sha1=${createHmac("sha1", secret).update(rawBody).digest("hex")}`,
+    });
+
+    expect(result.status).toBe("issue_created");
+    const runs = await svc.listRuns(routine.id);
+    expect(runs).toHaveLength(1);
+    expect(runs[0].triggerPayload).toEqual(payload);
+  });
+
+  it.each(["invalid SHA-256 header", "SHA-1 header only"])(
+    "rejects an app webhook with %s despite valid bearer authorization",
+    async (headers) => {
+      const { svc, routine, trigger, secretMaterial } = await firefliesFixture(false, "app_webhook");
+      const payload = { event: "deployment.completed", deployment_id: "deploy-invalid" };
+      const rawBody = Buffer.from(JSON.stringify(payload));
+      const secret = secretMaterial!.webhookSecret;
+
+      await expect(svc.firePublicTrigger(trigger.publicId!, {
+        rawBody,
+        payload,
+        authorizationHeader: `Bearer ${secret}`,
+        hubSignatureHeader: headers === "SHA-1 header only" ? undefined : `sha256=${"0".repeat(64)}`,
+        firefliesSignatureHeader: headers === "SHA-1 header only"
+          ? `sha1=${createHmac("sha1", secret).update(rawBody).digest("hex")}`
+          : `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`,
+      })).rejects.toMatchObject({ status: 401 });
+      expect(await svc.listRuns(routine.id)).toEqual([]);
+    },
+  );
+
   it("dispatches one Fireflies run for concurrent retries and passes meeting metadata", async () => {
     const { svc, routine, trigger, delivery, wakeups } = await firefliesFixture();
     const results = await Promise.all([
@@ -3367,5 +3494,152 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     const run = await svc.firePublicTrigger(trigger.publicId!, { payload: { source: "test" } });
 
     expect(run).toMatchObject({ source: "webhook", status: "issue_created" });
+  });
+
+  async function runBeforeDeadlockTimeout<T>(operation: Promise<T>, timeoutMs = 5_000): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        void db
+          .execute(
+            sql`select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname = current_database() and state <> 'idle'`,
+          )
+          .catch(() => undefined);
+        reject(new Error(`Routine dispatch timed out after ${timeoutMs}ms (possible database pool deadlock)`));
+      }, timeoutMs);
+    });
+    try {
+      return await Promise.race([operation, timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      await operation.catch(() => undefined);
+    }
+  }
+
+  it("dispatches a manual agent-run routine with a parent task without deadlocking", async () => {
+    const { companyId, agentId, issueSvc, projectId, svc } = await seedFixture();
+    const parent = await issueSvc.create(companyId, {
+      projectId,
+      title: "Parent task",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    const childRoutine = await svc.create(
+      companyId,
+      {
+        projectId,
+        goalId: null,
+        parentIssueId: parent.id,
+        title: "Child routine",
+        description: "Run under parent task",
+        assigneeAgentId: agentId,
+        priority: "medium",
+        status: "active",
+        concurrencyPolicy: "coalesce_if_active",
+        catchUpPolicy: "skip_missed",
+        variables: [],
+      },
+      { agentId },
+    );
+
+    const run = await runBeforeDeadlockTimeout(
+      svc.runRoutine(childRoutine.id, { source: "manual" }, { agentId }),
+    );
+
+    expect(run.status).toBe("issue_created");
+    expect(run.linkedIssueId).toBeTruthy();
+    const [createdIssue] = await db
+      .select({ id: issues.id, parentId: issues.parentId })
+      .from(issues)
+      .where(eq(issues.id, run.linkedIssueId!));
+    expect(createdIssue).toMatchObject({ id: run.linkedIssueId, parentId: parent.id });
+
+    await expect(
+      db.update(issues).set({ title: "Parent task updated" }).where(eq(issues.id, parent.id)),
+    ).resolves.toBeDefined();
+  });
+
+  it("dispatches a scheduled agent-authored routine with a parent task without deadlocking", async () => {
+    const { companyId, agentId, issueSvc, projectId, svc } = await seedFixture();
+    const authorAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: authorAgentId,
+      companyId,
+      name: "RoutineAuthor",
+      role: "engineer",
+      status: "active",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const parent = await issueSvc.create(companyId, {
+      projectId,
+      title: "Scheduled parent task",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    const scheduledRoutine = await svc.create(
+      companyId,
+      {
+        projectId,
+        goalId: null,
+        parentIssueId: parent.id,
+        title: "Scheduled child routine",
+        description: "Scheduled run under parent task",
+        assigneeAgentId: agentId,
+        priority: "medium",
+        status: "active",
+        concurrencyPolicy: "always_enqueue",
+        catchUpPolicy: "skip_missed",
+        variables: [],
+      },
+      { agentId: authorAgentId },
+    );
+    const { trigger } = await svc.createTrigger(
+      scheduledRoutine.id,
+      {
+        kind: "schedule",
+        enabled: true,
+        cronExpression: "* * * * *",
+        timezone: "UTC",
+      },
+      { agentId: authorAgentId },
+    );
+    const tickAt = new Date();
+    await db
+      .update(routineTriggers)
+      .set({ nextRunAt: new Date(tickAt.getTime() - 1_000) })
+      .where(eq(routineTriggers.id, trigger.id));
+
+    const result = await runBeforeDeadlockTimeout(svc.tickScheduledTriggers(tickAt));
+    expect(result).toEqual({ triggered: 1 });
+
+    const [createdRun] = await db
+      .select()
+      .from(routineRuns)
+      .where(eq(routineRuns.routineId, scheduledRoutine.id));
+    expect(createdRun).toMatchObject({ source: "schedule", status: "issue_created" });
+    expect(createdRun?.linkedIssueId).toBeTruthy();
+
+    const [createdIssue] = await db
+      .select({ id: issues.id, parentId: issues.parentId })
+      .from(issues)
+      .where(eq(issues.id, createdRun!.linkedIssueId!));
+    expect(createdIssue).toMatchObject({ id: createdRun!.linkedIssueId, parentId: parent.id });
+
+    await db
+      .update(agents)
+      .set({ permissions: { interactions: { canAssignTasksToAgents: false } } })
+      .where(eq(agents.id, authorAgentId));
+    await expect(
+      svc.runRoutine(scheduledRoutine.id, { source: "api" }, {}),
+    ).rejects.toMatchObject({
+      status: 403,
+      details: expect.objectContaining({
+        permission: "canAssignTasksToAgents",
+        actorAgentId: authorAgentId,
+      }),
+    });
   });
 });

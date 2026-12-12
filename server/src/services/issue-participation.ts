@@ -1,4 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { activityLog, chatConversations, chatMessageLinks, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { HUMAN_TASK_ORIGIN_KINDS } from "@paperclipai/shared";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
@@ -6,7 +7,7 @@ import { activeIssueInteractionCondition } from "./issue-question-context.js";
 // Mine participation fails closed. Add new user-authored issue mutation actions
 // here instead of admitting every issue activity, because reads, previews, and
 // denied resource requests are audited too.
-const ISSUE_USER_PARTICIPATION_ACTIVITY_ACTIONS = [
+export const ISSUE_USER_PARTICIPATION_ACTIVITY_ACTIONS = [
   "issue.accepted_plan_decomposition_updated",
   "issue.admin_force_release",
   "issue.approval_linked",
@@ -22,6 +23,8 @@ const ISSUE_USER_PARTICIPATION_ACTIVITY_ACTIONS = [
   "issue.child_created",
   "issue.comment_cancelled",
   "issue.document_annotation_comment_added",
+  "issue.document_annotation_comment_reaction_added",
+  "issue.document_annotation_comment_reaction_removed",
   "issue.document_annotation_remapped",
   "issue.document_annotation_thread_created",
   "issue.document_annotation_thread_resolved",
@@ -61,6 +64,33 @@ const ISSUE_USER_PARTICIPATION_ACTIVITY_ACTIONS = [
   "issue.work_product_updated",
 ] as const;
 
+// High-volume user-attributed audit actions that never establish Mine
+// participation. Inlining these literals lets PostgreSQL prove eligibility for
+// `activity_log_company_user_mine_participation_idx` even under generic plans
+// (`DATABASE_PREPARED_STATEMENTS=true`), while still allowing future additions
+// to `ISSUE_USER_PARTICIPATION_ACTIVITY_ACTIONS` without changing the index.
+export const ISSUE_NON_PARTICIPATION_ACTIVITY_ACTIONS = [
+  "issue.read_marked",
+  "issue.read_unmarked",
+  "issue.inbox_archived",
+  "issue.inbox_unarchived",
+  "issue.execution_recovery_settled",
+  "issue.comment_added",
+  "issue.created",
+  "issue.retry_requested",
+  "issue.document_created",
+  "issue.workspace_recovery_requested",
+  "issue.tree_control_previewed",
+] as const;
+
+const HUMAN_TASK_ORIGIN_KINDS_LITERAL_SQL = sql.raw(
+  HUMAN_TASK_ORIGIN_KINDS.map((kind) => `'${kind}'`).join(", "),
+);
+
+const NON_PARTICIPATION_ACTIONS_LITERAL_SQL = sql.raw(
+  ISSUE_NON_PARTICIPATION_ACTIVITY_ACTIONS.map((action) => `'${action}'`).join(", "),
+);
+
 // Old read projections attributed this automatic cleanup to the reader. Keep
 // the audit rows, but do not count them as participation or issue activity.
 export function automaticReadRecoveryCleanupCondition() {
@@ -71,44 +101,78 @@ export function automaticReadRecoveryCleanupCondition() {
   )`;
 }
 
-export function humanCreatedIssueCondition() {
+/**
+ * A task a person created by hand. `table` is `issues` or an alias of it, for a
+ * query that reads the same rule on another row (PAP-768: the instigator walk
+ * of the personal decision history).
+ */
+export function humanCreatedIssueCondition(
+  table: { createdByAgentId: AnyPgColumn; createdByUserId: AnyPgColumn; originKind: AnyPgColumn } = issues,
+) {
   return sql<boolean>`(
-    ${issues.createdByAgentId} IS NULL
-    AND ${issues.createdByUserId} IS NOT NULL
-    AND ${issues.originKind} IN (${sql.join(HUMAN_TASK_ORIGIN_KINDS.map((kind) => sql`${kind}`), sql`, `)})
+    ${table.createdByAgentId} IS NULL
+    AND ${table.createdByUserId} IS NOT NULL
+    AND ${table.originKind} IN (${HUMAN_TASK_ORIGIN_KINDS_LITERAL_SQL})
   )`;
 }
 
-export function directHumanCommentCondition() {
+export function directHumanCommentIndexPrefixCondition() {
   return sql<boolean>`(
     ${issueComments.authorAgentId} IS NULL
     AND ${issueComments.derivedAuthorAgentId} IS NULL
     AND ${issueComments.createdByRunId} IS NULL
     AND COALESCE(${issueComments.authorType}, 'user') = 'user'
-    AND COALESCE(${issueComments.metadata}->>'sourceChannel', '') = ''
-    AND NOT jsonb_path_exists(
-      COALESCE(${issueComments.metadata}, '{}'::jsonb),
-      '$.sections[*] ? (@.title like_regex " sender$" && exists(@.rows[*] ? (@.type == "key_value" && @.label == "Provider ID")))'
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM ${chatConversations}
-      INNER JOIN ${chatMessageLinks}
-        ON ${chatMessageLinks.companyId} = ${chatConversations.companyId}
-        AND ${chatMessageLinks.endpointId} = ${chatConversations.endpointId}
-        AND ${chatMessageLinks.conversationId} = ${chatConversations.id}
-      WHERE ${chatConversations.companyId} = ${issueComments.companyId}
-        AND ${chatConversations.issueId} = ${issueComments.issueId}
-        AND ${chatMessageLinks.commentId} = ${issueComments.id}
-        AND ${chatMessageLinks.direction} = 'inbound'
+    AND (
+      ${issueComments.metadata} IS NULL
+      OR COALESCE(${issueComments.metadata}->>'sourceChannel', '') = ''
     )
   )`;
 }
 
-export function pendingUserRequestRowCondition(companyId: string, userId: string, after?: SQL) {
+export function directHumanCommentPostIndexCondition(options?: {
+  scopedIssueIds?: readonly string[];
+}) {
+  const scopedConversationFilter = options?.scopedIssueIds?.length
+    ? sql`AND ${chatConversations.issueId} = ANY(${sql.param([...options.scopedIssueIds])}::uuid[])`
+    : sql``;
+  return sql<boolean>`(
+    (
+      ${issueComments.metadata} IS NULL
+      OR NOT (${issueComments.metadata} ? 'sections')
+      OR NOT jsonb_path_exists(
+        ${issueComments.metadata},
+        '$.sections[*] ? (@.title like_regex " sender$" && exists(@.rows[*] ? (@.type == "key_value" && @.label == "Provider ID")))'
+      )
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM ${chatMessageLinks}
+      INNER JOIN ${chatConversations}
+        ON ${chatConversations.companyId} = ${chatMessageLinks.companyId}
+        AND ${chatConversations.endpointId} = ${chatMessageLinks.endpointId}
+        AND ${chatConversations.id} = ${chatMessageLinks.conversationId}
+      WHERE ${chatMessageLinks.companyId} = ${issueComments.companyId}
+        AND ${chatMessageLinks.commentId} IS NOT NULL
+        AND ${chatMessageLinks.commentId} = ${issueComments.id}
+        AND ${chatMessageLinks.direction} = 'inbound'
+        AND ${chatConversations.companyId} = ${issueComments.companyId}
+        AND ${chatConversations.issueId} = ${issueComments.issueId}
+        ${scopedConversationFilter}
+    )
+  )`;
+}
+
+export function directHumanCommentCondition(options?: {
+  scopedIssueIds?: readonly string[];
+}) {
+  return sql<boolean>`(
+    ${directHumanCommentIndexPrefixCondition()}
+    AND ${directHumanCommentPostIndexCondition(options)}
+  )`;
+}
+
+export function pendingUserRequestInteractionCondition(companyId: string, userId: string, after?: SQL) {
   return sql<boolean>`(${issueThreadInteractions.companyId} = ${companyId}
-      AND ${issueThreadInteractions.issueId} = ${issues.id}
       AND ${issueThreadInteractions.status} = 'pending'
-      AND ${issues.status} NOT IN ('done', 'cancelled')
       AND ${activeIssueInteractionCondition()}
       AND ${issueThreadInteractions.addresseeUserId} = ${userId}
       AND ${issueThreadInteractions.addresseeAgentId} IS NULL
@@ -117,6 +181,13 @@ export function pendingUserRequestRowCondition(companyId: string, userId: string
         OR ${issueThreadInteractions.createdByUserId} IS DISTINCT FROM ${userId}
       )
       ${after ? sql`AND ${issueThreadInteractions.createdAt} > ${after}` : sql``}
+  )`;
+}
+
+export function pendingUserRequestRowCondition(companyId: string, userId: string, after?: SQL) {
+  return sql<boolean>`(${issueThreadInteractions.issueId} = ${issues.id}
+      AND ${issues.status} NOT IN ('done', 'cancelled')
+      AND ${pendingUserRequestInteractionCondition(companyId, userId, after)}
   )`;
 }
 
@@ -133,19 +204,33 @@ export function userParticipationActivityCondition(companyId: string, userId: st
     AND ${activityLog.companyId} = ${companyId}
     AND ${activityLog.actorType} = 'user'
     AND ${activityLog.actorId} = ${userId}
-    AND NOT ${automaticReadRecoveryCleanupCondition()}
-    AND NOT (
-      ${activityLog.action} = 'issue.inbox_touched'
-      AND COALESCE(${activityLog.details}->>'source', '') = 'manual_routine_run'
-    )
+    AND ${activityLog.action} NOT IN (${NON_PARTICIPATION_ACTIONS_LITERAL_SQL})
     AND ${activityLog.action} IN (${sql.join(
       ISSUE_USER_PARTICIPATION_ACTIVITY_ACTIONS.map((action) => sql`${action}`),
       sql`, `,
     )})
+    AND NOT ${automaticReadRecoveryCleanupCondition()}
+    AND COALESCE(${activityLog.details}->>'source', '') <> 'needs_you_responsibility_repair'
+    AND NOT (
+      ${activityLog.action} = 'issue.inbox_touched'
+      AND COALESCE(${activityLog.details}->>'source', '') = 'manual_routine_run'
+    )
   )`;
 }
 
-export function touchedByUserCondition(companyId: string, userId: string) {
+export function touchedByUserCondition(
+  companyId: string,
+  userId: string,
+  directCommentExists?: SQL<boolean>,
+  options?: { scopedIssueIds?: readonly string[] },
+) {
+  const scopedIds = options?.scopedIssueIds;
+  const activityScope = scopedIds?.length
+    ? sql`AND ${activityLog.entityId} IN (${sql.join(scopedIds.map((id) => sql`${id}`), sql`, `)})`
+    : sql``;
+  const commentScope = scopedIds?.length
+    ? sql`AND ${issueComments.issueId} IN (${sql.join(scopedIds.map((id) => sql`${id}::uuid`), sql`, `)})`
+    : sql``;
   return sql<boolean>`
     (
       (${issues.createdByUserId} = ${userId} AND ${humanCreatedIssueCondition()})
@@ -155,16 +240,18 @@ export function touchedByUserCondition(companyId: string, userId: string) {
         SELECT 1
         FROM ${activityLog}
         WHERE ${activityLog.entityId} = ${issues.id}::text
+          ${activityScope}
           AND ${userParticipationActivityCondition(companyId, userId)}
       )
-      OR EXISTS (
+      OR ${directCommentExists ?? sql<boolean>`EXISTS (
         SELECT 1
         FROM ${issueComments}
         WHERE ${issueComments.issueId} = ${issues.id}
+          ${commentScope}
           AND ${issueComments.companyId} = ${companyId}
           AND ${issueComments.authorUserId} = ${userId}
           AND ${directHumanCommentCondition()}
-      )
+      )`}
     )
   `;
 }

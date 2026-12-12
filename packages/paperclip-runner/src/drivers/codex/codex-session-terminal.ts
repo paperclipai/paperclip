@@ -11,6 +11,7 @@ import type {
 } from "./codex-driver-types.js";
 import {
   RUNNERD_CANONICAL_ITEM,
+  RUNNERD_SYNTHESIZED_FALLBACK,
   canonicalJson,
   record,
   terminalState,
@@ -153,6 +154,7 @@ export function mapTerminalTurn(
     turn: Record<string, unknown>,
     fallbackTurnId: string,
     reconciling = false,
+    awaitingProviderTurn = false,
   ): void {
     const turnId = text(turn.id, fallbackTurnId || state.activeTurnId || "");
     const reported = turn;
@@ -174,14 +176,18 @@ export function mapTerminalTurn(
       }
       return;
     }
+    const resultItem = resultItemFromTurn(state, turn);
     const candidate = resultFromTurn(state, turn);
+    const isRunnerFallbackItem =
+      resultItem !== null
+      && (resultItem as Record<PropertyKey, unknown>)[RUNNERD_SYNTHESIZED_FALLBACK] === true;
     if (candidate !== null) {
       const admission = admitResult(state,
         candidate,
-        text(resultItemFromTurn(state, turn)?.id),
+        text(resultItem?.id),
         turnId,
       );
-      if (admission === "conflict") {
+      if (admission === "conflict" && !(isRunnerFallbackItem && state.resultTurnId === turnId)) {
         const message = `terminal turn ${turnId} contains a conflicting semantic result`;
         if (reconciling) throw new HarnessReconciliationError(message);
         state.failProtocol(
@@ -214,14 +220,17 @@ export function mapTerminalTurn(
     state.cancelPendingRequests("turn_terminal");
     state.activeTurnId = null;
     state.turnStarted = false;
+    state.awaitingProviderTurn = awaitingProviderTurn && eventType === "turn.completed" && state.result === null;
     const providerFailure = status === "failed" ? readProviderFailure(record(turn.error).providerFailure)
       ?? (state.driverKind === "codex_app_server" ? codexProviderFailure(turn.error, "turn", state.diagnosticEnvironment) : null) : null;
-    const payload = boundedPayload({ status, error: turn.error ?? null });
+    const payload = boundedPayload({ status, error: turn.error ?? null,
+      ...(state.awaitingProviderTurn ? { awaitingProviderTurn: true } : {}) });
     if (providerFailure) {
       payload.status = status;
       payload.error = { ...record(payload.error), providerFailure };
     }
     state.emit(eventType, payload, { turnId });
+    const terminalSourceSeq = state.sourceSequence;
     finalize(state, status);
     if (status === "failed" && isNativeRestartInterruption(turn.error) && state.result === null &&
         (!state.dispositionOnlyRecoveryConsumed || state.dispositionOnlyRecoveryTurnId === turnId)) {
@@ -249,6 +258,7 @@ export function mapTerminalTurn(
       state.terminal = false;
       state.dispositionOnlyRecoveryAvailable = true;
     }
+    if (state.awaitingProviderTurn) state.captureBoundary(terminalSourceSeq);
   }
 
 function replayFingerprint(state: CodexSessionState, value: unknown): string {
@@ -274,11 +284,16 @@ export function terminalReplayConflict(
     expectedFingerprint: string,
   ): TerminalReplayConflict | null {
     const turnId = text(turn.id);
+    const resultItem = resultItemFromTurn(state, turn);
     const candidate = resultFromTurn(state, turn);
+    const isRunnerFallbackItem =
+      resultItem !== null
+      && (resultItem as Record<PropertyKey, unknown>)[RUNNERD_SYNTHESIZED_FALLBACK] === true;
     if (
       candidate !== null &&
       state.resultFingerprint !== null &&
       state.resultTurnId === turnId &&
+      !isRunnerFallbackItem &&
       (state.normalizeReplayPayload
         ? replayFingerprint(state, candidate) !== replayFingerprint(state, JSON.parse(state.resultFingerprint))
         : canonicalJson(candidate) !== state.resultFingerprint)

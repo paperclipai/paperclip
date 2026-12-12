@@ -122,11 +122,16 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     status: companies.status,
     pauseReason: companies.pauseReason,
     pausedAt: companies.pausedAt,
+    stopReason: companies.stopReason,
+    stoppedAt: companies.stoppedAt,
+    aiBillingPolicy: companies.aiBillingPolicy,
     issuePrefix: companies.issuePrefix,
     issueCounter: companies.issueCounter,
     budgetMonthlyCents: companies.budgetMonthlyCents,
     spentMonthlyCents: companies.spentMonthlyCents,
     defaultResponsibleUserId: companies.defaultResponsibleUserId,
+    defaultDecisionOwnerUserId: companies.defaultDecisionOwnerUserId,
+    budgetOwnerUserId: companies.budgetOwnerUserId,
     requireBoardApprovalForNewAgents: companies.requireBoardApprovalForNewAgents,
     interactionResolverGovernance: companies.interactionResolverGovernance,
     feedbackDataSharingEnabled: companies.feedbackDataSharingEnabled,
@@ -345,7 +350,8 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
 
         if (companyPatch.status !== undefined && companyPatch.status !== existing.status) {
           if(willReactivate)await notifyMuseContactVerification(tx,{companyId:id});
-          await notifyRunDispatch(tx, { companyId: id });
+          // A resumed company's tasks become eligible again without any task row changing.
+          await notifyRunDispatch(tx, { companyId: id, everyTask: companyPatch.status === "active" });
           await notifyGitHubCompanyChange(tx, id);
           await notifyDeferredExecutionEligibility(tx, { companyId: id });
           if (companyPatch.status === "active") await promoteDeferredWorkIntents(tx, { companyId: id, trigger: "pause_lifted" });
@@ -375,7 +381,6 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           previousIssuePrefix: string;
           issuePrefix: string;
           issuesRekeyed: number;
-          casesRekeyed: number;
         } | null = null;
         if (renamedPrefix) {
           const rekeyed = await rekeyCompanyIssueIdentifiers(tx, {
@@ -387,7 +392,6 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             previousIssuePrefix: renamedPrefix.fromPrefix,
             issuePrefix: renamedPrefix.toPrefix,
             issuesRekeyed: rekeyed.issues,
-            casesRekeyed: rekeyed.cases,
           };
         }
 
@@ -550,7 +554,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       return result.company;
     },
 
-    remove: (id: string) => deleteCompany(db, id),
+    remove: (id: string, actorUserId?: string | null) => deleteCompany(db, id, actorUserId),
 
     stats: () =>
       Promise.all([

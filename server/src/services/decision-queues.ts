@@ -84,7 +84,7 @@ export const DECISION_QUEUE_SEEDS: readonly SeedDefinition[] = [
   {
     key: "questions",
     title: "Questions",
-    description: "Structured questions waiting for a board response.",
+    description: "Structured questions waiting for a user response.",
     rules: [{
       key: "ask-user-questions",
       signal: "ask_user_questions",

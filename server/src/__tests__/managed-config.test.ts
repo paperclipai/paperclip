@@ -79,6 +79,28 @@ describe("plugins.enabledCompanies", () => {
   });
 });
 
+describe("plugins.uninstall", () => {
+  const plugins = (uninstall: unknown) => ({ plugins: { autoInstall: ["agent-computer"], uninstall } });
+
+  it("is absent from documents that do not declare it", () => {
+    expect(parseManagedConfigEnv(envWith(validDoc()))?.plugins.uninstall).toBeUndefined();
+  });
+
+  it("accepts plugin keys that are not auto-installed", () => {
+    expect(parseManagedConfigEnv(envWith(validDoc(plugins(["daytona", "e2b"]))))?.plugins.uninstall).toEqual(["daytona", "e2b"]);
+  });
+
+  it.each([
+    ["a non-array section", { daytona: true }, /must be an array of plugin keys/],
+    ["an empty key", [""], /non-empty strings/],
+    ["a padded key", [" daytona"], /non-empty strings/],
+    ["a duplicate key", ["daytona", "daytona"], /duplicate entry/],
+    ["an auto-installed key", ["agent-computer"], /also in "plugins.autoInstall"/],
+  ])("refuses to start with %s", (_label, uninstall, message) => {
+    expect(() => parseManagedConfigEnv(envWith(validDoc(plugins(uninstall))))).toThrow(message);
+  });
+});
+
 describe("managedFeatureKeySet", () => {
   it("contains exactly the boolean flags of the experimental schema", () => {
     const keys = managedFeatureKeySet();
@@ -225,12 +247,13 @@ describe("parseManagedConfigEnv", () => {
     );
   });
 
-  it.each([true, false])("ignores the retired Pipelines flag (%s) from older Cloud catalogs", (enabled) => {
+  it.each([true, false])("ignores retired Pipelines and Cases flags (%s) from older Cloud catalogs", (enabled) => {
     const config = parseManagedConfigEnv(envWith(validDoc({
-      features: { enablePipelines: enabled, enableCases: true },
+      features: { enablePipelines: enabled, enableCases: enabled, enableStatusCards: true },
     })));
-    expect(config?.features).toEqual({ enableCases: true });
+    expect(config?.features).toEqual({ enableStatusCards: true });
     expect(managedFeatureKeySet().has("enablePipelines")).toBe(false);
+    expect(managedFeatureKeySet().has("enableCases")).toBe(false);
   });
 
   it("throws on an unknown feature key", () => {
@@ -468,6 +491,16 @@ describe("parseManagedConfigEnv plugin environment entries", () => {
     expect(config?.environments).toEqual([]);
     expect(config?.pluginEnvironments[0]).toMatchObject({ driverConfig: {}, instanceDefault: false });
     expect(config?.pluginEnvironments[0]?.description).toBeUndefined();
+  });
+
+  it.each(["warm", "per_turn"])("parses the %s plugin Runner lifecycle mode", runnerLifecycleMode => {
+    const config = parseManagedConfigEnv(docWith([remoteHost({ runnerLifecycleMode })]));
+    expect(config?.pluginEnvironments[0]?.runnerLifecycleMode).toBe(runnerLifecycleMode);
+  });
+
+  it("rejects an unsupported plugin Runner lifecycle mode", () => {
+    expect(() => parseManagedConfigEnv(docWith([remoteHost({ runnerLifecycleMode: "inherit" })])))
+      .toThrow(/"environments\[0\].runnerLifecycleMode" must be "warm" or "per_turn"/);
   });
 
   it("does not compare the manifest id with autoInstall catalog keys (boot checks the catalog)", () => {

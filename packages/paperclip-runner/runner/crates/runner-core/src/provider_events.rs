@@ -121,6 +121,22 @@ impl AcpxEventProjectionContext {
         )
     }
 
+    fn assistant_segment_item_id(&self, segment: u64) -> String {
+        if segment == 0 {
+            return self.assistant_item_id();
+        }
+        acpx_message_item_id(
+            "",
+            &format!(
+                "{}:{}:segment:{}",
+                self.item_id,
+                self.active_provider_turn_id(),
+                segment
+            ),
+            "assistant",
+        )
+    }
+
     fn correlation(&self) -> Value {
         json!({
             "runId": self.run_id,
@@ -149,13 +165,20 @@ pub fn project_acpx_state_event(
     match event {
         AcpxProviderStateEvent::Activity(event) => {
             let mut event = event.clone();
-            if event.event_type == "item.delta"
+            let is_agent_delta = event.event_type == "item.delta"
+                && event.payload.get("kind").and_then(Value::as_str) == Some("agentMessage");
+            let is_progress_completion = event.event_type == "item.completed"
                 && event.payload.get("kind").and_then(Value::as_str) == Some("agentMessage")
-            {
+                && event.payload.get("channel").and_then(Value::as_str) == Some("progress");
+            if is_agent_delta || is_progress_completion {
                 let payload = event
                     .payload
                     .as_object_mut()
-                    .expect("normalized ACPX item delta has an object payload");
+                    .expect("normalized ACPX agent message event has an object payload");
+                let segment = payload
+                    .remove("progressSegment")
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0);
                 if let Some(provider_item_id) = payload
                     .get("itemId")
                     .and_then(Value::as_str)
@@ -166,7 +189,7 @@ pub fn project_acpx_state_event(
                 }
                 payload.insert(
                     "itemId".to_owned(),
-                    Value::String(context.assistant_item_id()),
+                    Value::String(context.assistant_segment_item_id(segment)),
                 );
             }
             Ok(vec![event])
@@ -366,14 +389,18 @@ pub fn project_acpx_state_event(
                 )?])
             }
         }
-        AcpxProviderStateEvent::AssistantMessage { turn_id, text } => {
+        AcpxProviderStateEvent::AssistantMessage {
+            turn_id,
+            text,
+            segment,
+        } => {
             require_projected_turn(context, turn_id)?;
             one(
                 "item.completed",
                 EventPriority::P1,
                 json!({
                     "provider": "acpx",
-                    "itemId": context.assistant_item_id(),
+                    "itemId": context.assistant_segment_item_id(*segment),
                     "kind": "agentMessage",
                     "status": "completed",
                     "channel": "final",
@@ -401,6 +428,20 @@ pub fn project_acpx_state_event(
                     "providerTurnId": turn_id,
                     "status": status,
                     "error": error,
+                }),
+            )
+        }
+        AcpxProviderStateEvent::ProviderTurnStarted { turn_id } => {
+            require_projected_turn(context, turn_id)?;
+            one(
+                "turn.started",
+                EventPriority::P0,
+                json!({
+                    "provider": "acpx",
+                    "providerTurnId": turn_id,
+                    "status": "inProgress",
+                    "turn": {"id": turn_id, "status": "inProgress"},
+                    "origin": crate::generated_acpx_sidecar_contract::GENERATED_ACPX_PROVIDER_TURN_ORIGIN,
                 }),
             )
         }
@@ -1153,23 +1194,31 @@ pub fn normalize_codex_notification_in(
                 .get("tokenUsage")
                 .and_then(|value| value.get("last"))
                 .or_else(|| params.get("last"));
-            push(
-                &mut events,
-                "usage.reported",
-                EventPriority::P0,
-                json!({
-                    "provider": "codex",
-                    "model": params.get("model").and_then(Value::as_str).map(|value| bounded_text(value, 240)),
-                    "providerSessionId": params.get("threadId").and_then(Value::as_str).map(|value| bounded_text(value, 240)),
-                    "providerRequestId": Value::Null,
-                    "cumulative": measurement(cumulative),
-                    // `total` is session-cumulative. Preserve whether Codex
-                    // supplied a per-run delta so consumers never relabel a
-                    // session total or a placeholder zero as run usage.
-                    "runDeltaAvailable": run_delta.is_some(),
-                    "runDelta": measurement(run_delta.unwrap_or(&Value::Null)),
-                }),
-            );
+            let usage_text = |name: &str| {
+                params
+                    .get("tokenUsage")
+                    .and_then(|value| value.get(name))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty() && value.chars().count() <= 240)
+                    .map(str::to_owned)
+            };
+            let mut payload = json!({
+                "provider": "codex",
+                "model": params.get("model").and_then(Value::as_str).map(|value| bounded_text(value, 240)),
+                "providerSessionId": params.get("threadId").and_then(Value::as_str).map(|value| bounded_text(value, 240)),
+                "providerRequestId": usage_text("providerRequestId"),
+                "cumulative": measurement(cumulative),
+                // `total` is session-cumulative. Preserve whether Codex
+                // supplied a per-run delta so consumers never relabel a
+                // session total or a placeholder zero as run usage.
+                "runDeltaAvailable": run_delta.is_some(),
+                "runDelta": measurement(run_delta.unwrap_or(&Value::Null)),
+            });
+            if let Some(upstream_provider) = usage_text("upstreamProvider") {
+                payload["upstreamProvider"] = Value::String(upstream_provider);
+            }
+            push(&mut events, "usage.reported", EventPriority::P0, payload);
         }
         "warning"
             if params.get("classification").and_then(Value::as_str)
@@ -1546,6 +1595,54 @@ pub fn normalize_codex_notification_in(
     }
 
     events
+}
+
+/// Converts a flushed mid-turn ACPX narration segment into a completed progress
+/// agent message reusing the exact `item_id` streamed by its preceding deltas so
+/// transcript readers deduplicate them cleanly.
+///
+/// Returns `None` when the redacted text exceeds `MAX_FINAL_AGENT_MESSAGE_CHARS`
+/// so a truncated progress snapshot is never emitted over full saved deltas.
+pub(crate) fn normalize_acpx_progress_message(
+    item_id: &str,
+    text: &str,
+) -> Option<NormalizedProviderEvent> {
+    let redacted = redact_sensitive_text_values(text);
+    if redacted.chars().count() > MAX_FINAL_AGENT_MESSAGE_CHARS {
+        return None;
+    }
+    Some(NormalizedProviderEvent {
+        event_type: "item.completed".to_owned(),
+        priority: EventPriority::P1,
+        payload: json!({
+            "provider": "acpx",
+            "itemId": item_id,
+            "kind": "agentMessage",
+            "status": "completed",
+            "channel": "progress",
+            "providerPhase": "commentary",
+            "text": redacted,
+        }),
+    })
+}
+
+pub(crate) fn acpx_assistant_item_id(
+    message_id: &str,
+    turn_id: &str,
+    segment: u64,
+    reuse_message_id: bool,
+) -> String {
+    if !message_id.is_empty() && !reuse_message_id {
+        return acpx_message_item_id(message_id, turn_id, "assistant-message");
+    }
+    if segment == 0 {
+        return acpx_message_item_id(message_id, turn_id, "assistant-message");
+    }
+    acpx_message_item_id(
+        "",
+        &format!("{turn_id}:segment:{segment}"),
+        "assistant-message",
+    )
 }
 
 /// Converts an already scope-checked and payload-validated ACPX runtime event
@@ -3657,5 +3754,34 @@ mod tests {
         assert_eq!(usage[0].payload["runDelta"]["inputTokens"], 7);
         assert_eq!(usage[0].payload["runDelta"]["outputTokens"], 4);
         assert_eq!(usage[0].payload["runDelta"]["providerCostUsd"], 0.004);
+    }
+
+    #[test]
+    fn carries_the_serving_host_and_generation_on_proxy_usage() {
+        let served = normalize_codex_notification(
+            "thread/tokenUsage/updated",
+            &json!({"tokenUsage": {
+                "total": {"inputTokens": 7, "outputTokens": 4},
+                "last": {"inputTokens": 7, "outputTokens": 4},
+                "upstreamProvider": "Novita",
+                "providerRequestId": "gen-1762981234-AbCdEfGh"
+            }}),
+        );
+        assert_eq!(served[0].payload["upstreamProvider"], "Novita");
+        assert_eq!(
+            served[0].payload["providerRequestId"],
+            "gen-1762981234-AbCdEfGh"
+        );
+
+        let unnamed = normalize_codex_notification(
+            "thread/tokenUsage/updated",
+            &json!({"tokenUsage": {
+                "total": {"inputTokens": 7},
+                "upstreamProvider": "",
+                "providerRequestId": 42
+            }}),
+        );
+        assert!(unnamed[0].payload.get("upstreamProvider").is_none());
+        assert_eq!(unnamed[0].payload["providerRequestId"], Value::Null);
     }
 }

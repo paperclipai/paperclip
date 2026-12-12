@@ -1,6 +1,6 @@
 ---
 title: Experimental Features
-summary: What Paperclip experimental features mean for board operators
+summary: What Paperclip experimental features mean for users
 ---
 
 Experimental features are opt-in and are provided without compatibility guarantees. They may break, change, or be removed at any time. Use them at your own risk.
@@ -17,7 +17,7 @@ If you need stable behavior for an important workflow, do not rely on an experim
 
 ## Where you enable them
 
-Board operators enable or disable experiments from **Instance Settings > Experimental** in the app.
+Instance administrators enable or disable experiments from **Instance Settings > Experimental** in the app.
 Controls are listed alphabetically within each section. Hosting operators can hide
 controls they manage; empty developer and legacy sections are omitted. Hidden
 controls retain their configured values.

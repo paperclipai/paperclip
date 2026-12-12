@@ -14,7 +14,7 @@ export async function prepareGrokRunnerCredentials(input: {
 }): Promise<{ environment: NodeJS.ProcessEnv; home: string | null }> {
   const environment = { ...input.environment };
   delete environment.PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET;
-  const configuredHome = input.managedHome?.trim();
+  const configuredHome = input.managedHome?.trim() || undefined;
   delete environment.GROK_HOME;
   if (environment.XAI_API_KEY?.trim()) return { environment, home: null };
   delete environment.XAI_API_KEY;
