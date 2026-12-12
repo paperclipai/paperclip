@@ -1512,7 +1512,8 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     // The person requested this wake themselves (Retry), which is what lifts
     // the agent's own error status — and nothing else — at claim time.
     const [wake] = await db.update(agentWakeupRequests)
-      .set({ requestedByActorType: "user", requestedByActorId: "queue-test-user" })
+      .set({ requestedByActorType: "user", requestedByActorId: "queue-test-user",
+        reason: "retry_failed_run" })
       .where(eq(agentWakeupRequests.id, f.wake.id)).returning();
     const deps = callbacks(db);
     deps.getAgent.mockResolvedValue(erroredAgent);
@@ -1544,6 +1545,20 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     const { queued, deps, queue } = await erroredAgentRecoveryFixture("healthy");
     expect(await queue.claimQueuedRun(queued)).toMatchObject({ id: queued.id, status: "running" });
     expect(deps.cancelRunInternal).not.toHaveBeenCalled();
+  });
+
+  it("refuses a user-authored non-recovery wake queued on an errored agent", async () => {
+    const { queued, wake, deps, queue } = await erroredAgentRecoveryFixture("healthy");
+    // An issue comment is person-authored but not person-initiated recovery
+    // work: no manual wake, retry, recovery-action, or interaction marker.
+    await db.update(agentWakeupRequests)
+      .set({ reason: "issue_commented",
+        payload: { issueId: "issue-1", mutation: "comment" } })
+      .where(eq(agentWakeupRequests.id, wake.id));
+    expect(await queue.claimQueuedRun(queued)).toBeNull();
+    expect(deps.executeRun).not.toHaveBeenCalled();
+    expect(deps.cancelRunInternal).toHaveBeenCalledExactlyOnceWith(
+      queued.id, expect.stringContaining("not invokable"));
   });
 
   it("starts each claimed run before claiming the next, within the agent's concurrency cap", async () => {
