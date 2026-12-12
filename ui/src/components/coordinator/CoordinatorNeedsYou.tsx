@@ -374,6 +374,10 @@ export function CoordinatorNeedsYou() {
     };
     const title = coordinatorCardTitle(item);
     const detail = coordinatorCardDetail(item, attentionDetailLine(item));
+    const taskTitle = taskRef?.title?.trim();
+    const askTitle = interaction ? item.subject.title : title;
+    const contextLabel = item.project?.name.trim()
+      || (taskTitle && (stalledReview || !sameText(taskTitle, askTitle ?? "")) ? taskTitle : null);
     // The ask, with one plain line under it (UI1).
     const heading = <div className={cn("space-y-1.5", ANALYTICS_MASK_CLASS)}><h2>{title}</h2>{detail && !sameText(detail, title) ? <p className="text-sm text-muted-foreground">{detail}</p> : null}</div>;
     const footerContext = <AttentionObligationEvidence item={item} evidence={attentionObligationEvidence(obligations, item)} />;
@@ -408,6 +412,7 @@ export function CoordinatorNeedsYou() {
       <div className={cn("flex", isMobile ? "flex-col" : "flex-wrap items-center justify-between gap-3")}>
         {isMobile ? [ownershipContext, requestContext] : [requestContext, ownershipContext]}
       </div>
+      {contextLabel ? <p className={cn("text-sm text-muted-foreground", ANALYTICS_MASK_CLASS)}>{contextLabel}</p> : null}
       <AttentionForOtherGate item={item} currentUserId={userId} userLabelMap={userLabelMap}>
       {item.providerLimit ? <InboxProviderLimit item={item} evidence={attentionObligationEvidence(obligations, item)} />
         : interaction ? <AttentionInteractionResolver footerSlot={taskLink} artifactRow={artifactRow} presentation="coordinator-decision" audienceStated={attentionAudienceLineNamesResponders(item, userId)} companyId={selectedCompanyId!} issueId={issueId} interactionId={item.subject.id} shareReviseDraft agentMap={agentMap} currentUserId={userId} onResolved={resolved => {

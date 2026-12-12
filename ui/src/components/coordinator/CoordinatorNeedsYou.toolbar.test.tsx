@@ -55,7 +55,11 @@ vi.mock("motion/react", () => ({
 }));
 vi.mock("@/components/PropertiesPanel", () => ({ PROPERTIES_PANE_HEADER_SLOT_ID: "test-sidebar" }));
 vi.mock("@/components/DecisionResolver", () => ({ DecisionResolver: () => null }));
-vi.mock("@/components/AttentionInteractionResolver", () => ({ AttentionInteractionResolver: ({ interactionId }: { interactionId: string }) => <span>{interactionId}</span> }));
+vi.mock("@/components/AttentionInteractionResolver", () => ({
+  AttentionInteractionResolver: ({ interactionId, footerSlot }: { interactionId: string; footerSlot?: ReactNode }) => (
+    <><h2>{interactionId}</h2>{footerSlot}</>
+  ),
+}));
 
 function Location() { return <output data-location>{useLocation().search}</output>; }
 
@@ -113,6 +117,29 @@ const location = () => container.querySelector("[data-location]")?.textContent;
 const listedViews = () => fixture.listCalls.map((call) => call.view);
 
 describe("Needs You keeps its toolbar between visits", () => {
+  it("shows each card's project or linked task before its details across groupings", async () => {
+    const projected = card("projected", 1, { project: website });
+    const projectless = { ...card("projectless", 2), inlineResolvable: false };
+    const standalone = { ...card("standalone", 3), inlineResolvable: false, relatedIssue: null };
+    fixture.byView = { mine: [projected, projectless, standalone] };
+
+    await visit("/decisions");
+    await vi.waitFor(() => expect(cards()).toEqual(["projected", "projectless", "standalone"]));
+    const findCard = (id: string) => container.querySelector(`article[data-attention-card="${id}"]`)!;
+    const expectContext = () => {
+      expect(findCard("projected").querySelector("h2")?.previousElementSibling?.textContent).toBe("Website");
+      expect(findCard("projectless").firstElementChild?.nextElementSibling?.textContent).toBe("Task projectless");
+      expect(findCard("standalone").querySelector("h2")?.textContent).toBe("Card standalone");
+      expect(findCard("standalone").textContent).not.toContain("No project");
+      expect(findCard("projected").querySelector("[data-attention-task-link]")).not.toBeNull();
+      expect(findCard("projectless").querySelector("[data-attention-task-link]")).not.toBeNull();
+    };
+
+    expectContext();
+    await choose("Group decisions", "By project");
+    expectContext();
+  });
+
   it("opens Assigned to you for a board member with no kept choice, and keeps the chosen assignee, agent, project and grouping on the next visit", async () => {
     fixture.boardAccess = member("admin");
     const ours = card("ours", 1, { agentId: "agent-cos", project: website });
