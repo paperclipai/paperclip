@@ -1063,6 +1063,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
         <ReconnectCard
           connection={connection}
           galleryEntry={logoEntry}
+          retainedAgentId={retainedAgentGrant?.subjectAgentId}
           canReconnect={canReconnect}
           reconnectUnavailableMessage={reconnectUnavailableMessage}
           changeAuthHref={customMcpChangeAuthHref}
