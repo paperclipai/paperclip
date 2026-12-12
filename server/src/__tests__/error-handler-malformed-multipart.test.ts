@@ -5,20 +5,21 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/error-handler.js";
 
 const captureExceptionMock = vi.hoisted(() => vi.fn());
+const trackErrorHandlerCrashMock = vi.hoisted(() => vi.fn());
+const telemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
 
 vi.mock("../sentry.js", () => ({ captureException: captureExceptionMock }));
-vi.mock("../telemetry.js", () => ({ getTelemetryClient: () => null }));
+vi.mock("../telemetry.js", () => ({ getTelemetryClient: () => telemetryClient }));
+vi.mock("@paperclipai/shared/telemetry", () => ({ trackErrorHandlerCrash: trackErrorHandlerCrashMock }));
 
 const BOUNDARY = "paperclip-malformed-multipart";
 
-/** An upload route whose multipart parsing failures reach the error handler. */
 function createUploadApp() {
   const app = express();
   const upload = multer({ storage: multer.memoryStorage() });
   app.post("/upload", upload.single("file"), (_req, res) => {
     res.status(201).json({ ok: true });
   });
-  // A route that throws the same text as busboy without any multipart body.
   app.post("/same-text", () => {
     throw new Error("Unexpected end of form");
   });
@@ -26,7 +27,6 @@ function createUploadApp() {
   return app;
 }
 
-/** Sends a complete HTTP request whose body is exactly `body`. */
 async function post(baseUrl: string, path: string, contentType: string | null, body: string) {
   return await new Promise<{ status: number; body: string }>((resolve, reject) => {
     const headers: Record<string, string> = { "content-length": String(Buffer.byteLength(body)) };
@@ -66,6 +66,7 @@ const filePart = [
 describe("errorHandler malformed multipart bodies", () => {
   beforeEach(() => {
     captureExceptionMock.mockReset();
+    trackErrorHandlerCrashMock.mockReset();
   });
 
   it.each([
@@ -102,6 +103,7 @@ describe("errorHandler malformed multipart bodies", () => {
     });
 
     expect(captureExceptionMock).not.toHaveBeenCalled();
+    expect(trackErrorHandlerCrashMock).not.toHaveBeenCalled();
   });
 
   it("still accepts a well-formed upload", async () => {
@@ -125,5 +127,6 @@ describe("errorHandler malformed multipart bodies", () => {
     expect(captureExceptionMock).toHaveBeenCalledWith(
       expect.objectContaining({ message: "Unexpected end of form" }),
     );
+    expect(trackErrorHandlerCrashMock).toHaveBeenCalledWith(telemetryClient, { errorCode: "Error" });
   });
 });

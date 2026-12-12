@@ -329,11 +329,6 @@ export function errorHandler(
     return;
   }
 
-  // busboy (multer's parser) rejects a multipart body it cannot parse, such as
-  // one that ends before the closing boundary or never contains the declared
-  // boundary, with a plain Error. That is malformed client input, not a server
-  // fault. Answer with fixed text and log the route so a server-side cause
-  // still shows up in logs.
   if (isMalformedMultipartBody(rootError, req)) {
     logger.warn(
       { method: req.method, route: req.route?.path, contentLength: req.headers["content-length"], reason: rootError.message },
@@ -446,7 +441,6 @@ function isMultipartClientDisconnect(error: Error, req: Request) {
   );
 }
 
-// The parse errors busboy raises for a malformed multipart/form-data body.
 const MALFORMED_MULTIPART_BODY_MESSAGES = new Set([
   "Unexpected end of form",
   "Unexpected end of file",
