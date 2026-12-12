@@ -3,7 +3,10 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PhotonPendingSenders } from "./PhotonPendingSenders";
+import {
+  MAX_VISIBLE_PENDING_SENDERS,
+  PhotonPendingSenders,
+} from "./PhotonPendingSenders";
 import { chatEndpointsApi } from "@/api/chatEndpoints";
 
 const pushToast = vi.fn();
@@ -73,6 +76,28 @@ describe("PhotonPendingSenders", () => {
     expect(container.textContent).toBe("");
   });
 
+  it("surfaces an inline error when loading pending senders fails", async () => {
+    vi.spyOn(chatEndpointsApi, "listPrincipals").mockRejectedValue(
+      new Error("Network unavailable"),
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <PhotonPendingSenders endpointId="ep-1" agentName="Chief" />
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(container.textContent).toContain("Network unavailable");
+    expect(
+      [...container.querySelectorAll("button")].some((btn) =>
+        btn.textContent?.includes("Retry"),
+      ),
+    ).toBe(true);
+  });
+
   it("surfaces pending senders prominently and creates a confirmation link", async () => {
     vi.spyOn(chatEndpointsApi, "listPrincipals").mockResolvedValue([
       {
@@ -117,5 +142,38 @@ describe("PhotonPendingSenders", () => {
       (a) => a.textContent?.includes("Open confirmation"),
     );
     expect(openLink?.getAttribute("href")).toContain("/chat-identity/confirm?token=abc123");
+  });
+
+  it("bounds rendered rows for large mixed sender lists while reporting the exact pending count", async () => {
+    const principals = Array.from({ length: 300 }, (_, index) => ({
+      id: `link-${index}`,
+      principalId: `p-${index}`,
+      externalLabel: `+1555000${String(index).padStart(4, "0")}`,
+      status: index % 2 === 0 ? "pending" : index % 3 === 0 ? "revoked" : "linked",
+      paperclipUserId: index % 2 === 0 ? null : `user-${index}`,
+      paperclipUserLabel: index % 2 === 0 ? null : `User ${index}`,
+      paperclipUserImage: null,
+    }));
+    vi.spyOn(chatEndpointsApi, "listPrincipals").mockResolvedValue(principals as never);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <PhotonPendingSenders endpointId="ep-large" agentName="Chief" />
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(container.textContent).toContain("150 senders waiting to link");
+    const rows = container.querySelectorAll('[role="listitem"]');
+    expect(rows.length).toBe(MAX_VISIBLE_PENDING_SENDERS);
+    const actionButtons = [...container.querySelectorAll("button")].filter(
+      (btn) => btn.textContent?.includes("Create confirmation link"),
+    );
+    expect(actionButtons.length).toBe(MAX_VISIBLE_PENDING_SENDERS);
+    expect(container.textContent).toContain(
+      `Showing first ${MAX_VISIBLE_PENDING_SENDERS} of 150 pending senders.`,
+    );
   });
 });

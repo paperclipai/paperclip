@@ -1,14 +1,17 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Check, Copy, ExternalLink, MessageSquarePlus } from "lucide-react";
 import { chatEndpointsApi } from "@/api/chatEndpoints";
 import { describeError } from "@/api/errors";
+import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/context/ToastContext";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
+
+export const MAX_VISIBLE_PENDING_SENDERS = 10;
 
 export function PhotonPendingSenders({
   endpointId,
@@ -35,6 +38,7 @@ export function PhotonPendingSenders({
     queryFn: () => chatEndpointsApi.listPrincipals(endpointId),
     refetchInterval: 5000,
   });
+  const principalsView = useQueryView(principalsQuery);
 
   const createIntent = useMutation({
     mutationFn: ({ principalId }: { principalId: string; label: string }) =>
@@ -55,10 +59,37 @@ export function PhotonPendingSenders({
       }),
   });
 
-  const pendingSenders = (principalsQuery.data ?? []).filter(
-    (link) => link.status === "pending",
-  );
-  if (pendingSenders.length === 0) return null;
+  const { pendingCount, visibleSenders } = useMemo(() => {
+    const principals = principalsQuery.data ?? [];
+    let count = 0;
+    const visible: typeof principals = [];
+    for (const link of principals) {
+      if (link.status !== "pending") continue;
+      count += 1;
+      if (visible.length < MAX_VISIBLE_PENDING_SENDERS) {
+        visible.push(link);
+      }
+    }
+    return { pendingCount: count, visibleSenders: visible };
+  }, [principalsQuery.data]);
+
+  if (principalsView.kind === "error") {
+    return (
+      <section className="max-w-3xl" aria-label="Senders waiting to link">
+        <QueryErrorState
+          size="inline"
+          error={principalsQuery.error}
+          action="load pending Messages senders"
+          onRetry={principalsView.retry}
+          retrying={principalsView.isFetching}
+        />
+      </section>
+    );
+  }
+
+  if (pendingCount === 0) return null;
+
+  const hiddenCount = pendingCount - visibleSenders.length;
 
   return (
     <section
@@ -68,16 +99,16 @@ export function PhotonPendingSenders({
       <div className="space-y-1">
         <h2 className="flex items-center gap-2 text-sm font-semibold">
           <MessageSquarePlus className="size-4 text-primary" aria-hidden="true" />
-          {pendingSenders.length === 1
+          {pendingCount === 1
             ? "1 sender waiting to link"
-            : `${pendingSenders.length} senders waiting to link`}
+            : `${pendingCount} senders waiting to link`}
         </h2>
         <p className="text-sm text-muted-foreground">
           These Messages senders texted {agentName}. Create a personal confirmation link so they can sign in and start work.
         </p>
       </div>
       <div role="list" aria-label="Unlinked Messages senders" className="divide-y divide-border border-y border-border">
-        {pendingSenders.map((sender) => (
+        {visibleSenders.map((sender) => (
           <div
             key={sender.id}
             role="listitem"
@@ -105,6 +136,11 @@ export function PhotonPendingSenders({
           </div>
         ))}
       </div>
+      {hiddenCount > 0 && (
+        <p className="text-xs text-muted-foreground">
+          Showing first {visibleSenders.length} of {pendingCount} pending senders. Open the Access tab to manage all senders.
+        </p>
+      )}
       {confirmation && (
         <div className="space-y-2 rounded-md border border-border bg-background p-3">
           <p className={cn("text-sm font-medium", ANALYTICS_MASK_CLASS)}>
