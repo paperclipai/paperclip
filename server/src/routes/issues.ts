@@ -25,7 +25,6 @@ import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { activityService } from "../services/activity.js";
 import { listIssueNavigationState, listIssueReadAuthzRows, listIssueSummaries } from "../services/issue-summaries.js";
 import { listIssueStatusBlockerAttention } from "../services/issue-status-presentation.js";
-import { assertNoCaseHandoffMutation } from "../services/heartbeat/case-handoff-lifecycle.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { recordNativeHumanSelfHandoff } from "../services/native-runtime/native-human-self-handoff.js";
 import { recordChildTaskRead, recordChildTaskReads } from "../services/native-runtime/native-child-completion-delivery.js";
@@ -137,6 +136,7 @@ import {
   createIssueThreadInteractionSchema,
   createIssueWorkProductSchema,
   createIssueLabelSchema,
+  updateIssueLabelSchema,
   createAcceptedPlanDecompositionSchema,
   checkoutIssueSchema,
   createDocumentAnnotationCommentSchema,
@@ -469,6 +469,7 @@ import {
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
 import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
+import { presentReviewQuestion } from "../services/question-interaction-answers.js";
 import {
   crossIssueInfluenceLimitError,
   crossIssueInfluenceRunContextError,
@@ -5985,7 +5986,6 @@ export function issueRoutes(
     await assertAgentInteraction(db, { companyId: issue.companyId, actorAgentId: req.actor.agentId,
       operation: "comment", issueId: issue.id,
       texts: [typeof req.body?.body === "string" ? req.body.body : "", typeof req.body?.comment === "string" ? req.body.comment : ""] });
-    if (req.actor.runId) await assertNoCaseHandoffMutation(db, req.actor.runId, issue.id);
     const actorAgentId = req.actor.agentId;
     if (!actorAgentId) {
       res.status(403).json({ error: "Agent authentication required" });
@@ -8852,7 +8852,7 @@ export function issueRoutes(
       ...recentCommentsAndFacts,
       recentActivity,
       recentRuns,
-      interactions,
+      interactions: interactions.map(presentReviewQuestion),
       attachments,
       liveRuns: presence.liveRuns,
       activeRun: presence.activeRun,
@@ -9794,6 +9794,45 @@ export function issueRoutes(
         details: { name: label.name, color: label.color },
       });
       res.status(201).json(label);
+    },
+  );
+
+  router.patch(
+    "/labels/:labelId",
+    validate(updateIssueLabelSchema),
+    async (req, res) => {
+      const labelId = req.params.labelId as string;
+      const existing = await getAccessibleResource(
+        req,
+        res,
+        svc.getLabelById(labelId),
+        "Label not found",
+      );
+      if (!existing) return;
+      const updated = await svc.updateLabel(labelId, req.body);
+      if (!updated) {
+        res.status(404).json({ error: "Label not found" });
+        return;
+      }
+      const actor = getActorInfo(req);
+      await logActivity(db, {
+        companyId: updated.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "label.updated",
+        entityType: "label",
+        entityId: updated.id,
+        details: {
+          name: updated.name,
+          labelKey: updated.labelKey,
+          labelValue: updated.labelValue,
+          color: updated.color,
+        },
+      });
+      res.json(updated);
     },
   );
 
@@ -18088,7 +18127,7 @@ export function issueRoutes(
           heartbeat
             .wakeup(agentId, wakeup)
             .then((wakeRun) => {
-              if (wakeup.reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON) return;
+              if (wakeup.reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON || !wakeRun) return;
               const payload =
                 wakeup.payload && typeof wakeup.payload === "object"
                   ? wakeup.payload
@@ -18102,14 +18141,14 @@ export function issueRoutes(
                 actorType: "system",
                 actorId: "issue_update",
                 agentId,
-                runId: actor.runId,
-                agentApiKeyId: actor.agentApiKeyId,
+                runId: wakeRun.id,
                 action: "issue.blockers_resolved_wake_emitted",
                 entityType: "issue",
                 entityId: dependentIssueId,
                 details: {
                   source: wakeup.contextSnapshot?.source ?? "issue.update",
-                  wakeupRunId: wakeRun?.id ?? null,
+                  wakeupRunId: wakeRun.id,
+                  ...(actor.runId ? { triggerRunId: actor.runId } : {}),
                   idempotencyKey: wakeup.idempotencyKey ?? null,
                   resolvedBlockerIssueId:
                     typeof payload.resolvedBlockerIssueId === "string"
@@ -18969,7 +19008,7 @@ export function issueRoutes(
         issue, interactions: interactions as Parameters<typeof recordDeclinedInteractionRead>[1]["interactions"] })
         .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the declined actions a run read"));
     }
-    res.json(interactions);
+    res.json(req.actor.type === "agent" ? interactions : interactions.map(presentReviewQuestion));
   });
 
   router.post(
@@ -21581,7 +21620,7 @@ export function issueRoutes(
           heartbeat
             .wakeup(agentId, wakeup)
             .then((wakeRun) => {
-              if (wakeup.reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON) return;
+              if (wakeup.reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON || !wakeRun) return;
               const payload =
                 wakeup.payload && typeof wakeup.payload === "object"
                   ? wakeup.payload
@@ -21595,14 +21634,14 @@ export function issueRoutes(
                 actorType: "system",
                 actorId: "issue_comment",
                 agentId,
-                runId: actor.runId,
-                agentApiKeyId: actor.agentApiKeyId,
+                runId: wakeRun.id,
                 action: "issue.blockers_resolved_wake_emitted",
                 entityType: "issue",
                 entityId: dependentIssueId,
                 details: {
                   source: wakeup.contextSnapshot?.source ?? "issue.comment",
-                  wakeupRunId: wakeRun?.id ?? null,
+                  wakeupRunId: wakeRun.id,
+                  ...(actor.runId ? { triggerRunId: actor.runId } : {}),
                   idempotencyKey: wakeup.idempotencyKey ?? null,
                   resolvedBlockerIssueId:
                     typeof payload.resolvedBlockerIssueId === "string"

@@ -271,8 +271,6 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
   "lifecycle",
   "adapter.invoke",
   "error",
-  "legacy.case_handoff_cleanup_intent",
-  "legacy.case_handoff_cleanup_verified",
 ];
 
 export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([

@@ -2464,4 +2464,109 @@ describeEmbeddedPostgres("tool access policy service", () => {
       reasonCode: "deny_connection_not_installed",
     });
   });
+
+  it("removes app_gallery_finish bindings on app:<connectionId> when putConnectionInstalls removes an install target for a tool connection", async () => {
+    const company = await createCompany(db);
+    const ceo = await createAgent(db, company.id, { name: "CEO", role: "ceo" });
+    const other = await createAgent(db, company.id, { name: "Engineer", role: "engineer" });
+    await grantStandardAgentDefaults(company.id, ceo.id);
+    await grantStandardAgentDefaults(company.id, other.id);
+
+    const [application] = await db.insert(toolApplications).values({
+      companyId: company.id,
+      applicationKey: `app-gallery:make:${randomUUID()}`,
+      name: "Make",
+      type: "mcp_http",
+      status: "active",
+    }).returning();
+    const [connection] = await db.insert(toolConnections).values({
+      companyId: company.id,
+      applicationId: application!.id,
+      uid: `make-${randomUUID().slice(0, 8)}`,
+      name: "Make",
+      transport: "mcp_remote",
+      connectionPurpose: "tool",
+      authKind: "oauth",
+      credentialPolicy: "shared",
+      status: "active",
+      enabled: true,
+      healthStatus: "ok",
+      config: { url: "https://mcp.make.com", sourceTemplateKey: "make", connectionMethodKey: "mcp-oauth" },
+      transportConfig: { url: "https://mcp.make.com", sourceTemplateKey: "make", connectionMethodKey: "mcp-oauth" },
+    }).returning();
+    const [catalogEntry] = await db.insert(toolCatalogEntries).values({
+      companyId: company.id,
+      applicationId: application!.id,
+      connectionId: connection!.id,
+      entryKind: "tool",
+      name: "run_scenario",
+      toolName: "run_scenario",
+      title: "Run scenario",
+      description: "Run a Make scenario",
+      riskLevel: "write",
+      isReadOnly: false,
+      isWrite: true,
+      isDestructive: false,
+      status: "active",
+      inputSchema: { type: "object", properties: {} },
+      versionHash: "v1",
+      schemaHash: "s1",
+    }).returning();
+
+    const accessSvc = toolAccessService(db);
+    const policySvc = toolAccessPolicyService(db);
+
+    // 1. Assign Make action as Allowed only to CEO via finishGalleryAppConnection.
+    const finished = await accessSvc.finishGalleryAppConnection(company.id, connection!.id, {
+      enabledCatalogEntryIds: [catalogEntry!.id],
+      askFirstCatalogEntryIds: [],
+      access: { agentIds: [ceo.id] },
+    });
+    expect(finished.profileBindings).toEqual([
+      expect.objectContaining({ targetType: "agent", targetId: ceo.id }),
+    ]);
+
+    // 2. Removing CEO's install via putConnectionInstalls must also remove the
+    // app_gallery_finish binding on app:<connectionId> so the Permissions UI
+    // cannot keep showing CEO as assigned while runtime denies execution.
+    await accessSvc.putConnectionInstalls(connection!.id, { installs: [] });
+
+    const profileAfterRemove = await accessSvc.getProfile(finished.profile.id, company.id);
+    expect(profileAfterRemove.bindings).toEqual([]);
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: ceo.id, agentId: ceo.id },
+      request: { connectionId: connection!.id, catalogEntryId: catalogEntry!.id, toolName: "run_scenario" },
+    })).toMatchObject({
+      allowed: false,
+      decision: "deny",
+      reasonCode: "deny_connection_not_installed",
+    });
+
+    // 3. Narrowing from all_agents (company app_gallery_finish binding) to a single
+    // agent via putConnectionInstalls must also drop the company binding.
+    await accessSvc.finishGalleryAppConnection(company.id, connection!.id, {
+      enabledCatalogEntryIds: [catalogEntry!.id],
+      askFirstCatalogEntryIds: [],
+      access: "all_agents",
+    });
+    await accessSvc.putConnectionInstalls(connection!.id, {
+      installs: [{ targetType: "agent", targetId: ceo.id }],
+    });
+
+    const profileAfterNarrow = await accessSvc.getProfile(finished.profile.id, company.id);
+    expect(profileAfterNarrow.bindings).toEqual([
+      expect.objectContaining({ targetType: "agent", targetId: ceo.id }),
+    ]);
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: ceo.id, agentId: ceo.id },
+      request: { connectionId: connection!.id, catalogEntryId: catalogEntry!.id, toolName: "run_scenario" },
+    })).toMatchObject({ allowed: true, decision: "allow", reasonCode: "allow_profile" });
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: other.id, agentId: other.id },
+      request: { connectionId: connection!.id, catalogEntryId: catalogEntry!.id, toolName: "run_scenario" },
+    })).toMatchObject({ allowed: false, decision: "deny", reasonCode: "deny_connection_not_installed" });
+  });
 });

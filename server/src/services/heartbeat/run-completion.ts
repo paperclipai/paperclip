@@ -29,7 +29,6 @@ import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-
 import { NativeRuntimeEligibilityError } from "../native-runtime/runtime-mode.js";
 import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
 import { McpOAuthError } from "../public-mcp/oauth.js";
-import { pendingCaseHandoffForRun } from "./case-handoff-lifecycle.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { ChatControlRecoveryUnresolvedError } from "./queue.js";
 import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode } from "./retries.js";
@@ -892,17 +891,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }
       const livenessRun = finalizedRun;
       await measureRunPhase("completion.summary", () => refreshContinuationSummaryForRun(livenessRun, agent));
-      if (await pendingCaseHandoffForRun(db, livenessRun.id, livenessRun.companyId)) {
-        // The returning agent must resume its own settled session with the
-        // configuration metadata used for this run. Persist before release,
-        // which can make a same-agent successor eligible immediately.
-        await persistSessionState(livenessRun);
-        await forgetSessionsOfDeletedRun(db, livenessRun);
-        await forgetHandoffAfterDeletedRuns(db, livenessRun);
-        await releaseIssueExecutionAndPromote(livenessRun, { suppressImmediateRecovery: true });
-        await settleAgent();
-        return;
-      }
       const skipRunIssueComment =
         parseObject(livenessRun.contextSnapshot).skipIssueComment === true;
       let resolvedPresentationDecision: RunPresentationDecision | null =
@@ -1575,12 +1563,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           );
         }
         await measureRunPhase("completion.summary", () => refreshContinuationSummaryForRun(livenessRun, agent));
-        if (await pendingCaseHandoffForRun(db, livenessRun.id, livenessRun.companyId)) {
-          await settleStorageWaitMessage(livenessRun, null, err);
-          await releaseIssueExecutionAndPromote(livenessRun, { suppressImmediateRecovery: true });
-          await settleAgent();
-          return;
-        }
         if (
           !isWorkspaceValidationFailedRun(livenessRun) &&
           !isConfigurationIncompleteFailedRun(livenessRun)

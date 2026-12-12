@@ -45,6 +45,8 @@ export function chatProviderVisible(
     provider === "agentmail" ||
     provider === "github" ||
     provider === "github-code-review-bot" ||
+    provider === "speko" ||
+    provider === "imessage-photon" ||
     chatEnabled
   );
 }

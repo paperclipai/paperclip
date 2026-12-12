@@ -30,6 +30,7 @@ import {
   maskReplayText,
   redactAnalyticsUrl,
 } from "./privacy";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 /** The posthog-js calls this module makes. */
 export interface ProductAnalyticsClient {
@@ -312,7 +313,7 @@ function scopedCaptureAllowed() {
   const nav = navigator as Navigator & { globalPrivacyControl?: boolean };
   if (state?.optedOutAtLoad || nav.globalPrivacyControl || nav.doNotTrack === "1") return false;
   try {
-    const choice = window.localStorage.getItem("paperclip.analyticsConsent");
+    const choice = window.localStorage.getItem(DEVICE_STORAGE_KEYS.analyticsConsent);
     return choice !== "denied" && (!state?.config.consentRequired || choice === "granted");
   } catch {
     return false;

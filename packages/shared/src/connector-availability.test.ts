@@ -10,19 +10,19 @@ import { instanceExperimentalSettingsSchema } from "./validators/instance.js";
 
 describe("connector availability", () => {
   const ordinary = getConnectableAppDefinition("notion")!;
-  const gated = { ...ordinary, slug: "private-research", name: "Private Research", experimentalFeatureKey: "enableCases" as const };
+  const gated = { ...ordinary, slug: "private-research", name: "Private Research", experimentalFeatureKey: "enableSmokeLab" as const };
 
   it("honors feature metadata for an arbitrary connector and leaves ungated connectors alone", () => {
-    for (const settings of [undefined, null, {}, { enableCases: false }]) {
+    for (const settings of [undefined, null, {}, { enableSmokeLab: false }]) {
       expect(isConnectorFeatureEnabled(gated, settings)).toBe(false);
       expect(isConnectorFeatureEnabled(ordinary, settings)).toBe(true);
     }
     expect(isConnectorFeatureEnabled(gated, { enablePaperclipNotebook: true })).toBe(false);
-    expect(isConnectorFeatureEnabled(gated, { enableCases: true })).toBe(true);
+    expect(isConnectorFeatureEnabled(gated, { enableSmokeLab: true })).toBe(true);
   });
 
   it("validates the feature key and declares Notebook's hidden rollout in its manifest", () => {
-    expect(appDefinitionSchema.parse(gated).experimentalFeatureKey).toBe("enableCases");
+    expect(appDefinitionSchema.parse(gated).experimentalFeatureKey).toBe("enableSmokeLab");
     expect(appDefinitionSchema.safeParse({ ...gated, experimentalFeatureKey: "typoFeature" }).success).toBe(false);
     const notebook = getConnectableAppDefinition("paperclip-notebook")!;
     expect(notebook.experimentalFeatureKey).toBe("enablePaperclipNotebook");
@@ -74,6 +74,10 @@ describe("native connectors that need a customer-created OAuth app", () => {
     const githubBot = getConnectableAppDefinition("github-code-review-bot")!;
     expect(nativeConnectorRequiresCustomerOAuthApp(githubBot, {})).toBe(false);
     expect(nativeConnectorRequiresCustomerOAuthApp(githubBot, { enableGitHubReviewBots: false })).toBe(false);
+    const photon = getConnectableAppDefinition("imessage-photon")!;
+    expect(isConnectorFeatureEnabled(photon, { enableChatConnectors: false })).toBe(true);
+    expect(nativeConnectorRequiresCustomerOAuthApp(photon, { enableChatConnectors: false })).toBe(false);
+    expect(nativeConnectorYieldsToAggregators(photon, { enableChatConnectors: false })).toBe(false);
   });
 
   it("does not flag connectors with a managed, dynamic-registration, or credential path", () => {

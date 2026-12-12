@@ -578,11 +578,10 @@ Each entry in `reactions`:
 
 `reactedByMe` is true when the caller added that reaction. Entries with a zero count are omitted, and entries come in the order `done`, `check`, `thumbs_up`, `question`.
 
-Routine descriptions and case documents use the same contract at these paths. These reactions do not wake an agent:
+Routine descriptions use the same contract at this path. These reactions do not wake an agent:
 
 ```
 PUT|DELETE /api/routines/{routineId}/description/annotations/{threadId}/comments/{commentId}/reactions/{reaction}
-PUT|DELETE /api/cases/{caseId}/documents/{key}/annotations/{threadId}/comments/{commentId}/reactions/{reaction}
 ```
 
 ## Attachments

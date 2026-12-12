@@ -1223,7 +1223,10 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   background: transparent;
 }
 .scrollbar-while-scrolling::-webkit-scrollbar-track,
-.scrollbar-while-scrolling::-webkit-scrollbar-thumb {
+.scrollbar-while-scrolling::-webkit-scrollbar-thumb,
+.dark .scrollbar-while-scrolling:not([data-scroll-active="true"])::-webkit-scrollbar-track,
+.dark .scrollbar-while-scrolling:not([data-scroll-active="true"])::-webkit-scrollbar-thumb,
+.dark .scrollbar-while-scrolling:not([data-scroll-active="true"])::-webkit-scrollbar-thumb:hover {
   background: transparent;
 }
 .scrollbar-while-scrolling[data-scroll-active="true"] {
@@ -2851,6 +2854,7 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
 /* Optional link enrichment uses the same semantic status vocabulary in each theme. */
 :root {
   --link-preview-open: var(--status-task-icon-done);
+  --link-preview-queued: var(--status-task-icon-todo);
   --link-preview-merged: var(--status-task-icon-in_review);
   --link-preview-conflicts: var(--color-orange-600);
   --link-preview-width: 22rem;
@@ -2859,11 +2863,13 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
 }
 .dark { --link-preview-conflicts: var(--color-orange-400); }
 .link-preview-status[data-state="open"] { color: var(--link-preview-open); }
+.link-preview-status[data-state="queued"] { color: var(--link-preview-queued); }
 .link-preview-status[data-state="merged"] { color: var(--link-preview-merged); }
 .link-preview-status[data-state="conflicts"] { color: var(--link-preview-conflicts); }
 .link-preview-status:is([data-state="unknown"], [data-state="draft"], [data-state="closed"]) { color: var(--muted-foreground); }
 .paperclip-markdown a.link-preview-status:is([data-state="unknown"], [data-state="draft"], [data-state="closed"]) { color: var(--muted-foreground); }
 .paperclip-markdown a.link-preview-status[data-state="open"] { color: var(--link-preview-open); }
+.paperclip-markdown a.link-preview-status[data-state="queued"] { color: var(--link-preview-queued); }
 .paperclip-markdown a.link-preview-status[data-state="merged"] { color: var(--link-preview-merged); }
 .paperclip-markdown a.link-preview-status[data-state="conflicts"] { color: var(--link-preview-conflicts); }
 .link-preview-card {
@@ -3370,7 +3376,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --pct-80: 80%; /* TaskChatThread composer width (PAP-498 follow-up). */
   --pct-50: 50%; /* Extracted from ui/src/components/ImageGalleryModal.tsx (max-w-[50%]). */
   --pct-85: 85%; /* Extracted from ui/src/components/IssueChatThread.test.tsx (max-w-[85%]). */
-  --pct-70: 70%; /* Extracted from ui/src/components/CaseFieldsPanel.tsx (max-w-[70%]). */
   --pct-neg-50: -50%; /* Extracted from ui/src/components/ui/alert-dialog.tsx (translate-x-[-50%]). */
   --pct-72: 72%; /* Extracted from ui/src/pages/IssueDetail.tsx (w-[72%]). */
   --shadow-extract-1: 0 16px 40px rgba(37,99,235,0.08); /* ActiveAgentsPanel.tsx live-box glow. Gallery feedback r2: liveness glow recolored cyan->status blue (value edit, site unchanged; originally extracted as rgba(6,182,212,0.08)). */
@@ -3429,7 +3434,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
 */
 :root {
   --gtc-1: 56px 56px 24px minmax(0,1fr); /* Extracted from ui/src/components/DocumentDiffModal.tsx (grid-cols-[56px_56px_24px_minmax(0,1fr)]). */
-  --gtc-case-revisions: 16rem 1fr; /* Extracted from ui/src/components/CaseRevisionRail.tsx (grid-cols-[16rem_1fr]). */
   --gtc-task-chat-details: 6rem minmax(0,1fr);
   --gtc-2: auto minmax(0,1fr) 2.25rem; /* Extracted from ui/src/components/FileTree.tsx (grid-cols-[auto_minmax(0,1fr)_2.25rem]). */
   --gtc-3: minmax(0,1fr) 2.25rem; /* Extracted from ui/src/components/FileTree.tsx (grid-cols-[minmax(0,1fr)_2.25rem]). */
@@ -3516,7 +3520,7 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --z-9999: 9999; /* Extracted from ui/src/components/MarkdownEditor.tsx (z-[9999]). */
   --z-120: 120; /* Extracted from ui/src/components/ToastViewport.tsx (z-[120]). */
   --s-0_98: 0.98; /* Extracted from ui/src/pages/Inbox.tsx (scale-[0.98]). */
-  --s-1_02: 1.02; /* Extracted from ui/src/components/CaseAttachmentsGallery.tsx (scale-[1.02]). */
+  --s-1_02: 1.02; /* Hover scale for attachment thumbnails (scale-[1.02]). */
   --e-cubic-bezier-0_16-1-0_3-1: cubic-bezier(0.16,1,0.3,1); /* Extracted from ui/src/components/ui/alert-dialog.tsx (ease-[cubic-bezier(0.16,1,0.3,1)]). */
   --va-0_125em: -0.125em; /* Extracted from ui/src/components/ExternalObjectStatusIcon.tsx (align-[-0.125em]). */
   --sw-2_3: 2.3; /* Extracted from ui/src/components/MobileBottomNav.tsx (stroke-[2.3]). */
@@ -6467,4 +6471,190 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
     animation: none;
     will-change: auto;
   }
+}
+
+/* Unified labels & Asana-style 16-swatch color tokens */
+:root {
+  --label-swatch-coral-dot: oklch(0.63 0.21 25);
+  --label-swatch-coral-bg: oklch(0.95 0.03 25);
+  --label-swatch-coral-border: oklch(0.86 0.08 25);
+  --label-swatch-coral-text: oklch(0.42 0.17 25);
+
+  --label-swatch-orange-dot: oklch(0.69 0.18 48);
+  --label-swatch-orange-bg: oklch(0.95 0.035 50);
+  --label-swatch-orange-border: oklch(0.87 0.08 50);
+  --label-swatch-orange-text: oklch(0.45 0.15 46);
+
+  --label-swatch-amber-dot: oklch(0.75 0.16 78);
+  --label-swatch-amber-bg: oklch(0.96 0.04 82);
+  --label-swatch-amber-border: oklch(0.87 0.09 80);
+  --label-swatch-amber-text: oklch(0.46 0.13 74);
+
+  --label-swatch-yellow-dot: oklch(0.80 0.15 98);
+  --label-swatch-yellow-bg: oklch(0.96 0.04 98);
+  --label-swatch-yellow-border: oklch(0.88 0.09 98);
+  --label-swatch-yellow-text: oklch(0.46 0.11 94);
+
+  --label-swatch-lime-dot: oklch(0.72 0.17 132);
+  --label-swatch-lime-bg: oklch(0.95 0.04 132);
+  --label-swatch-lime-border: oklch(0.86 0.09 132);
+  --label-swatch-lime-text: oklch(0.43 0.13 132);
+
+  --label-swatch-emerald-dot: oklch(0.67 0.15 162);
+  --label-swatch-emerald-bg: oklch(0.95 0.035 162);
+  --label-swatch-emerald-border: oklch(0.85 0.08 162);
+  --label-swatch-emerald-text: oklch(0.41 0.12 162);
+
+  --label-swatch-teal-dot: oklch(0.66 0.12 196);
+  --label-swatch-teal-bg: oklch(0.95 0.03 196);
+  --label-swatch-teal-border: oklch(0.85 0.07 196);
+  --label-swatch-teal-text: oklch(0.41 0.10 196);
+
+  --label-swatch-cyan-dot: oklch(0.66 0.14 232);
+  --label-swatch-cyan-bg: oklch(0.95 0.03 232);
+  --label-swatch-cyan-border: oklch(0.86 0.075 232);
+  --label-swatch-cyan-text: oklch(0.42 0.12 232);
+
+  --label-swatch-blue-dot: oklch(0.60 0.19 260);
+  --label-swatch-blue-bg: oklch(0.95 0.03 260);
+  --label-swatch-blue-border: oklch(0.86 0.08 260);
+  --label-swatch-blue-text: oklch(0.42 0.16 260);
+
+  --label-swatch-indigo-dot: oklch(0.59 0.20 277);
+  --label-swatch-indigo-bg: oklch(0.95 0.03 277);
+  --label-swatch-indigo-border: oklch(0.86 0.08 277);
+  --label-swatch-indigo-text: oklch(0.42 0.17 277);
+
+  --label-swatch-violet-dot: oklch(0.61 0.21 293);
+  --label-swatch-violet-bg: oklch(0.95 0.03 293);
+  --label-swatch-violet-border: oklch(0.86 0.08 293);
+  --label-swatch-violet-text: oklch(0.42 0.17 293);
+
+  --label-swatch-purple-dot: oklch(0.63 0.22 308);
+  --label-swatch-purple-bg: oklch(0.95 0.035 308);
+  --label-swatch-purple-border: oklch(0.86 0.085 308);
+  --label-swatch-purple-text: oklch(0.43 0.18 308);
+
+  --label-swatch-fuchsia-dot: oklch(0.63 0.22 336);
+  --label-swatch-fuchsia-bg: oklch(0.95 0.035 336);
+  --label-swatch-fuchsia-border: oklch(0.86 0.085 336);
+  --label-swatch-fuchsia-text: oklch(0.43 0.17 336);
+
+  --label-swatch-pink-dot: oklch(0.64 0.21 358);
+  --label-swatch-pink-bg: oklch(0.95 0.03 358);
+  --label-swatch-pink-border: oklch(0.86 0.08 358);
+  --label-swatch-pink-text: oklch(0.43 0.17 358);
+
+  --label-swatch-brown-dot: oklch(0.58 0.09 55);
+  --label-swatch-brown-bg: oklch(0.95 0.02 55);
+  --label-swatch-brown-border: oklch(0.86 0.045 55);
+  --label-swatch-brown-text: oklch(0.40 0.075 55);
+
+  --label-swatch-slate-dot: oklch(0.56 0.03 256);
+  --label-swatch-slate-bg: oklch(0.95 0.008 256);
+  --label-swatch-slate-border: oklch(0.86 0.015 256);
+  --label-swatch-slate-text: oklch(0.40 0.025 256);
+}
+
+.dark {
+  --label-swatch-coral-bg: oklch(0.27 0.07 25);
+  --label-swatch-coral-border: oklch(0.40 0.12 25);
+  --label-swatch-coral-text: oklch(0.84 0.11 25);
+
+  --label-swatch-orange-bg: oklch(0.28 0.065 48);
+  --label-swatch-orange-border: oklch(0.42 0.11 48);
+  --label-swatch-orange-text: oklch(0.85 0.11 52);
+
+  --label-swatch-amber-bg: oklch(0.28 0.06 78);
+  --label-swatch-amber-border: oklch(0.43 0.10 78);
+  --label-swatch-amber-text: oklch(0.87 0.11 82);
+
+  --label-swatch-yellow-bg: oklch(0.28 0.055 98);
+  --label-swatch-yellow-border: oklch(0.43 0.09 98);
+  --label-swatch-yellow-text: oklch(0.88 0.11 98);
+
+  --label-swatch-lime-bg: oklch(0.27 0.06 132);
+  --label-swatch-lime-border: oklch(0.41 0.10 132);
+  --label-swatch-lime-text: oklch(0.86 0.12 132);
+
+  --label-swatch-emerald-bg: oklch(0.27 0.055 162);
+  --label-swatch-emerald-border: oklch(0.40 0.095 162);
+  --label-swatch-emerald-text: oklch(0.85 0.11 162);
+
+  --label-swatch-teal-bg: oklch(0.27 0.05 196);
+  --label-swatch-teal-border: oklch(0.40 0.08 196);
+  --label-swatch-teal-text: oklch(0.85 0.09 196);
+
+  --label-swatch-cyan-bg: oklch(0.27 0.055 232);
+  --label-swatch-cyan-border: oklch(0.41 0.09 232);
+  --label-swatch-cyan-text: oklch(0.85 0.10 232);
+
+  --label-swatch-blue-bg: oklch(0.27 0.07 260);
+  --label-swatch-blue-border: oklch(0.41 0.12 260);
+  --label-swatch-blue-text: oklch(0.84 0.11 260);
+
+  --label-swatch-indigo-bg: oklch(0.27 0.07 277);
+  --label-swatch-indigo-border: oklch(0.41 0.12 277);
+  --label-swatch-indigo-text: oklch(0.84 0.11 277);
+
+  --label-swatch-violet-bg: oklch(0.27 0.07 293);
+  --label-swatch-violet-border: oklch(0.41 0.12 293);
+  --label-swatch-violet-text: oklch(0.84 0.11 293);
+
+  --label-swatch-purple-bg: oklch(0.27 0.075 308);
+  --label-swatch-purple-border: oklch(0.41 0.125 308);
+  --label-swatch-purple-text: oklch(0.85 0.115 308);
+
+  --label-swatch-fuchsia-bg: oklch(0.27 0.075 336);
+  --label-swatch-fuchsia-border: oklch(0.41 0.12 336);
+  --label-swatch-fuchsia-text: oklch(0.85 0.11 336);
+
+  --label-swatch-pink-bg: oklch(0.27 0.07 358);
+  --label-swatch-pink-border: oklch(0.41 0.12 358);
+  --label-swatch-pink-text: oklch(0.85 0.11 358);
+
+  --label-swatch-brown-bg: oklch(0.27 0.035 55);
+  --label-swatch-brown-border: oklch(0.40 0.055 55);
+  --label-swatch-brown-text: oklch(0.83 0.055 55);
+
+  --label-swatch-slate-bg: oklch(0.27 0.015 256);
+  --label-swatch-slate-border: oklch(0.39 0.02 256);
+  --label-swatch-slate-text: oklch(0.83 0.02 256);
+}
+
+[data-label-swatch="coral"] { --ul-dot: var(--label-swatch-coral-dot); --ul-bg: var(--label-swatch-coral-bg); --ul-border: var(--label-swatch-coral-border); --ul-text: var(--label-swatch-coral-text); }
+[data-label-swatch="orange"] { --ul-dot: var(--label-swatch-orange-dot); --ul-bg: var(--label-swatch-orange-bg); --ul-border: var(--label-swatch-orange-border); --ul-text: var(--label-swatch-orange-text); }
+[data-label-swatch="amber"] { --ul-dot: var(--label-swatch-amber-dot); --ul-bg: var(--label-swatch-amber-bg); --ul-border: var(--label-swatch-amber-border); --ul-text: var(--label-swatch-amber-text); }
+[data-label-swatch="yellow"] { --ul-dot: var(--label-swatch-yellow-dot); --ul-bg: var(--label-swatch-yellow-bg); --ul-border: var(--label-swatch-yellow-border); --ul-text: var(--label-swatch-yellow-text); }
+[data-label-swatch="lime"] { --ul-dot: var(--label-swatch-lime-dot); --ul-bg: var(--label-swatch-lime-bg); --ul-border: var(--label-swatch-lime-border); --ul-text: var(--label-swatch-lime-text); }
+[data-label-swatch="emerald"] { --ul-dot: var(--label-swatch-emerald-dot); --ul-bg: var(--label-swatch-emerald-bg); --ul-border: var(--label-swatch-emerald-border); --ul-text: var(--label-swatch-emerald-text); }
+[data-label-swatch="teal"] { --ul-dot: var(--label-swatch-teal-dot); --ul-bg: var(--label-swatch-teal-bg); --ul-border: var(--label-swatch-teal-border); --ul-text: var(--label-swatch-teal-text); }
+[data-label-swatch="cyan"] { --ul-dot: var(--label-swatch-cyan-dot); --ul-bg: var(--label-swatch-cyan-bg); --ul-border: var(--label-swatch-cyan-border); --ul-text: var(--label-swatch-cyan-text); }
+[data-label-swatch="blue"] { --ul-dot: var(--label-swatch-blue-dot); --ul-bg: var(--label-swatch-blue-bg); --ul-border: var(--label-swatch-blue-border); --ul-text: var(--label-swatch-blue-text); }
+[data-label-swatch="indigo"] { --ul-dot: var(--label-swatch-indigo-dot); --ul-bg: var(--label-swatch-indigo-bg); --ul-border: var(--label-swatch-indigo-border); --ul-text: var(--label-swatch-indigo-text); }
+[data-label-swatch="violet"] { --ul-dot: var(--label-swatch-violet-dot); --ul-bg: var(--label-swatch-violet-bg); --ul-border: var(--label-swatch-violet-border); --ul-text: var(--label-swatch-violet-text); }
+[data-label-swatch="purple"] { --ul-dot: var(--label-swatch-purple-dot); --ul-bg: var(--label-swatch-purple-bg); --ul-border: var(--label-swatch-purple-border); --ul-text: var(--label-swatch-purple-text); }
+[data-label-swatch="fuchsia"] { --ul-dot: var(--label-swatch-fuchsia-dot); --ul-bg: var(--label-swatch-fuchsia-bg); --ul-border: var(--label-swatch-fuchsia-border); --ul-text: var(--label-swatch-fuchsia-text); }
+[data-label-swatch="pink"] { --ul-dot: var(--label-swatch-pink-dot); --ul-bg: var(--label-swatch-pink-bg); --ul-border: var(--label-swatch-pink-border); --ul-text: var(--label-swatch-pink-text); }
+[data-label-swatch="brown"] { --ul-dot: var(--label-swatch-brown-dot); --ul-bg: var(--label-swatch-brown-bg); --ul-border: var(--label-swatch-brown-border); --ul-text: var(--label-swatch-brown-text); }
+[data-label-swatch="slate"] { --ul-dot: var(--label-swatch-slate-dot); --ul-bg: var(--label-swatch-slate-bg); --ul-border: var(--label-swatch-slate-border); --ul-text: var(--label-swatch-slate-text); }
+
+.unified-label-tinted {
+  background-color: var(--ul-bg);
+  border-color: var(--ul-border);
+  color: var(--ul-text);
+}
+
+.unified-label-kv-tinted {
+  border-color: var(--ul-border);
+}
+
+.unified-label-kv-value-tinted {
+  background-color: var(--ul-bg);
+  color: var(--ul-text);
+  border-left-color: var(--ul-border);
+}
+
+.unified-label-dot {
+  background-color: var(--ul-dot);
 }

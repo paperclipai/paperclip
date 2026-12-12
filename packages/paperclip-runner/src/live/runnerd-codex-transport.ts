@@ -78,6 +78,7 @@ import type {
 import { NativeRunnerResumeStateUnavailableError, NativeRunnerSourceReconciliationRequiredError, runAttachRecoveryClass } from "../contracts/harness-driver.js";
 import {
   DurablePrpControlPlane,
+  inspectReconcilableSuspendReceiptState,
   inspectStagedRunAttachment,
   SemanticToolHandedOffError,
   SemanticToolNotDispatchedError,
@@ -234,6 +235,31 @@ function assertSuspendedRunnerState(
     state.schema !== "paperclip.runner.durable.state.v1" ||
     !recoveryIdentityMatches(state, expected) ||
     state.lifecycle !== "suspended"
+  ) {
+    throw new Error("native_runner_authority_rotation_requires_settled_state");
+  }
+}
+
+function assertStagedSourceSuspendState(
+  runnerState: Record<string, unknown>,
+  controlPlaneState: Record<string, unknown>,
+  expected: DurableRecoveryIdentity,
+): void {
+  if (runnerState.lifecycle === "suspended") {
+    assertSuspendedRunnerState(runnerState, expected);
+    return;
+  }
+  if (
+    runnerState.lifecycle !== "ready" ||
+    runnerState.pendingProviderCleanup == null ||
+    !inspectReconcilableSuspendReceiptState({
+      runnerState,
+      controlPlaneState,
+      expectedIdentity: expected,
+      allowPendingProviderCleanup: true,
+      allowReadyCleanupWindow: true,
+      allowTrailingRecoveryProbes: true,
+    }).ok
   ) {
     throw new Error("native_runner_authority_rotation_requires_settled_state");
   }
@@ -1695,8 +1721,8 @@ export function bridgedCodexQuestionParams(
               }),
             }
           : {}),
-        ...(record(question.customAnswer).enabled === true
-          ? { isOther: true }
+        ...(question.answerMode === "single_select" || question.answerMode === "multi_select"
+          ? { isOther: record(question.customAnswer).enabled === true }
           : {}),
         ...(typeof validation.minLength === "number"
           ? { minLength: validation.minLength }
@@ -5279,6 +5305,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       ? await this.#registerControlPlane(core, desired)
       : null;
     const previousRelease = this.#controlPlaneRelease;
+    const previousCheckpoint = this.#controlPlaneCheckpoint;
     let previousReleased = false;
     let activationStarted = false;
     try {
@@ -5426,6 +5453,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (!previousReleased) await previousRelease?.();
       previousReleased = true;
       this.#controlPlaneRelease = registration?.release ?? null;
+      this.#controlPlaneCheckpoint = registration?.checkpoint ?? null;
       this.#releaseEpisode = null;
       if (retainingSource) {
         core.enableSemanticInputDispatch(desired);
@@ -5436,7 +5464,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // The future route is ours from registration onward, including failures
       // in template construction, capability admission, and result waiting.
       // Keep the prior release owned by close until its handoff is confirmed.
-      if (!this.#closed) this.#controlPlaneRelease = previousReleased ? null : previousRelease;
+      if (!this.#closed) {
+        this.#controlPlaneRelease = previousReleased ? null : previousRelease;
+        this.#controlPlaneCheckpoint = previousReleased ? null : previousCheckpoint;
+      }
       await Promise.resolve()
         .then(() => registration?.release())
         .catch(() => undefined);
@@ -5444,6 +5475,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // Once the completed handoff is exposed, an activation failure makes
         // both routes unavailable; neither remains an ordinary-work owner.
         this.#controlPlaneRelease = null;
+        this.#controlPlaneCheckpoint = null;
         if (!previousReleased) {
           await Promise.resolve()
             .then(() => previousRelease?.())
@@ -7134,12 +7166,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (!this.options.adoptExistingRunner) {
         if (localStateOwner) {
           if (!candidateRunnerState) throw new Error("native_runner_authority_rotation_state_unavailable");
-          assertSuspendedRunnerState(candidateRunnerState, identity);
+          assertStagedSourceSuspendState(candidateRunnerState, controlPlaneState, identity);
         } else {
           if (!this.options.readRunnerState || !this.options.prepareExternalRunnerState) throw new Error("native_runner_prp_run_rotation_unavailable");
           await this.options.prepareExternalRunnerState();
-          assertSuspendedRunnerState(await this.options.readRunnerState(), identity);
+          candidateRunnerState = await this.options.readRunnerState();
+          assertStagedSourceSuspendState(candidateRunnerState, controlPlaneState, identity);
         }
+      } else if (candidateRunnerState === null && this.options.readRunnerState) {
+        candidateRunnerState = await this.options.readRunnerState();
       }
       sourceAttachmentTarget = queuedSourceAttachment ? null : desiredIdentity;
       desiredIdentity = identity;
@@ -7458,6 +7493,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // Reconnecting the exact run authority has no run.attach command to wake
     // provider restoration. Queue a unique, side-effect-free barrier before
     // runnerd starts so every provider backend restores its durable session.
+    const providerCleanupStopCommandId =
+      sourceAttachmentTarget !== null && candidateRunnerState?.pendingProviderCleanup != null
+        ? core.prepareTurnStopForProviderCleanup(candidateRunnerState)
+        : null;
     const recoveryProbeCommandId =
       warmRecovery === null && exactAuthority && runAttachment === null
         ? `command_resume_probe_${randomUUID().replaceAll("-", "")}`
@@ -7846,6 +7885,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // restores the provider. An adopted runner had no launch step.
     if (adoptedRunner) this.#startupSteps?.begin("provider.session.load");
     else this.#startupSteps?.advance("runner.process.launch", "provider.session.load");
+    if (providerCleanupStopCommandId !== null) {
+      await this.#waitCommand("turn.stop", providerCleanupStopCommandId, admissionDeadline, true);
+    }
     if (recoveryProbeCommandId !== null) {
       await this.#waitCommand(sourceAttachmentTarget ? "session.open" : "runner.drain", recoveryProbeCommandId, admissionDeadline, true);
       if (this.#checkpointProviderIdentityExpectation !== null) {

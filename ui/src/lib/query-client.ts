@@ -28,7 +28,7 @@ import {
   type RefetchOptions,
   type RefetchQueryFilters,
 } from "@tanstack/react-query";
-import { classifyError, describeError, errorRetryAfterMs, isRemoteMcpAppUnavailableError, isTransientError } from "@/api/errors";
+import { classifyError, describeError, errorRetryAfterMs, isExpectedRemoteMcpAppError, isTransientError } from "@/api/errors";
 import { MAX_PROBE_DELAY_MS, PROBE_BACKOFF_MS, type ConnectivityStore } from "./connectivity";
 
 export interface AppMutationMeta extends Record<string, unknown> {
@@ -121,7 +121,7 @@ export class QueryStateConflictError extends Error {
 export function shouldReportQueryError(error: unknown): boolean {
   return !(error instanceof QueryNotReadyError)
     && classifyError(error) === "unknown"
-    && !isRemoteMcpAppUnavailableError(error);
+    && !isExpectedRemoteMcpAppError(error);
 }
 
 export interface MutationErrorToast {

@@ -80,7 +80,7 @@ describe("DotRunnerConnection", () => {
     expect(el.textContent).toContain("You do not need to pair it again");
   });
 
-  it("includes 24-hour subscription renewal guidance in the Dot setup prompt", () => {
+  it("includes subscription renewal and scoped chat authorization in the Dot setup prompt", () => {
     const prompt = buildDotSetupPrompt({
       companyId: "11111111-1111-4111-8111-111111111111",
       agentId: "22222222-2222-4222-8222-222222222222",
@@ -91,5 +91,9 @@ describe("DotRunnerConnection", () => {
     expect(prompt).toContain("refreshBefore");
     expect(prompt).toContain("Subscribe again with the same arguments before then");
     expect(prompt).toContain("without a new pairing");
+    expect(prompt).toMatch(/I authorize you to reply to routine text-only requests I send directly in my Paperclip chat with you/);
+    expect(prompt).toMatch(/reply in that same chat without asking me again in Dot/);
+    expect(prompt).toMatch(/when I explicitly ask, use your existing Paperclip read tools to check task status, assignees, or comment counts/i);
+    expect(prompt).toMatch(/Follow any approval required by Paperclip, Dot, or a tool/);
   });
 });

@@ -99,6 +99,22 @@ export function antigravitySwarmBinding(environment: NodeJS.ProcessEnv): { chann
 }
 
 /**
+ * Whether an Antigravity Google sign-in run may spend paid Google AI credits
+ * (`useG1Credits`) when included subscription quota is exhausted. Defaults to
+ * true unless explicitly disabled by the connection's settings.
+ */
+export function antigravityUsePaidCredits(environment: NodeJS.ProcessEnv | undefined): boolean {
+  if (!environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET) return true;
+  try {
+    const parsed = JSON.parse(environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET) as Record<string, unknown> | null;
+    const facts = readGeneratedAntigravitySwarmCredentialFacts(parsed?.[GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD]);
+    return facts?.usePaidCredits !== false;
+  } catch {
+    return true;
+  }
+}
+
+/**
  * Plain-language refusal when this host or connection cannot run a swarm.
  * Helpers write only in the CLI's auto mode, which API-key connections lack.
  */
@@ -171,7 +187,7 @@ export function antigravitySwarmLaunchEnvironment(
 export const ANTIGRAVITY_SWARM_DELEGATING_OPERATIONS: ReadonlySet<string> = new Set([
   "create_task", "create_issue", "create_subtask", "reassign_task", "assign_task", "set_dependencies", "delegate_task",
   "hire_agent", "create_agent", "call_api",
-  "create_project", "create_case", "update_case", "handoff_case", "create_workflow", "update_workflow",
+  "create_project",
   "update_routine", "create_routine", "create_area", "update_area", "create_responsibility", "update_responsibility",
 ]);
 

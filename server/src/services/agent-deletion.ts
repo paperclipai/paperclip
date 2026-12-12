@@ -20,12 +20,6 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
   // Lifecycle callers use READ COMMITTED. Fence admissions before inspecting
   // holds, so the next statement sees any admission that committed while waiting.
   await tx.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, id))).for("update");
-  const [retainedHandoff] = await tx.select({ id: caseHandoffs.id }).from(caseHandoffs).where(and(
-    eq(caseHandoffs.companyId, companyId), or(eq(caseHandoffs.fromAgentId, id), eq(caseHandoffs.toAgentId, id)),
-  )).limit(1);
-  if (retainedHandoff) throw conflict("Saved case handoff history requires this agent record. Keep the agent terminated instead of permanently deleting it", {
-    code: "agent_case_history_retained",
-  });
   const [decisionHold] = await tx.select({ id: budgetReservations.id }).from(budgetReservations).where(and(
     eq(budgetReservations.companyId, companyId), eq(budgetReservations.agentId, id),
     eq(budgetReservations.state, "held"), sql`${budgetReservations.decisionInvocationId} is not null`,
@@ -77,6 +71,11 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
     .update(issues)
     .set({ assigneeAgentId: null, createdByAgentId: null })
     .where(or(eq(issues.assigneeAgentId, id), eq(issues.createdByAgentId, id)));
+  // Dormant case_handoffs rows have ON DELETE RESTRICT on from_agent_id / to_agent_id.
+  await tx.delete(caseHandoffs).where(and(
+    eq(caseHandoffs.companyId, companyId),
+    or(eq(caseHandoffs.fromAgentId, id), eq(caseHandoffs.toAgentId, id)),
+  ));
   await tx.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.agentId, id));
   await tx.delete(agentTaskSessions).where(eq(agentTaskSessions.agentId, id));
   await tx.delete(activityLog).where(
