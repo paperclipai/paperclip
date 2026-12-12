@@ -271,7 +271,7 @@ describe("ImageGalleryModal zoom & pan", () => {
     expect(getResetButton().textContent).toBe("200%");
 
     // Switching to next item resets zoom and pan
-    const nextBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Next item"]')!;
+    const nextBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Next"]')!;
     await act(() => {
       nextBtn.click();
     });

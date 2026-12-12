@@ -124,7 +124,7 @@ describe("MermaidDiagramBlock gallery integration", () => {
     expect(resetBtn?.textContent).toBe("200%");
 
     // Close modal via Close button
-    const closeBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Close gallery"]');
+    const closeBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Close"]');
     await act(() => {
       closeBtn!.click();
     });
