@@ -36,8 +36,6 @@ describe("CLI adapter accounting on timeout", () => {
   beforeEach(async () => {
     const home = await mkdtemp(join(tmpdir(), "paperclip-adapter-home-"));
     directories.push(home);
-    // Adapters resolve skills homes and session dirs under the real home
-    // directory; keep those writes inside the fixture.
     process.env.HOME = home;
     process.env.USERPROFILE = home;
   });

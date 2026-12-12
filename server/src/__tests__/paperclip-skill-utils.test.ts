@@ -613,7 +613,7 @@ describe("paperclip skill utils", () => {
     expect((await fs.lstat(path.join(skillsHome, "release-notes"))).isSymbolicLink()).toBe(true);
   });
 
-  it("keeps user skills that `npx skills` links from the home .agents directory", async () => {
+  it("keeps user skills that `npx skills` links into an .agents store next to the skills home", async () => {
     const root = await makeTempDir("paperclip-skill-cleanup-");
     cleanupDirs.add(root);
 
@@ -626,23 +626,11 @@ describe("paperclip skill utils", () => {
     await fs.mkdir(maintainerSkill, { recursive: true });
     await fs.mkdir(skillsHome, { recursive: true });
 
-    // `npx skills` links ~/.claude/skills/<name> to ../../.agents/skills/<name>.
     await fs.symlink(path.relative(skillsHome, userSkill), path.join(skillsHome, "my-skill"));
     await fs.symlink(maintainerSkill, path.join(skillsHome, "release"));
 
-    const previousHome = process.env.HOME;
-    const previousUserProfile = process.env.USERPROFILE;
-    process.env.HOME = home;
-    process.env.USERPROFILE = home;
-    try {
-      const removed = await removeMaintainerOnlySkillSymlinks(skillsHome, []);
-      expect(removed).toEqual(["release"]);
-    } finally {
-      if (previousHome === undefined) delete process.env.HOME;
-      else process.env.HOME = previousHome;
-      if (previousUserProfile === undefined) delete process.env.USERPROFILE;
-      else process.env.USERPROFILE = previousUserProfile;
-    }
+    const removed = await removeMaintainerOnlySkillSymlinks(skillsHome, []);
+    expect(removed).toEqual(["release"]);
 
     await expect(fs.lstat(path.join(skillsHome, "release"))).rejects.toThrow();
     expect((await fs.lstat(path.join(skillsHome, "my-skill"))).isSymbolicLink()).toBe(true);

@@ -354,11 +354,27 @@ function normalizePathSlashes(value: string): string {
   return value.replaceAll("\\", "/");
 }
 
-function isMaintainerOnlySkillTarget(candidate: string): boolean {
+function isMaintainerOnlySkillTarget(candidate: string, skillsHome: string): boolean {
   const normalized = normalizePathSlashes(candidate);
   if (!normalized.includes("/.agents/skills/")) return false;
-  const homeAgentsRoot = normalizePathSlashes(path.join(os.homedir(), ".agents"));
-  return normalized !== homeAgentsRoot && !normalized.startsWith(`${homeAgentsRoot}/`);
+  for (const root of protectedAgentsRoots(skillsHome)) {
+    if (normalized === root || normalized.startsWith(`${root}/`)) return false;
+  }
+  return true;
+}
+
+function protectedAgentsRoots(skillsHome: string): string[] {
+  const roots = [normalizePathSlashes(path.join(os.homedir(), ".agents"))];
+  let dir = path.resolve(skillsHome);
+  for (;;) {
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    if (path.basename(dir).startsWith(".")) {
+      roots.push(normalizePathSlashes(path.join(parent, ".agents")));
+    }
+    dir = parent;
+  }
+  return roots;
 }
 
 function skillLocationLabel(value: string | null | undefined): string | null {
@@ -4953,7 +4969,7 @@ export async function removeMaintainerOnlySkillSymlinks(
       const resolvedLinkedPath = path.isAbsolute(linkedPath)
         ? linkedPath
         : path.resolve(path.dirname(target), linkedPath);
-      if (!isMaintainerOnlySkillTarget(resolvedLinkedPath)) {
+      if (!isMaintainerOnlySkillTarget(resolvedLinkedPath, skillsHome)) {
         continue;
       }
 
