@@ -143,6 +143,9 @@ POST /api/companies/{companyId}/issues
 
 `scope` is optional (`board` | `channel` | `agent` | `chat`). When omitted, the server derives `chat` for 1:1 conversations, `channel` when `channel` is supplied, `board` for manual human issues and explicit chat-to-board handoffs, and `agent` for agent-created or automated issues. Passing a non-`chat` scope on a 1:1 conversation or `scope: "chat"` on a non-conversation issue returns `422`. Agent actors cannot pass `scope: "board"` directly (`403`).
 
+Board users may opt in by including `pluginAvailabilityNotification: { "pluginName": "Example" }` (1–240 characters after trimming). The server derives the recipient from the requester’s verified account or standalone operator configuration; clients must not send an email address. Non-board actors receive `403`.
+The create response returns `pluginAvailabilitySubscription: "subscribed"` if the subscription was saved with the task, or `"unavailable"` if the request was saved without email updates. No address is returned with the task. Retries with the same idempotency key do not add or change subscriptions; use a new key if the opt-in intent changes. Repeated requests for the same company, address and plugin result in at most one delivery.
+
 Structured coordination fields on `POST /api/companies/{companyId}/issues` and `POST /api/issues/{issueId}/children`:
 
 - `channel`: optional channel UUID or normalized path (`build/cache` or `#build/cache`). Resolves an existing channel (failing closed with `404` if a private channel is inaccessible to the caller) or creates an open channel when authorized. Creating a task in a private channel sets `visibility: "private"` on the task, and child tasks created under a private-channel parent inherit private visibility.
