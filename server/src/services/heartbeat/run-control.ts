@@ -14,6 +14,7 @@ import { readTaskRetryIntent, reconcileTaskChatRetryReceipts } from "../task-ret
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
+import { reapRunDescendants } from "./run-descendant-reaper.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
 import { publishLiveEvent } from "../live-events.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "./queue.js";
@@ -1638,6 +1639,18 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                   running.graceSec,
                   options.terminationGraceMs,
                 ),
+              });
+            }
+            // A live in-process executor reaps the run's escaped descendants
+            // when it settles. Without one (for example a cancel after a
+            // server restart) nothing else will, so reap them here by run id.
+            if (run.runtimeMode === "legacy" && !control && !activeRunExecutions.has(run.id)) {
+              await reapRunDescendants({
+                runId: run.id,
+                reason: "run_cancelled",
+                ...(running
+                  ? { graceMs: cancellationTerminationGraceMs(running.graceSec, options.terminationGraceMs) }
+                  : {}),
               });
             }
             terminationSettled = true;
