@@ -57,8 +57,9 @@ function mapSandboxPhase(cr: Record<string, unknown>): SandboxStatus {
   }
 
   const failure = failed
-    ?? (ready?.status === "False" && ready.reason === "PodFailed" ? ready : undefined)
-    ?? (finished?.reason === "PodFailed" ? finished : undefined);
+    ?? (finished?.reason === "PodFailed" ? finished : undefined)
+    ?? (status.phase === "Failed" ? conditions.find((condition) => condition?.type === "Failed") : undefined)
+    ?? (ready?.status === "False" && ready.reason === "PodFailed" ? ready : undefined);
   if (failure || status.phase === "Failed") {
     return {
       phase: "Failed", complete: false, active: 0, succeeded: 0, failed: 1,
