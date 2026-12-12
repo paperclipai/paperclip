@@ -151,6 +151,9 @@ export function aiConnectionService(db: Db) {
           grantId: grant.id,
           companyId,
           ...metadata.data,
+          ...(metadata.data.provider === "google" && metadata.data.method === "subscription" && !metadata.data.routing
+            ? { usePaidCredits: metadata.data.usePaidCredits !== false }
+            : {}),
           usageProbeSupported: supportsAiConnectionUsage(metadata.data.provider, metadata.data.method),
           name: connection.name,
           accountLabel: grant.providerTenant?.name,
@@ -1284,5 +1287,69 @@ export function aiConnectionService(db: Db) {
       return [{ ...row, summary }];
     });
   }
-  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), refreshQuotaCredential, select, credential, runtimeCredential, probeUsage, accountIdentity, save, setDefault, membership, markAuthenticationFailed };
+  async function updateSettings(
+    companyId: string,
+    userId: string,
+    connectionId: string,
+    input: { usePaidCredits: boolean },
+    options: { canManageShared: boolean },
+  ): Promise<{ connectionId: string; usePaidCredits: boolean; grantIds: string[] }> {
+    const [connection] = await db
+      .select()
+      .from(toolConnections)
+      .where(
+        and(
+          eq(toolConnections.id, connectionId),
+          eq(toolConnections.companyId, companyId),
+          eq(toolConnections.connectionPurpose, "ai"),
+        ),
+      )
+      .limit(1);
+    if (!connection) throw notFound("AI connection not found");
+    const metadata = aiConnectionMetadataSchema.safeParse(connection.config?.ai);
+    if (
+      !metadata.success ||
+      metadata.data.provider !== "google" ||
+      metadata.data.method !== "subscription" ||
+      metadata.data.routing
+    ) {
+      throw unprocessable("Paid credit settings are only available for Google Antigravity sign-in connections");
+    }
+    const grants = await db
+      .select({ id: connectionGrants.id, kind: connectionGrants.kind, subjectUserId: connectionGrants.subjectUserId, status: connectionGrants.status })
+      .from(connectionGrants)
+      .where(and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.connectionId, connectionId)));
+    if (connection.credentialPolicy === "per_user") {
+      const ownsPersonalGrant = grants.some(
+        (grant) => grant.kind === "user" && grant.subjectUserId === userId && grant.status !== "revoked",
+      );
+      if (!ownsPersonalGrant) {
+        throw forbidden("Only the account owner can update this connection's settings");
+      }
+    } else if (!options.canManageShared) {
+      throw forbidden("Missing connections:configure permission");
+    }
+    const now = new Date();
+    const { aiPaidCreditsEnabledAt: _previousEnabledAt, ...restConfig } = connection.config;
+    await db
+      .update(toolConnections)
+      .set({
+        config: {
+          ...restConfig,
+          ai: {
+            ...metadata.data,
+            usePaidCredits: input.usePaidCredits,
+          },
+          ...(input.usePaidCredits ? { aiPaidCreditsEnabledAt: now.toISOString() } : {}),
+        },
+        updatedAt: now,
+      })
+      .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, companyId)));
+    return {
+      connectionId,
+      usePaidCredits: input.usePaidCredits,
+      grantIds: grants.filter((grant) => grant.status !== "revoked").map((grant) => grant.id),
+    };
+  }
+  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), refreshQuotaCredential, select, credential, runtimeCredential, probeUsage, accountIdentity, save, setDefault, updateSettings, membership, markAuthenticationFailed };
 }

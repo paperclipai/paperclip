@@ -29,6 +29,7 @@ import { recordRoutes } from "../routes/records.js";
 import { isCloudStagingExperimentalSetting } from "../services/cloud-instance.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { runnerApiOperation, searchRunnerApi } from "../services/native-runtime/runner-api-catalog.js";
+import { callRecordTool } from "../services/record-tools.js";
 import type { StorageService } from "../storage/types.js";
 import { paperclip } from "@paperclipai/shared/sdk";
 import {
@@ -1595,16 +1596,24 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
       recordsSearch.results.some((r) => r.path.includes("/record-databases") || r.path.includes("/records")),
     ).toBe(true);
 
-    // Ensure record task-link endpoints are never misclassified as dedicated task-creation tools
+    // Ensure record task-link endpoints map to update_record (never create_task), and create-only POST /records stays unmapped
     expect(
       runnerApiOperation("POST /api/companies/{companyId}/records/{recordId}/issues")
         .dedicatedTools,
-    ).toEqual([]);
+    ).toEqual(["update_record"]);
     expect(
       runnerApiOperation(
         "DELETE /api/companies/{companyId}/records/{recordId}/issues/{issueId}",
       ).dedicatedTools,
+    ).toEqual(["update_record"]);
+    expect(
+      runnerApiOperation("POST /api/companies/{companyId}/record-databases/{dbRef}/records")
+        .dedicatedTools,
     ).toEqual([]);
+    expect(
+      runnerApiOperation("POST /api/companies/{companyId}/record-databases/{dbRef}/records/upsert")
+        .dedicatedTools,
+    ).toEqual(["upsert_record"]);
   });
 
   it("round-trips the real @paperclipai/shared/sdk board.records client over HTTP against live Express routes and embedded PostgreSQL", async () => {
@@ -1670,6 +1679,47 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
       // Verify reverse bidirectional column exists on aeo/search-queries
       const queriesDb = await board.records.databases.get("aeo/search-queries");
       expect(queriesDb.columns.some((c) => c.pairedColumnId !== null)).toBe(true);
+
+      // Verify Native Runner list_record_databases search query and restricted create_record_database setup over live HTTP
+      const searchedDbs = (await callRecordTool({
+        name: "list_record_databases",
+        arguments: { search: "Blog" },
+        apiUrl: `http://127.0.0.1:${port}`,
+        token: seoAgentToken,
+        companyId,
+        issueId: taskRow!.id,
+        companyPrefix: issuePrefix,
+      })) as { databases: Array<{ path: string }> };
+      expect(searchedDbs.databases.map((d) => d.path)).toEqual(["aeo/blog-posts"]);
+
+      const privateDb = (await callRecordTool({
+        name: "create_record_database",
+        arguments: {
+          path: "hiring/private-candidates",
+          permissions: [{ principalType: "user", principalId: "user-owner", canManageSchema: true }],
+        },
+        apiUrl: `http://127.0.0.1:${port}`,
+        token: seoAgentToken,
+        companyId,
+        issueId: taskRow!.id,
+      })) as { accessMode: string; effectivePermissions: { read: boolean; create: boolean } };
+      expect(privateDb.accessMode).toBe("restricted");
+      expect(privateDb.effectivePermissions.read).toBe(true);
+      expect(privateDb.effectivePermissions.create).toBe(true);
+
+      const seededPrivateRecord = (await callRecordTool({
+        name: "upsert_record",
+        arguments: {
+          database: "hiring/private-candidates",
+          recordKey: "cand-1",
+          title: "Ada Lovelace",
+        },
+        apiUrl: `http://127.0.0.1:${port}`,
+        token: seoAgentToken,
+        companyId,
+        issueId: taskRow!.id,
+      })) as { created: boolean };
+      expect(seededPrivateRecord.created).toBe(true);
 
       // Idempotent upsert via natural key + slash-path database ref
       const q1 = await board.records.upsert("aeo/search-queries", {

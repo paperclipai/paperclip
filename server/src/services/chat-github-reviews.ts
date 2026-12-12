@@ -38,6 +38,7 @@ import {
 } from "@paperclipai/db";
 import {
   githubCommitSchema,
+  resolveGitHubReviewCheckName,
   type GitHubAutomaticEventContext,
   type GitHubReviewEventContext,
   type GitHubReviewPolicy,
@@ -1510,31 +1511,80 @@ export function githubChatReviewService(
               }, source, firstInlineReceipt, api, lease, async () => { await currentHead(review.headSha); });
             }
             await currentHead(review.headSha);
+            const checkName = resolveGitHubReviewCheckName(
+              review.policySnapshot.checkName,
+            );
+            const externalId = `${source.endpoint.id}:${source.number}:${review.headSha}`;
+            const matchesCheck = (item: {
+              id: number;
+              name?: string;
+              external_id?: string;
+              app?: { id?: number };
+            }) =>
+              item.external_id === externalId &&
+              String(item.app?.id) === source.endpoint.botExternalId;
             const checks = await api.request<{
               check_runs: Array<{
                 id: number;
+                name?: string;
                 external_id?: string;
                 app?: { id?: number };
               }>;
             }>(
-              `/commits/${review.headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
+              `/commits/${review.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
             );
-            const check = checks.check_runs.find(
-              (item) =>
-                item.external_id ===
-                  `${source.endpoint.id}:${source.number}:${review.headSha}` &&
-                String(item.app?.id) === source.endpoint.botExternalId,
-            );
+            let check = checks.check_runs.find(matchesCheck);
+            // If checkName was changed after an in_progress check was already
+            // posted (and before review.checkId was saved), locate that exact
+            // unfinished check run by external_id so it is completed rather
+            // than orphaned. Ignore already-completed checks from prior
+            // attempts so a repeat review publishes under the new checkName.
+            if (!check && !review.checkId) {
+              const allChecks = await api.request<{
+                check_runs: Array<{
+                  id: number;
+                  name?: string;
+                  status?: string;
+                  external_id?: string;
+                  app?: { id?: number };
+                }>;
+              }>(`/commits/${review.headSha}/check-runs?per_page=100`);
+              check = allChecks.check_runs.find(
+                (item) => matchesCheck(item) && item.status !== "completed",
+              );
+            }
+            const existingCheckId =
+              check?.id ??
+              (review.checkId && /^[1-9][0-9]*$/.test(review.checkId)
+                ? Number(review.checkId)
+                : null);
+            const effectiveCheckName = check?.name ?? checkName;
+            // Persist a recovered check's ID before sending the completion
+            // PATCH so a lost response on retry still targets this exact check
+            // instead of skipping it once completed and creating a duplicate.
+            if (check && !review.checkId) {
+              await lease.commit(async (tx) => {
+                await tx
+                  .update(chatGitHubReviews)
+                  .set({ checkId: String(check.id), updatedAt: new Date() })
+                  .where(
+                    and(
+                      eq(chatGitHubReviews.id, review.id),
+                      isNull(chatGitHubReviews.checkId),
+                    ),
+                  );
+              });
+            }
             await currentHead(review.headSha);
             const postedCheck = await api.request<{
               id: number;
               html_url: string;
-            }>(check ? `/check-runs/${check.id}` : "/check-runs", {
-              method: check ? "PATCH" : "POST",
+            }>(existingCheckId ? `/check-runs/${existingCheckId}` : "/check-runs", {
+              method: existingCheckId ? "PATCH" : "POST",
               body: {
-                name: "Paperclip Review",
+                name: effectiveCheckName,
                 head_sha: review.headSha,
-                external_id: `${source.endpoint.id}:${source.number}:${review.headSha}`,
+                external_id: externalId,
                 ...(board ? { details_url: `${board}/issues/${source.issue.id}` } : {}),
                 status: "completed",
                 conclusion,

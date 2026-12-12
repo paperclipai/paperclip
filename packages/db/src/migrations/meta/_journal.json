@@ -3683,6 +3683,13 @@
       "when": 1797035744927,
       "tag": "0527_mature_zaran",
       "breakpoints": true
+    },
+    {
+      "idx": 528,
+      "version": "7",
+      "when": 1797086372033,
+      "tag": "0528_sturdy_mandroid",
+      "breakpoints": true
     }
   ]
 }

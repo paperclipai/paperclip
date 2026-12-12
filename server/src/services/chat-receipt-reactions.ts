@@ -257,3 +257,113 @@ export async function stageReceiptReactionRemovals(
     )
     .then((rows) => rows.map((row) => row.id));
 }
+
+/** Stage receipt reaction cleanup for a single GitHub delivery settled directly
+ * by response recovery (outside the review tool or publication worker). */
+export async function stageGitHubDeliveryReceiptRemoval(
+  tx: Db,
+  input: {
+    companyId: string;
+    endpointId: string;
+    conversationId: string;
+    deliveryId: string;
+  },
+): Promise<string[]> {
+  const [row] = await tx
+    .select({
+      normalizedEvent: chatDeliveries.normalizedEvent,
+      actionId: chatActions.id,
+      payload: chatActions.payload,
+      result: chatActions.result,
+      status: chatActions.status,
+    })
+    .from(chatDeliveries)
+    .leftJoin(
+      chatActions,
+      and(
+        eq(chatActions.companyId, chatDeliveries.companyId),
+        eq(chatActions.endpointId, chatDeliveries.endpointId),
+        eq(chatActions.deliveryId, chatDeliveries.id),
+        eq(chatActions.kind, "receipt_reaction"),
+        eq(chatActions.providerActionId, `receipt_reaction:${input.deliveryId}`),
+      ),
+    )
+    .where(
+      and(
+        eq(chatDeliveries.id, input.deliveryId),
+        eq(chatDeliveries.companyId, input.companyId),
+        eq(chatDeliveries.endpointId, input.endpointId),
+      ),
+    )
+    .limit(1);
+  if (!row) return [];
+  const normalized = row.normalizedEvent as Record<string, unknown> | null;
+  const acknowledgement = normalized?.acknowledgement as Record<string, unknown> | undefined;
+  const runtimeContext = normalized?.runtimeContext as
+    | { generation?: number; credentialFingerprint?: string }
+    | undefined;
+  if (
+    acknowledgement?.receiptReactionSupported !== true ||
+    !Number.isSafeInteger(runtimeContext?.generation) ||
+    typeof runtimeContext?.credentialFingerprint !== "string"
+  ) {
+    return [];
+  }
+  const existingPayload = row.payload ? receiptReactionPayload(row.payload) : null;
+  const conversation = normalized?.conversation as Record<string, unknown> | undefined;
+  const message = normalized?.message as Record<string, unknown> | undefined;
+  const payload =
+    existingPayload && existingPayload.operation === "add"
+      ? existingPayload
+      : receiptReactionPayload({
+          version: 1,
+          operation: "add",
+          reaction: "eyes",
+          threadId: conversation?.externalThreadId,
+          messageId: message?.providerMessageId,
+          runtimeGeneration: runtimeContext.generation,
+          credentialFingerprint: runtimeContext.credentialFingerprint,
+        });
+  if (!payload || payload.operation !== "add") return [];
+  await notifyChatActionWork(tx, "receipt_reaction");
+  if (row.actionId && row.status && ["received", "failed", "processing"].includes(row.status)) {
+    await tx
+      .update(chatActions)
+      .set({
+        status: "cancelled",
+        result: {
+          ...(typeof row.result?.attempts === "number" ? { attempts: row.result.attempts } : {}),
+          code: "receipt_reaction_superseded_by_terminal_publication",
+        },
+        updatedAt: new Date(),
+      })
+      .where(and(eq(chatActions.id, row.actionId), eq(chatActions.status, row.status)));
+  }
+  const githubReceipt = parseGitHubReceiptIdentity(row.result?.githubReceipt);
+  const providerActionId = `receipt_reaction_remove:${input.deliveryId}`;
+  await tx
+    .insert(chatActions)
+    .values({
+      companyId: input.companyId,
+      endpointId: input.endpointId,
+      conversationId: input.conversationId,
+      deliveryId: input.deliveryId,
+      kind: "receipt_reaction",
+      providerActionId,
+      payload: {
+        ...payload,
+        ...(githubReceipt ? { githubReceipt } : {}),
+        operation: "remove" as const,
+        runtimeGeneration: runtimeContext.generation!,
+        credentialFingerprint: runtimeContext.credentialFingerprint,
+      } satisfies ReceiptReactionPayload,
+      status: "received",
+      result: typeof row.result?.redactedError === "string" ? { redactedError: row.result.redactedError } : {},
+    })
+    .onConflictDoNothing();
+  return tx
+    .select({ id: chatActions.id })
+    .from(chatActions)
+    .where(and(eq(chatActions.endpointId, input.endpointId), eq(chatActions.providerActionId, providerActionId)))
+    .then((rows) => rows.map((item) => item.id));
+}

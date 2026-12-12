@@ -765,7 +765,8 @@ function signWebhook(
 
   function makeBoardVoiceApp(callerId: string, service: ReturnType<typeof voiceSessionService>) {
     const app = express();
-    app.use(express.json());
+    app.use(express.json({ verify: (req, _res, buf) => { (req as express.Request & { rawBody?: Buffer }).rawBody = buf; } }));
+    app.use(voiceWebhookRoutes(db, service));
     app.use((req, _res, next) => {
       (req as unknown as { actor: { type: "board"; userId: string; source: "local_implicit"; isInstanceAdmin: true } }).actor = {
         type: "board", userId: callerId, source: "local_implicit", isInstanceAdmin: true,
@@ -904,5 +905,62 @@ function signWebhook(
     const swappedRows = await db.select().from(chatVoicePhoneLines).where(eq(chatVoicePhoneLines.companyId, h.companyId));
     expect(swappedRows.find((r) => r.endpointId === second.endpointId)?.providerNumberId).toBe(secondNumberId);
     expect(swappedRows.find((r) => r.endpointId === third.endpointId)?.providerNumberId).toBe(h.providerNumberId);
+  });
+
+  it("auto-approves inbound calls from allowlisted caller IDs, stays idempotent on retry, and falls back when unallowlisted or disabled", async () => {
+    const h = await createHarness();
+    const listNumbers = vi.fn(async () => [{
+      id: h.providerNumberId, organizationId: h.providerAccountId, e164: h.phoneNumber, label: "Main",
+      agentId: h.providerAgentId, routeToBrokerId: null, suspendedAt: null, direction: "both" as const,
+      setupStatus: { status: "ready" as const, inboundReady: true, outboundReady: true, issues: [] },
+    }]);
+    const service = voiceSessionService(db, {
+      allowLocalBoard: true,
+      credentials: async () => ({ apiKey: "sk_test", agentId: h.providerAgentId, signingSecret: h.signingSecret }),
+      provider: () => ({ ...h.mockProvider, listPhoneNumbers: listNumbers }) as unknown as ReturnType<typeof createSpekoProvider>,
+      onQuestionAnswered: vi.fn(),
+    });
+    const app = makeBoardVoiceApp(h.callerId, service);
+
+    // Save a set of allowed caller numbers (with duplicate deduplicated; callerAllowlistEnabled defaults true).
+    const saved = await request(app)
+      .put(`/api/companies/${h.companyId}/voice-phone/${h.endpointId}`)
+      .send({ numberId: h.providerNumberId, enabled: true, allowedCallerNumbers: ["+16616078789", "+12015550199", "+16616078789"] });
+    expect(saved.status).toBe(200);
+    expect(saved.body.number).toMatchObject({ callerAllowlistEnabled: true, allowedCallerNumbers: ["+16616078789", "+12015550199"] });
+
+    // 1. Allowlisted caller -> auto-approved immediately without approval code, and idempotent on webhook retry.
+    const allowedCallId = `call_allow_${randomUUID()}`;
+    const allowedBody = JSON.stringify({ type: "call.pre_call", call_id: allowedCallId, session_id: allowedCallId, organization_id: h.providerAccountId, direction: "inbound", phone_number_id: h.providerNumberId, dialed_number: h.phoneNumber, from: "+16616078789" });
+    const allowedRes = await request(app).post(`/api/voice-webhooks/${h.publicId}/events`).set(signWebhook(allowedBody, h.signingSecret)).send(allowedBody);
+    expect(allowedRes.status).toBe(200);
+    expect(allowedRes.body.firstMessage).toMatch(/What would you like to work on/i);
+    expect(allowedRes.body.firstMessage).not.toMatch(/approve the live call/i);
+    const [allowedAdmission] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.providerSessionId, allowedCallId));
+    expect(allowedAdmission?.state).toBe("approved");
+    expect(allowedAdmission?.sessionId).toBeTruthy();
+
+    const retryRes = await request(app).post(`/api/voice-webhooks/${h.publicId}/events`).set(signWebhook(allowedBody, h.signingSecret)).send(allowedBody);
+    expect(retryRes.status).toBe(200);
+    expect(retryRes.body.firstMessage).toMatch(/What would you like to work on/i);
+
+    // 2. Unknown caller -> still requires 6-digit approval code.
+    const unknownCallId = `call_unknown_${randomUUID()}`;
+    const unknownBody = JSON.stringify({ type: "call.pre_call", call_id: unknownCallId, session_id: unknownCallId, organization_id: h.providerAccountId, direction: "inbound", phone_number_id: h.providerNumberId, dialed_number: h.phoneNumber, from: "+12015559999" });
+    const unknownRes = await request(app).post(`/api/voice-webhooks/${h.publicId}/events`).set(signWebhook(unknownBody, h.signingSecret)).send(unknownBody);
+    expect(unknownRes.status).toBe(200);
+    expect(unknownRes.body.firstMessage).toMatch(/approve the live call with code/i);
+
+    // 3. Disable callerAllowlistEnabled -> allowlisted number now requires approval code too.
+    const disabled = await request(app)
+      .put(`/api/companies/${h.companyId}/voice-phone/${h.endpointId}`)
+      .send({ numberId: h.providerNumberId, enabled: true, callerAllowlistEnabled: false, allowedCallerNumbers: ["+16616078789"] });
+    expect(disabled.status).toBe(200);
+    expect(disabled.body.number?.callerAllowlistEnabled).toBe(false);
+    const afterDisableCallId = `call_disabled_${randomUUID()}`;
+    const afterDisableBody = JSON.stringify({ type: "call.pre_call", call_id: afterDisableCallId, session_id: afterDisableCallId, organization_id: h.providerAccountId, direction: "inbound", phone_number_id: h.providerNumberId, dialed_number: h.phoneNumber, from: "+16616078789" });
+    const afterDisableRes = await request(app).post(`/api/voice-webhooks/${h.publicId}/events`).set(signWebhook(afterDisableBody, h.signingSecret)).send(afterDisableBody);
+    expect(afterDisableRes.status).toBe(200);
+    expect(afterDisableRes.body.firstMessage).toMatch(/approve the live call with code/i);
   });
 });
