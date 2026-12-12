@@ -43,6 +43,7 @@ const TASK_WATCHDOG_TERMINAL_RUN_STATUSES = ["succeeded", "interrupted", "failed
 // false-positive stopped-subtree review. The periodic watchdog reconciler
 // re-evaluates after the window, so a genuinely idle issue still triggers.
 const TASK_WATCHDOG_FIRST_RUN_GRACE_MS = 15_000;
+const TASK_WATCHDOG_REVIEWED_HISTORY_LIMIT = 50;
 
 type ActorFields = {
   agentId?: string | null;
@@ -102,11 +103,18 @@ export type TaskWatchdogClassifierRelation = {
   blockedIssueId: string;
 };
 
+export type TaskWatchdogReviewedStopEntry = {
+  fingerprint: string;
+  snapshot: TaskWatchdogStopSnapshot | null;
+  reviewedAt: string;
+};
+
 export type TaskWatchdogClassifierConfig = Pick<
   IssueWatchdogSummary,
   "companyId" | "issueId" | "lastReviewedFingerprint"
 > & {
   lastReviewedStopSnapshot?: TaskWatchdogStopSnapshot | null;
+  lastReviewedStopHistory?: TaskWatchdogReviewedStopEntry[] | null;
 };
 
 export type TaskWatchdogStoppedLeaf = {
@@ -353,6 +361,61 @@ function parseStopSnapshot(value: unknown): TaskWatchdogStopSnapshot | null {
   return candidate as TaskWatchdogStopSnapshot;
 }
 
+type TaskWatchdogReviewedStopHistory = {
+  version: 3;
+  entries: TaskWatchdogReviewedStopEntry[];
+};
+
+function parseReviewedStopEntry(value: unknown): TaskWatchdogReviewedStopEntry | null {
+  if (!value || typeof value !== "object") return null;
+  const candidate = value as Partial<TaskWatchdogReviewedStopEntry>;
+  if (typeof candidate.fingerprint !== "string") return null;
+  if (!candidate.fingerprint.startsWith(TASK_WATCHDOG_STOP_FINGERPRINT_PREFIX)) return null;
+  return {
+    fingerprint: candidate.fingerprint,
+    snapshot: parseStopSnapshot(candidate.snapshot),
+    reviewedAt: typeof candidate.reviewedAt === "string" ? candidate.reviewedAt : "",
+  };
+}
+
+export function parseReviewedStopHistory(value: unknown): TaskWatchdogReviewedStopEntry[] {
+  if (!value || typeof value !== "object") return [];
+  const candidate = value as Partial<TaskWatchdogReviewedStopHistory> & Partial<TaskWatchdogStopSnapshot>;
+  if (candidate.version === 3 && Array.isArray(candidate.entries)) {
+    return candidate.entries
+      .map(parseReviewedStopEntry)
+      .filter((entry): entry is TaskWatchdogReviewedStopEntry => entry != null);
+  }
+  const snapshot = parseStopSnapshot(value);
+  if (!snapshot) return [];
+  return [{
+    fingerprint: snapshot.fingerprint,
+    snapshot,
+    reviewedAt: "",
+  }];
+}
+
+function buildReviewedStopHistoryValue(entries: TaskWatchdogReviewedStopEntry[]): TaskWatchdogReviewedStopHistory {
+  return { version: 3, entries };
+}
+
+function reviewedStopHistoryForWatchdog(
+  watchdog: Pick<IssueWatchdogRow, "lastReviewedFingerprint" | "lastReviewedStopSnapshot" | "lastCompletedAt">,
+): TaskWatchdogReviewedStopEntry[] {
+  const history = parseReviewedStopHistory(watchdog.lastReviewedStopSnapshot);
+  if (
+    watchdog.lastReviewedFingerprint &&
+    !history.some((entry) => entry.fingerprint === watchdog.lastReviewedFingerprint)
+  ) {
+    history.push({
+      fingerprint: watchdog.lastReviewedFingerprint,
+      snapshot: parseStopSnapshot(watchdog.lastReviewedStopSnapshot),
+      reviewedAt: optionalIso(watchdog.lastCompletedAt) ?? "",
+    });
+  }
+  return history;
+}
+
 // Snapshots loaded from jsonb columns come back with Postgres's normalized key
 // order, so equality checks against freshly built snapshots must not depend on
 // object key order.
@@ -537,9 +600,16 @@ export function classifyTaskWatchdogSubtree(input: TaskWatchdogClassifierInput):
     waitsByIssueId,
   };
 
+  const reviewedHistory = input.watchdog.lastReviewedStopHistory ?? [];
+  const reviewedEarlier = reviewedHistory.some(
+    (entry) =>
+      entry.fingerprint === stopFingerprint ||
+      isShrinkOfReviewedSnapshot(currentStopSnapshot, entry.snapshot),
+  );
   if (
     input.watchdog.lastReviewedFingerprint === stopFingerprint ||
-    isShrinkOfReviewedSnapshot(currentStopSnapshot, input.watchdog.lastReviewedStopSnapshot)
+    isShrinkOfReviewedSnapshot(currentStopSnapshot, input.watchdog.lastReviewedStopSnapshot) ||
+    reviewedEarlier
   ) {
     return {
       state: "already_reviewed",
@@ -1163,6 +1233,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
       watchdog: {
         ...summarizeIssueWatchdog(watchdog),
         lastReviewedStopSnapshot: parseStopSnapshot(watchdog.lastReviewedStopSnapshot),
+        lastReviewedStopHistory: reviewedStopHistoryForWatchdog(watchdog),
       },
       issues: issueRows.map((issue) => ({
         ...issue,
@@ -1352,20 +1423,47 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
     const reviewedStopSnapshot = observedSnapshot?.fingerprint === reviewedFingerprint
       ? observedSnapshot
       : null;
-    if (
-      watchdog.lastReviewedFingerprint === reviewedFingerprint &&
-      canonicalJson(parseStopSnapshot(watchdog.lastReviewedStopSnapshot)) === canonicalJson(reviewedStopSnapshot)
-    ) return watchdog;
-    const [updated] = await db
-      .update(issueWatchdogs)
-      .set({
-        lastReviewedFingerprint: reviewedFingerprint,
-        lastReviewedStopSnapshot: reviewedStopSnapshot,
-        lastCompletedAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(eq(issueWatchdogs.id, watchdog.id))
-      .returning();
+    const saved = await db.transaction(async (tx) => {
+      const current = await tx
+        .select()
+        .from(issueWatchdogs)
+        .where(eq(issueWatchdogs.id, watchdog.id))
+        .for("update")
+        .then((rows) => rows[0] ?? null);
+      if (!current) return null;
+      const previousHistory = reviewedStopHistoryForWatchdog(current);
+      const existingEntry = previousHistory.find((entry) => entry.fingerprint === reviewedFingerprint);
+      const nextEntry: TaskWatchdogReviewedStopEntry = {
+        fingerprint: reviewedFingerprint,
+        snapshot: reviewedStopSnapshot ?? existingEntry?.snapshot ?? null,
+        reviewedAt: new Date().toISOString(),
+      };
+      const nextHistory = previousHistory
+        .filter((entry) => entry.fingerprint !== reviewedFingerprint)
+        .concat(nextEntry)
+        .slice(-TASK_WATCHDOG_REVIEWED_HISTORY_LIMIT);
+      const historyUnchanged = previousHistory.length === nextHistory.length &&
+        previousHistory.some((entry) =>
+          entry.fingerprint === reviewedFingerprint &&
+          canonicalJson(entry.snapshot) === canonicalJson(nextEntry.snapshot));
+      if (
+        current.lastReviewedFingerprint === reviewedFingerprint &&
+        historyUnchanged
+      ) return { row: current, nextHistory: null };
+      const [updated] = await tx
+        .update(issueWatchdogs)
+        .set({
+          lastReviewedFingerprint: reviewedFingerprint,
+          lastReviewedStopSnapshot: buildReviewedStopHistoryValue(nextHistory),
+          lastCompletedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(eq(issueWatchdogs.id, watchdog.id))
+        .returning();
+      return { row: updated ?? current, nextHistory };
+    });
+    if (!saved) return watchdog;
+    if (!saved.nextHistory) return saved.row;
     await logActivity(db, {
       companyId: watchdog.companyId,
       actorType: "system",
@@ -1382,10 +1480,11 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         reviewedFingerprint,
         lastObservedFingerprint: watchdog.lastObservedFingerprint,
         reviewedStopSnapshot,
+        reviewedHistoryCount: saved.nextHistory.length,
         watchdogIssueStatus: watchdogIssue.status,
       },
     });
-    return updated ?? watchdog;
+    return saved.row;
   }
 
   async function ensureReusableWatchdogIssue(input: {
@@ -1786,7 +1885,8 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
           checkBudget();
           const includedIds = new Set(subtrees.issues.filter(issue => issue.watchdogId === row.id).map(issue => issue.id));
           const input = { ...shared, watchdog: { ...summarizeIssueWatchdog(row),
-            lastReviewedStopSnapshot: parseStopSnapshot(row.lastReviewedStopSnapshot) },
+            lastReviewedStopSnapshot: parseStopSnapshot(row.lastReviewedStopSnapshot),
+            lastReviewedStopHistory: reviewedStopHistoryForWatchdog(row) },
             issues: shared.issues.filter(issue => includedIds.has(issue.id)) };
           state.push({ watchdog: input.watchdog, issueIds: [...includedIds] });
           const classification = classifyTaskWatchdogSubtree(input);
