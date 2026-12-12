@@ -20,6 +20,7 @@ export const PAID_AI_API_KEY_ENV_VARS = [
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
   "OPENROUTER_API_KEY",
+  "COPILOT_GITHUB_TOKEN",
   "GEMINI_API_KEY",
   "GOOGLE_GENERATIVE_AI_API_KEY",
   "GOOGLE_API_KEY",
@@ -41,9 +42,18 @@ export const PAID_AI_API_KEY_ENV_VARS = [
   "AWS_SECRET_ACCESS_KEY",
   "AWS_SESSION_TOKEN",
   "AWS_BEARER_TOKEN_BEDROCK",
+] as const;
+
+const PAID_CLOUD_ROUTING_FLAG_ENV_VARS = [
   "CLAUDE_CODE_USE_BEDROCK",
   "CLAUDE_CODE_USE_VERTEX",
 ] as const;
+
+function isTruthyEnvFlag(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on";
+}
 
 export async function getCompanyAiBillingPolicy(db: Db, companyId: string): Promise<AiBillingPolicy> {
   const [row] = await db
@@ -102,10 +112,16 @@ export async function assertCompanyAiBillingPolicyAllowsRunEnv(
     const value = env[key];
     return typeof value === "string" && value.trim().length > 0;
   });
+  const foundRoutingFlag = !foundKey
+    ? PAID_CLOUD_ROUTING_FLAG_ENV_VARS.find((key) => isTruthyEnvFlag(env[key]))
+    : undefined;
+  // Only apply Codex host fallback check for codex_local runs so unrelated host
+  // OpenAI keys do not block Claude/Gemini paperclip_runner subscriptions.
   const hostFallbackKey =
     !foundKey &&
+    !foundRoutingFlag &&
     options.hostEnv &&
-    (options.adapterType === "codex_local" || options.adapterType === "paperclip_runner")
+    options.adapterType === "codex_local"
       ? (["OPENAI_API_KEY", "CODEX_API_KEY"] as const).find((key) => {
           const explicit = env[key];
           if (explicit === "") return false;
@@ -114,7 +130,7 @@ export async function assertCompanyAiBillingPolicyAllowsRunEnv(
         })
       : undefined;
 
-  const blockedKey = foundKey ?? hostFallbackKey;
+  const blockedKey = foundKey ?? foundRoutingFlag ?? hostFallbackKey;
   if (!blockedKey) return;
   const policy = await getCompanyAiBillingPolicy(db, companyId);
   if (policy !== "subscription_only") return;

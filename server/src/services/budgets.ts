@@ -923,6 +923,9 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       if (input.reservationCents !== undefined && compareCents(input.reservationCents, 0) < 0) throw unprocessable("Reservation cannot be negative");
       const metric = input.metric ?? "billed_cents";
       const windowKind = input.windowKind ?? (input.scopeType === "project" ? "lifetime" : "calendar_month_utc");
+      if (metric !== "attempted_runs" && rollingWindowDurationMs(windowKind) !== null) {
+        throw unprocessable("Rolling time windows are only supported for attempted_runs policies");
+      }
       const existing = await db
         .select()
         .from(budgetPolicies)
@@ -1546,15 +1549,19 @@ export async function nextBudgetReconciliationAt(db: Db): Promise<Date | null> {
   let earliest: Date | null = monthlyHeld ? currentUtcMonthWindow().end : null;
 
   const rollingHeld = await db.select().from(budgetPolicies)
-    .where(and(inArray(budgetPolicies.windowKind, [...ROLLING_WINDOW_KINDS]), or(budgetOwnedScope, openIncidentScope)))
+    .where(and(
+      eq(budgetPolicies.metric, "attempted_runs"),
+      inArray(budgetPolicies.windowKind, [...ROLLING_WINDOW_KINDS]),
+      or(budgetOwnedScope, openIncidentScope),
+    ))
     .limit(50);
   if (rollingHeld.length > 0) {
     const now = new Date();
     const observations = await computeObservedSpends(db, rollingHeld, now);
     for (const obs of observations) {
-      const candidate = obs.oldestAttemptExpiresAt ?? now;
-      if (!earliest || candidate.getTime() < earliest.getTime()) {
-        earliest = candidate;
+      if (!obs.oldestAttemptExpiresAt) continue;
+      if (!earliest || obs.oldestAttemptExpiresAt.getTime() < earliest.getTime()) {
+        earliest = obs.oldestAttemptExpiresAt;
       }
     }
   }

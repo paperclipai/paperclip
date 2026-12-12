@@ -43,7 +43,7 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { aiConnectionConfigurationFailure, aiConnectionCredentialNotSharedFailure } from "./ai-connection-configuration-failure.js";
-import { assertCompanyAiBillingPolicyAllowsConnection } from "./ai-billing-policy.js";
+import { assertCompanyAiBillingPolicyAllowsConnection, getCompanyAiBillingPolicy } from "./ai-billing-policy.js";
 import { quotaCredentialRecovery, quotaCredentialHash } from "./quota-credential-recovery.js";
 import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravity-runner-credentials.js";
 import { logger } from "../middleware/logger.js";
@@ -676,12 +676,6 @@ export function aiConnectionService(db: Db) {
   ) {
     await managementContext?.reauthorize();
     const routing = "routing" in input ? input.routing : undefined;
-    await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
-      method: input.method,
-      provider: input.provider,
-      routing,
-      usePaidCredits: "usePaidCredits" in input ? (input as { usePaidCredits?: boolean }).usePaidCredits : undefined,
-    });
     if (!(await membership(companyId, userId)))
       throw forbidden("An active company member must own this connection");
     const reconnect = input.connectionId
@@ -689,6 +683,24 @@ export function aiConnectionService(db: Db) {
           (r) => r.connection.id === input.connectionId,
         )
       : undefined;
+    const isGoogleSubscription =
+      input.provider === "google" && input.method === "subscription" && !routing;
+    const existingUsePaidCredits = reconnect
+      ? (reconnect.connection.config.ai as AiConnectionMetadata).usePaidCredits
+      : undefined;
+    const effectiveUsePaidCredits = isGoogleSubscription
+      ? (await getCompanyAiBillingPolicy(db, companyId)) === "subscription_only"
+        ? false
+        : existingUsePaidCredits
+      : "usePaidCredits" in input
+        ? (input as { usePaidCredits?: boolean }).usePaidCredits
+        : undefined;
+    await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
+      method: input.method,
+      provider: input.provider,
+      routing,
+      usePaidCredits: effectiveUsePaidCredits,
+    });
     if (input.connectionId && !reconnect)
       throw notFound("AI connection not found");
     if (
@@ -883,7 +895,18 @@ export function aiConnectionService(db: Db) {
             status: "active",
             healthStatus: "ok",
             healthMessage: null,
-            config: { ...reconnect.connection.config, aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic" },
+            config: {
+              ...reconnect.connection.config,
+              ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
+                ? {
+                    ai: {
+                      ...(reconnect.connection.config.ai as AiConnectionMetadata),
+                      usePaidCredits: effectiveUsePaidCredits,
+                    },
+                  }
+                : {}),
+              aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic",
+            },
             updatedAt: new Date(),
           })
           .where(eq(toolConnections.id, id));
@@ -906,7 +929,14 @@ export function aiConnectionService(db: Db) {
             healthStatus: "ok",
             config: {
               sourceTemplateKey: source,
-              ai: { provider: input.provider, method: input.method, ...(routing ? { routing } : {}) },
+              ai: {
+                provider: input.provider,
+                method: input.method,
+                ...(routing ? { routing } : {}),
+                ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
+                  ? { usePaidCredits: effectiveUsePaidCredits }
+                  : {}),
+              },
               aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic",
             },
             createdByUserId: userId,
