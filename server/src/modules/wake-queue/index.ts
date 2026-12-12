@@ -120,12 +120,13 @@ export function createWakeQueue(db: Db, deps: WakeQueueDeps) {
     },
     releaseIssueExecution: createReleaseIssueExecution({ issueLock, recovery: deps.recovery }),
     admitIssueWake(
-      { companyId, issueId, durableChatRequest }: IssueAdmissionTarget,
+      target: IssueAdmissionTarget,
       // Specialized heartbeat gates and continuation writes still use this locked transaction.
       evaluateHeartbeatPolicy: (tx: IssueAdmissionDbTransaction, admission: LockedIssueAdmission) => Promise<IssueWakeAdmissionOutcome<HeartbeatRun>>,
       effects: IssueWakeAdmissionEffects<HeartbeatRun>,
     ) {
-      return admitIssueWake(() => withIssueAdmission({ companyId, issueId, durableChatRequest }, (tx, { lockedIssue, lockIssue, recovery, deferBlockedWake, reader, writer, fresh }) => {
+      const { companyId, issueId } = target;
+      return admitIssueWake(() => withIssueAdmission(target, (tx, { lockedIssue, lockIssue, recovery, deferBlockedWake, reader, writer, fresh }) => {
         const admitBusy = createAdmitWakeBehindIssueExecution({ reader, writer, helpers: deps.wakeAdmissionHelpers });
         const admitFresh = createFreshIssueRunAdmission(fresh);
         return evaluateHeartbeatPolicy(tx, {

@@ -84,6 +84,23 @@ POST /api/companies/{companyId}/archive
 
 Archives a company. Archived companies are hidden from default listings.
 
+## Delete Company
+
+```http
+DELETE /api/companies/{companyId}
+DELETE /api/companies/{companyId}?deleteFiles=true
+```
+
+Requires a board user with company access. Files are kept by default. To also
+remove Paperclip-managed local files, archive the company and allow its runs to
+finish before requesting cleanup. A company that fails these checks returns
+`409 Conflict` before agent termination begins.
+
+A successful deletion returns `ok: true` with `fileCleanup` set to
+`not_requested`, `succeeded`, or `failed`. If activity is detected during
+agent termination and cannot be safely drained, Paperclip keeps the files and
+reports `failed` after deleting the company.
+
 ## Get Agent Trace Export Status
 
 ```

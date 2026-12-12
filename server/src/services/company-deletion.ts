@@ -18,7 +18,8 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { agentObservabilityService } from "./agent-observability.js";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import type { Db } from "@paperclipai/db";
-import { eq, inArray } from "drizzle-orm";
+import { withDedicatedDbConnection } from "@paperclipai/db";
+import { eq, inArray, sql } from "drizzle-orm";
 import { createAgentLifecycle, processAgentLifecycle } from "./agent-lifecycle.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { requestCompanyStoredObjectDeletion } from "./tool-access/connections/stored-object-deletion.js";
@@ -65,39 +66,64 @@ import {
   routines,
 } from "@paperclipai/db";
 
-type DeletionTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+type CompanyTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-async function sweepLateActivity(tx: DeletionTx, companyId: string) {
+export async function lockCompanyLifecycle(tx: CompanyTx, id: string, exclusive = false) {
+  const key = `company-lifecycle:${id}`;
+  await tx.execute(exclusive
+    ? sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`
+    : sql`select pg_advisory_xact_lock_shared(hashtextextended(${key}, 0))`);
+}
+
+async function sweepLateActivity(tx: CompanyTx, companyId: string) {
   await tx.delete(activityLog).where(eq(activityLog.companyId, companyId));
 }
 
-async function lockRunsAndSweepLateActivity(tx: DeletionTx, companyId: string) {
-  await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+async function lockRunsAndSweepLateActivity(tx: CompanyTx, companyId: string) {
+  const runs = await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
     .where(eq(heartbeatRuns.companyId, companyId)).orderBy(heartbeatRuns.id).for("update");
   await sweepLateActivity(tx, companyId);
+  return runs;
 }
 
-async function lockAgentsAndSweepLateActivity(tx: DeletionTx, companyId: string) {
+async function lockAgentsAndSweepLateActivity(tx: CompanyTx, companyId: string) {
   await tx.select({ id: agents.id }).from(agents)
     .where(eq(agents.companyId, companyId)).orderBy(agents.id).for("update");
   await sweepLateActivity(tx, companyId);
 }
 
-async function lockCompanyAndSweepLateActivity(tx: DeletionTx, companyId: string) {
+async function lockCompanyAndSweepLateActivity(tx: CompanyTx, companyId: string) {
   await tx.select({ id: companies.id }).from(companies)
     .where(eq(companies.id, companyId)).for("update");
   await sweepLateActivity(tx, companyId);
 }
 
-export async function deleteCompany(db: Db, id: string) {
+export async function deleteCompany(
+  db: Db,
+  id: string,
+  hooks: {
+    beforeTermination?: (tx: CompanyTx) => Promise<void>;
+    onRunsLocked?: (runs: Array<{ id: string; status: string }>) => void;
+  } = {},
+) {
   const tailscaleDeletion = createTailscaleCompanyDeletion();
-  const lifecycle = createAgentLifecycle(db);
-  const companyAgents = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, id));
-  for (const agent of companyAgents) {
-    await lifecycle.terminateAgent(agent.id);
-    await processAgentLifecycle(db, agent.id);
-  }
-  const deleted = await withAccountHomeSecretMutationLock(undefined, id, () => db.transaction(async (tx) => {
+  const deleted = await withDedicatedDbConnection(db, (lockDb) => lockDb.transaction(async (lockTx) => {
+    await lockCompanyLifecycle(lockTx, id, true);
+    const existing = await db.transaction(async (tx) => {
+      const [company] = await tx.select({ id: companies.id }).from(companies)
+        .where(eq(companies.id, id)).for("no key update");
+      // Eligibility can reject here, while the agents and their credentials are intact.
+      if (company) await hooks.beforeTermination?.(tx);
+      return company;
+    });
+    if (!existing) return null;
+    const lifecycle = createAgentLifecycle(db);
+    const companyAgents = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, id));
+    for (const agent of companyAgents) {
+      await lifecycle.terminateAgent(agent.id);
+      await processAgentLifecycle(db, agent.id);
+    }
+    return withAccountHomeSecretMutationLock(undefined, id, () => db.transaction(async (tx) => {
         // Exclude accounting writers before taking child locks. KEY SHARE must
         // remain compatible here: native writers can already hold a child row
         // while saving a company-scoped result, so FOR UPDATE now would deadlock
@@ -155,7 +181,8 @@ export async function deleteCompany(db: Db, id: string) {
         await notifyCancelledWorkspacePreservation(tx, { companyId: id });
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: id });
         await executionAdmissionCompanyDeletion.deleteCompanyData(tx, id);
-        await lockRunsAndSweepLateActivity(tx, id);
+        const lockedRuns = await lockRunsAndSweepLateActivity(tx, id);
+        hooks.onRunsLocked?.(lockedRuns);
         await tx.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, id));
         await tx.delete(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, id));
         await tx.delete(agentApiKeys).where(eq(agentApiKeys.companyId, id));
@@ -197,6 +224,7 @@ export async function deleteCompany(db: Db, id: string) {
           .returning();
         return rows[0] ?? null;
       }));
+  }));
   await tailscaleDeletion.stopNetworks();
   return deleted;
 }
