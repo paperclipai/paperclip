@@ -105,6 +105,19 @@ describe("provider failure boundary", () => {
       .toMatchObject({ error: { providerFailure: { category: "authentication", retryability: "requires_action" } } });
     expect(acpxTerminalResult(failed, "claude", {}, { category: "access", title: "Invalid API key · Please run /login" }))
       .toMatchObject({ error: { providerFailure: { category: "authentication", retryability: "requires_action" } } });
+    for (const title of [
+      "Incorrect API key provided",
+      "auth error code: invalid_api_key",
+      "unexpected status 401 Unauthorized: Incorrect API key provided, auth error code: invalid_api_key",
+      "OAuth token has expired. Please obtain a new token or refresh your existing token.",
+      "OAuth failed: refresh_token_invalidated",
+      "Failed to authenticate",
+    ]) {
+      expect(acpxTerminalResult(failed, "codex", {}, { category: "access", title }))
+        .toMatchObject({ error: { providerFailure: { provider: "openai", category: "authentication", retryability: "requires_action", message: title } } });
+    }
+    expect(acpxTerminalResult(failed, "codex", {}, { category: "access", title: "Codex turn failed", details: "auth error code: invalid_api_key" }))
+      .toMatchObject({ error: { providerFailure: { provider: "openai", category: "authentication", retryability: "requires_action", message: "Codex turn failed" } } });
     // Uncued access failures stay unknown rather than prescribing sign-in permanently.
     expect(acpxTerminalResult(failed, "claude", {}, { category: "access", title: "Access check failed." }))
       .toMatchObject({ error: { providerFailure: { category: "unknown", retryability: "unknown", message: "Access check failed." } } });

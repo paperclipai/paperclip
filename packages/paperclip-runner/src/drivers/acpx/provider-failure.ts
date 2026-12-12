@@ -108,15 +108,30 @@ export function acpxTypedTerminalSessionFailure(meta: unknown): AcpxTerminalSess
 
 const ACPX_GENERIC_TERMINAL_FAILURE = /^(?:ACP|ACPX) agent reported a terminal [a-z_ -]+ failure\.?$/i;
 
+const SESSION_ACCESS_AUTHENTICATION = new RegExp([
+  /\b401\b/,
+  /\boauth_org_not_allowed\b/,
+  /\brefresh_token_(?:reused|expired|invalidated)\b/,
+  /\bnot logged in\b/,
+  /(?:^|[\s"'`])\/login\b/,
+  /\b(?:sign|log)[- ]?in\b/,
+  /\b(?:failed to |re-?)authenticate\b/,
+  /\bauth(?:entication)?[_ -]+(?:error|failed|failure|required)\b/,
+  /\bauthentication\b/,
+  /\bunauthenticated\b/,
+  /\bunauthorized\b/,
+  /\b(?:invalid|incorrect|missing|expired|revoked)[_ -]+(?:api[_ -]?key|(?:bearer|access|oauth|refresh)[_ -]?token|token|session|credentials?)\b/,
+  /\b(?:api[_ -]?key|(?:bearer|access|oauth|refresh)[_ -]?token|token|session|credentials?)\s+(?:(?:is|are|has)\s+)?(?:invalid|incorrect|missing|expired|revoked)\b/,
+].map(pattern => pattern.source).join("|"), "i");
+
+const SESSION_ACCESS_PERMISSION =
+  /\b403\b|forbidden|(?:permission|access|authorization) denied|not authorized|insufficient permissions?|organization does not allow/i;
+
 function sessionAccessCategory(failure: AcpxTerminalSessionFailure | undefined): ProviderFailure["category"] | undefined {
   if (failure?.category !== "access") return undefined;
   const text = [failure.title, failure.details].filter(value => typeof value === "string").join("\n");
-  if (/\b401\b|oauth_org_not_allowed|not logged in|(?:^|[\s"'`])\/login\b|sign[- ]?in|log[- ]?in|re-?authenticate|invalid (?:api[- ]?key|token|credentials?)|missing (?:api[- ]?key|credentials?)|expired (?:token|session|credentials?)|authentication|unauthenticated|unauthorized/i.test(text)) {
-    return "authentication";
-  }
-  if (/\b403\b|forbidden|permission denied|access denied|not authorized|insufficient permissions?|organization does not allow/i.test(text)) {
-    return "permission";
-  }
+  if (SESSION_ACCESS_AUTHENTICATION.test(text)) return "authentication";
+  if (SESSION_ACCESS_PERMISSION.test(text)) return "permission";
   return undefined;
 }
 
