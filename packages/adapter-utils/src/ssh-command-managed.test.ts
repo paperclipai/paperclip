@@ -143,3 +143,13 @@ describe("SSH command-managed argv", () => {
     expect(result.stdout).toBe("two words\n");
   });
 });
+
+it("supervises identified SSH commands without changing argv or leaking the supervisor marker to children", async () => {
+  const managed = await runner();
+  const result = await managed.execute({ command: process.execPath,
+    args: ["-e", "console.log(JSON.stringify({ arg: process.argv[1], marker: process.env.PAPERCLIP_SSH_RUN_SUPERVISOR ?? null, run: process.env.PAPERCLIP_RUN_ID }))", "quote's argument"],
+    env: { PAPERCLIP_RUN_ID: "fixture-run", PAPERCLIP_COMPANY_ID: "fixture-company", PAPERCLIP_AGENT_ID: "fixture-agent" },
+  });
+  expect(result.exitCode).toBe(0);
+  expect(JSON.parse(result.stdout)).toEqual({ arg: "quote's argument", marker: null, run: "fixture-run" });
+});
