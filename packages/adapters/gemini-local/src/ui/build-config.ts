@@ -10,6 +10,7 @@ function parseCommaArgs(value: string): string[] {
 
 export function buildGeminiLocalConfig(v: CreateConfigValues): Record<string, unknown> {
   const ac: Record<string, unknown> = {};
+  if (v.geminiEngine && v.geminiEngine !== "auto") ac.engine = v.geminiEngine;
   if (v.cwd) ac.cwd = v.cwd;
   if (v.instructionsFilePath) ac.instructionsFilePath = v.instructionsFilePath;
   if (v.geminiEngine === "cli" || v.geminiEngine === "acp") ac.engine = v.geminiEngine;
