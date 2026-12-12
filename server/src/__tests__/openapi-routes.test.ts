@@ -404,6 +404,35 @@ describe("openapi routes", () => {
     expect(userId).toMatchObject({ required: true });
   });
 
+  it("publishes both issue document PUT forms and the attachment creation receipt", () => {
+    const put = buildOpenApiSpec().paths["/api/issues/{id}/documents/{key}"].put;
+    const body = put.requestBody.content["application/json"].schema;
+    const [creation, update] = body.anyOf ?? body.oneOf;
+    expect(creation).toMatchObject({ required: ["attachmentCreation"], additionalProperties: false });
+    const attachment = creation.properties.attachmentCreation;
+    expect(attachment.required).toEqual(expect.arrayContaining(["sourceAttachmentId", "baseRevisionId", "format", "body"]));
+    expect(attachment.properties).toMatchObject({
+      sourceAttachmentId: { format: "uuid" },
+      baseRevisionId: { nullable: true, enum: [null] },
+      format: { enum: ["markdown"] },
+      body: { type: "string" },
+    });
+    expect(update.required).toEqual(expect.arrayContaining(["format", "body"]));
+    expect(update.properties).toMatchObject({
+      baseRevisionId: { format: "uuid", nullable: true },
+      attachmentCreation: { not: {} },
+      sourceAttachmentId: { not: {} },
+    });
+
+    expect(put.responses[200]).toBeDefined();
+    const created = put.responses[201].content["application/json"].schema;
+    expect(created.required).toEqual(expect.arrayContaining(["id", "key", "body", "latestRevisionId", "latestRevisionNumber"]));
+    expect(created.properties.sourceAttachmentId).toMatchObject({ type: "string", format: "uuid" });
+    expect(created.required).not.toContain("sourceAttachmentId");
+    expect(put.responses[201].description).toContain("sourceAttachmentId");
+    expect(put.responses[409]).toBeDefined();
+  });
+
   it("documents the export include body so agents can request projects and skills", () => {
     const spec = buildOpenApiSpec();
     for (const path of ["/api/companies/{companyId}/exports", "/api/companies/{companyId}/exports/preview"]) {
