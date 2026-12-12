@@ -16453,8 +16453,15 @@ export function issueRoutes(
         req.actor.type === "agent" &&
         nextAssigneeAgentId &&
         (nextAssigneeAgentId !== existing.assigneeAgentId ||
-          (updateFields.projectId !== undefined && updateFields.projectId !== existing.projectId))
+          (updateFields.projectId !== undefined && updateFields.projectId !== existing.projectId) ||
+          updateFields.projectWorkspaceId !== undefined ||
+          updateFields.executionWorkspaceId !== undefined)
       ) {
+        const explicitWorkspaceFieldsChanged =
+          updateFields.executionWorkspaceId !== undefined ||
+          updateFields.projectWorkspaceId !== undefined ||
+          updateFields.executionWorkspacePreference !== undefined ||
+          updateFields.executionWorkspaceSettings !== undefined;
         await svc.assertReassignmentStorageCompatible?.({
           companyId: existing.companyId,
           target: {
@@ -16463,12 +16470,29 @@ export function issueRoutes(
               updateFields.projectId === undefined
                 ? existing.projectId
                 : (updateFields.projectId as string | null),
+            ...(updateFields.projectWorkspaceId !== undefined
+              ? {
+                  projectWorkspaceId: updateFields.projectWorkspaceId as string | null,
+                  workspacePendingSelection: null,
+                  workspaceSelection: null,
+                }
+              : {}),
+            ...(updateFields.executionWorkspaceId !== undefined
+              ? {
+                  executionWorkspaceId: updateFields.executionWorkspaceId as string | null,
+                  workspacePendingSelection: null,
+                  workspaceSelection: null,
+                }
+              : {}),
             executionPolicy: nextExecutionPolicy,
             executionWorkspaceSettings:
               updateFields.executionWorkspaceSettings === undefined
                 ? existing.executionWorkspaceSettings
                 : updateFields.executionWorkspaceSettings,
           },
+          previousProjectId: existing.projectId,
+          explicitWorkspaceFieldsChanged,
+          assigneeWillChange,
           assigneeAgentId: nextAssigneeAgentId,
         });
       }

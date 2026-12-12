@@ -50,6 +50,7 @@ import { deriveProjectDefaultWorkspaceBinding } from "./project-move-workspace-r
 import {
   assertTaskReassignmentStorageCompatible,
   evaluateAssigneeProjectStorageCompatibility,
+  resolveEffectiveStorageProjectId,
 } from "./task-assignee-storage-compatibility.js";
 import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
@@ -2142,6 +2143,8 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
   workspaceSelectionActor?: AuthorizationActor;
   /** True when the caller explicitly requested `projectId` rather than inheriting it. */
   projectIdExplicit?: boolean;
+  /** True when `createChild` already evaluated assignee storage compatibility. */
+  storageCompatibilityChecked?: boolean;
   title?: string;
   generateConversationTitle?: boolean;
   initialPlan?: string | null;
@@ -10230,22 +10233,34 @@ export function issueService(db: Db) {
       // boundary; create() then resolves the target project's own workspaces.
       const childProjectId = issueData.projectId ?? parent.projectId;
       const childInheritsParentProject = childProjectId === parent.projectId;
-      const hasExplicitExecutionWorkspaceOverride =
+      const inheritedProjectWorkspaceId = childInheritsParentProject
+        ? (parent.projectWorkspaceId ?? null)
+        : null;
+      const hasExplicitStorageWorkspaceOverride =
         issueData.workspaceSelection !== undefined ||
         issueData.projectWorkspaceId !== undefined ||
-        issueData.executionWorkspaceId !== undefined ||
+        issueData.executionWorkspaceId !== undefined;
+      const hasExplicitExecutionWorkspaceOverride =
+        hasExplicitStorageWorkspaceOverride ||
         issueData.executionWorkspacePreference !== undefined ||
         issueData.executionWorkspaceSettings !== undefined;
       let detachIncompatibleInheritedProjectWorkspace = false;
+      let storageCompatibilityChecked = false;
       if (
         issueData.workspaceSelectionActor?.type === "agent" &&
-        !hasExplicitExecutionWorkspaceOverride &&
-        childProjectId &&
+        !hasExplicitStorageWorkspaceOverride &&
+        (childProjectId || inheritedProjectWorkspaceId) &&
         issueData.assigneeAgentId
       ) {
-        const storageCompatibility = await evaluateAssigneeProjectStorageCompatibility(childDb, {
+        storageCompatibilityChecked = true;
+        const storageProjectId = await resolveEffectiveStorageProjectId(childDb, {
           companyId: parent.companyId,
           projectId: childProjectId,
+          inheritedProjectWorkspaceId,
+        });
+        const storageCompatibility = await evaluateAssigneeProjectStorageCompatibility(childDb, {
+          companyId: parent.companyId,
+          projectId: storageProjectId,
           assigneeAgentId: issueData.assigneeAgentId,
           executionPolicy: issueData.executionPolicy,
           executionWorkspaceSettings: issueData.executionWorkspaceSettings,
@@ -10269,20 +10284,24 @@ export function issueService(db: Db) {
           ? buildIndependentTaskWorkspaceSettings(parent.executionWorkspaceSettings)
           : null;
       const inheritedPreRealizationWorkspaceSettings =
-        !hasExplicitExecutionWorkspaceOverride && !detachIncompatibleInheritedProjectWorkspace
-          ? parentStrategy
-          : issueData.executionWorkspaceId === undefined && issueData.executionWorkspaceSettings
-            ? mergeExplicitWorkspaceSettings(
-                parentStrategy,
-                issueData.executionWorkspaceSettings as Record<string, unknown>,
-              )
-            : null;
+        detachIncompatibleInheritedProjectWorkspace
+          ? null
+          : !hasExplicitExecutionWorkspaceOverride
+            ? parentStrategy
+            : issueData.executionWorkspaceId === undefined && issueData.executionWorkspaceSettings
+              ? mergeExplicitWorkspaceSettings(
+                  parentStrategy,
+                  issueData.executionWorkspaceSettings as Record<string, unknown>,
+                )
+              : null;
       let child = await issueService(childDb).create(parent.companyId, {
         ...issueData,
+        ...(storageCompatibilityChecked ? { storageCompatibilityChecked: true } : {}),
         ...(detachIncompatibleInheritedProjectWorkspace
           ? {
               workspaceSelection: { kind: "task_directory" as const },
               workspaceSelectionSource: "task_default" as const,
+              executionWorkspaceSettings: undefined,
             }
           : {}),
         createdByAgentId: issueData.createdByAgentId ?? actorAgentId,
@@ -10741,6 +10760,7 @@ export function issueService(db: Db) {
         workspaceSelectionSource: rawWorkspaceSelectionSource = "explicit",
         workspaceSelectionActor,
         projectIdExplicit,
+        storageCompatibilityChecked,
         initialPlan,
         conversationHandoff,
         isExplicitBoardHandoff,
@@ -10984,10 +11004,12 @@ export function issueService(db: Db) {
           : (inheritExecutionWorkspaceFromIssueId ??
             requestedParentId ??
             null);
-        const hasExplicitExecutionWorkspaceOverride =
+        const hasExplicitStorageWorkspaceOverride =
           (workspaceSelection !== undefined && workspaceSelectionSource === "explicit") ||
           issueData.projectWorkspaceId !== undefined ||
-          issueData.executionWorkspaceId !== undefined ||
+          issueData.executionWorkspaceId !== undefined;
+        const hasExplicitExecutionWorkspaceOverride =
+          hasExplicitStorageWorkspaceOverride ||
           issueData.executionWorkspacePreference !== undefined ||
           issueData.executionWorkspaceSettings !== undefined;
         let inheritedIndependentSettings: Record<string, unknown> | null = null;
@@ -11049,15 +11071,21 @@ export function issueService(db: Db) {
           }
         }
         if (
+          !storageCompatibilityChecked &&
           workspaceSelectionActor?.type === "agent" &&
-          !hasExplicitExecutionWorkspaceOverride &&
+          !hasExplicitStorageWorkspaceOverride &&
           workspaceSelection === undefined &&
-          issueData.projectId &&
+          (issueData.projectId || projectWorkspaceId) &&
           issueData.assigneeAgentId
         ) {
-          const storageCompatibility = await evaluateAssigneeProjectStorageCompatibility(tx, {
+          const storageProjectId = await resolveEffectiveStorageProjectId(tx, {
             companyId,
             projectId: issueData.projectId,
+            inheritedProjectWorkspaceId: inheritedWorkspaceSelection ? projectWorkspaceId : null,
+          });
+          const storageCompatibility = await evaluateAssigneeProjectStorageCompatibility(tx, {
+            companyId,
+            projectId: storageProjectId,
             assigneeAgentId: issueData.assigneeAgentId,
             executionPolicy: issueData.executionPolicy,
             executionWorkspaceSettings,
@@ -11202,7 +11230,8 @@ export function issueService(db: Db) {
         }
         if (
           isolatedWorkspacesEnabled &&
-          issueData.executionWorkspaceSettings !== undefined
+          issueData.executionWorkspaceSettings !== undefined &&
+          workspaceIntent?.selection.kind !== "task_directory"
         ) {
           assertExplicitPinnedWorktreeIssueRunnable({
             projectId: issueData.projectId ?? null,

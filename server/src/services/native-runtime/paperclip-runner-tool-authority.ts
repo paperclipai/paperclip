@@ -9,7 +9,6 @@ import { resolveTaskWatchdogMutationScope, taskWatchdogScopeAllowsIssueMutation 
 import { resolveNewTaskParent } from "../issue-hierarchy.js";
 import {
   assertTaskReassignmentStorageCompatible,
-  evaluateAssigneeProjectStorageCompatibility,
 } from "../task-assignee-storage-compatibility.js";
 import { DOWNLOAD_ARTIFACT, DOWNLOAD_ARTIFACT_DEFINITION, downloadArtifactSchema, createArtifactInstaller, type ArtifactInstaller } from "./artifact-transfer.js";
 import { GENERATE_IMAGE, GENERATE_IMAGE_DEFINITION, GENERATE_IMAGE_MODEL, generateImageSchema, generatedImageDestination, imageChargeCostEvent, imageIdentity, ImageGenerationProviderError, priceGeneratedImage, requestOpenAiImage, uncertainImageCharge, writeGeneratedImageLocally } from "./generate-image-tool.js";
@@ -2518,17 +2517,6 @@ export class PaperclipRunnerToolAuthority {
           : trust.kind === "low_trust_review"
             ? { ...normalizeIssueExecutionPolicy({ authorizationPolicy: { trustPreset: trust.preset, trustBoundary: trust.boundary } }) }
             : undefined;
-      if (explicitProjectId && assigneeAgentId) {
-        const storageCompatibility = await evaluateAssigneeProjectStorageCompatibility(tx, {
-          companyId: this.binding.companyId,
-          projectId: explicitProjectId,
-          assigneeAgentId,
-          executionPolicy: createExecutionPolicy,
-        });
-        if (!storageCompatibility.compatible) {
-          throw storageCompatibility.error;
-        }
-      }
       return {
         projectId,
         explicitProjectId,

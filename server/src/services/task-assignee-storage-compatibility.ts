@@ -1,4 +1,4 @@
-import { and, asc, eq, exists, sql } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import {
   agents,
   environments,
@@ -13,7 +13,8 @@ import { conflict, type HttpError } from "../errors.js";
 import { environmentService } from "./environments.js";
 import { isExecutionForcedToKubernetes } from "./execution-allowlist.js";
 import {
-  parseIssueExecutionWorkspaceSettings,
+  lowTrustIssueEnvironmentIdForResolution,
+  ManagedSandboxUnavailableError,
   parseProjectExecutionWorkspacePolicy,
   resolveExecutionWorkspaceEnvironmentId,
 } from "./execution-workspace-policy.js";
@@ -21,9 +22,15 @@ import { heartbeatExternalProvider } from "./heartbeat/external-provider.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { isProviderApiSetupDraft } from "./native-runtime/provider-api-placement.js";
 import {
+  evaluateProjectStorageEnvironment,
+  evaluateRetainedPluginTaskWorkspaceOwnership,
   listProjectWorkspaceProviders,
-  projectStorageForEnvironment,
+  projectHasConfiguredWorkspaceSql,
 } from "./project-workspace-provider.js";
+import {
+  hasActiveTaskWorkspaceRunHolder,
+  isProjectDerivedWorkspaceBindingStale,
+} from "./project-move-workspace-reconciliation.js";
 import {
   readRemoteWorkspaceAuthority,
   supportsRemoteWorkspaceExecution,
@@ -106,14 +113,12 @@ async function resolveAssigneeExecutionEnvironment(
   },
 ): Promise<Environment | null> {
   const db = reader as unknown as Db;
-  const settingsSvc = instanceSettingsService(db);
   const envsSvc = environmentService(db);
-  const [resolvedSettings, experimental, localEnvironment] = await Promise.all([
-    settingsSvc.get(),
-    settingsSvc.getExperimental(),
+  const [resolvedSettings, localEnvironment] = await Promise.all([
+    instanceSettingsService(db).get(),
     findLocalEnvironmentReadOnly(reader),
   ]);
-  const managedSandboxOnly = experimental.enableManagedSandboxOnly === true;
+  const managedSandboxOnly = resolvedSettings.experimental.enableManagedSandboxOnly === true;
   if (
     isExecutionForcedToKubernetes({
       executionMode: resolvedSettings.general.executionMode,
@@ -138,43 +143,57 @@ async function resolveAssigneeExecutionEnvironment(
     project: input.project ?? null,
     issue: { companyId: input.companyId, executionPolicy: input.executionPolicy },
   });
-  const lowTrustIssueEnvironmentId =
-    trust.kind === "low_trust_review"
-      ? (parseIssueExecutionWorkspaceSettings(input.executionWorkspaceSettings, {
-          includeEnvironmentId: true,
-        })?.environmentId ?? null)
-      : null;
   const managedSandboxEnvironment = managedSandboxOnly
     ? await envsSvc.findManagedSandboxEnvironment(input.companyId)
     : null;
-  let resolution: { environmentId: string };
+  let environmentId: string;
   try {
-    resolution = resolveExecutionWorkspaceEnvironmentId({
-      lowTrustIssueEnvironmentId,
+    ({ environmentId } = resolveExecutionWorkspaceEnvironmentId({
+      lowTrustIssueEnvironmentId: lowTrustIssueEnvironmentIdForResolution(
+        trust.kind,
+        input.executionWorkspaceSettings,
+      ),
       agentDefaultEnvironmentId: input.assignee.defaultEnvironmentId,
       instanceDefaultEnvironmentId: resolvedSettings.defaultEnvironmentId ?? null,
       localDefaultEnvironmentId: localEnvironment.id,
       managedSandboxOnly,
       managedSandboxEnvironmentId: managedSandboxEnvironment?.id ?? null,
-    });
-  } catch {
-    return null;
+    }));
+  } catch (error) {
+    if (error instanceof ManagedSandboxUnavailableError) {
+      return null;
+    }
+    throw error;
   }
-  if (resolution.environmentId === localEnvironment.id) {
-    return localEnvironment;
-  }
-  return envsSvc.getById(resolution.environmentId);
+  return environmentId === localEnvironment.id
+    ? localEnvironment
+    : envsSvc.getById(environmentId);
 }
 
-function buildProjectStorageMismatchError(input: {
-  storageDisplayName: string;
-  environmentName: string;
-  guidance: string;
-}): HttpError {
-  return conflict(
-    `This project's workspace storage (${input.storageDisplayName}) does not support the environment "${input.environmentName}". ${input.guidance}`,
-    { code: "project_environment_incompatible", retryable: false },
-  );
+export async function resolveEffectiveStorageProjectId(
+  reader: DbReader,
+  input: {
+    companyId: string;
+    projectId: string | null | undefined;
+    inheritedProjectWorkspaceId?: string | null;
+  },
+): Promise<string | null> {
+  if (input.inheritedProjectWorkspaceId) {
+    const [source] = await reader
+      .select({ projectId: projectWorkspaces.projectId })
+      .from(projectWorkspaces)
+      .where(
+        and(
+          eq(projectWorkspaces.id, input.inheritedProjectWorkspaceId),
+          eq(projectWorkspaces.companyId, input.companyId),
+        ),
+      )
+      .limit(1);
+    if (source?.projectId) {
+      return source.projectId;
+    }
+  }
+  return input.projectId ?? null;
 }
 
 export async function evaluateAssigneeProjectStorageCompatibility(
@@ -191,45 +210,37 @@ export async function evaluateAssigneeProjectStorageCompatibility(
   if (!input.projectId || !input.assigneeAgentId) {
     return { compatible: true };
   }
-  const [assignee] = await reader
-    .select({
-      id: agents.id,
-      companyId: agents.companyId,
-      adapterType: agents.adapterType,
-      adapterConfig: agents.adapterConfig,
-      defaultEnvironmentId: agents.defaultEnvironmentId,
-      permissions: agents.permissions,
-    })
-    .from(agents)
-    .where(and(eq(agents.id, input.assigneeAgentId), eq(agents.companyId, input.companyId)))
-    .limit(1);
-  if (!assignee || isControllerOnlyAgent(assignee)) {
-    return { compatible: true };
-  }
-
-  const [project] = await reader
-    .select({
-      id: projects.id,
-      companyId: projects.companyId,
-      executionWorkspacePolicy: projects.executionWorkspacePolicy,
-      hasWorkspace: exists(
-        reader
-          .select({ id: projectWorkspaces.id })
-          .from(projectWorkspaces)
-          .where(
-            and(
-              eq(projectWorkspaces.projectId, projects.id),
-              eq(projectWorkspaces.companyId, input.companyId),
-              sql`(nullif(btrim(${projectWorkspaces.cwd}), '') is not null
-                or nullif(btrim(${projectWorkspaces.repoUrl}), '') is not null)`,
-            ),
-          ),
-      ).mapWith(Boolean),
-    })
-    .from(projects)
-    .where(and(eq(projects.id, input.projectId), eq(projects.companyId, input.companyId)))
-    .limit(1);
-  if (!project || !project.hasWorkspace) {
+  const db = reader as unknown as Db;
+  const [providers, [assignee], [project]] = await Promise.all([
+    listProjectWorkspaceProviders(db, input.companyId),
+    reader
+      .select({
+        id: agents.id,
+        companyId: agents.companyId,
+        adapterType: agents.adapterType,
+        adapterConfig: agents.adapterConfig,
+        defaultEnvironmentId: agents.defaultEnvironmentId,
+        permissions: agents.permissions,
+      })
+      .from(agents)
+      .where(and(eq(agents.id, input.assigneeAgentId), eq(agents.companyId, input.companyId)))
+      .limit(1),
+    reader
+      .select({
+        id: projects.id,
+        companyId: projects.companyId,
+        executionWorkspacePolicy: projects.executionWorkspacePolicy,
+        hasWorkspace: projectHasConfiguredWorkspaceSql(
+          reader as unknown as Pick<Db, "select">,
+          input.companyId,
+          projects.id,
+        ),
+      })
+      .from(projects)
+      .where(and(eq(projects.id, input.projectId), eq(projects.companyId, input.companyId)))
+      .limit(1),
+  ]);
+  if (providers.length === 0 || !assignee || isControllerOnlyAgent(assignee) || !project?.hasWorkspace) {
     return { compatible: true };
   }
 
@@ -244,48 +255,19 @@ export async function evaluateAssigneeProjectStorageCompatibility(
     return { compatible: true };
   }
 
-  const providers = await listProjectWorkspaceProviders(reader as unknown as Db, input.companyId);
   const policy = parseProjectExecutionWorkspacePolicy(project.executionWorkspacePolicy);
-  const storagePluginId = policy?.storageProviderPluginId ?? null;
-  const guidance =
-    input.guidance ??
-    "Use an agent in a compatible environment, choose a project for this environment, or omit projectId if the task does not need a project repository workspace.";
-
-  if (storagePluginId) {
-    const provider = providers.find((candidate) => candidate.id === storagePluginId);
-    if (
-      provider &&
-      projectStorageForEnvironment(environment, [provider])?.pluginId !== provider.id
-    ) {
-      return {
-        compatible: false,
-        code: "project_environment_incompatible",
-        error: buildProjectStorageMismatchError({
-          storageDisplayName: provider.manifestJson.displayName,
-          environmentName: environment.name,
-          guidance,
-        }),
-      };
-    }
-    return { compatible: true };
-  }
-
-  if (assignee.adapterType === "paperclip_runner" && environment.driver === "plugin") {
-    const environmentStorage = projectStorageForEnvironment(environment, providers);
-    if (environmentStorage?.pluginId) {
-      return {
-        compatible: false,
-        code: "project_environment_incompatible",
-        error: buildProjectStorageMismatchError({
-          storageDisplayName: "Core / local",
-          environmentName: environment.name,
-          guidance,
-        }),
-      };
-    }
-  }
-
-  return { compatible: true };
+  const check = evaluateProjectStorageEnvironment({
+    storageProviderPluginId: policy?.storageProviderPluginId ?? null,
+    providers,
+    environment,
+    adapterType: assignee.adapterType,
+    guidance:
+      input.guidance ??
+      "Use an agent in a compatible environment, choose a project for this environment, or omit projectId if the task does not need a project repository workspace.",
+  });
+  return check.compatible
+    ? { compatible: true }
+    : { compatible: false, code: "project_environment_incompatible", error: check.error };
 }
 
 export async function assertTaskReassignmentStorageCompatible(
@@ -302,9 +284,13 @@ export async function assertTaskReassignmentStorageCompatible(
       | "workspacePendingSelection"
       | "workspaceBindingRevision"
     > & {
+      executionRunId?: string | null;
       executionPolicy?: unknown;
       executionWorkspaceSettings?: unknown;
     };
+    previousProjectId?: string | null;
+    explicitWorkspaceFieldsChanged?: boolean;
+    assigneeWillChange?: boolean;
     assigneeAgentId: string | null;
   },
 ): Promise<void> {
@@ -323,7 +309,35 @@ export async function assertTaskReassignmentStorageCompatible(
     .limit(1);
   if (!assignee || isControllerOnlyAgent(assignee)) return;
 
-  const { target } = input;
+  let target = input.target;
+  if (
+    !input.explicitWorkspaceFieldsChanged &&
+    input.previousProjectId !== undefined &&
+    target.projectId !== input.previousProjectId
+  ) {
+    const stale = await isProjectDerivedWorkspaceBindingStale(reader, {
+      companyId: input.companyId,
+      task: target,
+      previousProjectId: input.previousProjectId,
+    });
+    if (stale) {
+      const keptByActiveHolder =
+        !input.assigneeWillChange &&
+        (await hasActiveTaskWorkspaceRunHolder(reader, {
+          companyId: input.companyId,
+          issueId: target.id,
+          executionRunId: target.executionRunId,
+        }));
+      if (!keptByActiveHolder) {
+        target = {
+          ...target,
+          projectWorkspaceId: null,
+          workspaceSelection: null,
+        };
+      }
+    }
+  }
+
   const pendingSelection =
     target.workspacePendingSelection?.expectedBindingRevision === target.workspaceBindingRevision
       ? target.workspacePendingSelection.intent.selection
@@ -352,8 +366,10 @@ export async function assertTaskReassignmentStorageCompatible(
   if (!environment) return;
 
   const boundWorkspaceId =
-    target.executionWorkspaceId ??
-    (activeSelection?.kind === "existing" ? activeSelection.workspaceId : null);
+    pendingSelection !== undefined
+      ? (pendingSelection.kind === "existing" ? pendingSelection.workspaceId : null)
+      : (target.executionWorkspaceId ??
+        (activeSelection?.kind === "existing" ? activeSelection.workspaceId : null));
 
   if (boundWorkspaceId) {
     const [workspace] = await reader
@@ -400,43 +416,30 @@ export async function assertTaskReassignmentStorageCompatible(
                   .limit(1)
                   .then((rows) => parseProjectExecutionWorkspacePolicy(rows[0]?.policy))
               : null;
-        const ownerPluginId = bindingPluginId ?? workspaceProjectPolicy?.storageProviderPluginId ?? null;
-        const provider = ownerPluginId
-          ? providers.find((candidate) => candidate.id === ownerPluginId)
-          : undefined;
-        if (
-          provider &&
-          projectStorageForEnvironment(environment, [provider])?.pluginId !== provider.id
-        ) {
-          throw buildProjectStorageMismatchError({
-            storageDisplayName: provider.manifestJson.displayName,
-            environmentName: environment.name,
-            guidance: "Use an agent in a compatible environment, or delegate follow-up work with create_task.",
-          });
+        const pluginCheck = evaluateProjectStorageEnvironment({
+          storageProviderPluginId: bindingPluginId ?? workspaceProjectPolicy?.storageProviderPluginId ?? null,
+          providers,
+          environment,
+          adapterType: assignee.adapterType,
+          guidance: "Use an agent in a compatible environment, or delegate follow-up work with create_task.",
+        });
+        if (!pluginCheck.compatible) {
+          throw pluginCheck.error;
         }
       }
 
-      const owner = parseObject(workspace.metadata?.runnerTaskWorkspaceOwner);
-      const hasOwner = Object.keys(owner).length > 0;
-      const pluginTaskWorkspace =
-        environment.driver === "plugin" && assignee.adapterType === "paperclip_runner";
-      const pluginConfig = parseObject(environment.config);
-      const sameEnvironmentPluginOwner =
-        workspace.providerType === "adapter_managed" &&
-        pluginTaskWorkspace &&
-        owner.pluginKey === (pluginConfig.pluginKey ?? null) &&
-        owner.environmentId === environment.id &&
-        owner.driverKey === (pluginConfig.driverKey ?? null);
-      if (
-        !sameEnvironmentPluginOwner &&
-        ((pluginTaskWorkspace && workspace.providerType !== "plugin" && !hasOwner) ||
-          (hasOwner &&
-            (!pluginTaskWorkspace ||
-              owner.agentId !== assignee.id ||
-              owner.environmentId !== environment.id ||
-              owner.pluginKey !== (pluginConfig.pluginKey ?? null) ||
-              owner.driverKey !== (pluginConfig.driverKey ?? null))))
-      ) {
+      const ownerDecision = evaluateRetainedPluginTaskWorkspaceOwnership({
+        workspace,
+        agentId: assignee.id,
+        adapterType: assignee.adapterType,
+        environment,
+        allowDetachOnReassignment: true,
+        canReplaceTaskDirectory:
+          !target.projectId && !target.projectWorkspaceId && !activeSelection,
+        issueId: target.id,
+        issueExecutionWorkspaceId: target.executionWorkspaceId,
+      });
+      if (ownerDecision === "mismatch") {
         throw conflict(
           "The retained workspace belongs to a different agent, environment, or storage provider.",
           { code: "plugin_workspace_owner_mismatch", retryable: false },
@@ -450,26 +453,15 @@ export async function assertTaskReassignmentStorageCompatible(
     return;
   }
 
-  let sourceProjectId = target.projectId;
   const configuredSourceId =
     activeSelection?.kind === "configured_source"
       ? activeSelection.projectWorkspaceId
       : target.projectWorkspaceId;
-  if (configuredSourceId) {
-    const [source] = await reader
-      .select({ projectId: projectWorkspaces.projectId })
-      .from(projectWorkspaces)
-      .where(
-        and(
-          eq(projectWorkspaces.id, configuredSourceId),
-          eq(projectWorkspaces.companyId, input.companyId),
-        ),
-      )
-      .limit(1);
-    if (source?.projectId) {
-      sourceProjectId = source.projectId;
-    }
-  }
+  const sourceProjectId = await resolveEffectiveStorageProjectId(reader, {
+    companyId: input.companyId,
+    projectId: target.projectId,
+    inheritedProjectWorkspaceId: configuredSourceId,
+  });
 
   const outcome = await evaluateAssigneeProjectStorageCompatibility(reader, {
     companyId: input.companyId,

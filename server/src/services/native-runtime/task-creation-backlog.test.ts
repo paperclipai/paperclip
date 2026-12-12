@@ -665,6 +665,7 @@ describe("runner backlog task creation", () => {
       .send({
         title: "HTTP child across incompatible storage",
         assigneeAgentId: f.sandboxAgent.id,
+        executionWorkspaceSettings: { mode: "isolated_workspace" },
       });
     expect(inheritedChild.status, JSON.stringify(inheritedChild.body)).toBe(201);
     const [storedInheritedChild] = await db.select().from(issues).where(eq(issues.id, inheritedChild.body.id));
@@ -727,6 +728,155 @@ describe("runner backlog task creation", () => {
     expect(incompatiblePatchReassign.status, JSON.stringify(incompatiblePatchReassign.body)).toBe(409);
     expect(incompatiblePatchReassign.body).toMatchObject({
       details: { code: "project_environment_incompatible" },
+    });
+
+    const validMoveAndReassign = await request(app)
+      .patch(`/api/issues/${selfPluginTask.body.id}`)
+      .set("X-Paperclip-Run-Id", f.pluginRunId)
+      .send({
+        projectId: f.coreProjectId,
+        assigneeAgentId: f.sandboxAgent.id,
+      });
+    expect(validMoveAndReassign.status, JSON.stringify(validMoveAndReassign.body)).toBe(200);
+    const [reconciledMoved] = await db.select().from(issues).where(eq(issues.id, selfPluginTask.body.id));
+    expect(reconciledMoved).toMatchObject({
+      projectId: f.coreProjectId,
+      projectWorkspaceId: f.coreWorkspaceId,
+      assigneeAgentId: f.sandboxAgent.id,
+    });
+
+    const explicitSourceTask = await request(app)
+      .post(`/api/companies/${f.companyId}/issues`)
+      .send({
+        title: "HTTP explicit plugin workspace source task",
+        projectId: f.pluginProjectId,
+        assigneeAgentId: f.pluginAgent.id,
+      });
+    expect(explicitSourceTask.status, JSON.stringify(explicitSourceTask.body)).toBe(201);
+    await db.update(issues).set({
+      workspaceSelection: {
+        version: 1,
+        source: "explicit",
+        selection: {
+          kind: "configured_source",
+          projectWorkspaceId: f.pluginWorkspaceId,
+          mode: "managed_isolated",
+        },
+      },
+    }).where(eq(issues.id, explicitSourceTask.body.id));
+
+    const explicitSourceMoveReassign = await request(app)
+      .patch(`/api/issues/${explicitSourceTask.body.id}`)
+      .set("X-Paperclip-Run-Id", f.pluginRunId)
+      .send({
+        projectId: f.coreProjectId,
+        assigneeAgentId: f.sandboxAgent.id,
+      });
+    expect(explicitSourceMoveReassign.status, JSON.stringify(explicitSourceMoveReassign.body)).toBe(409);
+    expect(explicitSourceMoveReassign.body).toMatchObject({
+      details: { code: "project_environment_incompatible" },
+    });
+  });
+
+  it("evaluates the inherited repository source project rather than a moved parent projectId", async () => {
+    const f = await crossStorageDelegationFixture();
+    // Parent moved organizational projectId to Core Repository while retaining an explicit plugin workspace source.
+    await db.update(issues).set({
+      projectId: f.coreProjectId,
+      projectWorkspaceId: f.pluginWorkspaceId,
+      workspaceSelection: {
+        version: 1,
+        source: "explicit",
+        selection: {
+          kind: "configured_source",
+          projectWorkspaceId: f.pluginWorkspaceId,
+          mode: "managed_isolated",
+        },
+      },
+    }).where(eq(issues.id, f.pluginParentIssue.id));
+
+    const sandboxChildReceipt = await f.pluginAuthority.execute({
+      tool: "create_task",
+      callId: "moved-parent-to-sandbox",
+      arguments: {
+        idempotencyKey: "moved-parent-to-sandbox",
+        title: "Sandbox child of moved parent",
+        assigneeActorId: f.sandboxAgent.id,
+      },
+    }) as { task: { id: string } };
+    const [sandboxChild] = await db.select().from(issues).where(eq(issues.id, sandboxChildReceipt.task.id));
+    expect(sandboxChild).toMatchObject({
+      projectId: f.coreProjectId,
+      projectWorkspaceId: null,
+      workspaceSelection: {
+        version: 1,
+        source: "task_default",
+        selection: { kind: "task_directory" },
+      },
+    });
+
+    const pluginChildReceipt = await f.pluginAuthority.execute({
+      tool: "create_task",
+      callId: "moved-parent-to-plugin",
+      arguments: {
+        idempotencyKey: "moved-parent-to-plugin",
+        title: "Plugin child of moved parent",
+        assigneeActorId: f.pluginPeerAgent.id,
+      },
+    }) as { task: { id: string } };
+    const [pluginChild] = await db.select().from(issues).where(eq(issues.id, pluginChildReceipt.task.id));
+    expect(pluginChild).toMatchObject({
+      projectId: f.coreProjectId,
+      projectWorkspaceId: f.pluginWorkspaceId,
+    });
+
+    // Also exercise direct issueService.create() inheritance (via POST /companies/:companyId/issues with parentId).
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "agent",
+        agentId: f.pluginAgent.id,
+        companyId: f.companyId,
+        source: "agent_jwt",
+        runId: f.pluginRunId,
+      };
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as never));
+    app.use(errorHandler);
+
+    const directSandbox = await request(app)
+      .post(`/api/companies/${f.companyId}/issues`)
+      .send({
+        title: "Direct create child for sandbox agent",
+        parentId: f.pluginParentIssue.id,
+        assigneeAgentId: f.sandboxAgent.id,
+      });
+    expect(directSandbox.status, JSON.stringify(directSandbox.body)).toBe(201);
+    const [storedDirectSandbox] = await db.select().from(issues).where(eq(issues.id, directSandbox.body.id));
+    expect(storedDirectSandbox).toMatchObject({
+      projectId: f.coreProjectId,
+      projectWorkspaceId: null,
+      workspaceSelection: {
+        version: 1,
+        source: "task_default",
+        selection: { kind: "task_directory" },
+      },
+    });
+
+    const directPlugin = await request(app)
+      .post(`/api/companies/${f.companyId}/issues`)
+      .send({
+        title: "Direct create child for plugin agent",
+        parentId: f.pluginParentIssue.id,
+        assigneeAgentId: f.pluginPeerAgent.id,
+      });
+    expect(directPlugin.status, JSON.stringify(directPlugin.body)).toBe(201);
+    const [storedDirectPlugin] = await db.select().from(issues).where(eq(issues.id, directPlugin.body.id));
+    expect(storedDirectPlugin).toMatchObject({
+      projectId: f.coreProjectId,
+      projectWorkspaceId: f.pluginWorkspaceId,
     });
   });
 });

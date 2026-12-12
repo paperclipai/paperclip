@@ -413,6 +413,101 @@ describe("runner task reassignment", () => {
         expectedStatusVersion: refreshedTarget?.statusVersion ?? 0,
       },
     })).resolves.toMatchObject({ disposition: "applied" });
+
+    // A valid pending task_directory selection supersedes a previous incompatible executionWorkspaceId.
+    await db.update(issues).set({
+      assigneeAgentId: f.agentId,
+      executionWorkspaceId: remoteWs!.id,
+      workspaceBindingRevision: 3,
+      workspacePendingSelection: {
+        version: 1,
+        requestKey: "pending-task-dir-1",
+        expectedBindingRevision: 3,
+        intent: {
+          version: 1,
+          source: "explicit",
+          selection: { kind: "task_directory" },
+        },
+      },
+    }).where(eq(issues.id, f.targetId));
+
+    const pendingTarget = await f.target();
+    await expect(f.authority.execute({
+      ...f.call,
+      callId: "pending-task-dir-handoff",
+      arguments: {
+        ...f.call.arguments,
+        idempotencyKey: "pending-task-dir-handoff",
+        assigneeActorId: localProcessAgent!.id,
+        expectedStatusVersion: pendingTarget?.statusVersion ?? 0,
+      },
+    })).resolves.toMatchObject({ disposition: "applied" });
+
+    // An adapter_managed plugin task workspace can be handed to another agent in the SAME plugin environment,
+    // while handing it to an agent in a different environment fails with plugin_workspace_owner_mismatch.
+    const [sameEnvPeer] = await db.insert(agents).values({
+      companyId: f.companyId,
+      name: "Same Computer Peer",
+      role: "general",
+      status: "active",
+      adapterType: "paperclip_runner",
+      defaultEnvironmentId: computerEnv!.id,
+    }).returning();
+    const computerEnvConfig = (computerEnv!.config ?? {}) as Record<string, unknown>;
+    const [adapterManagedWs] = await db.insert(executionWorkspaces).values({
+      companyId: f.companyId,
+      sourceIssueId: f.targetId,
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      name: "Adapter-managed plugin workspace",
+      status: "active",
+      providerType: "adapter_managed",
+      cwd: `/workspaces/${f.targetId}`,
+      metadata: {
+        runnerTaskWorkspaceOwner: {
+          agentId: f.agentId,
+          environmentId: computerEnv!.id,
+          pluginKey: computerEnvConfig.pluginKey ?? null,
+          driverKey: computerEnvConfig.driverKey ?? null,
+        },
+      },
+    }).returning();
+    await db.update(issues).set({
+      projectId: null,
+      projectWorkspaceId: null,
+      assigneeAgentId: f.agentId,
+      executionWorkspaceId: adapterManagedWs!.id,
+      workspaceSelection: null,
+      workspacePendingSelection: null,
+    }).where(eq(issues.id, f.targetId));
+
+    f.stopTaskForReassignment.mockClear();
+    const mismatchTarget = await f.target();
+    await expect(f.authority.execute({
+      ...f.call,
+      callId: "plugin-owner-mismatch",
+      arguments: {
+        ...f.call.arguments,
+        idempotencyKey: "plugin-owner-mismatch",
+        assigneeActorId: f.nextId,
+        expectedStatusVersion: mismatchTarget?.statusVersion ?? 0,
+      },
+    })).rejects.toMatchObject({
+      status: 409,
+      details: { code: "plugin_workspace_owner_mismatch" },
+    });
+    expect(f.stopTaskForReassignment).not.toHaveBeenCalled();
+
+    await expect(f.authority.execute({
+      ...f.call,
+      callId: "same-env-adapter-managed-handoff",
+      arguments: {
+        ...f.call.arguments,
+        idempotencyKey: "same-env-adapter-managed-handoff",
+        assigneeActorId: sameEnvPeer!.id,
+        expectedStatusVersion: mismatchTarget?.statusVersion ?? 0,
+      },
+    })).resolves.toMatchObject({ disposition: "applied" });
   });
 
 });
