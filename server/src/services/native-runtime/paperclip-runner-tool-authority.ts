@@ -1019,6 +1019,7 @@ export class PaperclipRunnerToolAuthority {
           companyId: this.binding.companyId,
           issueId: this.binding.issueId,
           agentId: this.binding.agentId,
+          agentRole: context.actor.role,
           runId: this.binding.runId,
           companyPrefix: await this.#companyPagePrefix(),
           readFile: (file) => this.#readApiFile(file),

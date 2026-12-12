@@ -426,6 +426,58 @@ describe("record tools", () => {
     expect(api.calls).toHaveLength(2);
     expect(handedOff.effectivePermissions.read).toBe(false);
     expect(handedOff.permissions).toHaveLength(1);
+
+    // Rejects archiving when replacing grants with non-matching roles ("user"/"admin") before mutating permissions
+    await expect(
+      callRecordTool(
+        {
+          ...base,
+          agentRole: "engineer",
+          name: "update_record_database",
+          arguments: {
+            database: DB_ID,
+            permissions: [{ principalType: "role", principalId: "user", canManageSchema: true }],
+            archived: true,
+          },
+        },
+        api.fetcher,
+      ),
+    ).rejects.toThrow(/revoke the calling agent's manage_schema/);
+    expect(api.calls).toHaveLength(3);
+
+    // Allows archiving when a matching role grant ("agent" or agentRole) retains manage_schema
+    const roleArchiveApi = fakeApi({
+      [`GET /companies/${COMPANY}/record-databases/${DB_ID}?includeArchivedColumns=true`]: {
+        body: restrictedDb,
+      },
+      [`PUT /companies/${COMPANY}/record-databases/${DB_ID}/permissions`]: {
+        body: {
+          databaseId: DB_ID,
+          accessMode: "restricted",
+          permissions: [
+            { principalType: "role", principalId: "engineer", canRead: true, canCreate: true, canUpdate: true, canDelete: true, canManageSchema: true },
+          ],
+          effectivePermissions: { read: true, create: true, update: true, delete: true, manage_schema: true },
+        },
+      },
+      [`PATCH /companies/${COMPANY}/record-databases/${DB_ID}`]: {
+        body: { ...restrictedDb, archivedAt: "2026-12-02T00:00:00.000Z" },
+      },
+    });
+    const roleArchived = (await callRecordTool(
+      {
+        ...base,
+        agentRole: "engineer",
+        name: "update_record_database",
+        arguments: {
+          database: DB_ID,
+          permissions: [{ principalType: "role", principalId: "engineer", canManageSchema: true }],
+          archived: true,
+        },
+      },
+      roleArchiveApi.fetcher,
+    )) as Record<string, any>;
+    expect(roleArchived.archivedAt).toBe("2026-12-02T00:00:00.000Z");
   });
 
   it("queries database records and lists active-task linked records when database is omitted", async () => {

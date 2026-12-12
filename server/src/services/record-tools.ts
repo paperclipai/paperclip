@@ -16,7 +16,7 @@ import {
 import type { z } from "zod";
 import { badRequest, HttpError } from "../errors.js";
 import { fetchPaperclipApi, fetchPaperclipApiMultipart } from "./paperclip-api-loopback.js";
-import { deriveUniqueColumnKey } from "./records/common.js";
+import { deriveUniqueColumnKey, evaluateEffectivePermissions } from "./records/common.js";
 import {
   attachRecordFileToolInput,
   createDatabaseToolInput,
@@ -82,6 +82,7 @@ export interface RecordToolInput {
   companyId: string;
   issueId: string;
   agentId?: string | null;
+  agentRole?: string | null;
   runId?: string | null;
   companyPrefix?: string | null;
   readFile?: (file: RecordToolFileReaderInput) => Promise<RecordToolLoadedFile>;
@@ -284,24 +285,33 @@ function prevalidateDatabaseUpdates(
   initialDb: RecordDatabaseDetail,
   parsed: z.infer<typeof updateDatabaseToolInput>,
   callerAgentId?: string | null,
+  callerAgentRole?: string | null,
 ): void {
-  if (
-    parsed.archived === true &&
-    parsed.permissions !== undefined &&
-    initialDb.accessMode === "restricted" &&
-    (parsed.accessMode ?? "restricted") === "restricted" &&
-    callerAgentId?.trim()
-  ) {
+  if (parsed.archived === true && parsed.permissions !== undefined && callerAgentId?.trim()) {
     const trimmedAgent = callerAgentId.trim();
-    const retainsManageSchema = parsed.permissions.some(
-      (grant) =>
-        Boolean(grant.canManageSchema) &&
-        ((grant.principalType === "agent" && grant.principalId.trim() === trimmedAgent) ||
-          grant.principalType === "role"),
+    const targetAccessMode =
+      parsed.accessMode ?? (parsed.permissions.length > 0 ? "restricted" : initialDb.accessMode);
+    let projectedGrants = parsed.permissions.map(normalizePermissionGrant);
+    if (initialDb.accessMode !== "restricted" && targetAccessMode === "restricted") {
+      projectedGrants = ensureCallerAgentSetupGrant(projectedGrants, trimmedAgent);
+    }
+    const projectedEffective = evaluateEffectivePermissions(
+      {
+        actorType: "agent",
+        actorId: trimmedAgent,
+        userId: null,
+        agentId: trimmedAgent,
+        agentRole: callerAgentRole ?? null,
+      },
+      {
+        accessMode: targetAccessMode,
+        createdByUserId: initialDb.createdByUserId ?? null,
+      },
+      projectedGrants,
     );
-    if (!retainsManageSchema) {
+    if (!projectedEffective.manage_schema) {
       throw badRequest(
-        "Cannot archive a restricted database and revoke the calling agent's manage_schema permission in the same call.",
+        "Cannot archive a database and revoke the calling agent's manage_schema permission in the same call.",
       );
     }
   }
@@ -462,7 +472,7 @@ async function updateRecordDatabase(ctx: RecordToolContext) {
       recordDatabasePath(ctx.companyId, dbRef, "?includeArchivedColumns=true"),
     );
     dbRef = latestDb.id;
-    prevalidateDatabaseUpdates(latestDb, parsed, ctx.agentId);
+    prevalidateDatabaseUpdates(latestDb, parsed, ctx.agentId, ctx.agentRole);
   }
 
   // 1. Unarchive and/or move path before column mutations (so restored DBs and new paths are active).

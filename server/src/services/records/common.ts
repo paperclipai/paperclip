@@ -678,7 +678,12 @@ export async function resolveRecordServiceActor(
   return resolved;
 }
 
-function rowToFlags(row: RecordDatabasePermissionRow): Record<RecordPermissionAction, boolean> {
+export type EvaluableRecordDatabasePermission = Pick<
+  RecordDatabasePermissionRow,
+  "principalType" | "principalId" | "canRead" | "canCreate" | "canUpdate" | "canDelete" | "canManageSchema"
+>;
+
+function rowToFlags(row: EvaluableRecordDatabasePermission): Record<RecordPermissionAction, boolean> {
   return {
     read: row.canRead,
     create: row.canCreate,
@@ -727,7 +732,7 @@ const NO_PERMS: Record<RecordPermissionAction, boolean> = {
 export function evaluateEffectivePermissions(
   actor: RecordServiceActor | undefined,
   database: Pick<RecordDatabaseRow, "accessMode" | "createdByUserId">,
-  permissionRows: readonly RecordDatabasePermissionRow[],
+  permissionRows: readonly EvaluableRecordDatabasePermission[],
 ): Record<RecordPermissionAction, boolean> {
   if (!actor) return { ...ALL_PERMS };
   if (actor.authActor?.type === "agent" && actor.authActor.keyScope && actor.authActor.keyScope.kind !== "standard") {
