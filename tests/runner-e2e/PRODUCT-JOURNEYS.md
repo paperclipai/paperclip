@@ -422,6 +422,12 @@ the campaign deadline. A capture timeout is reported as `product_screenshot_time
 The private provider uses conditional S3 identity/stack leases and intent/receipt
 ownership manifests. An expired lease permits cleanup recovery, not reuse.
 
+The question/resume journey binds durable native questions to their creation
+receipts. The board shows the review form, which can add an Other option to a
+choice. The grader accepts the saved form or the exact server projection and
+still verifies that the board user's answer and the question remain unchanged
+across the continuation.
+
 If the question/resume journey finds a failed agent run before a stable question
 checkpoint, it saves `private-stories/question-answer-resume/clarification-run-failure.json`.
 This private receipt contains only the bound task/run IDs, run status and a
