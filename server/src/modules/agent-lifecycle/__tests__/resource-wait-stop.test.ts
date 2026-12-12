@@ -139,4 +139,36 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await canRetryStoppedRun(db, changed)).toBe(false);
     expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
   });
+
+  it("shows a historical Stop blocker and keeps Resume pending until cancellation is acknowledged", async () => {
+    const { agent, run } = await fixture("continuation_task_ownership_changed", "settled");
+    await db.update(agents).set({ adapterType: "hermes_local" }).where(eq(agents.id, agent.id));
+    await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: null, resultJson: null,
+      runnerProfileJson: { adapterDispatch: { adapterType: "hermes_local" } },
+    }).where(eq(heartbeatRuns.id, run.id));
+    const lifecycle = createAgentLifecycle(db);
+    const work = configureAgentLifecycle(db, {
+      requiredPluginIds: async () => [], runPlugin: async () => "complete",
+      runHost: createLifecycleDriver(db, {} as never).runHost,
+    });
+    const current = async () => (await db.select().from(agents).where(eq(agents.id, agent.id)))[0];
+    try {
+      await lifecycle.pauseAgent(agent.id);
+      await work.process(agent.id);
+      expect(await current()).toMatchObject({ status: "paused", lifecycleState: "pausing",
+        lifecycleError: expect.stringContaining("stop proof"),
+        lifecycleOperation: { hostComplete: false, pendingReason: "legacy_stop_unproven", pendingPasses: 1 } });
+      await lifecycle.resumeAgent(agent.id);
+      await work.process(agent.id);
+      expect(await current()).toMatchObject({ status: "paused", lifecycleState: "pausing", lifecycleHolds: [],
+        lifecycleError: expect.stringContaining("stop proof"),
+        lifecycleOperation: { hostComplete: false, pendingReason: "legacy_stop_unproven", pendingPasses: 2 } });
+      await db.update(heartbeatRuns).set({ resultJson: { executionCancellation: { state: "acknowledged" } } })
+        .where(eq(heartbeatRuns.id, run.id));
+      await lifecycle.resumeAgent(agent.id);
+      await work.process(agent.id);
+      expect(await current()).toMatchObject({ status: "idle", lifecycleState: "ready", lifecycleError: null });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agent.id))).toHaveLength(1);
+    } finally { await work.stop(); }
+  });
 });
