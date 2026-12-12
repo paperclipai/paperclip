@@ -32,6 +32,7 @@ import { readPersistedConfirmationDecision } from "./confirmation-decision.js";
 import { resolveConnectionIntentContinuationSource, resolveItemVerdictContinuationWake } from "./chat-interaction-continuation.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
+import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
@@ -14182,10 +14183,18 @@ export function issueService(db: Db) {
               .for("update"));
             return addComment(issueId, body, actor, options, tx);
           });
+        // The comment insert takes foreign-key share locks on the referenced
+        // company, agent and run rows while this transaction holds the issue
+        // row. A concurrent writer that locks one of those rows and then the
+        // issue can make Postgres abort this side (40P01). Every write here
+        // uses this transaction, so the rollback leaves nothing behind and
+        // the whole append can safely run again.
+        const appendRetryingLockContention = () =>
+          retryTransientLockContention(append);
         return options?.authorizationReason ===
           CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON
-          ? retryNativeChatReviewPresentation(append)
-          : append();
+          ? retryNativeChatReviewPresentation(appendRetryingLockContention)
+          : appendRetryingLockContention();
       }
       // For caller-owned transactions that have not locked the issue row yet,
       // acquire the privacy-tree lock before issueQuery.for("update") so all
