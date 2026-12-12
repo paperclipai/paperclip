@@ -1093,6 +1093,30 @@ exit 0
       await expect(readReferencedSourceGitIgnoredPaths(plainDir)).resolves.toBeNull();
     });
 
+    it("pins diagnostics to the C locale for host git reads", async () => {
+      const originalLang = process.env.LANG;
+      const originalLanguage = process.env.LANGUAGE;
+      const originalLcAll = process.env.LC_ALL;
+      process.env.LANG = "de_DE.UTF-8";
+      process.env.LANGUAGE = "de";
+      delete process.env.LC_ALL;
+      const captured: Array<NodeJS.ProcessEnv | undefined> = [];
+      setExpensiveWorkspaceGitExecutor(async (input) => {
+        captured.push(input.env);
+        return { stdout: "", stderr: "" };
+      });
+      try {
+        await readReferencedSourceGitIgnoredPaths("/plain-workspace").catch(() => undefined);
+      } finally {
+        setExpensiveWorkspaceGitExecutor(null);
+        if (originalLang === undefined) delete process.env.LANG; else process.env.LANG = originalLang;
+        if (originalLanguage === undefined) delete process.env.LANGUAGE; else process.env.LANGUAGE = originalLanguage;
+        if (originalLcAll === undefined) delete process.env.LC_ALL; else process.env.LC_ALL = originalLcAll;
+      }
+      expect(captured.length).toBeGreaterThan(0);
+      expect(captured[0]).toMatchObject({ LANG: "C", LANGUAGE: "C", LC_ALL: "C" });
+    });
+
     it.each([
       { code: "workspace_git_scan_failed", exitCode: 128, signal: null, nonGit: true },
       { code: "workspace_git_scan_timeout", exitCode: 128, signal: null, nonGit: false },
