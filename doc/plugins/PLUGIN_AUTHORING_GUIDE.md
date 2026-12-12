@@ -261,6 +261,18 @@ advertise interactive login, template capture or native file sync. Install the
 built package by local path; its optional managed-image catalog key is `boxd`.
 The package README describes configuration and the opt-in live smoke.
 
+### SandboxPlease sandbox provider
+
+The in-repo [`@paperclipai/plugin-sandboxplease`](../../packages/plugins/sandbox-providers/sandboxplease/README.md)
+package implements the environment lifecycle hooks through the `sandboxplease`
+package. The SandboxPlease API routes each sandbox to one of several providers;
+the environment config can name a provider, a provider order and whether to fall
+back. It supports reusable leases on providers that can pause. It does not
+advertise interactive login, template capture or native file sync. Install the
+built package by local path; its optional managed-image catalog key is
+`sandboxplease`. The package README describes configuration and the opt-in live
+smoke.
+
 ### Worker APIs
 
 Worker:

@@ -266,6 +266,30 @@ describe("buildPluginWorkerEnv", () => {
     });
   });
 
+  it.each([
+    { packagePath: null, packageName: "@paperclipai/plugin-sandboxplease", driverKey: "sandboxplease", allowed: true },
+    { packagePath: "/app/packages/plugins/sandbox-providers/sandboxplease", packageName: "@paperclipai/plugin-sandboxplease", driverKey: "sandboxplease", allowed: true },
+    { packagePath: "/home/operator/plugins/fake-sandboxplease", packageName: "@paperclipai/plugin-sandboxplease", driverKey: "sandboxplease", allowed: false },
+    { packagePath: null, packageName: "@acme/plugin-sandboxplease", driverKey: "sandboxplease", allowed: false },
+    { packagePath: null, packageName: "@paperclipai/plugin-sandboxplease", driverKey: "daytona", allowed: false },
+  ])("confines the SandboxPlease fallback credential to its trusted worker: $packageName / $packagePath / $driverKey", ({ allowed, driverKey, ...installation }) => {
+    const env = buildPluginWorkerEnv({
+      ...installation,
+      manifest: {
+        capabilities: ["environment.drivers.register"],
+        environmentDrivers: [{ driverKey }],
+      },
+      trustedLocalPluginRoots: ["/app/packages/plugins"],
+      instanceInfo,
+      processEnv: { SANDBOXPLEASE_API_KEY: "sandboxplease-token", DAYTONA_API_KEY: "daytona-token" },
+    });
+    expect(env).toEqual({
+      PAPERCLIP_DEPLOYMENT_MODE: "authenticated",
+      PAPERCLIP_DEPLOYMENT_EXPOSURE: "public",
+      ...(allowed ? { SANDBOXPLEASE_API_KEY: "sandboxplease-token" } : {}),
+    });
+  });
+
   it("passes a first-party sandbox provider's documented credential env var to its own worker", () => {
     const env = buildPluginWorkerEnv({
       manifest: {
