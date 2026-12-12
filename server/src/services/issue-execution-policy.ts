@@ -1014,7 +1014,10 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       throw unprocessable("Only the active reviewer or approver can advance the current execution stage");
     }
 
-    if (stageStateDrifted) {
+    const stageTransitionRequested = requestedStatus !== undefined ||
+      requestedAssigneePatchProvided || input.reviewRequest !== undefined ||
+      JSON.stringify(input.policy) !== JSON.stringify(input.previousPolicy);
+    if (stageStateDrifted && stageTransitionRequested) {
       buildPendingStagePatch({
         patch,
         previous: existingState,
