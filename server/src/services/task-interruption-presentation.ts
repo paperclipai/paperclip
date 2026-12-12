@@ -252,6 +252,10 @@ function deniedProjectId(issue: ProjectionIssue, run?: ProjectionRun): string | 
  * proves the old session stopped and continues in a fresh session. */
 export function projectTaskInterruption(issue: ProjectionIssue, input: ProjectionState, now = Date.now()): TaskInterruptionPresentation | null {
   const presentation = projectTaskInterruptionState(issue, input, now);
+  if (issue.status === "backlog" && presentation && !input.run?.nativeFinalizationRetry) {
+    presentation.canRetry = false;
+    delete presentation.retryAction;
+  }
   if (input.question && !["done", "cancelled"].includes(issue.status) && !["running", "queued"].includes(input.run?.status ?? "")
       && presentation?.responsibility !== "user")
     return { intentId: input.wait?.id ?? null, responsibility: "user", state: "waiting_for_user", userAction: "question",
