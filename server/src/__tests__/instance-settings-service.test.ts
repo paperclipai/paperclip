@@ -146,6 +146,7 @@ describe("instance settings service", () => {
       enableMemoryConnectors: false,
       enablePaperclipNotebook: false,
       enableGoogleWorkspaceConnector: false,
+      enableElevenLabsConnector: false,
       enableAwsConnector: true,
       enableConferenceRoomChat: false,
       enableClassicTaskInterface: false,

@@ -1,0 +1,157 @@
+{
+  "schemaVersion": 1,
+  "slug": "elevenlabs",
+  "experimentalFeatureKey": "enableElevenLabsConnector",
+  "name": "ElevenLabs",
+  "description": "Generate speech audio (TTS), browse voices, and inspect character credit quotas via ElevenLabs hosted MCP (Global or EU residency) or a scoped TTS REST API key with a hard credit cap.",
+  "categories": [
+    "ai",
+    "content"
+  ],
+  "tags": [
+    "tts",
+    "text-to-speech",
+    "voice",
+    "audio",
+    "eu-residency"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/elevenlabs.svg"
+  },
+  "urlPatterns": [
+    "https://api.elevenlabs.io/*",
+    "https://api.eu.residency.elevenlabs.io/*",
+    "https://elevenlabs.io/*"
+  ],
+  "docsUrl": "https://elevenlabs.io/docs",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with ElevenLabs (Global, TTS)",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "capabilityProfile": {
+        "key": "tts",
+        "label": "Text-to-speech only",
+        "description": "Requests only text_to_speech and user_read OAuth scopes for speech synthesis and quota inspection."
+      },
+      "whenToUse": "Use browser sign-in for ElevenLabs' global hosted MCP server with TTS-only OAuth scopes.",
+      "defaults": {
+        "serverUrl": "https://api.elevenlabs.io/v1/mcp",
+        "scopesHint": [
+          "text_to_speech",
+          "user_read"
+        ]
+      },
+      "guidanceMd": "Sign in to connect your ElevenLabs workspace via hosted MCP using TTS-only OAuth scopes (`text_to_speech` and `user_read`). Hosted MCP debits the workspace balance directly and does not support per-OAuth-token credit caps; use the scoped TTS API key method if you need a hard ElevenLabs-enforced character limit. Requires a public HTTPS Paperclip instance for OAuth CIMD.",
+      "consoleLinks": {
+        "docs": "https://elevenlabs.io/docs"
+      },
+      "warnings": [
+        "Text-to-speech generation consumes ElevenLabs workspace character credits. Restrict access to a dedicated agent and review action policies in Permissions."
+      ],
+      "riskTier": "S3"
+    },
+    {
+      "key": "mcp-oauth-eu",
+      "label": "Sign in with ElevenLabs (EU Residency, TTS)",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "capabilityProfile": {
+        "key": "tts",
+        "label": "Text-to-speech only (EU)",
+        "description": "Requests only text_to_speech and user_read OAuth scopes on ElevenLabs' EU data-residency MCP endpoint."
+      },
+      "whenToUse": "Use browser sign-in for ElevenLabs' EU data-residency hosted MCP server with TTS-only OAuth scopes.",
+      "defaults": {
+        "serverUrl": "https://api.eu.residency.elevenlabs.io/v1/mcp",
+        "scopesHint": [
+          "text_to_speech",
+          "user_read"
+        ]
+      },
+      "guidanceMd": "Sign in to connect your EU-residency ElevenLabs workspace via `https://api.eu.residency.elevenlabs.io/v1/mcp` using TTS-only OAuth scopes (`text_to_speech` and `user_read`). Use the scoped TTS API key method with EU residency selected if you need a hard ElevenLabs-enforced character limit.",
+      "consoleLinks": {
+        "docs": "https://elevenlabs.io/docs"
+      },
+      "warnings": [
+        "Requires an ElevenLabs EU data-residency account. Text-to-speech generation consumes workspace character credits."
+      ],
+      "riskTier": "S3"
+    },
+    {
+      "key": "rest-tts-api-key",
+      "label": "Use a scoped TTS API key (hard credit cap)",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "capabilityProfile": {
+        "key": "tts",
+        "label": "Text-to-speech only (capped key)",
+        "description": "Exposes only subscription quota, voice listing, model listing, and text-to-speech synthesis via a scoped ElevenLabs API key."
+      },
+      "whenToUse": "Use a scoped ElevenLabs User or Workspace Service Account API key when you need a hard ElevenLabs-enforced character/credit cap or cannot use OAuth CIMD.",
+      "defaults": {
+        "serverUrl": "https://api.elevenlabs.io/v1"
+      },
+      "credentialFields": [
+        {
+          "key": "xiApiKey",
+          "label": "ElevenLabs API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "sk_…",
+          "secret": true,
+          "helperMd": "Create a scoped ElevenLabs User or Workspace Service Account API key with Text-to-Speech, Voices (Read), Models (Read), and User (Read) permissions, and set a custom character/credit limit in ElevenLabs to enforce a hard usage cap. The key stays in the Paperclip vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "xi-api-key",
+        "prefix": ""
+      },
+      "tenantFields": [
+        {
+          "key": "residency",
+          "label": "Data residency",
+          "type": "select",
+          "defaultValue": "global",
+          "advanced": true,
+          "helperMd": "Choose EU residency to route all REST requests to api.eu.residency.elevenlabs.io.",
+          "options": [
+            {
+              "value": "global",
+              "label": "Global (api.elevenlabs.io)"
+            },
+            {
+              "value": "eu",
+              "label": "EU Residency (api.eu.residency.elevenlabs.io)"
+            }
+          ]
+        }
+      ],
+      "guidanceMd": "Paste a scoped ElevenLabs API key restricted to Text-to-Speech, Voices (Read), Models (Read), and User (Read), with a custom character/credit limit configured in ElevenLabs. This reviewed REST adapter exposes only quota inspection, voice/model listing, and text-to-speech synthesis.",
+      "consoleLinks": {
+        "keys": "https://elevenlabs.io/app/settings/api-keys",
+        "docs": "https://elevenlabs.io/docs/api-reference/text-to-speech/convert"
+      },
+      "warnings": [
+        "Set a custom character/credit limit on the ElevenLabs API key to enforce a hard spending cap. Scope this connection to a single agent in Permissions."
+      ],
+      "riskTier": "S3"
+    }
+  ]
+}
