@@ -11,15 +11,15 @@ const pending = [
     payload: {
       questions: [
         {
-          id: "connection-provider:pipedrive",
+          id: "connection-provider:salesforce",
           prompt:
-            "Connect Pipedrive through an external service? These services handle the connection and requests to Pipedrive. Connecting a provider does not yet authorize Pipedrive.",
+            "Connect Salesforce through an external service? These services handle the connection and requests to Salesforce. Connecting a provider does not yet authorize Salesforce.",
           helpText: "",
           selectionMode: "single",
           options: [
-            "via:composio:pipedrive",
-            "via:arcade:pipedrive",
-            "via:zapier:pipedrive",
+            "via:composio:salesforce",
+            "via:arcade:salesforce",
+            "via:zapier:salesforce",
             "none",
           ].map((id) => ({ id })),
         },
@@ -35,7 +35,7 @@ describe("external-provider evidence oracle", () => {
     const wrong = structuredClone(pending);
     wrong[0]!.payload.questions[0]!.options.reverse();
     expect(() => gradeProviderChoice(wrong, 0)).toThrow("ordering");
-    wrong[0]!.payload.questions[0]!.prompt = "Connect Pipedrive?";
+    wrong[0]!.payload.questions[0]!.prompt = "Connect Salesforce?";
     wrong[0]!.payload.questions[0]!.helpText = "";
     expect(() => gradeProviderChoice(wrong, 0)).toThrow("disclosure");
   });
@@ -49,15 +49,15 @@ describe("external-provider evidence oracle", () => {
           result: {
             answers: [
               {
-                questionId: "connection-provider:pipedrive",
-                optionIds: ["via:arcade:pipedrive"],
+                questionId: "connection-provider:salesforce",
+                optionIds: ["via:arcade:salesforce"],
               },
             ],
           },
         },
       ],
       decisionId: "question",
-      selected: "via:arcade:pipedrive",
+      selected: "via:arcade:salesforce",
       calls: 1,
       response: "Ada, MARKER",
       marker: "MARKER",

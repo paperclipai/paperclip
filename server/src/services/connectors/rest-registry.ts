@@ -57,6 +57,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     client: (connection, headers, request, signal, deadlineAt) =>
       trelloClient(headers, request, settings(connection).consumerKey, signal, deadlineAt),
   },
+  {
+    sourceTemplateKey: "hubspot", name: "HubSpot",
+    matches: isHubspotConnection, tools: HUBSPOT_TOOLS,
+    risk: hubspotRisk, isCurrent: isCurrentHubspotCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      hubspotClient(headers, request, signal, deadlineAt),
+  },
 ];
 
 export function restConnectorFor(connection: Connection): RestConnector | undefined {

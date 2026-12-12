@@ -9,6 +9,7 @@ import {
   isHubspotConnection,
 } from "./index.js";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
+import { restConnectorFor } from "../rest-registry.js";
 
 const VALID_TOKEN = "pat-na1-test-secret-token";
 const AUTH_HEADERS = { Authorization: `Bearer ${VALID_TOKEN}` };
@@ -22,10 +23,12 @@ function jsonResponse(body: unknown, status = 200) {
 
 describe("hubspot REST connector", () => {
   it("matches only hubspot rest_api connections on the canonical base URL", () => {
-    expect(isHubspotConnection({
+    const conn = {
       transport: "rest_api",
       config: { sourceTemplateKey: "hubspot", connectionMethodKey: HUBSPOT_METHOD, url: HUBSPOT_API_URL },
-    })).toBe(true);
+    };
+    expect(isHubspotConnection(conn)).toBe(true);
+    expect(restConnectorFor(conn)?.sourceTemplateKey).toBe("hubspot");
     expect(isHubspotConnection({
       transport: "rest_api",
       config: { sourceTemplateKey: "hubspot", connectionMethodKey: HUBSPOT_METHOD, url: "https://evil.example" },
