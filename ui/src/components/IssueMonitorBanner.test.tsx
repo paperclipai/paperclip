@@ -240,6 +240,7 @@ it("restores the PR review links and Check status after the active run ends", ()
 it.each([
   ["workspace_busy", "Waiting for workspace"],
   ["ai_connection_pool_wait", "Pool exhausted"],
+  ["provider_limit_wait", "Provider usage limit"],
   ["runtime_update_wait", "Waiting for computer update"],
   ["runner_revision_wait", "Waiting for Runner update"],
 ] as const)("keeps the %s retry wait visible when a run is present", (reason, expectedTitle) => {

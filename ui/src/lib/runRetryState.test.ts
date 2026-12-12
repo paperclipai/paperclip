@@ -5,9 +5,56 @@ describe("runRetryState", () => {
   it("formats internal retry reasons for operators", () => {
     expect(formatRetryReason("transient_failure")).toBe("Transient failure");
     expect(formatRetryReason("native_provider_overloaded")).toBe("Model at capacity");
+    expect(formatRetryReason("provider_limit_wait")).toBe("Waiting for provider usage to reset");
+    expect(formatRetryReason("ai_connection_pool_wait")).toBe("Waiting for pool usage to recover");
     expect(formatRetryReason("issue_continuation_needed")).toBe("Continuation needed");
     expect(formatRetryReason("max_turns_continuation")).toBe("Max-turn continuation");
     expect(formatRetryReason("custom_reason")).toBe("custom reason");
+  });
+
+  it("distinguishes single-account provider usage limits from pool exhaustion", () => {
+    expect(
+      describeRunRetryState({
+        status: "scheduled_retry",
+        retryOfRunId: "run-limit",
+        scheduledRetryAttempt: 1,
+        scheduledRetryReason: "provider_limit_wait",
+        scheduledRetryAt: "2026-04-18T20:15:00.000Z",
+      }),
+    ).toMatchObject({
+      kind: "scheduled",
+      badgeLabel: "Provider usage limit",
+      detail: "Attempt 1 · Waiting for provider usage to reset",
+    });
+
+    expect(
+      describeRunRetryState({
+        status: "scheduled_retry",
+        retryOfRunId: "run-legacy-limit",
+        scheduledRetryAttempt: 1,
+        scheduledRetryReason: "ai_connection_pool_wait",
+        scheduledRetryAt: "2026-04-18T20:15:00.000Z",
+        contextSnapshot: { wakeReason: "provider_limit_retry" },
+      }),
+    ).toMatchObject({
+      kind: "scheduled",
+      badgeLabel: "Provider usage limit",
+      detail: "Attempt 1 · Waiting for provider usage to reset",
+    });
+
+    expect(
+      describeRunRetryState({
+        status: "scheduled_retry",
+        retryOfRunId: "run-pool",
+        scheduledRetryAttempt: 1,
+        scheduledRetryReason: "ai_connection_pool_wait",
+        scheduledRetryAt: "2026-04-18T20:15:00.000Z",
+      }),
+    ).toMatchObject({
+      kind: "scheduled",
+      badgeLabel: "Pool exhausted",
+      detail: "Attempt 1 · Waiting for pool usage to recover",
+    });
   });
 
   it("describes scheduled retries", () => {
