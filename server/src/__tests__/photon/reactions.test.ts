@@ -287,7 +287,6 @@ describe("iMessage Photon two-way tapback reactions", () => {
       { generation: 1, credentialFingerprint: "fp-1" } as never,
     );
 
-    // Reaching the conversation lookup (innerJoin) proves the catalog capability fallback allowed the reaction past the capability guard.
     expect(innerJoin).toHaveBeenCalled();
   });
 });

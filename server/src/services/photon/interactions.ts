@@ -111,28 +111,30 @@ export function parsePhotonQuestionAnswer(
     throw new PhotonAnswerValidationError(
       "Enter a nonempty answer within the task’s length limit",
     );
-  const selectableOptions = question.options.filter((option) => !option.freeText);
+  const hasSelectableOptions = question.options.some((option) => !option.freeText);
   const numbers =
-    /^\d+(?:[ ,]+\d+)*$/.test(value) && selectableOptions.length > 0
+    /^\d+(?:[ ,]+\d+)*$/.test(value) && hasSelectableOptions
       ? value.split(/[ ,]+/).map(Number)
       : null;
   if (numbers) {
     if (
       new Set(numbers).size !== numbers.length ||
-      numbers.some((index) => index < 1 || index > selectableOptions.length)
+      numbers.some((index) => index < 1 || index > question.options.length)
     )
       throw new PhotonAnswerValidationError(
         "Choose valid option numbers without duplicates",
       );
     if (question.selectionMode === "single" && numbers.length !== 1)
       throw new PhotonAnswerValidationError("Choose one option");
+    if (numbers.some((index) => question.options[index - 1].freeText))
+      throw new PhotonAnswerValidationError("Write your custom answer as text");
     return {
       questionId: question.id,
-      optionIds: numbers.map((index) => selectableOptions[index - 1].id),
+      optionIds: numbers.map((index) => question.options[index - 1].id),
     };
   }
   const freeText = question.options.find((option) => option.freeText);
-  if (selectableOptions.length && question.allowOther === false && !freeText)
+  if (hasSelectableOptions && question.allowOther === false && !freeText)
     throw new PhotonAnswerValidationError(
       "Answer with the option number(s) shown in the prompt",
     );
@@ -335,10 +337,8 @@ export async function publishPhotonPrompt(input: {
       const help = projectSafeChatPublicationText(question.helpText).trim();
       if (help) textParts.push(help);
     }
-    const selectableOptions = question.options.filter(
-      (option) => !option.freeText,
-    );
-    choices = selectableOptions.map((option, index) => {
+    choices = question.options.flatMap((option, index) => {
+      if (option.freeText) return [];
       const baseLabel =
         projectSafeChatPublicationText(option.label).trim() ||
         `Choice ${index + 1}`;
@@ -353,13 +353,15 @@ export async function publishPhotonPrompt(input: {
       const description = option.description
         ? projectSafeChatPublicationText(option.description).trim()
         : "";
-      return {
-        id: option.id,
-        label,
-        displayLine: description
-          ? `${index + 1}. ${label} — ${description}`
-          : `${index + 1}. ${label}`,
-      };
+      return [
+        {
+          id: option.id,
+          label,
+          displayLine: description
+            ? `${index + 1}. ${label} — ${description}`
+            : `${index + 1}. ${label}`,
+        },
+      ];
     });
     const allowsCustomText =
       question.allowOther !== false ||

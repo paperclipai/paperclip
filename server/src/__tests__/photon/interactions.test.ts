@@ -156,7 +156,6 @@ describe("iMessage Photon Q01-Q11 interactions", () => {
     expect(sentTexts[1]).not.toContain("1. Type an answer");
     expect(sentTexts[1]).toContain("<your answer>");
 
-    // Free-text question accepts custom text and even numeric free text cleanly
     expect(parsePhotonQuestionAnswer(interaction, 1, "Ship it in 2026")).toEqual({
       questionId: "headline",
       optionIds: ["paperclip_text_answer"],
@@ -167,6 +166,34 @@ describe("iMessage Photon Q01-Q11 interactions", () => {
       optionIds: ["paperclip_text_answer"],
       otherText: "42",
     });
+
+    const mixedOrder = {
+      ...baseInteraction("ask_user_questions"),
+      payload: {
+        version: 1,
+        questions: [
+          {
+            id: "mixed",
+            prompt: "Pick one",
+            selectionMode: "single",
+            allowOther: true,
+            required: true,
+            options: [
+              { id: "custom", label: "Custom", freeText: true },
+              { id: "a", label: "Alpha" },
+              { id: "b", label: "Beta" },
+            ],
+          },
+        ],
+      },
+    } as unknown as AskUserQuestionsInteraction;
+    expect(parsePhotonQuestionAnswer(mixedOrder, 0, "2")).toEqual({
+      questionId: "mixed",
+      optionIds: ["a"],
+    });
+    expect(() => parsePhotonQuestionAnswer(mixedOrder, 0, "1")).toThrow(
+      PhotonAnswerValidationError,
+    );
   });
 
   it("parses and validates Q08 checkbox confirmations, Q10 suggested tasks, and Q11 connection declines", () => {

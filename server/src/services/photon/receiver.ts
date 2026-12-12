@@ -98,9 +98,6 @@ export class PhotonReceiver {
     })()
       .catch(async (error) => {
         if (error instanceof PhotonError && error.code === "attachment_not_ready") {
-          // Transient readiness wait (attachment still uploading or prompt/poll
-          // publication still in flight). Leave the checkpoint unchanged, keep
-          // the receiver alive, and schedule a short retry.
           if (!this.stopped && !this.closing && !this.retryTimer) {
             this.retryTimer = setTimeout(() => {
               this.retryTimer = undefined;
