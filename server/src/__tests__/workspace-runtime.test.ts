@@ -1895,6 +1895,53 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
     await expect(fs.readFile(path.join(reused.cwd, ".paperclip-provision-created"), "utf8")).resolves.toBe("false\n");
   });
 
+  /** covers: AC-1 (spec: SOL-20046 §Acceptance) */
+  it("AC_1 does not pass ambient Langfuse credentials to workspace provision commands", async () => {
+    const repoRoot = await createTempRepo();
+    const previousSecret = process.env.LANGFUSE_SECRET_KEY;
+    const previousMixedCase = process.env.Langfuse_Host;
+    process.env.LANGFUSE_SECRET_KEY = "ambient-secret";
+    process.env.Langfuse_Host = "ambient-host";
+
+    try {
+      const workspace = await realizeExecutionWorkspace({
+        base: {
+          baseCwd: repoRoot,
+          source: "project_primary",
+          projectId: "project-1",
+          workspaceId: "workspace-1",
+          repoUrl: null,
+          repoRef: "HEAD",
+        },
+        config: {
+          workspaceStrategy: {
+            type: "git_worktree",
+            branchTemplate: "{{issue.identifier}}-{{slug}}",
+            provisionCommand: "test -z \"${LANGFUSE_SECRET_KEY+x}${Langfuse_Host+x}\"",
+          },
+        },
+        issue: {
+          id: "issue-langfuse",
+          identifier: "PAP-449",
+          title: "Isolate workspace provision environment",
+        },
+        agent: {
+          id: "agent-1",
+          name: "Codex Coder",
+          companyId: "company-1",
+        },
+      });
+
+      expect(workspace.created).toBe(true);
+    } finally {
+      if (previousSecret === undefined) delete process.env.LANGFUSE_SECRET_KEY;
+      else process.env.LANGFUSE_SECRET_KEY = previousSecret;
+      if (previousMixedCase === undefined) delete process.env.Langfuse_Host;
+      else process.env.Langfuse_Host = previousMixedCase;
+      await fs.rm(repoRoot, { recursive: true, force: true });
+    }
+  });
+
   it("uses the latest repo-managed provision script when reusing an existing worktree", async () => {
     const repoRoot = await createTempRepo();
     await fs.mkdir(path.join(repoRoot, "scripts"), { recursive: true });

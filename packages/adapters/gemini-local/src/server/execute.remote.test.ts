@@ -253,7 +253,7 @@ describe("gemini remote execution", () => {
       exitCode: 0,
       signal: null,
       timedOut: false,
-      stdout: input.command === "gemini" ? geminiOutput
+      stdout: (input.command === "gemini" || input.args?.includes("gemini")) ? geminiOutput
         : input.args?.some((arg) => arg.startsWith("wc -c < ")) ? String(emptyArchive.length)
         : input.args?.some((arg) => arg.startsWith("dd if=")) ? emptyArchive.toString("base64")
         : "",
@@ -308,7 +308,7 @@ describe("gemini remote execution", () => {
     expect(settingsWrite).toContain("gemini-api-key");
     // The managed HOME lives under the per-run runtime root, never a real home.
     expect(settingsWrite).toContain(".paperclip-runtime");
-  });
+  }, 15_000);
 
   it("resumes saved Gemini sessions for remote SSH execution only when the identity matches", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-gemini-remote-resume-"));

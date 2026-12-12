@@ -222,6 +222,54 @@ describe("sandbox adapter execution targets", () => {
       .toBeNull();
   });
 
+  /** covers: AC-3 (spec: SOL-20046 §Acceptance) */
+  it("AC_3 removes sandbox-base LANGFUSE credentials and restores a scoped grant", async () => {
+    vi.stubEnv("LANGFUSE_HOST", "synthetic-sandbox-host");
+    vi.stubEnv("LANGFUSE_PUBLIC_KEY", "synthetic-ambient-public");
+    vi.stubEnv("LANGFUSE_SECRET_KEY", "synthetic-sandbox-secret");
+    const runner = {
+      execute: vi.fn(async (input: { command: string; args?: string[]; env?: Record<string, string> }) => {
+        const completed = await execFileAsync(input.command, input.args ?? [], {
+          env: { ...process.env, ...input.env },
+        });
+        return {
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          stdout: completed.stdout,
+          stderr: completed.stderr,
+          pid: null,
+          startedAt: new Date().toISOString(),
+        };
+      }),
+    };
+    const target: AdapterSandboxExecutionTarget = {
+      kind: "remote",
+      transport: "sandbox",
+      remoteCwd: "/workspace",
+      runner,
+    };
+
+    const result = await runAdapterExecutionTargetProcess(
+      "run-langfuse-isolation",
+      target,
+      process.execPath,
+      ["-e", "process.stdout.write(JSON.stringify(process.env))"],
+      {
+        cwd: process.cwd(),
+        env: { LANGFUSE_PUBLIC_KEY: "synthetic-scoped-public" },
+        timeoutSec: 5,
+        graceSec: 1,
+        onLog: async () => {},
+      },
+    );
+
+    const childEnv = JSON.parse(result.stdout) as Record<string, string | undefined>;
+    expect(childEnv.LANGFUSE_HOST).toBeUndefined();
+    expect(childEnv.LANGFUSE_SECRET_KEY).toBeUndefined();
+    expect(childEnv.LANGFUSE_PUBLIC_KEY).toBe("synthetic-scoped-public");
+  });
+
   afterEach(async () => {
     vi.unstubAllEnvs();
     while (cleanupDirs.length > 0) {
@@ -461,8 +509,8 @@ describe("sandbox adapter execution targets", () => {
 
     expect(result.stdout).toBe("ok\n");
     expect(runner.execute).toHaveBeenCalledWith(expect.objectContaining({
-      command: "agent-cli",
-      args: ["--json"],
+      command: "sh",
+      args: expect.arrayContaining(["paperclip-agent-env", "agent-cli", "--json"]),
       cwd: "/workspace",
       env: { TOKEN: "token" },
       stdin: "prompt",
@@ -2204,7 +2252,7 @@ describe("sandbox adapter execution targets", () => {
 
     expect(runner.execute).toHaveBeenCalledWith(expect.objectContaining({
       command: "sh",
-      args: ["-c", 'printf %s "$HOME"'],
+      args: expect.arrayContaining(["paperclip-agent-env", "sh", 'printf %s "$HOME"']),
       cwd: "/workspace",
       timeoutMs: 7000,
     }));
@@ -2352,7 +2400,7 @@ describe("sandbox adapter execution targets", () => {
 
     expect(runner.execute).toHaveBeenCalledWith(expect.objectContaining({
       command: "bash",
-      args: ["-c", 'printf %s "$HOME"'],
+      args: expect.arrayContaining(["paperclip-agent-env", "bash", 'printf %s "$HOME"']),
       cwd: "/workspace",
       timeoutMs: 7000,
     }));

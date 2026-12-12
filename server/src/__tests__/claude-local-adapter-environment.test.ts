@@ -318,7 +318,10 @@ describe("claude_local environment diagnostics", () => {
         runner: {
           execute: async (input) => {
             executeCalls.push({ command: input.command, args: input.args, env: input.env });
-            if (input.command === "claude") {
+            const childCommand = input.args?.[2] === "paperclip-agent-env"
+              ? input.args[3]
+              : input.command;
+            if (childCommand === "claude") {
               return {
                 exitCode: 0,
                 signal: null,
@@ -352,7 +355,8 @@ describe("claude_local environment diagnostics", () => {
     });
 
     expect(result.checks.some((check) => check.code === "claude_hello_probe_passed")).toBe(true);
-    const probeCall = executeCalls.find((call) => call.command === "claude");
+    const probeCall = executeCalls.find((call) => call.args?.[3] === "claude");
+    expect(probeCall?.command).toBe("sh");
     expect(probeCall?.args).toContain("--dangerously-skip-permissions");
     expect(probeCall?.args).not.toContain("--permission-mode");
     expect(probeCall?.args).not.toContain("--allowedTools");
