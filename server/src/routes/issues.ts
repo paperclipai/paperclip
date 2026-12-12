@@ -127,6 +127,7 @@ import {
 import { unadmittedChatWakeupCondition } from "../services/durable-chat-wakeup.js";
 import { isPersonalDashboardConversation } from "../services/responsibility-privacy.js";
 import { lockAgentMcpMutation } from "../services/public-mcp/agent-mutation-fence.js";
+import { findUserAskInClosingComment } from "../services/closing-comment-user-ask.js";
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
@@ -2245,6 +2246,12 @@ const INVALID_AGENT_IN_REVIEW_DISPOSITION_MESSAGE =
   "Keep working instead of moving to review, create a request_confirmation or ask_user_questions interaction, " +
   "link or request a pending approval, assign a human reviewer with assigneeUserId, set a typed executionState.currentParticipant through an execution policy, " +
   "or schedule an issue monitor for an external review/check. After creating one of those review paths, retry the status update.";
+
+const UNROUTED_USER_ASK_ON_DONE_MESSAGE =
+  "invalid_issue_disposition: This update closes the issue as done, but its closing comment asks the user to decide or act. " +
+  "A comment alone never reaches the user's inbox, and a done issue shows nothing waiting on them. " +
+  "Create an ask_user_questions or request_confirmation interaction with resolverPolicy human_only and continuationPolicy wake_assignee, " +
+  "then move the issue to in_review instead of done. If the comment needs nothing from the user, reword it so it does not ask.";
 
 function executionPrincipalsEqual(
   left: ParsedExecutionState["currentParticipant"] | null,
@@ -5354,6 +5361,44 @@ export function issueRoutes(
         "typed_execution_state_current_participant",
         "scheduled_issue_monitor",
       ],
+    });
+  }
+
+  async function assertDoneCarriesNoUserAsk(input: {
+    existing: {
+      id: string;
+      status: string;
+      conversationAgentId?: string | null;
+      conversationUserId?: string | null;
+    };
+    nextStatus: unknown;
+    actorType: "agent" | "user";
+    actorRunId?: string | null;
+    commentBody?: string | null;
+  }) {
+    if (input.actorType !== "agent" || input.nextStatus !== "done") return;
+    if (input.existing.status === "done" || isConversation(input.existing)) return;
+    const closingComments: Array<string | null | undefined> = [input.commentBody];
+    if (input.actorRunId) {
+      const runComments = await db
+        .select({ body: issueComments.body })
+        .from(issueComments)
+        .where(
+          and(
+            eq(issueComments.issueId, input.existing.id),
+            eq(issueComments.createdByRunId, input.actorRunId),
+          ),
+        );
+      closingComments.push(...runComments.map((row) => row.body));
+    }
+    const ask = closingComments
+      .map((body) => findUserAskInClosingComment(body))
+      .find((match) => match !== null);
+    if (!ask) return;
+    throw unprocessable(UNROUTED_USER_ASK_ON_DONE_MESSAGE, {
+      code: "invalid_issue_disposition",
+      missing: "user_question_interaction",
+      matchedAsk: ask,
     });
   }
 
@@ -17698,6 +17743,13 @@ export function issueRoutes(
         actorAgentId: actor.agentId,
         actorRunId: actor.runId,
         reviewInteractionId: requestedReviewInteractionId,
+      });
+      await assertDoneCarriesNoUserAsk({
+        existing,
+        nextStatus: updateFields.status,
+        actorType: actor.actorType,
+        actorRunId: actor.runId,
+        commentBody,
       });
       const enteringReviewRequested =
         existing.status !== "in_review" && updateFields.status === "in_review";
