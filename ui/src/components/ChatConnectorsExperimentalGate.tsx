@@ -51,7 +51,7 @@ export function ChatConnectorsExperimentalGate({
   const { enabled, loaded } = useChatConnectorsEnabled();
   const [params] = useSearchParams();
   const { endpointId } = useParams<{ endpointId: string }>();
-  if (!endpointId && (params.get("provider") === "agentmail" || params.get("provider") === "github" || params.get("provider") === "speko" || params.get("provider") === "imessage-photon"))
+  if (!endpointId && (params.get("provider") === "agentmail" || params.get("provider") === "github" || params.get("provider") === "speko"))
     return <>{children}</>;
   if (!loaded) return null;
   if (endpointId)

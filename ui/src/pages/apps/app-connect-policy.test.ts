@@ -123,14 +123,13 @@ describe("app connect policy", () => {
     expect(canEnterAppsConnect(new URLSearchParams("source=discord"))).toBe(false);
     expect(canEnterAppsConnect(new URLSearchParams("source=github"))).toBe(true);
   });
-  it("retains GitHub tools, GitHub review bots, AgentMail, Speko, and iMessage Photon while denying chat-only deep links when chat connectors are disabled", () => {
+  it("retains GitHub tools, GitHub review bots, AgentMail, and Speko while denying chat-only deep links when chat connectors are disabled", () => {
     expect(canEnterAppsConnect(new URLSearchParams("source=github"))).toBe(true);
     expect(canEnterAppsConnect(new URLSearchParams("source=github-code-review-bot"))).toBe(true);
     expect(canEnterAppsConnect(new URLSearchParams("source=agentmail"))).toBe(true);
     expect(canEnterAppsConnect(new URLSearchParams("source=speko"))).toBe(true);
-    expect(canEnterAppsConnect(new URLSearchParams("source=imessage-photon"))).toBe(true);
     expect(canEnterAppsConnect(new URLSearchParams("source=slack"))).toBe(true);
-    for (const source of ["slackbot", "discord", "telegram", "microsoft-teams"]) {
+    for (const source of ["slackbot", "discord", "telegram", "microsoft-teams", "imessage-photon"]) {
       expect(canEnterAppsConnect(new URLSearchParams({ source })), source).toBe(false);
       expect(canEnterAppsConnect(new URLSearchParams({ source, reconnect: "connection-1" })), source).toBe(false);
       expect(canEnterAppsConnect(new URLSearchParams({ source }), { chatConnectorsEnabled: true }), source).toBe(true);
