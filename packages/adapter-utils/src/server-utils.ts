@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, promises as fs, type Dirent } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
+import { CONNECTION_INTENT_AGENT_GUIDANCE, isUuidLike } from "@paperclipai/shared";
 import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
 import {
   buildLocalProcessSandboxSpawnTarget,
@@ -4223,6 +4223,32 @@ export function buildRuntimeMountedSkillSnapshot(
   };
 }
 
+function areSiblingPaperclipSkillVersions(left: string, right: string): boolean {
+  const leftPath = path.resolve(left);
+  const rightPath = path.resolve(right);
+  const skillRoot = path.dirname(leftPath);
+  return (
+    leftPath !== rightPath &&
+    skillRoot === path.dirname(rightPath) &&
+    path.basename(path.dirname(skillRoot)) === "__versions__" &&
+    isUuidLike(path.basename(skillRoot)) &&
+    isUuidLike(path.basename(leftPath)) &&
+    isUuidLike(path.basename(rightPath))
+  );
+}
+
+export function isPaperclipManagedSkillInstallation(
+  installedEntry: InstalledSkillTarget,
+  source: string,
+): boolean {
+  if (installedEntry.targetPath === source) return true;
+  return (
+    installedEntry.kind === "symlink" &&
+    installedEntry.targetPath !== null &&
+    areSiblingPaperclipSkillVersions(installedEntry.targetPath, source)
+  );
+}
+
 export function buildPersistentSkillSnapshot(
   options: PersistentSkillSnapshotOptions,
 ): AdapterSkillSnapshot {
@@ -4273,6 +4299,12 @@ export function buildPersistentSkillSnapshot(
       managed = true;
       state = desired ? "installed" : "stale";
       detail = installedDetail ?? null;
+    } else if (installedEntry && isPaperclipManagedSkillInstallation(installedEntry, available.source)) {
+      managed = true;
+      state = "stale";
+      detail = desired
+        ? "Linked to a different version of this skill. Sync refreshes it to the selected version."
+        : installedDetail ?? null;
     } else if (installedEntry) {
       state = "external";
       detail = desired ? externalConflictDetail : externalDetail;
@@ -4674,11 +4706,25 @@ export async function ensurePaperclipSkillSymlink(
     .then(() => true)
     .catch(() => false);
   if (linkedPathExists) {
-    return "skipped";
+    if (!areSiblingPaperclipSkillVersions(resolvedLinkedPath, source)) {
+      return "skipped";
+    }
+    const sourceExists = await fs.stat(source).then(() => true).catch(() => false);
+    if (!sourceExists) return "skipped";
   }
 
-  await fs.unlink(target);
-  await linkSkill(source, target);
+  await fs.unlink(target).catch((err: unknown) => {
+    if ((err as { code?: unknown }).code !== "ENOENT") throw err;
+  });
+  try {
+    await linkSkill(source, target);
+  } catch (err) {
+    if ((err as { code?: unknown }).code !== "EEXIST") throw err;
+    const concurrentLink = await fs.readlink(target).catch(() => null);
+    if (!concurrentLink || path.resolve(path.dirname(target), concurrentLink) !== source) {
+      throw err;
+    }
+  }
   return "repaired";
 }
 
