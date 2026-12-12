@@ -672,7 +672,7 @@ export interface PaperclipQuestion {
   /** Editable starting text, never an implicit or submitted answer. Text mode only. */
   initialText?: string;
   options?: PaperclipQuestionOption[];
-  customAnswer?: { enabled: true; label?: string; placeholder?: string };
+  customAnswer?: { enabled: boolean; label?: string; placeholder?: string };
   textValidation?: {
     minLength?: number;
     maxLength?: number;

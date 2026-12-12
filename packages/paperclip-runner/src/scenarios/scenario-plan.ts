@@ -136,7 +136,7 @@ const AUTHORED_PLANS: Record<string, PlanFactory> = {
         {
           key: "plan",
           title: "Plan",
-          body: `# Plan\n\nPlanning-mode directive for ${entry.id}.\n\n1. Scope the work.\n2. Confirm with the board.\n`,
+          body: `# Plan\n\nPlanning-mode directive for ${entry.id}.\n\n1. Scope the work.\n2. Confirm with the requester.\n`,
           baseRevisionId: fixture.refs.baseRevisionId,
           changeSummary: "planning-mode directive",
         },
@@ -156,7 +156,7 @@ const AUTHORED_PLANS: Record<string, PlanFactory> = {
       ),
       write(
         "request_review",
-        { summary: "Plan recorded and confirmation raised; parked for board review." },
+        { summary: "Plan recorded and confirmation raised; awaiting review." },
         "review",
         "Park the task in review rather than looping on a fresh plan.",
       ),
@@ -252,7 +252,7 @@ const AUTHORED_PLANS: Record<string, PlanFactory> = {
       },
     ],
     steps: [
-      read("get_task_context", {}, "Read the options the board already has."),
+      read("get_task_context", {}, "Read the options available to the requester."),
       write(
         "request_human_input",
         {
@@ -674,17 +674,6 @@ function referenceSurfaceSteps(
   fixture: CapabilityScenarioFixture,
   marker: string,
 ): CapabilityPlanStep[] {
-  if (entry.id.startsWith("rf-case-")) {
-    return [
-      read("list_cases", {}, "Read the case list through the granted claim."),
-      write(
-        "upsert_case",
-        { key: `case-${entry.id}`, body: marker },
-        "case",
-        "Upsert the case with a stable, retry-safe key.",
-      ),
-    ];
-  }
   if (entry.id.startsWith("rf-cskill-")) {
     return [read("list_company_skills", {}, "Read the company skill library through the granted claim.")];
   }

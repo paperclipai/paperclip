@@ -1,7 +1,9 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { includeTaskListAncestors, type TaskListItem } from "@/components/TaskList";
 import { applyIssueFilters, countActiveIssueFilters, defaultIssueFilterState, type IssueFilterState } from "@/lib/issue-filters";
 import { loadTaskListView, matchesTaskListView, saveTaskListView, type TaskListView } from "@/lib/task-list-views";
+import { useIssueUpdatedFilterNow } from "./useIssueUpdatedFilterNow";
+import { useOptionalCompanyLabelCatalog } from "./useOptionalCompanyLabelCatalog";
 
 type CreatorOption = { id: string; label: string; kind: "agent" | "user" };
 const expanded: ReadonlySet<string> = new Set();
@@ -36,7 +38,9 @@ export function useTaskListCollection({ items, companyId, userId, viewStorageKey
   const setCollapsedIds = (ids: ReadonlySet<string>) => setCollapse({ companyId, ids });
   const resetExpansion = () => setCollapsedIds(expanded);
 
-  const companyItems = items.filter(item => item.issue.companyId === companyId);
+  const companyItems = useMemo(() => items.filter(item => item.issue.companyId === companyId), [items, companyId]);
+  const companyIssues = useMemo(() => companyItems.map(item => item.issue), [companyItems]);
+  const updatedFilterNow = useIssueUpdatedFilterNow(companyIssues, filters.updatedWithin);
   const creatorsById = new Map<string, CreatorOption>();
   for (const item of companyItems) {
     const { createdByAgentId, createdByUserId } = item.issue;
@@ -46,12 +50,18 @@ export function useTaskListCollection({ items, companyId, userId, viewStorageKey
     const id = `${kind}:${rawId}`;
     creatorsById.set(id, { id, kind, label: item.createdBy || rawId });
   }
-  const filteredIds = new Set(applyIssueFilters(companyItems.map(item => item.issue), filters, userId, false, liveIssueIds).map(issue => issue.id));
+  const companyLabelCatalog = useOptionalCompanyLabelCatalog(companyId);
+  const labelCatalogById = useMemo(
+    () => new Map(companyLabelCatalog.map((label) => [label.id, label])),
+    [companyLabelCatalog],
+  );
+  const filteredIds = new Set(applyIssueFilters(companyIssues, filters, userId, false, liveIssueIds, { labelCatalogById }, updatedFilterNow).map(issue => issue.id));
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const matchingItems = companyItems.filter(item => filteredIds.has(item.issue.id)
     && matchesTaskListView(view, item.issue, Boolean(item.unread), userId)
     && (searchMode === "server" || [item.issue.title, item.issue.identifier, item.issue.description, item.createdBy, item.assignee, item.issue.project?.name,
-      ...(item.issue.labels ?? []).map(label => label.name)].some(value => value?.toLocaleLowerCase().includes(normalizedQuery))));
+      ...(item.issue.labels ?? []).map(label => label.name),
+      ...Object.entries(item.issue.kvLabels ?? {}).flatMap(([k, v]) => v === "" ? [k] : [k, v, `${k}=${v}`])].some(value => value?.toLocaleLowerCase().includes(normalizedQuery))));
   const visibleItems = includeTaskListAncestors(companyItems, matchingItems);
   const parentIds = new Set(companyItems.flatMap(item => item.issue.parentId ? [item.issue.parentId] : []));
   const allExpanded = ![...parentIds].some(id => collapsedIds.has(id));

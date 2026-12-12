@@ -1,9 +1,9 @@
-import { adoptAgentFiles, inspectAgentFile, fileHash, agentFilePath, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
+import { adoptAgentFiles, inspectAgentFile, fileHash, agentFilePath, isAgentFilesMigrationRequired, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
 import { invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles } from "./agent-file-durability.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import { activityLog, agentFileRoots, agentInstructionHeads, agents, fileStorageDb, type Db } from "@paperclipai/db";
+import { activityLog, agentFileRoots, agentInstructionHeads, agentInstructionRevisions, agents, fileStorageDb, type Db } from "@paperclipai/db";
 import { instructionPath, assertInstructionPathSafe, instructionBytes, readInstructionBytes } from "./agent-instruction-files.js";
 import { notFound, unprocessable } from "../errors.js";
 import { resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
@@ -838,6 +838,40 @@ export function agentInstructionsService(db?: Db) {
     };
   }
 
+  type ExportFilesOptions = { rejectSymlinks?: boolean; savedRevisionsWhenFilesUnavailable?: boolean };
+  type ExportedFiles = Awaited<ReturnType<typeof exportFiles>>;
+
+  // A durable-files server refuses to adopt legacy files that never reached
+  // shared storage. A read-only package export can still ship the revisions
+  // saved in the database. It never adopts or recreates local files.
+  async function exportSavedRevisions(agent: AgentLike): Promise<ExportedFiles> {
+    const { entryFile } = deriveBundleState(agent);
+    const saved = await db!.select({ entryFile: agentInstructionHeads.entryFile, contentBase64: agentInstructionRevisions.contentBase64 })
+      .from(agentInstructionHeads).innerJoin(agentInstructionRevisions, and(eq(agentInstructionHeads.revisionId, agentInstructionRevisions.id),
+        eq(agentInstructionRevisions.companyId, agent.companyId), eq(agentInstructionRevisions.agentId, agent.id)))
+      .where(and(eq(agentInstructionHeads.companyId, agent.companyId), eq(agentInstructionHeads.agentId, agent.id)));
+    const files: Record<string, string> = Object.fromEntries(saved.map(row => [row.entryFile, Buffer.from(row.contentBase64, "base64").toString("utf8")]));
+    const reason = "its managed instruction files must first be migrated on the server that holds them";
+    if (Object.hasOwn(files, entryFile)) {
+      return { files, entryFile, warnings: [`Agent "${agent.name}" exported only its saved instruction revisions (${Object.keys(files).sort().join(", ")}): ${reason}.`] };
+    }
+    return {
+      files: { ...files, [entryFile]: "_This agent's instructions are not available on the exporting server._" },
+      entryFile,
+      warnings: [`Agent "${agent.name}" instructions were not exported: ${reason}.`],
+    };
+  }
+
+  async function exportFilesForAgent(agent: AgentLike, options?: ExportFilesOptions): Promise<ExportedFiles> {
+    const { savedRevisionsWhenFilesUnavailable, ...exportOptions } = options ?? {};
+    try {
+      return await withProjection(agent, false, current => exportFiles(current, exportOptions));
+    } catch (error) {
+      if (!db || !savedRevisionsWhenFilesUnavailable || !isAgentFilesMigrationRequired(error)) throw error;
+      return exportSavedRevisions(agent);
+    }
+  }
+
   async function materializeManagedBundleUnversioned(
     agent: AgentLike,
     files: Record<string, string>,
@@ -936,7 +970,7 @@ export function agentInstructionsService(db?: Db) {
     updateBundle: (agent: AgentLike, input: Parameters<typeof updateBundle>[1]) => withProjection(agent, true, current => updateBundle(current, input), input.mode === "managed"),
     writeFile,
     deleteFile,
-    exportFiles: (agent: AgentLike, options?: Parameters<typeof exportFiles>[1]) => withProjection(agent, false, current => exportFiles(current, options)),
+    exportFiles: exportFilesForAgent,
     ensureManagedBundle: (agent: AgentLike, options?: Parameters<typeof ensureWritableBundle>[1]) => withProjection(agent, true, current => ensureWritableBundle(current, options)),
     materializeManagedBundle,
   };

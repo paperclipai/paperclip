@@ -99,13 +99,19 @@ const localRunner: Pick<CommandManagedRuntimeRunner, "execute"> = {
   }),
 };
 
+const deniedDestination = (destination: string) => posix.isAbsolute(destination) || /[\u0000-\u001f\u007f\\]/u.test(destination)
+  || destination.split("/").some(part => !part || part === "." || part === ".." || part.toLowerCase() === ".paperclip" || part === ".git" || part.startsWith(".paperclip-artifact-"));
+const assertArtifactIdentity = (input: ArtifactInstall) => {
+  if (input.bytes.length !== input.byteSize || createHash("sha256").update(input.bytes).digest("hex") !== input.sha256) throw new Error("artifact_install_identity_mismatch");
+};
+const unconfirmed = (error: unknown) => new SemanticToolOutcomeUnknownError("Artifact installation was not confirmed. Retry the same artifact, destination, size and hash to verify the existing file; conflicting files are never overwritten.", { cause: error });
+
 /** Bound by the executor to this lease's command runner; never supplied by the model. */
 export function createArtifactInstaller(workspaceRoot: string, runner: Pick<CommandManagedRuntimeRunner, "execute"> = localRunner): ArtifactInstaller {
   return async input => {
     if (!posix.isAbsolute(workspaceRoot) || workspaceRoot.split("/").some(part => part === ".." || part === ".") || /[\u0000-\u001f\u007f\\]/u.test(workspaceRoot)
-      || posix.isAbsolute(input.destination) || /[\u0000-\u001f\u007f\\]/u.test(input.destination)
-      || input.destination.split("/").some(part => !part || part === "." || part === ".." || part.toLowerCase() === ".paperclip" || part === ".git" || part.startsWith(".paperclip-artifact-"))) throw new Error("artifact_install_path_denied");
-    if (input.bytes.length !== input.byteSize || createHash("sha256").update(input.bytes).digest("hex") !== input.sha256) throw new Error("artifact_install_identity_mismatch");
+      || deniedDestination(input.destination)) throw new Error("artifact_install_path_denied");
+    assertArtifactIdentity(input);
     const scratch = `.paperclip-artifact-${randomUUID()}`;
     const run = async (phase: string) => {
       const result = await runner.execute({ command: "node", args: ["--input-type=commonjs", "-e", INSTALL, JSON.stringify({ root: workspaceRoot, destination: input.destination, byteSize: input.byteSize, sha256: input.sha256, scratch, phase })],
@@ -124,8 +130,38 @@ export function createArtifactInstaller(workspaceRoot: string, runner: Pick<Comm
       await run("commit");
       await input.authorize();
     } catch (error) {
-      if (committing && !(error instanceof Error && error.message === "artifact_install_conflict")) throw new SemanticToolOutcomeUnknownError("Artifact installation was not confirmed. Retry the same artifact, destination, size and hash to verify the existing file; conflicting files are never overwritten.", { cause: error });
+      if (committing && !(error instanceof Error && error.message === "artifact_install_conflict")) throw unconfirmed(error);
       throw error;
     } finally { await run("cleanup").catch(() => undefined); }
+  };
+}
+
+export type PluginWorkspaceFileWrite = (file: { path: string; bytes: Buffer; byteSize: number; sha256: string; mode: "create" | "verify" })
+  => Promise<"created" | "identical" | "conflict" | "missing">;
+
+/**
+ * Installs through a plugin-provided Runner task's workspace file channel. The plugin
+ * resolves the workspace-relative path inside the active task, never replaces an
+ * existing file and reports the bytes it holds; Core keeps the same path, size, digest
+ * and authorization checks as the command-runner installer.
+ */
+export function createPluginArtifactInstaller(write: PluginWorkspaceFileWrite): ArtifactInstaller {
+  return async input => {
+    if (deniedDestination(input.destination)) throw new Error("artifact_install_path_denied");
+    assertArtifactIdentity(input);
+    const send = async (mode: "create" | "verify") => {
+      const outcome = await write({ path: input.destination, bytes: input.bytes, byteSize: input.byteSize, sha256: input.sha256, mode })
+        .catch(() => { throw new Error("artifact_install_failed"); });
+      if (outcome === "conflict" || outcome === "missing") throw new Error(`artifact_install_${outcome}`);
+    };
+    await input.authorize();
+    if (input.verifyOnly) { await send("verify"); await input.authorize(); return; }
+    try {
+      await send("create");
+      await input.authorize();
+    } catch (error) {
+      if (!(error instanceof Error && error.message === "artifact_install_conflict")) throw unconfirmed(error);
+      throw error;
+    }
   };
 }

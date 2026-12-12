@@ -9,7 +9,8 @@ import {
   ListMultipartUploadsCommand,
   AbortMultipartUploadCommand,
 } from "@aws-sdk/client-s3";
-import { assertSourceFileSize, fileRangeMd5, putS3Multipart, putS3MultipartFile, sendFileRequestWithRetry } from "./s3-multipart.js";
+import { assertSourceFileSize, fileRangeMd5, putS3Multipart, putS3MultipartFile, sendFileRequestWithRetry,
+  sendThrottledRequestWithRetry, withBufferedUploadBody } from "./s3-multipart.js";
 import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
 import { recordS3BodyFailure, withS3FailureDiagnostics } from "./s3-failure.js";
@@ -18,7 +19,8 @@ import { addAbortSignal, Readable } from "node:stream";
 import { retryS3RequestTimeouts } from "./s3-request-timeout-retry.js";
 import { refreshS3CredentialsOnRejection } from "./s3-credential-refresh.js";
 import { S3_CLIENT_MAX_SOCKETS } from "./s3-client-limits.js";
-import type { StorageProvider, GetObjectResult, HeadObjectResult } from "./types.js";
+import { presignS3Url } from "./s3-presign.js";
+import type { StorageProvider, GetObjectResult, HeadObjectResult, PresignObjectInput, PresignedUrlResult } from "./types.js";
 import { notFound, unprocessable } from "../errors.js";
 
 interface S3ProviderConfig {
@@ -271,17 +273,21 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
         await putS3Multipart(client, bucket, key, input);
         return;
       }
-      const send = () => withS3FailureDiagnostics("put_object", () => client.send(
+      const send = (body: Buffer | Readable) => withS3FailureDiagnostics("put_object", () => client.send(
         new PutObjectCommand({
           Bucket: bucket,
           Key: key,
-          Body: input.body,
+          Body: body,
           ContentType: input.contentType,
           ContentLength: input.contentLength,
         }),
         { abortSignal: input.signal },
       ), input.signal);
-      await (Buffer.isBuffer(input.body) ? sendThroughStorageOutage(send, input.signal) : send());
+      const sendBytes = async (body: Buffer) => {
+        await sendThroughStorageOutage(() => sendThrottledRequestWithRetry(input.signal, () => send(body)), input.signal);
+      };
+      if (Buffer.isBuffer(input.body)) return sendBytes(input.body);
+      if (!(await withBufferedUploadBody(input.body, input.contentLength, input.signal, sendBytes))) await send(input.body);
     },
 
     async getObject(input): Promise<GetObjectResult> {
@@ -372,6 +378,44 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
         }),
         { abortSignal: input.signal },
       ), input.signal), input.signal);
+    },
+
+    async presignPutObject(input: PresignObjectInput): Promise<PresignedUrlResult> {
+      const credentials = await client.config.credentials();
+      return presignS3Url({
+        method: "PUT",
+        bucket,
+        region,
+        key: buildKey(prefix, input.objectKey),
+        endpoint: config.endpoint,
+        forcePathStyle: Boolean(config.forcePathStyle),
+        credentials: {
+          accessKeyId: credentials.accessKeyId,
+          secretAccessKey: credentials.secretAccessKey,
+          sessionToken: credentials.sessionToken,
+        },
+        expiresInSeconds: input.expiresInSeconds,
+        contentType: input.contentType,
+        contentLength: input.contentLength,
+      });
+    },
+
+    async presignGetObject(input: PresignObjectInput): Promise<PresignedUrlResult> {
+      const credentials = await client.config.credentials();
+      return presignS3Url({
+        method: "GET",
+        bucket,
+        region,
+        key: buildKey(prefix, input.objectKey),
+        endpoint: config.endpoint,
+        forcePathStyle: Boolean(config.forcePathStyle),
+        credentials: {
+          accessKeyId: credentials.accessKeyId,
+          secretAccessKey: credentials.secretAccessKey,
+          sessionToken: credentials.sessionToken,
+        },
+        expiresInSeconds: input.expiresInSeconds,
+      });
     },
   };
 }

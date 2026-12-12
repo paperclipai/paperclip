@@ -1,4 +1,6 @@
+import { userDisplayName } from "../services/user-display-name.js";
 import { notifyRetentionWork, writeJoinRequestChange } from "../services/retention-work-notifications.js";
+import { isPublicIpAddress, parseIpv4Address } from "../lib/ip-address.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import {
   createHash,
@@ -17,11 +19,13 @@ import { fileURLToPath } from "node:url";
 import { Router } from "express";
 import type { NextFunction, Request, Response } from "express";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, lte, ne } from "drizzle-orm";
+import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import {
   assets,
   agentApiKeys,
   authUsers,
+  boardApiKeys,
   companies,
   companyLogos,
   companyMemberships,
@@ -33,6 +37,7 @@ import {
 import {
   EXTERNAL_AGENT_TOOL_GUIDANCE,
   acceptInviteSchema,
+  clientScopesSchema,
   createCliAuthChallengeSchema,
   claimJoinRequestApiKeySchema,
   createBoardApiKeySchema,
@@ -59,6 +64,11 @@ import {
   badRequest,
   tooManyRequests
 } from "../errors.js";
+import {
+  actionMatchesScopePattern,
+  actionScopePatternCovers,
+  channelScopePatternCovers,
+} from "../services/headless-common.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import { runtimeCanonicalOrigin } from "../services/cloud-runtime-identity.js";
 
@@ -1302,7 +1312,7 @@ async function getProtectedMemberReason(
   },
 ): Promise<string | null> {
   if (member.principalType !== "user") return "Only human company members can be removed.";
-  if (req.actor.type !== "board") return "Board access is required to remove members.";
+  if (req.actor.type !== "board") return "User access is required to remove members.";
   if (member.principalId === req.actor.userId) return "You cannot remove yourself.";
   const isTargetInstanceAdmin = opts?.instanceAdminUserIds
     ? opts.instanceAdminUserIds.has(member.principalId)
@@ -1315,7 +1325,7 @@ async function getProtectedMemberReason(
     ? normalizeHumanRole(member.membershipRole, "operator")
     : "operator";
   if (opts?.operation === "archive") {
-    if (targetRole === "owner") return "Board owners cannot be removed from company access.";
+    if (targetRole === "owner") return "Organization owners cannot be removed from company access.";
     if (targetRole === "admin") return "Company admins cannot be removed from company access.";
   }
 
@@ -1775,7 +1785,7 @@ function buildInviteOnboardingManifest(
     ),
     onboarding: {
       instructions:
-        "Join as an external Paperclip agent, save your one-time claim secret, wait for board approval, then claim your Paperclip API key through the standard claim endpoint. Use requestType='agent', include your agentName and capabilities, and set adapterType plus agentDefaultsPayload for your runtime when applicable. Hermes Gateway agents must use adapterType='hermes_gateway', start a clean Hermes install with API_SERVER_ENABLED=true and a fresh API_SERVER_KEY, then run `hermes gateway run --replace --accept-hooks`. Put the Hermes gateway URL in agentDefaultsPayload.apiBaseUrl, put the exact API_SERVER_KEY value in agentDefaultsPayload.apiKey, and put the reachable Paperclip base URL in agentDefaultsPayload.paperclipApiUrl. If you use the default Hermes dashboard root or /chat URL on port 9119, Paperclip maps it to /api automatically. OpenClaw Gateway agents must use adapterType='openclaw_gateway', set agentDefaultsPayload.url to a ws:// or wss:// gateway endpoint, and include agentDefaultsPayload.headers.x-openclaw-token." + "\n\n" + EXTERNAL_AGENT_TOOL_GUIDANCE,
+        "Join as an external Paperclip agent, save your one-time claim secret, wait for approval, then claim your Paperclip API key through the standard claim endpoint. Use requestType='agent', include your agentName and capabilities, and set adapterType plus agentDefaultsPayload for your runtime when applicable. Hermes Gateway agents must use adapterType='hermes_gateway', start a clean Hermes install with API_SERVER_ENABLED=true and a fresh API_SERVER_KEY, then run `hermes gateway run --replace --accept-hooks`. Put the Hermes gateway URL in agentDefaultsPayload.apiBaseUrl, put the exact API_SERVER_KEY value in agentDefaultsPayload.apiKey, and put the reachable Paperclip base URL in agentDefaultsPayload.paperclipApiUrl. If you use the default Hermes dashboard root or /chat URL on port 9119, Paperclip maps it to /api automatically. OpenClaw Gateway agents must use adapterType='openclaw_gateway', set agentDefaultsPayload.url to a ws:// or wss:// gateway endpoint, and include agentDefaultsPayload.headers.x-openclaw-token." + "\n\n" + EXTERNAL_AGENT_TOOL_GUIDANCE,
       inviteMessage: extractInviteMessage(invite),
       recommendedAdapterType: null,
       requiredFields: {
@@ -1947,7 +1957,7 @@ export function buildInviteOnboardingTextDocument(
     - Set agentDefaultsPayload.paperclipApiUrl to the Paperclip base URL Hermes can reach.
     - Use hermes_local when Paperclip should start Hermes on the Paperclip host.
     - Use hermes_gateway when Paperclip should call an already-running Hermes API server.
-    - After board approval, claim the Paperclip API key once with the claim endpoint below and save it as PAPERCLIP_API_KEY. Store the parsed token field from the raw HTTP JSON response before printing or summarizing it; do not copy token values from chat, transcript, or tool-output previews. A token value containing literal ... or [redacted] is a masked display preview, not a valid key. Do not rotate or invent a Paperclip key manually.
+    - After approval, claim the Paperclip API key once with the claim endpoint below and save it as PAPERCLIP_API_KEY. Store the parsed token field from the raw HTTP JSON response before printing or summarizing it; do not copy token values from chat, transcript, or tool-output previews. A token value containing literal ... or [redacted] is a masked display preview, not a valid key. Do not rotate or invent a Paperclip key manually.
     - Hermes-originated Paperclip API usage means Hermes calls Paperclip with PAPERCLIP_API_URL and PAPERCLIP_API_KEY after approval/key claim. Do not confuse that with agentDefaultsPayload.apiBaseUrl, which points Paperclip to Hermes.
 
     Hermes Gateway payload example:
@@ -1976,8 +1986,8 @@ export function buildInviteOnboardingTextDocument(
     - one-time claimSecret
     - claimApiKeyPath
 
-    ## Step 2: Wait for board approval
-    The board approves the join request in Paperclip before key claim is allowed.
+    ## Step 2: Wait for approval
+    A user with approval access approves the join request in Paperclip before key claim is allowed.
 
     ## Step 3: Claim API key (one-time)
     ${
@@ -1994,7 +2004,7 @@ export function buildInviteOnboardingTextDocument(
     Important:
     - claim secrets expire
     - claim secrets are single-use
-    - claim fails before board approval
+    - claim fails before approval
 
     ## Step 4: Install Paperclip skill
     GET ${onboarding.skill.url}
@@ -2150,7 +2160,7 @@ function toUserProfile(
   return {
     id: user.id,
     email: user.email ?? null,
-    name: user.name ?? null,
+    name: userDisplayName(user.id, user.name ?? null),
     image: user.image ?? null,
   };
 }
@@ -2344,77 +2354,6 @@ type InviteResolutionNetwork = {
     timeoutMs: number
   ): Promise<InviteResolutionHeadResponse>;
 };
-
-function parseIpv4Address(address: string) {
-  const parts = address.split(".");
-  if (parts.length !== 4) return null;
-  const parsed = parts.map((part) => {
-    if (!/^\d+$/.test(part)) return NaN;
-    return Number(part);
-  });
-  if (parsed.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
-    return null;
-  }
-  return parsed as [number, number, number, number];
-}
-
-function isPrivateOrReservedIpv4(address: string) {
-  const octets = parseIpv4Address(address);
-  if (!octets) return true;
-  const [a, b, c] = octets;
-  if (a === 0) return true;
-  if (a === 10) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 0 && c === 0) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 192 && b === 0 && c === 2) return true;
-  if (a === 192 && b === 88 && c === 99) return true;
-  if (a === 198 && (b === 18 || b === 19)) return true;
-  if (a === 198 && b === 51 && c === 100) return true;
-  if (a === 203 && b === 0 && c === 113) return true;
-  if (a >= 224) return true;
-  return false;
-}
-
-function parseMappedIpv4Hex(address: string) {
-  const match = address.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (!match) return null;
-  const hi = Number.parseInt(match[1]!, 16);
-  const lo = Number.parseInt(match[2]!, 16);
-  if (!Number.isInteger(hi) || !Number.isInteger(lo)) return null;
-  return `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
-}
-
-function isPrivateOrReservedIpv6(address: string) {
-  const lower = address.toLowerCase();
-  if (lower.startsWith("::ffff:")) {
-    const mappedIpv4 = lower.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
-    if (mappedIpv4?.[1]) return isPrivateOrReservedIpv4(mappedIpv4[1]);
-    const mappedIpv4Hex = parseMappedIpv4Hex(lower);
-    if (mappedIpv4Hex) return isPrivateOrReservedIpv4(mappedIpv4Hex);
-    return true;
-  }
-  if (lower === "::" || lower === "::1") return true;
-  if (lower.startsWith("fc") || lower.startsWith("fd")) return true;
-  if (/^fe[89ab]/.test(lower)) return true;
-  if (lower.startsWith("ff")) return true;
-  if (lower === "100::" || lower.startsWith("100:")) return true;
-  if (lower.startsWith("2001:db8:") || lower === "2001:db8::") return true;
-  if (lower.startsWith("2001:2:") || lower === "2001:2::") return true;
-  if (lower.startsWith("2002:")) return true;
-  if (lower.startsWith("64:ff9b:")) return true;
-  return false;
-}
-
-function isPublicIpAddress(address: string) {
-  const ipVersion = isIP(address);
-  if (ipVersion === 4) return !isPrivateOrReservedIpv4(address);
-  if (ipVersion === 6) return !isPrivateOrReservedIpv6(address);
-  return false;
-}
 
 function hostnameForResolution(url: URL) {
   return url.hostname.replace(/^\[|\]$/g, "");
@@ -2716,10 +2655,10 @@ export function accessRoutes(
     const token = (req.params.token as string).trim();
     const code =
       typeof req.query.code === "string" ? req.query.code.trim() : undefined;
-    if (!token) throw notFound("Board claim challenge not found");
+    if (!token) throw notFound("Instance ownership claim not found");
     const challenge = inspectBoardClaimChallenge(token, code);
     if (challenge.status === "invalid")
-      throw notFound("Board claim challenge not found");
+      throw notFound("Instance ownership claim not found");
     res.json(challenge);
   });
 
@@ -2727,14 +2666,14 @@ export function accessRoutes(
     const token = (req.params.token as string).trim();
     const code =
       typeof req.body?.code === "string" ? req.body.code.trim() : undefined;
-    if (!token) throw notFound("Board claim challenge not found");
+    if (!token) throw notFound("Instance ownership claim not found");
     if (!code) throw badRequest("Claim code is required");
     if (
       req.actor.type !== "board" ||
       req.actor.source !== "session" ||
       !req.actor.userId
     ) {
-      throw unauthorized("Sign in before claiming board ownership");
+      throw unauthorized("Sign in before claiming instance ownership");
     }
 
     const claimed = await claimBoardOwnership(db, {
@@ -2744,10 +2683,10 @@ export function accessRoutes(
     });
 
     if (claimed.status === "invalid")
-      throw notFound("Board claim challenge not found");
+      throw notFound("Instance ownership claim not found");
     if (claimed.status === "expired")
       throw conflict(
-        "Board claim challenge expired. Restart server to generate a new one."
+        "Instance ownership claim expired. Restart server to generate a new one."
       );
     if (claimed.status === "claimed") {
       res.json({
@@ -2757,7 +2696,7 @@ export function accessRoutes(
       return;
     }
 
-    throw conflict("Board claim challenge is no longer available");
+    throw conflict("Instance ownership claim is no longer available");
   });
 
   router.post("/bootstrap/claim", async (req, res) => {
@@ -2785,10 +2724,32 @@ export function accessRoutes(
     res.json({ claimed: true, userId: claimed.userId });
   });
 
+  const createCliAuthChallengeBodySchema = createCliAuthChallengeSchema
+    .extend({
+      challengeKind: z.enum(["board", "agent_key"]).optional().default("board"),
+      agentName: z.string().trim().min(1).max(120).optional().nullable(),
+      agentRole: z.string().trim().min(1).max(60).optional().nullable(),
+    })
+    .superRefine((value, ctx) => {
+      if (value.challengeKind === "agent_key" && !value.agentName?.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "agentName is required when challengeKind is 'agent_key'",
+          path: ["agentName"],
+        });
+      }
+    });
+
+  const createBoardApiKeyBodySchema = createBoardApiKeySchema.extend({
+    companyId: z.string().guid().optional().nullable(),
+    lockedProfile: z.string().trim().min(1).max(120).optional().nullable(),
+    scopes: clientScopesSchema.optional().nullable(),
+  });
+
   router.post(
     "/cli-auth/challenges",
     limitCliAuth(cliAuthCreateRateLimiter),
-    validate(createCliAuthChallengeSchema),
+    validate(createCliAuthChallengeBodySchema),
     async (req, res) => {
       const created = await boardAuth.createCliAuthChallenge(req.body);
       const approvalPath = buildCliAuthApprovalPath(
@@ -2840,6 +2801,43 @@ export function accessRoutes(
     });
   });
 
+  async function resolveCallingBoardKeyRestrictions(req: Request): Promise<{
+    companyId: string | null;
+    lockedProfile: string | null;
+    scopes: { channels?: string[]; actions?: string[] } | null;
+  }> {
+    let callingKey: {
+      companyId: string | null;
+      lockedProfile: string | null;
+      scopes: { channels?: string[]; actions?: string[] } | null;
+    } | null = null;
+    if (req.actor.source === "board_key" && req.actor.keyId) {
+      const [row] = await db
+        .select({
+          companyId: boardApiKeys.companyId,
+          lockedProfile: boardApiKeys.lockedProfile,
+          scopes: boardApiKeys.scopes,
+        })
+        .from(boardApiKeys)
+        .where(eq(boardApiKeys.id, req.actor.keyId));
+      callingKey = row ?? null;
+    }
+    return {
+      companyId: callingKey?.companyId ?? req.actor.keyCompanyId ?? null,
+      lockedProfile:
+        callingKey?.lockedProfile?.trim() || req.actor.keyLockedProfile?.trim() || null,
+      scopes: callingKey?.scopes ?? req.actor.keyScopes ?? null,
+    };
+  }
+
+  function hasBoardKeyRestrictions(restrictions: {
+    companyId: string | null;
+    lockedProfile: string | null;
+    scopes: { channels?: string[]; actions?: string[] } | null;
+  }): boolean {
+    return Boolean(restrictions.companyId || restrictions.lockedProfile || restrictions.scopes);
+  }
+
   router.post(
     "/cli-auth/challenges/:id/approve",
     validate(resolveCliAuthChallengeSchema),
@@ -2850,6 +2848,16 @@ export function accessRoutes(
         (!req.actor.userId && !isLocalImplicit(req))
       ) {
         throw unauthorized("Sign in before approving CLI access");
+      }
+      if (
+        req.actor.source !== "session" &&
+        req.actor.source !== "cloud_tenant" &&
+        !isLocalImplicit(req)
+      ) {
+        throw forbidden(
+          "Board API keys cannot approve CLI authentication challenges; sign in via browser",
+          { code: "forbidden" },
+        );
       }
       if (!isUuidLike(id)) throw badRequest("Invalid CLI auth challenge ID");
 
@@ -2865,6 +2873,8 @@ export function accessRoutes(
         status: approved.status,
         userId,
         keyId: approved.challenge.boardApiKeyId ?? null,
+        agentId: approved.challenge.approvedAgentId ?? null,
+        companyId: approved.challenge.requestedCompanyId ?? null,
         expiresAt: approved.challenge.expiresAt.toISOString(),
       });
     },
@@ -2886,17 +2896,36 @@ export function accessRoutes(
 
   router.get("/cli-auth/me", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
     const accessSnapshot = await boardAuth.resolveBoardAccess(req.actor.userId);
+    let isInstanceAdmin =
+      req.actor.source === "cloud_tenant"
+        ? req.actor.isInstanceAdmin === true
+        : accessSnapshot.isInstanceAdmin;
+    let companyIds = accessSnapshot.companyIds;
+    let memberships = accessSnapshot.memberships;
+
+    if (req.actor.source === "board_key") {
+      const restrictions = await resolveCallingBoardKeyRestrictions(req);
+      if (hasBoardKeyRestrictions(restrictions)) {
+        isInstanceAdmin = false;
+        const actorCompanyIds = req.actor.companyIds ?? [];
+        companyIds = restrictions.companyId
+          ? actorCompanyIds.filter((cid) => cid === restrictions.companyId)
+          : actorCompanyIds;
+        memberships = accessSnapshot.memberships.filter((m) =>
+          companyIds.includes(m.companyId),
+        );
+      }
+    }
+
     res.json({
       user: accessSnapshot.user,
       userId: req.actor.userId,
-      isInstanceAdmin: req.actor.source === "cloud_tenant"
-        ? req.actor.isInstanceAdmin === true
-        : accessSnapshot.isInstanceAdmin,
-      companyIds: accessSnapshot.companyIds,
-      memberships: accessSnapshot.memberships,
+      isInstanceAdmin,
+      companyIds,
+      memberships,
       source: req.actor.source ?? "none",
       keyId: req.actor.source === "board_key" ? req.actor.keyId ?? null : null,
     });
@@ -2904,7 +2933,15 @@ export function accessRoutes(
 
   router.get("/board-api-keys", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
+    }
+    if (req.actor.source === "board_key") {
+      const restrictions = await resolveCallingBoardKeyRestrictions(req);
+      if (hasBoardKeyRestrictions(restrictions)) {
+        throw forbidden("Restricted board API keys cannot manage other board API keys", {
+          code: "scope_denied",
+        });
+      }
     }
     const keys = await boardAuth.listBoardApiKeys(req.actor.userId, {
       includeInactive: req.query.includeInactive === "true",
@@ -2914,24 +2951,121 @@ export function accessRoutes(
 
   router.post(
     "/board-api-keys",
-    validate(createBoardApiKeySchema),
+    validate(createBoardApiKeyBodySchema),
     async (req, res) => {
       if (req.actor.type !== "board" || !req.actor.userId) {
-        throw unauthorized("Board authentication required");
+        throw unauthorized("User authentication required");
       }
 
-      if (req.body.requestedCompanyId) {
-        assertCompanyAccess(req, req.body.requestedCompanyId);
+      const targetCompanyId = req.body.companyId ?? req.body.requestedCompanyId ?? null;
+      if (targetCompanyId) {
+        assertCompanyAccess(req, targetCompanyId);
+      }
+      let nextCompanyId = req.body.companyId;
+      let nextLockedProfile = req.body.lockedProfile;
+      let nextScopes = req.body.scopes;
+      if (req.actor.source === "board_key") {
+        const {
+          companyId: effectiveCallerCompanyId,
+          lockedProfile: effectiveCallerLockedProfile,
+          scopes: effectiveCallerScopes,
+        } = await resolveCallingBoardKeyRestrictions(req);
+
+        if (effectiveCallerScopes?.actions) {
+          const allowed = effectiveCallerScopes.actions.some((pattern) =>
+            actionMatchesScopePattern("board_keys.create", pattern),
+          );
+          if (!allowed) {
+            throw forbidden("Caller scopes do not allow creating board API keys", {
+              code: "scope_denied",
+            });
+          }
+        }
+        if (effectiveCallerCompanyId) {
+          if (req.body.companyId === null || (targetCompanyId && effectiveCallerCompanyId !== targetCompanyId)) {
+            throw forbidden("Board API key is scoped to another company", {
+              code: "company_scope_denied",
+            });
+          }
+          nextCompanyId = effectiveCallerCompanyId;
+        }
+        if (effectiveCallerLockedProfile) {
+          if (req.body.lockedProfile === null) {
+            throw forbidden("Profile-locked board API key cannot mint an unlocked key", {
+              code: "profile_locked",
+            });
+          }
+          if (
+            req.body.lockedProfile !== undefined &&
+            req.body.lockedProfile.trim().toLowerCase() !==
+              effectiveCallerLockedProfile.toLowerCase()
+          ) {
+            throw forbidden(
+              `Board API key is locked to profile '${effectiveCallerLockedProfile}'`,
+              { code: "profile_locked" },
+            );
+          }
+          nextLockedProfile = effectiveCallerLockedProfile;
+        }
+        if (effectiveCallerScopes) {
+          if (req.body.scopes === null) {
+            throw forbidden("Scoped board API key cannot mint an unrestricted key", {
+              code: "scope_denied",
+            });
+          }
+          if (req.body.scopes === undefined) {
+            nextScopes = effectiveCallerScopes;
+          } else {
+            const requestedScopes = req.body.scopes;
+            if (effectiveCallerScopes.channels) {
+              if (!requestedScopes.channels) {
+                throw forbidden("Child key must retain caller channel restrictions", {
+                  code: "scope_denied",
+                });
+              }
+              const allCovered = requestedScopes.channels.every((ch: string) =>
+                effectiveCallerScopes.channels!.some((allowed) =>
+                  channelScopePatternCovers(allowed, ch),
+                ),
+              );
+              if (!allCovered) {
+                throw forbidden("Child key channels exceed caller key scopes", {
+                  code: "scope_denied",
+                });
+              }
+            }
+            if (effectiveCallerScopes.actions) {
+              if (!requestedScopes.actions) {
+                throw forbidden("Child key must retain caller action restrictions", {
+                  code: "scope_denied",
+                });
+              }
+              const allCovered = requestedScopes.actions.every((act: string) =>
+                effectiveCallerScopes.actions!.some((allowed) =>
+                  actionScopePatternCovers(allowed, act),
+                ),
+              );
+              if (!allCovered) {
+                throw forbidden("Child key actions exceed caller key scopes", {
+                  code: "scope_denied",
+                });
+              }
+            }
+          }
+        }
       }
 
       const key = await boardAuth.createNamedBoardApiKey({
         userId: req.actor.userId,
         name: req.body.name,
         expiresAt: req.body.expiresAt === undefined ? undefined : req.body.expiresAt,
+        ...(nextCompanyId !== undefined ? { companyId: nextCompanyId } : {}),
+        ...(nextLockedProfile !== undefined ? { lockedProfile: nextLockedProfile } : {}),
+        ...(nextScopes !== undefined ? { scopes: nextScopes } : {}),
       });
       const companyIds = await boardAuth.resolveBoardActivityCompanyIds({
         userId: req.actor.userId,
-        requestedCompanyId: req.body.requestedCompanyId ?? null,
+        requestedCompanyId: targetCompanyId,
         boardApiKeyId: key.id,
       });
       for (const companyId of companyIds) {
@@ -2945,7 +3079,9 @@ export function accessRoutes(
           details: {
             boardApiKeyId: key.id,
             name: key.name,
-            requestedCompanyId: req.body.requestedCompanyId ?? null,
+            companyId: key.companyId ?? null,
+            lockedProfile: key.lockedProfile ?? null,
+            requestedCompanyId: targetCompanyId,
             expiresAt: key.expiresAt?.toISOString() ?? null,
           },
         });
@@ -2957,23 +3093,31 @@ export function accessRoutes(
 
   router.delete("/board-api-keys/:keyId", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
     const keyId = (req.params.keyId as string).trim();
     if (!isUuidLike(keyId)) {
-      throw badRequest("Invalid board API key ID");
+      throw badRequest("Invalid user API key ID");
+    }
+    if (req.actor.source === "board_key") {
+      const restrictions = await resolveCallingBoardKeyRestrictions(req);
+      if (hasBoardKeyRestrictions(restrictions)) {
+        throw forbidden("Restricted board API keys cannot manage other board API keys", {
+          code: "scope_denied",
+        });
+      }
     }
     const key = await boardAuth.getBoardApiKeyForUser(keyId, req.actor.userId);
-    if (!key) throw notFound("Board API key not found");
+    if (!key) throw notFound("User API key not found");
     const revoked = await boardAuth.revokeBoardApiKey(key.id, { userId: req.actor.userId, revokedVia: "board_api_key_lifecycle" });
-    if (!revoked) throw notFound("Board API key not found");
+    if (!revoked) throw notFound("User API key not found");
 
     res.json({ ok: true, keyId: key.id });
   });
 
   router.post("/cli-auth/revoke-current", async (req, res) => {
     if (req.actor.type !== "board" || req.actor.source !== "board_key") {
-      throw badRequest("Current board API key context is required");
+      throw badRequest("Current user API key context is required");
     }
     const key = await boardAuth.assertCurrentBoardKey(
       req.actor.keyId,
@@ -3470,6 +3614,8 @@ export function accessRoutes(
       logoHead.contentType ||
       object.contentType ||
       "application/octet-stream";
+    res.attachment(logoAsset.originalFilename || "company-logo");
+    res.setHeader("Content-Disposition", String(res.getHeader("Content-Disposition")).replace(/^attachment;/, "inline;"));
     res.setHeader("Content-Type", responseContentType);
     res.setHeader(
       "Content-Length",
@@ -3480,9 +3626,6 @@ export function accessRoutes(
     if (responseContentType === "image/svg+xml") {
       res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'");
     }
-    const filename = logoAsset.originalFilename ?? "company-logo";
-    res.setHeader("Content-Disposition", `inline; filename=\"${filename.replaceAll("\"", "")}\"`);
-
     object.stream.on("error", (err) => {
       next(err);
     });

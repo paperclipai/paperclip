@@ -255,6 +255,25 @@ describe("shared Runner execution driver", () => {
     const connection = await driver.controlPlaneRegistration!(authority);
     await expect(connection.ready!()).rejects.toThrow("process_identity_invalid");
   });
+
+  it("waits for remote process dispatch before marking direct outbound registration ready", async () => {
+    let started!: () => void;
+    const processStarted = new Promise<void>(resolve => { started = resolve; });
+    const driver = createNativeRunnerExecutionDriver({
+      target: sandbox(false), binding, runnerPublicUrl: "wss://core.example",
+      prepareRemote: async () => {}, processStarted,
+    });
+    const connection = await driver.controlPlaneRegistration!(authority);
+    expect(connection.connection?.mode).toBe("connect");
+    expect(connection.ready).toBeTypeOf("function");
+    let readyResolved = false;
+    const readyPromise = connection.ready!().then(() => { readyResolved = true; });
+    await Promise.resolve();
+    expect(readyResolved).toBe(false);
+    started();
+    await readyPromise;
+    expect(readyResolved).toBe(true);
+  });
 });
 
 it("validates connectivity before resolving provider artifacts without acquiring an ingress endpoint", async () => {

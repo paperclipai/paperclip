@@ -93,7 +93,7 @@ describe("heartbeat list connection recovery", () => {
     for (const attempt of test.attempts) {
       expect(attempt.params).toEqual(options.agent ? [companyId, agentId] : [companyId]);
       expect(attempt.limit).toBe(options.limit ?? 200);
-      expect(attempt.order).toEqual(['"heartbeat_runs"."created_at" desc']);
+      expect(attempt.order).toEqual(['"heartbeat_runs"."created_at" desc', '"heartbeat_runs"."id" desc']);
       expect("resultSummary" in attempt.fields).toBe(!options.summary && options.encoding === "UTF8");
       expect(attempt.fields).toEqual(test.attempts[0].fields);
     }
@@ -130,6 +130,7 @@ describe.each([
   it("rebuilds the base lookup and enriches only the successful result", async () => {
     const test = fixture({ failures: { issues: [disconnected(), disconnected("CONNECT_TIMEOUT")] } });
     await expect(read(test.db)).resolves.toEqual({ ...test.row,
+      kvLabels: { ready: "" },
       labels: [{ id: "label-1", name: "Ready" }], labelIds: ["label-1"], watchdog: null });
     expect(test.select).toHaveBeenCalledTimes(5);
     expect(test.attempts.map((attempt) => attempt.table))

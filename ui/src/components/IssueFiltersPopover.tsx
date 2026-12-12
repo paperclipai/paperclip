@@ -5,18 +5,23 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Bot, Check, Filter, Search, User, X } from "lucide-react";
+import { resolveAsanaLabelSwatch } from "@paperclipai/shared";
 import { PriorityIcon } from "./PriorityIcon";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
 import { StatusIcon } from "./StatusIcon";
 import {
   defaultIssueFilterState,
+  displayLabelForCatalogFilterOption,
   externalObjectFilterLabel,
   externalObjectFilterOrder,
+  filterTokenForCatalogLabel,
   issueFilterArraysEqual,
   issueFilterLabel,
   issuePriorityOrder,
   issueQuickFilterPresets,
   issueStatusOrder,
+  issueUpdatedWithinOptions,
+  issueUpdatedWithinPatch,
   searchIssueFilterOptions,
   toggleIssueFilterValue,
   type IssueFilterState,
@@ -27,6 +32,7 @@ import { formatAssigneeUserLabel } from "../lib/assignees";
 import type { InboxApprovalFilter, InboxCategoryFilter } from "../lib/inbox";
 import { cn } from "../lib/utils";
 import { IssueFilterPanel } from "./IssueFilterPanel";
+import { IssueUpdatedRangeInputs } from "./IssueUpdatedRangeInputs";
 import { FlyoutAppearanceProvider } from "./ui/flyout";
 
 type AgentOption = {
@@ -71,9 +77,8 @@ const INBOX_CATEGORY_OPTIONS: ReadonlyArray<[InboxCategoryFilter, string]> = [
 ];
 
 const INBOX_APPROVAL_STATUS_OPTIONS: ReadonlyArray<[InboxApprovalFilter, string]> = [
-  ["all", "All approval statuses"],
   ["actionable", "Needs action"],
-  ["resolved", "Resolved"],
+  ["resolved", "Resolved (history)"],
 ];
 
 const SEARCHABLE_FILTER_THRESHOLD = 6;
@@ -151,7 +156,10 @@ export function IssueFiltersPopover({
     [projects, projectSearch],
   );
   const visibleLabels = useMemo(
-    () => searchIssueFilterOptions(labels, labelSearch, (option) => option.name),
+    () =>
+      searchIssueFilterOptions(labels, labelSearch, (option) =>
+        displayLabelForCatalogFilterOption(option),
+      ),
     [labels, labelSearch],
   );
   const creatorOptions = creators ?? [];
@@ -208,6 +216,7 @@ export function IssueFiltersPopover({
         </Button>
       </PopoverTrigger>
       <PopoverContent
+        collisionPadding={8}
         aria-label="Filters"
         align="end"
         className={refreshed ? "task-filters-popover" : streamlined
@@ -311,6 +320,31 @@ export function IssueFiltersPopover({
                 );
               })}
             </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <span className="text-xs text-muted-foreground">Updated</span>
+            <div className="flex flex-wrap gap-1.5" data-filter-options="updated">
+              {issueUpdatedWithinOptions.map((option) => {
+                const isActive = (state.updatedWithin ?? null) === option.value;
+                return (
+                  <button
+                    key={option.label}
+                    type="button"
+                    aria-pressed={isActive}
+                    className={`rounded-full border px-2.5 py-1 text-xs transition-colors ${
+                      isActive
+                        ? "border-primary bg-primary text-primary-foreground"
+                        : "border-border text-muted-foreground hover:border-foreground/30 hover:text-foreground"
+                    }`}
+                    onClick={() => onChange(issueUpdatedWithinPatch(isActive ? null : option.value))}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+            {state.updatedWithin === "custom" ? <IssueUpdatedRangeInputs state={state} onChange={onChange} /> : null}
           </div>
 
           <div className="border-t border-border" />
@@ -472,16 +506,26 @@ export function IssueFiltersPopover({
                     <FilterOptionSearch value={labelSearch} onChange={setLabelSearch} label="Labels" />
                   ) : null}
                   <div data-filter-options="labels" className={streamlined ? "space-y-0.5" : "max-h-32 space-y-0.5 overflow-y-auto"}>
-                    {(streamlined ? visibleLabels : labels).map((label) => (
-                      <label key={label.id} className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1 hover:bg-accent/50">
-                        <Checkbox
-                          checked={state.labels.includes(label.id)}
-                          onCheckedChange={() => onChange({ labels: toggleIssueFilterValue(state.labels, label.id) })}
-                        />
-                        <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: label.color }} />
-                        <span className="text-sm">{label.name}</span>
-                      </label>
-                    ))}
+                    {(streamlined ? visibleLabels : labels).map((label) => {
+                      const token = filterTokenForCatalogLabel(label);
+                      const swatch = resolveAsanaLabelSwatch(label.color);
+                      return (
+                        <label key={label.id} className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1 hover:bg-accent/50">
+                          <Checkbox
+                            checked={state.labels.includes(token)}
+                            onCheckedChange={() => onChange({ labels: toggleIssueFilterValue(state.labels, token) })}
+                          />
+                          <span
+                            data-label-swatch={swatch?.id}
+                            className={cn(
+                              "h-2.5 w-2.5 shrink-0 rounded-sm",
+                              swatch ? "unified-label-dot" : "border border-border bg-muted",
+                            )}
+                          />
+                          <span className="text-sm">{displayLabelForCatalogFilterOption(label)}</span>
+                        </label>
+                      );
+                    })}
                   </div>
                 </div>
               ) : null}

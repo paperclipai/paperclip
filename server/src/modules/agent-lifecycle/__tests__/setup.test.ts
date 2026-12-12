@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { agents, companies, companyMemberships, principalPermissionGrants, environments, plugins, createDb, type Db } from "@paperclipai/db";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createAgentLifecycle, configureAgentLifecycle, createAgentLifecycleEffects } from "../../../services/agent-lifecycle.js";
 import { agentService as agentConfiguration } from "../../../services/agents.js";
@@ -20,7 +20,9 @@ const support = await getEmbeddedPostgresTestSupport();
   let db: Db;
   let companyId: string;
   const workers: ReturnType<typeof configureAgentLifecycle>[] = [];
+  const releases: (() => void)[] = [];
   beforeAll(async () => { database = await startEmbeddedPostgresTestDatabase("paperclip-agent-setup-"); db = createDb(database.connectionString); }, 90_000);
+  afterEach(() => { for (const release of releases.splice(0)) release(); });
   afterAll(async () => { for (const work of workers) await work.stop(); await database?.cleanup(); });
   beforeEach(async () => {
     for (const work of workers) await work.stop();
@@ -57,18 +59,31 @@ const support = await getEmbeddedPostgresTestSupport();
     await expect(lifecycle.requestHire(companyId, { id, name: "Early agent" }, { setupAgentId: id })).rejects.toThrow("no longer available");
   });
 
-  it("prepares agent-dependent drafts, stays idle until finish, and invalidates changed environments", async () => {
+  async function agentEnvironment(hold?: () => Promise<unknown>) {
     const pluginId = randomUUID(), environmentId = randomUUID();
     await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: "agent-environment-test", version: "1.0.0", status: "ready",
       manifestJson: { agentLifecycle: true, capabilities: ["agents.lifecycle.manage", "environment.drivers.register"],
-        environmentDrivers: [{ driverKey: "tasks", requiresAgent: true, supportsTasks: true }] } as never });
-    await db.insert(environments).values({ id: environmentId, name: "Agent-owned test computer", driver: "plugin", status: "active",
-      config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} } });
-    const call = vi.fn(async (_id, _method, input) => ({ operationId: input.operationId, version: input.version, status: "complete" }));
+        environmentDrivers: ["tasks", "desktop"].map(driverKey => ({ driverKey, requiresAgent: true, supportsTasks: true })) } as never });
+    const environment = async (id: string, driverKey: string) => {
+      await db.insert(environments).values({ id, name: `Agent-owned ${id}`, driver: "plugin", status: "active",
+        config: { pluginKey: pluginId, driverKey, driverConfig: {} } });
+      return id;
+    };
+    await environment(environmentId, "tasks");
+    const call = vi.fn(async (_id, _method, input) => {
+      if (input.phase === "preparing") await hold?.();
+      return { operationId: input.operationId, version: input.version, status: "complete" };
+    });
+    const runHost = vi.fn<LifecycleDriver["runHost"]>(async () => "complete");
     const driver = createLifecycleDriver(db, { call } as never);
-    const runHost = vi.fn(async () => "complete" as const);
-    const work = configureAgentLifecycle(db, { ...driver, requiredPluginIds: async () => [pluginId], runHost });
+    const work = configureAgentLifecycle(db, { ...driver, runHost });
     workers.push(work);
+    const phases = () => call.mock.calls.map(([, , request]) => request.phase);
+    return { pluginId, environmentId, environment, call, runHost, work, phases };
+  }
+
+  it("prepares agent-dependent drafts, stays idle until finish, and invalidates changed environments", async () => {
+    const { environmentId, call, runHost, work } = await agentEnvironment();
     const lifecycle = createAgentLifecycle(db);
     const id = randomUUID();
     const input = { id, name: "Early computer", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" }, defaultEnvironmentId: environmentId };
@@ -128,6 +143,92 @@ const support = await getEmbeddedPostgresTestSupport();
     await work.process(draft.id);
     expect(await current(draft.id)).toMatchObject({ lifecycleState: "paused", lifecycleHolds: ["setup"] });
     expect(runHost).not.toHaveBeenCalled();
+  });
+
+  it("keeps a prepared draft prepared while its harness, model, sign-in and instructions change", async () => {
+    const { environmentId, environment, work, phases } = await agentEnvironment();
+    const lifecycle = createAgentLifecycle(db);
+    const id = randomUUID();
+    await lifecycle.requestHire(companyId, { id, name: "Prepared", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "codex" }, defaultEnvironmentId: environmentId }, { setupOnly: true, runnerResolved: true });
+    await work.process(id);
+    const prepared = await current(id);
+    expect(prepared.lifecycleState).toBe("verifying");
+    await lifecycle.updateConfiguration(id, { adapterConfig: { provider: "claude", model: "changed", env: { TOKEN: { type: "plain", value: "saved" } } } });
+    await lifecycle.updateConfiguration(id, { runtimeConfig: { heartbeat: { enabled: false } } });
+    await lifecycle.updateConfiguration(id, { defaultEnvironmentId: await environment(randomUUID(), "tasks") });
+    await work.process(id);
+    expect(await current(id)).toMatchObject({ lifecycleState: "verifying", lifecycleVersion: prepared.lifecycleVersion,
+      lifecycleOperation: { id: prepared.lifecycleOperation!.id } });
+    expect(phases()).toEqual(["preparing"]);
+    await lifecycle.updateConfiguration(id, { defaultEnvironmentId: await environment(randomUUID(), "desktop") });
+    expect((await current(id)).lifecycleState).toBe("preparing");
+    await work.process(id);
+    expect(phases()).toEqual(["preparing", "preparing"]);
+    expect((await current(id)).lifecycleState).toBe("verifying");
+  });
+
+  it("verifies a prepared draft at hire without preparing it again", async () => {
+    const { environmentId, environment, work, phases } = await agentEnvironment();
+    const lifecycle = createAgentLifecycle(db);
+    const hire = async (finalEnvironmentId: string) => {
+      const id = randomUUID();
+      const input = { id, name: "Hired", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" }, defaultEnvironmentId: environmentId };
+      await lifecycle.requestHire(companyId, input, { setupOnly: true, runnerResolved: true });
+      await work.process(id);
+      const prepared = await current(id);
+      await lifecycle.requestHire(companyId, { ...input, adapterConfig: { provider: "claude", model: "chosen" }, status: "idle",
+        defaultEnvironmentId: finalEnvironmentId }, { setupAgentId: id, runnerResolved: true, responsibleUserId: "owner" });
+      return { prepared, hired: await current(id) };
+    };
+    const same = await hire(environmentId);
+    expect(same.hired).toMatchObject({ lifecycleState: "verifying", lifecycleHolds: [], lifecycleOperation: { responsibleUserId: "owner" } });
+    expect(same.hired.lifecycleVersion).toBeGreaterThan(same.prepared.lifecycleVersion);
+    expect(same.hired.lifecycleOperation!.id).not.toBe(same.prepared.lifecycleOperation!.id);
+    await work.process(same.hired.id);
+    expect((await current(same.hired.id)).lifecycleState).toBe("ready");
+    expect(phases()).toEqual(["preparing", "verifying"]);
+    expect((await hire(await environment(randomUUID(), "desktop"))).hired.lifecycleState).toBe("preparing");
+  });
+
+  it("joins the preparation in progress when a draft is edited and hired", async () => {
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const { environmentId, work, phases } = await agentEnvironment(() => { entered(); return held; });
+    releases.push(release);
+    const lifecycle = createAgentLifecycle(db);
+    const id = randomUUID();
+    const input = { id, name: "Joined", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" }, defaultEnvironmentId: environmentId };
+    await lifecycle.requestHire(companyId, input, { setupOnly: true, runnerResolved: true });
+    const processing = work.process(id);
+    await started;
+    const preparing = await current(id);
+    await lifecycle.updateConfiguration(id, { adapterConfig: { provider: "claude" } });
+    await lifecycle.requestHire(companyId, { ...input, adapterConfig: { provider: "claude" }, status: "idle" },
+      { setupAgentId: id, runnerResolved: true, responsibleUserId: "owner" });
+    expect(await current(id)).toMatchObject({ lifecycleState: "preparing", lifecycleHolds: [], lifecycleVersion: preparing.lifecycleVersion,
+      lifecycleOperation: { id: preparing.lifecycleOperation!.id, leaseOwner: preparing.lifecycleOperation!.leaseOwner, responsibleUserId: "owner" } });
+    release();
+    await processing;
+    expect(await current(id)).toMatchObject({ lifecycleState: "ready", lifecycleHolds: [], lifecycleOperation: { responsibleUserId: "owner" } });
+    expect(phases()).toEqual(["preparing", "verifying"]);
+  });
+
+  it("keeps a running verification when only instructions change", async () => {
+    const { environmentId, work } = await agentEnvironment();
+    const lifecycle = createAgentLifecycle(db);
+    const id = randomUUID();
+    await lifecycle.requestHire(companyId, { id, name: "Verified", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "codex", promptTemplate: "Old" }, defaultEnvironmentId: environmentId, status: "idle" }, { runnerResolved: true });
+    await db.update(agents).set({ lifecycleState: "verifying" }).where(eq(agents.id, id));
+    const verifying = await current(id);
+    await lifecycle.updateConfiguration(id, { adapterConfig: { provider: "codex", instructionsBundleMode: "managed",
+      instructionsRootPath: "/managed", instructionsEntryFile: "AGENTS.md", instructionsFilePath: "/managed/AGENTS.md" } });
+    expect(await current(id)).toMatchObject({ lifecycleVersion: verifying.lifecycleVersion,
+      adapterConfig: { instructionsFilePath: "/managed/AGENTS.md" }, lifecycleOperation: { id: verifying.lifecycleOperation!.id } });
+    await lifecycle.updateConfiguration(id, { adapterConfig: { provider: "codex", model: "changed" } });
+    expect((await current(id)).lifecycleVersion).toBe(verifying.lifecycleVersion + 1);
   });
 
   it("lets only the setup creator configure and retry a stopping draft with creation permission", async () => {

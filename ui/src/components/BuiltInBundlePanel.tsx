@@ -262,7 +262,7 @@ export function BuiltInBundlePanel({
   let adapterDetail: string | undefined;
   if (status === "pending_approval") {
     adapterChip = "pending_approval";
-    adapterDetail = "Waiting on board hire approval before this coach can run.";
+    adapterDetail = "Waiting on hire approval before this coach can run.";
   } else if (!adapterReady) {
     adapterChip = "needs_setup";
     adapterDetail = "Pick an adapter this coach can run on.";
