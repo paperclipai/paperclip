@@ -484,6 +484,31 @@ it("returns missing-field guidance before dispatch and accepts an explicit retry
   expect(handler).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ arguments: { key: "sentry-case", taskId } }));
 });
 
+it("advertises Gemini-compatible schemas but validates calls against the original schema", async () => {
+  const inputSchema = {
+    type: "object", required: ["customAnswer"], additionalProperties: false,
+    properties: { customAnswer: { type: "object", required: ["enabled"], properties: { enabled: { const: true } } } },
+  };
+  const handler = vi.fn(async () => ({ ok: true }));
+  const bridge = await startOpenCodeMcpBridge({
+    tools: [{ name: "request_human_input", inputSchema }], handler, toolSchemaDialect: "gemini",
+  });
+  bridges.push(bridge);
+  const listed = await (await rpc(bridge, { id: 1, method: "tools/list" })).json() as {
+    result: { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> };
+  };
+  expect(listed.result.tools.find(tool => tool.name === "request_human_input")?.inputSchema).toMatchObject({
+    properties: { customAnswer: { properties: { enabled: { type: "boolean", description: "Must be true." } } } },
+  });
+  const call = (enabled: unknown, id: string) => rpc(bridge, {
+    id, method: "tools/call", params: { name: "request_human_input", arguments: { customAnswer: { enabled } } },
+  }).then(response => response.json()) as Promise<{ result: { isError?: boolean } }>;
+  expect((await call(false, "rejected")).result.isError).toBe(true);
+  expect(handler).not.toHaveBeenCalled();
+  expect((await call(true, "accepted")).result.isError).toBeFalsy();
+  expect(handler).toHaveBeenCalledOnce();
+});
+
 describe("repeated identical tool input rejections", () => {
   // On some hosts a tool call can arrive with no arguments on every call; the
   // runner corrects the second identical rejection and stops the third.
