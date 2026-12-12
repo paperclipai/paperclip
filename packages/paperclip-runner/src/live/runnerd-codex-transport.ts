@@ -22,7 +22,7 @@ import { configuredEnvironment } from "../configured-environment.js";
 import { githubCredentialEnvironment } from "../github-credential-environment.js";
 import { resolveAcpxProviderMode } from "../drivers/acpx/provider-mode.js";
 import { NATIVE_ASSET_PROVIDERS } from "../drivers/acpx/provider-assets-root.js";
-import { PRECONFIGURED_HOME_KEYS, preconfiguredHomeEnvironment, preconfiguredIdentityEnvironment, preconfiguredCodexHome, usesPreconfiguredHome } from "../drivers/preconfigured-home.js";
+import { normalizeTransportHomeEnvironment, preconfiguredCodexHome, usesPreconfiguredHome } from "../drivers/preconfigured-home.js";
 import { isAcpxCanonicalInputMethod } from "../drivers/acpx/profile-extensions.js";
 import { RunnerdTraceFrameIndex } from "./runnerd-trace-frame-index.js";
 import { waitForWarmAttachmentReadiness } from "./warm-attachment-readiness.js";
@@ -4017,40 +4017,11 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
       sidecarPath, packageRoot, input.options.acpxAgent,
     );
     const acpxAgent = input.options.acpxAgent ?? "codex";
-    const rawEnvironment = input.options.homeMode !== undefined && input.options.homeMode !== "preconfigured" && input.options.environment?.PAPERCLIP_RUNNER_HOME_MODE !== undefined
-      ? (() => {
-          const copy = { ...input.options.environment };
-          delete copy.PAPERCLIP_RUNNER_HOME_MODE;
-          return copy;
-        })()
-      : input.options.environment;
-    const preconfiguredAcpx = input.options.homeMode === "preconfigured" || (input.options.homeMode === undefined && usesPreconfiguredHome(rawEnvironment));
-    const acpxEnvironment = preconfiguredAcpx
-      ? (() => {
-          if (!["claude", "codex"].includes(acpxAgent)) throw new Error("preconfigured_home_unsupported_provider");
-          const source = rawEnvironment ?? process.env;
-          const homes = input.options.runnerFilesystemRoot
-            ? Object.fromEntries(PRECONFIGURED_HOME_KEYS.flatMap(key => source[key] === undefined ? [] : [[key, source[key]!]]))
-            : preconfiguredHomeEnvironment(source);
-          if (!homes.HOME) throw new Error("preconfigured_home_unavailable");
-          return {
-            ...source,
-            ...homes,
-            ...preconfiguredIdentityEnvironment(source, {
-              fallbackToHostUser: input.options.runnerFilesystemRoot === undefined,
-            }),
-            PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
-            ...(acpxAgent === "claude" ? { ACPX_CLAUDE_INCLUDE_USER_SETTINGS: "1" } : {}),
-          };
-        })()
-      : acpxAgent === "claude" && rawEnvironment?.PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME !== undefined
-        ? {
-            ...rawEnvironment,
-            ...preconfiguredIdentityEnvironment(rawEnvironment, {
-              fallbackToHostUser: input.options.runnerFilesystemRoot === undefined,
-            }),
-          }
-        : rawEnvironment;
+    const acpxEnvironment = normalizeTransportHomeEnvironment({
+      ...input.options,
+      provider: "acpx",
+      acpxAgent,
+    });
     const credentialBinding = createAcpxCredentialBinding(
       acpxEnvironment, acpxAgent, input.identity.normalizedSessionId,
     );
@@ -4475,28 +4446,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       throw new Error("acpxMode requires the ACPX provider");
     }
     if (options.provider === "acpx") resolveAcpxProviderMode(options.acpxAgent ?? "codex", options.acpxMode);
-    if (options.homeMode === "preconfigured") {
-      if ((options.provider ?? "codex") !== "codex" && !(options.provider === "acpx" && ["claude", "codex"].includes(options.acpxAgent ?? "codex"))) {
-        throw new Error("preconfigured_home_unsupported_provider");
-      }
-      const source = options.environment ?? process.env;
-      const homes = options.runnerFilesystemRoot ? Object.fromEntries(
-        PRECONFIGURED_HOME_KEYS
-          .flatMap(key => source[key] === undefined ? [] : [[key, source[key]!]]),
-      ) : preconfiguredHomeEnvironment(source);
-      const userIdentity = preconfiguredIdentityEnvironment(source, {
-        fallbackToHostUser: options.runnerFilesystemRoot === undefined,
-      });
-      if (!homes.HOME) throw new Error("preconfigured_home_unavailable");
-      this.options = { ...options, environment: { ...source, ...homes, ...userIdentity,
-        PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
-        ...(options.acpxAgent === "claude" ? { ACPX_CLAUDE_INCLUDE_USER_SETTINGS: "1" } : {}),
-      } };
-    }
-    if (options.homeMode !== "preconfigured" && options.environment?.PAPERCLIP_RUNNER_HOME_MODE !== undefined) {
-      const environment = { ...options.environment };
-      delete environment.PAPERCLIP_RUNNER_HOME_MODE;
-      this.options = { ...options, environment };
+    const normalizedEnvironment = normalizeTransportHomeEnvironment(options);
+    if (normalizedEnvironment !== options.environment) {
+      this.options = { ...options, environment: normalizedEnvironment };
     }
     if (options.adoptExistingRunner && !options.stateDirectory?.trim()) {
       throw new Error("native_adopted_runner_state_directory_required");

@@ -92,10 +92,22 @@ describe("ACPX launch environment", () => {
       HOME: "/Users/operator",
       USER: "operator",
       LOGNAME: "operator-login",
+      ...configuredEnvironmentProjection({ USER: "task-user", LOGNAME: "task-logname", TASK_FLAG: "kept" }),
     }, "claude").env;
     expect(isolated.USER).toBeUndefined();
     expect(isolated.LOGNAME).toBeUndefined();
+    expect(isolated.TASK_FLAG).toBe("kept");
     expect(isolated.CLAUDE_CONFIG_DIR).toBeUndefined();
+    for (const key of ["USER", "LOGNAME"]) {
+      expect(configuredEnvironmentProjection({ [key]: "task-override" })).not.toHaveProperty(key);
+      expect(() => createSanitizedAcpxSpawnInput({ [key]: "task-override", [CONFIGURED_ENVIRONMENT_KEYS]: JSON.stringify([key]) }, "claude")).toThrow("configured environment");
+    }
+    expect(() => createSanitizedAcpxSpawnInput({
+      PATH: "/bin",
+      HOME: "/Users/operator",
+      USER: "-option",
+      PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
+    }, "claude")).toThrow("preconfigured_home_invalid");
   });
   it.each(["claude", "kimi"] as const)("retains %s Runner notification discovery while denying task-supplied overrides", agent => {
     for (const key of ["PAPERCLIP_RUNTIME_NOTIFICATION_CONTEXT", "PAPERCLIP_RUNTIME_NOTIFICATION_HELPER"]) {

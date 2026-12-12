@@ -387,7 +387,12 @@ describe("preconfigured ACPX user identity across controller and runner spawn bo
           acpxAgent: "claude",
           homeMode: "preconfigured",
           runnerFilesystemRoot: "/remote/runtime",
-          environment: { PATH: "/usr/bin:/bin", HOME: "/remote/operator" },
+          environment: {
+            PATH: "/usr/bin:/bin",
+            HOME: home,
+            USER: "controller-account",
+            LOGNAME: "controller-logname",
+          },
         },
         identity,
         codexHome: "/remote/runtime/codex-home",
@@ -395,9 +400,40 @@ describe("preconfigured ACPX user identity across controller and runner spawn bo
         hasRuntimeContext: false,
         acpxSidecarPath: "/verified/provider-pack/dist/cli/acpx-runtime-sidecar.cjs",
       });
-      expect(remoteProviderEnv.HOME).toBe("/remote/operator");
+      expect(remoteProviderEnv.HOME).toBe(home);
       expect(remoteProviderEnv.USER).toBeUndefined();
       expect(remoteProviderEnv.LOGNAME).toBeUndefined();
+
+      // When the remote sidecar prepares the ACPX sandbox on the execution host,
+      // it falls back to that execution host's OS username since controller USER/LOGNAME were stripped.
+      const { preconfiguredLaunchEnvironment } = await import("./drivers/preconfigured-home.js");
+      const remoteSidecarResolved = preconfiguredLaunchEnvironment(remoteProviderEnv, { acpxAgent: "claude" });
+      expect(remoteSidecarResolved.USER).toBe(expectedHostUser);
+      expect(remoteSidecarResolved.LOGNAME).toBe(expectedHostUser);
+
+      // A raw PAPERCLIP_RUNNER_HOME_MODE marker without homeMode: "preconfigured" is stripped even when homeMode is omitted.
+      const markerOnlyEnv = createCapabilityRunnerdProviderEnvironment({
+        provider: "acpx",
+        options: {
+          provider: "acpx",
+          acpxAgent: "claude",
+          environment: {
+            PATH: "/usr/bin:/bin",
+            HOME: home,
+            USER: "ambient-host-user",
+            LOGNAME: "ambient-host-logname",
+            PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
+          },
+        },
+        identity,
+        codexHome: "/isolated/codex-home",
+        runtimeContextPath: "/isolated/runtime-context.json",
+        hasRuntimeContext: false,
+        acpxSidecarPath: "/verified/provider-pack/dist/cli/acpx-runtime-sidecar.cjs",
+      });
+      expect(markerOnlyEnv.PAPERCLIP_RUNNER_HOME_MODE).toBeUndefined();
+      expect(markerOnlyEnv.USER).toBeUndefined();
+      expect(markerOnlyEnv.LOGNAME).toBeUndefined();
 
       const isolatedProviderEnv = createCapabilityRunnerdProviderEnvironment({
         provider: "acpx",

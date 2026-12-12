@@ -3,7 +3,7 @@ import { sanitizeAntigravityEnvironment } from "./antigravity-environment.js";
 import { providerObservabilityEnvironment } from "../agent-observability.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironment, configuredEnvironmentKeys } from "../../configured-environment.js";
 import { PI_CREDENTIAL_NAMES, PI_GENERAL_IAM_CREDENTIAL_NAMES, piCredentialNames } from "./pi-provider-config.js";
-import { PRECONFIGURED_HOME_KEYS, PRECONFIGURED_IDENTITY_KEYS, usesPreconfiguredHome } from "../preconfigured-home.js";
+import { PRECONFIGURED_HOME_KEYS, PRECONFIGURED_IDENTITY_KEYS, preconfiguredIdentityEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
 import type { QualifiedAcpxAgent } from "./qualified-profiles.js";
 
 export const ACPX_CREDENTIAL_BINDING_ENV = "PAPERCLIP_ACPX_CREDENTIAL_BINDING";
@@ -126,6 +126,11 @@ export function createSanitizedAcpxSpawnInput(
   const candidate = isCandidate(agent);
   const result: NodeJS.ProcessEnv = { ...configuredEnvironment(environment), ...providerObservabilityEnvironment(environment, agent) };
   const credentialNames = agent === "pi" ? piCredentialNames(environment) : ACPX_CREDENTIAL_NAMES[agent];
+  const allowAccountIdentity = usesPreconfiguredHome(source)
+    || (agent === "claude" && Boolean(environment?.PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME));
+  if (allowAccountIdentity) {
+    preconfiguredIdentityEnvironment(source, { fallbackToHostUser: false });
+  }
   const allowed = new Set([
     ...CERTIFICATE_ENVIRONMENT_KEYS,
     "PATH",

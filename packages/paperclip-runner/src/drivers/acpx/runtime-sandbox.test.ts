@@ -131,6 +131,18 @@ describe("ACPX runtime sandbox", () => {
     expect(userFromLogname.launchEnvironment.LOGNAME).toBe("logname-only");
     expect(userFromLogname.launchEnvironment.CLAUDE_CONFIG_DIR).toBeUndefined();
 
+    const domainUser = await prepareAcpxRuntimeSandbox({
+      binding: fixture.binding,
+      agent: "claude",
+      environment: {
+        HOME: home,
+        USER: "CORP\\operator",
+        PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
+      },
+    });
+    expect(domainUser.launchEnvironment.USER).toBe("CORP\\operator");
+    expect(domainUser.launchEnvironment.LOGNAME).toBe("CORP\\operator");
+
     for (const invalid of ["", "   ", "-option", "bad\nuser", "bad\ruser", "bad\0user", "bad/user"]) {
       await expect(
         prepareAcpxRuntimeSandbox({
