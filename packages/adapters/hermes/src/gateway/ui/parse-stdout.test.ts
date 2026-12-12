@@ -1,11 +1,71 @@
+import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { parseHermesGatewayStdoutLine } from "./parse-stdout.js";
 
+const { parseStdoutLine: parsePackagedLine } = createRequire(import.meta.url)("../../../gateway-ui-parser.cjs") as {
+  parseStdoutLine: typeof parseHermesGatewayStdoutLine;
+};
 const TS = "2026-07-08T12:00:00.000Z";
 
 function eventLine(eventName: string, data: unknown): string {
   return `[hermes-gateway:event] run=run-123 event=${eventName} data=${JSON.stringify(data)}`;
 }
+
+describe.each([
+  ["built-in", parseHermesGatewayStdoutLine],
+  ["packaged", parsePackagedLine],
+] as const)("%s Hermes gateway transcript", (_name, parse) => {
+  const tool = { tool: "terminal", tool_call_id: "toolu_123" };
+
+  it("pairs a tool call with its result and preserves both previews", () => {
+    const call = { ...tool, preview: "\u001b[32mls + 4 commands\u001b[0m" };
+    expect(parse(eventLine("tool.started", call), TS)).toEqual([
+      { kind: "tool_call", ts: TS, name: "terminal", input: { preview: "ls + 4 commands" }, toolUseId: "toolu_123" },
+    ]);
+    const result = { ...tool, preview: "\u001b[32mREADME.md\u001b[0m", duration: 0.125, error: false };
+    expect(parse(eventLine("tool.completed", result), TS)).toEqual([
+      {
+        kind: "tool_result",
+        ts: TS,
+        toolUseId: "toolu_123",
+        toolName: "terminal",
+        content: "README.md\nDuration: 0.125s",
+        isError: false,
+      },
+    ]);
+  });
+
+  it("distinguishes a zero duration from a missing one", () => {
+    const result = (data: object) => parse(eventLine("tool.completed", { ...tool, ...data }), TS);
+    expect(result({ duration: 0 })).toMatchObject([{ content: "Duration: 0s" }]);
+    expect(result({ preview: "done" })).toMatchObject([{ content: "done" }]);
+  });
+
+  it.each([
+    ["tool.completed", true],
+    ["tool.completed", "exit 2"],
+    ["tool.failed", false],
+  ] as const)("marks %s with error=%s as failed without appending the raw error", (event, error) => {
+    const result = { ...tool, preview: "make", duration: 2, error };
+    expect(parse(eventLine(event, result), TS)).toMatchObject([
+      { kind: "tool_result", ts: TS, toolUseId: "toolu_123", content: "make\nDuration: 2s", isError: true },
+    ]);
+  });
+
+  it("shows interim commentary only when it was not already streamed", () => {
+    const text = "Checking the build.";
+    expect(parse(eventLine("message.interim", { text, already_streamed: false }), TS)).toEqual([
+      { kind: "assistant", ts: TS, text, channel: "progress" },
+    ]);
+    expect(parse(eventLine("message.interim", { text, already_streamed: true }), TS)).toEqual([]);
+  });
+
+  it.each(["run.queued", "tool.completed"])("keeps the system fallback for %s without a payload", (event) => {
+    expect(parse(eventLine(event, {}), TS)).toEqual([
+      { kind: "system", ts: TS, text: `Hermes event: ${event}` },
+    ]);
+  });
+});
 
 describe("parseHermesGatewayStdoutLine — reasoning.available payload extraction", () => {
   // This is the assertion that FAILS on the old hardcoded-placeholder code
