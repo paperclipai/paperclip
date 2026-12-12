@@ -1,5 +1,9 @@
-import { slackMessageMeetsMentionRequirement } from "../slack/messages.js";
+import {
+  slackMessageMeetsMentionRequirement,
+  slackMessageMentionedBot,
+} from "../slack/messages.js";
 import { createTeamsDestinationAdmission } from "../microsoft-teams/destination-admission.js";
+import { isLeasedChatEndpoint } from "../runtime/receiver-policy.js";
 import { createTelegramDestinationAdmission } from "../telegram/destination-admission.js";
 import { createPhotonDestinationAdmission } from "../imessage-photon/destination-admission.js";
 
@@ -68,7 +72,7 @@ type InboundAdmissionOptions = {
   DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS: number;
 };
 export function createInboundAdmission(db: Db, options: InboundAdmissionOptions) {
-  const { runtimeGeneration, credentialFingerprint, leasedChatProvider, renewDiscordGatewayOwnershipForMessageAdmission, ensureResource, DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS } = options;
+  const { runtimeGeneration, credentialFingerprint, renewDiscordGatewayOwnershipForMessageAdmission, ensureResource, DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS } = options;
   const { admitTeamsDestination } = createTeamsDestinationAdmission({ ensureResource });
   const { admitTelegramDestination } = createTelegramDestinationAdmission({ ensureResource });
   const { admitPhotonDestination } = createPhotonDestinationAdmission({ ensureResource });
@@ -84,6 +88,7 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
           requireAtMention: chatEndpoints.requireAtMention,
           allowGroupChats: chatEndpoints.allowGroupChats,
           botUsername: chatEndpoints.botUsername,
+          botExternalId: chatEndpoints.botExternalId,
         })
         .from(chatEndpoints)
         .where(eq(chatEndpoints.id, endpoint.id))
@@ -117,7 +122,10 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         !staleActivation;
       if (
         endpointAccepting &&
-        leasedChatProvider(endpoint.provider) &&
+        isLeasedChatEndpoint({
+          provider: endpoint.provider,
+          setup: currentEndpoint.setup,
+        }) &&
         runtimeContext &&
         !admittedDeliveryId
       ) {
@@ -166,9 +174,37 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
       ) {
         destinationAccepting = await admitPhotonDestination({ endpoint, currentEndpoint, thread }, tx);
       }
+      const slackMentionedBot =
+        endpoint.provider === "slack"
+          ? slackMessageMentionedBot(currentEndpoint, trigger, message)
+          : null;
       const mentionRequired =
         endpoint.provider === "slack" &&
         !slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message);
+      const admittedTrigger =
+        slackMentionedBot === false && normalized.trigger === "mention"
+          ? "unaddressed_message"
+          : normalized.trigger;
+      const admittedEventKind =
+        endpoint.provider === "slack"
+          ? admittedTrigger === "direct_message"
+            ? "direct_message"
+            : admittedTrigger === "mention"
+              ? "mention"
+              : "message"
+          : eventKind;
+      const admittedNormalized =
+        endpoint.provider === "slack" && slackMentionedBot !== null
+          ? {
+              ...normalized,
+              kind: admittedEventKind,
+              trigger: admittedTrigger,
+              message: {
+                ...normalized.message,
+                mentionedBot: slackMentionedBot,
+              },
+            }
+          : normalized;
       // GitHub sends the same comment to every installed App. Subscribed
       // conversations are a fallback for unaddressed replies, not permission
       // to wake every bot when the person addresses a different recipient.
@@ -231,15 +267,15 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
             deduplicationKey: createHash("sha256")
               .update(providerEventId)
               .digest("hex"),
-            eventKind,
+            eventKind: admittedEventKind,
             normalizedEvent: redactDestinationDelivery
               ? redactedDestinationNormalized
               : deferDrainUntilFollowup && accepting
                 ? {
-                    ...normalized,
+                    ...admittedNormalized,
                     providerThreadPending: true,
                   }
-                : normalized,
+                : admittedNormalized,
             state: accepting
               ? deferDrainUntilFollowup
                 ? "retry"

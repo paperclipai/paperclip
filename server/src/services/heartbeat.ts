@@ -44,7 +44,6 @@ import { promptInjectionPreventionService } from "./prompt-injection-prevention.
 import { responsibilitySummaryModelGenerator } from "./responsibility-summary-generator.js";
 import { createHeartbeatAgentStatus } from "./heartbeat/agent-status.js";
 import { heartbeatExternalProvider, nativeRuntimeHasInstructionFilesystem } from "./heartbeat/external-provider.js";
-import { pendingCaseHandoffForRun, recordCaseHandoffExecutionReleased, recordLegacyCaseHandoffCleanupIntent, recordLegacyCaseHandoffCleanupVerified } from "./heartbeat/case-handoff-lifecycle.js";
 import { recordLegacyPreparationSettlement, recordLegacyProcessSettlement, recoverLegacyProcessSettlement } from "./heartbeat/legacy-process-settlement.js";
 import { hasStoppedLocalProcessTree, legacyAdapterNeedsLocalProcessSettlement } from "./heartbeat/process-settlement.js";
 import { dotRunnerBroker } from "./dot-runner-broker.js";
@@ -316,6 +315,7 @@ import {
 } from "./native-local-process-stop.js";
 
 import {
+  LegacyControllerLeaseLostError,
   legacyControllerBootId,
   watchLegacyControllerLease,
 } from "./legacy-controller-lease.js";
@@ -344,6 +344,7 @@ import { resumePauseInterruptedWork } from "./issue-tree-resume.js";
 import {
   adapterExecutionControls,
   createAdapterExecutionControl,
+  registerPreparationAbortController,
 } from "./adapter-execution-control.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
@@ -1092,7 +1093,6 @@ export function heartbeatService(
     retryScheduledRetryNow,
     scheduleBoundedRetry,
   } = createHeartbeatRetries(db, {
-    hasCaseHandoffForRun: async (run) => Boolean(await pendingCaseHandoffForRun(db, run.id, run.companyId)),
     appendRunEvent,
     escalatePlanApprovalResumeFailureNeedsAttention,
     getAgentInvokability,
@@ -2146,6 +2146,7 @@ export function heartbeatService(
     } catch (error) { logger.warn({ runId: run.id, error }, "Could not start run startup status"); }
     const timePreparation = createHeartbeatPreparationTiming(run.id);
     const executionControl = createAdapterExecutionControl();
+    const unregisterPreparationAbort = registerPreparationAbortController(run.id, executionControl.controller);
     endStorageOutageWaitOn(executionControl.controller.signal);
     reportStorageOutageWaitsTo(createStorageWaitNotice({ run, appendRunEvent }));
     // This coarse scope also covers host finalization after the adapter returns.
@@ -3055,6 +3056,7 @@ export function heartbeatService(
       }));
       let preparedWorkspace;
       try {
+        executionControl.controller.signal.throwIfAborted();
         preparedWorkspace = await prepareWorkspace();
       } catch (error) {
         if (!(error instanceof RetryWorkspaceRefused) || !freshRetryFallback) throw error;
@@ -3299,9 +3301,6 @@ export function heartbeatService(
         }
       } else {
         delete context.paperclipScratch;
-      }
-      if (issueId && (!executionTarget || executionTarget.kind === "local")) {
-        await recordLegacyCaseHandoffCleanupIntent(db, { runId: run.id, issueId, controllerBootId: legacyControllerBootId, scratch: runScratch });
       }
       const gitExecutionEnv = await timePreparation("github_environment", () => prepareGitHubExecutionEnvironment({
         target: executionTarget,
@@ -3831,20 +3830,7 @@ export function heartbeatService(
             getRun,
             cancelRunInternal,
             enqueueWakeup,
-            persistRunProcessMetadata: async (processRunId, meta) => {
-              if (!issueId || (executionTarget && executionTarget.kind !== "local")) {
-                return persistRunProcessMetadata(processRunId, meta);
-              }
-              // Bind cleanup intent to this exact process generation in the
-              // same commit as its host-observed PID/group/start identity.
-              return retryTransientRunWrite(() => db.transaction(async transaction => {
-                const tx = transaction as unknown as Db;
-                const persisted = await persistHeartbeatRunProcessMetadata(tx, processRunId, meta);
-                await recordLegacyCaseHandoffCleanupIntent(tx, { runId: processRunId, issueId,
-                  controllerBootId: legacyControllerBootId, scratch: runScratch });
-                return persisted;
-              }));
-            },
+            persistRunProcessMetadata,
             recordCurrentHeartbeatRunRuntimeProgress,
             dispatchPendingNativeStatusWakeups,
           },
@@ -3962,7 +3948,7 @@ export function heartbeatService(
           await cancelRunInternal(
             run.id,
             "Recovered durable native run cancellation",
-            nativeDispatchMayHaveStarted() ? undefined : { nativeExitedBeforeDispatch: true },
+            { nativeStopRecovery: { exitedBeforeDispatch: !nativeDispatchMayHaveStarted() } },
           );
           return;
         }
@@ -4169,15 +4155,25 @@ export function heartbeatService(
           },
         );
       } else if (!(await leaveToNextController(outerErr))) {
-        await preserveNativeWorkspaceOnFailure();
-        if (!nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {
-          await runCompletion.failRunSetup({
-            run, runId, outerErr, signal: executionControl.controller.signal,
-            providerDispatchStarted: legacyAdapterEntered || nativeDispatchStarted,
-            nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
-            identityRedactor, readFailureReportSecrets,
-          });
-          legacyPreparationFailedBeforeDispatch = !legacyAdapterEntered && !nativeDispatchStarted;
+        const cancelledBeforeDispatch =
+          !legacyAdapterEntered &&
+          !nativeDispatchStarted &&
+          executionControl.controller.signal.aborted &&
+          !(executionControl.controller.signal.reason instanceof LegacyControllerLeaseLostError) &&
+          (await getRun(run.id).catch(() => null))?.status === "cancelled";
+        if (cancelledBeforeDispatch) {
+          logger.info({ runId: run.id }, "run preparation stopped after cancellation");
+        } else {
+          await preserveNativeWorkspaceOnFailure();
+          if (!nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {
+            await runCompletion.failRunSetup({
+              run, runId, outerErr, signal: executionControl.controller.signal,
+              providerDispatchStarted: legacyAdapterEntered || nativeDispatchStarted,
+              nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
+              identityRedactor, readFailureReportSecrets,
+            });
+            legacyPreparationFailedBeforeDispatch = !legacyAdapterEntered && !nativeDispatchStarted;
+          }
         }
         // A failed re-preparation must not keep its recovery claim open.
         if (runOptions.nativeRestartRecovery && !legacyAdapterEntered && !nativeDispatchStarted)
@@ -4186,7 +4182,7 @@ export function heartbeatService(
             logger.warn({ err: error, runId: run.id }, "Failed native recovery preparation could not be settled"));
       }
     } finally {
-      let caseHandoffCleanupSettled = false;
+      let legacyCleanupSettled = false;
       let failedProcessCancellationSeen = failedProcessRunCancellations.has(run.id);
       await instructionWorkingCopy?.nativeInstructionReservation?.release().catch(error => logger.warn({ runId: run.id, err: error }, "Managed warm session preparation cleanup failed"));
       if (managedAiRuntime) await managedAiRuntime.cleanup().catch(() => logger.warn({ runId: run.id }, "AI connection refresh or cleanup failed"));
@@ -4278,14 +4274,24 @@ export function heartbeatService(
           }
           // A retained or unverified process stays above this release boundary.
           // If no stopped-copy capture occurred, preserve an explicit loss report.
-          await instructionWorkingCopy?.releaseWarmInstructionPreparation?.();
-          const uncapturedInstructions = await instructionCopies.reportUnavailable(run.companyId, run.id);
+          // Never let instruction-copy cleanup errors skip environment lease release.
+          await instructionWorkingCopy?.releaseWarmInstructionPreparation?.().catch((err) => {
+            logger.warn({ err, runId: run.id }, "failed to release warm instruction preparation during teardown");
+          });
+          const uncapturedInstructions = await instructionCopies.reportUnavailable(run.companyId, run.id).catch((err) => {
+            logger.warn({ err, runId: run.id }, "failed to report unavailable instruction copy during teardown");
+            return null;
+          });
           if (uncapturedInstructions?.state === "unavailable") {
             await appendRunEvent(run, { eventType: "instruction_save", stream: "system", level: "warn",
               message: "Instruction edits could not be recovered before environment release. No instruction save is claimed.",
-              payload: { state: "unavailable", code: uncapturedInstructions.errorCode } });
+              payload: { state: "unavailable", code: uncapturedInstructions.errorCode } }).catch((err) => {
+              logger.warn({ err, runId: run.id }, "failed to append unavailable instruction save event during teardown");
+            });
           }
-          await withAdapterExecutionPhase(executionPhaseContext, "instruction_cleanup", releaseInstructionCopy);
+          await withAdapterExecutionPhase(executionPhaseContext, "instruction_cleanup", releaseInstructionCopy).catch((err) => {
+            logger.warn({ err, runId: run.id }, "failed to clean up instruction copy during teardown");
+          });
           await withAdapterExecutionPhase(executionPhaseContext, "lease_release", () => releaseEnvironmentLeasesForRun({
             runId: run.id,
             companyId: run.companyId,
@@ -4302,7 +4308,7 @@ export function heartbeatService(
           }
           crashPoint("environment.lease.after_release_before_runtime_services");
           await releaseRuntimeServicesForRun(run.id).catch(() => undefined);
-          caseHandoffCleanupSettled = true;
+          legacyCleanupSettled = true;
         }
         if (
           runScratch &&
@@ -4318,12 +4324,9 @@ export function heartbeatService(
               scratch: scratchForCleanup,
               processGroupId: latestRun.processGroupId,
               isProcessGroupAlive,
-              beforeRemove: caseHandoffCleanupSettled && latestRun.runtimeMode === "legacy"
-                ? () => recordLegacyCaseHandoffCleanupVerified(db, { runId: run.id, controllerBootId: legacyControllerBootId, scratch: scratchForCleanup })
-                : undefined,
             });
           } catch (scratchCleanupError) {
-            caseHandoffCleanupSettled = false;
+            legacyCleanupSettled = false;
             logger.warn(
               {
                 err: scratchCleanupError,
@@ -4349,7 +4352,7 @@ export function heartbeatService(
           if (scratchCleanup) {
             // Scratch cleanup verifies the owned process group, including
             // grandchildren. The main adapter's exit is not this proof.
-            if (!scratchCleanup.removed) caseHandoffCleanupSettled = false;
+            if (!scratchCleanup.removed) legacyCleanupSettled = false;
             await appendRunEvent(latestRun, {
               eventType: "lifecycle",
               stream: "system",
@@ -4434,6 +4437,7 @@ export function heartbeatService(
         }
       } finally {
         controllerLease.stop();
+        unregisterPreparationAbort();
         activeRunExecutions.delete(run.id);
         try { finishRunStartupStages(run.id); } catch { /* Status display never blocks settlement. */ }
         heartbeatQueue.releaseClaimBackoffsForTask(run);
@@ -4451,9 +4455,9 @@ export function heartbeatService(
       if (latestRun) await reconcileMuseNativeTerminalRun(db, latestRun);
       // Scratch preparation is optional. Its removal cannot be the only proof
       // that a local legacy adapter's closed-stdio descendants stopped.
-      if (caseHandoffCleanupSettled && latestRun?.runtimeMode === "legacy" && legacyLocalAdapterEntered) {
-        caseHandoffCleanupSettled = hasStoppedLocalProcessTree(latestRun);
-        const canRecordSettlement = () => caseHandoffCleanupSettled &&
+      if (legacyCleanupSettled && latestRun?.runtimeMode === "legacy" && legacyLocalAdapterEntered) {
+        legacyCleanupSettled = hasStoppedLocalProcessTree(latestRun);
+        const canRecordSettlement = () => legacyCleanupSettled &&
           !nativeSessionResumeScheduled && !nativeWorkspaceFinalizeScheduled && !nativeOwnershipHeld &&
           !nativeStartupCleanupScheduled && !nativeStartupCleanupError && !failedProcessCancellationSeen &&
           !failedProcessRunCancellations.has(run.id) && !processRunCancellationSettlements.has(run.id) &&
@@ -4461,19 +4465,14 @@ export function heartbeatService(
         if (canRecordSettlement()) await recordLegacyProcessSettlement(db, latestRun, canRecordSettlement)
           .catch(error => logger.warn({ runId: run.id, error }, "Could not record optional legacy process settlement"));
       }
-      if (caseHandoffCleanupSettled && latestRun?.runtimeMode === "legacy" && legacyPreparationFailedBeforeDispatch) {
-        const canRecordPreparation = () => caseHandoffCleanupSettled && legacyPreparationFailedBeforeDispatch &&
+      if (legacyCleanupSettled && latestRun?.runtimeMode === "legacy" && legacyPreparationFailedBeforeDispatch) {
+        const canRecordPreparation = () => legacyCleanupSettled && legacyPreparationFailedBeforeDispatch &&
           !legacyAdapterEntered && !nativeDispatchStarted && !nativeSessionResumeScheduled && !nativeWorkspaceFinalizeScheduled &&
           !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError && !failedProcessCancellationSeen &&
           !failedProcessRunCancellations.has(run.id) && !processRunCancellationSettlements.has(run.id) &&
           !adapterExecutionControls.has(run.id) && !activeRunExecutions.has(run.id) && !runningProcesses.has(run.id);
         if (canRecordPreparation()) await recordLegacyPreparationSettlement(db, latestRun, canRecordPreparation)
           .catch(error => logger.warn({ runId: run.id, error }, "Could not record optional legacy preparation settlement"));
-      }
-      if (caseHandoffCleanupSettled && latestRun && !nativeSessionResumeScheduled && !nativeWorkspaceFinalizeScheduled &&
-          !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError && isHeartbeatRunTerminalStatus(latestRun.status)) {
-        const handoff = await pendingCaseHandoffForRun(db, run.id);
-        if (handoff) await recordCaseHandoffExecutionReleased(db, run.id, handoff.issueId);
       }
       // Terminalization precedes lease and adapter cleanup. Only now is the
       // owner gone; retry pending input for ordinary completions as well as Stop.
@@ -4899,20 +4898,6 @@ export function heartbeatService(
 
     cancelRun: (runId: string, reason?: string, options?: CancelRunOptions) =>
       cancelRunInternal(runId, reason, options),
-
-    requestCaseHandoffYield: async (input: { runId: string; issueId: string; handoffId: string }) => {
-      const handoff = await pendingCaseHandoffForRun(db, input.runId);
-      if (!handoff || handoff.id !== input.handoffId || handoff.issueId !== input.issueId || handoff.state !== "awaiting_release") return;
-      // Native tool-result observation parks the turn. Legacy adapters are told
-      // to end it. Never stop synchronously inside the caller's own tool request.
-      if (Date.now() - handoff.createdAt.getTime() < 30_000) return;
-      const source = await getRun(input.runId);
-      if (!source || !["queued", "running"].includes(source.status)) return;
-      await cancelRunInternal(source.id, "Yielding the task to its next case phase", {
-        errorCode: "issue_reassigned", suppressImmediateRecovery: true,
-        resultJson: { caseHandoffYieldStop: true, reassignmentStopConfirmed: true, caseHandoffId: handoff.id },
-      });
-    },
 
     /**
      * Pause-only. Emits errorCode "agent_paused" unconditionally; its sole caller is the

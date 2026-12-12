@@ -98,6 +98,7 @@ export async function createHeadlessAgentInTransaction(
       createdByUserId: input.createdByUserId,
     })
     .returning();
+  await effects.initializeHeadless(tx, inserted!);
   await effects.recordCreation(tx, input.companyId, inserted!.id);
   return inserted!;
 }
@@ -235,3 +236,4 @@ export function startAgentLifecycle(db: Db, effects: LifecycleEffects, driver: L
 }
 
 export { lifecycleFailureCode } from "./application/failure.js";
+export { detachDeletedSecretFromAgentConfig } from "./adapters/configuration.js";

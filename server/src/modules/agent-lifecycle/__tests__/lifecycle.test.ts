@@ -202,7 +202,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await lifecycle.requestHire(companyId, { id, name: "Approval setup", status: "paused", pauseReason: "setup", adapterType: "process" }, { setupOnly: true });
     await lifecycle.requestHire(companyId, { id, name: "Approval setup", status: "pending_approval", adapterType: "process", adapterConfig: { command: "verified-command" } }, { setupAgentId: id });
     expect(await current(id)).toMatchObject({ lifecycleState: "pending_approval", lifecycleHolds: [], adapterConfig: { command: "verified-command" } });
-    await expect(lifecycle.updateConfiguration(id, { adapterConfig: { command: "changed" } })).rejects.toThrow("cannot be changed before board approval");
+    await expect(lifecycle.updateConfiguration(id, { adapterConfig: { command: "changed" } })).rejects.toThrow("cannot be changed before approval");
   });
 
   it("rejects completing a foreign setup or adopting an ordinary paused agent", async () => {
@@ -322,22 +322,34 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await current(setupId)).adapterConfig.env).toEqual({ SETUP_LABEL: { type: "plain", value: "saved-native-value" } });
   });
 
-  it("holds an incomplete Copilot setup but still requires a model at final hire", async () => {
-    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board", membershipRole: "owner" });
-    const app = express(); app.use(express.json());
-    app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "board", companyIds: [companyId] }; next(); });
-    app.use("/api", agentRoutes(db)); app.use(errorHandler);
-    const setupId = randomUUID();
-    const body = { name: "Copilot setup", adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "copilot" } };
-    const created = await request(app).post(`/api/companies/${companyId}/agents`).send({ ...body, setupId });
-    expect(created.status, JSON.stringify(created.body)).toBe(201);
-    expect(created.body).toMatchObject({ id: setupId, pauseReason: "setup", lifecycleState: "paused" });
-    const finished = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({ ...body, setupAgentId: setupId });
-    expect(finished.status, JSON.stringify(finished.body)).toBe(422);
-    expect(finished.body.details?.code ?? finished.body.code).toBe("paperclip_runner_acpx_model_required");
-    expect((await current(setupId)).lifecycleHolds).toContain("setup");
-    await request(app).post(`/api/companies/${companyId}/agents`).send(body).expect(422);
-  });
+  it.each(["copilot", "cursor", "antigravity"] as const)(
+    "holds an incomplete %s setup without stamping a default model and still requires a model at final hire",
+    async (acpxAgent) => {
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board", membershipRole: "owner" });
+      const app = express(); app.use(express.json());
+      app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "board", companyIds: [companyId] }; next(); });
+      app.use("/api", agentRoutes(db)); app.use(errorHandler);
+      const setupId = randomUUID();
+      const body = { name: `${acpxAgent} setup`, adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent } };
+      const created = await request(app).post(`/api/companies/${companyId}/agents`).send({ ...body, setupId });
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      expect(created.body).toMatchObject({ id: setupId, pauseReason: "setup", lifecycleState: "paused" });
+      expect(created.body.adapterConfig.model).toBeUndefined();
+      if (acpxAgent !== "copilot") {
+        const patched = await request(app).patch(`/api/agents/${setupId}`).send({
+          adapterType: "paperclip_runner",
+          adapterConfig: { provider: "acpx", acpxAgent },
+        });
+        expect(patched.status, JSON.stringify(patched.body)).toBe(200);
+        expect(patched.body.adapterConfig.model).toBeUndefined();
+      }
+      const finished = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({ ...body, setupAgentId: setupId });
+      expect(finished.status, JSON.stringify(finished.body)).toBe(422);
+      expect(finished.body.details?.code ?? finished.body.code).toBe("paperclip_runner_acpx_model_required");
+      expect((await current(setupId)).lifecycleHolds).toContain("setup");
+      await request(app).post(`/api/companies/${companyId}/agents`).send(body).expect(422);
+    },
+  );
 
   it("lets a held name-only record choose Copilot before connecting an account", async () => {
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board", membershipRole: "owner" });
@@ -349,7 +361,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const config = { provider: "acpx", acpxAgent: "copilot" };
     const saved = await request(app).patch(`/api/agents/${setupId}`).send({ adapterType: "paperclip_runner", adapterConfig: config, metadata: { setupAdapterPending: false } });
     expect(saved.status, JSON.stringify(saved.body)).toBe(200);
-    expect(saved.body).toMatchObject({ id: setupId, pauseReason: "setup", adapterConfig: config });
+    expect(saved.body).toMatchObject({ id: setupId, pauseReason: "setup", adapterConfig: { ...config, model: "" } });
     expect(saved.body.runtimeConfig.aiConnection).toBeUndefined();
     const finished = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({ setupAgentId: setupId, name: "Name-only Copilot", adapterType: "paperclip_runner", adapterConfig: { ...config, model: "gpt-5.6-luna" } });
     expect(finished.status, JSON.stringify(finished.body)).toBe(422);
@@ -751,15 +763,15 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, other.handoff.id))).toEqual([other.handoff]);
     });
 
-    it.each(["sourceId", "targetId"] as const)("preserves history and explains why its %s cannot be purged", async role => {
-      const f = await caseFixture();
+    it.each(["sourceId", "targetId"] as const)("purges a terminated %s by removing its dormant case handoffs while preserving the case record", async role => {
+      const f = await caseFixture(), other = await caseFixture();
 
-      await expect(createAgentLifecycle(db).purgeAgent(f[role])).rejects.toMatchObject({ status: 409,
-        details: { code: "agent_case_history_retained" } });
+      expect(await createAgentLifecycle(db).purgeAgent(f[role])).toMatchObject({ id: f[role] });
 
-      expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, f.handoff.id))).toEqual([f.handoff]);
-      expect(await db.select().from(issues).where(eq(issues.id, f.issue.id))).toEqual([f.issue]);
-      expect(await db.select().from(agents).where(eq(agents.id, f[role]))).toMatchObject([{ lifecycleState: "terminated" }]);
+      expect(await db.select().from(agents).where(eq(agents.id, f[role]))).toHaveLength(0);
+      expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, f.handoff.id))).toHaveLength(0);
+      expect(await db.select().from(cases).where(eq(cases.id, f.record.id))).toEqual([f.record]);
+      expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, other.handoff.id))).toEqual([other.handoff]);
     });
 
     it("still purges an unrelated terminated agent without deleting case history", async () => {

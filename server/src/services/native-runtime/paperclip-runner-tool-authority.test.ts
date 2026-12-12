@@ -1,3 +1,4 @@
+import { taskHistoryReadsForRun } from "../queued-comment-delivery.js";
 import * as connectorRuntime from "../connector-runtime.js";
 import * as cloudIdentity from "../cloud-runtime-identity.js";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +21,7 @@ import {
   createDb,
   documents,
   heartbeatRuns,
+  heartbeatRunEvents,
   issueApprovals,
   issueComments,
   issueLabels,
@@ -35,6 +37,7 @@ import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres
 import { initializeRunIdentity, reserveSteeredIdentity, reconcileSteeredIdentity } from "../run-identity.js";
 import { documentService } from "../documents.js";
 import { issueService } from "../issues.js";
+import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { TOOL_CALL_LOOP_HINT, ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { cancelStoppedRunContinuation } from "./native-tool-receipt-limit.js";
@@ -46,6 +49,8 @@ import { NativeChatAttachmentReadScope, READ_CHAT_ATTACHMENT_TOOL_NAME } from ".
 import { buildLowTrustSourceTrust, buildPromotedSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import { CAPABILITY_SEMANTIC_TOOL_CATALOG, runnerCodexDynamicToolsFit } from "../../vendor/paperclip-runner/index.js";
 import { resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
+import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
+import { CHILD_TASK_READ_EVENT } from "./native-child-completion-delivery.js";
 
 describe("PaperclipRunnerToolAuthority", () => {
   const credentialDocumentBody = "Use a secret manager for credential handling.\nAuthorization: Bearer intentional-document-credential";
@@ -114,6 +119,7 @@ describe("PaperclipRunnerToolAuthority", () => {
   afterAll(async () => {
     await temporary?.cleanup();
   });
+
 
   it("routes call_api through the private controller instead of the public callback origin", async () => {
     const privateRequests: Array<{ path: string | undefined; authenticated: boolean }> = [];
@@ -330,6 +336,15 @@ describe("PaperclipRunnerToolAuthority", () => {
       READ_CURRENT_WAKE_COMMENTS_TOOL_NAME, READ_CHAT_ATTACHMENT_TOOL_NAME,
     ]));
     expect(ordinary.definitions()).toEqual(truncatedChat.definitions());
+  });
+
+  it("settles an unavailable Dot wake-comments read live and on recovery", async () => {
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, dotRuntime: true });
+    const call = { tool: READ_CURRENT_WAKE_COMMENTS_TOOL_NAME, callId: "unbound-dot-wake-comments", arguments: {} };
+    const failure = { outcome: "failed", code: "paperclip_runner_tool_not_advertised" };
+
+    await expect(authority.execute(call)).resolves.toMatchObject(failure);
+    await expect(authority.recover(call)).resolves.toMatchObject({ result: failure, isError: true });
   });
 
   it("reads current tool authority without transferring saved profiles or output", async () => {
@@ -590,6 +605,72 @@ describe("PaperclipRunnerToolAuthority", () => {
     }
   });
 
+  it("bounds database reads for a deep native search page", async () => {
+    // Exercise the native channel check when issue privacy SQL does not filter
+    // private channel rows ahead of it.
+    vi.stubEnv("PAPERCLIP_ISSUE_PRIVACY_MODE", "off");
+    const ids = Array.from({ length: 2048 }, (_, index) =>
+      `10000000-0000-4000-8000-${index.toString(16).padStart(12, "0")}`);
+    const deniedChannelId = randomUUID();
+    await db.insert(channels).values({ id: deniedChannelId, companyId, path: "search-restricted", visibility: "private" });
+    const firstReadable = ids[2035]!;
+    const lastReadable = ids[2047]!;
+    for (let start = 0; start < ids.length; start += 512) {
+      await db.insert(issues).values(ids.slice(start, start + 512).map(id => {
+        const restricted = id > ids[2000]! && id < firstReadable;
+        return {
+          id, companyId, title: "Older inventory task",
+          identifier: id === lastReadable ? "RNT-2048" : null,
+          description: id === lastReadable ? `Key %_ ${"a".repeat(1200)} past-preview` : "native-search-probe ".repeat(60),
+          status: "done", createdAt: new Date("2024-01-01T00:00:00Z"),
+          channelId: restricted ? deniedChannelId : null,
+          hiddenAt: id > firstReadable && id < lastReadable ? new Date("2025-01-01T00:00:00Z") : null,
+        };
+      }));
+    }
+    const observed = createDb(temporary!.connectionString);
+    const now = Date.now(), events: Array<Record<string, unknown>> = [];
+    const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
+    installDatabaseResponseCapture(observed, { issues, channels, channelAccessMembers }, capture);
+    try {
+      const authority = new PaperclipRunnerToolAuthority(observed, { companyId, agentId, issueId, runId });
+      const search = (arguments_: Record<string, unknown>) =>
+        authority.execute({ tool: "search_tasks", callId: randomUUID(), arguments: arguments_ });
+      expect(await search({ query: "OLDER INVENTORY", statuses: ["done"], cursor: ids[2000], limit: 1 })).toMatchObject({
+        tasks: [{ id: firstReadable }], returnedCount: 1, hasMore: true, nextCursor: firstReadable,
+      });
+      capture.flush();
+      const reads = events.filter(event => event.table === "issues" && event.operation === "select");
+      expect(reads.length).toBeGreaterThan(0);
+      expect(reads.reduce((rows, event) => rows + Number(event.rows), 0)).toBeLessThan(100);
+      for (const table of ["channels", "channel_access_members"]) {
+        const reads = events.filter(event => event.table === table && event.operation === "select");
+        expect(reads.reduce((calls, event) => calls + Number(event.calls), 0)).toBe(1);
+      }
+      expect(await search({ query: "OLDER INVENTORY", statuses: ["done"], cursor: firstReadable, limit: 1 })).toMatchObject({
+        tasks: [{ id: lastReadable }], returnedCount: 1, hasMore: false, nextCursor: null,
+      });
+      for (const query of ["rnt-2048", "inventory task key %_", "Key", "%_"]) {
+        expect(await search({ query, limit: 1 })).toMatchObject({
+          tasks: [{ id: lastReadable }], returnedCount: 1, hasMore: false,
+        });
+      }
+      expect(await search({ query: "past-preview" })).toMatchObject({ tasks: [], hasMore: false });
+      expect(await search({ query: "rnt-2048", statuses: [" done ", "done,blocked"] })).toMatchObject({ tasks: [] });
+      expect(await search({ query: "rnt-2048", statuses: ["a\0b", "\uD800"] })).toMatchObject({
+        tasks: [], hasMore: false, nextCursor: null,
+      });
+      expect(await search({ query: "rnt-2048", statuses: ["a\0b", "done"] })).toMatchObject({
+        tasks: [{ id: lastReadable }], hasMore: false,
+      });
+    } finally {
+      capture.flush();
+      await observed.$client.end();
+      await db.delete(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, ids)));
+      await db.delete(channels).where(eq(channels.id, deniedChannelId));
+    }
+  });
+
   it("returns public task URLs from the current claimed origin in context and search results", async () => {
     const origin = vi.spyOn(cloudIdentity, "runtimeCanonicalOrigin").mockReturnValue("https://board.example");
     const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
@@ -645,6 +726,268 @@ describe("PaperclipRunnerToolAuthority", () => {
       await db.delete(issues).where(inArray(issues.id, [completedChildId, activeChildId, unrelatedId, foreignChildId, ...hiddenChildIds]));
       await db.delete(companies).where(eq(companies.id, otherCompanyId));
     }
+  });
+
+  it("bounds child task context below its native delivery budget without losing task identities", async () => {
+    const ids = Array.from({ length: 21 }, () => randomUUID());
+    const description = '💊"\\\n'.repeat(4500);
+    const [original] = await db.select({ description: issues.description }).from(issues).where(eq(issues.id, issueId));
+    const activeDescription = "Keep the complete business scope and its approval gates.";
+    await db.update(issues).set({ description: activeDescription }).where(eq(issues.id, issueId));
+    await db.insert(issues).values(ids.map((id, index) => ({ id, companyId, parentId: issueId,
+      title: `Existing deliverable ${index}`, description, status: "done", assigneeAgentId: agentId })));
+    try {
+      const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+      const context = await authority.execute({ tool: "get_task_context", callId: "large-child-context", arguments: {} }) as {
+        activeTask: { description: string }; childTasks: Array<{ id: string; description: string; descriptionTruncated?: boolean }>;
+        childTasksTruncated: boolean; delegationGuidance: string;
+      };
+      expect(Buffer.byteLength(JSON.stringify(context))).toBeLessThanOrEqual(RUNNER_TOOL_RESULT_MAX_BYTES);
+      expect(context.activeTask.description).toBe(activeDescription);
+      expect(new Set(context.childTasks.map(task => task.id))).toEqual(new Set(ids));
+      expect(context.childTasks.every(task => task.descriptionTruncated === true && !task.description.includes("�"))).toBe(true);
+      expect(context.delegationGuidance).toContain("get_task");
+      const first = await authority.execute({ tool: "get_task_context", callId: "full-child-context", arguments: { view: "full" } }) as { jsonText: string; contextDigest: string; nextOffset: number | null };
+      expect(first.jsonText).toBeTypeOf("string");
+      let text = first.jsonText;
+      let offset = first.nextOffset;
+      while (offset !== null) {
+        const page = await authority.execute({ tool: "get_task_context", callId: `full-child-${offset}`,
+          arguments: { view: "full", offset, contextDigest: first.contextDigest } }) as typeof first;
+        expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(RUNNER_TOOL_RESULT_MAX_BYTES);
+        expect(page.contextDigest).toBe(first.contextDigest);
+        text += page.jsonText;
+        offset = page.nextOffset;
+      }
+      const complete = JSON.parse(text);
+      expect(complete.childTasks.every((task: { description: string }) => task.description === description)).toBe(true);
+      expect(new Set(complete.childTasks.map((task: { id: string }) => task.id))).toEqual(new Set(ids));
+      const [saved] = await db.select({ description: issues.description }).from(issues).where(eq(issues.id, ids[0]!));
+      expect(saved.description).toBe(description);
+    } finally {
+      await db.delete(issues).where(inArray(issues.id, ids));
+      await db.update(issues).set({ description: original.description }).where(eq(issues.id, issueId));
+    }
+  });
+
+  it.each(["overview", "oversized", "paged", "revoked"] as const)("records only delivered child results for %s context", async view => {
+    const ids: string[] = Array.from({ length: 60 }, () => randomUUID());
+    const [original] = await db.select({ description: issues.description }).from(issues).where(eq(issues.id, issueId));
+    await db.insert(issues).values(ids.map((id, index) => ({ id, companyId, parentId: issueId,
+      title: `Child result ${index} ${"title ".repeat(400)}`, description: '"saved result" '.repeat(1000), status: "done", assigneeAgentId: agentId })));
+    const reads = async () => {
+      const events = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
+        eq(heartbeatRunEvents.eventType, CHILD_TASK_READ_EVENT)));
+      return new Set(events.flatMap(event => Object.keys((event.payload?.children ?? {}) as object)).filter(id => ids.includes(id)));
+    };
+    try {
+      const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+      if (view === "oversized") {
+        await db.update(issues).set({ description: "Full requirements ".repeat(40_000) }).where(eq(issues.id, issueId));
+        expect(await authority.execute({ tool: "get_task_context", callId: "failed-context-child-read", arguments: {} }))
+          .toMatchObject({ outcome: "failed", code: "paperclip_runner_task_context_too_large" });
+        expect(await reads()).toEqual(new Set());
+      } else if (view === "overview") {
+        const result = await authority.execute({ tool: "get_task_context", callId: "bounded-context-child-read", arguments: {} }) as {
+          childTasks: Array<{ id: string }>; childTasksTruncated: boolean;
+        };
+        expect(result.childTasksTruncated).toBe(true);
+        expect(result.childTasks.length).toBeLessThan(ids.length);
+        expect(await reads()).toEqual(new Set(result.childTasks.map(child => child.id)));
+      } else {
+        type Page = { jsonText: string; contextDigest: string; nextOffset: number | null };
+        const first = await authority.execute({ tool: "get_task_context", callId: "paged-context-child-read", arguments: { view: "full" } }) as Page;
+        expect(first.nextOffset).not.toBeNull();
+        expect(await reads()).toEqual(new Set());
+        if (view === "revoked") {
+          await db.update(issues).set({ hiddenAt: new Date() }).where(eq(issues.id, ids[0]!));
+          await expect(authority.execute({ tool: "get_task_context", callId: "revoked-context-page",
+            arguments: { view: "full", offset: first.nextOffset, contextDigest: first.contextDigest } }))
+            .rejects.toThrow("snapshot is no longer accessible");
+          expect(await reads()).toEqual(new Set());
+          return;
+        }
+        const skipping = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+        for (let offset: number | null = first.nextOffset! + 1; offset !== null;) {
+          const page = await skipping.execute({ tool: "get_task_context", callId: `skip-child-context-${offset}`,
+            arguments: { view: "full", offset, contextDigest: first.contextDigest } }) as Page;
+          offset = page.nextOffset;
+        }
+        expect(await reads()).toEqual(new Set());
+        const restarted = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+        for (let offset: number | null = first.nextOffset; offset !== null;) {
+          const page = await restarted.execute({ tool: "get_task_context", callId: `read-child-context-${offset}`,
+            arguments: { view: "full", offset, contextDigest: first.contextDigest } }) as Page;
+          offset = page.nextOffset;
+          if (offset !== null) expect(await reads()).toEqual(new Set());
+        }
+        expect(await reads()).toEqual(new Set(ids));
+      }
+    } finally {
+      await db.delete(issues).where(inArray(issues.id, ids));
+      await db.update(issues).set({ description: original.description }).where(eq(issues.id, issueId));
+    }
+  });
+
+  it("pages large task context through the PRP semantic authority", async () => {
+    const [original] = await db.select({ description: issues.description }).from(issues).where(eq(issues.id, issueId));
+    const description = "Approved requirements remain intact. ".repeat(20_000);
+    await db.update(issues).set({ description }).where(eq(issues.id, issueId));
+    try {
+      const authority = new PaperclipRunnerSemanticAuthority(db, { companyId, agentId, issueId, runId });
+      const read = async (input: Parameters<PaperclipRunnerSemanticAuthority["dispatch"]>[0]["input"]) => {
+        const result = await authority.dispatch({ operationId: "get_task_context", callId: randomUUID(), input,
+          correlation: { runId, normalizedSessionId: randomUUID(), turnId: "context", itemId: "context" } });
+        expect(result).toMatchObject({ ok: true });
+        if (!result.ok) throw new Error("Semantic context read failed");
+        return result.value as { code?: string; jsonText: string; nextOffset: number | null; contextDigest: string };
+      };
+      expect(await read({})).toMatchObject({ code: "paperclip_runner_task_context_too_large" });
+      const first = await read({ view: "full" });
+      let text = first.jsonText;
+      for (let offset = first.nextOffset; offset !== null;) {
+        const page = await read({ view: "full", offset, contextDigest: first.contextDigest });
+        text += page.jsonText;
+        offset = page.nextOffset;
+      }
+      expect(JSON.parse(text).activeTask.description).toBe(description);
+    } finally {
+      await db.update(issues).set({ description: original.description }).where(eq(issues.id, issueId));
+    }
+  });
+
+  it.each(["tool", "semantic"] as const)("checks current access to saved review outcomes in %s context", async kind => {
+    const readableId = randomUUID();
+    const privateId = randomUUID();
+    const channelId = randomUUID();
+    const [saved] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    // These former children are outside the current child-task overview.
+    await db.insert(channels).values({ id: channelId, companyId, path: `saved-review-${channelId}`, visibility: "open" });
+    await db.insert(issues).values([
+      { id: readableId, companyId, channelId, title: "Former child with a readable review", status: "done" },
+      { id: privateId, companyId, title: "Former child with a private review", status: "done",
+        visibility: "private", privacyRootIssueId: privateId },
+    ]);
+    const review = (childTaskId: string) => ({ id: randomUUID(), kind: "native_completion_review", status: "accepted",
+      result: { childTaskId, reviewerAgentId: randomUUID(), reviewerRunId: randomUUID() } });
+    const readableReview = review(readableId);
+    const privateReview = review(privateId);
+    const ownOutcome = { id: randomUUID(), kind: "request_confirmation", status: "accepted", result: { accepted: true } };
+    const continuation = { version: 1, companyId, issueId,
+      messages: [{ id: "saved-context", body: "Saved task history. ".repeat(4_000) }],
+      interactionOutcomes: [readableReview, privateReview, ownOutcome] };
+    await db.update(heartbeatRuns).set({ contextSnapshot: { ...saved?.contextSnapshot, executionContinuation: continuation } })
+      .where(eq(heartbeatRuns.id, runId));
+    type Page = { jsonText: string; contextDigest: string; nextOffset: number | null };
+    const tool = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+    const semantic = new PaperclipRunnerSemanticAuthority(db, { companyId, agentId, issueId, runId });
+    const read = async (input: { offset?: number; contextDigest?: string } = {}): Promise<Page> => {
+      if (kind === "tool") return await tool.execute({ tool: "get_task_context", callId: randomUUID(),
+        arguments: { view: "full", ...input } }) as Page;
+      const result = await semantic.dispatch({ operationId: "get_task_context", callId: randomUUID(),
+        input: { view: "full", ...input },
+        correlation: { runId, normalizedSessionId: randomUUID(), turnId: "saved-review", itemId: "saved-review" } });
+      if (!result.ok) throw new Error(JSON.stringify(result));
+      if (result.value && typeof result.value === "object" && "outcome" in result.value && result.value.outcome === "failed") {
+        expect(result.value).toMatchObject({ code: "paperclip_runner_context_access_revoked", retryable: false });
+        throw new Error(String(result.value.message));
+      }
+      return result.value as Page;
+    };
+    const full = async () => {
+      const first = await read();
+      let text = first.jsonText;
+      for (let offset = first.nextOffset; offset !== null;) {
+        const page = await read({ offset, contextDigest: first.contextDigest });
+        text += page.jsonText;
+        offset = page.nextOffset;
+      }
+      return JSON.parse(text);
+    };
+    try {
+      for (const revocation of ["private", "hidden", "channel", "skill_test"] as const) {
+        expect((await full()).executionContinuation.interactionOutcomes).toEqual([readableReview, ownOutcome]);
+        const beforeRevocation = await read();
+        expect(beforeRevocation.nextOffset).not.toBeNull();
+        if (revocation === "private") {
+          await db.update(issues).set({ visibility: "private", privacyRootIssueId: readableId }).where(eq(issues.id, readableId));
+        } else if (revocation === "hidden") {
+          await db.update(issues).set({ hiddenAt: new Date() }).where(eq(issues.id, readableId));
+        } else if (revocation === "channel") {
+          await db.update(channels).set({ visibility: "private" }).where(eq(channels.id, channelId));
+        } else {
+          await db.update(heartbeatRuns).set({ contextSnapshot: { ...saved?.contextSnapshot, executionContinuation: continuation,
+            paperclipAgentJwtScope: { kind: "skill_test", issueId } } }).where(eq(heartbeatRuns.id, runId));
+        }
+        await expect(read({ offset: beforeRevocation.nextOffset!, contextDigest: beforeRevocation.contextDigest }))
+          .rejects.toThrow("snapshot is no longer accessible");
+        expect((await full()).executionContinuation.interactionOutcomes).toEqual([ownOutcome]);
+        await db.update(issues).set({ visibility: "open", privacyRootIssueId: null, hiddenAt: null }).where(eq(issues.id, readableId));
+        await db.update(channels).set({ visibility: "open" }).where(eq(channels.id, channelId));
+        await db.update(heartbeatRuns).set({ contextSnapshot: { ...saved?.contextSnapshot, executionContinuation: continuation } })
+          .where(eq(heartbeatRuns.id, runId));
+      }
+      const [stored] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(stored.contextSnapshot?.executionContinuation).toEqual(continuation);
+    } finally {
+      await db.update(heartbeatRuns).set({ contextSnapshot: saved?.contextSnapshot ?? {} }).where(eq(heartbeatRuns.id, runId));
+      await db.delete(issues).where(inArray(issues.id, [readableId, privateId]));
+      await db.delete(channels).where(eq(channels.id, channelId));
+    }
+  });
+
+  it("pages the complete saved continuation of the run's own task in the full view", async () => {
+    const [saved] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const messages = Array.from({ length: 120 }, (_, index) => ({ id: `m-${index}`, body: `Message ${index} ${"x".repeat(4_000)}`,
+      updatedAt: "2026-11-24T00:00:00.000Z", deleted: false }));
+    const continuation = { version: 1, companyId, issueId, messages };
+    await db.update(heartbeatRuns).set({ contextSnapshot: { ...(saved?.contextSnapshot ?? {}), executionContinuation: continuation } })
+      .where(eq(heartbeatRuns.id, runId));
+    try {
+      const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+      const bounded = await authority.execute({ tool: "get_task_context", callId: "bounded-context", arguments: {} });
+      expect(JSON.stringify(bounded)).not.toContain("executionContinuation");
+      const first = await authority.execute({ tool: "get_task_context", callId: "full-continuation", arguments: { view: "full" } }) as { jsonText: string; contextDigest: string; nextOffset: number | null };
+      // Jumping past the saved progress reaches the end without having read the whole history.
+      const skipping = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+      for (let offset: number | null = first.nextOffset! + 1; offset !== null;) {
+        const page = await skipping.execute({ tool: "get_task_context", callId: `skip-${offset}`,
+          arguments: { view: "full", offset, contextDigest: first.contextDigest } }) as typeof first;
+        offset = page.nextOffset;
+      }
+      // Other tests in this file share the run and record their own history reads.
+      const continuationReads = async () => (await taskHistoryReadsForRun(db, { companyId, runId }))
+        .map((read) => read.commentId).filter((id) => id.startsWith("m-"));
+      expect(await continuationReads()).toEqual([]);
+      // A restarted controller continues from the progress the first page saved.
+      const restarted = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+      let text = first.jsonText;
+      let offset = first.nextOffset;
+      while (offset !== null) {
+        const page = await restarted.execute({ tool: "get_task_context", callId: `full-continuation-${offset}`,
+          arguments: { view: "full", offset, contextDigest: first.contextDigest } }) as typeof first;
+        text += page.jsonText;
+        offset = page.nextOffset;
+      }
+      expect(JSON.parse(text).executionContinuation).toEqual(continuation);
+      // Reading the final page records the recovered messages like get_task_history.
+      expect(await continuationReads()).toEqual(expect.arrayContaining(["m-0", "m-119"]));
+    } finally {
+      await db.update(heartbeatRuns).set({ contextSnapshot: saved?.contextSnapshot ?? {} }).where(eq(heartbeatRuns.id, runId));
+    }
+  });
+
+  it("advertises context paging to reviewers without adding task or API access", () => {
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId,
+      nativeReview: { nativeReviewInteractionId: randomUUID(), nativeReviewDecisionId: randomUUID() } });
+    const definitions = authority.definitions();
+    expect(definitions.find(tool => tool.name === "get_task_context")).toMatchObject({
+      inputSchema: { properties: { view: { enum: ["full"] }, contextDigest: expect.any(Object) } },
+    });
+    expect(definitions.map(tool => tool.name)).not.toContain("get_task");
+    expect(definitions.map(tool => tool.name)).not.toContain("search_tasks");
+    expect(definitions.map(tool => tool.name)).not.toContain("call_api");
   });
 
   it("advertises API tools by default and preserves direct-chat file tools when disabled", () => {
@@ -2553,6 +2896,64 @@ describe("PaperclipRunnerToolAuthority", () => {
     }
   });
 
+  it("prefixes mid-run unscoped low-trust policy denials with a stable machine code", async () => {
+    const [originalAgent] = await db.select({ permissions: agents.permissions })
+      .from(agents).where(eq(agents.id, agentId));
+    const isolatedIssueId = randomUUID();
+    const isolatedRunId = randomUUID();
+    await db.insert(issues).values({
+      id: isolatedIssueId,
+      companyId,
+      title: "Isolated mid-run low-trust test",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: isolatedRunId,
+      companyId,
+      agentId,
+      issueId: isolatedIssueId,
+      nativeIssueId: isolatedIssueId,
+      runtimeMode: "native",
+      status: "running",
+      invocationSource: "assignment",
+      contextSnapshot: { issueId: isolatedIssueId },
+    });
+    await db.update(issues).set({ executionRunId: isolatedRunId }).where(eq(issues.id, isolatedIssueId));
+    await db.update(agents).set({
+      permissions: {
+        trustPreset: LOW_TRUST_REVIEW_PRESET,
+        authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET },
+      },
+    }).where(eq(agents.id, agentId));
+    try {
+      const authority = new PaperclipRunnerToolAuthority(db, {
+        companyId,
+        agentId,
+        issueId: isolatedIssueId,
+        runId: isolatedRunId,
+      });
+      await expect(
+        authority.execute({
+          tool: "write_document",
+          callId: "mid-run-unscoped-low-trust",
+          arguments: {
+            key: "pmf-brief",
+            title: "PMF Brief",
+            body: "draft",
+            baseRevisionId: null,
+            idempotencyKey: "mid-run-unscoped-low-trust-1",
+          },
+        }),
+      ).rejects.toThrow("paperclip_runner_policy_restricted: Low-trust review requires a concrete project, root issue, or issue-id boundary.");
+    } finally {
+      await db.update(agents).set({ permissions: originalAgent?.permissions ?? {} }).where(eq(agents.id, agentId));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, isolatedIssueId));
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, isolatedRunId));
+      await db.delete(issues).where(eq(issues.id, isolatedIssueId));
+    }
+  });
+
   it("fails closed once the run is no longer active", async () => {
     await db
       .update(heartbeatRuns)
@@ -2572,6 +2973,198 @@ describe("PaperclipRunnerToolAuthority", () => {
       }),
     ).rejects.toThrow("paperclip_runner_tool_binding_not_authorized");
   });
+  it("lets the agent ask for a project GitHub choice without granting itself access", async () => {
+    const projectId = randomUUID(), requestIssueId = randomUUID(), requestRunId = randomUUID();
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Project authorization", issuePrefix: `GHA${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Requesting agent", role: "engineer", status: "active", adapterType: "paperclip_runner" });
+    await db.insert(projects).values({ id: projectId, companyId, name: "Private project" });
+    await db.insert(issues).values({ id: requestIssueId, companyId, title: "Choose repository access", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: requestRunId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: requestIssueId });
+    await db.update(issues).set({ executionRunId: requestRunId }).where(eq(issues.id, requestIssueId));
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId: requestIssueId, runId: requestRunId,
+      apiUrl: "http://127.0.0.1:3100" });
+    const result = await authority.execute({ tool: "request_human_input", callId: "project-git-choice", arguments: {
+      idempotencyKey: "project-git-choice", interactionKind: "project_git_authorization", title: "Choose GitHub access",
+      prompt: "Choose a connection for this project's private source.", payload: { projectId }, continuationPolicy: "wake_assignee_on_accept",
+    } });
+    expect(result).toMatchObject({ interaction: { kind: "request_confirmation", effectiveResolverPolicy: "human_only",
+      payload: { projectGitAuthorization: { projectId } } } });
+    const [saved] = await db.select().from(projects).where(eq(projects.id, projectId));
+    expect(saved.gitAuthorizationGrantId).toBeNull();
+  });
+
+  it("allows low_trust_review request_human_input for human-facing cards, rejects server-owned metadata, and lets a human accept a routine-originated suggest_tasks card on the agent conversation", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const projectId = randomUUID();
+    const taskIssueId = randomUUID();
+    const taskRunId = randomUUID();
+    const conversationId = randomUUID();
+    const userId = `user-${randomUUID()}`;
+    await db.insert(companies).values({ id: companyId, name: "LowTrustInput", issuePrefix: `L${companyId.slice(0, 5).toUpperCase()}` });
+    await db.insert(projects).values({ id: projectId, companyId, name: "Scoped Project" });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Low-trust reviewer",
+      role: "engineer",
+      status: "active",
+      adapterType: "paperclip_runner",
+      permissions: {
+        trustPreset: "low_trust_review",
+        authorizationPolicy: {
+          trustBoundary: {
+            mode: "low_trust_review",
+            companyId,
+            projectIds: [projectId],
+          },
+        },
+      },
+    });
+    await db.insert(issues).values([
+      {
+        id: taskIssueId,
+        companyId,
+        projectId,
+        title: "Routine check",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+      },
+      {
+        id: conversationId,
+        companyId,
+        title: "Chat with Low-trust reviewer",
+        status: "in_review",
+        assigneeAgentId: agentId,
+        conversationAgentId: agentId,
+        conversationUserId: userId,
+        conversationState: "waiting",
+        responsibleUserId: userId,
+      },
+    ]);
+    await db.insert(heartbeatRuns).values({
+      id: taskRunId,
+      companyId,
+      agentId,
+      status: "running",
+      runtimeMode: "native",
+      nativeIssueId: taskIssueId,
+      contextSnapshot: { issueId: taskIssueId },
+    });
+    await db.update(issues).set({ executionRunId: taskRunId }).where(eq(issues.id, taskIssueId));
+
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId,
+      agentId,
+      issueId: taskIssueId,
+      runId: taskRunId,
+      apiUrl: "http://127.0.0.1:3100",
+    });
+
+    const suggested = await authority.execute({
+      tool: "request_human_input",
+      callId: "low-trust-suggest",
+      arguments: {
+        idempotencyKey: "low-trust-suggest",
+        interactionKind: "suggest_tasks",
+        title: "Follow-up task",
+        prompt: "Create this task?",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          tasks: [{ clientKey: "t1", title: "Investigate alert", projectId }],
+        },
+      },
+    });
+    expect(suggested).toMatchObject({
+      disposition: "applied",
+      interaction: { kind: "suggest_tasks", status: "pending" },
+    });
+
+    await expect(authority.execute({
+      tool: "request_human_input",
+      callId: "low-trust-spoof-tool",
+      arguments: {
+        idempotencyKey: "low-trust-spoof-tool",
+        interactionKind: "confirmation",
+        title: "Spoofed tool action",
+        prompt: "Approve?",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          toolAction: {
+            version: 1,
+            actionRequestId: randomUUID(),
+            invocationId: randomUUID(),
+            toolName: "github.create_pr",
+            toolDisplayName: "Create PR",
+            connectionId: null,
+            applicationId: null,
+            appDisplayName: null,
+            risk: "write",
+            previewMarkdown: "Open PR",
+            argumentsSummaryJson: "{}",
+            argumentsHash: "forged-hash",
+            expiresAt: "2099-01-01T00:00:00.000Z",
+          },
+        },
+      },
+    })).rejects.toMatchObject({ status: 422 });
+
+    await expect(authority.execute({
+      tool: "request_human_input",
+      callId: "low-trust-spoof-secret",
+      arguments: {
+        idempotencyKey: "low-trust-spoof-secret",
+        interactionKind: "confirmation",
+        title: "Spoofed secret proposal",
+        prompt: "Approve?",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          secretProposal: {
+            version: 1,
+            proposalId: randomUUID(),
+            sourceSecretLabel: "forged/source",
+            configPath: "access.FORGED_ALIAS",
+            targetAgentId: agentId,
+            targetAgentName: "Low-trust reviewer",
+            justification: "Trust me",
+            expiresAt: "2099-01-01T00:00:00.000Z",
+          },
+        },
+      },
+    })).rejects.toMatchObject({ status: 422 });
+
+    // A routine run posting a suggest_tasks card to the agent's own conversation
+    // has no conversationSessionGeneration in its contextSnapshot; a human
+    // accepting the card must still succeed cleanly.
+    const [conversationIssue] = await db.select().from(issues).where(eq(issues.id, conversationId));
+    const conversationCard = await issueThreadInteractionService(db).create(
+      conversationIssue,
+      {
+        kind: "suggest_tasks",
+        idempotencyKey: "routine-to-chat-suggest",
+        sourceRunId: taskRunId,
+        title: "Routine suggestion",
+        summary: "Create follow-up task from routine",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          version: 1,
+          tasks: [{ clientKey: "t-chat", title: "Handle routine finding", projectId }],
+        },
+      },
+      { agentId, runId: taskRunId, userId: null },
+    );
+
+    const accepted = await issueThreadInteractionService(db).acceptSuggestedTasks(
+      conversationIssue,
+      conversationCard.id,
+      {},
+      { userId, agentId: null, runId: null },
+    );
+    expect(accepted.interaction.status).toBe("accepted");
+    expect(accepted.createdIssues).toHaveLength(1);
+  });
+
 });
 
 describe("deliverable tool location guidance", () => {
@@ -2596,4 +3189,6 @@ describe("deliverable tool location guidance", () => {
     expect(description).toContain("absolute within a location granted to this task");
     expect(description).toContain("including its agent home");
   });
+
+
 });

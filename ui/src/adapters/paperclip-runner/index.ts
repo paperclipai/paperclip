@@ -3,7 +3,7 @@ import type { UIAdapterModule } from "../types";
 import { parseCodexStdoutLine, buildPaperclipRunnerConfig } from "@paperclipai/adapter-codex-local/ui";
 import { CodexLocalConfigFields } from "../codex-local/config-fields";
 import { isRunLogOnlyProviderEvent } from "@/components/transcript/run-log-only-events";
-import { createBridgeCallPairing, type BridgeCallPairing } from "@/components/transcript/bridge-call-pairing";
+import { createBridgeCallPairing, type BridgeCallPairing } from "@paperclipai/shared/bridge-call-pairing";
 import { summarizeToolInput } from "@/components/task-chat/transcript-adapter";
 
 type JsonRecord = Record<string, unknown>;
@@ -585,8 +585,8 @@ function parseQuestionSet(value: unknown): PaperclipQuestionSet | null {
       required: question.required === true,
       answerMode,
       ...(answerMode !== "text" ? { options } : {}),
-      ...(customAnswer.enabled === true ? { customAnswer: {
-        enabled: true as const,
+      ...(typeof customAnswer.enabled === "boolean" ? { customAnswer: {
+        enabled: customAnswer.enabled,
         ...(nullableText(customAnswer.label) ? { label: text(customAnswer.label).slice(0, 1_000) } : {}),
         ...(nullableText(customAnswer.placeholder) ? { placeholder: text(customAnswer.placeholder).slice(0, 1_000) } : {}),
       } } : {}),

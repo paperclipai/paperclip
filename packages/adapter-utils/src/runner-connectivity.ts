@@ -1,7 +1,35 @@
 import type { AdapterExecutionTarget } from "./execution-target.js";
+import type { SshRemoteExecutionSpec } from "./ssh.js";
 
 export const PAPERCLIP_RUNNER_INGRESS_PORT = 43_127;
 export const PAPERCLIP_RUNNER_CONNECT_PATH_PREFIX = "/api/runner/v1/connect";
+
+export function hasSshTunnelSpec(
+  spec: Partial<SshRemoteExecutionSpec> | null | undefined,
+): spec is SshRemoteExecutionSpec {
+  if (!spec) return false;
+  const host = typeof spec.host === "string" ? spec.host.trim() : "";
+  const username = typeof spec.username === "string" ? spec.username.trim() : "";
+  return (
+    host.length > 0 &&
+    !host.startsWith("-") &&
+    username.length > 0 &&
+    !username.startsWith("-") &&
+    typeof spec.port === "number" &&
+    Number.isInteger(spec.port) &&
+    spec.port >= 1 &&
+    spec.port <= 65535
+  );
+}
+
+export function parseLoopbackListenerPort(listenerAddress: unknown): number | null {
+  if (typeof listenerAddress !== "string") return null;
+  const match = /^127\.0\.0\.1:(\d+)$/.exec(listenerAddress.trim());
+  if (!match) return null;
+  const port = Number(match[1]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return port;
+}
 
 export interface SecretHeader {
   readonly name: string;
@@ -9,10 +37,11 @@ export interface SecretHeader {
 }
 
 export interface RunnerIngressEndpoint {
-  readonly kind: "authenticated_websocket";
+  readonly kind: "authenticated_websocket" | "ssh_loopback_websocket";
   readonly websocketUrl: string;
   readonly secretHeaders: readonly SecretHeader[];
   readonly generation: string;
+  needsRefresh?(): boolean;
   refresh(): Promise<RunnerIngressEndpoint>;
   close(): Promise<void>;
 }
@@ -30,6 +59,13 @@ export type PaperclipRunnerTransport =
   | {
       readonly mode: "provider_ingress";
       readonly listenAddress: "0.0.0.0";
+      readonly listenPort: number;
+      readonly listenPath: string;
+      readonly ingress: RunnerIngressEndpoint;
+    }
+  | {
+      readonly mode: "ssh_tunnel";
+      readonly listenAddress: "127.0.0.1";
       readonly listenPort: number;
       readonly listenPath: string;
       readonly ingress: RunnerIngressEndpoint;
@@ -116,6 +152,12 @@ export async function resolvePaperclipRunnerTransport(input: {
     port: number;
     path: string;
   }) => Promise<RunnerIngressEndpoint>;
+  acquireSshRunnerIngress?: (input: {
+    spec: SshRemoteExecutionSpec;
+    path: string;
+    remotePort?: number;
+  }) => Promise<{ remotePort: number; ingress: RunnerIngressEndpoint }>;
+  sshRunnerRemotePort?: number | null;
 } & RunnerIngressAuthorization): Promise<PaperclipRunnerTransport> {
   if (input.target.kind === "local") {
     return { mode: "local_loopback", connectUrl: input.localConnectUrl };
@@ -177,6 +219,28 @@ export async function resolvePaperclipRunnerTransport(input: {
       ...(input.runnerCaBundlePath
         ? { caBundlePath: input.runnerCaBundlePath }
         : {}),
+    };
+  }
+
+  if (input.target.transport === "ssh" && hasSshTunnelSpec(input.target.spec)) {
+    if (!input.acquireSshRunnerIngress) {
+      throw new PaperclipRunnerTransportError(
+        "runner_ingress_unavailable",
+        "The SSH runner tunnel provider is unavailable for this target.",
+      );
+    }
+    const path = connectPath(input.runId);
+    const { remotePort, ingress } = await input.acquireSshRunnerIngress({
+      spec: input.target.spec,
+      path,
+      ...(input.sshRunnerRemotePort != null ? { remotePort: input.sshRunnerRemotePort } : {}),
+    });
+    return {
+      mode: "ssh_tunnel",
+      listenAddress: "127.0.0.1",
+      listenPort: remotePort,
+      listenPath: path,
+      ingress,
     };
   }
 

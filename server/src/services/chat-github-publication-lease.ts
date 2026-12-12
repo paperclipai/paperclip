@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, gt, lte, sql } from "drizzle-orm";
 import { chatEndpointLeases, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { traceGitHubPublication } from "./chat-github-publication-tracing.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const TTL_SECONDS = 90;
@@ -33,7 +34,7 @@ export async function withGitHubPublicationLease<T>(
   const token = randomUUID();
   const leaseKey = `github-publication:${scope.repositoryId}:${scope.number}`;
   const expiresAt = sql`now() + interval '90 seconds'`;
-  const [claimed] = await db
+  const [claimed] = await traceGitHubPublication("lease.claim", async () => db
     .insert(chatEndpointLeases)
     .values({
       companyId: scope.companyId,
@@ -50,7 +51,7 @@ export async function withGitHubPublicationLease<T>(
         lte(chatEndpointLeases.expiresAt, sql`now()`),
       ),
     })
-    .returning({ id: chatEndpointLeases.id });
+    .returning({ id: chatEndpointLeases.id }));
   if (!claimed) return;
 
   const controller = new AbortController();
@@ -114,12 +115,12 @@ export async function withGitHubPublicationLease<T>(
   } finally {
     clearInterval(timer);
     await renewal;
-    await db.transaction(async tx => {
+    await traceGitHubPublication("lease.release", () => db.transaction(async tx => {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubReviewChecks, JSON.stringify(scope));
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubPublications);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubTerminalResponses, JSON.stringify(scope));
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubAcknowledgements, JSON.stringify(scope));
       await tx.delete(chatEndpointLeases).where(and(eq(chatEndpointLeases.id, claimed.id), eq(chatEndpointLeases.token, token)));
-    });
+    }));
   }
 }

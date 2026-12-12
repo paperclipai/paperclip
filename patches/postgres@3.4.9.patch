@@ -1,8 +1,42 @@
 diff --git a/cjs/src/connection.js b/cjs/src/connection.js
-index 07f6716702ac888215c86ad6e0071aaf55ae519c..54ffd321a2c1d2df7ed8bb792af3d92e42720368 100644
+index 07f6716702ac888215c86ad6e0071aaf55ae519c..8f8be28d8a757195a08cb640144164058ecda4af 100644
 --- a/cjs/src/connection.js
 +++ b/cjs/src/connection.js
-@@ -173,8 +173,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -8,7 +8,7 @@ const { stringify, handleValue, arrayParser, arraySerializer } = require('./type
+ const { Errors } = require('./errors.js')
+ const Result = require('./result.js')
+ const Queue = require('./queue.js')
+-const { Query, CLOSE } = require('./query.js')
++const { Query, CLOSE, publishQueryLifecycle } = require('./query.js')
+ const b = require('./bytes.js')
+ 
+ module.exports = Connection
+@@ -49,7 +49,7 @@ const errorFields = {
+   82  : 'routine'            // R
+ }
+ 
+-function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose = noop } = {}) {
++function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose = noop, diagnosticPool } = {}) {
+   const {
+     sslnegotiation,
+     ssl,
+@@ -111,6 +111,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     queue: queues.closed,
+     idleTimer,
+     connect(query) {
++      publishQueryLifecycle(query, 'connecting', diagnosticPool)
+       initial = query
+       reconnect()
+     },
+@@ -164,6 +165,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       return
+ 
+     try {
++      publishQueryLifecycle(q, 'executing', diagnosticPool)
+       q.state = backend
+       query
+         ? sent.push(q)
+@@ -173,8 +175,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        return write(toBuffer(q))
          && !q.describeFirst
          && !q.cursorFn
@@ -12,7 +46,7 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..54ffd321a2c1d2df7ed8bb792af3d92e
      } catch (error) {
        sent.length === 0 && write(Sync)
        errored(error)
-@@ -330,6 +330,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -330,6 +332,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        remaining = 0
        incomings = null
      }
@@ -21,7 +55,7 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..54ffd321a2c1d2df7ed8bb792af3d92e
    }
  
    async function connect() {
-@@ -351,7 +353,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -351,7 +355,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        return socket.connect(options.path)
  
      socket.ssl = ssl
@@ -36,7 +70,7 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..54ffd321a2c1d2df7ed8bb792af3d92e
      socket.host = host[hostIndex]
      socket.port = port[hostIndex]
  
-@@ -438,6 +446,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -438,6 +448,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      remaining = 0
      incomings = null
      clearImmediate(nextWriteTimer)
@@ -44,7 +78,7 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..54ffd321a2c1d2df7ed8bb792af3d92e
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -451,6 +460,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -451,6 +462,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        return reconnect()
  
      !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
@@ -54,7 +88,7 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..54ffd321a2c1d2df7ed8bb792af3d92e
      closedTime = performance.now()
      hadError && options.shared.retries++
      delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
-@@ -561,7 +573,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -561,7 +575,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
        if (needsTypes) {
          initial.reserve && (initial = null)
@@ -64,10 +98,35 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..54ffd321a2c1d2df7ed8bb792af3d92e
  
        initial && !initial.reserve && execute(initial)
 diff --git a/cjs/src/index.js b/cjs/src/index.js
-index f09c61c7e998f411560b95c9a8e1ed6a97972c11..5ae05848b627d4e7b849eb093a3d9ceb7f922b6d 100644
+index f09c61c7e998f411560b95c9a8e1ed6a97972c11..1c1b4893d88142f0d0ab5cd4515696a186d8a3cc 100644
 --- a/cjs/src/index.js
 +++ b/cjs/src/index.js
-@@ -216,8 +216,19 @@ function Postgres(a, b) {
+@@ -48,6 +48,7 @@ module.exports = Postgres
+ 
+ function Postgres(a, b) {
+   const options = parseOptions(a, b)
++      , diagnosticPool = {}
+       , subscribe = options.no_subscribe || Subscribe(Postgres, { ...options })
+ 
+   let ending = false
+@@ -62,7 +63,7 @@ function Postgres(a, b) {
+       , full = Queue()
+       , queues = { connecting, reserved, closed, ended, open, busy, full }
+ 
+-  const connections = [...Array(options.max)].map(() => Connection(options, queues, { onopen, onend, onclose }))
++  const connections = [...Array(options.max)].map(() => Connection(options, queues, { onopen, onend, onclose, diagnosticPool }))
+ 
+   const sql = Sql(handler)
+ 
+@@ -85,6 +86,7 @@ function Postgres(a, b) {
+ 
+   function Sql(handler) {
+     handler.debug = options.debug
++    handler.diagnosticPool = diagnosticPool
+ 
+     Object.entries(options.types).reduce((acc, [name, type]) => {
+       acc[name] = (x) => new Parameter(x, type.to)
+@@ -216,8 +218,19 @@ function Postgres(a, b) {
        : move(c, reserved)
      c.reserved.release = true
  
@@ -87,7 +146,7 @@ index f09c61c7e998f411560b95c9a8e1ed6a97972c11..5ae05848b627d4e7b849eb093a3d9ceb
        c.reserved = null
        onopen(c)
      }
-@@ -225,6 +236,8 @@ function Postgres(a, b) {
+@@ -225,6 +238,8 @@ function Postgres(a, b) {
      return sql
  
      function handler(q) {
@@ -96,7 +155,7 @@ index f09c61c7e998f411560b95c9a8e1ed6a97972c11..5ae05848b627d4e7b849eb093a3d9ceb
        c.queue === full
          ? queue.push(q)
          : c.execute(q) || move(c, full)
-@@ -236,13 +249,19 @@ function Postgres(a, b) {
+@@ -236,13 +251,19 @@ function Postgres(a, b) {
      const queries = Queue()
      let savepoints = 0
        , connection
@@ -117,7 +176,7 @@ index f09c61c7e998f411560b95c9a8e1ed6a97972c11..5ae05848b627d4e7b849eb093a3d9ceb
        ])
      } catch (error) {
        throw error
-@@ -290,6 +309,8 @@ function Postgres(a, b) {
+@@ -290,6 +311,8 @@ function Postgres(a, b) {
  
        function handler(q) {
          q.catch(e => uncaughtError || (uncaughtError = e))
@@ -126,7 +185,7 @@ index f09c61c7e998f411560b95c9a8e1ed6a97972c11..5ae05848b627d4e7b849eb093a3d9ceb
          c.queue === full
            ? queries.push(q)
            : c.execute(q) || move(c, full)
-@@ -493,6 +514,7 @@ function parseOptions(a, b) {
+@@ -493,6 +516,7 @@ function parseOptions(a, b) {
      onclose         : o.onclose,
      onparameter     : o.onparameter,
      socket          : o.socket,
@@ -134,6 +193,51 @@ index f09c61c7e998f411560b95c9a8e1ed6a97972c11..5ae05848b627d4e7b849eb093a3d9ceb
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
      shared          : { retries: 0, typeArrayMap: {} },
+diff --git a/cjs/src/query.js b/cjs/src/query.js
+index 45327f2fabcdbf8f8ec5020675012c310c04fee6..67b49a31eb5064c35165a8312de9f522c28be10a 100644
+--- a/cjs/src/query.js
++++ b/cjs/src/query.js
+@@ -1,3 +1,11 @@
++const { channel } = require('node:diagnostics_channel')
++
++const lifecycle = channel('paperclip.postgres.query.v1')
++
++const publishQueryLifecycle = module.exports.publishQueryLifecycle = function(query, state, pool) {
++  lifecycle.hasSubscribers && lifecycle.publish({ query, state, pool })
++}
++
+ const originCache = new Map()
+     , originStackCache = new Map()
+     , originError = Symbol('OriginError')
+@@ -23,8 +31,8 @@ const Query = module.exports.Query = class Query extends Promise {
+     this.state = null
+     this.statement = null
+ 
+-    this.resolve = x => (this.active = false, resolve(x))
+-    this.reject = x => (this.active = false, reject(x))
++    this.resolve = x => (publishQueryLifecycle(this, 'resolved'), this.active = false, resolve(x))
++    this.reject = x => (publishQueryLifecycle(this, 'rejected'), this.active = false, reject(x))
+ 
+     this.active = false
+     this.cancelled = null
+@@ -97,7 +105,7 @@ const Query = module.exports.Query = class Query extends Promise {
+               return new Promise(r => prev = r)
+             }
+             this.resolve = () => (this.active = false, resolve({ done: true }))
+-            this.reject = x => (this.active = false, reject(x))
++            this.reject = x => (publishQueryLifecycle(this, 'rejected'), this.active = false, reject(x))
+           })
+           this.execute()
+           return promise
+@@ -137,7 +145,7 @@ const Query = module.exports.Query = class Query extends Promise {
+   }
+ 
+   async handle() {
+-    !this.executed && (this.executed = true) && await 1 && this.handler(this)
++    !this.executed && (this.executed = true) && await 1 && (publishQueryLifecycle(this, 'queued', this.handler.diagnosticPool), this.handler(this))
+   }
+ 
+   execute() {
 diff --git a/cjs/src/queue.js b/cjs/src/queue.js
 index 8438f5da92cf7637d98a33491d75c75b1c817c25..1c9a330fa173ecae84219055368cf630feadbda2 100644
 --- a/cjs/src/queue.js
@@ -163,10 +267,44 @@ index 8438f5da92cf7637d98a33491d75c75b1c817c25..1c9a330fa173ecae84219055368cf630
          xs[index - 1] = undefined
        }
 diff --git a/src/connection.js b/src/connection.js
-index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a951fee495c704fb7c572c53b5a89ff725289135 100644
+index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f8da4832d05da4f8cf758f2bd615f7f4b92c2478 100644
 --- a/src/connection.js
 +++ b/src/connection.js
-@@ -173,8 +173,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -8,7 +8,7 @@ import { stringify, handleValue, arrayParser, arraySerializer } from './types.js
+ import { Errors } from './errors.js'
+ import Result from './result.js'
+ import Queue from './queue.js'
+-import { Query, CLOSE } from './query.js'
++import { Query, CLOSE, publishQueryLifecycle } from './query.js'
+ import b from './bytes.js'
+ 
+ export default Connection
+@@ -49,7 +49,7 @@ const errorFields = {
+   82  : 'routine'            // R
+ }
+ 
+-function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose = noop } = {}) {
++function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose = noop, diagnosticPool } = {}) {
+   const {
+     sslnegotiation,
+     ssl,
+@@ -111,6 +111,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     queue: queues.closed,
+     idleTimer,
+     connect(query) {
++      publishQueryLifecycle(query, 'connecting', diagnosticPool)
+       initial = query
+       reconnect()
+     },
+@@ -164,6 +165,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       return
+ 
+     try {
++      publishQueryLifecycle(q, 'executing', diagnosticPool)
+       q.state = backend
+       query
+         ? sent.push(q)
+@@ -173,8 +175,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        return write(toBuffer(q))
          && !q.describeFirst
          && !q.cursorFn
@@ -176,7 +314,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a951fee495c704fb7c572c53b5a89ff7
      } catch (error) {
        sent.length === 0 && write(Sync)
        errored(error)
-@@ -330,6 +330,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -330,6 +332,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        remaining = 0
        incomings = null
      }
@@ -185,7 +323,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a951fee495c704fb7c572c53b5a89ff7
    }
  
    async function connect() {
-@@ -351,7 +353,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -351,7 +355,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        return socket.connect(options.path)
  
      socket.ssl = ssl
@@ -200,7 +338,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a951fee495c704fb7c572c53b5a89ff7
      socket.host = host[hostIndex]
      socket.port = port[hostIndex]
  
-@@ -438,6 +446,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -438,6 +448,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      remaining = 0
      incomings = null
      clearImmediate(nextWriteTimer)
@@ -208,7 +346,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a951fee495c704fb7c572c53b5a89ff7
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -451,6 +460,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -451,6 +462,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        return reconnect()
  
      !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
@@ -218,7 +356,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a951fee495c704fb7c572c53b5a89ff7
      closedTime = performance.now()
      hadError && options.shared.retries++
      delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
-@@ -561,7 +573,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -561,7 +575,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
        if (needsTypes) {
          initial.reserve && (initial = null)
@@ -228,10 +366,35 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a951fee495c704fb7c572c53b5a89ff7
  
        initial && !initial.reserve && execute(initial)
 diff --git a/src/index.js b/src/index.js
-index c7fba3dace20173f4cb13f3f138bb6d213b43683..59fcbc0d44e709e86abdf34e47ad6bc98a9e6974 100644
+index c7fba3dace20173f4cb13f3f138bb6d213b43683..228b7c8e66bc88fd381b0575dbeedb5ca394047d 100644
 --- a/src/index.js
 +++ b/src/index.js
-@@ -216,8 +216,19 @@ function Postgres(a, b) {
+@@ -48,6 +48,7 @@ export default Postgres
+ 
+ function Postgres(a, b) {
+   const options = parseOptions(a, b)
++      , diagnosticPool = {}
+       , subscribe = options.no_subscribe || Subscribe(Postgres, { ...options })
+ 
+   let ending = false
+@@ -62,7 +63,7 @@ function Postgres(a, b) {
+       , full = Queue()
+       , queues = { connecting, reserved, closed, ended, open, busy, full }
+ 
+-  const connections = [...Array(options.max)].map(() => Connection(options, queues, { onopen, onend, onclose }))
++  const connections = [...Array(options.max)].map(() => Connection(options, queues, { onopen, onend, onclose, diagnosticPool }))
+ 
+   const sql = Sql(handler)
+ 
+@@ -85,6 +86,7 @@ function Postgres(a, b) {
+ 
+   function Sql(handler) {
+     handler.debug = options.debug
++    handler.diagnosticPool = diagnosticPool
+ 
+     Object.entries(options.types).reduce((acc, [name, type]) => {
+       acc[name] = (x) => new Parameter(x, type.to)
+@@ -216,8 +218,19 @@ function Postgres(a, b) {
        : move(c, reserved)
      c.reserved.release = true
  
@@ -251,7 +414,7 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..59fcbc0d44e709e86abdf34e47ad6bc9
        c.reserved = null
        onopen(c)
      }
-@@ -225,6 +236,8 @@ function Postgres(a, b) {
+@@ -225,6 +238,8 @@ function Postgres(a, b) {
      return sql
  
      function handler(q) {
@@ -260,7 +423,7 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..59fcbc0d44e709e86abdf34e47ad6bc9
        c.queue === full
          ? queue.push(q)
          : c.execute(q) || move(c, full)
-@@ -236,13 +249,19 @@ function Postgres(a, b) {
+@@ -236,13 +251,19 @@ function Postgres(a, b) {
      const queries = Queue()
      let savepoints = 0
        , connection
@@ -281,7 +444,7 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..59fcbc0d44e709e86abdf34e47ad6bc9
        ])
      } catch (error) {
        throw error
-@@ -290,6 +309,8 @@ function Postgres(a, b) {
+@@ -290,6 +311,8 @@ function Postgres(a, b) {
  
        function handler(q) {
          q.catch(e => uncaughtError || (uncaughtError = e))
@@ -290,7 +453,7 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..59fcbc0d44e709e86abdf34e47ad6bc9
          c.queue === full
            ? queries.push(q)
            : c.execute(q) || move(c, full)
-@@ -493,6 +514,7 @@ function parseOptions(a, b) {
+@@ -493,6 +516,7 @@ function parseOptions(a, b) {
      onclose         : o.onclose,
      onparameter     : o.onparameter,
      socket          : o.socket,
@@ -298,6 +461,51 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..59fcbc0d44e709e86abdf34e47ad6bc9
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
      shared          : { retries: 0, typeArrayMap: {} },
+diff --git a/src/query.js b/src/query.js
+index 0d44a15cd9e42beaf11d4be6ccde60223e09508a..ab397571221703e51de9b4d7f8ef8a2277182b3b 100644
+--- a/src/query.js
++++ b/src/query.js
+@@ -1,3 +1,11 @@
++import { channel } from 'node:diagnostics_channel'
++
++const lifecycle = channel('paperclip.postgres.query.v1')
++
++export function publishQueryLifecycle(query, state, pool) {
++  lifecycle.hasSubscribers && lifecycle.publish({ query, state, pool })
++}
++
+ const originCache = new Map()
+     , originStackCache = new Map()
+     , originError = Symbol('OriginError')
+@@ -23,8 +31,8 @@ export class Query extends Promise {
+     this.state = null
+     this.statement = null
+ 
+-    this.resolve = x => (this.active = false, resolve(x))
+-    this.reject = x => (this.active = false, reject(x))
++    this.resolve = x => (publishQueryLifecycle(this, 'resolved'), this.active = false, resolve(x))
++    this.reject = x => (publishQueryLifecycle(this, 'rejected'), this.active = false, reject(x))
+ 
+     this.active = false
+     this.cancelled = null
+@@ -97,7 +105,7 @@ export class Query extends Promise {
+               return new Promise(r => prev = r)
+             }
+             this.resolve = () => (this.active = false, resolve({ done: true }))
+-            this.reject = x => (this.active = false, reject(x))
++            this.reject = x => (publishQueryLifecycle(this, 'rejected'), this.active = false, reject(x))
+           })
+           this.execute()
+           return promise
+@@ -137,7 +145,7 @@ export class Query extends Promise {
+   }
+ 
+   async handle() {
+-    !this.executed && (this.executed = true) && await 1 && this.handler(this)
++    !this.executed && (this.executed = true) && await 1 && (publishQueryLifecycle(this, 'queued', this.handler.diagnosticPool), this.handler(this))
+   }
+ 
+   execute() {
 diff --git a/src/queue.js b/src/queue.js
 index c4ef97164f057db99dce1b9af3401dbb1af37e31..46e7ade55c0a3250137a21117c03ce9166b40bc2 100644
 --- a/src/queue.js

@@ -103,10 +103,36 @@ const CHAT_ISSUE: Issue = {
 };
 
 const testState = vi.hoisted(() => ({
+  isMobile: true,
   issue: null as Issue | null,
   issuesByRef: {} as Record<string, Issue>,
+  chatBinding: null as Record<string, unknown> | null,
   onPostComment: null as ((pathname: string, init?: RequestInit) => Promise<Response> | Response) | null,
+  onPatchIssue: null as ((pathname: string, init?: RequestInit) => Promise<Response> | Response) | null,
 }));
+
+const stableMocks = vi.hoisted(() => {
+  const companyId = "company-1";
+  const selectedCompany = { id: companyId, name: "Paperclip", issuePrefix: "PAP" };
+  const companies = [selectedCompany];
+  return {
+    setSidebarOpen: vi.fn(),
+    toggleSidebar: vi.fn(),
+    companyContext: {
+      selectedCompanyId: companyId,
+      selectedCompany,
+      companies,
+      setSelectedCompanyId: vi.fn(),
+    },
+    optionalCompanyContext: {
+      selectedCompanyId: companyId,
+      selectedCompany,
+      companies,
+    },
+    pluginSlots: { slots: [] },
+    pluginLaunchers: { launchers: [] },
+  };
+});
 
 vi.mock("../components/MarkdownEditor", () => {
   const MarkdownEditor = forwardRef(function MockMarkdownEditor(
@@ -142,25 +168,16 @@ vi.mock("../components/MarkdownEditor", () => {
 
 vi.mock("../context/SidebarContext", () => ({
   useSidebar: () => ({
-    isMobile: true,
+    isMobile: testState.isMobile,
     sidebarOpen: false,
-    setSidebarOpen: vi.fn(),
-    toggleSidebar: vi.fn(),
+    setSidebarOpen: stableMocks.setSidebarOpen,
+    toggleSidebar: stableMocks.toggleSidebar,
   }),
 }));
 
 vi.mock("../context/CompanyContext", () => ({
-  useCompany: () => ({
-    selectedCompanyId: COMPANY_ID,
-    selectedCompany: { id: COMPANY_ID, name: "Paperclip", issuePrefix: "PAP" },
-    companies: [{ id: COMPANY_ID, name: "Paperclip", issuePrefix: "PAP" }],
-    setSelectedCompanyId: vi.fn(),
-  }),
-  useOptionalCompany: () => ({
-    selectedCompanyId: COMPANY_ID,
-    selectedCompany: { id: COMPANY_ID, name: "Paperclip", issuePrefix: "PAP" },
-    companies: [{ id: COMPANY_ID, name: "Paperclip", issuePrefix: "PAP" }],
-  }),
+  useCompany: () => stableMocks.companyContext,
+  useOptionalCompany: () => stableMocks.optionalCompanyContext,
 }));
 
 vi.mock("../context/LiveUpdatesProvider", async (importOriginal) => {
@@ -194,20 +211,37 @@ vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
 }));
 
 vi.mock("@/plugins/slots", () => ({
-  usePluginSlots: () => ({ slots: [] }),
+  usePluginSlots: () => stableMocks.pluginSlots,
   PluginSlotOutlet: () => null,
   PluginSlotMount: () => null,
 }));
 
 vi.mock("@/plugins/launchers", () => ({
-  usePluginLaunchers: () => ({ launchers: [] }),
+  usePluginLaunchers: () => stableMocks.pluginLaunchers,
   PluginLauncherOutlet: () => null,
 }));
 
 vi.mock("../components/task-side-panel", () => ({
-  TaskSidePanel: ({ issue, onRequestClose }: { issue: Issue; onRequestClose?: () => void }) => (
+  TaskSidePanel: ({
+    issue,
+    onRequestClose,
+    onFocusExecutionDecision,
+  }: {
+    issue: Issue;
+    onRequestClose?: () => void;
+    onFocusExecutionDecision?: () => void;
+  }) => (
     <div data-testid="task-side-panel-sentinel">
       <span>Side panel for {issue.identifier}</span>
+      {onFocusExecutionDecision ? (
+        <button
+          type="button"
+          data-testid="mock-side-panel-focus-decision"
+          onClick={onFocusExecutionDecision}
+        >
+          Record decision
+        </button>
+      ) : null}
       {onRequestClose ? <button type="button" onClick={onRequestClose}>Close panel</button> : null}
     </div>
   ),
@@ -239,7 +273,7 @@ function installMockFetch() {
       return json({ session: { id: "session-1", userId: "user-1" }, user: { id: "user-1", email: "riley@example.com", name: "Riley Board", image: null }, sentryDsn: null });
     }
     if (pathname === "/api/instance/settings/experimental") {
-      return json({ enableStreamlinedUi: true, enableAgentChat: true });
+      return json({ enableStreamlinedUi: true, enableAgentChat: true, enableChatConnectors: true });
     }
     if (pathname === "/api/workspace-preferences/me") {
       return json({ userId: "user-1", coordinatorWorkspaceEnabled: false, updatedAt: null });
@@ -271,6 +305,15 @@ function installMockFetch() {
         updatedAt: "2026-08-03T12:00:00.000Z",
       });
     }
+    if (method === "PATCH" && /^\/api\/issues\/[^/]+$/.test(pathname)) {
+      if (testState.onPatchIssue) {
+        return testState.onPatchIssue(pathname, init);
+      }
+      const ref = decodeURIComponent(pathname.slice("/api/issues/".length));
+      const target = testState.issuesByRef[ref] ?? testState.issue ?? BASE_ISSUE;
+      const bodyPayload = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : {};
+      return json({ ...target, ...bodyPayload, changes: {} });
+    }
     if (/^\/api\/issues\/[^/]+$/.test(pathname)) {
       const ref = decodeURIComponent(pathname.slice("/api/issues/".length));
       return json(testState.issuesByRef[ref] ?? testState.issue ?? BASE_ISSUE);
@@ -292,6 +335,9 @@ function installMockFetch() {
         status: 404,
         headers: { "Content-Type": "application/json" },
       });
+    }
+    if (/^\/api\/issues\/[^/]+\/chat-binding$/.test(pathname)) {
+      return json(testState.chatBinding);
     }
     if (/^\/api\/issues\/[^/]+\/(active-run|runner-goal)$/.test(pathname)) {
       return json(null);
@@ -315,10 +361,14 @@ describe("IssueDetail & AgentChat mobile parity", () => {
 
   beforeEach(() => {
     window.localStorage.clear();
+    window.sessionStorage.clear();
     resetRecentTasksForTests();
     testState.issue = BASE_ISSUE;
     testState.issuesByRef = {};
+    testState.chatBinding = null;
     testState.onPostComment = null;
+    testState.isMobile = true;
+    testState.onPatchIssue = null;
     restoreFetch = installMockFetch();
     if (!globalThis.ResizeObserver) {
       globalThis.ResizeObserver = class ResizeObserver {
@@ -424,6 +474,47 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     });
     await flush();
     expect(document.querySelector('[data-testid="mobile-task-side-panel"]')).not.toBeNull();
+  });
+
+  it("changes task status from the breadcrumb status glyph like the task header", async () => {
+    await act(async () => {
+      root.render(
+        <Harness initialEntry="/PAP/issues/PAP-6794">
+          <div data-testid="breadcrumb-host">
+            <BreadcrumbBar showPropertiesToggle={false} />
+          </div>
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+
+    const breadcrumbHost = container.querySelector('[data-testid="breadcrumb-host"]')!;
+    const statusTrigger = breadcrumbHost.querySelector<HTMLButtonElement>('button[aria-label^="Change status"]');
+    expect(statusTrigger).not.toBeNull();
+
+    await act(async () => {
+      statusTrigger!.click();
+    });
+    await flush();
+    const doneOption = Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
+      .find((button) => button.textContent?.trim().endsWith("Done") && button.closest("[data-radix-popper-content-wrapper]"));
+    expect(doneOption).toBeDefined();
+
+    await act(async () => {
+      doneOption!.click();
+    });
+    await flush();
+
+    const patchCall = vi.mocked(globalThis.fetch).mock.calls.find(([input, init]) => {
+      const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      return (init?.method ?? "GET").toUpperCase() === "PATCH"
+        && new URL(rawUrl, "http://localhost").pathname.startsWith("/api/issues/");
+    });
+    expect(patchCall).toBeDefined();
+    expect(JSON.parse(String(patchCall![1]!.body))).toMatchObject({ status: "done" });
   });
 
   it("returns to the inbox without a toast after archiving from task detail", async () => {
@@ -617,5 +708,285 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     const entries = readRecentTasks(storageKey, COMPANY_ID);
     expect(entries.map((entry) => entry.id)).toEqual([BASE_ISSUE.id, newerIssue.id]);
     expect(entries[0]?.recordedAt).toBe(new Date(commentCreatedAt).getTime());
+  });
+
+  it("renders the human approval decision card on an in-review issue and submits a fenced approval in one PATCH", async () => {
+    const stageId = "77777777-7777-4777-8777-777777777777";
+    const stageAttemptId = "99999999-9999-4999-8999-999999999999";
+    const approvalIssue: Issue = {
+      ...BASE_ISSUE,
+      status: "in_review",
+      assigneeAgentId: null,
+      assigneeUserId: "user-1",
+      executionState: {
+        status: "pending",
+        currentStageId: stageId,
+        currentStageAttemptId: stageAttemptId,
+        currentStageIndex: 0,
+        currentStageType: "approval",
+        currentParticipant: { type: "user", agentId: null, userId: "user-1" },
+        returnAssignee: { type: "agent", agentId: AGENT.id, userId: null },
+        reviewRequest: null,
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    };
+    testState.issue = approvalIssue;
+    testState.issuesByRef = {
+      [approvalIssue.id]: approvalIssue,
+      [approvalIssue.identifier!]: approvalIssue,
+    };
+
+    const patchPayloads: Array<Record<string, unknown>> = [];
+    testState.onPatchIssue = (_pathname, init) => {
+      const payload = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : {};
+      patchPayloads.push(payload);
+      const updatedIssue: Issue = {
+        ...approvalIssue,
+        status: "done",
+        executionState: {
+          ...approvalIssue.executionState!,
+          status: "completed",
+          currentStageAttemptId: null,
+          completedStageIds: [stageId],
+          lastDecisionOutcome: "approved",
+        },
+      };
+      testState.issue = updatedIssue;
+      testState.issuesByRef[approvalIssue.id] = updatedIssue;
+      testState.issuesByRef[approvalIssue.identifier!] = updatedIssue;
+      return new Response(
+        JSON.stringify({
+          ...updatedIssue,
+          changes: { status: { from: "in_review", to: "done" } },
+          comment: {
+            id: "88888888-8888-4888-8888-888888888888",
+            companyId: COMPANY_ID,
+            issueId: approvalIssue.id,
+            authorAgentId: null,
+            authorUserId: "user-1",
+            body: String(payload.comment ?? ""),
+            createdAt: "2026-08-03T12:00:00.000Z",
+            updatedAt: "2026-08-03T12:00:00.000Z",
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    await act(async () => {
+      root.render(
+        <Harness initialEntry="/PAP/issues/PAP-6794">
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+
+    const card = container.querySelector('[data-testid="execution-stage-decision-card"]');
+    const note = container.querySelector<HTMLTextAreaElement>('[data-testid="execution-stage-decision-note"]');
+    const approveBtn = container.querySelector<HTMLButtonElement>('[data-testid="execution-stage-approve"]');
+    expect(card).not.toBeNull();
+    expect(note).not.toBeNull();
+    expect(approveBtn?.disabled).toBe(true);
+
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    await act(async () => {
+      setValue?.call(note, "Approved for Cloud rollout.");
+      note!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    expect(approveBtn?.disabled).toBe(false);
+
+    await act(async () => {
+      approveBtn!.click();
+    });
+    await flush();
+
+    expect(patchPayloads).toEqual([
+      {
+        status: "done",
+        comment: "Approved for Cloud rollout.",
+        expectedExecutionStageId: stageId,
+        expectedExecutionStageAttemptId: stageAttemptId,
+      },
+    ]);
+    expect(container.querySelector('[data-testid="execution-stage-decision-card"]')).toBeNull();
+    expect(container.textContent).toContain("Approved for Cloud rollout.");
+  });
+
+  it("redirects status-picker Done and In Progress selections and the side-panel jump action to the decision note without a comment-less PATCH", async () => {
+    const stageId = "77777777-7777-4777-8777-777777777777";
+    const stageAttemptId = "99999999-9999-4999-8999-999999999999";
+    const approvalIssue: Issue = {
+      ...BASE_ISSUE,
+      status: "in_review",
+      assigneeAgentId: null,
+      assigneeUserId: "user-1",
+      executionState: {
+        status: "pending",
+        currentStageId: stageId,
+        currentStageAttemptId: stageAttemptId,
+        currentStageIndex: 0,
+        currentStageType: "approval",
+        currentParticipant: { type: "user", agentId: null, userId: "user-1" },
+        returnAssignee: { type: "agent", agentId: AGENT.id, userId: null },
+        reviewRequest: null,
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    };
+    testState.issue = approvalIssue;
+    testState.issuesByRef = {
+      [approvalIssue.id]: approvalIssue,
+      [approvalIssue.identifier!]: approvalIssue,
+    };
+
+    const patchPayloads: Array<Record<string, unknown>> = [];
+    testState.onPatchIssue = (_pathname, init) => {
+      const payload = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : {};
+      patchPayloads.push(payload);
+      return new Response(
+        JSON.stringify({ ...approvalIssue, ...payload, changes: {} }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    await act(async () => {
+      root.render(
+        <Harness initialEntry="/PAP/issues/PAP-6794">
+          <BreadcrumbBar showPropertiesToggle={false} />
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+
+    const note = container.querySelector<HTMLTextAreaElement>('[data-testid="execution-stage-decision-note"]')!;
+    const statusTrigger = container.querySelector<HTMLButtonElement>('button[aria-label^="Change status"]')!;
+    expect(note).not.toBeNull();
+    expect(statusTrigger).not.toBeNull();
+
+    // Selecting Done in the status picker focuses the decision note without issuing a PATCH.
+    await act(async () => {
+      statusTrigger.click();
+    });
+    await flush();
+    const doneOption = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(
+      (btn) => btn.textContent?.trim().endsWith("Done") && btn.closest("[data-radix-popper-content-wrapper]"),
+    );
+    expect(doneOption).toBeDefined();
+    await act(async () => {
+      doneOption!.click();
+    });
+    await flush();
+    expect(patchPayloads).toEqual([]);
+    expect(document.activeElement).toBe(note);
+
+    // Selecting In Progress also routes to the decision note when changes can be requested.
+    note.blur();
+    await act(async () => {
+      statusTrigger.click();
+    });
+    await flush();
+    const inProgressOption = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(
+      (btn) => btn.textContent?.trim().endsWith("In Progress") && btn.closest("[data-radix-popper-content-wrapper]"),
+    );
+    expect(inProgressOption).toBeDefined();
+    await act(async () => {
+      inProgressOption!.click();
+    });
+    await flush();
+    expect(patchPayloads).toEqual([]);
+    expect(document.activeElement).toBe(note);
+
+    // Opening Properties and triggering the wired jump action focuses the decision note.
+    note.blur();
+    const mobilePropsBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Properties"]')!;
+    await act(async () => {
+      mobilePropsBtn.click();
+    });
+    await flush();
+    const jumpBtn = document.querySelector<HTMLButtonElement>('[data-testid="mock-side-panel-focus-decision"]')!;
+    expect(jumpBtn).not.toBeNull();
+    await act(async () => {
+      jumpBtn.click();
+    });
+    await flush();
+    expect(document.activeElement).toBe(note);
+  });
+
+  it("renders the external connection banner once inside the scrollable thread header on mobile and preserves unsent drafts across breakpoint changes", async () => {
+    testState.chatBinding = {
+      endpointId: "endpoint-gh",
+      provider: "github",
+      botLabel: "Paperclip",
+      externalLabel: "paperclipai/paperclip",
+      externalUrl: "https://github.com/paperclipai/paperclip/pull/24464",
+      conversationId: "conv-gh",
+      publicationState: null,
+      assignedAgentLocked: true,
+    };
+
+    const renderPage = () => (
+      <Harness initialEntry="/PAP/issues/PAP-6794">
+        <BreadcrumbBar showPropertiesToggle={false} />
+        <Routes>
+          <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+        </Routes>
+      </Harness>
+    );
+
+    await act(async () => {
+      root.render(renderPage());
+    });
+    await flush();
+
+    const mobileBanners = container.querySelectorAll('section[aria-label="External conversation"]');
+    const threadHeader = container.querySelector('[data-testid="task-chat-thread-header"]');
+    expect(mobileBanners).toHaveLength(1);
+    expect(threadHeader).not.toBeNull();
+    expect(threadHeader?.contains(mobileBanners[0] ?? null)).toBe(true);
+
+    // Open the composer and type an unsent draft on mobile.
+    const sendButton = Array.from(mobileBanners[0]!.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Send to channel",
+    )!;
+    await act(async () => {
+      sendButton.click();
+    });
+    await flush();
+
+    const mobileTextarea = container.querySelector<HTMLTextAreaElement>("#external-board-update");
+    expect(mobileTextarea).not.toBeNull();
+    const setNativeValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    await act(async () => {
+      setNativeValue?.call(mobileTextarea, "Draft update before rotation");
+      mobileTextarea!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    expect(mobileTextarea?.value).toBe("Draft update before rotation");
+
+    // Crossing the 768px breakpoint moves the banner out of the thread header without losing the draft.
+    testState.isMobile = false;
+    await act(async () => {
+      root.render(renderPage());
+    });
+    await flush();
+
+    const desktopBanners = container.querySelectorAll('section[aria-label="External conversation"]');
+    const desktopThreadHeader = container.querySelector('[data-testid="task-chat-thread-header"]');
+    expect(desktopBanners).toHaveLength(1);
+    expect(desktopThreadHeader).not.toBeNull();
+    expect(desktopThreadHeader?.contains(desktopBanners[0] ?? null)).toBe(false);
+    const desktopTextarea = container.querySelector<HTMLTextAreaElement>("#external-board-update");
+    expect(desktopTextarea).not.toBeNull();
+    expect(desktopTextarea?.value).toBe("Draft update before rotation");
   });
 });

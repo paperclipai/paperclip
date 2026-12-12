@@ -16,7 +16,7 @@ it("pins the new controller identity and rejects model/provider/credential subst
 });
 it("changes the complete chat matrix without relabeling the existing global qualification model", () => {
   const cells = runnerMatrix.filter(cell => cell.suite.id === "chat-features" && cell.profile.id === "runner-opencode");
-  expect(cells.length).toBe(244);
+  expect(cells.length).toBe(236);
   expect(cells.every(cell => cell.profile.model === CHAT_OPENCODE_MODEL && reviewedChatProfile(cell.profile))).toBe(true);
   expect(runnerProfiles.find(row => row.id === "runner-opencode")!.model).not.toBe(CHAT_OPENCODE_MODEL);
   const cell = cells[0]!;

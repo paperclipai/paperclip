@@ -1,6 +1,10 @@
 import type { Db } from "@paperclipai/db";
 import type { LinkPreviewState } from "@paperclipai/shared";
-import { createGitHubExternalObjectProvider, type GitHubExternalObjectProviderOptions } from "./github-external-object-provider.js";
+import {
+  createGitHubExternalObjectProvider,
+  type GitHubExternalObjectProviderOptions,
+  type PullRequestMergeQueueCacheEntry,
+} from "./github-external-object-provider.js";
 import { resolveGitHubApiCredential, resolveManagedGitHubCredential } from "./git-credentials.js";
 import { secretService } from "./secrets.js";
 import type { LinkPreviewProvider, LinkPreviewScope } from "./link-previews.js";
@@ -20,12 +24,14 @@ export async function resolveLinkPreviewGitHubCredential(db: Db, scope: LinkPrev
 }
 
 export function createGitHubLinkPreviewProvider(db: Db, options?: GitHubExternalObjectProviderOptions): LinkPreviewProvider {
+  const mergeQueueCache = options?.mergeQueueCache ?? new Map<string, PullRequestMergeQueueCacheEntry>();
   return {
     key: "github",
     async resolve(target, scope, signal) {
       const [, owner, repo, , number] = new URL(target.canonicalUrl).pathname.split("/");
       const resolver = createGitHubExternalObjectProvider(db, {
         ...options,
+        mergeQueueCache,
         credentialProvider: options?.credentialProvider ?? (() => resolveLinkPreviewGitHubCredential(db, scope)),
       }).resolvers.find(candidate => candidate.objectType === "pull_request")!;
       const result = await resolver.resolve({ companyId: scope.companyId, signal, object: {
@@ -40,6 +46,7 @@ export function createGitHubLinkPreviewProvider(db: Db, options?: GitHubExternal
         : data.state === "closed" ? "closed"
         : data.state !== "open" ? "unknown"
         : data.draft === true ? "draft"
+        : data.inMergeQueue === true ? "queued"
         : data.mergeable === false ? "conflicts" : "open";
       return {
         preview: {

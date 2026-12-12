@@ -611,6 +611,52 @@ describe("release candidate admission", () => {
     }
   });
 
+  test("external Check Runs attached to the github-actions check suite do not block deferred producer retries or fail-fast checks", async () => {
+    const externalCheckRun = producer => ({
+      id: 150124418514,
+      run_id: producer.id,
+      run_attempt: producer.run_attempt,
+      head_sha: producer.head_sha,
+      name: "Core source verification",
+      status: "in_progress",
+      conclusion: null,
+      labels: [],
+      runner_id: null,
+      steps: [],
+      html_url: "https://github.com/paperclipai/paperclip/runs/150124418514",
+    });
+
+    for (const file of ["cloud-readiness.yml", "cloud-migrator-artifacts.yml"]) {
+      const f = fixture(file);
+      const producer = f.runs[file][0];
+      f.jobs[producer.id].push(externalCheckRun(producer));
+      assert.equal(deferredProducer(f.jobs[producer.id], producer, f.admissionJob), true, file);
+      assert.equal(await requestDeferredProducer(f), "pending", file);
+      assert.deepEqual(f.writes, [`/repos/paperclipai/paperclip/actions/runs/${producer.id}/rerun`], file);
+    }
+
+    // Cloud readiness deferred with an external check run attached must throw
+    // SourceVerificationDeferred (not SourceVerificationFailed).
+    const deferredReadiness = fixture("cloud-readiness.yml");
+    const readinessRun = deferredReadiness.runs["cloud-readiness.yml"][0];
+    deferredReadiness.jobs[readinessRun.id].push({ ...externalCheckRun(readinessRun), status: "completed", conclusion: "failure" });
+    await assert.rejects(readSourceVerification(sha, deferredReadiness.api, { failFast: true }), SourceVerificationDeferred);
+
+    // A real workflow job (with an /actions/runs/.../job/... URL or runner/labels)
+    // that is in_progress or failed must NEVER be ignored as an external check run.
+    const realJobFixture = fixture("cloud-migrator-artifacts.yml");
+    const migratorRun = realJobFixture.runs["cloud-migrator-artifacts.yml"][0];
+    realJobFixture.jobs[migratorRun.id].push({
+      ...externalCheckRun(migratorRun),
+      id: 999,
+      name: "publish",
+      html_url: `https://github.com/paperclipai/paperclip/actions/runs/${migratorRun.id}/job/999`,
+    });
+    assert.equal(deferredProducer(realJobFixture.jobs[migratorRun.id], migratorRun, migratorAdmissionJob), false);
+    assert.equal(await requestDeferredProducer(realJobFixture), "finished");
+    assert.deepEqual(realJobFixture.writes, []);
+  });
+
   test("failed, incomplete, ambiguous, or mismatched work is never automatically retried", async () => {
     for (const change of [jobs => { jobs[1].conclusion = "failure"; }, jobs => { jobs[0].conclusion = "failure"; },
       jobs => { jobs[1].run_attempt = 2; }, jobs => { jobs[1].head_sha = "b".repeat(40); },
@@ -829,4 +875,124 @@ test("ETags are kept per path", async () => {
   await api("/repos/a");
   assert.deepEqual(await api("/repos/b"), { id: "b" });
   assert.deepEqual(requests.map((r) => r.sent), [null, null]);
+});
+
+test("external Check Runs attached to a Check Suite do not wedge deferred producer admission or fail source verification", async () => {
+  const targetSha = "b".repeat(40);
+  const migratorRun = {
+    id: 48825137657,
+    workflow_id: 42,
+    path: ".github/workflows/cloud-migrator-artifacts.yml",
+    run_attempt: 1,
+    head_sha: targetSha,
+    head_branch: "master",
+    event: "push",
+    status: "completed",
+    conclusion: "success",
+    repository: { id: 1170821064, full_name: "paperclipai/paperclip" },
+    head_repository: { id: 1170821064, full_name: "paperclipai/paperclip" },
+  };
+  const externalCheckRun = {
+    id: 150124418514,
+    run_id: migratorRun.id,
+    run_attempt: 1,
+    head_sha: targetSha,
+    name: "Core source verification",
+    status: "in_progress",
+    conclusion: null,
+    runner_id: null,
+    html_url: "https://github.com/paperclipai/paperclip/runs/150124418514",
+  };
+  const migratorJobs = [
+    {
+      id: 150124201117,
+      run_id: migratorRun.id,
+      run_attempt: 1,
+      head_sha: targetSha,
+      name: migratorAdmissionJob,
+      status: "completed",
+      conclusion: "success",
+      html_url: `https://github.com/paperclipai/paperclip/actions/runs/${migratorRun.id}/job/150124201117`,
+    },
+    {
+      id: 150124343526,
+      run_id: migratorRun.id,
+      run_attempt: 1,
+      head_sha: targetSha,
+      name: "publish",
+      status: "completed",
+      conclusion: "skipped",
+      html_url: `https://github.com/paperclipai/paperclip/actions/runs/${migratorRun.id}/job/150124343526`,
+    },
+    externalCheckRun,
+    {
+      ...externalCheckRun,
+      id: 150124418515,
+      name: "External deployment check",
+      html_url: "https://github.com/paperclipai/paperclip/runs/150124418515",
+    },
+  ];
+  assert.equal(deferredProducer(migratorJobs, migratorRun, migratorAdmissionJob), true);
+
+  const reruns = [];
+  const api = async path => {
+    if (path.endsWith("/workflows/cloud-migrator-artifacts.yml")) return { id: 42, path: migratorRun.path };
+    if (path.includes("/workflows/42/runs?")) return { total_count: 1, workflow_runs: [migratorRun] };
+    if (path.includes(`/runs/${migratorRun.id}/attempts/1/jobs?`)) return { total_count: migratorJobs.length, jobs: migratorJobs };
+    if (path.endsWith(`/runs/${migratorRun.id}`)) return migratorRun;
+    throw new Error(`Unexpected request: ${path}`);
+  };
+  const state = await requestDeferredProducer({
+    file: "cloud-migrator-artifacts.yml",
+    sha: targetSha,
+    admissionJob: migratorAdmissionJob,
+    api,
+    rerun: async path => { reruns.push(path); },
+  });
+  assert.equal(state, "pending");
+  assert.deepEqual(reruns, [`/repos/paperclipai/paperclip/actions/runs/${migratorRun.id}/rerun`]);
+
+  const readinessRun = {
+    ...migratorRun,
+    id: 99,
+    workflow_id: 123,
+    path: ".github/workflows/cloud-readiness.yml",
+  };
+  const readinessJobs = [
+    {
+      id: 111,
+      run_id: 99,
+      run_attempt: 1,
+      head_sha: targetSha,
+      name: "Cloud source verified v1",
+      status: "completed",
+      conclusion: "success",
+      html_url: "https://github.com/paperclipai/paperclip/actions/runs/99/job/111",
+    },
+    {
+      ...externalCheckRun,
+      run_id: 99,
+      status: "completed",
+      conclusion: "failure",
+      html_url: "https://github.com/paperclipai/paperclip/runs/150124418514",
+    },
+    {
+      ...externalCheckRun,
+      id: 150124418515,
+      run_id: 99,
+      name: "External deployment check",
+      status: "completed",
+      conclusion: "failure",
+      html_url: "https://github.com/paperclipai/paperclip/runs/150124418515",
+    },
+  ];
+  const readinessApi = async path => {
+    if (path.endsWith("/workflows/cloud-readiness.yml")) return { id: 123, path: readinessRun.path };
+    if (path.includes("/workflows/123/runs?")) return { total_count: 1, workflow_runs: [readinessRun] };
+    if (path.includes("/runs/99/attempts/1/jobs?")) return { jobs: readinessJobs };
+    if (path.endsWith("/runs/99")) return readinessRun;
+    throw new Error(`Unexpected request: ${path}`);
+  };
+  const proof = await readSourceVerification(targetSha, readinessApi, { failFast: true });
+  assert.equal(proof?.jobId, 111);
 });

@@ -134,6 +134,13 @@ describe("chat question forms", () => {
     expect(modal.children[0]).toMatchObject({ type: "text", content: "Your answers will be shared in this Slack conversation." });
   });
 
+  it("keeps a closed Slack question on its native choice buttons", () => {
+    const current = interaction();
+    current.payload.questions = [current.payload.questions[0]!];
+    current.payload.questionSet!.questions = [{ ...current.payload.questionSet!.questions[0]!, customAnswer: { enabled: false } }];
+    expect(createChatQuestionFormDraft(current, { nativeProvider: "slack" })).toBeNull();
+  });
+
   it.each([100, 101, 128])("keeps all %i custom-choice options reachable", count => {
     const current = interaction();
     const options = Array.from({ length: count }, (_, index) => ({ id: `choice-${index}`, label: `Choice ${index}` }));
