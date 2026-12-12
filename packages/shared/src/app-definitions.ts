@@ -54,6 +54,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "imessage-photon",
   "trello",
   "customer-io",
+  "figma",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>

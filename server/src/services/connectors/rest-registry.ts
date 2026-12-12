@@ -1,4 +1,5 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
+import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
 import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloClient, trelloRisk } from "./trello/index.js";
 import { LINKEDIN_TOOLS, isLinkedInConnection, isCurrentLinkedInCatalogEntry, linkedInClient, linkedInRisk } from "./linkedin/index.js";
 import { SUPABASE_TOOLS, isSupabaseConnection, isCurrentSupabaseCatalogEntry, supabaseClient, supabaseRisk } from "./supabase/index.js";
@@ -55,6 +56,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: trelloRisk, isCurrent: isCurrentTrelloCatalogEntry,
     client: (connection, headers, request, signal, deadlineAt) =>
       trelloClient(headers, request, settings(connection).consumerKey, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "figma", name: "Figma",
+    matches: isFigmaConnection, tools: FIGMA_TOOLS,
+    risk: figmaRisk, isCurrent: isCurrentFigmaCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      figmaClient(headers, request, signal, deadlineAt),
   },
 ];
 

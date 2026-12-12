@@ -3199,6 +3199,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.customer.io/mcp`, discovered 10 MCP tools (7 read, 3 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live segments and customer profile data.",
       "evidenceLimit": "Live verification matrix (local Paperclip test-drive + Chrome, base 5f11f83e7): OAuth DCR consent=pass; MCP tool discovery (10 tools: 7 read, 3 write)=pass; live read calls (workspace 244166, 9 segments, person c6f30e000001)=pass; write execution=not run (avoiding live customer broadcast side effects); token refresh/reconnect & disconnect=not run; denied-call & secret-redaction checks=covered by unit suites."
+    },
+    {
+      "app": "figma",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Figma user profile, files, nodes, version history, rendered node images, project files, and read/post file comments via the reviewed Figma REST adapter.",
+      "evidence": [
+        "https://www.figma.com/developers/api",
+        "https://www.figma.com/developers/api#access-tokens"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live against Figma REST API v1 (`GET /v1/me` verified), discovered 8 tools (7 read, 1 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live user and Figma file metadata. (write mutations and token refresh not separately exercised in automated run)",
+      "keyPermissions": "Generate a Figma Personal Access Token (figd_...) in Settings -> Security -> Personal access tokens with current_user:read, file_content:read, file_comments:read/write, and folders:read scopes."
     }
   ]
 }

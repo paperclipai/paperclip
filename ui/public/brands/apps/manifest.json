@@ -812,6 +812,12 @@
       "provider": "Customer.io",
       "catalogVisible": true,
       "localAsset": "/brands/apps/customer-io.svg"
+    },
+    {
+      "slug": "figma",
+      "provider": "Figma",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/figma.svg"
     }
   ]
 }
