@@ -1,3 +1,4 @@
+import { useQuoteComposer } from "../SelectedCommentQuote";
 import { createUuid } from "@/lib/uuid";
 import { useCurrentAccountGuard } from "@/hooks/useAccountBoundMutation";
 import { ComposerFileDropTarget } from "./ComposerFileDropTarget";
@@ -453,6 +454,7 @@ export function TaskChatComposer({
   pendingAssigneeRef.current = pendingAssignee;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const editorRef = useRef<MarkdownEditorRef>(null);
+  useQuoteComposer(editorRef, Boolean(draftKey && !creation && !disabled && !queuedEdit && !submitting && !uncertainSubmission));
   const bodyRef = useRef(body);
   bodyRef.current = body;
   // Only the account that made a request may replay it.

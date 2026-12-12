@@ -1,3 +1,4 @@
+import { SelectedCommentQuote } from "@/components/SelectedCommentQuote";
 import { createUuid } from "@/lib/uuid";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
@@ -2699,6 +2700,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         >
           <EmailThreadProvider companyId={companyId} issueId={issueId}>
           <TaskTranscriptAgents.Provider value={conversationMode ? null : agentMap}>
+          <SelectedCommentQuote issueId={issueId} companyId={companyId} userId={currentUserId}
+            comments={commentsForThread} enabled={!initialHistoryError}>
           <ThreadComponent
             {...(!classicTaskInterfaceEnabled ? {
               compactHistory: !historyExpanded,
@@ -2902,6 +2905,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             </> : footer}
             externalReferences={externalReferences}
           />
+          </SelectedCommentQuote>
           </TaskTranscriptAgents.Provider>
           </EmailThreadProvider>
         </TaskChatScrollNavigation.Provider>

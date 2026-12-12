@@ -2651,7 +2651,9 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   color: var(--destructive);
 }
 
-.paperclip-markdown-codeblock-action-label {
+/* Keep the toolbar label out of selections spanning prose and code. */
+.paperclip-markdown-codeblock-copy::after {
+  content: attr(title);
   font-weight: var(--font-weight-medium);
 }
 
