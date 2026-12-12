@@ -11,7 +11,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { createDb, agents, approvals, principalPermissionGrants, authUsers, companies, companyMemberships, dotAgentBindings, dotRunnerAssignments, dotMailboxItems, activityLog, heartbeatRuns, issues, nativeRunFinalizations, mcpOauthClients, mcpOauthGrants } from "@paperclipai/db";
+import { createDb, agents, approvals, principalPermissionGrants, authUsers, companies, companyMemberships, dotAgentBindings, dotRunnerAssignments, dotMailboxItems, activityLog, environments, heartbeatRuns, issues, nativeRunFinalizations, mcpOauthClients, mcpOauthGrants, plugins } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { dotInvitationService } from "../services/dot-invitations.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
@@ -39,6 +39,36 @@ async function fixture(requireApproval = false) {
   await db.insert(principalPermissionGrants).values({ companyId: company!.id, principalType: "user", principalId: userId, permissionKey: "agents:create" });
   return { userId, companyId: company!.id };
 }
+it("invites Dot into the managed sandbox when the default computer cannot run Dot", async () => {
+  const f = await fixture();
+  const pluginKey = `test-computer-${randomUUID()}`;
+  await db.insert(plugins).values({ pluginKey, packageName: pluginKey, version: "1.0.0", status: "ready",
+    manifestJson: { capabilities: ["environment.drivers.register"], environmentDrivers: [
+      { driverKey: "computer", supportsTasks: true, supportedAdapters: ["codex_local"] },
+    ] } as never });
+  const [computer] = await db.insert(environments).values({ name: "Default invitation computer", driver: "plugin", status: "active",
+    config: { pluginKey, driverKey: "computer", driverConfig: {} } }).returning();
+  const [sandbox] = await db.insert(environments).values({ name: "Managed invitation sandbox", driver: "sandbox", status: "archived",
+    metadata: { managedByPaperclip: true } }).returning();
+  const settings = instanceSettingsService(db);
+  const prior = (await settings.get()).defaultEnvironmentId;
+  await settings.update({ defaultEnvironmentId: computer!.id });
+  try {
+    const service = dotInvitationService(db);
+    await expect(service.create(f.companyId, f.userId)).rejects.toThrow("does not support the selected harness");
+    await db.update(environments).set({ status: "active" }).where(eq(environments.id, sandbox!.id));
+    const invited = await service.create(f.companyId, f.userId);
+    const resumed = await service.create(f.companyId, f.userId);
+    const [agent] = await db.select().from(agents).where(eq(agents.companyId, f.companyId));
+    expect(agent).toMatchObject({ id: invited.agent.id, defaultEnvironmentId: sandbox!.id });
+    expect(resumed.agent.id).toBe(invited.agent.id);
+    expect((await settings.get()).defaultEnvironmentId).toBe(computer!.id);
+  } finally {
+    await settings.update({ defaultEnvironmentId: prior });
+    await db.delete(environments).where(eq(environments.id, computer!.id));
+    await db.delete(plugins).where(eq(plugins.pluginKey, pluginKey));
+  }
+});
 it("lets the next Dot run through admission after fencing the terminal assignment", async () => {
   const { companyId, userId } = await fixture();
   const [agent] = await db.insert(agents).values({ companyId, name: "Dot", adapterType: "paperclip_runner",
