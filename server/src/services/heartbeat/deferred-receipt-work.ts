@@ -6,6 +6,7 @@ import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { assignmentWakePayloadSql, type DeferredExecutionScope, type DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { dependencyResolvedWakePayloadSql } from "../issue-dependency-wakeups.js";
+import { parkedExecutionWakePayloadSql } from "../parked-execution-wakes.js";
 import { DEFERRED_CHAT_WAKE_RETRY_KEY, deferredChatWakeNextAttemptAt } from "../durable-chat-wakeup.js";
 
 type Entry = { id: string; companyId: string; dueAt: number; immediate: boolean; operatorRetry?: boolean; forced?: boolean };
@@ -90,6 +91,7 @@ export function registerDeferredReceiptWork(
               sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
               sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
               dependencyResolvedWakePayloadSql,
+              parkedExecutionWakePayloadSql,
               assignmentWakePayloadSql,
               sql`exists (select 1 from heartbeat_runs r where r.company_id = ${agentWakeupRequests.companyId}
                 and r.runtime_mode = 'legacy' and r.status = 'cancelled'
