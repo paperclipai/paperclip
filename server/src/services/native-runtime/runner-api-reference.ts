@@ -957,11 +957,11 @@ export const runnerApiReference: Record<string, { section: string; description?:
     "description": "Fetch one granted secret value; request body is empty"
   },
   "GET /api/companies/{}/record-databases": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "List readable record databases and derived folder trees (`?prefix=aeo/` filters to a folder subtree; `?includeArchived=true` includes archived databases)"
   },
   "POST /api/companies/{}/record-databases": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Create a record database at `path` (lazily establishing folder prefixes, initial `columns`, optional `naturalKeyColumns`, `instructions`, `accessMode`, and default Table/Board views)",
     "examples": [
       {
@@ -1009,55 +1009,55 @@ export const runnerApiReference: Record<string, { section: string; description?:
     ]
   },
   "POST /api/companies/{}/record-databases/folders/rename": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Atomically move/rename all databases under `{ fromPrefix, toPrefix }` without changing database UUIDs"
   },
   "GET /api/companies/{}/record-databases/{}": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Inspect a record database's columns, views, permissions summary, and `derivedJsonSchema`"
   },
   "PATCH /api/companies/{}/record-databases/{}": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Update database metadata, move `path`, change `naturalKeyColumns` or `instructions`, or archive/unarchive"
   },
   "POST /api/companies/{}/record-databases/{}/columns": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Add a typed column; `kind: \"relation\"` with `relationTargetDatabase` automatically creates the paired reverse column on the target database"
   },
   "PATCH /api/companies/{}/record-databases/{}/columns/{}": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Rename column `key`/`name`, update options/config, reorder, or soft-archive/restore without rewriting existing rows"
   },
   "GET /api/companies/{}/record-databases/{}/views": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "List saved Table and Board views for a database"
   },
   "POST /api/companies/{}/record-databases/{}/views": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Create a saved Table or Board view (`layout`: `\"table\"` or `\"board\"`, `groupByColumn`, `filters`, `sorts`, `settings`)"
   },
   "PATCH /api/companies/{}/record-databases/{}/views/{}": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Update a saved view's layout, filters, sorts, visible columns, or card preview settings"
   },
   "DELETE /api/companies/{}/record-databases/{}/views/{}": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Delete a non-last saved view"
   },
   "GET /api/companies/{}/record-databases/{}/permissions": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Read database `accessMode` (`company_open` vs `restricted`) and per-principal user/agent/role grants"
   },
   "PUT /api/companies/{}/record-databases/{}/permissions": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Update `accessMode` and replace explicit per-principal grants (`canRead`, `canCreate`, `canUpdate`, `canDelete`, `canManageSchema`)"
   },
   "GET /api/companies/{}/record-databases/{}/records": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "List records with simple filters (`?q=`, `?status=`, `?includeBody=true`, `?limit=50`, `?cursor=`)"
   },
   "POST /api/companies/{}/record-databases/{}/records/query": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Structured server-side filter, multi-column sort, search, and cursor-paginated record query",
     "examples": [
       {
@@ -1086,11 +1086,11 @@ export const runnerApiReference: Record<string, { section: string; description?:
     ]
   },
   "POST /api/companies/{}/record-databases/{}/records": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Create a record (`title`, `properties` keyed by column key or UUID, optional `recordKey`, `body`, `externalRef`, `issueIds`)"
   },
   "POST /api/companies/{}/record-databases/{}/records/upsert": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Idempotently create or merge a record matched by `id`, `recordKey`, `externalRef`, or database natural key (`201` created, `200` updated)",
     "examples": [
       {
@@ -1110,19 +1110,19 @@ export const runnerApiReference: Record<string, { section: string; description?:
     ]
   },
   "GET /api/companies/{}/record-databases/{}/records/{}": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Get full record detail by `recordKey` or record UUID within `:dbRef`"
   },
   "GET /api/companies/{}/records/{}": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Get full record detail (properties, Markdown `body` + document revision metadata, hydrated relations, attachments, linked tasks)"
   },
   "PATCH /api/companies/{}/records/{}": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Partial update of `title`, `properties`, `recordKey`, `body`, or `archived` with optional `expectedGeneration` CAS"
   },
   "PUT /api/companies/{}/records/{}/document": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Create or update the record's revisioned Markdown page body (`{ body, expectedGeneration? }`)",
     "examples": [
       {
@@ -1134,31 +1134,31 @@ export const runnerApiReference: Record<string, { section: string; description?:
     ]
   },
   "POST /api/companies/{}/records/{}/relations": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Add bidirectional relation edges (`{ column, targetRecords, expectedGeneration? }`)"
   },
   "DELETE /api/companies/{}/records/{}/relations": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Remove bidirectional relation edges (`{ column, targetRecords, expectedGeneration? }`)"
   },
   "POST /api/companies/{}/records/{}/issues": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Link a Paperclip task (`{ issueId, relationship?: \"related\" or \"work\" or \"origin\" or \"output\", note? }`)"
   },
   "DELETE /api/companies/{}/records/{}/issues/{}": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Unlink a Paperclip task from a record"
   },
   "POST /api/companies/{}/records/{}/attachments": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Multipart upload (`file`, optional `column` for a `files` property or omit for inline Markdown page attachment, optional `expectedGeneration`)"
   },
   "DELETE /api/companies/{}/records/{}/attachments/{}": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "Remove an uploaded asset attachment (`?column=` optional, `?expectedGeneration=` optional)"
   },
   "GET /api/issues/{}/records": {
-    "section": "Common Mistakes",
+    "section": "Record Databases",
     "description": "List readable records linked to a task (accepts task UUID or identifier like `PAP-142`)"
   }
 };

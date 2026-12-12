@@ -12,6 +12,7 @@ import { ResponsibilitiesGate } from "./components/ResponsibilitiesGate";
 import { CompanyHomeRedirect } from "./components/CompanyHomeRedirect";
 import { useCompanyHomePath } from "./hooks/useCompanyHomePath";
 import { StatusCardsExperimentalGate } from "./components/StatusCardsExperimentalGate";
+import { RecordsExperimentalGate } from "./pages/RecordPathRoute";
 import { CloudManagedPageGate } from "./components/CloudManagedPageGate";
 import { HiddenSettingsPageGate } from "./components/HiddenSettingsPageGate";
 import { IsolatedWorkspacesRouteGate } from "./components/IsolatedWorkspacesRouteGate";
@@ -90,6 +91,9 @@ const Workspaces = lazy(() => import("./pages/Workspaces").then((module) => ({ d
 const Search = lazy(() => import("./pages/Search").then((module) => ({ default: module.Search })));
 const Routines = lazy(() => import("./pages/Routines").then((module) => ({ default: module.Routines })));
 const StatusCards = lazy(() => import("./pages/StatusCards").then((module) => ({ default: module.StatusCards })));
+const RecordDatabases = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDatabases })));
+const RecordDetail = lazy(() => import("./pages/RecordPathRoute").then((module) => ({ default: module.RecordDetail })));
+const RecordPathRoute = lazy(() => import("./pages/RecordPathRoute").then((module) => ({ default: module.RecordPathRoute })));
 const RoutineDetail = lazy(() => import("./pages/RoutineDetail").then((module) => ({ default: module.RoutineDetail })));
 const UserProfile = lazy(() => import("./pages/UserProfile").then((module) => ({ default: module.UserProfile })));
 const ExecutionWorkspaceDetail = lazy(() => import("./pages/ExecutionWorkspaceDetail").then((module) => ({ default: module.ExecutionWorkspaceDetail })));
@@ -361,6 +365,18 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       {/* Back-compat: the board lived at /status-cards before PAP-15223. */}
       <Route path="status-cards" element={<StatusCardsLegacyRedirect />} />
       <Route path="status-cards/:cardId" element={<StatusCardsLegacyRedirect />} />
+      <Route
+        path="records"
+        element={<RecordsExperimentalGate><RecordDatabases /></RecordsExperimentalGate>}
+      />
+      <Route
+        path="records/item/:recordId"
+        element={<RecordsExperimentalGate><RecordDetail /></RecordsExperimentalGate>}
+      />
+      <Route
+        path="records/*"
+        element={<RecordsExperimentalGate><RecordPathRoute /></RecordsExperimentalGate>}
+      />
       {/* One routine page in both shells; older section addresses redirect inside it. */}
       <Route path="routines/:routineId" element={<RoutineDetail />} />
       <Route path="routines/:routineId/:section" element={<RoutineDetail />} />
@@ -840,6 +856,8 @@ export function App() {
           <Route path="status/:cardId" element={<UnprefixedBoardRedirect />} />
           <Route path="status-cards" element={<UnprefixedBoardRedirect />} />
           <Route path="status-cards/:cardId" element={<UnprefixedBoardRedirect />} />
+          <Route path="records" element={<UnprefixedBoardRedirect />} />
+          <Route path="records/*" element={<UnprefixedBoardRedirect />} />
           <Route path="artifacts" element={<UnprefixedBoardRedirect />} />
           <Route path="responsibilities" element={<UnprefixedBoardRedirect />} />
           <Route path="responsibilities/:responsibilityId" element={<UnprefixedBoardRedirect />} />
