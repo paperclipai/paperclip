@@ -32,6 +32,10 @@ if (!process.env.PAPERCLIP_MANAGED_RUNTIME_HTTPS) {
   process.env.PAPERCLIP_MANAGED_RUNTIME_HTTPS = "off";
 }
 
+if (!process.env.PAPERCLIP_WAKE_HOLD) {
+  process.env.PAPERCLIP_WAKE_HOLD = "off";
+}
+
 beforeEach(async () => {
   const { invalidateInstanceSettingsCache } = await import("../services/instance-settings-cache.js");
   invalidateInstanceSettingsCache();
