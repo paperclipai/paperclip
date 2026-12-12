@@ -145,6 +145,18 @@ describe("enrichPromotedWakeContext", () => {
   });
 });
 
+describe("cross-issue wake coalescing", () => {
+  it("refuses a wake whose issue differs from the run's saved context", async () => {
+    const { wakeMustNotJoinActiveRun } = await import("./context.js");
+    expect(wakeMustNotJoinActiveRun({ issueId: "issue-a" }, { issueId: "issue-b" }, false)).toBe(true);
+    expect(wakeMustNotJoinActiveRun({ issueId: "issue-a" }, { issueId: "issue-a" }, false)).toBe(false);
+    expect(wakeMustNotJoinActiveRun({ taskId: "task-a" }, { issueId: "task-a" }, false)).toBe(false);
+    expect(wakeMustNotJoinActiveRun({ taskId: "task-a" }, { taskId: "task-b" }, false)).toBe(true);
+    expect(wakeMustNotJoinActiveRun({ issueId: "issue-a" }, {}, false)).toBe(false);
+    expect(wakeMustNotJoinActiveRun({}, { issueId: "issue-b" }, false)).toBe(false);
+  });
+});
+
 describe("context compaction wakes", () => {
   it("never merge with ordinary wakes, in either order", async () => {
     const { wakeMustNotJoinActiveRun } = await import("./context.js");
