@@ -915,6 +915,23 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     } finally { await f.cleanup(); }
   });
 
+  it("preserves Grok hire reasoning effort after native runner selection", async () => {
+    const f = await expandedFixture(true);
+    try {
+      await db.insert(principalPermissionGrants).values({ companyId: f.company.id, principalType: "user", principalId: f.actor.userId!, permissionKey: "agents:create" });
+      const definition = { name: "Grok reasoning hire", role: "engineer", adapterType: "grok_local", adapterConfig: { model: "grok-4.7", reasoningEffort: "high" } };
+      const result = await f.call("paperclip_create_agent_hire", { requestId: randomUUID(), definition });
+      expect(result, JSON.stringify(result)).toHaveProperty("agent.adapterConfig.reasoningEffort", "high");
+      const id = (result.agent as { id: string }).id;
+      const stored = (await db.select().from(agents).where(eq(agents.id, id)))[0]!;
+      expect(stored.adapterType).toBe("paperclip_runner");
+      expect(stored.adapterConfig).toMatchObject({ provider: "acpx", acpxAgent: "grok", reasoningEffort: "high" });
+      expect(await f.call("paperclip_get_agent", { agentId: id })).toHaveProperty("agent.adapterConfig.reasoningEffort", "high");
+      expect(await f.call("paperclip_create_agent_hire", { requestId: randomUUID(), definition: { ...definition, adapterConfig: { ...definition.adapterConfig, reasoningEffort: "ultra" } } })).toMatchObject({ outcome: "rejected", status: 422 });
+      expect(await db.select().from(agents).where(eq(agents.companyId, f.company.id))).toHaveLength(1);
+    } finally { await f.cleanup(); }
+  });
+
   it.each([true, false])("hires through native policy (approval=%s), pauses, and rejects stale previews", async requiresApproval => {
     const f = await expandedFixture(true);
     try {
