@@ -6,8 +6,21 @@ import {
   summarizeHeartbeatRunListResultJson,
 } from "../services/heartbeat.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
+import { wakeMustNotJoinActiveRun } from "../modules/wake-queue/domain/context.js";
 
-describe("buildPaperclipTaskMarkdown", () => {
+describe("wakeMustNotJoinActiveRun", () => {
+  const activeRepair = { issueId: "issue-1", legacyDispositionEpisode: { id: "source-run", attempt: 1, maxAttempts: 2 } };
+
+  it.each(["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned"])("keeps a %s wake separate from an active legacy repair", wakeReason => {
+    expect(wakeMustNotJoinActiveRun(activeRepair, {
+      issueId: "issue-1", commentId: "comment-1", wakeCommentId: "comment-1", wakeReason,
+    }, false)).toBe(true);
+  });
+
+  it("does not treat a status-only wake as a user comment", () => {
+    expect(wakeMustNotJoinActiveRun(activeRepair, { issueId: "issue-1", wakeReason: "issue_status_changed" }, false)).toBe(false);
+  });
+});describe("buildPaperclipTaskMarkdown", () => {
   it("treats retained questions as conversation data in fresh and resumed task prompts", () => {
     for (const includeDescription of [true, false]) {
       const markdown = buildPaperclipTaskMarkdown({
