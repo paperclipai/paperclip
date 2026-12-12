@@ -5,7 +5,7 @@ import { AGENT_OBSERVABILITY_ENV_KEYS, codexObservabilityToml } from "../agent-o
 import { piProviderConfiguration } from "./pi-provider-config.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironmentKeys } from "../../configured-environment.js";
 import { COPILOT_SYSTEM_INSTRUCTIONS_FILE } from "./copilot-profile.js";
-import { preparedHarnessHome, preconfiguredHomeEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
+import { preparedHarnessHome, preconfiguredHomeEnvironment, preconfiguredIdentityEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
 import { randomBytes } from "node:crypto";
 import {
   constants,
@@ -383,11 +383,13 @@ export async function prepareAcpxRuntimeSandbox(input: {
   if (usesPreconfiguredHome(input.environment)) {
     if (input.agent !== "claude" && input.agent !== "codex") throw new Error("preconfigured_home_unsupported_provider");
     const homes = preconfiguredHomeEnvironment(input.environment);
+    const userIdentity = preconfiguredIdentityEnvironment(input.environment);
     const workspaceRecordPath = join(root, "workspace");
     await writePrivateFile(workspaceRecordPath, `${input.binding.workspacePath}\n`);
     const launchEnvironment = {
       ...createSanitizedAcpxSpawnInput(input.environment, input.agent).env,
       ...homes,
+      ...userIdentity,
       PAPERCLIP_ACPX_PROFILE: input.agent,
       PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
       ...(input.agent === "claude" ? { ACPX_CLAUDE_INCLUDE_USER_SETTINGS: "1" } : {}),
@@ -404,10 +406,11 @@ export async function prepareAcpxRuntimeSandbox(input: {
       protectedPaths: Object.freeze([...runtimeProtectedPaths, ...policy.protectedPaths]),
       ...(harnessState ? { harnessStateRoot: harnessState.root } : {}),
       launchEnvironment: Object.freeze(launchEnvironment),
-      persistedEnvironment: Object.freeze({ ...homes, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" }),
+      persistedEnvironment: Object.freeze({ ...homes, ...userIdentity, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" }),
     };
   }
   const preparedHome = preparedHarnessHome(input.environment, input.agent);
+  const preparedIdentity = preparedHome ? preconfiguredIdentityEnvironment(input.environment) : undefined;
   const homeDirectory = preparedHome ? preconfiguredHomeEnvironment(input.environment).HOME
     : await ensurePrivateDirectory(join(root, "home"), root);
   const configDirectory = await ensurePrivateDirectory(
@@ -541,6 +544,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
     ...sanitizedSpawnInput.env,
   };
   Object.assign(launchEnvironment, {
+    ...(preparedIdentity ?? {}),
     HOME: homeDirectory,
     XDG_CONFIG_HOME: configDirectory,
     XDG_DATA_HOME: dataDirectory,
@@ -792,7 +796,7 @@ function isPersistableEnvironmentName(name: string): boolean {
     /^(?:PATH|LANG|LANGUAGE|TZ|TMPDIR|TEMP|TMP|LC_[A-Z0-9_]{1,32})$/.test(
       name,
     ) ||
-    /^(?:HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME)$/.test(name) ||
+    /^(?:HOME|USER|LOGNAME|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME)$/.test(name) ||
     /^(?:PAPERCLIP_ACPX_PROFILE|PAPERCLIP_ACPX_ISOLATED_CONTEXT)$/.test(name) ||
     /^(?:PI_CODING_AGENT_DIR|PI_SKIP_VERSION_CHECK|PI_TELEMETRY)$/.test(name) ||
     /^(?:CURSOR_CONFIG_DIR|CURSOR_DATA_DIR|AGENT_CLI_CREDENTIAL_STORE|NO_OPEN_BROWSER|NODE_DISABLE_COMPILE_CACHE)$/.test(name) ||

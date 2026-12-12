@@ -15,7 +15,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -71,9 +71,18 @@ describe("ACPX runtime sandbox", () => {
     const contents = agent === "claude" ? '{"permissions":{"ask":["Bash"]}}' : 'approval_policy = "never"';
     await writeFile(config, contents);
     const environment = { HOME: home, XDG_CACHE_HOME: join(home, "custom-cache"), PAPERCLIP_RUNNER_HOME_MODE: "preconfigured", PATH: "/usr/bin:/bin" };
+    const expectedHostUser = userInfo().username;
     for (let attempt = 0; attempt < 2; attempt++) {
       const sandbox = await prepareAcpxRuntimeSandbox({ binding: fixture.binding, agent, environment });
       expect(sandbox.launchEnvironment.XDG_CACHE_HOME).toBe(environment.XDG_CACHE_HOME);
+      expect(sandbox.launchEnvironment.USER).toBe(expectedHostUser);
+      expect(sandbox.launchEnvironment.LOGNAME).toBe(expectedHostUser);
+      expect(sandbox.persistedEnvironment.USER).toBe(expectedHostUser);
+      expect(sandbox.persistedEnvironment.LOGNAME).toBe(expectedHostUser);
+      if (agent === "claude") {
+        expect(sandbox.launchEnvironment.CLAUDE_CONFIG_DIR).toBeUndefined();
+        expect(sandbox.persistedEnvironment.CLAUDE_CONFIG_DIR).toBeUndefined();
+      }
       expect(sandbox.homeDirectory).toBe(await realpath(home));
       expect(sandbox.agentHomeDirectory).toBe(await realpath(providerHome));
       expect(sandbox.launchEnvironment.PAPERCLIP_ACPX_ISOLATED_CONTEXT).toBeUndefined();
@@ -82,6 +91,107 @@ describe("ACPX runtime sandbox", () => {
       expect((await stat(home)).mode & 0o777).toBe(0o755);
       await expect(stat(join(sandbox.root, "home"))).rejects.toMatchObject({ code: "ENOENT" });
     }
+  });
+
+  it("preserves explicit preconfigured USER/LOGNAME and CLAUDE_CONFIG_DIR, rejects invalid user identities, and keeps isolated sandboxes stripped", async () => {
+    const fixture = await sandboxFixture("claude");
+    const home = join(temporaryDirectories.at(-1)!, "operator-home");
+    const explicitClaudeDir = join(home, "custom-claude");
+    await mkdir(explicitClaudeDir, { recursive: true, mode: 0o755 });
+
+    const preconfigured = await prepareAcpxRuntimeSandbox({
+      binding: fixture.binding,
+      agent: "claude",
+      environment: {
+        HOME: home,
+        USER: "operator-user",
+        LOGNAME: "operator-logname",
+        CLAUDE_CONFIG_DIR: explicitClaudeDir,
+        PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
+        PATH: "/usr/bin:/bin",
+      },
+    });
+    expect(preconfigured.launchEnvironment.USER).toBe("operator-user");
+    expect(preconfigured.launchEnvironment.LOGNAME).toBe("operator-logname");
+    expect(preconfigured.launchEnvironment.CLAUDE_CONFIG_DIR).toBe(explicitClaudeDir);
+    expect(preconfigured.persistedEnvironment.USER).toBe("operator-user");
+    expect(preconfigured.persistedEnvironment.LOGNAME).toBe("operator-logname");
+    expect(preconfigured.persistedEnvironment.CLAUDE_CONFIG_DIR).toBe(explicitClaudeDir);
+
+    const userFromLogname = await prepareAcpxRuntimeSandbox({
+      binding: fixture.binding,
+      agent: "claude",
+      environment: {
+        HOME: home,
+        LOGNAME: "logname-only",
+        PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
+      },
+    });
+    expect(userFromLogname.launchEnvironment.USER).toBe("logname-only");
+    expect(userFromLogname.launchEnvironment.LOGNAME).toBe("logname-only");
+    expect(userFromLogname.launchEnvironment.CLAUDE_CONFIG_DIR).toBeUndefined();
+
+    for (const invalid of ["", "   ", "-option", "bad\nuser", "bad\ruser", "bad\0user", "bad/user"]) {
+      await expect(
+        prepareAcpxRuntimeSandbox({
+          binding: fixture.binding,
+          agent: "claude",
+          environment: {
+            HOME: home,
+            USER: invalid,
+            PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
+          },
+        }),
+      ).rejects.toThrow("preconfigured_home_invalid");
+    }
+
+    const isolatedFixture = await sandboxFixture("claude");
+    const isolated = await prepareAcpxRuntimeSandbox({
+      binding: isolatedFixture.binding,
+      agent: "claude",
+      environment: {
+        HOME: home,
+        USER: "ambient-host-user",
+        LOGNAME: "ambient-host-logname",
+        PATH: "/usr/bin:/bin",
+      },
+    });
+    expect(isolated.launchEnvironment.USER).toBeUndefined();
+    expect(isolated.launchEnvironment.LOGNAME).toBeUndefined();
+    expect(isolated.persistedEnvironment.USER).toBeUndefined();
+    expect(isolated.persistedEnvironment.LOGNAME).toBeUndefined();
+
+    // Recovery identity continues to bind only directory paths so saved sessions from
+    // earlier releases carry forward unchanged regardless of USER/LOGNAME resolution.
+    const profile = resolveQualifiedAcpxProfile("claude", fixture.binding.requestedModel);
+    const savedReleaseHomeBinding = { HOME: await realpath(home) };
+    const currentHomeBinding = preconfiguredHomeEnvironment({
+      HOME: home,
+      USER: "operator-user",
+      LOGNAME: "operator-logname",
+      PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
+    });
+    expect(currentHomeBinding).toEqual(savedReleaseHomeBinding);
+    const savedBinding = await createAcpxRecoveryBinding({
+      runtimeDirectory: join(fixture.root, "runtime"),
+      normalizedSessionId: "saved-preconfigured-session",
+      workingDirectory: fixture.binding.workspacePath,
+      profile,
+      requestedModel: fixture.binding.requestedModel,
+      permissionMode: "approve-all",
+      homeBinding: savedReleaseHomeBinding,
+    });
+    const resumedBinding = await createAcpxRecoveryBinding({
+      runtimeDirectory: join(fixture.root, "runtime"),
+      normalizedSessionId: "saved-preconfigured-session",
+      workingDirectory: fixture.binding.workspacePath,
+      profile,
+      requestedModel: fixture.binding.requestedModel,
+      permissionMode: "approve-all",
+      homeBinding: currentHomeBinding,
+    });
+    expect(resumedBinding.profileDigest).toBe(savedBinding.profileDigest);
+    expect(resumedBinding.profileSessionKey).toBe(savedBinding.profileSessionKey);
   });
 
   it("reuses a prepared Claude home without importing old permission settings", async () => {
@@ -100,6 +210,10 @@ describe("ACPX runtime sandbox", () => {
     expect(first.agentHomeDirectory).toBe(profile);
     expect(first.launchEnvironment.CLAUDE_CONFIG_DIR).toBe(profile);
     expect(first.persistedEnvironment.CLAUDE_CONFIG_DIR).toBe(profile);
+    expect(first.launchEnvironment.USER).toBe(userInfo().username);
+    expect(first.launchEnvironment.LOGNAME).toBe(userInfo().username);
+    expect(first.persistedEnvironment.USER).toBe(userInfo().username);
+    expect(first.persistedEnvironment.LOGNAME).toBe(userInfo().username);
     expect(first.launchEnvironment.PAPERCLIP_ACPX_ISOLATED_CONTEXT).toBe("1");
     expect(first.protectedPaths).toContain(profile);
     const settings = JSON.parse(await readFile(join(profile, "settings.json"), "utf8"));

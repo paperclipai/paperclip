@@ -7,6 +7,22 @@ export const PRECONFIGURED_HOME_KEYS = [
   "HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
   "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
 ] as const;
+export const PRECONFIGURED_IDENTITY_KEYS = ["USER", "LOGNAME"] as const;
+
+const PRECONFIGURED_USERNAME_PATTERN = /^[A-Za-z0-9._][A-Za-z0-9._@$+-]{0,254}$/;
+
+function isValidPreconfiguredUsername(value: string): boolean {
+  return !/[\0\r\n]/.test(value) && PRECONFIGURED_USERNAME_PATTERN.test(value);
+}
+
+function safeOsUsername(): string | undefined {
+  try {
+    const username = userInfo().username;
+    return isValidPreconfiguredUsername(username) ? username : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export function usesPreconfiguredHome(environment: NodeJS.ProcessEnv | undefined): boolean {
   return environment?.[PRECONFIGURED_HOME_ENV] === "preconfigured";
@@ -38,6 +54,25 @@ export function preconfiguredHomeEnvironment(source: NodeJS.ProcessEnv = process
   }
   if (!statSync(home).isDirectory()) throw new Error("preconfigured_home_unavailable");
   result.HOME = realpathSync(home);
+  return result;
+}
+
+export function preconfiguredIdentityEnvironment(
+  source: NodeJS.ProcessEnv = process.env,
+  options: { fallbackToHostUser?: boolean } = {},
+): Record<string, string> {
+  for (const key of PRECONFIGURED_IDENTITY_KEYS) {
+    const explicit = source[key];
+    if (explicit !== undefined && !isValidPreconfiguredUsername(explicit)) {
+      throw new Error("preconfigured_home_invalid");
+    }
+  }
+  const fallback = options.fallbackToHostUser === false ? undefined : safeOsUsername();
+  const user = source.USER ?? source.LOGNAME ?? fallback;
+  const logname = source.LOGNAME ?? source.USER ?? fallback;
+  const result: Record<string, string> = {};
+  if (user !== undefined) result.USER = user;
+  if (logname !== undefined) result.LOGNAME = logname;
   return result;
 }
 
