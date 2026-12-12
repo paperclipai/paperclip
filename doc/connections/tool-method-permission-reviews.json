@@ -3166,6 +3166,66 @@
       "liveProof": "2026-12-10: Connected a personal Buffer API key live on paperclip.staging.paperclip.app against https://mcp.buffer.com/mcp (organization connection available to Any agent), discovering all 24 Buffer MCP actions with Allowed defaults. Verified 3 live agent tool executions via the Buffer connection: get_account, list_channels, and get_aggregated_post_metrics (confirming insights:read analytics work over personal API keys).",
       "keyPermissions": "Create a personal API key in Buffer under Settings → API (https://publish.buffer.com/settings/api). Personal API keys act across every organization and channel in your Buffer account and include post metrics access.",
       "evidenceLimit": "Sole active Buffer connection method across hosted and self-hosted Paperclip deployments. Buffer's DCR OAuth endpoint rejects non-allowlisted HTTPS callback domains and https://mcp.buffer.com/mcp rejects Buffer App Client OAuth tokens with HTTP 401, so both managed and mcp-oauth methods are retired from new setup while remaining server-side compatible for already-persisted connections."
+    },
+    {
+      "app": "elevenlabs",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "text_to_speech",
+        "user_read"
+      ],
+      "capability": "write",
+      "supportedActions": "Generate speech audio from text (TTS) and inspect voices and account subscription quota via ElevenLabs' hosted global remote MCP server (https://api.elevenlabs.io/v1/mcp). Broader scopes (convai_read, convai_write, speech_history_read, flows, image_video_generation, voice_generation, ads_read, ads_write, pronunciation_dictionaries_read, pronunciation_dictionaries_write, webhooks_write) are intentionally omitted so OAuth consent stays restricted to text-to-speech and quota inspection.",
+      "evidence": [
+        "https://api.elevenlabs.io/v1/mcp",
+        "https://api.elevenlabs.io/.well-known/oauth-protected-resource",
+        "https://api.elevenlabs.io/.well-known/oauth-authorization-server",
+        "https://elevenlabs.io/docs"
+      ],
+      "reviewedAt": "2026-12-11",
+      "liveProof": "not-run",
+      "evidenceLimit": "Live unauthenticated MCP probe and RFC 9728 / RFC 8414 OAuth CIMD metadata verified on 2026-12-11. Account-bound OAuth CIMD consent, tool discovery, and live TTS generation await STOP GATE 3 validation."
+    },
+    {
+      "app": "elevenlabs",
+      "method": "mcp-oauth-eu",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "text_to_speech",
+        "user_read"
+      ],
+      "capability": "write",
+      "supportedActions": "Generate speech audio from text (TTS) and inspect voices and account subscription quota via ElevenLabs' EU data-residency hosted remote MCP server (https://api.eu.residency.elevenlabs.io/v1/mcp). Broader scopes are intentionally omitted so OAuth consent stays restricted to text-to-speech and quota inspection.",
+      "evidence": [
+        "https://api.eu.residency.elevenlabs.io/v1/mcp",
+        "https://api.eu.residency.elevenlabs.io/.well-known/oauth-protected-resource/v1/mcp",
+        "https://api.eu.residency.elevenlabs.io/.well-known/oauth-authorization-server",
+        "https://elevenlabs.io/docs"
+      ],
+      "reviewedAt": "2026-12-11",
+      "liveProof": "not-run",
+      "evidenceLimit": "Live EU residency RFC 9728 / RFC 8414 OAuth CIMD metadata verified on 2026-12-11. Account-bound EU OAuth CIMD consent, tool discovery, and live TTS generation await STOP GATE 3 validation."
+    },
+    {
+      "app": "elevenlabs",
+      "method": "rest-tts-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect subscription credit quota (elevenlabs_get_user_subscription), list voices (elevenlabs_list_voices), list TTS models (elevenlabs_list_models), and synthesize speech audio (elevenlabs_text_to_speech) through the reviewed ElevenLabs REST adapter. Supports global and EU residency endpoints and enforces hard per-key character/credit limits configured on the ElevenLabs API key.",
+      "evidence": [
+        "https://elevenlabs.io/docs/api-reference/text-to-speech/convert",
+        "https://elevenlabs.io/docs/api-reference/user/get-subscription",
+        "https://elevenlabs.io/docs/api-reference/voices/search"
+      ],
+      "reviewedAt": "2026-12-11",
+      "liveProof": "not-run",
+      "keyPermissions": "Create a scoped ElevenLabs User or Workspace Service Account API key with Text-to-Speech, Voices (Read), Models (Read), and User (Read) permissions, and set a custom character/credit limit in ElevenLabs to enforce a hard usage cap. The key stays in the Paperclip vault.",
+      "evidenceLimit": "Official ElevenLabs REST API docs and adapter contract verified; account-bound live TTS synthesis and quota check await STOP GATE 3 validation."
     }
   ]
 }

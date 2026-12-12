@@ -184,6 +184,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableElevenLabsConnector: {
+    title: "ElevenLabs connector",
+    description: "Show and allow the experimental ElevenLabs connector (hosted Global/EU remote MCP via OAuth and scoped TTS-only REST API key with hard credit cap).",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableAwsConnector: {
     title: "AWS connector (compatibility)",
     description: "Deprecated compatibility key. The AWS connector is always available; stored and managed values are ignored.",

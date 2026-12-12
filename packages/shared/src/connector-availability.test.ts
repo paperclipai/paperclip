@@ -40,6 +40,14 @@ describe("connector availability", () => {
       expect(getConnectableAppDefinition(slug)?.experimentalFeatureKey).toBeUndefined();
     }
   });
+
+  it("gates ElevenLabs behind its experimental feature flag (default off)", () => {
+    const defaults = instanceExperimentalSettingsSchema.parse({});
+    const elevenlabs = getConnectableAppDefinition("elevenlabs")!;
+    expect(elevenlabs.experimentalFeatureKey).toBe("enableElevenLabsConnector");
+    expect(isConnectorFeatureEnabled(elevenlabs, defaults)).toBe(false);
+    expect(isConnectorFeatureEnabled(elevenlabs, { enableElevenLabsConnector: true })).toBe(true);
+  });
 });
 
 describe("Slack tool connection guidance", () => {

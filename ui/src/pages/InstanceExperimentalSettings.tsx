@@ -520,6 +520,17 @@ export function InstanceExperimentalSettings() {
           ariaLabel="Toggle Paperclip Google Workspace connector experimental setting"
         />
 
+        <ExperimentalToggleCard
+          title="ElevenLabs connector"
+          description="Show the experimental ElevenLabs connector for Global and EU hosted MCP (OAuth) and scoped TTS-only REST API keys."
+          footnote="Off by default. Turning this off hides ElevenLabs from new setup and blocks execution."
+          checked={experimentalQuery.data?.enableElevenLabsConnector === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableElevenLabsConnector: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableElevenLabsConnector"
+          managed={managedKeys.enableElevenLabsConnector}
+          ariaLabel="Toggle ElevenLabs connector experimental setting"
+        />
 
         <ExperimentalToggleCard
           title="Grok Bot"
