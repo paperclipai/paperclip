@@ -903,7 +903,12 @@ mod tests {
         );
         assert_eq!(
             metadata["prpTransportModes"],
-            json!(["dial_ws_loopback", "dial_wss", "listen_ws", "listen_ws_loopback"])
+            json!([
+                "dial_ws_loopback",
+                "dial_wss",
+                "listen_ws",
+                "listen_ws_loopback"
+            ])
         );
     }
 

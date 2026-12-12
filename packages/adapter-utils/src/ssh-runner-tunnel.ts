@@ -1,7 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import net from "node:net";
 import { createSshAuthArgs, runSshCommand, type SshConnectionConfig, type SshRemoteExecutionSpec } from "./ssh.js";
-import type { RunnerIngressEndpoint } from "./runner-connectivity.js";
+import { hasSshTunnelSpec, parseLoopbackListenerPort, type RunnerIngressEndpoint } from "./runner-connectivity.js";
+
+export { hasSshTunnelSpec, parseLoopbackListenerPort };
 
 const DEFAULT_TUNNEL_READY_TIMEOUT_MS = 15_000;
 const DEFAULT_PORT_ALLOCATION_TIMEOUT_MS = 10_000;
@@ -23,24 +25,6 @@ const REMOTE_ALLOCATE_PORT_SCRIPT = [
 
 export interface SshTunnelSpawnProcess {
   (command: string, args: readonly string[]): ChildProcess;
-}
-
-export function hasSshTunnelSpec(
-  spec: Partial<SshRemoteExecutionSpec> | null | undefined,
-): spec is SshRemoteExecutionSpec {
-  if (!spec) return false;
-  const host = typeof spec.host === "string" ? spec.host.trim() : "";
-  const username = typeof spec.username === "string" ? spec.username.trim() : "";
-  return (
-    host.length > 0 &&
-    !host.startsWith("-") &&
-    username.length > 0 &&
-    !username.startsWith("-") &&
-    typeof spec.port === "number" &&
-    Number.isInteger(spec.port) &&
-    spec.port >= 1 &&
-    spec.port <= 65535
-  );
 }
 
 export async function allocateRemoteSshLoopbackPort(
@@ -126,7 +110,7 @@ async function startSingleSshTunnel(input: {
   readyTimeoutMs: number;
   reserveLocalPort: () => Promise<number>;
   spawnProcess: SshTunnelSpawnProcess;
-}): Promise<{ localPort: number; close: () => Promise<void> }> {
+}): Promise<{ localPort: number; isAlive: () => boolean; close: () => Promise<void> }> {
   let lastError: Error | null = null;
   for (let attempt = 0; attempt < MAX_LOCAL_BIND_ATTEMPTS; attempt += 1) {
     const localPort = await input.reserveLocalPort();
@@ -165,7 +149,13 @@ async function startSingleSshTunnel(input: {
       await cleanupAuth();
       throw error;
     }
+    let exited = false;
     child.once("exit", () => {
+      exited = true;
+      void cleanupAuth();
+    });
+    child.once("error", () => {
+      exited = true;
       void cleanupAuth();
     });
     let stderrTail = "";
@@ -218,6 +208,7 @@ async function startSingleSshTunnel(input: {
       let closed = false;
       return {
         localPort,
+        isAlive: () => !closed && !exited && child.exitCode === null && child.signalCode === null,
         close: async () => {
           if (closed) return;
           closed = true;
@@ -276,6 +267,7 @@ export async function openSshLocalForwardTunnel(input: {
       websocketUrl: `ws://127.0.0.1:${tunnel.localPort}${input.path}`,
       secretHeaders: [],
       generation: `ssh-tunnel-${generation}`,
+      needsRefresh: () => closed || !tunnel.isAlive(),
       refresh: async () => {
         if (closed) throw new Error("runner_ingress_unavailable: SSH runner tunnel is closed");
         await tunnel.close();
@@ -301,13 +293,18 @@ export async function openSshLocalForwardTunnel(input: {
 export async function acquireSshRunnerIngress(input: {
   spec: SshRemoteExecutionSpec;
   path: string;
+  remotePort?: number;
   readyTimeoutMs?: number;
   allocateRemotePort?: (spec: SshConnectionConfig) => Promise<number>;
   openTunnel?: typeof openSshLocalForwardTunnel;
 }): Promise<{ remotePort: number; ingress: RunnerIngressEndpoint }> {
   const allocatePort = input.allocateRemotePort ?? allocateRemoteSshLoopbackPort;
   const openTunnel = input.openTunnel ?? openSshLocalForwardTunnel;
-  const remotePort = await allocatePort(input.spec);
+  const remotePort =
+    input.remotePort !== undefined ? input.remotePort : await allocatePort(input.spec);
+  if (!Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535) {
+    throw new Error("runner_ingress_unavailable: invalid remote runner port");
+  }
   const ingress = await openTunnel({
     spec: input.spec,
     remotePort,

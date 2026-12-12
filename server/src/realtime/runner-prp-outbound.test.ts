@@ -711,4 +711,133 @@ describe("runner provider-ingress WebSocket wire", () => {
       await rejected.close();
     }
   });
+
+  it("reopens a dropped ssh_loopback_websocket tunnel after the SSH child exits and reconnects", async () => {
+    vi.useFakeTimers();
+    const create = sockets.create;
+    const firstSocket = new FakeSocket();
+    const recoveredSocket = new FakeSocket();
+    let tunnelDropped = false;
+    let recovered = false;
+    let refreshAttempts = 0;
+
+    sockets.create = () => {
+      if (!tunnelDropped) return openingSocket(firstSocket);
+      if (recovered) return openingSocket(recoveredSocket);
+      const refused = new FakeSocket();
+      refused.readyState = WebSocket.CONNECTING;
+      queueMicrotask(() => {
+        refused.readyState = WebSocket.CLOSED;
+        refused.emit("error", Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:54321"), { code: "ECONNREFUSED" }));
+      });
+      return refused;
+    };
+
+    const nextEndpoint = {
+      kind: "ssh_loopback_websocket" as const,
+      websocketUrl: "ws://127.0.0.1:54322/api/runner/v1/connect/run-ssh-recover",
+      secretHeaders: [],
+      generation: "ssh-tunnel-2",
+      needsRefresh: () => false,
+      refresh: vi.fn(async () => nextEndpoint),
+      close: vi.fn(async () => undefined),
+    };
+    const initialEndpoint = {
+      kind: "ssh_loopback_websocket" as const,
+      websocketUrl: "ws://127.0.0.1:54321/api/runner/v1/connect/run-ssh-recover",
+      secretHeaders: [],
+      generation: "ssh-tunnel-1",
+      needsRefresh: () => tunnelDropped,
+      refresh: vi.fn(async () => {
+        refreshAttempts += 1;
+        if (refreshAttempts === 1) {
+          throw new Error("runner_ingress_unavailable: transient ssh outage");
+        }
+        recovered = true;
+        return nextEndpoint;
+      }),
+      close: vi.fn(async () => undefined),
+    };
+
+    const attachWireConnection = vi.fn(() => ({ isAuthenticated: () => true }));
+    const states: string[] = [];
+    const handle = connectRunnerPrpIngress({
+      authority: {
+        attachWireConnection,
+        activeRunnerConnectionCount: () => 1,
+      } as unknown as DurablePrpControlPlane,
+      endpoint: initialEndpoint,
+      startupDeadlineMs: 5_000,
+      recoveryGraceMs: 10_000,
+      onStateChange: (state) => states.push(state),
+    });
+    const failure = vi.fn();
+    void handle.failure.catch(failure);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      await handle.ready;
+      expect(attachWireConnection).toHaveBeenCalledTimes(1);
+
+      tunnelDropped = true;
+      firstSocket.close(1006);
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(initialEndpoint.refresh).toHaveBeenCalledTimes(2);
+      expect(attachWireConnection).toHaveBeenCalledTimes(2);
+      expect(states.filter((state) => state === "authenticated")).toHaveLength(2);
+      expect(failure).not.toHaveBeenCalled();
+    } finally {
+      await handle.close();
+      expect(nextEndpoint.close).toHaveBeenCalledOnce();
+      sockets.create = create;
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a live ssh_loopback_websocket tunnel when the remote listener is not yet ready", async () => {
+    vi.useFakeTimers();
+    const create = sockets.create;
+    let opens = 0;
+    sockets.create = () => {
+      opens += 1;
+      if (opens === 1) {
+        const reset = new FakeSocket();
+        reset.readyState = WebSocket.CONNECTING;
+        queueMicrotask(() => {
+          reset.readyState = WebSocket.CLOSED;
+          reset.emit("error", Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }));
+        });
+        return reset;
+      }
+      return openingSocket();
+    };
+    const endpoint = {
+      kind: "ssh_loopback_websocket" as const,
+      websocketUrl: "ws://127.0.0.1:54323/api/runner/v1/connect/run-ssh-startup",
+      secretHeaders: [],
+      generation: "ssh-tunnel-1",
+      needsRefresh: () => false,
+      refresh: vi.fn(async () => endpoint),
+      close: vi.fn(async () => undefined),
+    };
+    const handle = connectRunnerPrpIngress({
+      authority: {
+        attachWireConnection: vi.fn(() => ({ isAuthenticated: () => true })),
+        activeRunnerConnectionCount: () => 1,
+      } as unknown as DurablePrpControlPlane,
+      endpoint,
+      startupDeadlineMs: 5_000,
+      recoveryGraceMs: 5_000,
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(1_000);
+      await handle.ready;
+      expect(opens).toBe(2);
+      expect(endpoint.refresh).not.toHaveBeenCalled();
+    } finally {
+      await handle.close();
+      sockets.create = create;
+      vi.useRealTimers();
+    }
+  });
 });

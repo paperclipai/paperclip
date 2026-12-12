@@ -2,7 +2,12 @@ import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
-import { hasSshTunnelSpec, openSshLocalForwardTunnel } from "./ssh-runner-tunnel.js";
+import {
+  acquireSshRunnerIngress,
+  hasSshTunnelSpec,
+  openSshLocalForwardTunnel,
+  parseLoopbackListenerPort,
+} from "./ssh-runner-tunnel.js";
 import type { SshRemoteExecutionSpec } from "./ssh.js";
 
 const validSpec: SshRemoteExecutionSpec = {
@@ -53,6 +58,11 @@ describe("SSH runner tunnel", () => {
     expect(hasSshTunnelSpec({ ...validSpec, host: "-oProxyCommand=bad" })).toBe(false);
     expect(hasSshTunnelSpec({ ...validSpec, username: "-bad" })).toBe(false);
     expect(hasSshTunnelSpec({ ...validSpec, port: 0 })).toBe(false);
+    expect(parseLoopbackListenerPort("127.0.0.1:43128")).toBe(43128);
+    expect(parseLoopbackListenerPort("0.0.0.0:43128")).toBeNull();
+    expect(parseLoopbackListenerPort("127.0.0.1:0")).toBeNull();
+    expect(parseLoopbackListenerPort("127.0.0.1:70000")).toBeNull();
+    expect(parseLoopbackListenerPort(null)).toBeNull();
   });
 
   it("opens an SSH local forward, refreshes with a new child, and closes cleanly", async () => {
@@ -82,6 +92,7 @@ describe("SSH runner tunnel", () => {
     expect(endpoint.websocketUrl).toBe("ws://127.0.0.1:54101/api/runner/v1/connect/run-1");
     expect(endpoint.secretHeaders).toEqual([]);
     expect(endpoint.generation).toBe("ssh-tunnel-1");
+    expect(endpoint.needsRefresh?.()).toBe(false);
     expect(spawnCalls[0]?.command).toBe("ssh");
     expect(spawnCalls[0]?.args).toEqual(
       expect.arrayContaining([
@@ -97,13 +108,49 @@ describe("SSH runner tunnel", () => {
       ]),
     );
 
+    children[0]?.finishWithCode(255);
+    expect(endpoint.needsRefresh?.()).toBe(true);
+
     const refreshed = await endpoint.refresh();
-    expect(children[0]?.kill).toHaveBeenCalledWith("SIGTERM");
     expect(refreshed.websocketUrl).toBe("ws://127.0.0.1:54102/api/runner/v1/connect/run-1");
     expect(refreshed.generation).toBe("ssh-tunnel-2");
+    expect(refreshed.needsRefresh?.()).toBe(false);
 
     await refreshed.close();
     expect(children[1]?.kill).toHaveBeenCalledWith("SIGTERM");
+    expect(refreshed.needsRefresh?.()).toBe(true);
+  });
+
+  it("reuses an explicit remotePort without allocating a fresh one", async () => {
+    const allocateRemotePort = vi.fn(async () => 49999);
+    const openTunnel = vi.fn(async (input: Parameters<typeof openSshLocalForwardTunnel>[0]) => {
+      const endpoint = {
+        kind: "ssh_loopback_websocket" as const,
+        websocketUrl: `ws://127.0.0.1:54500${input.path}`,
+        secretHeaders: [],
+        generation: "ssh-tunnel-1",
+        needsRefresh: () => false,
+        refresh: async () => endpoint,
+        close: async () => undefined,
+      };
+      return endpoint;
+    });
+    const acquired = await acquireSshRunnerIngress({
+      spec: validSpec,
+      path: "/api/runner/v1/connect/run-reattach",
+      remotePort: 43210,
+      allocateRemotePort,
+      openTunnel,
+    });
+    expect(allocateRemotePort).not.toHaveBeenCalled();
+    expect(openTunnel).toHaveBeenCalledWith(
+      expect.objectContaining({
+        spec: validSpec,
+        remotePort: 43210,
+        path: "/api/runner/v1/connect/run-reattach",
+      }),
+    );
+    expect(acquired.remotePort).toBe(43210);
   });
 
   it("retries local bind conflicts with a fresh loopback port", async () => {

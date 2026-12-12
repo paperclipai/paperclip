@@ -347,3 +347,103 @@ it("selects listen_ws_loopback and SSH tunnel for complete SSH targets when no p
   await connection.release();
   expect(transport.connect.mock.results[0].value.close).toHaveBeenCalledOnce();
 });
+
+it("reuses the saved SSH listener port when reattaching a surviving runner and across warm rotations", async () => {
+  const fullSsh = {
+    kind: "remote",
+    transport: "ssh",
+    remoteCwd: "/workspace",
+    spec: {
+      host: "100.64.0.10",
+      port: 22,
+      username: "runner",
+      remoteWorkspacePath: "/workspace",
+      remoteCwd: "/workspace",
+      privateKey: null,
+      knownHosts: null,
+      strictHostKeyChecking: true,
+    },
+  } as AdapterExecutionTarget;
+  const makeEndpoint = (path: string): RunnerIngressEndpoint => ({
+    kind: "ssh_loopback_websocket",
+    websocketUrl: `ws://127.0.0.1:54321${path}`,
+    secretHeaders: [],
+    generation: "ssh-tunnel-1",
+    refresh: vi.fn(),
+    close: vi.fn(async () => {}),
+  });
+  const acquireSshRunnerIngress = vi.fn(async (input: { path: string; remotePort?: number }) => ({
+    remotePort: input.remotePort ?? 43210,
+    ingress: makeEndpoint(input.path),
+  }));
+  const readRunnerState = vi.fn(async () => ({ listenerAddress: "127.0.0.1:43210" }));
+  const adoptedDriver = createNativeRunnerExecutionDriver({
+    target: fullSsh,
+    binding,
+    prepareRemote: vi.fn(async () => {}),
+    processStarted: Promise.resolve(),
+    acquireSshRunnerIngress,
+    process: {
+      readRunnerState,
+      adoptExistingRunner: {
+        pid: 1234,
+        processGroupId: 1234,
+        startedAt: "2026-01-01T00:00:00.000Z",
+        isAlive: () => true,
+      },
+    },
+  });
+
+  const adopted = await adoptedDriver.controlPlaneRegistration!(authority);
+  expect(readRunnerState).toHaveBeenCalledOnce();
+  expect(acquireSshRunnerIngress).toHaveBeenCalledWith(
+    expect.objectContaining({
+      path: "/api/runner/v1/connect/run-a",
+      remotePort: 43210,
+    }),
+  );
+  expect(adopted.connection).toEqual({
+    mode: "listen",
+    listenAddress: "127.0.0.1",
+    listenPort: 43210,
+    listenPath: "/api/runner/v1/connect/run-a",
+  });
+
+  const rotated = await adoptedDriver.controlPlaneRegistration!(authority, {
+    runId: "run-b",
+  } as Parameters<NonNullable<ReturnType<typeof createNativeRunnerExecutionDriver>["controlPlaneRegistration"]>>[1]);
+  expect(acquireSshRunnerIngress).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      path: "/api/runner/v1/connect/run-b",
+      remotePort: 43210,
+    }),
+  );
+  expect(rotated.connection).toEqual({
+    mode: "listen",
+    listenAddress: "127.0.0.1",
+    listenPort: 43210,
+    listenPath: "/api/runner/v1/connect/run-b",
+  });
+  await adopted.release();
+  await rotated.release();
+
+  const missingPortDriver = createNativeRunnerExecutionDriver({
+    target: fullSsh,
+    binding,
+    prepareRemote: vi.fn(async () => {}),
+    processStarted: Promise.resolve(),
+    acquireSshRunnerIngress,
+    process: {
+      readRunnerState: vi.fn(async () => ({})),
+      adoptExistingRunner: {
+        pid: 1234,
+        processGroupId: 1234,
+        startedAt: "2026-01-01T00:00:00.000Z",
+        isAlive: () => true,
+      },
+    },
+  });
+  await expect(missingPortDriver.controlPlaneRegistration!(authority)).rejects.toThrow(
+    "adopted SSH runner listener port is unavailable",
+  );
+});

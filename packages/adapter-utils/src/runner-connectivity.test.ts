@@ -197,6 +197,30 @@ describe("paperclip runner transport routing", () => {
       listenPath: "/api/runner/v1/connect/00000000-0000-4000-8000-000000000001",
       ingress: tunnelEndpoint,
     });
+
+    acquireSshRunnerIngress.mockClear();
+    await resolvePaperclipRunnerTransport({
+      target,
+      runId: "00000000-0000-4000-8000-000000000001",
+      localConnectUrl: "ws://127.0.0.1/unused",
+      runnerIngressAuthorized: false,
+      acquireSshRunnerIngress,
+      sshRunnerRemotePort: 43128,
+    });
+    expect(acquireSshRunnerIngress).toHaveBeenCalledWith({
+      spec: target.spec,
+      path: "/api/runner/v1/connect/00000000-0000-4000-8000-000000000001",
+      remotePort: 43128,
+    });
+
+    await expect(
+      resolvePaperclipRunnerTransport({
+        target,
+        runId: "00000000-0000-4000-8000-000000000001",
+        localConnectUrl: "ws://127.0.0.1/unused",
+        runnerIngressAuthorized: false,
+      }),
+    ).rejects.toMatchObject({ code: "runner_ingress_unavailable" });
   });
 
   it("fails the selected ingress mode without falling through to direct WSS", async () => {
