@@ -528,7 +528,7 @@ describeEmbeddedPostgres("built-in agents", () => {
       details: {
         code: "built_in_agent_adapter_not_allowed",
         key: "briefs",
-        allowedAdapterTypes: ["codex_local", "claude_local", "gemini_local", "opencode_local", "process"],
+        allowedAdapterTypes: ["codex_local", "claude_local", "gemini_local", "opencode_local", "antigravity_runtime", "process"],
       },
     });
   });
@@ -551,6 +551,74 @@ describeEmbeddedPostgres("built-in agents", () => {
 
     const rows = await db.select().from(agents).where(eq(agents.companyId, companyId));
     expect(rows).toHaveLength(0);
+  });
+
+  it("provisions a built-in on a non-default adapter without carrying the default model", async () => {
+    const companyId = await seedCompany();
+
+    const state = await builtInAgentService(db).ensure(companyId, "summarizer", {
+      adapterType: "gemini_local",
+    });
+
+    expect(state.agentId).toBeTruthy();
+    const rows = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].adapterType).toBe("gemini_local");
+    expect(rows[0].adapterConfig).not.toMatchObject({ model: "claude-haiku-4-5" });
+  });
+
+  it("provisions a built-in on the Antigravity harness", async () => {
+    const companyId = await seedCompany();
+
+    const state = await builtInAgentService(db).ensure(companyId, "summarizer", {
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "acpx", acpxAgent: "antigravity" },
+    });
+
+    expect(state.agentId).toBeTruthy();
+    const rows = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].adapterType).toBe("paperclip_runner");
+    expect(rows[0].adapterConfig).toMatchObject({ provider: "acpx", acpxAgent: "antigravity" });
+  });
+
+  it("drops the existing model when an adapter change gives no config", async () => {
+    const companyId = await seedCompany();
+    await builtInAgentService(db).ensure(companyId, "summarizer");
+
+    const state = await builtInAgentService(db).ensure(companyId, "summarizer", {
+      adapterType: "gemini_local",
+    });
+
+    expect(state.agentId).toBeTruthy();
+    const rows = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].adapterType).toBe("gemini_local");
+    expect(rows[0].adapterConfig).not.toMatchObject({ model: "claude-haiku-4-5" });
+  });
+
+  it("adopts a configured Antigravity agent as the default with its runner identity", async () => {
+    const companyId = await seedCompany();
+    await db.insert(agents).values({
+      id: randomUUID(),
+      companyId,
+      name: "Antigravity Worker",
+      role: "general",
+      status: "idle",
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "acpx", acpxAgent: "antigravity", model: "gemini-2.5-pro" },
+      runtimeConfig: {},
+      permissions: {},
+      metadata: {},
+    });
+
+    const state = await builtInAgentService(db).ensure(companyId, "reflection-coach");
+
+    expect(state.agentId).toBeTruthy();
+    const rows = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    const coach = rows.find((row) => row.id === state.agentId);
+    expect(coach?.adapterType).toBe("paperclip_runner");
+    expect(coach?.adapterConfig).toMatchObject({ provider: "acpx", acpxAgent: "antigravity" });
   });
 
   it("recovers an orphaned marked row instead of creating a duplicate", async () => {
