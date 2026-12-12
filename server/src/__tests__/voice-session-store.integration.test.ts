@@ -1659,7 +1659,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(f.response.systemPrompt).toContain("inspect its actual environment");
     expect(f.response.systemPrompt).toContain("How much disk space do you have on your computer?");
     expect(f.response.systemPrompt).toContain("What is the capital of France?");
-    expect(f.response.idleRePrompts).toMatchObject({enabled: true, delayMs: 5000, maxPrompts: 10, messages: ["I'm still working on it."]});
+    expect(f.response.idleRePrompts).toMatchObject({enabled: true, delayMs: 25_000, maxPrompts: 10, hangupOnExhausted: false, messages: ["I'm still working on it."]});
     expect(f.call.intakeIssueId).toBeNull();
     const first = await f.tool("submit_request", {text: "Help me draft a public inquiry"}, toolId);
     expect(first).toMatchObject({status: "accepted", authorization: "guest_intake"});

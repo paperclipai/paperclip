@@ -936,6 +936,7 @@ function signWebhook(
     expect(allowedRes.status).toBe(200);
     expect(allowedRes.body.firstMessage).toMatch(/What would you like to work on/i);
     expect(allowedRes.body.firstMessage).not.toMatch(/approve the live call/i);
+    expect(allowedRes.body.idleRePrompts).toMatchObject({ enabled: true, delayMs: 25_000, maxPrompts: 10, hangupOnExhausted: false });
     const [allowedAdmission] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.providerSessionId, allowedCallId));
     expect(allowedAdmission?.state).toBe("approved");
     expect(allowedAdmission?.sessionId).toBeTruthy();
@@ -950,6 +951,12 @@ function signWebhook(
     const unknownRes = await request(app).post(`/api/voice-webhooks/${h.publicId}/events`).set(signWebhook(unknownBody, h.signingSecret)).send(unknownBody);
     expect(unknownRes.status).toBe(200);
     expect(unknownRes.body.firstMessage).toMatch(/approve the live call with code/i);
+    expect(unknownRes.body.idleRePrompts).toMatchObject({ enabled: true, delayMs: 12_000, maxPrompts: 10, hangupOnExhausted: false });
+    const [pendingUnknown] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.providerSessionId, unknownCallId));
+    expect(pendingUnknown?.state).toBe("awaiting_approval");
+    const manuallyApproved = await service.inbound.decide(h.companyId, h.endpointId, pendingUnknown!.id, { id: h.callerId, authority: "member" }, { approve: true, approvalCode: pendingUnknown!.approvalCode, issueId: h.issueId });
+    expect(manuallyApproved.state).toBe("approved");
+    expect(manuallyApproved.sessionId).toBeTruthy();
 
     // 3. Disable callerAllowlistEnabled -> allowlisted number now requires approval code too.
     const disabled = await request(app)
