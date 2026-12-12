@@ -776,6 +776,44 @@ describe("runner backlog task creation", () => {
     expect(explicitSourceMoveReassign.body).toMatchObject({
       details: { code: "project_environment_incompatible" },
     });
+
+    const taskDirPluginTask = await request(app)
+      .post(`/api/companies/${f.companyId}/issues`)
+      .send({
+        title: "HTTP task-directory task in plugin project",
+        projectId: f.pluginProjectId,
+        assigneeAgentId: f.pluginAgent.id,
+      });
+    expect(taskDirPluginTask.status, JSON.stringify(taskDirPluginTask.body)).toBe(201);
+    await db.update(issues).set({
+      projectWorkspaceId: null,
+      executionWorkspaceId: null,
+      workspaceSelection: {
+        version: 1,
+        source: "task_default",
+        selection: { kind: "task_directory" },
+      },
+    }).where(eq(issues.id, taskDirPluginTask.body.id));
+
+    const unchangedWorkspaceIdsHandoff = await request(app)
+      .patch(`/api/issues/${taskDirPluginTask.body.id}`)
+      .set("X-Paperclip-Run-Id", f.pluginRunId)
+      .send({
+        projectWorkspaceId: null,
+        executionWorkspaceId: null,
+        assigneeAgentId: f.sandboxAgent.id,
+      });
+    expect(unchangedWorkspaceIdsHandoff.status, JSON.stringify(unchangedWorkspaceIdsHandoff.body)).toBe(200);
+    const [handedOffTaskDir] = await db.select().from(issues).where(eq(issues.id, taskDirPluginTask.body.id));
+    expect(handedOffTaskDir).toMatchObject({
+      assigneeAgentId: f.sandboxAgent.id,
+      projectWorkspaceId: null,
+      workspaceSelection: {
+        version: 1,
+        source: "task_default",
+        selection: { kind: "task_directory" },
+      },
+    });
   });
 
   it("evaluates the inherited repository source project rather than a moved parent projectId", async () => {

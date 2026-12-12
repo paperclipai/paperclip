@@ -84,6 +84,7 @@ import {
   markExecutionReconciliation,
 } from "../services/execution-recovery-resolution.js";
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
@@ -16462,6 +16463,26 @@ export function issueRoutes(
           updateFields.projectWorkspaceId !== undefined ||
           updateFields.executionWorkspacePreference !== undefined ||
           updateFields.executionWorkspaceSettings !== undefined;
+        const parsedNextWorkspaceSettings =
+          updateFields.executionWorkspaceSettings !== undefined
+            ? parseIssueExecutionWorkspaceSettings(updateFields.executionWorkspaceSettings)
+            : null;
+        const normalizedNextWorkspaceSettings =
+          updateFields.executionWorkspaceSettings !== undefined
+            ? (parsedNextWorkspaceSettings ? { ...parsedNextWorkspaceSettings } : null)
+            : existing.executionWorkspaceSettings;
+        const workspaceBindingValueChanged =
+          (updateFields.projectWorkspaceId !== undefined &&
+            updateFields.projectWorkspaceId !== existing.projectWorkspaceId) ||
+          (updateFields.executionWorkspaceId !== undefined &&
+            updateFields.executionWorkspaceId !== existing.executionWorkspaceId) ||
+          (updateFields.executionWorkspacePreference !== undefined &&
+            updateFields.executionWorkspacePreference !== existing.executionWorkspacePreference) ||
+          (updateFields.executionWorkspaceSettings !== undefined &&
+            !isDeepStrictEqual(
+              normalizedNextWorkspaceSettings,
+              existing.executionWorkspaceSettings,
+            ));
         await svc.assertReassignmentStorageCompatible?.({
           companyId: existing.companyId,
           target: {
@@ -16471,15 +16492,13 @@ export function issueRoutes(
                 ? existing.projectId
                 : (updateFields.projectId as string | null),
             ...(updateFields.projectWorkspaceId !== undefined
-              ? {
-                  projectWorkspaceId: updateFields.projectWorkspaceId as string | null,
-                  workspacePendingSelection: null,
-                  workspaceSelection: null,
-                }
+              ? { projectWorkspaceId: updateFields.projectWorkspaceId as string | null }
               : {}),
             ...(updateFields.executionWorkspaceId !== undefined
+              ? { executionWorkspaceId: updateFields.executionWorkspaceId as string | null }
+              : {}),
+            ...(workspaceBindingValueChanged
               ? {
-                  executionWorkspaceId: updateFields.executionWorkspaceId as string | null,
                   workspacePendingSelection: null,
                   workspaceSelection: null,
                 }
