@@ -45,6 +45,7 @@ export class PhotonReceiver {
   private requested = false;
   private catchUpStream?: TypedEventStream<PhotonRecoveryEvent>;
   private timer?: ReturnType<typeof setInterval>;
+  private retryTimer?: ReturnType<typeof setTimeout>;
   constructor(private readonly options: PhotonReceiverOptions) {}
   start(): void {
     if (this.stopped || this.timer) return;
@@ -96,6 +97,16 @@ export class PhotonReceiver {
       }
     })()
       .catch(async (error) => {
+        if (error instanceof PhotonError && error.code === "attachment_not_ready") {
+          if (!this.stopped && !this.closing && !this.retryTimer) {
+            this.retryTimer = setTimeout(() => {
+              this.retryTimer = undefined;
+              this.request();
+            }, 2_000);
+            this.retryTimer.unref();
+          }
+          return;
+        }
         if (!this.stopped) await this.report(error);
       })
       .finally(() => {
@@ -255,6 +266,10 @@ export class PhotonReceiver {
   private async closeOwned(): Promise<void> {
     this.stopped = true; this.requested = false;
     if (this.timer) clearInterval(this.timer);
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
     const streams = [...this.streams, ...(this.catchUpStream ? [this.catchUpStream] : [])];
     const closed = await Promise.allSettled([
       ...streams.map(stream => this.closeStream(stream)),

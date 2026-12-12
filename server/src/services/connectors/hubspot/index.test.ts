@@ -138,5 +138,11 @@ describe("hubspot REST connector", () => {
 
     const timedOut = hubspotClient(AUTH_HEADERS, async () => jsonResponse({}), AbortSignal.abort(), Date.now() - 1);
     await expect(timedOut.probe()).rejects.toThrow(/timed out/i);
+
+    const oversized = hubspotClient(
+      AUTH_HEADERS,
+      async () => new Response("x".repeat(4 * 1024 * 1024 + 16), { status: 200, headers: { "Content-Type": "application/json" } }),
+    );
+    await expect(oversized.invoke("hubspot_list_contacts", {})).rejects.toThrow(/exceeded 4 MiB/i);
   });
 });

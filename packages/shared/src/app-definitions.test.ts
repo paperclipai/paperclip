@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(99);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(100);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1612,6 +1612,7 @@ describe("AppDefinition catalog", () => {
       "shopify:storefront-mcp:storeDomain",
       "shopify:ucp-commerce:storeDomain",
       "supabase:management-api:projectRef",
+      "trello:rest-api-key:consumerKey",
       "vercel:rest-api-key:teamId",
     ]);
   });
@@ -1987,6 +1988,14 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       }),
     ).toBeNull();
   });
+});
+
+it("exposes Trello in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "trello");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/trello.svg");
+  expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
 
 it("exposes HubSpot in the app store with Allowed read/write defaults", () => {

@@ -5850,6 +5850,7 @@ describe("remote provider checkpoint restores", () => {
       });
       await stageRemoteRunnerFile({ target: { kind: "remote", transport: "ssh", remoteCwd: root } as never,
         runner: { execute } as never, sourcePath, targetPath, mode: 0o600 });
+      expect(execute).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 300_000 }));
       expect(await readFile(outside, "utf8")).toBe("untouched");
       expect(await readFile(targetPath, "utf8")).toBe("selected launch file");
       expect((await lstat(targetPath)).isSymbolicLink()).toBe(false);
@@ -5935,6 +5936,7 @@ describe("remote provider checkpoint restores", () => {
           mode: 0o555,
         });
       }
+      expect(execute).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 300_000 }));
       expect(await readFile(join(targetPath, "references", "agents", "coder.md"), "utf8")).toBe("coder");
       expect(await readFile(join(targetPath, "references", "guide.md"), "utf8")).toBe("guide");
       expect(await readFile(join(targetPath, "SKILL.md"), "utf8")).toBe("skill");

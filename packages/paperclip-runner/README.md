@@ -1211,7 +1211,10 @@ session name so an existing user MCP server named `paperclip` remains available.
 
 Prepare authentication, skills, and external MCP servers on the execution machine
 before launching. Runner does not install skills, copy or remove credentials, or
-rewrite user configuration in this mode. Providers can still refresh credentials
+rewrite user configuration in this mode. ACPX preconfigured and prepared Claude
+launches preserve `USER` and `LOGNAME` (falling back to the execution account's
+OS username) for host credential stores such as macOS Keychain, and forward
+`CLAUDE_CONFIG_DIR` only when explicitly configured. Providers can still refresh credentials
 and update their own metadata. Runner still supplies the requested
 model, task instructions, and its internal task/completion tools. Claude session
 loads and resumes receive the same native session options as session creation,
