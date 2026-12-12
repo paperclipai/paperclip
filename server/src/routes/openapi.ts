@@ -2425,6 +2425,33 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/stop-status",
+  tags: ["companies"],
+  summary: "Get live company Emergency STOP verification status",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/emergency-stop",
+  tags: ["companies"],
+  summary: "Trigger immediate company Emergency STOP",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/emergency-resume",
+  tags: ["companies"],
+  summary: "Resume a company from Emergency STOP",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
   method: "delete",
   path: "/api/companies/{companyId}",
   tags: ["companies"],
