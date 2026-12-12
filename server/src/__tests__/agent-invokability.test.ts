@@ -4,6 +4,7 @@ import {
   evaluateErroredAgentRecoveryInvokability,
   listInvalidOrgChainDescendantIds,
   DIRECT_NON_INVOKABLE_STATUSES,
+  AUTOMATIC_RUN_NON_INVOKABLE_STATUSES,
   type AgentOrgRow,
 } from "../services/agent-invokability.ts";
 
@@ -114,11 +115,15 @@ describe("agent invokability", () => {
     });
   });
 
-  it("keeps error invokable at the direct execution-start gate", () => {
+  it("keeps error invokable at the direct execution-start gate only for a person's wake", () => {
     // The advisory evaluation blocks an errored agent from new automatic work,
     // but the atomic execution-start gate must still let a person-requested
     // recovery run promote it to running.
     expect(DIRECT_NON_INVOKABLE_STATUSES.has("error")).toBe(false);
+    // An automatic run admitted before the agent errored must not still
+    // promote it at execution-start — that restarts the failure loop.
+    expect(AUTOMATIC_RUN_NON_INVOKABLE_STATUSES.has("error")).toBe(true);
+    expect(AUTOMATIC_RUN_NON_INVOKABLE_STATUSES.has("paused")).toBe(true);
   });
 
   it("lists non-terminated descendants made invalid by a terminated root", () => {
