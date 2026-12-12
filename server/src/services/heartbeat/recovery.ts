@@ -159,9 +159,13 @@ const activeRecoveryRunColumns = {
 } as const;
 
 /** Recovery owns reconciliation; the service retains execution and lifecycle effects. */
-export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDependencies,
+export interface HeartbeatRecoveryDependencies extends Omit<Pick<HeartbeatRetryDependencies,
   "getAgent" | "appendRunEvent" | "setRunStatusIfRunning" |
-  "setWakeupStatus" | "releaseIssueExecutionAndPromote" | "finalizeAgentStatus"> {
+  "setWakeupStatus" | "releaseIssueExecutionAndPromote" | "finalizeAgentStatus">, "releaseIssueExecutionAndPromote"> {
+  releaseIssueExecutionAndPromote: (
+    run: Pick<HeartbeatRun, "id" | "companyId">,
+    options?: { suppressImmediateRecovery?: boolean },
+  ) => Promise<unknown>;
   enterShutdown: () => void;
   getRun: (runId: string, options?: Parameters<ReturnType<typeof createHeartbeatRunState>["getRun"]>[1]) => Promise<
     Awaited<ReturnType<ReturnType<typeof createHeartbeatRunState>["getRun"]>> | null
@@ -218,6 +222,7 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
     failureReason?: string | null;
     providerResourceDisposition?: ProviderResourceDisposition;
     respectCleanupDeadlines?: boolean;
+    deferProviderCleanup?: boolean;
   }) => Promise<void>;
   acknowledgeRemoteStop: (runId: string, companyId: string) => Promise<void>;
   resumeRemoteStopComments: (run: HeartbeatRun) => Promise<void>;
@@ -1538,6 +1543,24 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     };
   }
 
+  // The accounting-only service has no scheduler lease. Its shutdown path may
+  // therefore settle only work this process started or currently controls;
+  // old unstamped legacy rows remain for their actual owner or the reaper.
+  async function drainLocallyOwnedRunsForShutdown(
+    signal: "SIGINT" | "SIGTERM",
+    now = new Date(),
+    runIds: readonly string[] | null = null,
+  ) {
+    const locallyOwned = new Set([
+      ...activeRunExecutions,
+      ...runningProcesses.keys(),
+      ...adapterExecutionControls.keys(),
+      ...runsHandedOffByThisController,
+    ]);
+    const candidates = runIds ?? [...locallyOwned];
+    return drainRunningRunsForShutdown(signal, now, candidates.filter(runId => locallyOwned.has(runId)));
+  }
+
   // Clamp the stored attempt count to the range [0, cap]. The SQL reader
   // `pendingCleanupAttemptsSql` clamps to the same range, so both readers yield
   // the same value for every input. The claim predicate compares the two values,
@@ -2539,7 +2562,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   }
 
   async function recoverActiveExecutions(scope: RecoveryScope = {}, options: {
-    staleThresholdMs?: number; resumedRunIds?: Set<string>;
+    staleThresholdMs?: number; resumedRunIds?: Set<string>; deferEnvironmentCleanup?: boolean;
+    suppressQueueDispatch?: boolean;
   } = {}) {
     const now = new Date();
     const staleThresholdMs = options.staleThresholdMs ?? 5 * 60_000;
@@ -2605,13 +2629,18 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       readNativeStartupContext(row.run, { leaseOwner: row.nativeLeaseOwner, controllerGeneration: row.nativeControllerGeneration ?? 0,
         attempt: row.nativeAttempt ?? 0, resultId: row.nativeResultId })).map(row => row.run.id);
     const remoteRecoveryRunIds = new Set([...earlyStartupRunIds, ...await listExpiredNativeRunnerAuthorities(db, now, expiredNativeRunIds)]);
-    if (remoteRecoveryRunIds.size) {
+    // Startup fencing establishes ownership but must not resume a provider
+    // turn before readiness. Residual recovery owns native restart dispatch
+    // once the server is ready.
+    if (remoteRecoveryRunIds.size && !options.suppressQueueDispatch) {
       const recovery = await recoverNativeRunsAfterRestart(now, [...remoteRecoveryRunIds]);
       for (const claim of recovery.claims) resumedRunIds.add(claim.runId);
       // An ownership wait without its own retry (the departing server is
       // still alive) is looked at again; the run stays listed until a claim.
       if (recovery.dispositions.some(entry => entry.kind === "awaiting_evidence" && !entry.retryAt))
         scope.onDeferredDeadline?.(Date.now() + 30_000);
+    } else if (remoteRecoveryRunIds.size) {
+      scope.onDeferredDeadline?.(Date.now() + 30_000);
     }
 
     const monitorIssueIds = [
@@ -2655,6 +2684,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       nativeControllerPid,
       nativeControllerProcessStartedAt,
       nativeControllerLeaseExpiresAt,
+      nativeResultId,
       nativeWorkspaceFinalizationPending,
     } of activeRuns) {
       if (run.runtimeMode === "native" && readNativeStartupCleanup(run)) continue;
@@ -2671,7 +2701,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // The accepted result, not a missing provider process, owns this suffix.
       // The reconciler above either finishes it, records a bounded failure, or
       // preserves its explicit physical-copyback hold. Keep its source lease.
-      if (nativeWorkspaceFinalizationPending) continue;
+      // Startup fencing intentionally skips the reconciler so readiness does
+      // not wait on workspace exports. Its narrower pass must retain the same
+      // ownership boundary: a persisted accepted result is never process loss.
+      if (nativeWorkspaceFinalizationPending || (options.suppressQueueDispatch && nativeResultId)) continue;
       const nativeRun = run.runtimeMode === "native";
       const nativeLocalProcess = nativeRun && !!(run.processPid || run.processGroupId) &&
         await nativeProcessIsLocal(run);
@@ -2880,9 +2913,30 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         (!monitorNextCheckAt || monitorNextCheckAt.getTime() <= now.getTime());
       const reclaimPortablePreparation = priorBootSetupExpired && adapterType === "paperclip_runner" && run.scopeKind === "issue" && run.issueId
         ? portableTaskPreparationLeaseId(db, run) : undefined;
+      // Do not claim an unlaunched portable preparation during startup
+      // fencing. Claiming replaces its prior boot ID, while this pass is not
+      // allowed to dispatch it; that would make the residual owner unable to
+      // reclaim the preserved task after readiness.
+      if (options.suppressQueueDispatch && reclaimPortablePreparation) {
+        const [portablePreparation] = await db.select({ leaseId: reclaimPortablePreparation })
+          .from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)))
+          .limit(1);
+        if (portablePreparation?.leaseId) {
+          scope.onDeferredDeadline?.(Date.now() + 30_000);
+          continue;
+        }
+      }
       const revokedState = await revokeExpiredLegacyControllerWithState(db, run, reclaimPortablePreparation);
       if (!revokedState) continue;
       if (revokedState.portablePreparationLeaseId) {
+        // Startup fencing proves that the prior controller stopped, but it
+        // must not resume portable preparation or start provider work before
+        // readiness. The residual recovery owner will resume this lease later.
+        if (options.suppressQueueDispatch) {
+          scope.onDeferredDeadline?.(Date.now() + 30_000);
+          continue;
+        }
         const execution = executeRun(run.id, { portablePreparationLeaseId: revokedState.portablePreparationLeaseId }).catch(error => {
           logger.error({ err: error, runId: run.id }, "portable task preparation recovery failed");
         });
@@ -3019,6 +3073,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         agentId: finalizedRun.agentId,
         status: finalizedRun.status,
         failureReason: finalizedRun.error ?? undefined,
+        ...(options.deferEnvironmentCleanup ? { deferProviderCleanup: true } : {}),
       });
 
       let retriedRun: typeof heartbeatRuns.$inferSelect | null = null;
@@ -3041,7 +3096,15 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       }
 
       if (!retriedRun) {
-        await releaseIssueExecutionAndPromote(finalizedRun);
+        // Fencing-only startup must still release the durable issue claim, but
+        // its release effects must not promote queued work before readiness.
+        if (options.suppressQueueDispatch) {
+          await releaseIssueExecutionAndPromote(finalizedRun, {
+            suppressImmediateRecovery: true,
+          });
+        } else {
+          await releaseIssueExecutionAndPromote(finalizedRun);
+        }
       }
 
       await appendRunEvent(finalizedRun, {
@@ -3061,7 +3124,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       await finalizeAgentStatus(run.agentId, "failed", baseMessage, {
         wasFirstHeartbeat: timerClaimWasFirstHeartbeat(settledRun),
       });
-      await startNextQueuedRunForAgent(run.agentId);
+      // Scheduler-disabled startup is fencing only. It may settle a dead
+      // controller, but must not turn that settlement into new provider work.
+      if (!options.suppressQueueDispatch) await startNextQueuedRunForAgent(run.agentId);
       runningProcesses.delete(run.id);
       reaped.push(run.id);
     }
@@ -3078,9 +3143,17 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
   let settledProcessesDiscovered = false;
 
-  async function reapOrphanedRuns(opts?: { staleThresholdMs?: number; skipNativeStatusWakeIntents?: boolean; skipScheduledRetryCancellation?: boolean; skipCapturedInstructionCommit?: boolean; skipInstructionDirectoryCleanup?: boolean; skipStoppedInstructionCollection?: boolean; skipCancelledWorkspacePreservation?: boolean; skipObsoletePolicyReviews?: boolean; skipAutomaticCompletionReviews?: boolean; skipUnsafeWorkspaceExports?: boolean; skipNativePendingEffects?: boolean; skipNativeResponsePresentation?: boolean; skipNativeReviewResponse?: boolean; skipNativeStatusReassessment?: boolean; skipRetainedNativeSessionCleanup?: boolean; skipNativeWorkspaceFinalization?: boolean; skipNativeResultCommit?: boolean; skipNativeRunProjection?: boolean; skipNativeRecoveryNotices?: boolean; skipExternalConversationSettlement?: boolean; skipExternalAgentSettlement?: boolean; skipNativeEnvironmentSettlement?: boolean }) {
-    if (!opts?.skipCancelledWorkspacePreservation) await preserveCancelledNativeWorkspaces(db);
+  async function reapOrphanedRuns(opts?: { staleThresholdMs?: number; startupFencingOnly?: boolean; skipNativeStatusWakeIntents?: boolean; skipScheduledRetryCancellation?: boolean; skipCapturedInstructionCommit?: boolean; skipInstructionDirectoryCleanup?: boolean; skipStoppedInstructionCollection?: boolean; skipCancelledWorkspacePreservation?: boolean; skipObsoletePolicyReviews?: boolean; skipAutomaticCompletionReviews?: boolean; skipUnsafeWorkspaceExports?: boolean; skipNativePendingEffects?: boolean; skipNativeResponsePresentation?: boolean; skipNativeReviewResponse?: boolean; skipNativeStatusReassessment?: boolean; skipRetainedNativeSessionCleanup?: boolean; skipNativeWorkspaceFinalization?: boolean; skipNativeResultCommit?: boolean; skipNativeRunProjection?: boolean; skipNativeRecoveryNotices?: boolean; skipExternalConversationSettlement?: boolean; skipExternalAgentSettlement?: boolean; skipNativeEnvironmentSettlement?: boolean }) {
     const staleThresholdMs = opts?.staleThresholdMs ?? 0;
+    if (opts?.startupFencingOnly) {
+      const reaped = await recoverActiveExecutions({}, {
+        staleThresholdMs,
+        deferEnvironmentCleanup: true,
+        suppressQueueDispatch: true,
+      });
+      return { reaped: reaped.length, runIds: reaped };
+    }
+    if (!opts?.skipCancelledWorkspacePreservation) await preserveCancelledNativeWorkspaces(db);
     const now = new Date();
     if (!opts?.skipScheduledRetryCancellation) await scheduledRetryCancellation.sweep();
     // Recovery never launches a provider or infers stopped ownership from
@@ -3265,6 +3338,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     recoverActiveExecutions,
     sweepOrphanedActiveLeases,
     drainRunningRunsForShutdown,
+    drainLocallyOwnedRunsForShutdown,
     handOffNativeRunsForShutdown,
   };
 }

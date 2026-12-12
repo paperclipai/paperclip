@@ -5718,6 +5718,35 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(lease?.releasedAt).toBeTruthy();
   });
 
+  it("fences an orphan during startup without awaiting provider cleanup", async () => {
+    const { runId, issueId, companyId } = await seedRunFixture({
+      processPid: 999_999_999,
+    });
+    const { leaseId } = await seedEnvironmentLeaseFixture({
+      companyId,
+      runId,
+      issueId,
+      driver: "sandbox",
+      provider: "daytona",
+    });
+
+    const result = await heartbeatService(db).reapOrphanedRuns({
+      startupFencingOnly: true,
+    });
+
+    expect(result).toEqual({ reaped: 1, runIds: [runId] });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(run).toMatchObject({ status: "failed", errorCode: "process_lost" });
+    const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+    expect(lease).toMatchObject({
+      status: "active",
+      releasedAt: null,
+      metadata: expect.objectContaining({
+        releaseDeferral: expect.objectContaining({ reason: "startup_recovery", attempts: 1 }),
+      }),
+    });
+  });
+
   it.skipIf(process.platform === "win32")(
     "does not signal an unowned persisted process group after the tracked parent exits",
     async () => {
