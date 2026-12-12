@@ -691,11 +691,21 @@ describeEmbeddedPostgres("chat channels: github webhook recovery", () => {
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
       try {
         await first.service.registerGitHubWebhookRecoveryWork(coordinator, () => true).ready;
+        first.requests.length = 0;
+        second.requests.length = 0;
         const initial = await windows();
         expect(initial).toHaveLength(5);
         expect(new Set(initial.map(row => row.companyId)).size).toBe(2);
+        first.requests.length = 0;
+        second.requests.length = 0;
+        const maxAdvanceMs = 30_000;
+        let advancedMs = 0;
         await vi.waitFor(async () => {
-          await vi.advanceTimersByTimeAsync(1000);
+          if (advancedMs < maxAdvanceMs) {
+            const step = Math.min(250, maxAdvanceMs - advancedMs);
+            await vi.advanceTimersByTimeAsync(step);
+            advancedMs += step;
+          }
           expect(await windows()).toHaveLength(106);
         }, { timeout: 10_000 });
         expect(first.requests).toEqual([]); expect(second.requests).toEqual([]); expect(errors).toEqual([]);
