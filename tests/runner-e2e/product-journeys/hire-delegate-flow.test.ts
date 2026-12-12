@@ -19,7 +19,7 @@ type Row = Record<string, any>;
 const directories: string[] = [];
 afterEach(async () => { vi.mocked(sendChatMessage).mockReset(); await Promise.all(directories.splice(0).map(directory => rm(directory, { recursive: true, force: true }))); });
 
-async function fixture(options: { storedBody?: string; readError?: Error; mutate?(agents: Row[], tasks: Row[]): void; ownError?: Error; firstSendError?: Error; connectionList?: Row; connectionReadError?: Error } = {}) {
+async function fixture(options: { storedBody?: string; readError?: Error; mutate?(agents: Row[], tasks: Row[]): void; ownError?: Error; firstSendError?: Error; connectionList?: Row; connectionReadError?: Error; navigationError?: Error } = {}) {
   const campaignId = "journey-1-deadbeef", names = hireDelegateNames(campaignId), owned: Row[] = [], comments: Row[] = [];
   const binding = { connectionId: "approved" }, lead = { id: "lead", companyId: "company", name: `Lead ${campaignId}`, permissions: { canCreateAgents: true }, runtimeConfig: { aiConnection: binding } };
   const hire = { id: "hired", companyId: "company", name: names.hire, reportsTo: lead.id, adapterType: "paperclip_runner",
@@ -36,8 +36,9 @@ async function fixture(options: { storedBody?: string; readError?: Error; mutate
   const activity = [audit("agent.hire_created", hire.id), ...tasks.map(task => audit("issue.created", task.id))];
   let sent = false, failedRead = false, failedConnectionRead = false, runReads = 0;
   const stop = new JourneyError("failed", "test_stop_before_delegation");
-  vi.mocked(sendChatMessage).mockImplementation(async (_page, text) => {
+  vi.mocked(sendChatMessage).mockImplementation(async (_page, text, _remaining, beforeSubmit) => {
     if (sent) throw stop;
+    await beforeSubmit?.();
     sent = true; if (options.firstSendError) throw options.firstSendError; comments.push({ id: "user-comment", authorUserId: "user", body: options.storedBody ?? text });
   });
   const api = { origin: "https://qa.example.test", async get(route: string) {
@@ -66,7 +67,7 @@ async function fixture(options: { storedBody?: string; readError?: Error; mutate
   }, async post(route: string) {
     expect(route).toBe("/api/companies/company/projects"); return { id: "project", companyId: "company", name: names.project };
   } };
-  const context = { api, page: { async goto() {}, getByTestId() { return {}; } }, user: { id: "user" }, company: { id: "company", issuePrefix: "QA" },
+  const context = { api, page: { async goto() { if (options.navigationError) throw options.navigationError; }, getByTestId() { return {}; } }, user: { id: "user" }, company: { id: "company", issuePrefix: "QA" },
     agent: { id: lead.id, model: "fixed-model", provider: "opencode", runtimeMode: "native" }, environmentId: "environment" } as unknown as JourneyContext;
   const session = { async own(row: Row) { if (row.id === hire.id && options.ownError) throw options.ownError; owned.push(row); } } as unknown as TargetSession;
   const evidence = { checks: [] } as unknown as JourneyEvidence;
@@ -155,11 +156,19 @@ it.each(["manager", "project", "foreign-company"])("owns proven same-company chi
   expect(sendChatMessage).toHaveBeenCalledTimes(1);
 });
 
+it("records no chat or hire intent when navigation fails before the first send", async () => {
+  const f = await fixture({ navigationError: new Error("browser navigation failed") });
+  await expect(f.run()).rejects.toMatchObject({ code: "hire_chat_navigation_failed" });
+  expect(f.owned.map(row => row.kind)).toEqual(["project", "project"]);
+  expect(sendChatMessage).not.toHaveBeenCalled();
+});
+
 it("persists an exact fresh-chat intent before a first send can commit and fail", async () => {
   const firstSendError = new ConnectionFailure("api_request_failed"), f = await fixture({ firstSendError });
   await expect(f.run()).rejects.toBe(firstSendError);
   expect(f.owned).toContainEqual({ kind: "issue", name: "Chat with Lead journey-1-deadbeef", journeyId: "hire-delegate-reuse",
     freshChat: { companyId: "company", userId: "user", leadAgentId: "lead", absent: true } });
+  expect(f.owned).toContainEqual({ kind: "agent", name: hireDelegateNames("journey-1-deadbeef").hire, journeyId: "hire-delegate-reuse" });
   expect(sendChatMessage).toHaveBeenCalledTimes(1);
 });
 
@@ -252,7 +261,8 @@ it.each(["stale", "foreign", "truncated", "late-reply", "wrong-author", "activit
   const audit = (action: string, entityId: string) => activity.push({ companyId: "company", actorType: "agent", actorId: "lead", agentId: "lead", runId: `lead-${sent}`, action, entityId, entityType: action.startsWith("agent.") ? "agent" : "issue",
     details: { assigneeAgentId: snapshot === "creation-backlog-reassigned" && sent === 2 ? "lead" : "hired", assigneeUserId: null,
       status: snapshot === "creation-backlog-reassigned" && sent === 2 ? "backlog" : "todo" } });
-  vi.mocked(sendChatMessage).mockImplementation(async (_page, text) => {
+  vi.mocked(sendChatMessage).mockImplementation(async (_page, text, _remaining, beforeSubmit) => {
+    await beforeSubmit?.();
     stages.push(runs.length); sent++; callbackPoll = 0;
     comments.push({ id: `user-${sent}`, companyId: "company", issueId: "chat", authorUserId: "user", body: text });
     run(`lead-${sent}`, "chat", "lead", { source: "issue.comment", wakeCommentId: `user-${sent}` });
@@ -345,7 +355,7 @@ it.each(["stale", "foreign", "truncated", "late-reply", "wrong-author", "activit
   const execution = hireDelegateReuse(context, { async own(row: Row) { owned.push(row); } } as unknown as TargetSession, campaignId, evidence,
     { deadlineAt: Date.now() + 10_000, directory, capture: async () => {} });
   if (snapshot === "review-navigation-failed") {
-    await expect(execution).rejects.toBe(navigationError);
+    await expect(execution).rejects.toMatchObject({ code: "hire_chat_navigation_failed" });
     expect(sent).toBe(2);
     expect(owned.some(row => row.name === names.checklist)).toBe(true);
     expect(owned.some(row => row.name === names.review)).toBe(false);

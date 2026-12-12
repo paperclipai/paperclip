@@ -31,6 +31,7 @@ import { assertOnboardingFirstTaskCreationAllowed, assertOnboardingFirstTaskDepe
 import { readPersistedConfirmationDecision } from "./confirmation-decision.js";
 import { resolveConnectionIntentContinuationSource, resolveItemVerdictContinuationWake } from "./chat-interaction-continuation.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
+import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
@@ -7021,6 +7022,7 @@ export function issueService(db: Db) {
         scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
         scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
         scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+        wakeReason: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeReason'`,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
       })
@@ -7059,7 +7061,13 @@ export function issueService(db: Db) {
         status !== "running"
       )
         continue;
-      currentByIssueId.set(row.issueId, { ...row, status });
+      const { wakeReason, ...rest } = row;
+      const scheduledRetryReason =
+        row.scheduledRetryReason === "ai_connection_pool_wait" &&
+        wakeReason === "provider_limit_retry"
+          ? "provider_limit_wait"
+          : row.scheduledRetryReason;
+      currentByIssueId.set(row.issueId, { ...rest, scheduledRetryReason, status });
     }
     return currentByIssueId;
   }
@@ -14185,7 +14193,9 @@ export function issueService(db: Db) {
         return options?.authorizationReason ===
           CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON
           ? retryNativeChatReviewPresentation(append)
-          : append();
+          : actor.agentId && actor.runId && !actor.userId
+            ? retryTransientLockContention(append)
+            : append();
       }
       // For caller-owned transactions that have not locked the issue row yet,
       // acquire the privacy-tree lock before issueQuery.for("update") so all

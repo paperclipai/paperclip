@@ -287,6 +287,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableSummaries: parsed.data.enableSummaries ?? false,
       enableStatusCards: parsed.data.enableStatusCards ?? false,
       enableResponsibilities: parsed.data.enableResponsibilities ?? false,
+      enableRecords: parsed.data.enableRecords ?? false,
       enableDecisions: parsed.data.enableDecisions ?? false,
       enableFastResponses: parsed.data.enableFastResponses ?? false,
       enableGoalsSidebarLink: parsed.data.enableGoalsSidebarLink ?? false,
@@ -351,6 +352,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableSummaries: false,
     enableStatusCards: false,
     enableResponsibilities: false,
+    enableRecords: false,
     enableDecisions: false,
     enableFastResponses: false,
     enableGoalsSidebarLink: false,
@@ -506,7 +508,7 @@ export function stripCloudCatalogDefaultEchoes(
   return result as Partial<InstanceExperimentalSettings>;
 }
 
-export function instanceSettingsService(db: Db, options: InstanceSettingsServiceOptions = {}) {
+export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "update" | "transaction">, options: InstanceSettingsServiceOptions = {}) {
   // Fail closed: a malformed PAPERCLIP_MANAGED_CONFIG throws here (and at
   // boot in index.ts) rather than silently running without the overlay.
   const managedConfig = getManagedInstanceConfig(options.runtimeEnv ?? process.env);

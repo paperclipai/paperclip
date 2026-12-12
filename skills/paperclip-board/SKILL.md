@@ -560,6 +560,26 @@ curl -sS -X PUT "$PAPERCLIP_API_URL/api/issues/{boardIssueId}/documents/decision
 ```
 2. Also update the local file at `./artifacts/decision-log.md`.
 
+## Record Databases (Structured Company State)
+
+Use **Record Databases** whenever the user or agents need durable, structured tables of company nouns (competitors, leads, content pipelines, hiring candidates, search queries) with typed columns, two-way relations, file/media attachments, linked tasks, and Markdown notes.
+
+- **Always available via API & CLI:** Record Databases endpoints (`/api/companies/$PAPERCLIP_COMPANY_ID/record-databases` and `/api/companies/$PAPERCLIP_COMPANY_ID/records`) work even when the experimental Web UI toggle is off.
+- **Browser UI visibility:** Web UI pages (`/{prefix}/records` and `/{prefix}/records/item/{recordId}`) are gated behind **Settings → Instance → Experimental → Record Databases** (`enableRecords`). When sharing a `/records` browser link, check `GET $PAPERCLIP_API_URL/api/instance/settings/experimental` or mention that enabling **Record Databases** in Experimental Settings turns on the visual Table, Board, and Record pages.
+
+```bash
+# List databases (optionally filter to a lazy slash-path folder like ?prefix=aeo/)
+curl -sS "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/record-databases"
+
+# Inspect database schema & views (URL-encode nested slash paths like aeo%2Fcompetitors, or pass database UUID)
+curl -sS "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/record-databases/aeo%2Fcompetitors"
+
+# Query or upsert records
+curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/record-databases/aeo%2Fcompetitors/records/query" \
+  -H "Content-Type: application/json" \
+  -d '{"filters":[],"sorts":[{"field":"updatedAt","direction":"desc"}],"limit":25}'
+```
+
 ## Finding Things in the Web UI
 
 When someone asks how to find, search for, or jump to tasks, projects, or agents themselves (for example "how do I quickly find X without leaving what I'm doing?"), tell them about quick search before or alongside listing results here:
@@ -592,6 +612,7 @@ All web UI links must include the company prefix:
 - Approvals: `/{prefix}/approvals/{approval-id}`
 - Projects: `/{prefix}/projects/{project-url-key}`
 - Documents: `/{prefix}/issues/{identifier}#document-{key}`
+- Record databases (when `enableRecords` UI toggle is on): `/{prefix}/records/{database-path}` and `/{prefix}/records/item/{record-id}`
 
 ## Key Endpoints Reference
 
@@ -619,6 +640,11 @@ All web UI links must include the company prefix:
 | Get document | GET | `/api/issues/:id/documents/:key` |
 | Create/update doc | PUT | `/api/issues/:id/documents/:key` |
 | Work products | GET | `/api/issues/:id/work-products` |
+| List record databases | GET | `/api/companies/:companyId/record-databases` |
+| Create record database | POST | `/api/companies/:companyId/record-databases` |
+| Get record database | GET | `/api/companies/:companyId/record-databases/:dbRef` |
+| Query/upsert records | POST | `/api/companies/:companyId/record-databases/:dbRef/records/{query,upsert}` |
+| Get/update record | GET\|PATCH | `/api/companies/:companyId/records/:recordId` |
 | List approvals | GET | `/api/companies/:companyId/approvals` |
 | Approve | POST | `/api/approvals/:id/approve` |
 | Reject | POST | `/api/approvals/:id/reject` |

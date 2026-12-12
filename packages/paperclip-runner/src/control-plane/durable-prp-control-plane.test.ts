@@ -6912,4 +6912,118 @@ describe("host-tool callback orphaned by a server restart", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("reuses an unexecuted cleanup turn.stop, trims trailing probes, and recovers interrupted ready cleanup stops", async () => {
+    const setupCore = (suffix: string) => {
+      const root = mkdtempSync(resolve(tmpdir(), `runner-cleanup-stop-${suffix}-`));
+      const core = new DurablePrpControlPlane({
+        stateDirectory: root,
+        identity,
+        expectedRunnerVersion,
+        expectedRunnerDigest,
+      });
+      const store = core.store as WritableCoreStore;
+      const candidate = structuredClone(store.state);
+      const suspendCommand = {
+        schema: "paperclip.prp.command.v3" as const,
+        commandId: "cmd-suspend-1",
+        controllerSeq: 1,
+        type: "runner.suspend",
+        payload: {},
+        status: "completed" as const,
+        issuedAt: "2026-12-12T10:00:00.000Z",
+        result: { commandId: "cmd-suspend-1", controllerSeq: 1, commandType: "runner.suspend", status: "completed", result: {} },
+      };
+      candidate.commands = [suspendCommand];
+      store.commit(candidate);
+      return { root, core, store };
+    };
+
+    const baseRunnerState = (overrides: Record<string, unknown> = {}) => ({
+      schema: "paperclip.runner.durable.state.v1",
+      ...identity,
+      lifecycle: "suspended",
+      lastControllerCommandSeq: 1,
+      outbox: [],
+      pendingTerminalDelivery: null,
+      pendingProviderCleanup: {
+        commandId: "cmd-suspend-1",
+        controllerSeq: 1,
+        commandType: "runner.suspend",
+        lifecycle: "suspended",
+      },
+      processedCommands: {
+        "cmd-suspend-1": { commandId: "cmd-suspend-1", controllerSeq: 1, commandType: "runner.suspend", status: "completed" },
+      },
+      ...overrides,
+    });
+
+    // 1. Reuses an unexecuted pending turn.stop at seq+1 while dropping trailing probes past it.
+    {
+      const { root, core } = setupCore("reuse");
+      try {
+        const reused = core.queueCommand("turn.stop", {}, "cmd-existing-stop");
+        core.queueCommand("session.open", {}, "cmd-trailing-open");
+        const chosen = core.prepareTurnStopForProviderCleanup(baseRunnerState());
+        expect(chosen).toBe(reused.commandId);
+        expect(core.store.state.commands.map(c => c.commandId)).toEqual(["cmd-suspend-1", "cmd-existing-stop"]);
+      } finally {
+        await core.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 2. Recovers ready-before-begin_command (reuses turn.stop at seq 2) and ready-after-begin_command (queues new turn.stop at seq 3).
+    {
+      const { root, core } = setupCore("ready-crash");
+      try {
+        const firstStop = core.queueCommand("turn.stop", {}, "cmd-stop-1");
+        core.queueCommand("session.open", {}, "cmd-open-1");
+
+        // Crash before begin_command: lifecycle="ready", cursor still at 1.
+        const reused = core.prepareTurnStopForProviderCleanup(baseRunnerState({ lifecycle: "ready", lastControllerCommandSeq: 1 }));
+        expect(reused).toBe(firstStop.commandId);
+        expect(core.store.state.commands.map(c => c.commandId)).toEqual(["cmd-suspend-1", "cmd-stop-1"]);
+
+        // Re-queue session.open, then simulate crash after begin_command for cmd-stop-1 (cursor at 2, pending in processedCommands).
+        core.queueCommand("session.open", {}, "cmd-open-2");
+        const nextStopId = core.prepareTurnStopForProviderCleanup(baseRunnerState({
+          lifecycle: "ready",
+          lastControllerCommandSeq: 2,
+          processedCommands: {
+            "cmd-suspend-1": { commandId: "cmd-suspend-1", controllerSeq: 1, commandType: "runner.suspend", status: "completed" },
+            "cmd-stop-1": { commandId: "cmd-stop-1", controllerSeq: 2, commandType: "turn.stop", status: "pending" },
+          },
+        }));
+        expect(nextStopId).not.toBe(firstStop.commandId);
+        expect(core.store.state.commands.map(c => ({ id: c.commandId, type: c.type, seq: c.controllerSeq }))).toEqual([
+          { id: "cmd-suspend-1", type: "runner.suspend", seq: 1 },
+          { id: "cmd-stop-1", type: "turn.stop", seq: 2 },
+          { id: nextStopId, type: "turn.stop", seq: 3 },
+        ]);
+      } finally {
+        await core.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 3. Rejects interrupted non-stop commands and unsafe trailing commands.
+    {
+      const { root, core } = setupCore("reject");
+      try {
+        core.queueCommand("session.open", {}, "cmd-open-interrupted");
+        expect(() => core.prepareTurnStopForProviderCleanup(baseRunnerState({
+          lifecycle: "ready",
+          lastControllerCommandSeq: 2,
+          processedCommands: {
+            "cmd-suspend-1": { commandId: "cmd-suspend-1", controllerSeq: 1, commandType: "runner.suspend", status: "completed" },
+            "cmd-open-interrupted": { commandId: "cmd-open-interrupted", controllerSeq: 2, commandType: "session.open", status: "pending" },
+          },
+        }))).toThrow();
+      } finally {
+        await core.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  });
 });

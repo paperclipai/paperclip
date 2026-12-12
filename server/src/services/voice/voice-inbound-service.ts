@@ -4,9 +4,9 @@ import { notifyVoiceInbound } from "./voice-inbound-notifications.js";
 import { notifyVoiceChange } from "./voice-recovery-notifications.js";
 import { logger } from "../../middleware/logger.js";
 import { createHash, createHmac, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
-import { and, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
-import { chatEndpointResources, chatConversations, chatActions, chatEndpoints, chatVoiceInboundCalls, chatVoicePhoneLines, chatVoiceReports, chatVoiceSessions, activityLog, type Db } from "@paperclipai/db";
+import { chatEndpointResources, chatConversations, chatActions, chatEndpoints, chatVoiceCallbacks, chatVoiceInboundCalls, chatVoicePhoneLines, chatVoiceReports, chatVoiceSessions, activityLog, type Db } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET, LOW_TRUST_REVIEW_PRESET_VERSION, LOW_TRUST_REVIEW_RAW_OUTPUT_DISPOSITION } from "@paperclipai/shared";
 import { buildChatCommunicationGuidance } from "../chat-communication-guidance.js";
 import { environmentService } from "../environments.js";
@@ -22,7 +22,14 @@ import { verifySpekoSignature, type SpekoToolEnvelope } from "./speko-protocol.j
 type Endpoint = typeof chatEndpoints.$inferSelect;
 type Admission = typeof chatVoiceInboundCalls.$inferSelect;
 const id = z.string().regex(/^[A-Za-z0-9_:-]{1,200}$/);
-const eventSchema = z.object({ type: z.enum(["call.pre_call", "call.status", "call.report"]), call_id: id.optional(), session_id: id.optional(), organization_id: id.optional(), agent_id: id.optional(), direction: z.enum(["inbound", "outbound", "web"]).optional(), phone_number_id: id.nullable().optional(), dialed_number: z.string().nullable().optional(), status: z.string().optional() });
+const e164Phone = /^\+[1-9]\d{6,14}$/;
+const eventSchema = z.object({ type: z.enum(["call.pre_call", "call.status", "call.report"]), call_id: id.optional(), session_id: id.optional(), organization_id: id.optional(), agent_id: id.optional(), direction: z.enum(["inbound", "outbound", "web"]).optional(), phone_number_id: id.nullable().optional(), dialed_number: z.string().nullable().optional(), from: z.string().nullable().optional(), from_number: z.string().nullable().optional(), caller_number: z.string().nullable().optional(), status: z.string().optional() });
+function extractCallerNumber(event: z.infer<typeof eventSchema>): string | null {
+  const raw = event.from ?? event.from_number ?? event.caller_number;
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  return e164Phone.test(trimmed) ? trimmed : null;
+}
 const projection = (row: Admission): VoiceInboundCall => ({ id: row.id, state: row.state, approvalCode: row.approvalCode, createdAt: row.createdAt.toISOString(), expiresAt: row.expiresAt.toISOString(), sessionId: row.sessionId, intakeIssueId: row.intakeIssueId });
 /** No phone number or caller-ID lookup can impersonate an authenticated user. */
 export function voiceInboundService(db: Db, options: {
@@ -64,9 +71,11 @@ export function voiceInboundService(db: Db, options: {
     const row = await endpoint(companyId, endpointId), credentials = await options.credentials(row);
     const numbers = await provider(credentials.apiKey).listPhoneNumbers();
     const [line] = await db.select().from(chatVoicePhoneLines).where(and(eq(chatVoicePhoneLines.companyId, companyId), eq(chatVoicePhoneLines.endpointId, endpointId)));
-    return { number: line ? { id: line.providerNumberId, phoneNumber: line.phoneNumber, enabled: line.enabled, guestIntake: line.guestIntake, lowTrustEnvironmentId: line.lowTrustEnvironmentId } : null, sandboxEnvironments: await sandboxChoices(companyId), inventory: numbers.filter(n => n.organizationId === row.providerAccountId).map(n => ({ id: n.id, phoneNumber: n.e164, label: n.label, available: (!n.agentId || n.agentId === credentials.agentId) && !n.routeToBrokerId && !n.suspendedAt && n.direction !== "outbound", inboundReady: n.setupStatus.inboundReady, outboundReady: n.setupStatus.outboundReady, issues: n.setupStatus.issues })) };
+    return { number: line ? { id: line.providerNumberId, phoneNumber: line.phoneNumber, enabled: line.enabled, guestIntake: line.guestIntake, lowTrustEnvironmentId: line.lowTrustEnvironmentId, callerAllowlistEnabled: line.callerAllowlistEnabled, allowedCallerNumbers: line.allowedCallerNumbers } : null, sandboxEnvironments: await sandboxChoices(companyId), inventory: numbers.filter(n => n.organizationId === row.providerAccountId).map(n => ({ id: n.id, phoneNumber: n.e164, label: n.label, available: (!n.agentId || n.agentId === credentials.agentId) && !n.routeToBrokerId && !n.suspendedAt && n.direction !== "outbound", inboundReady: n.setupStatus.inboundReady, outboundReady: n.setupStatus.outboundReady, issues: n.setupStatus.issues })) };
   }
-  async function saveConfiguration(companyId: string, endpointId: string, caller: VoiceCaller, input: { numberId: string; enabled: boolean; guestIntake?: boolean; lowTrustEnvironmentId?: string | null }) {
+  async function saveConfiguration(companyId: string, endpointId: string, caller: VoiceCaller, input: { numberId: string; enabled: boolean; guestIntake?: boolean; lowTrustEnvironmentId?: string | null; callerAllowlistEnabled?: boolean; allowedCallerNumbers?: string[] }) {
+    const allowedCallerNumbers = [...new Set(input.allowedCallerNumbers ?? [])];
+    const callerAllowlistEnabled = input.callerAllowlistEnabled ?? true;
     await manager(companyId, caller);
     const row = await endpoint(companyId, endpointId);
     if (input.lowTrustEnvironmentId) {
@@ -77,19 +86,39 @@ export function voiceInboundService(db: Db, options: {
     const credentials = await options.credentials(row, context.fingerprint), client = provider(credentials.apiKey);
     let numbers = await client.listPhoneNumbers(), number = numbers.find(n => n.id === input.numberId && n.organizationId === row.providerAccountId);
     if (!number || number.agentId && number.agentId !== credentials.agentId || number.routeToBrokerId || number.suspendedAt || number.direction === "outbound") throw conflict("Choose an available incoming number in this Speko workspace");
-    // Only a verified connection can change routing. Do not remove another persona.
-    if (input.enabled && !number.agentId) {
-      await client.assignPhoneNumber(number.id, credentials.agentId);
-      numbers = await client.listPhoneNumbers(); number = numbers.find(n => n.id === input.numberId);
-    }
-    if (input.enabled && (!number || number.agentId !== credentials.agentId || !number.setupStatus.inboundReady)) throw conflict("This number is not ready. Complete verification, credits or SIP setup in Speko, then refresh.");
-    if (!number) throw conflict("Speko could not confirm this phone number");
+    const assertNumberAssignable = (owner: { companyId: string; enabled: boolean } | undefined) => {
+      if (!owner) return;
+      if (owner.companyId !== companyId) throw conflict("This phone number is already configured on another voice connection.");
+      if (owner.enabled) throw conflict("This phone number is already enabled on another voice connection. Disable incoming calls there before reassigning it.");
+    };
     await db.transaction(async tx => {
       await manager(companyId, caller, tx);
       const current = await boardStore.endpointContext(tx, companyId, endpointId);
       if (current.fingerprint !== context.fingerprint || current.generation !== context.generation) throw conflict("Voice configuration changed. Refresh before saving.");
-      await tx.insert(chatVoicePhoneLines).values({companyId, endpointId, providerNumberId: number!.id, phoneNumber: number!.e164, enabled: input.enabled, guestIntake: input.guestIntake ?? false, lowTrustEnvironmentId: input.lowTrustEnvironmentId ?? null}).onConflictDoUpdate({target: chatVoicePhoneLines.endpointId, set: {providerNumberId: number!.id, phoneNumber: number!.e164, enabled: input.enabled, guestIntake: input.guestIntake ?? false, ...(input.lowTrustEnvironmentId !== undefined ? {lowTrustEnvironmentId: input.lowTrustEnvironmentId} : {}), updatedAt: new Date()}});
-      await tx.insert(activityLog).values({companyId, actorType: "user", actorId: caller.id, action: "voice.phone_line.configured", entityType: "chat_endpoint", entityId: endpointId, details: {enabled: input.enabled, guestIntake: input.guestIntake ?? false}});
+      // Acquire company lock before per-number lock in a strict 2-level hierarchy so
+      // same-company crossed swaps serialize cleanly and cross-company claims never deadlock.
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`voice-phone-company:${companyId}`}, 0))`);
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`voice-phone-number:${number!.id}`}, 0))`);
+      const [owner] = await tx
+        .select({ companyId: chatVoicePhoneLines.companyId, endpointId: chatVoicePhoneLines.endpointId, enabled: chatVoicePhoneLines.enabled })
+        .from(chatVoicePhoneLines)
+        .where(and(eq(chatVoicePhoneLines.providerNumberId, number!.id), ne(chatVoicePhoneLines.endpointId, endpointId)))
+        .for("update");
+      assertNumberAssignable(owner);
+      // Only a verified connection holding the lock can change Speko routing; any failure rolls back cleanly.
+      if (input.enabled && !number!.agentId) {
+        await client.assignPhoneNumber(number!.id, credentials.agentId);
+        numbers = await client.listPhoneNumbers(); number = numbers.find(n => n.id === input.numberId);
+      }
+      if (input.enabled && (!number || number.agentId !== credentials.agentId || !number.setupStatus.inboundReady)) throw conflict("This number is not ready. Complete verification, credits or SIP setup in Speko, then refresh.");
+      if (!number) throw conflict("Speko could not confirm this phone number");
+      if (owner) {
+        await tx
+          .delete(chatVoicePhoneLines)
+          .where(and(eq(chatVoicePhoneLines.companyId, companyId), eq(chatVoicePhoneLines.endpointId, owner.endpointId), eq(chatVoicePhoneLines.providerNumberId, number.id), eq(chatVoicePhoneLines.enabled, false)));
+      }
+      await tx.insert(chatVoicePhoneLines).values({companyId, endpointId, providerNumberId: number.id, phoneNumber: number.e164, enabled: input.enabled, guestIntake: input.guestIntake ?? false, lowTrustEnvironmentId: input.lowTrustEnvironmentId ?? null, callerAllowlistEnabled, allowedCallerNumbers, configuredByUserId: caller.id, configuredByAuthority: caller.authority}).onConflictDoUpdate({target: chatVoicePhoneLines.endpointId, set: {providerNumberId: number.id, phoneNumber: number.e164, enabled: input.enabled, guestIntake: input.guestIntake ?? false, ...(input.lowTrustEnvironmentId !== undefined ? {lowTrustEnvironmentId: input.lowTrustEnvironmentId} : {}), callerAllowlistEnabled, allowedCallerNumbers, configuredByUserId: caller.id, configuredByAuthority: caller.authority, updatedAt: new Date()}});
+      await tx.insert(activityLog).values({companyId, actorType: "user", actorId: caller.id, action: "voice.phone_line.configured", entityType: "chat_endpoint", entityId: endpointId, details: {enabled: input.enabled, guestIntake: input.guestIntake ?? false, callerAllowlistEnabled, allowedCallerCount: allowedCallerNumbers.length}});
     });
     return configuration(companyId, endpointId, caller);
   }
@@ -115,7 +144,24 @@ export function voiceInboundService(db: Db, options: {
       if (!line || line.providerNumberId !== event.phone_number_id || line.phoneNumber !== event.dialed_number) throw forbidden("Incoming calls are not enabled for this number");
       const capability = token(row, providerSessionId, context.generation, credentials.signingSecret);
       const fingerprint = createHash("sha256").update(JSON.stringify(event)).digest("hex");
-      const existing = await db.transaction(async tx => {
+      const callerNumber = extractCallerNumber(event);
+      let allowlistedCaller: VoiceCaller | null = null;
+      if (line.callerAllowlistEnabled && callerNumber && line.allowedCallerNumbers.includes(callerNumber)) {
+        const callbackMatches = await db
+          .select({ userId: chatVoiceCallbacks.userId })
+          .from(chatVoiceCallbacks)
+          .where(and(eq(chatVoiceCallbacks.companyId, row.companyId), eq(chatVoiceCallbacks.endpointId, row.id), eq(chatVoiceCallbacks.phoneNumber, callerNumber)));
+        if (callbackMatches.length === 1) {
+          const matchedUserId = callbackMatches[0]!.userId;
+          allowlistedCaller = {
+            id: matchedUserId,
+            authority: line.configuredByUserId === matchedUserId && line.configuredByAuthority ? line.configuredByAuthority : "member",
+          };
+        } else if (line.configuredByUserId && line.configuredByAuthority) {
+          allowlistedCaller = { id: line.configuredByUserId, authority: line.configuredByAuthority };
+        }
+      }
+      let existing = await db.transaction(async tx => {
         await tx.execute(sql`set local lock_timeout = '500ms'`);
         await tx.execute(sql`set local statement_timeout = '2000ms'`);
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`voice-inbound-admission:${row.id}`}, 0))`);
@@ -125,10 +171,54 @@ export function voiceInboundService(db: Db, options: {
         if (recent.length >= 60 || recent.filter(call => ["guest_intake", "awaiting_approval", "approving"].includes(call.state) && call.expiresAt.getTime() > Date.now()).length >= 10) throw conflict("This phone line has reached its incoming call limit. Try again later.");
         const admissionId = randomUUID();
         await notifyVoiceInbound(tx, { kind: "admission", id: admissionId });
-        const [admission] = await tx.insert(chatVoiceInboundCalls).values({id: admissionId, companyId: row.companyId, endpointId: row.id, providerSessionId, providerAccountId: event.organization_id, state: line.guestIntake ? "guest_intake" : "awaiting_approval", approvalCode: String(randomInt(100000, 1000000)), generation: context.generation, credentialFingerprint: context.fingerprint, toolTokenHash: voiceTokenHash(capability), requestFingerprint: fingerprint, callerAuthority: line.guestIntake ? "guest_intake" : null, expiresAt: new Date(Date.now() + (line.guestIntake ? 600_000 : 120_000))}).onConflictDoNothing().returning();
+        const initialState = allowlistedCaller ? "approving" : line.guestIntake ? "guest_intake" : "awaiting_approval";
+        const [admission] = await tx.insert(chatVoiceInboundCalls).values({id: admissionId, companyId: row.companyId, endpointId: row.id, providerSessionId, providerAccountId: event.organization_id, state: initialState, approvalCode: String(randomInt(100000, 1000000)), generation: context.generation, credentialFingerprint: context.fingerprint, toolTokenHash: voiceTokenHash(capability), requestFingerprint: fingerprint, approvedByUserId: allowlistedCaller?.id ?? null, callerAuthority: allowlistedCaller?.authority ?? (line.guestIntake ? "guest_intake" : null), expiresAt: new Date(Date.now() + (allowlistedCaller || line.guestIntake ? 600_000 : 120_000))}).onConflictDoNothing().returning();
         return admission;
       });
-      if (!existing || existing.requestFingerprint !== fingerprint || existing.toolTokenHash !== voiceTokenHash(capability) || !["awaiting_approval", "guest_intake"].includes(existing.state) || existing.expiresAt.getTime() <= Date.now()) throw forbidden("Incoming call is no longer pending");
+      if (!existing || existing.requestFingerprint !== fingerprint || existing.toolTokenHash !== voiceTokenHash(capability) || !["awaiting_approval", "guest_intake", "approving", "approved"].includes(existing.state) || existing.expiresAt.getTime() <= Date.now()) throw forbidden("Incoming call is no longer pending");
+      if (allowlistedCaller && existing.state === "approving" && existing.approvedByUserId === allowlistedCaller.id && existing.callerAuthority === allowlistedCaller.authority) {
+        let startedSessionId: string | null = null;
+        try {
+          const result = await options.start({
+            companyId: row.companyId,
+            endpointId: row.id,
+            caller: allowlistedCaller,
+            idempotencyKey: `inbound:${existing.id}`,
+            maxDurationSeconds: 600,
+            mode: "inbound_phone",
+            providerSessionId,
+            toolToken: capability,
+          });
+          startedSessionId = result.session.id;
+          existing = { ...existing, state: "approved", sessionId: result.session.id };
+        } catch (error) {
+          logger.warn({ err: error, companyId: row.companyId, endpointId: row.id, admissionId: existing.id }, "Allowlisted incoming call could not be auto-approved; falling back to standard admission");
+          const fallbackState = line.guestIntake ? "guest_intake" : "awaiting_approval";
+          const [reverted] = await db.transaction(async tx => {
+            await notifyVoiceInbound(tx, { kind: "admission", id: existing!.id });
+            return tx.update(chatVoiceInboundCalls).set({
+              state: fallbackState,
+              approvedByUserId: null,
+              callerAuthority: line.guestIntake ? "guest_intake" : null,
+              expiresAt: new Date(Date.now() + (line.guestIntake ? 600_000 : 120_000)),
+              updatedAt: new Date(),
+            }).where(and(eq(chatVoiceInboundCalls.id, existing!.id), eq(chatVoiceInboundCalls.state, "approving"))).returning();
+          });
+          if (reverted) existing = reverted;
+          else throw forbidden("Incoming call is no longer pending");
+        }
+        if (startedSessionId) {
+          await db.insert(activityLog).values({companyId: row.companyId, actorType: "system", actorId: "speko-inbound", action: "voice.inbound.allowlist_approved", entityType: "voice_inbound_call", entityId: existing.id, details: {endpointId: row.id, sessionId: startedSessionId}}).catch(err => logger.warn({ err, admissionId: existing!.id }, "Failed to log allowlist approval activity"));
+        }
+      }
+      if (existing.state === "approved" && existing.sessionId) {
+        return {
+          toolSecrets: {paperclip_session_token: capability},
+          firstMessage: "Hi, this is Paperclip. What would you like to work on?",
+          systemPrompt: `This call is already approved for the assigned Paperclip agent. Submit each caller request and follow-up using submit_request and speak approved replies pushed into this live call. Use get_updates for status, permitted questions, or an explicit repeat; no completion polling is required. Speak the actual replies; never invent a result. Do not ask the caller to sign in or read an approval code. ${options.voicePrompt}`,
+          idleRePrompts: {enabled: true, delayMs: 5000, maxPrompts: 10, messages: ["I'm still working on it."]},
+        };
+      }
       if (existing.state === "guest_intake") {
         return {
           toolSecrets: {paperclip_session_token: capability}, firstMessage: "Thanks for calling. What would you like to work on?",

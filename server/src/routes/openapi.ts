@@ -29,6 +29,7 @@ import {
   experimentalApiPaths,
   experimentalApiQueries,
 } from "./experimental-api-paths.js";
+import { registerRecordOpenApiRoutes } from "./openapi-records.js";
 import { Router } from "express";
 import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema, onboardingTelemetryEventSchema } from "@paperclipai/shared";
 import { z } from "zod";
@@ -12642,6 +12643,17 @@ registerCurrentRoute({
 
 registerCurrentRoute({
   "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "patch",
+  path: "/api/companies/{companyId}/ai-connections/{connectionId}/settings",
+  tags: ["ai-connections"],
+  summary: "Update Google Antigravity AI connection settings",
+  body: z.object({ usePaidCredits: z.boolean() }),
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
   "x-paperclip-connection-management": "connections:read",
   method: "get",
   path: "/api/companies/{companyId}/ai-connections/{connectionId}/active-runs",
@@ -14990,3 +15002,5 @@ for (const route of [
     },
   });
 }
+
+registerRecordOpenApiRoutes(registerCurrentRoute, r);

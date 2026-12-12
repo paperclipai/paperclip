@@ -316,3 +316,29 @@ export {
 export { channels, channelAccessMembers } from "./channels.js";
 export { companySchemas } from "./company_schemas.js";
 export { boardEvents, scheduledBoardPosts, issueBatchIdempotencyKeys } from "./headless_board.js";
+export {
+  recordDatabases,
+  recordColumns,
+  records,
+  recordRelations,
+  recordIssueLinks,
+  recordViews,
+  recordDatabasePermissions,
+  recordAttachments,
+  type RecordDatabaseRow,
+  type NewRecordDatabaseRow,
+  type RecordColumnRow,
+  type NewRecordColumnRow,
+  type CompanyRecordRow,
+  type NewCompanyRecordRow,
+  type RecordRelationRow,
+  type NewRecordRelationRow,
+  type RecordIssueLinkRow,
+  type NewRecordIssueLinkRow,
+  type RecordViewRow,
+  type NewRecordViewRow,
+  type RecordDatabasePermissionRow,
+  type NewRecordDatabasePermissionRow,
+  type RecordAttachmentRow,
+  type NewRecordAttachmentRow,
+} from "./records.js";

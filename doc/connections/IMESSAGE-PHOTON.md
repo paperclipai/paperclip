@@ -1,7 +1,5 @@
 # iMessage Photon
 
-**Status: experimental. Live-provider qualification is pending.**
-
 This channel connects one agent to Photon Cloud. Pro shared allocation supports
 DMs; dedicated lines also support explicitly enabled groups. A linked
 Paperclip person can send a DM, exchange files, answer questions, and respond to
@@ -10,8 +8,7 @@ The connection is a channel with `chat_sdk` transport, not an MCP tool connectio
 
 ## Prerequisites and setup
 
-1. Enable the existing experimental chat-connectors setting. Open **Apps →
-   iMessage Photon**, or the agent's **Channels** panel.
+1. Open **Plugins → iMessage Photon**, or the agent's **Channels** panel.
 2. In the [Photon dashboard](https://app.photon.codes/), obtain a project ID
    and project secret. Paperclip checks the project's actual allocation. Pro
    shared allocation is eligible for DMs only. Enroll each sender in the Photon
@@ -152,6 +149,14 @@ Do not retry by creating another publication or changing its key. Explicit retri
 reuse the original key and payload. Similar text is not evidence of delivery. An
 ambiguous upload without a recorded receipt also needs operator review.
 
+On a managed instance whose Cloud supports the encrypted Photon receiver,
+normal channel configuration can hand intake to Cloud while keeping the channel
+enabled. The handoff retains the exact company, endpoint, credential generation,
+intake cutoff, and checkpoint. Cloud stores encrypted deliveries and wakes the
+App; the App still checks the current sender, destination, task, and permissions
+before importing work. It acknowledges only the durably accepted ordered prefix.
+An instance without that capability retains its normal local receiver.
+
 One elected receiver holds the endpoint lease. Live streams notify a serial
 catch-up reader. The reader advances its checkpoint only after preceding events
 are durably admitted or classified, including irrelevant events. It deduplicates
@@ -172,12 +177,50 @@ actual history gap stops in Attention. Initial historical messages establish a
 checkpoint but do not create old tasks automatically.
 
 Pause stops execution and external publication while retaining already accepted
-pending work. Resume establishes a new intake cutoff, so messages deliberately
+pending work. Another authorized operator can resume an existing handoff without
+replacing its original ownership. Connection-management permissions are checked
+for each configuration change. If the original Cloud owner is still retiring,
+Resume first reconciles that same retirement and keeps the connection paused
+until it settles. A later Resume retries the retained duty; credentials and
+bindings remain intact, and current management authority is checked again after
+the wait. Resume establishes a new intake cutoff, so messages deliberately
 suppressed during pause do not become work. Outage recovery catches up eligible
 missed messages. Disconnect archives the endpoint, stops streams, invalidates
 interaction authority, and removes owned secret bindings. It does not delete the
 Photon project, number, subscription, or Messages history. Hiding experimental
-UI alone does not disconnect existing channels.
+UI alone does not disconnect existing channels. A Cloud handoff or retirement
+cannot report completion from an expired lease or a missing local runtime alone:
+it retains unconfirmed resource-close, delivery, and acknowledgement work.
+Shutdown joins the same owned receiver and adapter resources; a failed close
+remains retryable on that owner. Normal authorized Retry preserves the original
+handoff and publication identities rather than replacing uncertain work with a
+new send. An unknown retirement keeps its credential-cleanup responsibility
+until normal acceptance and resource closure are confirmed.
+
+If the final handoff write succeeds but its response is lost, normal recovery
+releases the same confirmed-closed receiver before admitting useful Cloud work.
+It revalidates the current resource and lease; uncertain ownership continues to
+block sleep.
+
+Reconnect first settles the original receiver. On the same verified project and
+line, it carries the exact durable checkpoint across credential and configuration
+generation changes. Each authority update commits with the normal credential or
+configuration transaction, so a failed final write can be retried without
+replaying the accepted prefix. Missing or foreign checkpoint authority still
+requires operator recovery; reconnect does not bless unverified history.
+
+After process replacement, a current authorized receiver lease may recover useful
+intake from the exact tagged durable checkpoint even while an old local resource
+is physically unconfirmed. This restores business delivery, not a close receipt.
+The old descriptor and retirement debt remain; a missing UUID, expired lease, or
+controller fence never means that its SDK sockets closed. Newly allocated local
+receivers save their real process birth and namespace before construction. Normal
+Retry can join the same original resource or use actual matching-namespace
+process-exit evidence. Ordinary startup discovery also rearms held receiver
+cleanup after that positive proof when no operation failure or retry deadline
+takes precedence. A foreign or older opaque descriptor stays in attention
+without a recurring retry loop; current business recovery does not erase it or
+permit credential cleanup to report complete.
 
 ## Troubleshooting
 

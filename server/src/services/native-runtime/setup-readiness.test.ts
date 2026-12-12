@@ -390,10 +390,20 @@ describe("Codex selected native account verification", () => {
     expect(sshExecute.mock.calls.some(([value]) => value.command === "rm")).toBe(false);
     expect((await stat(nativeProbe.mock.calls[0][0].runtimeDirectory)).isDirectory()).toBe(true);
   });
-  it("fails SSH transport eligibility before staging or opening the native provider", async () => {
-    vi.stubEnv("PAPERCLIP_RUNNER_PUBLIC_URL", "");
+  it("fails invalid SSH public URL before staging or opening the native provider", async () => {
+    vi.stubEnv("PAPERCLIP_RUNNER_PUBLIC_URL", "ws://insecure.example.test");
     expect((await testNativeRunnerAuthentication(sshContext, "codex", null)).status).toBe("fail");
     expect(sshExecute).not.toHaveBeenCalled(); expect(nativeArtifacts).not.toHaveBeenCalled(); expect(nativeProbe).not.toHaveBeenCalled();
+  });
+  it("allows SSH native setup without PAPERCLIP_RUNNER_PUBLIC_URL by preparing listen_ws_loopback", async () => {
+    vi.stubEnv("PAPERCLIP_RUNNER_PUBLIC_URL", "");
+    nativeProbe.mockImplementation(async input => {
+      expect(input.transportOptions.controlPlaneRegistration).toBeTypeOf("function");
+      await input.onCleanupConfirmed();
+      return receipt("codex", "gpt-6.1-sol");
+    });
+    expect((await testNativeRunnerAuthentication({ ...sshContext, config: { env: { OPENAI_API_KEY: "company-account" } } }, "codex", "gpt-6.1-sol")).status).toBe("pass");
+    expect(nativeProbe).toHaveBeenCalledOnce();
   });
   it("reports an unavailable SSH target daemon before probing credentials or switching runtimes", async () => {
     selectedRemoteRunner.mockRejectedValue(new Error("runner_remote_artifact_unavailable: install the matching linux-arm64 Paperclip release"));

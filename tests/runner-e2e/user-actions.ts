@@ -1,5 +1,15 @@
 import { expect, type Locator, type Page } from "@playwright/test";
 
+export async function submitChatComposer(page: Page, remainingBudget?: () => number, beforeSubmit?: () => Promise<void>) {
+  const options = () => remainingBudget ? { timeout: remainingBudget() } : {};
+  const send = page.getByTestId("task-chat-composer-send").last();
+  if (beforeSubmit) {
+    await send.click({ ...options(), trial: true });
+    await beforeSubmit();
+  }
+  await send.click(options());
+}
+
 /** Own a browser event and its initiating action in the same error boundary. */
 export async function withBrowserEvent<T>(observe: () => Promise<T>, action: () => Promise<unknown>): Promise<T> {
   // Attach both rejection handlers before the action can fail or the event can
