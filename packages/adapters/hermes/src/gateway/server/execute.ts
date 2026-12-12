@@ -148,7 +148,7 @@ const SENSITIVE_KEY_PATTERN =
 const BEARER_TOKEN_PATTERN = /Bearer\s+\S+/gi;
 const HERMES_SESSION_KEY_HEADER_PATTERN = /(X-Hermes-Session-Key\s*[:=]\s*)([^\s,;]+)/gi;
 const PAPERCLIP_SESSION_KEY_PATTERN =
-  /\bpaperclip:(?:company:[A-Za-z0-9-]+:agent:[A-Za-z0-9-]+(?::(?:issue|run):[A-Za-z0-9-]+)?|run:[A-Za-z0-9-]+)\b/gi;
+  /\bpaperclip:(?:company:[A-Za-z0-9-]+:agent:[A-Za-z0-9-]+(?::(?:issue|run):[A-Za-z0-9-]+(?::gen:\d+)?)?|run:[A-Za-z0-9-]+)\b/gi;
 
 const TERMINAL_STATUSES = new Set([
   "completed",
@@ -230,6 +230,7 @@ export function resolveSessionKey(input: {
   agentId: string;
   runId: string;
   issueId: string | null;
+  conversationSessionGeneration?: number | null;
 }): string | null {
   if (input.strategy === "none") return null;
   if (input.strategy === "agent") {
@@ -239,7 +240,12 @@ export function resolveSessionKey(input: {
     return `paperclip:run:${input.runId}`;
   }
   const issuePart = input.issueId ? `issue:${input.issueId}` : `run:${input.runId}`;
-  return `paperclip:company:${input.companyId}:agent:${input.agentId}:${issuePart}`;
+  const generation = input.conversationSessionGeneration;
+  const generationPart =
+    input.issueId && typeof generation === "number" && Number.isInteger(generation) && generation > 0
+      ? `:gen:${generation}`
+      : "";
+  return `paperclip:company:${input.companyId}:agent:${input.agentId}:${issuePart}${generationPart}`;
 }
 
 function stringifyForLog(value: unknown, maxChars = 4_000): string {
@@ -974,6 +980,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     agentId: ctx.agent.id,
     runId: ctx.runId,
     issueId: issueIdFromContext(ctx),
+    conversationSessionGeneration:
+      typeof ctx.context.conversationSessionGeneration === "number" ? ctx.context.conversationSessionGeneration : null,
   });
   const extraHeaders = parseHeaders(ctx.config.headers);
   const runHeaders = buildHeaders({
