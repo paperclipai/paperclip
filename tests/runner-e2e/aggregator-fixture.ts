@@ -13,9 +13,9 @@ export async function setupAggregatorFixture(
     `Contacts: Ada Fixture. Verification code: ${marker}`,
     undefined,
     {
-      name: "Hubspot_ListContacts",
-      title: "List HubSpot contacts",
-      description: "Read recent HubSpot contacts from this authorized gateway.",
+      name: "Pipedrive_ListContacts",
+      title: "List Pipedrive contacts",
+      description: "Read recent Pipedrive contacts from this authorized gateway.",
     },
   );
   try {
