@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
+import type { AskUserQuestionsInteraction } from "../../packages/shared/src/types/issue.js";
 import { askUserQuestionsPayloadSchema } from "../../packages/shared/src/validators/issue.js";
-import { pendingReviewQuestionPayload } from "../../server/src/services/question-interaction-answers.js";
+import { presentReviewQuestion } from "../../server/src/services/question-interaction-answers.js";
 import type { ContinuationCheckpoint } from "./continuation-scoring.js";
 import { isSingleClaudeQuestion } from "./runtime-question-readiness.js";
 import { includesSubmittedReference } from "./submitted-reference.js";
@@ -14,12 +15,12 @@ export const resumeQuestionFields = (i?: Row): Row[] =>
   Array.isArray(i?.payload?.questionSet?.questions) ? i.payload.questionSet.questions : [];
 
 function matchesQuestionCreation(original: Row | undefined, observed: Row) {
-  if (original?.kind !== "ask_user_questions" || original.status !== "pending") return false;
+  if (original?.kind !== "ask_user_questions" || original.status !== "pending"
+    || typeof original.idempotencyKey !== "string") return false;
   if (sameQuestion(original, observed)) return true;
 
-  const parsed = askUserQuestionsPayloadSchema.safeParse(original.payload);
-  return parsed.success && isDeepStrictEqual(parsed.data, original.payload)
-    && sameQuestion({ ...original, payload: pendingReviewQuestionPayload(parsed.data, original.idempotencyKey) }, observed);
+  return askUserQuestionsPayloadSchema.safeParse(original.payload).success
+    && sameQuestion(presentReviewQuestion(original as AskUserQuestionsInteraction), observed);
 }
 
 function nativeApiQuestionReceipt(run: Row | undefined, question: Row) {
