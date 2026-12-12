@@ -196,6 +196,9 @@ describe("ACPX runtime sandbox", () => {
     const defaultCliSettings = join(defaultSandbox.agentHomeDirectory, "antigravity-cli/settings.json");
     expect(JSON.parse(await readFile(defaultCliSettings, "utf8"))).toEqual({ useG1Credits: true });
     expect((await stat(defaultCliSettings)).mode & 0o777).toBe(0o600);
+    const defaultConfig = join(defaultSandbox.agentHomeDirectory, "config/config.json");
+    expect(JSON.parse(await readFile(defaultConfig, "utf8"))).toEqual({ userSettings: { useAiCredits: true } });
+    expect((await stat(defaultConfig)).mode & 0o777).toBe(0o600);
 
     const disabledSandbox = await prepareAcpxRuntimeSandbox({
       binding: fixture.binding,
@@ -210,6 +213,8 @@ describe("ACPX runtime sandbox", () => {
     await disabledSandbox.initializeOwnedConfiguration?.();
     const disabledCliSettings = join(disabledSandbox.agentHomeDirectory, "antigravity-cli/settings.json");
     expect(JSON.parse(await readFile(disabledCliSettings, "utf8"))).toEqual({ useG1Credits: false });
+    const disabledConfig = join(disabledSandbox.agentHomeDirectory, "config/config.json");
+    expect(JSON.parse(await readFile(disabledConfig, "utf8"))).toEqual({ userSettings: { useAiCredits: false } });
   });
 
   it.each(["claude-sonnet-5", "sonnet", "custom-deployment-id"])(

@@ -459,8 +459,31 @@ export async function prepareAcpxRuntimeSandbox(input: {
     const method = input.environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET ? "oauth-personal" : "gemini-api-key";
     await writePrivateFile(join(profile, "settings.json"), `${JSON.stringify({ auth: { type: method } })}\n`);
     if (method === "oauth-personal") {
+      const usePaidCredits = antigravityUsePaidCredits(input.environment);
       const cliProfile = await ensurePrivateDirectory(join(agentHomeDirectory, ANTIGRAVITY_CLI_TOKEN_DIR), agentHomeDirectory);
-      await writePrivateFile(join(cliProfile, "settings.json"), `${JSON.stringify({ useG1Credits: antigravityUsePaidCredits(input.environment) })}\n`);
+      await writePrivateFile(join(cliProfile, "settings.json"), `${JSON.stringify({ useG1Credits: usePaidCredits })}\n`);
+      const configDirectory = await ensurePrivateDirectory(join(agentHomeDirectory, "config"), agentHomeDirectory);
+      const configPath = join(configDirectory, "config.json");
+      let existingConfig: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(await readFile(configPath, "utf8")) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          existingConfig = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Fresh or unreadable config starts clean.
+      }
+      const existingUserSettings =
+        existingConfig.userSettings && typeof existingConfig.userSettings === "object" && !Array.isArray(existingConfig.userSettings)
+          ? (existingConfig.userSettings as Record<string, unknown>)
+          : {};
+      await writePrivateFile(
+        configPath,
+        `${JSON.stringify({
+          ...existingConfig,
+          userSettings: { ...existingUserSettings, useAiCredits: usePaidCredits },
+        })}\n`,
+      );
     }
   } : undefined;
   if (input.agent === "grok") {
