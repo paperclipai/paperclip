@@ -10,6 +10,7 @@ import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { deriveTaskKeyWithHeartbeatFallback } from "./run-state.js";
 import { infrastructureRetryDelayMs } from "../system-recovery-state.js";
+import { isProviderAccessActionRequired } from "../ai-auth-failure.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import {
   WORKSPACE_VALIDATION_FAILURE_CODE,
@@ -515,6 +516,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
   ) {
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
+      issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
+    if (isProviderAccessActionRequired(run)) return { outcome: "not_scheduled" as const,
+      reason: "Sign in or restore provider access before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     const preparation = parseObject(run.resultJson?.executionRecovery);
     if (typeof preparation.preparationSettledAt === "string" && await isInterruptedNativePreparation(db, run)) {

@@ -229,6 +229,7 @@ import { useProjectOrder } from "../hooks/useProjectOrder";
 import { isEligibleRecentTask, recordRecentTask } from "../lib/recent-tasks";
 import { modelStillUnavailableToast } from "../lib/model-retry-refusal";
 import {
+  agentRouteRef,
   relativeTime,
   cn,
   formatDurationMs,
@@ -237,6 +238,7 @@ import {
   visibleRunCostUsd,
   visibleRunTokenTotal,
 } from "../lib/utils";
+import { agentDetailHref } from "./agent-detail-navigation";
 import { routinePath } from "@/components/routine-page/routine-routes";
 import { liveBlueBadge } from "../lib/status-colors";
 import { ApprovalCard } from "../components/ApprovalCard";
@@ -8588,7 +8590,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           )}
           {resolvedDetailTab === "chat" && (
             <ExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy}
-              issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name} projectName={issue.project?.name}
+              issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name}
+              agentConfigHref={issue.assigneeAgentId && agentMap.get(issue.assigneeAgentId) ? agentDetailHref(agentRouteRef(agentMap.get(issue.assigneeAgentId)!), "runtime") : undefined}
+              preconfiguredHome={agentMap.get(issue.assigneeAgentId ?? "")?.adapterConfig?.homeMode === "preconfigured"} projectName={issue.project?.name}
               canRetry={canResolveBoardRecoveryAction && !(issue.executionBlocker?.workspaceRepairRequired
                 && isRetainedWorkspaceExportCause(issue.executionBlocker.cause) && retainedRecoveryOwnsRetry)} onRetry={taskRetry.retry}
               optimistic={taskRetry.optimistic} takingLonger={taskRetry.takingLonger} error={taskRetry.error} />

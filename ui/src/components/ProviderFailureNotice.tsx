@@ -4,7 +4,7 @@ import { InlineBanner } from "./InlineBanner";
 
 const labels: Record<ProviderFailure["category"], string> = {
   rate_limit: "Rate limit reached", quota_exhausted: "Usage allowance exhausted",
-  authentication: "Authentication failed", permission: "Access denied",
+  authentication: "Sign-in required", permission: "Access denied",
   model_unavailable: "Model unavailable", invalid_request: "Request rejected",
   overloaded: "Provider at capacity", timeout: "Provider timed out", unknown: "Provider error",
 };

@@ -1,9 +1,27 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { expect, it } from "vitest";
-import type { ProviderFailure } from "@paperclipai/shared";
+import { MemoryRouter } from "react-router-dom";
+import { expect, it, vi } from "vitest";
+import type { ProviderFailure, TaskInterruptionPresentation } from "@paperclipai/shared";
+import { ExecutionBlockerNotice } from "./ExecutionBlockerNotice";
 import { ProviderFailureNotice } from "./ProviderFailureNotice";
 
+vi.mock("@/lib/router", async () => ({ Link: (await import("react-router-dom")).Link }));
+
 const render = (failure: ProviderFailure) => renderToStaticMarkup(<ProviderFailureNotice failure={failure} />);
+const renderBlocker = (
+  presentation: TaskInterruptionPresentation,
+  options?: { preconfiguredHome?: boolean; agentConfigHref?: string },
+) => renderToStaticMarkup(
+  <MemoryRouter>
+    <ExecutionBlockerNotice
+      presentation={presentation}
+      canRetry
+      onRetry={() => {}}
+      preconfiguredHome={options?.preconfiguredHome}
+      agentConfigHref={options?.agentConfigHref}
+    />
+  </MemoryRouter>,
+);
 
 it("names the provider in plain words and shows no raw provider code or HTTP status", () => {
   // The live swarm quota refusal (2026-11-24) rendered as "antigravity: ... · HTTP 429 · RESOURCE_EXHAUSTED".
@@ -20,4 +38,66 @@ it("keeps unknown provider ids readable", () => {
     message: "Model unavailable.", retryability: "requires_action" });
   expect(html).toContain("Claude: Model unavailable");
   expect(html).toContain("Failed before work started");
+});
+
+it("clearly notifies the user that sign-in is required and never claims automatic retry", () => {
+  const failure: ProviderFailure = {
+    schema: "paperclip.provider-failure.v1",
+    provider: "anthropic",
+    phase: "turn",
+    category: "authentication",
+    message: "Not logged in · Please run /login",
+    retryability: "requires_action",
+  };
+  expect(render(failure)).toContain("Claude: Sign-in required");
+  const html = renderBlocker({
+    intentId: null,
+    responsibility: "user",
+    state: "waiting_for_user",
+    userAction: "reconnect",
+    canRetry: true,
+    nextRetryAt: null,
+    providerFailure: failure,
+    sourceRunIds: ["run-auth-1"],
+    observedRunId: "run-auth-1",
+  });
+  expect(html).toContain("Claude: Sign-in required");
+  expect(html).toContain("Not logged in · Please run /login");
+  expect(html).toContain("Sign in or connect an AI account for this agent, then retry.");
+  expect(html).toContain("Sign in to AI account");
+  expect(html).toContain("/apps");
+  expect(html).toContain("Retry");
+  expect(html).not.toContain("Paperclip will retry automatically.");
+
+  const fallbackHtml = renderBlocker({
+    intentId: null,
+    responsibility: "user",
+    state: "waiting_for_user",
+    userAction: "reconnect",
+    canRetry: true,
+    nextRetryAt: null,
+    sourceRunIds: ["run-auth-legacy"],
+    observedRunId: "run-auth-legacy",
+  });
+  expect(fallbackHtml).toContain("Sign-in required");
+  expect(fallbackHtml).toContain("Sign in or connect an AI account for this agent, then retry.");
+  expect(fallbackHtml).toContain("Sign in to AI account");
+  expect(fallbackHtml).toContain("Retry");
+
+  const preconfiguredHtml = renderBlocker({
+    intentId: null,
+    responsibility: "user",
+    state: "waiting_for_user",
+    userAction: "reconnect",
+    canRetry: true,
+    nextRetryAt: null,
+    providerFailure: failure,
+    sourceRunIds: ["run-auth-preconf"],
+    observedRunId: "run-auth-preconf",
+  }, { preconfiguredHome: true, agentConfigHref: "/agents/claudecoder/runtime" });
+  expect(preconfiguredHtml).toContain("preconfigured host CLI home, which ignores managed AI connections");
+  expect(preconfiguredHtml).toContain("Agent configuration");
+  expect(preconfiguredHtml).toContain("/agents/claudecoder/runtime");
+  expect(preconfiguredHtml).not.toContain("Sign in to AI account");
+  expect(preconfiguredHtml).toContain("Retry");
 });
