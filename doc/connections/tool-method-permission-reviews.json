@@ -3184,6 +3184,23 @@
       "keyPermissions": "Provide a Trello Power-Up 32-character API key and a member API token authorized for read/write board access."
     },
     {
+      "app": "customer-io",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "provider-default",
+      "providerDefaultReason": "Customer.io hosted MCP authorization server advertises scopes_supported: null and grants workspace-scoped MCP access through its OAuth consent screen without explicit OAuth scope strings.",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect and manage Customer.io workspaces, segments, campaigns, broadcasts, and customer profiles via Customer.io hosted MCP.",
+      "evidence": [
+        "https://mcp.customer.io/mcp",
+        "https://docs.customer.io/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.customer.io/mcp`, discovered 10 MCP tools (7 read, 3 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live segments and customer profile data.",
+      "evidenceLimit": "Live verification matrix (local Paperclip test-drive + Chrome, base 5f11f83e7): OAuth DCR consent=pass; MCP tool discovery (10 tools: 7 read, 3 write)=pass; live read calls (workspace 244166, 9 segments, person c6f30e000001)=pass; write execution=not run (avoiding live customer broadcast side effects); token refresh/reconnect & disconnect=not run; denied-call & secret-redaction checks=covered by unit suites."
+    },
+    {
       "app": "figma",
       "method": "rest-api-key",
       "auth": "api_key",
