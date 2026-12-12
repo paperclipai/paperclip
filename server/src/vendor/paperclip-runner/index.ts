@@ -14,6 +14,7 @@ export type {
   AntigravityBrowserLoginState,
   GeneratedAntigravitySwarmChannel,
   GeneratedAntigravitySwarmCredentialFacts,
+  GeneratedAcpxToolResultImage,
   NativeCursorCloudConfig,
   AcpxCandidateAdmission,
   DotHarnessDriver,
@@ -244,6 +245,9 @@ export const GENERATED_ANTIGRAVITY_SWARM_CHANNELS = runner.GENERATED_ANTIGRAVITY
 export const GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD = runner.GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD;
 export const GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL = runner.GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL;
 export const readGeneratedAntigravitySwarmCredentialFacts = runner.readGeneratedAntigravitySwarmCredentialFacts;
+export const GENERATED_ACPX_TOOL_RESULT_IMAGES_SCHEMA = runner.GENERATED_ACPX_TOOL_RESULT_IMAGES_SCHEMA;
+export const GENERATED_ACPX_TOOL_RESULT_MAX_IMAGES = runner.GENERATED_ACPX_TOOL_RESULT_MAX_IMAGES;
+export const readGeneratedAcpxToolResultImage = runner.readGeneratedAcpxToolResultImage;
 export const discoverAntigravityModels = runner.discoverAntigravityModels;
 export const AntigravityModelDiscoveryCleanupError = runner.AntigravityModelDiscoveryCleanupError;
 export const AntigravityRuntimeUnavailableError = runner.AntigravityRuntimeUnavailableError;
