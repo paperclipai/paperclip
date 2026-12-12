@@ -96,7 +96,7 @@ export function ProactiveMessageReview() {
         </section>
         <section aria-label="Coordinator navigation" className="paperclip-story__frame overflow-hidden">
           <h2 className="border-b border-border px-4 py-3 text-sm font-medium">Coordinator navigation</h2>
-          <div className="coordinator-workspace h-80 overflow-auto"><CoordinatorSidebar /></div>
+          <div className="coordinator-workspace h-80 overflow-auto"><PluginLauncherProvider><CoordinatorSidebar /></PluginLauncherProvider></div>
         </section>
         <section aria-label="Agent unread messages" className="paperclip-story__frame overflow-hidden">
           <h2 className="border-b border-border px-4 py-3 text-sm font-medium">Unread by agent</h2>
