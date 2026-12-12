@@ -87,6 +87,16 @@ export function voiceSessionRoutes(db: Db, service: VoiceSessionService) {
   return router;
 }
 
+function isTransientLockError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current && typeof current === "object"; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (code === "55P03" || code === "57014") return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 /** Original bytes + provider signature + per-session capability; no board bypass. */
 export function voiceWebhookRoutes(db: Db, service: VoiceSessionService) {
   const router = Router(), settings = instanceSettingsService(db);
@@ -100,6 +110,7 @@ export function voiceWebhookRoutes(db: Db, service: VoiceSessionService) {
     catch (error) {
       if (error instanceof SpekoProtocolError) throw new HttpError(error.code === "body_too_large" ? 413 : error.code === "invalid_signature" ? 401 : 400, "Invalid voice callback");
       if (error instanceof SyntaxError || error instanceof Error && error.name === "ZodError") throw badRequest("Invalid voice callback");
+      if (isTransientLockError(error)) throw new HttpError(503, "Voice callback temporarily busy, retry");
       throw error;
     }
   });
@@ -113,6 +124,7 @@ export function voiceWebhookRoutes(db: Db, service: VoiceSessionService) {
     try { res.json(await service.tool(req.params.publicId as string, body, req.headers)); }
     catch (error) {
       if (error instanceof SpekoProtocolError) throw new HttpError(error.code === "body_too_large" ? 413 : error.code === "invalid_signature" ? 401 : 400, "Invalid voice callback");
+      if (isTransientLockError(error)) throw new HttpError(503, "Voice callback temporarily busy, retry");
       throw error;
     }
   });
