@@ -247,8 +247,30 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
       required: true,
       maxLength: MAX_OAUTH_DCR_CLIENT_ID_LENGTH,
     })!;
+    const registeredTokenEndpointAuthMethod =
+      typeof record.token_endpoint_auth_method === "string"
+        ? record.token_endpoint_auth_method
+        : undefined;
+    // Some DCR servers (for example GitLab) always register dynamic MCP clients
+    // as public PKCE clients (`token_endpoint_auth_method: "none"`) even when
+    // `.well-known/oauth-authorization-server` omits `"none"`. Because Paperclip
+    // always sends PKCE S256, adopting `"none"` when the server explicitly returns
+    // it is safe and avoids rejecting valid dynamic registrations.
+    const effectiveTokenEndpointAuthMethod: OAuthTokenEndpointAuthMethod =
+      registeredTokenEndpointAuthMethod === "none"
+        ? "none"
+        : tokenEndpointAuthMethod;
+    if (
+      registeredTokenEndpointAuthMethod !== undefined &&
+      registeredTokenEndpointAuthMethod !== effectiveTokenEndpointAuthMethod
+    ) {
+      throw invalidOAuthDcrResponse(
+        "token_endpoint_auth_method",
+        "registered_value_mismatch",
+      );
+    }
     const clientSecret = parseOAuthDcrString(record, "client_secret", {
-      required: tokenEndpointAuthMethod !== "none",
+      required: effectiveTokenEndpointAuthMethod !== "none",
       maxLength: MAX_OAUTH_DCR_CLIENT_SECRET_LENGTH,
     });
     // Some authorization servers add provider-owned metadata to the registered
@@ -264,11 +286,11 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
     );
     // RFC 7591 registration responses do not consistently echo every accepted
     // request field. Supabase, for example, returns only the client material and
-    // redirect URIs. Redirect binding remains mandatory; omitted grant/response
-    // metadata inherits the values Paperclip requested. Additional provider-owned
-    // values do not widen Paperclip's behavior because they are never persisted as
-    // a flow choice or sent in authorization/token requests.
-    assertOAuthDcrArray(record, "grant_types", requestedMetadata.grant_types, {
+    // redirect URIs, while GitLab returns `["authorization_code"]` without
+    // echoing `refresh_token`. Redirect binding remains mandatory; requiring
+    // `authorization_code` preserves the flow contract without rejecting valid
+    // registrations that omit `refresh_token`.
+    assertOAuthDcrArray(record, "grant_types", ["authorization_code"], {
       allowAdditional: true,
       allowOmitted: true,
     });
@@ -281,16 +303,6 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
         allowOmitted: true,
       },
     );
-    if (
-      record.token_endpoint_auth_method !== undefined &&
-      record.token_endpoint_auth_method !==
-        requestedMetadata.token_endpoint_auth_method
-    ) {
-      throw invalidOAuthDcrResponse(
-        "token_endpoint_auth_method",
-        "registered_value_mismatch",
-      );
-    }
     const clientIdIssuedAt = parseOAuthDcrTimestamp(
       record,
       "client_id_issued_at",
@@ -316,7 +328,7 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
     const clientSecretExpiresAt = clientSecret
       ? returnedClientSecretExpiresAt
       : null;
-    return { clientId, clientSecret, tokenEndpointAuthMethod, clientIdIssuedAt, clientSecretExpiresAt };
+    return { clientId, clientSecret, tokenEndpointAuthMethod: effectiveTokenEndpointAuthMethod, clientIdIssuedAt, clientSecretExpiresAt };
   }
 
   async function exchangeOAuthToken(input: {
