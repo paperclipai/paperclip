@@ -39,6 +39,7 @@ import {
 } from "../services/heartbeat.ts";
 import { runningProcesses, type AdapterExecutionContext, type AdapterExecutionResult } from "../adapters/index.ts";
 import { recoveryService } from "../services/recovery/service.ts";
+import { agentExecutionStopBlocker } from "../services/agent-execution-stop.ts";
 import { withQueuedCommentIdsInWakePayload } from "../services/issue-queued-comment-queue.ts";
 
 const mockAdapterExecute = vi.hoisted(() =>
@@ -947,6 +948,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
         ? { status: "backlog", assigneeAgentId: agentId }
         : { status: "in_progress", assigneeAgentId: replacementAgentId });
       expect(countExecuteCallsForRun(runId)).toBe(0);
+      expect(await agentExecutionStopBlocker(db, [agentId])).toBeNull();
     },
   );
 
