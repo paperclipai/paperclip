@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, companies, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { prepareSupersededWarmSandboxStop, settleStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { stopWarmSandboxesPastWindow, warmSandboxWindowMetadata } from "../warm-sandbox-expiry.js";
@@ -149,9 +149,9 @@ suite("retiredSourceAuthorizesNativeBackupRestore (embedded postgres)", () => {
     };
   }
 
-  async function authorize(seeded: Awaited<ReturnType<typeof seedWarmRetainedLease>>) {
+  async function authorize(seeded: Awaited<ReturnType<typeof seedWarmRetainedLease>>, targetDb: Db = db) {
     await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, seeded.currentRunId));
-    return retiredSourceAuthorizesNativeBackupRestore(db, {
+    return retiredSourceAuthorizesNativeBackupRestore(targetDb, {
       companyId,
       currentRunId: seeded.currentRunId,
       normalizedSessionId: seeded.normalizedSessionId,
@@ -210,6 +210,62 @@ suite("retiredSourceAuthorizesNativeBackupRestore (embedded postgres)", () => {
     expect(settled?.metadata?.reusableSandboxLease).toBeUndefined();
     expect(settled?.metadata?.reusableSandboxLeaseSuperseded).toMatchObject({
       reason: "harness_backup_restored_elsewhere",
+    });
+  });
+
+  it("retries once and succeeds when stop-only cleanup settles pending_cleanup -> released between the source read and supersede CAS", async () => {
+    const seeded = await seedWarmRetainedLease();
+    expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 1 });
+    const [pending] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, seeded.leaseId));
+    const attemptId = pending!.metadata!.pendingCleanupAttemptId as string;
+
+    let injectedSettlement = false;
+    const racingDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop !== "update") return Reflect.get(target, prop, receiver);
+        return (table: unknown) => {
+          const builder = target.update(table as Parameters<typeof db.update>[0]);
+          if (table !== environmentLeases || injectedSettlement) return builder;
+          return {
+            set: (values: Parameters<typeof builder.set>[0]) => {
+              const setBuilder = builder.set(values);
+              return {
+                where: (condition: Parameters<typeof setBuilder.where>[0]) => {
+                  const whereBuilder = setBuilder.where(condition);
+                  return {
+                    returning: async (...args: Parameters<typeof whereBuilder.returning>) => {
+                      if (!injectedSettlement) {
+                        injectedSettlement = true;
+                        await settleStopOnlyCleanup(db, pending!, {
+                          attemptId,
+                          receipt: {
+                            providerLeaseId: seeded.sourceProviderLeaseId,
+                            state: "stopped",
+                            confirmedAt: new Date().toISOString(),
+                          },
+                        });
+                      }
+                      return whereBuilder.returning(...args);
+                    },
+                  };
+                },
+              };
+            },
+          };
+        };
+      },
+    });
+
+    await expect(authorize(seeded, racingDb)).resolves.toBe(true);
+    expect(injectedSettlement).toBe(true);
+
+    const [superseded] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, seeded.leaseId));
+    expect(superseded?.status).toBe("released");
+    expect(superseded?.metadata?.reusableSandboxLease).toBeUndefined();
+    expect(superseded?.metadata?.reusableSandboxLeaseSuperseded).toMatchObject({
+      reason: "harness_backup_restored_elsewhere",
+      supersededByRunId: seeded.currentRunId,
+      supersededByProviderLeaseId: seeded.targetProviderLeaseId,
     });
   });
 
