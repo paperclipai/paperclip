@@ -11,17 +11,35 @@ async function getJson<T>(page: Page, url: string): Promise<T> {
 }
 const ONBOARDING_DRAFT_STORAGE_KEY = "paperclip-onboarding-state";
 
-export async function openOnboarding(page: Page) {
+export async function openOnboarding(page: Page, existingCompanyRoute: string | null = null) {
+  // Clear any interrupted onboarding draft before the first document loads.
+  // sessionStorage keeps the reset one-shot across navigation in this page.
   await page.addInitScript(({ draftKey, resetKey }) => {
     if (window.sessionStorage.getItem(resetKey)) return;
     window.localStorage.removeItem(draftKey);
     window.sessionStorage.setItem(resetKey, "done");
-  }, { draftKey: ONBOARDING_DRAFT_STORAGE_KEY, resetKey: `paperclip-release-smoke-onboarding-reset:${randomUUID()}` });
-  await page.goto("/onboarding");
+  }, {
+    draftKey: ONBOARDING_DRAFT_STORAGE_KEY,
+    resetKey: `paperclip-release-smoke-onboarding-reset:${randomUUID()}`,
+  });
 
-  const orgNameField = page.locator("#onboarding-company-name");
-  await expect(orgNameField).toBeVisible({ timeout: 20_000 });
-  return orgNameField;
+  if (existingCompanyRoute) {
+    // The dashboard auto-opens onboarding for an agentless company. Use the
+    // company's organization list instead, where the explicit New Organization
+    // action opens a fresh wizard without racing the auto-open overlay.
+    await page.goto(existingCompanyRoute);
+    await page.getByRole("button", {
+      name: "New Organization",
+      exact: true,
+    }).click();
+  } else {
+    await page.goto("/onboarding");
+  }
+
+  const companyNameField = page.locator("#onboarding-company-name");
+  const agentNameField = page.locator("#onboarding-agent-name");
+  await expect(companyNameField).toBeVisible({ timeout: 20_000 });
+  return { companyNameField, agentNameField };
 }
 
 export async function completeOnboarding(page: Page, {
@@ -34,33 +52,54 @@ export async function completeOnboarding(page: Page, {
   anthropicApiKey: string;
 }) {
   const baseUrl = new URL(page.url()).origin;
-  const companiesBeforeOnboarding = await getJson<Array<{ id: string }>>(
+  const companiesBefore = await getJson<Array<{
+    id: string;
+    issuePrefix: string;
+    status?: string;
+  }>>(
     page,
-    `${baseUrl}/api/companies`
+    `${baseUrl}/api/companies`,
   );
-  if (companiesBeforeOnboarding.length === 0) {
-    await expect(page).toHaveURL(/\/onboarding$/, { timeout: 20_000 });
-  }
-  const orgNameField = await openOnboarding(page);
-  await orgNameField.fill(companyName);
+  const existingCompanyIds = new Set(companiesBefore.map((entry) => entry.id));
+  const previousSelectedCompanyId = await page.evaluate(
+    () => window.localStorage.getItem("paperclip.selectedCompanyId"),
+  );
+  const entryCompany = companiesBefore.find(
+    (entry) => entry.id === previousSelectedCompanyId && entry.status !== "archived",
+  ) ?? companiesBefore.find((entry) => entry.status !== "archived");
+  const existingCompanyRoute = entryCompany
+    ? `/${entryCompany.issuePrefix}/companies`
+    : null;
+  const { companyNameField, agentNameField } = await openOnboarding(
+    page,
+    existingCompanyRoute,
+  );
+  await companyNameField.fill(companyName);
   await page.getByRole("button", { name: "Continue", exact: true }).click();
-  const agentNameField = page.locator("#onboarding-agent-name");
   await expect(agentNameField).toBeVisible({ timeout: 20_000 });
   await agentNameField.fill(agentName);
 
   const nextButton = page.getByRole("button", { name: "Next", exact: true });
   await expect(nextButton).toBeEnabled({ timeout: 10_000 });
-  await nextButton.click();
+  // The next step also renders a disabled "Next" button. Send one keyboard
+  // activation so a click retry cannot retarget that replacement button.
+  await nextButton.press("Enter");
   await expect(
     page.getByRole("heading", { name: "Connect a model" })
   ).toBeVisible({ timeout: 20_000 });
 
   const companies = await getJson<Array<{ id: string; name: string }>>(
     page,
-    `${baseUrl}/api/companies`
+    `${baseUrl}/api/companies`,
   );
-  const company = companies.find((entry) => entry.name === companyName);
+  const selectedCompanyId = await page.evaluate(
+    () => window.localStorage.getItem("paperclip.selectedCompanyId"),
+  );
+  const company = companies.find(
+    (entry) => entry.name === companyName && !existingCompanyIds.has(entry.id),
+  );
   expect(company).toBeTruthy();
+  expect(selectedCompanyId).toBe(company!.id);
   const agentsUrl = `${baseUrl}/api/companies/${company!.id}/agents`;
   await expect.poll(
     () => getJson<Array<{ id: string }>>(page, agentsUrl),

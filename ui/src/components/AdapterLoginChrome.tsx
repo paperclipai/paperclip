@@ -56,7 +56,12 @@ export type AdapterLoginChrome = "panel" | "onboarding";
 export const CONNECT_SOURCE_NAMES: Record<string, string> = {
   claude_local: "Claude",
   codex_local: "OpenAI",
+  gemini_local: "Gemini",
   grok_local: "Grok",
+  opencode_local: "OpenCode",
+  cursor: "Cursor",
+  kimi_local: "Kimi",
+  pi_local: "Pi",
   antigravity_runtime: "Antigravity",
 };
 

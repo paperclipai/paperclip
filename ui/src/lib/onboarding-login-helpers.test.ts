@@ -56,6 +56,7 @@ describe("API key helpers", () => {
       detectedLabel: "Anthropic",
     });
     expect(detectMismatchedApiKeyProvider("AIzaSyTestKey123456", "antigravity_runtime")).toBeNull();
+    expect(detectMismatchedApiKeyProvider("AIzaSyTestKey123456", "gemini_local")).toBeNull();
     expect(detectMismatchedApiKeyProvider("sk-ant-api03-abcdef1234", "claude_local")).toBeNull();
     expect(detectMismatchedApiKeyProvider("sk-proj-abcdef123456", "codex_local")).toBeNull();
     expect(detectMismatchedApiKeyProvider("sk-or-v1-abcdef123456", "claude_local")).toBeNull();

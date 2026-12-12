@@ -1,4 +1,4 @@
-import { useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
 
 import { Cpu } from "lucide-react";
@@ -88,7 +88,9 @@ function ModelSourceTile({
   source,
   mode,
   selected,
+  tabbable,
   onSelect,
+  onFocus,
   buttonRef,
   settling,
   animateLayout,
@@ -96,7 +98,9 @@ function ModelSourceTile({
   source: ModelSource;
   mode: ModelConnectionMode | null;
   selected: boolean;
+  tabbable: boolean;
   onSelect: () => void;
+  onFocus: () => void;
   buttonRef: (node: HTMLButtonElement | null) => void;
   settling: boolean;
   animateLayout: boolean;
@@ -107,7 +111,10 @@ function ModelSourceTile({
       type="button"
       role="radio"
       aria-checked={selected}
+      aria-label={mode ? `${source.label} ${CREDENTIAL_TAG_LABEL[mode]}` : source.label}
+      tabIndex={tabbable ? 0 : -1}
       onClick={onSelect}
+      onFocus={onFocus}
       className={cn(
         "flex min-w-0 flex-1 cursor-pointer flex-col items-center gap-1.5 self-stretch rounded-md border p-3",
         // Longer while the row is settling back to its default. Dropping the
@@ -194,26 +201,35 @@ export function ModelSourceTiles({
   animateLayout?: boolean;
 }) {
   const tiles = useRef(new Map<string, HTMLButtonElement>());
+  const focusFrame = useRef<number | null>(null);
+  const [focusedId, setFocusedId] = useState<string | null>(null);
 
-  /**
-   * Arrow keys move the selection and the focus together, which is what a
-   * radio group is expected to do — without it the role would be announced and
-   * then not behave, which is worse than plain buttons. Selection wraps at both
-   * ends; three tiles is short enough that stopping at the edges just reads as
-   * the key having failed.
-   */
-  const moveSelection = (delta: number) => {
+  useEffect(
+    () => () => {
+      if (focusFrame.current !== null) cancelAnimationFrame(focusFrame.current);
+    },
+    [],
+  );
+
+  const moveFocus = (delta: number) => {
     if (sources.length === 0) return;
-    const current = sources.findIndex((source) => source.id === selectedId);
-    // Nothing picked yet: either arrow enters the row from the near end.
+    const current = sources.findIndex((source) => source.id === (focusedId ?? selectedId));
     const from = current === -1 ? (delta > 0 ? -1 : 0) : current;
     const next = (from + delta + sources.length) % sources.length;
     const target = sources[next]!;
-    onSelect(target.id);
-    tiles.current.get(target.id)?.focus();
+    setFocusedId(target.id);
+    if (focusFrame.current !== null) cancelAnimationFrame(focusFrame.current);
+    focusFrame.current = requestAnimationFrame(() => {
+      focusFrame.current = null;
+      tiles.current.get(target.id)?.focus();
+    });
   };
 
   const shown = collapsed ? sources.filter((source) => source.id === selectedId) : sources;
+  const rowHasSelection = shown.some((source) => source.id === selectedId);
+  const tabStopId = shown.some((source) => source.id === focusedId)
+    ? focusedId
+    : rowHasSelection ? selectedId : shown[0]?.id ?? null;
 
   return (
     <div
@@ -226,10 +242,10 @@ export function ModelSourceTiles({
         if (collapsed) return;
         if (event.key === "ArrowRight" || event.key === "ArrowDown") {
           event.preventDefault();
-          moveSelection(1);
+          moveFocus(1);
         } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
           event.preventDefault();
-          moveSelection(-1);
+          moveFocus(-1);
         }
       }}
     >
@@ -257,7 +273,9 @@ export function ModelSourceTiles({
               source={source}
               mode={source.credentialMode === undefined ? mode : source.credentialMode}
               selected={source.id === selectedId}
+              tabbable={source.id === tabStopId}
               onSelect={() => onSelect(source.id)}
+              onFocus={() => setFocusedId(source.id)}
               animateLayout={animateLayout}
               settling={settling}
               buttonRef={(node) => {

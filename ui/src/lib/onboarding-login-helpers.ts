@@ -79,7 +79,7 @@ export function detectMismatchedApiKeyProvider(
   ) {
     return { targetAdapterType: "codex_local", detectedLabel: "OpenAI" };
   }
-  if (key.startsWith("AIza") && currentAdapterType !== "antigravity_runtime") {
+  if (key.startsWith("AIza") && currentAdapterType !== "antigravity_runtime" && currentAdapterType !== "gemini_local") {
     return { targetAdapterType: "antigravity_runtime", detectedLabel: "Antigravity" };
   }
   return null;

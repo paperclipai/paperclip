@@ -217,6 +217,49 @@ function sourceTiles() {
 }
 
 describe("OnboardingWizard model sources", () => {
+  it("lets keyboard users move focus without committing a source until activation", async () => {
+    await reachModelSourceStep();
+
+    const [claude, codex] = sourceTiles();
+    act(() => claude!.focus());
+    await act(async () => {
+      claude!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+    });
+
+    expect(document.activeElement).toBe(codex);
+    expect(sourceTiles()).toHaveLength(3);
+    expect(codex!.getAttribute("aria-checked")).toBe("false");
+    expect(codex!.tabIndex).toBe(0);
+
+    act(() => codex!.click());
+    await vi.waitFor(
+      () => expect(sourceTiles()).toHaveLength(1),
+      { timeout: 2_000, interval: 20 },
+    );
+    expect(sourceTiles()).toHaveLength(1);
+    expect(sourceTiles()[0]!.textContent).toContain("OpenAI");
+  });
+
+  it("labels API-only Advanced options correctly before one is selected", async () => {
+    await reachModelSourceStep();
+
+    const advancedTab = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+      .find((tab) => tab.textContent === "Advanced");
+    expect(advancedTab).toBeTruthy();
+    act(() => advancedTab!.click());
+
+    await vi.waitFor(() => {
+      const labels = sourceTiles().map((tile) => tile.textContent);
+      expect(labels).toEqual(expect.arrayContaining([
+        expect.stringContaining("GeminiAPI key"),
+        expect.stringContaining("OpenCodeAPI key"),
+        expect.stringContaining("CursorAPI key"),
+      ]));
+      expect(labels.some((label) => label?.includes("Grok"))).toBe(false);
+    }, { timeout: 2_000, interval: 20 });
+  });
+
   it("offers Grok as a model source next to Claude and Codex", async () => {
     await reachModelSourceStep();
 

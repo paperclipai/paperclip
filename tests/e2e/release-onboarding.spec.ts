@@ -3,7 +3,7 @@ import { completeOnboarding, openOnboarding } from "../release-smoke/onboarding-
 
 test("the release onboarding scenario passes against PR source", async ({ page }) => {
   test.setTimeout(90_000);
-  await page.goto("/");
+  await page.goto("/companies");
   await completeOnboarding(page, {
     companyName: `Source-Release-Smoke-${Date.now()}`,
     agentName: "Release Smoke Lead",

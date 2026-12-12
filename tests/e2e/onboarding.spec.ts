@@ -221,6 +221,67 @@ test.describe("Onboarding wizard", () => {
     }
   });
 
+  test("the Advanced tab carries the chosen harness and its provider through to the hire", async ({ page }) => {
+    await page.route("**/test-environment", route => route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        adapterType: "gemini_local",
+        status: "pass",
+        checks: [],
+        testedAt: new Date().toISOString(),
+      }),
+    }));
+    await page.route("**/ai-connections**", route => {
+      const url = route.request().url();
+      if (url.endsWith("/ai-connections/default")) return route.fulfill({ status: 204 });
+      if (route.request().method() === "POST") return route.fulfill({
+        status: 201,
+        json: { connectionId: "7f2b1e4a-1f5c-4a3e-9a55-0f1d2c3b4a5e", grantId: "5d4c3b2a-1f0e-4d3c-8b7a-6f5e4d3c2b1a" },
+      });
+      return route.fulfill({ json: { currentUserId: "local-board", connections: [] } });
+    });
+    await page.route("**/agent-hires", route => route.fulfill({
+      status: 201,
+      json: { agent: { id: "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d" } },
+    }));
+
+    await page.goto("/onboarding");
+    await page.getByRole("textbox", { name: "Name", exact: true }).fill(`E2E-Advanced-${Date.now()}`);
+    await page.getByRole("button", { name: /^Continue/ }).click();
+    await page.locator("#onboarding-agent-name").fill("Ada");
+    await page.locator("#onboarding-agent-name").press("Enter");
+
+    const tabs = page.getByRole("tablist", { name: "Model source category" });
+    await expect(tabs.getByRole("tab", { name: "Recommended" })).toHaveAttribute("aria-selected", "true");
+    await tabs.getByRole("tab", { name: "Advanced" }).click();
+    await expect(tabs.getByRole("tab", { name: "Advanced" })).toHaveAttribute("aria-selected", "true");
+
+    const row = page.getByRole("radiogroup", { name: "Model source" });
+    await expect(row.getByRole("radio")).toHaveCount(3);
+    await row.getByRole("radio", { name: /Gemini/ }).click();
+
+    const key = page.getByPlaceholder("Enter API key here");
+    await expect(key).toBeVisible();
+    await expect(page.getByRole("button", { name: "Connect", exact: true })).toBeDisabled();
+    await key.fill("e2e-gemini-api-key");
+    await expect(page.getByRole("button", { name: "Connect", exact: true })).toBeEnabled();
+
+    const probe = page.waitForRequest(request =>
+      request.method() === "POST" && request.url().endsWith("/adapters/gemini_local/test-environment"));
+    const hireRequest = page.waitForRequest(request =>
+      request.method() === "POST" && request.url().endsWith("/agent-hires"));
+    await page.getByRole("button", { name: "Connect", exact: true }).click();
+    await probe;
+
+    const hire = (await hireRequest).postDataJSON();
+    expect(hire).toMatchObject({
+      name: "Ada",
+      adapterType: "gemini_local",
+      onboardingFirstAgent: true,
+      runtimeConfig: { aiConnection: { provider: "google", method: "api_key" } },
+    });
+  });
+
   test("connect step starts the sign-in when the source is chosen, rather than hiring, when the signal reports no credential", async ({
     page,
   }) => {
