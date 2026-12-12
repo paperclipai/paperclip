@@ -45,6 +45,10 @@ Modal does **not** expose a separate pause/resume primitive for sandboxes — th
 
 Because there is no real pause, **`reuseLease: true` keeps billing running** until the sandbox or idle timeout cuts it off. Tune `idleTimeoutMs` to a value that matches your reuse window.
 
+### Stop and retain
+
+Modal cannot stop a sandbox and keep its files. When Paperclip asks the plugin to stop and retain a lease (`environmentStopLease`), the plugin never terminates the sandbox. It confirms the stop as `destroyed` when the sandbox has already exited or no longer exists. While the sandbox is still running, the stop fails and Paperclip retries it later. The sandbox exits when `idleTimeoutMs` or `sandboxTimeoutMs` elapses, so a short `idleTimeoutMs` clears a stopped lease sooner.
+
 ## Local development
 
 ```bash
