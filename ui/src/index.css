@@ -987,8 +987,8 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.5);
 }
 
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]),
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]) body,
+html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-task-chat-shell]),
+html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-task-chat-shell]) body,
 html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]),
 html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]) body {
   position: fixed;
@@ -996,9 +996,9 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   width: 100%;
 }
 
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]),
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]) body,
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]) #root,
+html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-task-chat-shell]),
+html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-task-chat-shell]) body,
+html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-task-chat-shell]) #root,
 html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]),
 html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]) body,
 html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]) #root {
@@ -1007,7 +1007,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   overscroll-behavior: none;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]),
+.paperclip-app-shell[data-keyboard-open="true"]:has([data-task-chat-shell]),
 .paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) {
   position: fixed;
   inset: 0;
@@ -1018,7 +1018,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   overflow: hidden;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]) :is(.app-main-row, .app-content-row),
+.paperclip-app-shell[data-keyboard-open="true"]:has([data-task-chat-shell]) :is(.app-main-row, .app-content-row),
 .paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) :is(.app-main-row, .app-content-row) {
   display: flex;
   flex: 1;
@@ -1026,22 +1026,54 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   overflow: hidden;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]) .app-content-column,
+.paperclip-app-shell[data-keyboard-open="true"]:has([data-task-chat-shell]) .app-content-column,
 .paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) .app-content-column {
   flex: 1;
   min-height: 0;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]) .app-breadcrumb,
+.paperclip-app-shell[data-keyboard-open="true"]:has([data-task-chat-shell]) .app-breadcrumb,
 .paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) .app-breadcrumb {
   flex-shrink: 0;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content {
+.paperclip-app-shell[data-keyboard-open="true"]:has([data-task-chat-shell]) #main-content {
   display: flex;
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
+}
+
+/* Mobile task chat scrolls the document while the keyboard is closed.
+   The absolute transcript viewport does not add to page height, so a tall
+   thread (including image attachments) cannot move. Put that viewport back
+   in normal flow. The keyboard-open rules above keep the fixed lock. */
+html:has(.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) [data-task-chat-shell]),
+html:has(.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) [data-task-chat-shell]) body,
+html:has(.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) [data-task-chat-shell]) #root,
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-task-chat-shell]),
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-task-chat-shell]) :is(.app-main-row, .app-content-row, .app-content-column, #main-content),
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) [data-task-chat-shell] {
+  position: static;
+  inset: auto;
+  height: auto;
+  overflow: visible;
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) [data-task-chat-shell] [data-testid="task-chat-thread"]:not(.task-chat-history-pending),
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) [data-task-chat-shell] [data-testid="task-chat-thread"]:not(.task-chat-history-pending) [data-testid="task-chat-history-content"],
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) [data-task-chat-shell] [data-testid="task-chat-thread"]:not(.task-chat-history-pending) :has(> .task-chat-scroll-viewport) {
+  height: auto;
+  min-height: auto;
+  flex: none;
+  overflow: visible;
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) [data-task-chat-shell] [data-testid="task-chat-thread"]:not(.task-chat-history-pending) .task-chat-scroll-viewport {
+  position: static;
+  inset: auto;
+  height: auto;
+  overflow: visible;
 }
 
 .paperclip-app-shell[data-mobile="true"]:has([data-task-chat-shell]) #main-content {
