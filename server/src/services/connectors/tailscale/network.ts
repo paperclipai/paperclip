@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { logger } from "../../../middleware/logger.js";
 import { parseTailscaleLoginStatus, type TailscaleLoginStatus } from "./device-login-status.js";
 
 const exec = promisify(execFile);
@@ -14,10 +15,11 @@ const MAX_TAILSCALE_MTU = 1500;
 export function parseTailscaleMtu(raw: string | undefined): number | undefined {
   const trimmed = raw?.trim();
   if (!trimmed) return undefined;
-  if (!/^\d+$/.test(trimmed)) throw new Error("Invalid PAPERCLIP_TAILSCALE_MTU");
+  const message = `Invalid PAPERCLIP_TAILSCALE_MTU; expected an integer between ${MIN_TAILSCALE_MTU} and ${MAX_TAILSCALE_MTU}`;
+  if (!/^\d+$/.test(trimmed)) throw new Error(message);
   const value = Number(trimmed);
   if (!Number.isSafeInteger(value) || value < MIN_TAILSCALE_MTU || value > MAX_TAILSCALE_MTU) {
-    throw new Error("Invalid PAPERCLIP_TAILSCALE_MTU");
+    throw new Error(message);
   }
   return value;
 }
@@ -88,7 +90,16 @@ export function createTailscaleNetworkManager(commands: { cli?: string; daemon?:
     if (state && (state.length > MAX_STATE_BYTES || !state.length)) throw new Error("Invalid state");
     if (state) JSON.parse(state.toString("utf8"));
     if (!restored && (!input.credential || input.credential.length > 4096 || /\s/.test(input.credential))) throw new Error("Invalid authorization token");
-    const mtu = parseTailscaleMtu(process.env.PAPERCLIP_TAILSCALE_MTU);
+    let mtu: number | undefined;
+    try {
+      mtu = parseTailscaleMtu(process.env.PAPERCLIP_TAILSCALE_MTU);
+    } catch (error) {
+      logger.error(
+        { envVar: "PAPERCLIP_TAILSCALE_MTU", min: MIN_TAILSCALE_MTU, max: MAX_TAILSCALE_MTU },
+        `Invalid PAPERCLIP_TAILSCALE_MTU; expected an integer between ${MIN_TAILSCALE_MTU} and ${MAX_TAILSCALE_MTU}`,
+      );
+      throw error;
+    }
 
     let dir: string | undefined;
     let statePath: string | undefined;

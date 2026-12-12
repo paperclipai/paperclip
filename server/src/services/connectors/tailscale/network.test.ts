@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { logger } from "../../../middleware/logger.js";
 import { createTailscaleNetworkManager, parseTailscaleMtu, tailscaleNetworks } from "./network.js";
 
 function deferred() {
@@ -307,18 +308,27 @@ if (args[1] === 'up') {
     expect(await fs.readFile(path.join(path.dirname(inheritedSocket), "mtu"), "utf8")).toBe("1240");
   });
 
-  it("fails closed when PAPERCLIP_TAILSCALE_MTU is invalid", async () => {
+  it("fails closed and logs a safe operator error when PAPERCLIP_TAILSCALE_MTU is invalid", async () => {
     expect(parseTailscaleMtu(undefined)).toBeUndefined();
     expect(parseTailscaleMtu("  ")).toBeUndefined();
     expect(parseTailscaleMtu("576")).toBe(576);
     expect(parseTailscaleMtu("1200")).toBe(1200);
     expect(parseTailscaleMtu("1500")).toBe(1500);
     for (const invalid of ["0", "575", "1501", "1200.5", "-1200", "abc", "1200px"]) {
-      expect(() => parseTailscaleMtu(invalid)).toThrow("Invalid PAPERCLIP_TAILSCALE_MTU");
+      expect(() => parseTailscaleMtu(invalid)).toThrow("Invalid PAPERCLIP_TAILSCALE_MTU; expected an integer between 576 and 1500");
     }
-    vi.stubEnv("PAPERCLIP_TAILSCALE_MTU", "invalid");
-    await expect(manager.connect({ identity: "mtu-invalid", credential: "tskey-auth-fixture", persist: async () => undefined }))
-      .rejects.toThrow("Tailscale could not connect");
-    await expect(fs.stat(path.join(dir, "calls"))).rejects.toThrow();
+    const logError = vi.spyOn(logger, "error").mockImplementation(() => undefined as never);
+    try {
+      vi.stubEnv("PAPERCLIP_TAILSCALE_MTU", "invalid");
+      await expect(manager.connect({ identity: "mtu-invalid", credential: "tskey-auth-fixture", persist: async () => undefined }))
+        .rejects.toThrow("Tailscale could not connect");
+      expect(logError).toHaveBeenCalledWith(
+        { envVar: "PAPERCLIP_TAILSCALE_MTU", min: 576, max: 1500 },
+        "Invalid PAPERCLIP_TAILSCALE_MTU; expected an integer between 576 and 1500",
+      );
+      await expect(fs.stat(path.join(dir, "calls"))).rejects.toThrow();
+    } finally {
+      logError.mockRestore();
+    }
   });
 });
