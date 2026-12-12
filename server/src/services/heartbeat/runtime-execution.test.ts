@@ -35,7 +35,7 @@ import { buildNativeExecutionInput } from "../native-runtime/native-execution-in
 import { nativeRuntimeContextFixture } from "../native-runtime/runtime-context.test-fixture.js";
 import { createHeartbeatRunState } from "./run-state.js";
 import { buildEffectiveRunSessionConfigMetadata } from "./workspaces.js";
-import { revokeHeartbeatRunGatewayTokens } from "./run-preparation.js";
+import { buildPaperclipRuntimeMcpServers, revokeHeartbeatRunGatewayTokens } from "./run-preparation.js";
 import { executeHeartbeatRuntime, type HeartbeatRuntimeExecutionInput } from "./runtime-execution.js";
 import { liveNativeFinalizationReserved } from "../native-runtime/live-native-finalization.js";
 import { onNativeWorkspaceFinalizationRelease } from "../native-workspace-finalization-notifications.js";
@@ -992,5 +992,45 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     vi.mocked(revokeHeartbeatRunGatewayTokens).mockRejectedValueOnce(new Error("gateway unavailable"));
     expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
     expectCleanup(input);
+  });
+
+  it("delivers Paperclip-assigned MCP server bindings for preconfigured-home native runs", async () => {
+    const { input, run } = await fixture(true);
+    const expectedDigest = "b".repeat(64);
+    input.runtime.nativeExecution = {
+      ...input.runtime.nativeExecution!,
+      schema: "paperclip.native-execution-input.v7",
+      homeMode: "preconfigured",
+      runtimeContext: {
+        prompt: { revision: "paperclip-execution.v8", text: "Prompt", digest: "a".repeat(64) },
+        instructions: {
+          entryPath: "AGENTS.md",
+          bundle: { schema: "paperclip.runtime-asset.v1", rootPath: home, digest: "a".repeat(64), manifestDigest: "a".repeat(64), fileCount: 1, totalBytes: 5 },
+        },
+        skills: [],
+        mcp: { assignmentSetId: `sha256:${expectedDigest}`, digest: expectedDigest, bindingId: `native-mcp:${run.id}` },
+        aggregateDigest: "c".repeat(64),
+      },
+    } as typeof input.runtime.nativeExecution;
+    vi.mocked(buildPaperclipRuntimeMcpServers).mockResolvedValueOnce([{
+      name: "paperclip-assigned",
+      url: "http://127.0.0.1:3100/mcp/gateways/gw-preconfigured",
+      token: "gw-token-preconfigured",
+      connectionId: `assignment:${expectedDigest}`,
+    }]);
+    vi.mocked(executePaperclipNativeSession).mockResolvedValueOnce({ exitCode: 0, signal: null, timedOut: false } as never);
+
+    expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
+    expect(buildPaperclipRuntimeMcpServers).toHaveBeenCalledWith(expect.objectContaining({
+      runId: run.id,
+      expectedAssignmentDigest: expectedDigest,
+    }));
+    expect(executePaperclipNativeSession).toHaveBeenCalledWith(expect.objectContaining({
+      runnerEnvironment: expect.objectContaining({
+        PAPERCLIP_NATIVE_MCP_NAME: "paperclip-assigned",
+        PAPERCLIP_NATIVE_MCP_URL: "http://127.0.0.1:3100/mcp/gateways/gw-preconfigured",
+        PAPERCLIP_NATIVE_MCP_TOKEN: "gw-token-preconfigured",
+      }),
+    }));
   });
 });
