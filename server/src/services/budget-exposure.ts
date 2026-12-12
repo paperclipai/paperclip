@@ -1,6 +1,6 @@
-import { addCents, normalizeCents, usdToUnits, unitsToCents } from "@paperclipai/shared";
-import { and, eq, gte, inArray, lt, or, sql, type SQL } from "drizzle-orm";
-import { budgetPolicies, budgetReservations, browserUseRuns, browserUseSessions, costEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { addCents, normalizeCents, usdToUnits, unitsToCents, type BudgetAttemptBreakdown } from "@paperclipai/shared";
+import { and, eq, gte, inArray, lt, ne, or, sql, type SQL } from "drizzle-orm";
+import { budgetPolicies, budgetReservations, budgetRunAttempts, browserUseRuns, browserUseSessions, costEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { withBudgetSpan } from "./budget-tracing.js";
 
 export interface BudgetExposure {
@@ -11,6 +11,8 @@ export interface BudgetExposure {
   unpricedEventCount: number;
   /** Unconfirmed POSTs or unfinished uncapped browser work, separate from ledger data quality. */
   unknownBrowserRunCount: number;
+  attemptBreakdown?: BudgetAttemptBreakdown;
+  oldestAttemptExpiresAt?: Date | null;
 }
 
 export type SpendPolicy = Pick<typeof budgetPolicies.$inferSelect, "companyId" | "scopeType" | "scopeId" | "windowKind" | "metric">;
@@ -21,7 +23,24 @@ export type ObservedSpend = BudgetExposure & {
   pendingRunCount: number;
 };
 
+const ROLLING_WINDOW_MS: Record<string, number> = {
+  rolling_24h: 24 * 60 * 60 * 1000,
+  rolling_72h: 72 * 60 * 60 * 1000,
+  rolling_7d: 7 * 24 * 60 * 60 * 1000,
+};
+
+export function rollingWindowDurationMs(kind: string): number | null {
+  return ROLLING_WINDOW_MS[kind] ?? null;
+}
+
 export function budgetWindow(kind: string, now = new Date()) {
+  const rollingMs = rollingWindowDurationMs(kind);
+  if (rollingMs !== null) {
+    return {
+      start: new Date(now.getTime() - rollingMs),
+      end: new Date(now.getTime()),
+    };
+  }
   return kind === "lifetime" ? { start: new Date(0), end: new Date(Date.UTC(9999, 0, 1)) }
     : { start: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)), end: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)) };
 }
@@ -75,14 +94,16 @@ const liveCost = sql`case when ${heartbeatRuns.costAccountedAt} is null and ${he
 async function readObservedSpends(db: Db, policies: SpendPolicy[], now: Date): Promise<ObservedSpend[]> {
   const windows = policies.map(policy => budgetWindow(policy.windowKind, now));
   const billable = policies.map((policy, index) => ({ policy, index })).filter(({ policy }) => policy.metric === "billed_cents");
+  const runCapPolicies = policies.map((policy, index) => ({ policy, index })).filter(({ policy }) => policy.metric === "attempted_runs");
   const ledgerColumns: Record<string, SQL> = {}, heldColumns: Record<string, SQL> = {}, runColumns: Record<string, SQL> = {}, browserColumns: Record<string, SQL> = {};
   const ledgerPredicates: SQL[] = [], heldPredicates: SQL[] = [], runPredicates: SQL[] = [], browserPredicates: SQL[] = [];
   for (const { policy, index } of billable) {
     const { start, end } = windows[index];
+    const hasTimeBounds = policy.windowKind !== "lifetime";
     const ledger = and(eq(costEvents.companyId, policy.companyId),
       policy.scopeType === "agent" ? eq(costEvents.agentId, policy.scopeId) : undefined,
       policy.scopeType === "project" ? eq(costEvents.projectId, policy.scopeId) : undefined,
-      policy.windowKind === "calendar_month_utc" ? and(gte(costEvents.occurredAt, start), lt(costEvents.occurredAt, end)) : undefined)!;
+      hasTimeBounds ? and(gte(costEvents.occurredAt, start), lt(costEvents.occurredAt, end)) : undefined)!;
     const held = and(eq(budgetReservations.companyId, policy.companyId), eq(budgetReservations.state, "held"),
       policy.scopeType === "agent" ? eq(budgetReservations.agentId, policy.scopeId) : undefined,
       policy.scopeType === "project" ? eq(budgetReservations.projectId, policy.scopeId) : undefined)!;
@@ -186,7 +207,68 @@ async function readObservedSpends(db: Db, policies: SpendPolicy[], now: Date): P
         cross join (${runsQuery}) runs cross join (${browserQuery}) browser`);
     ({ ledger, held, runs, browser } = row);
   }
-  return policies.map((_, index) => {
+  let attempts: Record<string, string | null> = {};
+  if (runCapPolicies.length) {
+    const attemptColumns: Record<string, SQL> = {};
+    const attemptPredicates: SQL[] = [];
+    for (const { policy, index } of runCapPolicies) {
+      const { start, end } = windows[index];
+      const hasTimeBounds = policy.windowKind !== "lifetime";
+      const predicate = and(
+        eq(budgetRunAttempts.companyId, policy.companyId),
+        ne(budgetRunAttempts.outcome, "blocked"),
+        policy.scopeType === "agent" ? eq(budgetRunAttempts.agentId, policy.scopeId) : undefined,
+        policy.scopeType === "project" ? eq(budgetRunAttempts.projectId, policy.scopeId) : undefined,
+        hasTimeBounds
+          ? and(gte(budgetRunAttempts.attemptedAt, start), sql`${budgetRunAttempts.attemptedAt} <= ${end.toISOString()}::timestamptz`)
+          : undefined,
+      )!;
+      attemptPredicates.push(predicate);
+      attemptColumns[`count${index}`] = sql`count(*) filter (where ${predicate})::int`;
+      attemptColumns[`manual${index}`] = sql`count(*) filter (where ${predicate} and ${budgetRunAttempts.outcome} <> 'pre_lease_failed' and ${budgetRunAttempts.triggerKind} = 'manual')::int`;
+      attemptColumns[`scheduled${index}`] = sql`count(*) filter (where ${predicate} and ${budgetRunAttempts.outcome} <> 'pre_lease_failed' and ${budgetRunAttempts.triggerKind} = 'scheduled')::int`;
+      attemptColumns[`delegated${index}`] = sql`count(*) filter (where ${predicate} and ${budgetRunAttempts.outcome} <> 'pre_lease_failed' and ${budgetRunAttempts.triggerKind} = 'delegated')::int`;
+      attemptColumns[`webhook${index}`] = sql`count(*) filter (where ${predicate} and ${budgetRunAttempts.outcome} <> 'pre_lease_failed' and ${budgetRunAttempts.triggerKind} = 'webhook')::int`;
+      attemptColumns[`retried${index}`] = sql`count(*) filter (where ${predicate} and ${budgetRunAttempts.outcome} <> 'pre_lease_failed' and ${budgetRunAttempts.triggerKind} = 'retried')::int`;
+      attemptColumns[`preLeaseFailed${index}`] = sql`count(*) filter (where ${predicate} and (${budgetRunAttempts.outcome} = 'pre_lease_failed' or ${budgetRunAttempts.triggerKind} = 'pre_lease_failed'))::int`;
+      attemptColumns[`oldest${index}`] = sql`min(${budgetRunAttempts.attemptedAt}) filter (where ${predicate})`;
+    }
+    const attemptQuery = db.select(columns(attemptColumns)).from(budgetRunAttempts).where(or(...attemptPredicates));
+    const [attemptRow] = await db.execute<{ attempts: Record<string, string | null> }>(sql`
+      select row_to_json(attempts) as attempts from (${attemptQuery}) attempts`);
+    attempts = attemptRow?.attempts ?? {};
+  }
+  return policies.map((policy, index) => {
+    if (policy.metric === "attempted_runs") {
+      const count = Number(attempts[`count${index}`] ?? 0);
+      const totalExact = normalizeCents(String(count));
+      const oldestRaw = attempts[`oldest${index}`];
+      const rollingMs = rollingWindowDurationMs(policy.windowKind);
+      const oldestAttemptExpiresAt =
+        oldestRaw && rollingMs !== null ? new Date(new Date(oldestRaw).getTime() + rollingMs) : null;
+      return {
+        windowStart: windows[index].start,
+        windowEnd: windows[index].end,
+        ledgerCents: totalExact,
+        liveObservedCents: "0.0000000",
+        effectiveHeldCents: "0.0000000",
+        total: count,
+        totalExact,
+        pendingRunCount: 0,
+        pendingTerminalRunCount: 0,
+        unpricedEventCount: 0,
+        unknownBrowserRunCount: 0,
+        attemptBreakdown: {
+          manual: Number(attempts[`manual${index}`] ?? 0),
+          scheduled: Number(attempts[`scheduled${index}`] ?? 0),
+          delegated: Number(attempts[`delegated${index}`] ?? 0),
+          webhook: Number(attempts[`webhook${index}`] ?? 0),
+          retried: Number(attempts[`retried${index}`] ?? 0),
+          preLeaseFailed: Number(attempts[`preLeaseFailed${index}`] ?? 0),
+        },
+        oldestAttemptExpiresAt,
+      };
+    }
     const ledgerCents = normalizeCents(String(ledger[`total${index}`] ?? 0));
     const liveObservedCents = normalizeCents(String(runs[`live${index}`] ?? 0));
     const totalExact = addCents(ledgerCents, liveObservedCents);

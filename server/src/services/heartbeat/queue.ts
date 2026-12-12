@@ -217,7 +217,7 @@ import type { HeartbeatRecoveryDependencies, createHeartbeatRecovery } from "./r
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./recovery.js";
 import { executeIssuePostCommitActions, type IssuePostCommitAction, type issueService } from "../issues.js";
 import type { issueTreeControlService } from "../issue-tree-control.js";
-import type { budgetService } from "../budgets.js";
+import { classifyRunAttemptTrigger, type budgetService } from "../budgets.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import type { createRunDispatch } from "../../modules/run-dispatch/index.js";
@@ -247,7 +247,8 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   options: Pick<HeartbeatServiceOptions, "beforeChatControlRecoveryCheck">;
   issuesSvc: Pick<ReturnType<typeof issueService>, "getDependencyReadiness" | "listDependencyReadiness" | "updateForCompany">;
   treeControlSvc: Pick<ReturnType<typeof issueTreeControlService>, "getActivePauseHoldGate">;
-  budgets: Pick<ReturnType<typeof budgetService>, "getInvocationBlock">;
+  budgets: Pick<ReturnType<typeof budgetService>, "getInvocationBlock">
+    & Partial<Pick<ReturnType<typeof budgetService>, "recordRunAttempt" | "markRunAttemptPreLeaseFailed">>;
   instanceSettings: Pick<ReturnType<typeof instanceSettingsService>, "getExperimental">;
   runDispatch: Pick<ReturnType<typeof createRunDispatch>, "cancelStaleQueuedRun">;
   wakeQueue: Pick<ReturnType<typeof createWakeQueue>, "preflightIssueWake" | "admitIssueWake">;
@@ -1209,6 +1210,31 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (dailyCapBlock) {
       await cancelQueuedRunForHeartbeatDailyCap(run, dailyCapBlock);
       return null;
+    }
+
+    if (budgets.recordRunAttempt) {
+      const attemptResult = await budgets.recordRunAttempt(run.companyId, {
+        agentId: run.agentId,
+        projectId: readNonEmptyString(context.projectId),
+        heartbeatRunId: run.id,
+        triggerKind: classifyRunAttemptTrigger({
+          invocationSource: run.invocationSource,
+          triggerDetail: run.triggerDetail,
+          isRetry: run.status === "scheduled_retry" || Boolean(context.retryOfRunId),
+        }),
+      });
+      if (!attemptResult.allowed && attemptResult.block) {
+        await cancelRunInternal(run.id, attemptResult.block.reason, {
+          resultJson: {
+            budgetAdmissionStop: {
+              scopeType: attemptResult.block.scopeType,
+              scopeId: attemptResult.block.scopeId,
+              reason: attemptResult.block.reason.slice(0, 512),
+            },
+          },
+        });
+        return null;
+      }
     }
 
     const issueId = readNonEmptyString(context.issueId);

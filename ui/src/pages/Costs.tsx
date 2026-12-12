@@ -316,7 +316,7 @@ export function Costs({
   const policyMutation = useMutation({
     mutationFn: ({ summary, changes }: {
       summary: BudgetPolicySummary;
-      changes: Partial<Pick<BudgetPolicySummary, "amount" | "reservationCents" | "unpricedUsagePolicy">>;
+      changes: Partial<Pick<BudgetPolicySummary, "amount" | "windowKind" | "reservationCents" | "unpricedUsagePolicy">>;
     }) => budgetsApi.upsertPolicy(companyId, {
       scopeType: summary.scopeType,
       scopeId: summary.scopeId,
@@ -1079,6 +1079,11 @@ export function Costs({
                           <BudgetPolicyCard
                             key={summary.policyId}
                             summary={summary}
+                            onWindowKindChange={
+                              summary.metric === "attempted_runs"
+                                ? (windowKind) => policyMutation.mutate({ summary, changes: { windowKind } })
+                                : undefined
+                            }
                             onReservationChange={(reservationCents) => policyMutation.mutate({ summary, changes: { reservationCents } })}
                             onUnpricedUsagePolicyChange={(unpricedUsagePolicy) => policyMutation.mutate({ summary, changes: { unpricedUsagePolicy } })}
                             isSaving={policyMutation.isPending}

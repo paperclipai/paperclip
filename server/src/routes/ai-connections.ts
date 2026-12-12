@@ -38,6 +38,7 @@ import { logger } from "../middleware/logger.js";
 import { releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { assertCompanyAiBillingPolicyAllowsConnection } from "../services/ai-billing-policy.js";
 import { validate } from "../middleware/validate.js";
 import { probeCopilotConnection } from "../services/copilot-connection-probe.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -349,6 +350,11 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         throw unprocessable(
           "Use the existing provider sign-in flow to connect a subscription",
         );
+      await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
+        method: input.method,
+        provider: input.provider,
+        routing: input.routing,
+      });
       const attemptStartedAt = new Date();
       if (input.provider === "github") {
         if (!input.apiKey?.startsWith("github_pat_")) throw unprocessable("Use a personal fine-grained token with Copilot Requests permission.", { code: "COPILOT_AUTH_REQUIRED" });

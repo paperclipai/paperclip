@@ -18,6 +18,7 @@ import {
   budgetIncidents,
   budgetPolicies,
   budgetReservations,
+  budgetRunAttempts,
   companies,
   costEvents,
   heartbeatRuns,
@@ -28,6 +29,8 @@ import type {
   BudgetIncidentResolutionInput,
   BudgetMetric,
   BudgetOverview,
+  BudgetRunAttemptOutcome,
+  BudgetRunAttemptTrigger,
   PauseReason,
   BudgetPolicy,
   BudgetPolicySummary,
@@ -40,7 +43,7 @@ import { HttpError, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { withAccountingReadSnapshot, withAccountingTransaction, withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { logActivity, type LogActivityInput, type ActivityPublication } from "./activity-log.js";
-import { computeObservedSpend, computeObservedSpends, type ObservedSpend } from "./budget-exposure.js";
+import { computeObservedSpend, computeObservedSpends, rollingWindowDurationMs, type ObservedSpend } from "./budget-exposure.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { listPendingBudgetCancellationScopes } from "./heartbeat/budget-cancellation.js";
 import { withBudgetSpan } from "./budget-tracing.js";
@@ -76,6 +79,34 @@ export type BudgetServiceHooks = {
   cancelWorkForScope?: (scope: BudgetEnforcementScope) => Promise<void>;
   /** Deliver budget-resume continuations; the enforcement worker calls it after Stop delivery. */
   deliverResumeContinuations?: () => Promise<void>;
+};
+
+export function classifyRunAttemptTrigger(input: {
+  invocationSource?: string | null;
+  triggerDetail?: string | null;
+  isRetry?: boolean;
+}): BudgetRunAttemptTrigger {
+  if (input.isRetry) return "retried";
+  const detail = (input.triggerDetail ?? "").toLowerCase();
+  const source = (input.invocationSource ?? "").toLowerCase();
+  if (detail.includes("retry") || source.includes("retry")) return "retried";
+  if (detail.includes("webhook") || source === "webhook") return "webhook";
+  if (source === "timer" || detail.includes("schedule") || detail.includes("routine") || detail.includes("cron")) {
+    return "scheduled";
+  }
+  if (source === "assignment" || source === "automation" || detail.includes("delegat")) {
+    return "delegated";
+  }
+  return "manual";
+}
+
+export type RunAttemptRecordInput = {
+  agentId: string | null;
+  projectId?: string | null;
+  heartbeatRunId?: string | null;
+  triggerKind: BudgetRunAttemptTrigger;
+  outcome?: BudgetRunAttemptOutcome;
+  attemptedAt?: Date;
 };
 
 function currentUtcMonthWindow(now = new Date()) {
@@ -522,6 +553,12 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       unpricedEventCount,
       pendingRunCount,
       unpricedUsageBlocked: unpricedUsageBlocks(policy, observed),
+      ...(policy.metric === "attempted_runs"
+        ? {
+            attemptBreakdown: observed.attemptBreakdown,
+            oldestAttemptExpiresAt: observed.oldestAttemptExpiresAt ?? null,
+          }
+        : {}),
       unpricedUsagePolicy: policy.unpricedUsagePolicy as "block" | "allow",
       remainingAmount: amount > 0 ? Math.max(0, amount - observedAmount) : 0,
       utilizationPercent,
@@ -545,15 +582,23 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
     observed: Awaited<ReturnType<typeof computeObservedSpend>>,
   ) {
     const { windowStart: start, windowEnd: end } = observed;
+    const isRolling = rollingWindowDurationMs(policy.windowKind) !== null;
     const existing = await db
       .select()
       .from(budgetIncidents)
       .where(
         and(
           eq(budgetIncidents.policyId, policy.id),
-          eq(budgetIncidents.windowStart, start),
+          isRolling ? undefined : eq(budgetIncidents.windowStart, start),
           eq(budgetIncidents.thresholdType, thresholdType),
-          or(eq(budgetIncidents.status, "open"), and(eq(budgetIncidents.status, "dismissed"), eq(budgetIncidents.amountLimit, policy.amount))),
+          or(
+            eq(budgetIncidents.status, "open"),
+            and(
+              eq(budgetIncidents.status, "dismissed"),
+              eq(budgetIncidents.amountLimit, policy.amount),
+              isRolling ? sql`${budgetIncidents.createdAt} >= ${start.toISOString()}::timestamptz` : undefined,
+            ),
+          ),
         ),
       )
       .orderBy(desc(budgetIncidents.createdAt))
@@ -743,7 +788,9 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         ),
       );
 
-    const policies = candidatePolicies.filter(policy => policy.isActive && policy.metric === "billed_cents" && policy.amount > 0);
+    const policies = candidatePolicies.filter(
+      (policy) => policy.isActive && (policy.metric === "billed_cents" || policy.metric === "attempted_runs") && policy.amount > 0,
+    );
     const observations = prepared ? policies.map(policy => prepared.observations[prepared.policies.findIndex(row => row.id === policy.id)])
       : await computeObservedSpends(db, policies, now);
     for (const [index, policy] of policies.entries()) {
@@ -931,7 +978,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         agentId: input.scopeType === "agent" ? input.scopeId : null,
         projectId: input.scopeType === "project" ? input.scopeId : null });
 
-      if (input.scopeType === "company" && windowKind === "calendar_month_utc") {
+      if (metric === "billed_cents" && input.scopeType === "company" && windowKind === "calendar_month_utc") {
         await db
           .update(companies)
           .set({
@@ -941,7 +988,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           .where(eq(companies.id, input.scopeId));
       }
 
-      if (input.scopeType === "agent" && windowKind === "calendar_month_utc") {
+      if (metric === "billed_cents" && input.scopeType === "agent" && windowKind === "calendar_month_utc") {
         await db
           .update(agents)
           .set({
@@ -1032,6 +1079,163 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
     getInvocationBlock: async (companyId: string, agentId: string | null, context?: AdmissionContext) =>
       (await evaluateAdmission(companyId, agentId, context)).block,
 
+    recordRunAttempt: async (companyId: string, input: RunAttemptRecordInput) => {
+      const attemptTime = input.attemptedAt ?? now;
+      const runCapPolicies = (await db
+        .select()
+        .from(budgetPolicies)
+        .where(
+          and(
+            eq(budgetPolicies.companyId, companyId),
+            eq(budgetPolicies.isActive, true),
+            eq(budgetPolicies.metric, "attempted_runs"),
+            sql`${budgetPolicies.amount} > 0`,
+            budgetPoliciesForRun(companyId, input.agentId, input.projectId ?? null),
+          ),
+        ));
+
+      if (runCapPolicies.length > 0) {
+        const beforeObservations = await computeObservedSpends(db, runCapPolicies, attemptTime);
+        for (const [index, policy] of runCapPolicies.entries()) {
+          const observed = beforeObservations[index];
+          if (hardStopReached(policy, observed)) {
+            await resolveOpenSoftIncidents(policy.id, policy.companyId);
+            const hardIncident = await createIncidentIfNeeded(policy, "hard", observed);
+            await pauseAndCancelScopeForBudget(policy, false);
+            if (input.heartbeatRunId) {
+              await db.insert(budgetRunAttempts).values({
+                companyId,
+                agentId: input.agentId,
+                projectId: input.projectId ?? null,
+                heartbeatRunId: input.heartbeatRunId,
+                triggerKind: input.triggerKind,
+                outcome: "blocked",
+                attemptedAt: attemptTime,
+              }).onConflictDoNothing();
+            }
+            await recordActivity({
+              companyId,
+              actorType: "system",
+              actorId: "budget_service",
+              action: "budget.run_attempt_blocked",
+              entityType: "budget_policy",
+              entityId: policy.id,
+              details: {
+                scopeType: policy.scopeType,
+                scopeId: policy.scopeId,
+                metric: policy.metric,
+                windowKind: policy.windowKind,
+                triggerKind: input.triggerKind,
+                heartbeatRunId: input.heartbeatRunId ?? null,
+                amountObserved: observed.total,
+                amountLimit: policy.amount,
+                incidentId: hardIncident?.incident.id ?? null,
+              },
+            });
+            const scope = await resolveSummaryScopeRecord(db, companyId, policy.scopeType as BudgetScopeType, policy.scopeId);
+            const title = policy.scopeType === "company" ? "Company" : policy.scopeType === "agent" ? "Agent" : "Project";
+            return {
+              allowed: false as const,
+              block: {
+                scopeType: policy.scopeType as BudgetScopeType,
+                scopeId: policy.scopeId,
+                scopeName: scope.name,
+                cause: (policy.scopeType === "company" ? "company_paused" : "budget_exhausted") as InvocationBlockCause,
+                reason: `${title} reached its attempted-run cap (${observed.total}/${policy.amount} in ${policy.windowKind}).`,
+              },
+            };
+          }
+        }
+      }
+
+      const [inserted] = await db.insert(budgetRunAttempts).values({
+        companyId,
+        agentId: input.agentId,
+        projectId: input.projectId ?? null,
+        heartbeatRunId: input.heartbeatRunId ?? null,
+        triggerKind: input.triggerKind,
+        outcome: input.outcome ?? "admitted",
+        attemptedAt: attemptTime,
+      }).onConflictDoNothing().returning({ id: budgetRunAttempts.id });
+
+      if (inserted && runCapPolicies.length > 0) {
+        const afterObservations = await computeObservedSpends(db, runCapPolicies, attemptTime);
+        for (const [index, policy] of runCapPolicies.entries()) {
+          const observed = afterObservations[index];
+          const softThreshold = Math.ceil((policy.amount * policy.warnPercent) / 100);
+          if (policy.notifyEnabled && compareCents(observed.totalExact, softThreshold) >= 0 && (!policy.hardStopEnabled || compareCents(observed.totalExact, policy.amount) < 0)) {
+            const softIncident = await createIncidentIfNeeded(policy, "soft", observed);
+            if (softIncident?.created) {
+              await recordActivity({
+                companyId,
+                actorType: "system",
+                actorId: "budget_service",
+                action: "budget.soft_threshold_crossed",
+                entityType: "budget_incident",
+                entityId: softIncident.incident.id,
+                details: {
+                  scopeType: policy.scopeType,
+                  scopeId: policy.scopeId,
+                  metric: policy.metric,
+                  windowKind: policy.windowKind,
+                  amountObserved: observed.total,
+                  amountLimit: policy.amount,
+                },
+              });
+            }
+          }
+          if (hardStopReached(policy, observed)) {
+            await resolveOpenSoftIncidents(policy.id, policy.companyId);
+            const hardIncident = await createIncidentIfNeeded(policy, "hard", observed);
+            await pauseAndCancelScopeForBudget(policy, false);
+            if (hardIncident?.created) {
+              await recordActivity({
+                companyId,
+                actorType: "system",
+                actorId: "budget_service",
+                action: "budget.hard_threshold_crossed",
+                entityType: "budget_incident",
+                entityId: hardIncident.incident.id,
+                details: {
+                  scopeType: policy.scopeType,
+                  scopeId: policy.scopeId,
+                  metric: policy.metric,
+                  windowKind: policy.windowKind,
+                  amountObserved: observed.total,
+                  amountLimit: policy.amount,
+                  approvalId: hardIncident.incident.approvalId ?? null,
+                },
+              });
+            }
+          }
+        }
+      }
+
+      return { allowed: true as const, block: null };
+    },
+
+    markRunAttemptPreLeaseFailed: async (companyId: string, input: Omit<RunAttemptRecordInput, "outcome">) => {
+      const attemptTime = input.attemptedAt ?? now;
+      if (input.heartbeatRunId) {
+        const updated = await db
+          .update(budgetRunAttempts)
+          .set({ outcome: "pre_lease_failed" })
+          .where(and(eq(budgetRunAttempts.companyId, companyId), eq(budgetRunAttempts.heartbeatRunId, input.heartbeatRunId)))
+          .returning({ id: budgetRunAttempts.id });
+        if (updated.length > 0) return;
+      }
+      await db.insert(budgetRunAttempts).values({
+        companyId,
+        agentId: input.agentId,
+        projectId: input.projectId ?? null,
+        heartbeatRunId: input.heartbeatRunId ?? null,
+        triggerKind: input.triggerKind,
+        outcome: "pre_lease_failed",
+        attemptedAt: attemptTime,
+      }).onConflictDoNothing();
+      await evaluateAffectedScopes(companyId, input.agentId, input.projectId ?? null);
+    },
+
     resolveIncident: async (
       companyId: string,
       incidentId: string,
@@ -1084,14 +1288,14 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           })
           .where(eq(budgetPolicies.id, policy.id));
 
-        if (policy.scopeType === "company" && policy.windowKind === "calendar_month_utc") {
+        if (policy.metric === "billed_cents" && policy.scopeType === "company" && policy.windowKind === "calendar_month_utc") {
           await db
             .update(companies)
             .set({ budgetMonthlyCents: nextAmount, updatedAt: now })
             .where(eq(companies.id, policy.scopeId));
         }
 
-        if (policy.scopeType === "agent" && policy.windowKind === "calendar_month_utc") {
+        if (policy.metric === "billed_cents" && policy.scopeType === "agent" && policy.windowKind === "calendar_month_utc") {
           await db
             .update(agents)
             .set({ budgetMonthlyCents: nextAmount, updatedAt: now })
@@ -1412,6 +1616,10 @@ export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
     getInvocationBlock: (companyId: string, agentId: string | null, context?: AdmissionContext) =>
       withBudgetSpan("budget.admission.inspect", () => withAccountingReadSnapshot(db, companyId,
         tx => budgetServiceInTransaction(tx).getInvocationBlock(companyId, agentId, context))),
+    recordRunAttempt: (companyId: string, input: RunAttemptRecordInput) =>
+      mutate(companyId, service => service.recordRunAttempt(companyId, input)),
+    markRunAttemptPreLeaseFailed: (companyId: string, input: Omit<RunAttemptRecordInput, "outcome">) =>
+      mutate(companyId, service => service.markRunAttemptPreLeaseFailed(companyId, input)),
     resolveIncident: async (companyId: string, incidentId: string, input: BudgetIncidentResolutionInput, actorUserId: string,
       actorSource?: string | null, options: { activityDetails?: Record<string, unknown> } = {}) => {
       const [scope] = await db.select({ scopeType: budgetIncidents.scopeType, scopeId: budgetIncidents.scopeId }).from(budgetIncidents)

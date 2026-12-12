@@ -3690,6 +3690,13 @@
       "when": 1797086372033,
       "tag": "0528_sturdy_mandroid",
       "breakpoints": true
+    },
+    {
+      "idx": 529,
+      "version": "7",
+      "when": 1797091796993,
+      "tag": "0529_far_apocalypse",
+      "breakpoints": true
     }
   ]
 }
