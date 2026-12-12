@@ -4,7 +4,7 @@ import { notifyVoiceInbound } from "./voice-inbound-notifications.js";
 import { notifyVoiceChange } from "./voice-recovery-notifications.js";
 import { logger } from "../../middleware/logger.js";
 import { createHash, createHmac, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
-import { and, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { chatEndpointResources, chatConversations, chatActions, chatEndpoints, chatVoiceInboundCalls, chatVoicePhoneLines, chatVoiceReports, chatVoiceSessions, activityLog, type Db } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET, LOW_TRUST_REVIEW_PRESET_VERSION, LOW_TRUST_REVIEW_RAW_OUTPUT_DISPOSITION } from "@paperclipai/shared";
@@ -77,18 +77,38 @@ export function voiceInboundService(db: Db, options: {
     const credentials = await options.credentials(row, context.fingerprint), client = provider(credentials.apiKey);
     let numbers = await client.listPhoneNumbers(), number = numbers.find(n => n.id === input.numberId && n.organizationId === row.providerAccountId);
     if (!number || number.agentId && number.agentId !== credentials.agentId || number.routeToBrokerId || number.suspendedAt || number.direction === "outbound") throw conflict("Choose an available incoming number in this Speko workspace");
-    // Only a verified connection can change routing. Do not remove another persona.
-    if (input.enabled && !number.agentId) {
-      await client.assignPhoneNumber(number.id, credentials.agentId);
-      numbers = await client.listPhoneNumbers(); number = numbers.find(n => n.id === input.numberId);
-    }
-    if (input.enabled && (!number || number.agentId !== credentials.agentId || !number.setupStatus.inboundReady)) throw conflict("This number is not ready. Complete verification, credits or SIP setup in Speko, then refresh.");
-    if (!number) throw conflict("Speko could not confirm this phone number");
+    const assertNumberAssignable = (owner: { companyId: string; enabled: boolean } | undefined) => {
+      if (!owner) return;
+      if (owner.companyId !== companyId) throw conflict("This phone number is already configured on another voice connection.");
+      if (owner.enabled) throw conflict("This phone number is already enabled on another voice connection. Disable incoming calls there before reassigning it.");
+    };
     await db.transaction(async tx => {
       await manager(companyId, caller, tx);
       const current = await boardStore.endpointContext(tx, companyId, endpointId);
       if (current.fingerprint !== context.fingerprint || current.generation !== context.generation) throw conflict("Voice configuration changed. Refresh before saving.");
-      await tx.insert(chatVoicePhoneLines).values({companyId, endpointId, providerNumberId: number!.id, phoneNumber: number!.e164, enabled: input.enabled, guestIntake: input.guestIntake ?? false, lowTrustEnvironmentId: input.lowTrustEnvironmentId ?? null}).onConflictDoUpdate({target: chatVoicePhoneLines.endpointId, set: {providerNumberId: number!.id, phoneNumber: number!.e164, enabled: input.enabled, guestIntake: input.guestIntake ?? false, ...(input.lowTrustEnvironmentId !== undefined ? {lowTrustEnvironmentId: input.lowTrustEnvironmentId} : {}), updatedAt: new Date()}});
+      // Acquire company lock before per-number lock in a strict 2-level hierarchy so
+      // same-company crossed swaps serialize cleanly and cross-company claims never deadlock.
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`voice-phone-company:${companyId}`}, 0))`);
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`voice-phone-number:${number!.id}`}, 0))`);
+      const [owner] = await tx
+        .select({ companyId: chatVoicePhoneLines.companyId, endpointId: chatVoicePhoneLines.endpointId, enabled: chatVoicePhoneLines.enabled })
+        .from(chatVoicePhoneLines)
+        .where(and(eq(chatVoicePhoneLines.providerNumberId, number!.id), ne(chatVoicePhoneLines.endpointId, endpointId)))
+        .for("update");
+      assertNumberAssignable(owner);
+      // Only a verified connection holding the lock can change Speko routing; any failure rolls back cleanly.
+      if (input.enabled && !number!.agentId) {
+        await client.assignPhoneNumber(number!.id, credentials.agentId);
+        numbers = await client.listPhoneNumbers(); number = numbers.find(n => n.id === input.numberId);
+      }
+      if (input.enabled && (!number || number.agentId !== credentials.agentId || !number.setupStatus.inboundReady)) throw conflict("This number is not ready. Complete verification, credits or SIP setup in Speko, then refresh.");
+      if (!number) throw conflict("Speko could not confirm this phone number");
+      if (owner) {
+        await tx
+          .delete(chatVoicePhoneLines)
+          .where(and(eq(chatVoicePhoneLines.companyId, companyId), eq(chatVoicePhoneLines.endpointId, owner.endpointId), eq(chatVoicePhoneLines.providerNumberId, number.id), eq(chatVoicePhoneLines.enabled, false)));
+      }
+      await tx.insert(chatVoicePhoneLines).values({companyId, endpointId, providerNumberId: number.id, phoneNumber: number.e164, enabled: input.enabled, guestIntake: input.guestIntake ?? false, lowTrustEnvironmentId: input.lowTrustEnvironmentId ?? null}).onConflictDoUpdate({target: chatVoicePhoneLines.endpointId, set: {providerNumberId: number.id, phoneNumber: number.e164, enabled: input.enabled, guestIntake: input.guestIntake ?? false, ...(input.lowTrustEnvironmentId !== undefined ? {lowTrustEnvironmentId: input.lowTrustEnvironmentId} : {}), updatedAt: new Date()}});
       await tx.insert(activityLog).values({companyId, actorType: "user", actorId: caller.id, action: "voice.phone_line.configured", entityType: "chat_endpoint", entityId: endpointId, details: {enabled: input.enabled, guestIntake: input.guestIntake ?? false}});
     });
     return configuration(companyId, endpointId, caller);
