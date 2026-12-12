@@ -153,7 +153,10 @@ export function activityService(db: Db) {
           ${heartbeatRuns.usageJson} -> 'total_cost_usd',
           ${heartbeatRuns.usageJson} -> 'cost_usd',
           ${heartbeatRuns.usageJson} -> 'costUsd'
-        )
+        ),
+        'usageSource', ${heartbeatRuns.usageJson} -> 'usageSource',
+        'accountingReceiptReady', ${heartbeatRuns.usageJson} -> 'accountingReceiptReady',
+        'costStatus', ${heartbeatRuns.usageJson} -> 'costStatus'
       ))
     end
   `.as("usageJson");

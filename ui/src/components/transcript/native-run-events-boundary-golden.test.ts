@@ -41,7 +41,10 @@ describe("canonical native event UI boundary corpus", () => {
         );
       }
 
-      const transcript = nativeRunEventsToTranscript(persistedEvents);
+      const transcript = nativeRunEventsToTranscript(persistedEvents, profile.originProvider === "claude" ? {
+        usageSource: "per_run", accountingReceiptReady: true,
+        inputTokens: 20, outputTokens: 6, cachedInputTokens: 2, costUsd: 0.01, costStatus: "reported",
+      } : undefined);
       const assistant = transcript.filter(
         (entry) => entry.kind === "assistant",
       );
@@ -107,7 +110,10 @@ describe("canonical native event UI boundary corpus", () => {
           }),
         }),
       );
-      expect(transcript).toContainEqual(
+      if (profile.originProvider === "codex") {
+        expect(transcript).toContainEqual(expect.objectContaining({ kind: "provider_activity", title: "Token usage unknown" }));
+        expect(transcript.some(entry => entry.kind === "result" && entry.subtype === "paperclip_runner_usage")).toBe(false);
+      } else expect(transcript).toContainEqual(
         expect.objectContaining({
           kind: "result",
           subtype: "paperclip_runner_usage",

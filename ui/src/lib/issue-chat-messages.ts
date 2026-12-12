@@ -67,6 +67,7 @@ export interface IssueChatLinkedRun {
   scheduledRetryAt?: string | null;
   nextAction?: string | null;
   resultJson?: Record<string, unknown> | null;
+  usageJson?: Record<string, unknown> | null;
 }
 
 export interface IssueChatTranscriptEntry {
@@ -104,7 +105,7 @@ export interface IssueChatTranscriptEntry {
   inputTokens?: number;
   outputTokens?: number;
   cachedTokens?: number;
-  costUsd?: number;
+  costUsd?: number | null;
   changeType?: "add" | "remove" | "context" | "hunk" | "file_header" | "truncation";
   family?: "plan" | "plan_proposal" | "tool_execution" | "research" | "delegation" | "model_identity" | "context" | "artifact" | "review" | "hook" | "memory" | "safety" | "terminal" | "wait" | "verification" | "provider_notice";
   eventType?: string;
