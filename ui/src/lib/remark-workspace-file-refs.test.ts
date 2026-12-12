@@ -270,4 +270,70 @@ describe("remarkWorkspaceFileRefs", () => {
       expect(resolve).not.toHaveBeenCalled();
     });
   });
+
+  describe("explicit link destinations", () => {
+    function link(url: string, label: MarkdownNode[]): MarkdownNode {
+      return { type: "link", url, children: label };
+    }
+
+    it("demotes a POSIX filesystem-path destination to a label plus a copyable code span", () => {
+      const tree = paragraph([link("/Volumes/Example/Project%20Files/report.md", [textNode("Report")])]);
+      runPlugin(tree, resolveNoneOpenable);
+      expect(tree.children!.map((child) => child.type)).toEqual(["text", "text", "inlineCode", "text"]);
+      expect(tree.children![2].value).toBe("/Volumes/Example/Project Files/report.md");
+      expect(tree.children!.some((child) => child.type === "link")).toBe(false);
+    });
+
+    it.each([
+      "~/Documents/report.md",
+      "file:///Users/alice/report.md",
+      "C:\\Users\\alice\\report.md",
+      "/home/deploy/out/result.json",
+      "/tmp/build.log",
+    ])("demotes the local path destination %s", (url) => {
+      const tree = paragraph([link(url, [textNode("file")])]);
+      runPlugin(tree, resolveNoneOpenable);
+      expect(tree.children!.some((child) => child.type === "link")).toBe(false);
+      expect(tree.children!.some((child) => child.type === "inlineCode")).toBe(true);
+    });
+
+    it.each([
+      "/issues/PAP-12",
+      "/company/settings",
+      "https://example.com/Volumes/x",
+      "./docs/guide.md",
+      "#section",
+      "mailto:a@b.c",
+    ])("keeps the non-filesystem destination %s as a link", (url) => {
+      const tree = paragraph([link(url, [textNode("go")])]);
+      runPlugin(tree, resolveNoneOpenable);
+      expect(tree.children).toHaveLength(1);
+      expect(tree.children![0].type).toBe("link");
+      expect(tree.children![0].url).toBe(url);
+    });
+
+    it("promotes an openable workspace-relative destination while keeping the label", () => {
+      const tree = paragraph([link("docs/guide.md", [textNode("the guide")])]);
+      runPlugin(tree, resolveAllOpenable);
+      expect(tree.children).toHaveLength(1);
+      const node = tree.children![0];
+      expect(node.type).toBe("link");
+      expect(parseWorkspaceFileHref(node.url)?.path).toBe("docs/guide.md");
+      expect(node.children?.[0]?.value).toBe("the guide");
+    });
+
+    it("keeps a workspace-relative destination ordinary when it is not openable", () => {
+      const tree = paragraph([link("docs/guide.md", [textNode("the guide")])]);
+      runPlugin(tree, resolveNoneOpenable);
+      expect(tree.children![0].type).toBe("link");
+      expect(tree.children![0].url).toBe("docs/guide.md");
+    });
+
+    it("demotes local-path destinations even without an availability resolver", () => {
+      const tree = paragraph([link("/Volumes/Example/report.md", [textNode("Report")])]);
+      createRemarkWorkspaceFileRefs(undefined)()(tree);
+      expect(tree.children!.some((child) => child.type === "link")).toBe(false);
+      expect(tree.children!.some((child) => child.type === "inlineCode")).toBe(true);
+    });
+  });
 });

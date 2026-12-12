@@ -75,6 +75,45 @@ function createWorkspaceFileLinkNode(ref: ParsedWorkspaceFileRef): MarkdownNode 
   };
 }
 
+const WINDOWS_ABSOLUTE_PATH_RE = /^[A-Za-z]:[\\/]/;
+const URI_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+const POSIX_FILESYSTEM_ROOT_RE =
+  /^\/(?:Applications|Library|Network|System|Users|Volumes|boot|cores|dev|etc|home|media|mnt|net|opt|private|root|srv|tmp|usr|var)(?:\/|$)/;
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Recognizes a link destination that is a local filesystem path — `file://`
+ * URIs, `~/` paths, Windows drive-letter and UNC paths, and POSIX absolute
+ * paths under well-known filesystem roots — and returns the decoded path.
+ * Anything else (routes, external URLs, anchors) returns null so the link is
+ * left alone.
+ */
+export function localFilesystemPathFromHref(href: string | null | undefined): string | null {
+  if (typeof href !== "string") return null;
+  const trimmed = href.trim();
+  if (!trimmed) return null;
+  if (trimmed.toLowerCase().startsWith("file://")) {
+    try {
+      const pathname = safeDecodeURIComponent(new URL(trimmed).pathname);
+      return pathname.length > 1 ? pathname : null;
+    } catch {
+      return null;
+    }
+  }
+  const decoded = safeDecodeURIComponent(trimmed);
+  if (WINDOWS_ABSOLUTE_PATH_RE.test(decoded) || decoded.startsWith("\\\\")) return decoded;
+  if (decoded === "~" || decoded.startsWith("~/")) return decoded;
+  if (URI_SCHEME_RE.test(decoded)) return null;
+  return POSIX_FILESYSTEM_ROOT_RE.test(decoded) ? decoded : null;
+}
+
 function parseSingleInlineCodeFileRef(node: MarkdownNode): ParsedWorkspaceFileRef | null {
   if (!Array.isArray(node.children) || node.children.length !== 1) return null;
   const [child] = node.children;
@@ -102,13 +141,14 @@ function applyResolvedTarget(
 /** Returns the target-bound ref when the resolver confirms it is openable. */
 function openableRef(
   ref: ParsedWorkspaceFileRef,
-  resolve: WorkspaceFileRefResolver,
+  resolve: WorkspaceFileRefResolver | undefined,
 ): ParsedWorkspaceFileRef | null {
+  if (!resolve) return null;
   const target = resolve(ref);
   return target ? applyResolvedTarget(ref, target) : null;
 }
 
-function rewriteMarkdownTree(node: MarkdownNode, resolve: WorkspaceFileRefResolver) {
+function rewriteMarkdownTree(node: MarkdownNode, resolve: WorkspaceFileRefResolver | undefined) {
   if (!Array.isArray(node.children) || node.children.length === 0) return;
   // Existing links whose whole label is a workspace-file code span become
   // file-viewer links instead of issue/external links — but only when the
@@ -128,6 +168,26 @@ function rewriteMarkdownTree(node: MarkdownNode, resolve: WorkspaceFileRefResolv
 
   const nextChildren: MarkdownNode[] = [];
   for (const child of node.children) {
+    if (child.type === "link" && typeof child.url === "string") {
+      // An explicit [label](destination) whose destination is a local
+      // filesystem path can never be opened as a same-origin route: demote
+      // it to the label plus a copyable code span instead of a broken link.
+      const localPath = localFilesystemPathFromHref(child.url);
+      if (localPath) {
+        nextChildren.push(
+          ...(child.children ?? []),
+          { type: "text", value: " (" },
+          { type: "inlineCode", value: localPath },
+          { type: "text", value: ")" },
+        );
+        continue;
+      }
+      // A workspace-relative destination becomes a file-viewer link (keeping
+      // the author's label) when the resolver can open it.
+      const destRef = parseWorkspaceFileRef(safeDecodeURIComponent(child.url));
+      const resolvedDest = destRef ? openableRef(destRef, resolve) : null;
+      if (resolvedDest) child.url = buildWorkspaceFileHref(resolvedDest);
+    }
     if (child.type === "inlineCode" && typeof child.value === "string") {
       const ref = parseWorkspaceFileRef(child.value);
       const resolved = ref ? openableRef(ref, resolve) : null;
@@ -149,7 +209,7 @@ function rewriteMarkdownTree(node: MarkdownNode, resolve: WorkspaceFileRefResolv
  * candidate reference per parse, which is the set the availability registry
  * needs to check.
  */
-export function createRemarkWorkspaceFileRefs(resolve: WorkspaceFileRefResolver) {
+export function createRemarkWorkspaceFileRefs(resolve: WorkspaceFileRefResolver | undefined) {
   return function remarkWorkspaceFileRefs() {
     return (tree: MarkdownNode) => {
       rewriteMarkdownTree(tree, resolve);

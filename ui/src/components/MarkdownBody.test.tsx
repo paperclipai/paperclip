@@ -510,6 +510,29 @@ describe("MarkdownBody", () => {
     expect(html).toContain('href="/PAP/issues/PAP-10306"');
   });
 
+  it("renders a link to an absolute local path as a copyable path, not a same-origin link", () => {
+    const html = renderMarkdown(
+      "[Report](</Volumes/Example/Project Files/report.md>) and [folder](/Volumes/Example).",
+      [],
+      { resolveWorkspaceFileRef: () => null },
+    );
+
+    expect(html).not.toContain('href="/Volumes/');
+    expect(html).toContain("Report");
+    expect(html).toContain("/Volumes/Example/Project Files/report.md");
+    expect(html).toContain("/Volumes/Example");
+  });
+
+  it("keeps same-origin route links intact while demoting local paths", () => {
+    const html = renderMarkdown("[issues](/issues) vs [log](/tmp/agent.log)", [], {
+      resolveWorkspaceFileRef: () => null,
+    });
+
+    expect(html).toContain('href="/issues"');
+    expect(html).not.toContain('href="/tmp/agent.log"');
+    expect(html).toContain("/tmp/agent.log");
+  });
+
   it("promotes an openable auto-detected path to a workspace file chip", () => {
     const html = renderMarkdown(
       "Check `ui/src/pages/IssueDetail.tsx:42` please.",

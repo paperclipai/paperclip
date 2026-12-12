@@ -861,9 +861,7 @@ function MarkdownBodyImpl({
     if (enableWikiLinks) {
       plugins.push(createRemarkWikiLinks({ wikiLinkRoot, resolveWikiLinkHref }));
     }
-    if (resolveWorkspaceFileRef) {
-      plugins.push(createRemarkWorkspaceFileRefs(resolveWorkspaceFileRef));
-    }
+    plugins.push(createRemarkWorkspaceFileRefs(resolveWorkspaceFileRef));
     if (linkIssueReferences) {
       plugins.push([remarkLinkIssueReferences, { knownPrefixes }]);
     }
