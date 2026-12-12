@@ -844,4 +844,93 @@ describe("Telegram chaos & stress regressions (unit)", () => {
         ?.selectedActionIds,
     ).toEqual([]);
   });
+  it("keeps a redelivered toggle that an earlier render showed and reverts one no render showed", async () => {
+    const persistence = createMemoryPersistence();
+    const cardState = createTelegramCardState(persistence);
+    const payload = {
+      text: "Pick options",
+      card: {
+        body: "Pick options",
+        selection: {
+          multiple: true,
+          options: [
+            { actionId: "tok_a", label: "Alpha" },
+            { actionId: "tok_b", label: "Beta" },
+          ],
+          submitActionId: "tok_submit",
+          submitLabel: "Submit",
+        },
+        actions: [],
+      },
+    } as const;
+    const toggleA = (state: { page: number; selectedActionIds?: string[] }) => {
+      const selected = new Set(state.selectedActionIds ?? []);
+      if (selected.has("tok_a")) selected.delete("tok_a");
+      else selected.add("tok_a");
+      return { ...state, selectedActionIds: [...selected] };
+    };
+    const apply = (publicationId: string, callbackId: string) =>
+      cardState.applyCardCallbackCas({
+        companyId: "c1",
+        endpointId: "e1",
+        publicationId,
+        callbackId,
+        initialState: () => ({ page: 0, selectedActionIds: [] }),
+        apply: toggleA,
+        revert: toggleA,
+      });
+    const rollback = (
+      publicationId: string,
+      update: Awaited<ReturnType<typeof apply>>,
+    ) =>
+      cardState.rollbackCardCallback({
+        companyId: "c1",
+        endpointId: "e1",
+        publicationId,
+        update,
+      });
+    const selected = async (publicationId: string) =>
+      (await cardState.loadCardState("c1", "e1", publicationId)).state
+        ?.selectedActionIds;
+    const runtimeThread = {
+      id: "telegram:123",
+      adapter: { async editMessage() { return undefined; } },
+    } as never;
+
+    // First delivery renders successfully; a redelivery whose edit fails
+    // keeps the visible choice so Submit still applies it.
+    const shown = await apply("pub-shown", "cb-shown");
+    await cardState.syncCardMessage({
+      companyId: "c1",
+      endpointId: "e1",
+      publicationId: "pub-shown",
+      payload: payload as never,
+      runtimeThread,
+      messageId: "123:1",
+      initialState: shown.nextState,
+      initialVersion: shown.writtenVersion,
+    });
+    const shownRedelivery = await apply("pub-shown", "cb-shown");
+    expect(shownRedelivery.alreadyApplied).toBe(true);
+    expect(await rollback("pub-shown", shownRedelivery)).toBe(false);
+    expect(await selected("pub-shown")).toEqual(["tok_a"]);
+
+    // No render showed the first delivery's change; a failed redelivery
+    // reverts it so the unseen choice is not submittable.
+    await apply("pub-unseen", "cb-unseen");
+    const unseenRedelivery = await apply("pub-unseen", "cb-unseen");
+    expect(unseenRedelivery.alreadyApplied).toBe(true);
+    expect(await rollback("pub-unseen", unseenRedelivery)).toBe(true);
+    expect(await selected("pub-unseen")).toEqual([]);
+
+    // A retry re-applies it as a new application that no render has shown yet.
+    const reapplied = await apply("pub-unseen", "cb-unseen");
+    expect(reapplied.alreadyApplied).toBe(false);
+    expect(reapplied.appliedEntry).not.toBe(unseenRedelivery.appliedEntry);
+    expect(await selected("pub-unseen")).toEqual(["tok_a"]);
+
+    // A fresh delivery whose render fails is still rolled back.
+    expect(await rollback("pub-unseen", reapplied)).toBe(true);
+    expect(await selected("pub-unseen")).toEqual([]);
+  });
 });

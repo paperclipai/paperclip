@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { SafeChatPublicationPayload } from "@paperclipai/shared";
 import type { ChatSdkStatePersistence } from "../../chat-sdk-state.js";
 import type { ChatEndpointRuntime } from "../../voice/voice-runtime.js";
@@ -14,6 +14,9 @@ const TELEGRAM_CARD_STATE_CAS_ATTEMPTS = 16;
 const TELEGRAM_CARD_RECONCILE_MAX_PASSES = 6;
 const TELEGRAM_CARD_APPLIED_CALLBACKS_MAX = 64;
 
+const TELEGRAM_CARD_RENDERED_ENTRIES_MAX = 128;
+const TELEGRAM_CARD_RENDERED_CAS_ATTEMPTS = 8;
+
 /** Short, stable marker for a callback_query.id saved in card state. */
 export function cardCallbackMarker(callbackId: string): string {
   return createHash("sha256")
@@ -22,25 +25,49 @@ export function cardCallbackMarker(callbackId: string): string {
     .slice(0, 24);
 }
 
+/**
+ * Each application of a callback is saved as `<marker>:<nonce>`. The nonce
+ * tells a re-application after a rollback apart from the earlier, reverted
+ * one, so render confirmations never carry over to a change nobody saw.
+ */
+function callbackEntryMarker(entry: string): string {
+  const separator = entry.indexOf(":");
+  return separator === -1 ? entry : entry.slice(0, separator);
+}
+
+function findCallbackEntry(
+  state: TelegramCardState,
+  marker: string,
+): string | null {
+  return (
+    state.appliedCallbacks?.find(
+      (entry) => callbackEntryMarker(entry) === marker,
+    ) ?? null
+  );
+}
+
 function withoutCallbackMarker(
   state: TelegramCardState,
   marker: string,
 ): TelegramCardState {
   const { appliedCallbacks, ...rest } = state;
-  const remaining = (appliedCallbacks ?? []).filter((item) => item !== marker);
+  const remaining = (appliedCallbacks ?? []).filter(
+    (entry) => callbackEntryMarker(entry) !== marker,
+  );
   return remaining.length > 0 ? { ...rest, appliedCallbacks: remaining } : rest;
 }
 
-function withCallbackMarker(
+function withCallbackEntry(
   state: TelegramCardState,
   marker: string,
 ): TelegramCardState {
   const previous = (state.appliedCallbacks ?? []).filter(
-    (item) => item !== marker,
+    (entry) => callbackEntryMarker(entry) !== marker,
   );
+  const entry = `${marker}:${randomBytes(6).toString("hex")}`;
   return {
     ...state,
-    appliedCallbacks: [...previous, marker].slice(
+    appliedCallbacks: [...previous, entry].slice(
       -TELEGRAM_CARD_APPLIED_CALLBACKS_MAX,
     ),
   };
@@ -51,12 +78,23 @@ export type TelegramCardCallbackUpdate = {
   alreadyApplied: boolean;
   nextState: TelegramCardState;
   writtenVersion: number;
+  /** The saved application of this callback, when it has a callback id. */
+  appliedEntry: string | null;
   /**
    * State to restore if rendering fails, or null when the change cannot be
-   * reverted safely. `state: null` deletes the saved card state.
+   * reverted safely. `state: null` deletes the saved card state. For an
+   * already-applied callback this is used only while no render of the
+   * change has been confirmed.
    */
   rollback: { state: TelegramCardState | null } | null;
 };
+
+export function cardRenderedStorageKey(publicationId: string): string {
+  const digest = createHash("sha256")
+    .update(`rendered:${telegramCardStateKey(publicationId)}`)
+    .digest("hex");
+  return `telegram-card-rendered:${digest}`;
+}
 
 export function cardStateStorageKey(publicationId: string): string {
   const digest = createHash("sha256")
@@ -184,6 +222,7 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
   }): Promise<TelegramCardCallbackUpdate> {
     const marker = input.callbackId ? cardCallbackMarker(input.callbackId) : null;
     let alreadyApplied = false;
+    let appliedEntry: string | null = null;
     let rollback: TelegramCardCallbackUpdate["rollback"] = null;
     const result = await updateCardStateCas(
       input.companyId,
@@ -191,8 +230,10 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
       input.publicationId,
       (saved) => {
         const current = saved ?? input.initialState();
-        if (marker && current.appliedCallbacks?.includes(marker)) {
+        const existingEntry = marker ? findCallbackEntry(current, marker) : null;
+        if (marker && existingEntry) {
           alreadyApplied = true;
+          appliedEntry = existingEntry;
           rollback = input.revert
             ? { state: withoutCallbackMarker(input.revert(current), marker) }
             : null;
@@ -201,15 +242,138 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
         alreadyApplied = false;
         rollback = { state: saved };
         const next = input.apply(current);
-        return marker ? withCallbackMarker(next, marker) : next;
+        if (!marker) {
+          appliedEntry = null;
+          return next;
+        }
+        const withEntry = withCallbackEntry(next, marker);
+        appliedEntry = findCallbackEntry(withEntry, marker);
+        return withEntry;
       },
     );
     return {
       alreadyApplied,
       nextState: result.nextState,
       writtenVersion: result.writtenVersion,
+      appliedEntry,
       rollback,
     };
+  }
+
+  async function loadRenderedEntries(
+    companyId: string,
+    endpointId: string,
+    publicationId: string,
+  ): Promise<{ entries: string[]; version: number | null }> {
+    const record = await persistence.read(
+      { companyId, endpointId },
+      cardRenderedStorageKey(publicationId),
+    );
+    if (!record) return { entries: [], version: null };
+    const raw = record.value as { entries?: unknown } | null;
+    const live = !record.expiresAt || record.expiresAt.getTime() > Date.now();
+    const entries =
+      live &&
+      raw &&
+      Array.isArray(raw.entries) &&
+      raw.entries.every((item) => typeof item === "string")
+        ? (raw.entries as string[])
+        : [];
+    return { entries, version: record.version };
+  }
+
+  /**
+   * Records callback applications that a successful Telegram edit made
+   * visible. Kept apart from the card state so it never bumps the card
+   * version that rollback and render reconciliation compare against.
+   */
+  async function recordRenderedEntries(
+    companyId: string,
+    endpointId: string,
+    publicationId: string,
+    rendered: string[],
+  ): Promise<void> {
+    if (rendered.length === 0) return;
+    for (
+      let attempt = 0;
+      attempt < TELEGRAM_CARD_RENDERED_CAS_ATTEMPTS;
+      attempt += 1
+    ) {
+      const { entries, version } = await loadRenderedEntries(
+        companyId,
+        endpointId,
+        publicationId,
+      );
+      const known = new Set(entries);
+      const added = rendered.filter((entry) => !known.has(entry));
+      if (added.length === 0) return;
+      const written = await persistence.compareAndSet({
+        companyId,
+        endpointId,
+        key: cardRenderedStorageKey(publicationId),
+        expectedVersion: version,
+        value: {
+          entries: [...entries, ...added].slice(
+            -TELEGRAM_CARD_RENDERED_ENTRIES_MAX,
+          ),
+        },
+        expiresAt: new Date(Date.now() + TELEGRAM_CARD_STATE_TTL_MS),
+      });
+      if (written) return;
+    }
+  }
+
+  async function isEntryRendered(
+    companyId: string,
+    endpointId: string,
+    publicationId: string,
+    entry: string,
+  ): Promise<boolean> {
+    const { entries } = await loadRenderedEntries(
+      companyId,
+      endpointId,
+      publicationId,
+    );
+    return entries.includes(entry);
+  }
+
+  /**
+   * Rolls back one callback after its card render failed. Returns true when
+   * the change was removed, so the callback may be retried.
+   *
+   * A fresh application is restored to the state before it, unless another
+   * tap already built on it. An already-applied redelivery keeps the change
+   * when any earlier render made it visible: Submit must apply what the user
+   * saw. It reverts only a change no render has shown, so an unseen choice
+   * never becomes submittable.
+   */
+  async function rollbackCardCallback(input: {
+    companyId: string;
+    endpointId: string;
+    publicationId: string;
+    update: TelegramCardCallbackUpdate;
+  }): Promise<boolean> {
+    const { update } = input;
+    if (!update.rollback) return false;
+    if (update.alreadyApplied) {
+      if (!update.appliedEntry) return false;
+      const rendered = await isEntryRendered(
+        input.companyId,
+        input.endpointId,
+        input.publicationId,
+        update.appliedEntry,
+        // If the render record cannot be read, protect the original
+        // invariant: never leave a possibly unseen choice submittable.
+      ).catch(() => false);
+      if (rendered) return false;
+    }
+    return rollbackCardState({
+      companyId: input.companyId,
+      endpointId: input.endpointId,
+      publicationId: input.publicationId,
+      previousState: update.rollback.state,
+      writtenVersion: update.writtenVersion,
+    });
   }
 
   async function rollbackCardState(input: {
@@ -306,6 +470,15 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
             return;
           }
         }
+        // The edit (or Telegram's "not modified" reply) confirms these
+        // callback applications are visible. Record them before releasing
+        // the per-card edit lock so a queued redelivery sees them.
+        await recordRenderedEntries(
+          input.companyId,
+          input.endpointId,
+          input.publicationId,
+          targetState.appliedCallbacks ?? [],
+        ).catch(() => undefined);
 
         const afterEdit = await loadCardState(
           input.companyId,
@@ -335,6 +508,7 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
     updateCardStateCas,
     applyCardCallbackCas,
     rollbackCardState,
+    rollbackCardCallback,
     syncCardMessage,
   };
 }

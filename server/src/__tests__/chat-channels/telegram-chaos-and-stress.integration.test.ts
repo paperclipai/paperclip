@@ -556,10 +556,11 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
     ).toBe("/etc/hosts");
   });
 
-  it("changes a checkbox once when Telegram redelivers a tap after the dedupe lease expires during a slow edit", async () => {
-    const ctx = await seedActiveTelegramDm();
+  async function seedRegionsCard(
+    ctx: Awaited<ReturnType<typeof seedActiveTelegramDm>>,
+  ) {
     const interactions = issueThreadInteractionService(db);
-    const q04 = await interactions.create(
+    const question = await interactions.create(
       { id: ctx.conversation.issueId, companyId: ctx.fixture.companyId },
       {
         kind: "ask_user_questions",
@@ -587,7 +588,7 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
       },
       { agentId: ctx.fixture.assignedAgentId },
     );
-    await enqueueIssueInteractionChatPublications(db, q04);
+    await enqueueIssueInteractionChatPublications(db, question);
     await ctx.service.processPendingPublications();
     const [pub] = await db
       .select()
@@ -595,7 +596,7 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
       .where(
         eq(
           chatPublications.idempotencyKey,
-          `interaction:${q04.id}:${ctx.endpoint.id}`,
+          `interaction:${question.id}:${ctx.endpoint.id}`,
         ),
       );
     const actions = await db
@@ -608,11 +609,20 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
         ),
       );
     const submitAction = actions.find((a) => a.kind === "question_answer");
+    // Pick the US East toggle by its rendered option, not by row order.
+    const usOption = (
+      pub!.payload as {
+        card?: { selection?: { options: Array<{ actionId: string; label: string }> } };
+      }
+    ).card?.selection?.options.find((option) => option.label.includes("US East"));
+    expect(usOption).toBeDefined();
     const toggleUs = actions.find(
       (a) =>
         a.kind === "telegram_card_control" &&
-        a.payload.control === "toggle",
+        a.payload.control === "toggle" &&
+        a.payload.optionToken === usOption!.actionId,
     );
+    expect(pub).toBeDefined();
     expect(submitAction).toBeDefined();
     expect(toggleUs).toBeDefined();
 
@@ -638,8 +648,66 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
         },
       } as never,
     });
+    const cardRow = async () => {
+      const [row] = await db
+        .select()
+        .from(chatSdkState)
+        .where(
+          and(
+            eq(chatSdkState.endpointId, ctx.endpoint.id),
+            eq(chatSdkState.stateKey, cardStateStorageKey(pub!.id)),
+          ),
+        );
+      return row;
+    };
+    const savedSelection = async () =>
+      ((await cardRow())?.value as { selectedActionIds?: string[] } | undefined)
+        ?.selectedActionIds ?? [];
+    const expireCallbackLease = (callbackId: string) =>
+      db
+        .update(chatSdkState)
+        .set({ expiresAt: new Date(Date.now() - 1_000) })
+        .where(
+          and(
+            eq(chatSdkState.endpointId, ctx.endpoint.id),
+            eq(chatSdkState.stateKey, callbackDedupeKey(callbackId)),
+          ),
+        );
+    const submit = async (callbackId: string) => {
+      await ctx.callbacks.onAction!(
+        callbackEvent(submitAction!.providerActionId, callbackId),
+      );
+      const [row] = await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(eq(issueThreadInteractions.id, question.id));
+      return row!;
+    };
+    return {
+      pub: pub!,
+      toggleUs: toggleUs!,
+      usToken: toggleUs!.payload.optionToken as string,
+      tap: (callbackId: string) =>
+        callbackEvent(toggleUs!.providerActionId, callbackId),
+      cardVersion: async () => (await cardRow())?.version ?? 0,
+      savedSelection,
+      expireCallbackLease,
+      submit,
+    };
+  }
 
-    // The first delivery saves the toggle and then waits on a slow Telegram edit.
+  /**
+   * Runs a first delivery whose Telegram edit is held, expires its dedupe
+   * lease, and starts the redelivery of the same callback_query.id. The
+   * redelivery's edit queues behind the held edit, so the held edit is
+   * released once the redelivery has written the card state.
+   */
+  async function overlapRedelivery(
+    ctx: Awaited<ReturnType<typeof seedActiveTelegramDm>>,
+    card: Awaited<ReturnType<typeof seedRegionsCard>>,
+    callbackId: string,
+    outcome: { firstEdit: "ok" | "fail"; redeliveryEdit: "ok" | "fail" },
+  ) {
     let releaseFirstEdit!: () => void;
     let firstEditStarted!: () => void;
     const firstEditGate = new Promise<void>((resolve) => {
@@ -654,80 +722,140 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
       if (editHookCalls === 1) {
         firstEditStarted();
         await firstEditGate;
+        if (outcome.firstEdit === "fail") {
+          throw new Error("Telegram editMessageText timed out");
+        }
+        return;
+      }
+      if (outcome.redeliveryEdit === "fail") {
+        throw new Error("Telegram editMessageText timed out");
       }
     };
-    ctx.providerRuntime.edits.length = 0;
-    const tap = callbackEvent(toggleUs!.providerActionId, "cb-slow-toggle-1");
-    const firstDelivery = ctx.callbacks.onAction!(tap);
-    await firstEditStartedPromise;
+    try {
+      const tap = card.tap(callbackId);
+      const firstDelivery = ctx.callbacks.onAction!(tap);
+      await firstEditStartedPromise;
+      const versionAfterFirstSave = await card.cardVersion();
+      expect(versionAfterFirstSave).toBeGreaterThan(0);
 
-    // The in-flight dedupe lease expires before the slow edit finishes.
-    await db
-      .update(chatSdkState)
-      .set({ expiresAt: new Date(Date.now() - 1_000) })
-      .where(
-        and(
-          eq(chatSdkState.endpointId, ctx.endpoint.id),
-          eq(chatSdkState.stateKey, callbackDedupeKey("cb-slow-toggle-1")),
-        ),
-      );
-
-    const cardVersion = async () => {
-      const [row] = await db
-        .select({ version: chatSdkState.version })
-        .from(chatSdkState)
-        .where(
-          and(
-            eq(chatSdkState.endpointId, ctx.endpoint.id),
-            eq(chatSdkState.stateKey, cardStateStorageKey(pub!.id)),
-          ),
-        );
-      return row?.version ?? 0;
-    };
-    const versionAfterFirstSave = await cardVersion();
-    expect(versionAfterFirstSave).toBeGreaterThan(0);
-
-    // Telegram redelivers the same callback_query.id and reclaims the lease.
-    // Its card edit queues behind the slow first edit, so release that edit
-    // once the redelivery has written the card state.
-    const redelivery = ctx.callbacks.onAction!(tap);
-    for (let i = 0; i < 200 && (await cardVersion()) <= versionAfterFirstSave; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      await card.expireCallbackLease(callbackId);
+      const redelivery = ctx.callbacks.onAction!(tap);
+      for (
+        let i = 0;
+        i < 200 && (await card.cardVersion()) <= versionAfterFirstSave;
+        i += 1
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      releaseFirstEdit();
+      await Promise.all([firstDelivery, redelivery]);
+    } finally {
+      ctx.providerRuntime.editHook = undefined;
     }
-    releaseFirstEdit();
-    await Promise.all([firstDelivery, redelivery]);
-    ctx.providerRuntime.editHook = undefined;
+  }
 
-    const [savedCard] = await db
-      .select()
-      .from(chatSdkState)
-      .where(
-        and(
-          eq(chatSdkState.endpointId, ctx.endpoint.id),
-          eq(chatSdkState.stateKey, cardStateStorageKey(pub!.id)),
-        ),
-      );
-    const usToken = toggleUs!.payload.optionToken as string;
-    expect(
-      (savedCard?.value as { selectedActionIds?: string[] }).selectedActionIds,
-    ).toEqual([usToken]);
+  it("changes a checkbox once when Telegram redelivers a tap after the dedupe lease expires during a slow edit", async () => {
+    const ctx = await seedActiveTelegramDm();
+    const card = await seedRegionsCard(ctx);
+    ctx.providerRuntime.edits.length = 0;
+
+    await overlapRedelivery(ctx, card, "cb-slow-toggle-1", {
+      firstEdit: "ok",
+      redeliveryEdit: "ok",
+    });
+
+    expect(await card.savedSelection()).toEqual([card.usToken]);
     const lastEdit = ctx.providerRuntime.edits.at(-1)?.text ?? "";
     expect(lastEdit).toContain("☑ US East");
     expect(lastEdit).not.toContain("☑ EU West");
 
     // A later redelivery after completion stays deduplicated.
-    await ctx.callbacks.onAction!(tap);
+    await ctx.callbacks.onAction!(card.tap("cb-slow-toggle-1"));
 
-    await ctx.callbacks.onAction!(
-      callbackEvent(submitAction!.providerActionId, "cb-slow-toggle-submit-1"),
-    );
-    const [answered] = await db
-      .select()
-      .from(issueThreadInteractions)
-      .where(eq(issueThreadInteractions.id, q04.id));
-    expect(answered?.status).toBe("answered");
-    expect(JSON.stringify(answered?.result)).toContain('"us"');
-    expect(JSON.stringify(answered?.result)).not.toContain('"eu"');
+    const answered = await card.submit("cb-slow-toggle-submit-1");
+    expect(answered.status).toBe("answered");
+    expect(JSON.stringify(answered.result)).toContain('"us"');
+    expect(JSON.stringify(answered.result)).not.toContain('"eu"');
+  });
+
+  it("keeps a rendered choice when a redelivered tap's card edit fails, so Submit still applies it", async () => {
+    const ctx = await seedActiveTelegramDm();
+    const card = await seedRegionsCard(ctx);
+
+    // The first delivery saves and renders the choice.
+    ctx.providerRuntime.edits.length = 0;
+    await ctx.callbacks.onAction!(card.tap("cb-rendered-then-fail-1"));
+    expect(ctx.providerRuntime.edits.at(-1)?.text ?? "").toContain("☑ US East");
+    expect(await card.savedSelection()).toEqual([card.usToken]);
+
+    // Telegram redelivers the tap after the dedupe record expired, and this
+    // time the card edit fails.
+    await card.expireCallbackLease("cb-rendered-then-fail-1");
+    ctx.providerRuntime.posts.length = 0;
+    ctx.providerRuntime.editError = new Error("Telegram editMessageText timed out");
+    try {
+      await ctx.callbacks.onAction!(card.tap("cb-rendered-then-fail-1"));
+    } finally {
+      ctx.providerRuntime.editError = null;
+    }
+    expect(
+      ctx.providerRuntime.posts.some((m) =>
+        m.text.includes("Could not update the card in Telegram"),
+      ),
+    ).toBe(true);
+
+    // The visible choice stays saved, and separate Submit applies it.
+    expect(await card.savedSelection()).toEqual([card.usToken]);
+    const answered = await card.submit("cb-rendered-then-fail-submit-1");
+    expect(answered.status).toBe("answered");
+    expect(JSON.stringify(answered.result)).toContain('"us"');
+  });
+
+  it("does not make a choice submittable when both overlapping deliveries fail to render it", async () => {
+    const ctx = await seedActiveTelegramDm();
+    const card = await seedRegionsCard(ctx);
+    ctx.providerRuntime.edits.length = 0;
+
+    await overlapRedelivery(ctx, card, "cb-both-fail-1", {
+      firstEdit: "fail",
+      redeliveryEdit: "fail",
+    });
+
+    // Neither render showed the choice, so it is not saved.
+    expect(ctx.providerRuntime.edits).toHaveLength(0);
+    expect(await card.savedSelection()).toEqual([]);
+    ctx.providerRuntime.posts.length = 0;
+    const pending = await card.submit("cb-both-fail-submit-1");
+    expect(pending.status).toBe("pending");
+    expect(
+      ctx.providerRuntime.posts.some((m) =>
+        m.text.includes("Choose at least one option"),
+      ),
+    ).toBe(true);
+
+    // The tap was released, so a later retry of the same callback applies it once.
+    await ctx.callbacks.onAction!(card.tap("cb-both-fail-1"));
+    expect(await card.savedSelection()).toEqual([card.usToken]);
+    expect(ctx.providerRuntime.edits.at(-1)?.text ?? "").toContain("☑ US East");
+  });
+
+  it("keeps the choice when the first render fails but the overlapping redelivery renders it", async () => {
+    const ctx = await seedActiveTelegramDm();
+    const card = await seedRegionsCard(ctx);
+    ctx.providerRuntime.edits.length = 0;
+
+    await overlapRedelivery(ctx, card, "cb-first-fail-1", {
+      firstEdit: "fail",
+      redeliveryEdit: "ok",
+    });
+
+    // The redelivery rendered the choice; the failed first delivery cannot
+    // roll back what is now visible.
+    expect(ctx.providerRuntime.edits.at(-1)?.text ?? "").toContain("☑ US East");
+    expect(await card.savedSelection()).toEqual([card.usToken]);
+    const answered = await card.submit("cb-first-fail-submit-1");
+    expect(answered.status).toBe("answered");
+    expect(JSON.stringify(answered.result)).toContain('"us"');
   });
 
   it("falls back to post() on Telegram 400 message-to-edit-not-found and treats message-is-not-modified as published", async () => {

@@ -117,7 +117,7 @@ export function createTelegramInteractions(
   const {
     loadCardState,
     applyCardCallbackCas,
-    rollbackCardState,
+    rollbackCardCallback,
     syncCardMessage,
   } = createTelegramCardState(persistence);
 
@@ -305,22 +305,22 @@ export function createTelegramInteractions(
             });
             await callbackClaim.complete();
           } catch {
-            // Roll back our version if nobody else updated the card since, so
-            // Submit never applies hidden choices that failed to render.
-            const rolledBack = casResult.rollback
-              ? await rollbackCardState({
-                  companyId: record.endpoint.companyId,
-                  endpointId: record.endpoint.id,
-                  publicationId: publication.id,
-                  previousState: casResult.rollback.state,
-                  writtenVersion: casResult.writtenVersion,
-                })
-              : false;
+            // A fresh change, or a redelivered one that no render has shown,
+            // is rolled back so Submit never applies a choice the user did
+            // not see. A redelivered change that an earlier render already
+            // showed is kept so Submit still applies the visible choice.
+            const rolledBack = await rollbackCardCallback({
+              companyId: record.endpoint.companyId,
+              endpointId: record.endpoint.id,
+              publicationId: publication.id,
+              update: casResult,
+            });
             if (rolledBack) {
               await callbackClaim.release();
             } else {
-              // Another concurrent tap already built on top of our CAS write,
-              // so keep this callback completed to avoid toggling twice.
+              // The change stays saved: either another tap already built on
+              // top of our CAS write, or an earlier render showed it. Keep this
+              // callback completed to avoid toggling twice.
               await callbackClaim.complete();
             }
             await sendTelegramCallbackAlert(
