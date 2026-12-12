@@ -208,7 +208,53 @@ describe("ImageGalleryModal zoom & pan", () => {
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
-  it("toggles between 100% and 200% zoom on double-click and resets when switching gallery items", async () => {
+  it("does not capture pointer or dismiss on a plain click on the image, and gives the canvas full stage dimensions for tall images", async () => {
+    const onOpenChange = vi.fn();
+    await renderModal(
+      <ImageGalleryModal
+        items={SAMPLE_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={onOpenChange}
+      />,
+    );
+
+    const stage = getZoomStage();
+    const canvas = getZoomCanvas();
+    const img = document.body.querySelector<HTMLImageElement>('img[alt="first.png"]')!;
+    expect(img).not.toBeNull();
+
+    // Definite stage dimensions so tall images resolve max-h-full without clipping
+    expect(canvas.classList.contains("w-full")).toBe(true);
+    expect(canvas.classList.contains("h-full")).toBe(true);
+
+    const setPointerCapture = vi.fn();
+    stage.setPointerCapture = setPointerCapture;
+
+    // Plain click on the image (pointerdown -> pointerup -> click without dragging)
+    await act(() => {
+      img.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 1,
+        button: 0,
+        clientX: 120,
+        clientY: 120,
+        bubbles: true,
+      }));
+      img.dispatchEvent(new PointerEvent("pointerup", {
+        pointerId: 1,
+        button: 0,
+        clientX: 120,
+        clientY: 120,
+        bubbles: true,
+      }));
+      img.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    expect(setPointerCapture).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it("toggles between 100% and 200% zoom on double-click on content and resets when switching gallery items", async () => {
     await renderModal(
       <ImageGalleryModal
         items={SAMPLE_ITEMS}
@@ -218,9 +264,9 @@ describe("ImageGalleryModal zoom & pan", () => {
       />,
     );
 
-    const canvas = getZoomCanvas();
+    const img = document.body.querySelector<HTMLImageElement>('img[alt="first.png"]')!;
     await act(() => {
-      canvas.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      img.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
     });
     expect(getResetButton().textContent).toBe("200%");
 
@@ -232,14 +278,15 @@ describe("ImageGalleryModal zoom & pan", () => {
     expect(getResetButton().textContent).toBe("100%");
     expect(getZoomCanvas().style.transform).toBe("translate(0px, 0px) scale(1)");
 
-    // Double-click to zoom in, then double-click again to reset back to 100%
+    // Double-click on the second image zooms in, then double-click again resets back to 100%
+    const secondImg = document.body.querySelector<HTMLImageElement>('img[alt="second.png"]')!;
     await act(() => {
-      getZoomCanvas().dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      secondImg.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
     });
     expect(getResetButton().textContent).toBe("200%");
 
     await act(() => {
-      getZoomCanvas().dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      secondImg.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
     });
     expect(getResetButton().textContent).toBe("100%");
   });

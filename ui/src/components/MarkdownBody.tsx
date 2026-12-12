@@ -851,7 +851,7 @@ function MarkdownBodyImpl({
     pre: ({ node: _node, children: preChildren, ...preProps }) => {
       const mermaidSource = extractMermaidSource(preChildren);
       if (mermaidSource && mediaMode === "render") {
-        return <MermaidDiagramBlock source={mermaidSource} darkMode={theme === "dark"} />;
+        return <MermaidDiagramBlock source={mermaidSource} darkMode={theme === "dark"} replayContent={replayContent} />;
       }
       const schemaBlock = mediaMode === "render" ? extractSchemaBlockSource(preChildren) : null;
       if (schemaBlock) {
@@ -1005,7 +1005,7 @@ function MarkdownBodyImpl({
       };
     }
     return map;
-  }, [theme, coordinator, linkIssueReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, mediaMode, knownPrefixes, knownPrefixSet]);
+  }, [theme, coordinator, linkIssueReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, mediaMode, replayContent, knownPrefixes, knownPrefixSet]);
 
   return (
     <div

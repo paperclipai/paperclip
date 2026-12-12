@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Maximize2 } from "lucide-react";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "../lib/utils";
 import { ImageGalleryModal, type GalleryMediaItem } from "./ImageGalleryModal";
 
@@ -12,12 +13,20 @@ function loadMermaid() {
   return mermaidLoaderPromise;
 }
 
-export function MermaidDiagramBlock({ source, darkMode }: { source: string; darkMode: boolean }) {
+export function MermaidDiagramBlock({
+  source,
+  darkMode,
+  replayContent = "customer",
+}: {
+  source: string;
+  darkMode: boolean;
+  replayContent?: "customer" | "work";
+}) {
   const renderId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const [svg, setSvg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [galleryOpen, setGalleryOpen] = useState(false);
-  const triggerRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -68,15 +77,8 @@ export function MermaidDiagramBlock({ source, darkMode }: { source: string; dark
     setGalleryOpen(true);
   }, [svg]);
 
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent<HTMLDivElement>) => {
-      if (e.key !== "Enter" && e.key !== " ") return;
-      e.preventDefault();
-      e.stopPropagation();
-      handleOpenGallery();
-    },
-    [handleOpenGallery],
-  );
+  const replayPrivacyClass =
+    replayContent === "work" ? ANALYTICS_WORK_CONTENT_CLASS : ANALYTICS_MASK_CLASS;
 
   const renderGalleryDiagram = useCallback(() => {
     if (!svg) return null;
@@ -84,11 +86,11 @@ export function MermaidDiagramBlock({ source, darkMode }: { source: string; dark
       <div
         data-gallery-content
         data-testid="mermaid-gallery-diagram"
-        className="paperclip-mermaid-gallery"
+        className={cn("paperclip-mermaid-gallery", replayPrivacyClass)}
         dangerouslySetInnerHTML={{ __html: svg }}
       />
     );
-  }, [svg]);
+  }, [replayPrivacyClass, svg]);
 
   if (!svg) {
     return (
@@ -105,21 +107,19 @@ export function MermaidDiagramBlock({ source, darkMode }: { source: string; dark
 
   return (
     <>
-      <div
+      <button
         ref={triggerRef}
-        role="button"
-        tabIndex={0}
+        type="button"
         aria-label="Expand Mermaid diagram"
         title="Click to expand and zoom"
-        className="paperclip-mermaid paperclip-mermaid-interactive group relative cursor-zoom-in focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="paperclip-mermaid paperclip-mermaid-interactive group relative block w-full text-left cursor-zoom-in focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         onClick={handleOpenGallery}
-        onKeyDown={handleKeyDown}
       >
         <span aria-hidden="true" className="paperclip-mermaid-expand-hint">
           <Maximize2 className="h-3.5 w-3.5" />
         </span>
-        <div dangerouslySetInnerHTML={{ __html: svg }} />
-      </div>
+        <span className="block" dangerouslySetInnerHTML={{ __html: svg }} />
+      </button>
       {galleryOpen ? (
         <ImageGalleryModal
           items={[galleryItem]}

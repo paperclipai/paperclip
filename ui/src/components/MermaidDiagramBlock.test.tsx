@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 
-import { act as reactAct, type ReactNode } from "react";
+import { act as reactAct, type ComponentProps, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { ThemeProvider } from "../context/ThemeContext";
 import { MarkdownBody } from "./MarkdownBody";
 
@@ -40,7 +41,10 @@ async function flushMicrotasks() {
   });
 }
 
-async function renderMarkdownClient(markdown: string) {
+async function renderMarkdownClient(
+  markdown: string,
+  props: Partial<ComponentProps<typeof MarkdownBody>> = {},
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -51,7 +55,7 @@ async function renderMarkdownClient(markdown: string) {
     root!.render(
       <QueryClientProvider client={queryClient}>
         <ThemeProvider>
-          <MarkdownBody>{markdown}</MarkdownBody>
+          <MarkdownBody {...props}>{markdown}</MarkdownBody>
         </ThemeProvider>
       </QueryClientProvider>,
     );
@@ -74,10 +78,10 @@ afterEach(async () => {
 });
 
 describe("MermaidDiagramBlock gallery integration", () => {
-  it("opens the rendered Mermaid SVG in ImageGalleryModal on click with zoom and pan controls", async () => {
+  it("opens the rendered Mermaid SVG in ImageGalleryModal from a native button with zoom controls and replay privacy mask", async () => {
     const host = await renderMarkdownClient("```mermaid\ngraph TD\n  A[Start] --> B[End]\n```");
 
-    const diagramTrigger = host.querySelector<HTMLElement>('[role="button"][aria-label="Expand Mermaid diagram"]');
+    const diagramTrigger = host.querySelector<HTMLButtonElement>('button[type="button"][aria-label="Expand Mermaid diagram"]');
     expect(diagramTrigger).not.toBeNull();
     expect(diagramTrigger?.innerHTML).toContain("Records Flow");
     expect(mockMermaid.initialize).toHaveBeenCalledWith(
@@ -91,6 +95,9 @@ describe("MermaidDiagramBlock gallery integration", () => {
     const galleryDiagram = document.body.querySelector<HTMLElement>('[data-testid="mermaid-gallery-diagram"]');
     expect(galleryDiagram).not.toBeNull();
     expect(galleryDiagram?.innerHTML).toContain("Records Flow");
+    for (const cls of ANALYTICS_MASK_CLASS.split(/\s+/)) {
+      expect(galleryDiagram?.classList.contains(cls)).toBe(true);
+    }
 
     // Verify zoom controls work inside the diagram gallery modal
     const zoomInBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Zoom in"]');
@@ -111,32 +118,31 @@ describe("MermaidDiagramBlock gallery integration", () => {
     expect(document.body.querySelector('[data-testid="mermaid-gallery-diagram"]')).toBeNull();
   });
 
-  it("opens the diagram gallery via keyboard Enter and Space", async () => {
-    const host = await renderMarkdownClient("```mermaid\ngraph LR\n  X --> Y\n```");
-
-    const diagramTrigger = host.querySelector<HTMLElement>('[role="button"][aria-label="Expand Mermaid diagram"]')!;
-    await act(() => {
-      diagramTrigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  it("carries replayContent=work privacy class into the portaled gallery diagram", async () => {
+    const host = await renderMarkdownClient("```mermaid\ngraph LR\n  X --> Y\n```", {
+      replayContent: "work",
     });
-    expect(document.body.querySelector('[data-testid="mermaid-gallery-diagram"]')).not.toBeNull();
 
-    const closeBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Close gallery"]')!;
+    const diagramTrigger = host.querySelector<HTMLButtonElement>('button[type="button"][aria-label="Expand Mermaid diagram"]')!;
     await act(() => {
-      closeBtn.click();
+      diagramTrigger.click();
     });
-    expect(document.body.querySelector('[data-testid="mermaid-gallery-diagram"]')).toBeNull();
 
-    await act(() => {
-      diagramTrigger.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
-    });
-    expect(document.body.querySelector('[data-testid="mermaid-gallery-diagram"]')).not.toBeNull();
+    const galleryDiagram = document.body.querySelector<HTMLElement>('[data-testid="mermaid-gallery-diagram"]');
+    expect(galleryDiagram).not.toBeNull();
+    for (const cls of ANALYTICS_WORK_CONTENT_CLASS.split(/\s+/)) {
+      expect(galleryDiagram?.classList.contains(cls)).toBe(true);
+    }
+    for (const cls of ANALYTICS_MASK_CLASS.split(/\s+/)) {
+      expect(galleryDiagram?.classList.contains(cls)).toBe(false);
+    }
   });
 
   it("stays non-interactive when Mermaid rendering fails", async () => {
     mockMermaid.render.mockRejectedValueOnce(new Error("Syntax error in diagram"));
     const host = await renderMarkdownClient("```mermaid\ninvalid >>>\n```");
 
-    expect(host.querySelector('[role="button"][aria-label="Expand Mermaid diagram"]')).toBeNull();
+    expect(host.querySelector('button[aria-label="Expand Mermaid diagram"]')).toBeNull();
     expect(host.textContent).toContain("Unable to render Mermaid diagram: Syntax error in diagram");
   });
 });

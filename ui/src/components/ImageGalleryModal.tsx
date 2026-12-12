@@ -194,8 +194,8 @@ export function ImageGalleryModal({
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (!isZoomable || e.button !== 0) return;
-      const target = e.target as HTMLElement | null;
-      if (target?.closest("button, a")) return;
+      const target = e.target;
+      if (target instanceof HTMLElement && target.closest("button, a")) return;
       dragStateRef.current = {
         pointerId: e.pointerId,
         startX: e.clientX,
@@ -204,7 +204,6 @@ export function ImageGalleryModal({
         originY: transform.y,
         moved: false,
       };
-      e.currentTarget.setPointerCapture?.(e.pointerId);
     },
     [isZoomable, transform.x, transform.y],
   );
@@ -217,6 +216,11 @@ export function ImageGalleryModal({
     if (!drag.moved && Math.hypot(dx, dy) >= DRAG_THRESHOLD_PX) {
       drag.moved = true;
       setIsDragging(true);
+      try {
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+      } catch {
+        // Ignore capture errors when pointer is no longer active
+      }
     }
     if (drag.moved) {
       setTransform((prev) => ({
@@ -247,6 +251,11 @@ export function ImageGalleryModal({
   const handleDoubleClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
       if (!isZoomable) return;
+      const target = e.target;
+      const onContent =
+        target === mediaRef.current ||
+        (target instanceof HTMLElement && Boolean(target.closest("[data-gallery-content]")));
+      if (!onContent) return;
       e.stopPropagation();
       setTransform((prev) => {
         if (Math.abs(prev.zoom - 1) > 0.01 || prev.x !== 0 || prev.y !== 0) {
@@ -446,7 +455,7 @@ export function ImageGalleryModal({
                 <div
                   data-gallery-zoom-canvas
                   className={cn(
-                    "flex items-center justify-center max-w-full max-h-full",
+                    "flex items-center justify-center w-full h-full",
                     !isDragging && "transition-transform duration-100 ease-out",
                   )}
                   style={{
