@@ -1,7 +1,7 @@
 import { lockSubscription } from "./plugin-availability-subscriptions.js";
 import { and, eq, isNull } from "drizzle-orm";
 import { pluginAvailabilityNotifications as notices, type Db } from "@paperclipai/db";
-import { APP_STORE_DEFINITIONS, CONNECTABLE_APP_DEFINITIONS, isConnectorFeatureEnabled, isMemoryConnectorId } from "@paperclipai/shared";
+import { appSupportsCatalogSetup, APP_STORE_DEFINITIONS, CONNECTABLE_APP_DEFINITIONS, isConnectorFeatureEnabled, isMemoryConnectorId } from "@paperclipai/shared";
 import { AGGREGATOR_APP_CATALOG, aggregatorAppIdentity } from "@paperclipai/shared/aggregator-app-catalog";
 import { instanceSettingsService } from "./instance-settings.js";
 import { loadPluginAppCatalog } from "./plugin-app-catalog.js";
@@ -12,6 +12,14 @@ export interface PluginNotice { issueId: string; pluginName: string; email: stri
 export async function availablePluginNames(db: Db) {
   const settings = await instanceSettingsService(db).getExperimental();
   const native = APP_STORE_DEFINITIONS.filter(app => isConnectorFeatureEnabled(app, settings)
+    // Match Browse's channel exceptions and keep dual-purpose tool integrations visible.
+    && (settings.enableChatConnectors
+      || ["agentmail", "github", "github-code-review-bot", "speko"].includes(app.slug)
+      || !app.methods.some(method => method.purpose === "channel")
+      || appSupportsCatalogSetup({
+        ...app,
+        methods: app.methods.filter(method => method.purpose !== "channel" && method.transport !== "chat_sdk"),
+      }))
     && (settings.enableMemoryConnectors || !isMemoryConnectorId(app.slug)));
   const plugins = await loadPluginAppCatalog(db);
   const routers = await aiConnectionRouterService(db).catalog();
