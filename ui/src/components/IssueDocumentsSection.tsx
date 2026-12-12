@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import type {
@@ -30,6 +30,7 @@ import { DocumentAnnotationsCountChip, IssueDocumentAnnotations } from "./IssueD
 import type { DocumentAnnotationTarget } from "@/api/document-annotations";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody";
 import { DocumentMarkdownBody } from "./DocumentMarkdownBody";
+import { MarkdownDocumentOutline } from "./MarkdownDocumentOutline";
 import { MarkdownEditor, type MentionOption } from "./MarkdownEditor";
 import { OutputFeedbackButtons } from "./OutputFeedbackButtons";
 import { Button } from "@/components/ui/button";
@@ -116,17 +117,16 @@ function renderFoldableBody(
   externalReferences?: MarkdownExternalReferenceMap,
   galleryTarget?: { documentKey: string; revisionId?: string; currentIssueId?: string },
 ) {
+  if (galleryTarget) {
+    return (
+      <DocumentMarkdownBody {...galleryTarget} fold className={className} softBreaks={false} externalReferences={externalReferences}>
+        {body}
+      </DocumentMarkdownBody>
+    );
+  }
   return (
     <FoldCurtain>
-      {galleryTarget ? (
-        <DocumentMarkdownBody {...galleryTarget} className={className} softBreaks={false} externalReferences={externalReferences}>
-          {body}
-        </DocumentMarkdownBody>
-      ) : (
-        <MarkdownBody className={className} softBreaks={false} externalReferences={externalReferences}>
-          {body}
-        </MarkdownBody>
-      )}
+      <MarkdownBody className={className} softBreaks={false} externalReferences={externalReferences}>{body}</MarkdownBody>
     </FoldCurtain>
   );
 }
@@ -894,8 +894,13 @@ function AccountIssueDocumentsSection({
     setDocumentLock.mutate({ key: doc.key, locked });
   }, [canManageDocumentLocks, documentConflict, draft, setDocumentLock]);
 
+  const outlineScope = useId();
+
   const handleDraftBlur = async (event: React.FocusEvent<HTMLDivElement>) => {
-    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+    const target = event.relatedTarget;
+    if (event.currentTarget.contains(target as Node | null)) return;
+    if (target instanceof Element &&
+      target.closest("[data-document-outline-control]")?.getAttribute("data-document-outline-control") === outlineScope) return;
     if (autosaveDebounceRef.current) {
       clearTimeout(autosaveDebounceRef.current);
     }
@@ -1171,19 +1176,21 @@ function AccountIssueDocumentsSection({
               placeholder="Optional title"
             />
           )}
-          <MarkdownEditor
-            value={draft.body}
-            onChange={(body) =>
-              setDraft((current) => current ? { ...current, body } : current)
-            }
-            placeholder="Markdown body"
-            bordered={false}
-            className="bg-transparent"
-            contentClassName="min-h-(--sz-220px) text-sm leading-7"
-            mentions={mentions}
-            imageUploadHandler={imageUploadHandler}
-            onSubmit={() => void commitDraft(draft, { clearAfterSave: false, trackAutosave: false })}
-          />
+          <MarkdownDocumentOutline editScope={outlineScope}>
+            <MarkdownEditor
+              value={draft.body}
+              onChange={(body) =>
+                setDraft((current) => current ? { ...current, body } : current)
+              }
+              placeholder="Markdown body"
+              bordered={false}
+              className="bg-transparent"
+              contentClassName="min-h-(--sz-220px) text-sm leading-7"
+              mentions={mentions}
+              imageUploadHandler={imageUploadHandler}
+              onSubmit={() => void commitDraft(draft, { clearAfterSave: false, trackAutosave: false })}
+            />
+          </MarkdownDocumentOutline>
           <div className="flex items-center justify-end gap-2">
             <Button variant="outline" size="sm" onClick={cancelDraft}>
               <X className="mr-1.5 h-3.5 w-3.5" />
@@ -1520,25 +1527,27 @@ function AccountIssueDocumentsSection({
                       const renderedDocumentBody = waitingForLinkedRevision && !activeDraft ? null : isHistoricalPreview ? (
                         renderFoldableBody(displayedBody, documentBodyContentClassName, externalReferences, { documentKey: doc.key, revisionId: galleryRevisionId, currentIssueId: issue?.id })
                       ) : activeDraft ? (
-                        <MarkdownEditor
-                          value={displayedBody}
-                          onChange={(body) => {
-                            markDocumentDirty(doc.key);
-                            setDraft((current) => {
-                              if (current && current.key === doc.key && !current.isNew) {
-                                return { ...current, body };
-                              }
-                              return current;
-                            });
-                          }}
-                          placeholder="Markdown body"
-                          bordered={false}
-                          className="bg-transparent"
-                          contentClassName={documentBodyContentClassName}
-                          mentions={mentions}
-                          imageUploadHandler={imageUploadHandler}
-                          onSubmit={() => void commitDraft(activeDraft ?? draft, { clearAfterSave: false, trackAutosave: true })}
-                        />
+                        <MarkdownDocumentOutline editScope={outlineScope}>
+                          <MarkdownEditor
+                            value={displayedBody}
+                            onChange={(body) => {
+                              markDocumentDirty(doc.key);
+                              setDraft((current) => {
+                                if (current && current.key === doc.key && !current.isNew) {
+                                  return { ...current, body };
+                                }
+                                return current;
+                              });
+                            }}
+                            placeholder="Markdown body"
+                            bordered={false}
+                            className="bg-transparent"
+                            contentClassName={documentBodyContentClassName}
+                            mentions={mentions}
+                            imageUploadHandler={imageUploadHandler}
+                            onSubmit={() => void commitDraft(activeDraft ?? draft, { clearAfterSave: false, trackAutosave: true })}
+                          />
+                        </MarkdownDocumentOutline>
                       ) : (
                         renderFoldableBody(displayedBody, documentBodyContentClassName, externalReferences, { documentKey: doc.key, revisionId: galleryRevisionId, currentIssueId: issue?.id })
                       );
