@@ -30,7 +30,18 @@ The `process` adapter executes arbitrary shell commands. Use it for simple scrip
 1. Paperclip spawns the configured command as a child process
 2. Standard Paperclip environment variables are injected (`PAPERCLIP_AGENT_ID`, `PAPERCLIP_API_KEY`, etc.)
 3. The process runs to completion
-4. Exit code determines success/failure
+4. The exit code reports whether the command succeeded
+
+## Record the Task Outcome
+
+When a run has a task, use the Paperclip API to record the outcome before the script exits:
+
+- Post a task comment that says what the script did. If the task is complete and no change was needed, say what the script checked and why no change was needed.
+- Record the task's next state. For completed work, set the task to done. Paperclip still applies any configured review or approval stages. For unfinished work that cannot continue, record the blocker or request the input the script needs.
+
+An exit code of zero records a successful command. Paperclip reads the task comment and task state separately. For a wake that requires a comment, a successful run without one can trigger a `missing_issue_comment` follow-up. If a successful legacy run leaves the task open with no recorded outcome or active next step, Paperclip can also schedule an `issue_disposition_repair` run. Both follow-ups can invoke the same script again. Check the current task state before repeating an external operation.
+
+These task checks apply only to runs associated with a task. See the [Issues API](/api/issues) for the comment and status update requests.
 
 ## Example
 
