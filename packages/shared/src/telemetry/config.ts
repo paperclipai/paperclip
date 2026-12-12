@@ -63,15 +63,16 @@ function isCI(): boolean {
   return CI_ENV_VARS.some((key) => process.env[key] === "true" || process.env[key] === "1");
 }
 
+export function isTelemetryOptOutRequested(): boolean {
+  return process.env.PAPERCLIP_TELEMETRY_DISABLED === "1" || process.env.DO_NOT_TRACK === "1";
+}
+
 export function resolveTelemetryConfig(
   fileConfig?: { enabled?: boolean } & TelemetryConfigOverrides,
 ): TelemetryConfig {
   const caps = resolveCaps(fileConfig);
 
-  if (process.env.PAPERCLIP_TELEMETRY_DISABLED === "1") {
-    return { enabled: false, ...caps };
-  }
-  if (process.env.DO_NOT_TRACK === "1") {
+  if (isTelemetryOptOutRequested()) {
     return { enabled: false, ...caps };
   }
   if (isCI()) {

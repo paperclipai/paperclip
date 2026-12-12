@@ -49,6 +49,7 @@ import { bootstrapCeoInvite } from "./auth-bootstrap-ceo.js";
 import { printPaperclipCliBanner } from "../utils/banner.js";
 import {
   getTelemetryClient,
+  isTelemetryOptOutRequested,
   trackInstallStarted,
   trackInstallCompleted,
 } from "../telemetry.js";
@@ -710,7 +711,7 @@ export async function onboard(opts: OnboardOptions): Promise<void> {
     server,
     auth,
     telemetry: {
-      enabled: true,
+      enabled: !isTelemetryOptOutRequested(),
     },
     storage,
     secrets,
