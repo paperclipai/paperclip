@@ -919,4 +919,173 @@ function signWebhook(
     expect(stillOwnedByCompanyA).toHaveLength(1);
     expect(stillOwnedByCompanyA[0]?.companyId).toBe(h.companyId);
   });
+
+  it("serializes concurrent phone-number claims before mutating Speko and avoids deadlock on crossed swaps", async () => {
+    const h = await createHarness();
+    const secondEndpointId = randomUUID();
+    const secondAppId = randomUUID();
+    const secondConnId = randomUUID();
+    const secondProviderAgentId = `agent_${randomUUID().slice(0, 8)}`;
+    const thirdEndpointId = randomUUID();
+    const thirdAppId = randomUUID();
+    const thirdConnId = randomUUID();
+    const thirdProviderAgentId = `agent_${randomUUID().slice(0, 8)}`;
+    const secondNumberId = `pn_swap_${++seq}_${randomUUID().slice(0, 6)}`;
+    const secondPhoneNumber = `+1201555${String(1000 + seq).slice(-4)}`;
+
+    for (const [epId, appId, connId, name] of [
+      [secondEndpointId, secondAppId, secondConnId, "Speko Race B"],
+      [thirdEndpointId, thirdAppId, thirdConnId, "Speko Race C"],
+    ] as const) {
+      await db.insert(toolApplications).values({
+        id: appId,
+        companyId: h.companyId,
+        applicationKey: `chat:speko:${epId}`,
+        name,
+        type: "chat",
+        status: "active",
+      });
+      await db.insert(toolConnections).values({
+        id: connId,
+        companyId: h.companyId,
+        applicationId: appId,
+        name,
+        uid: epId,
+        connectionPurpose: "channel",
+        transport: "voice",
+        config: { provider: "speko" },
+        status: "active",
+        enabled: true,
+      });
+      await db.insert(chatEndpoints).values({
+        id: epId,
+        companyId: h.companyId,
+        connectionId: connId,
+        provider: "speko",
+        providerAccountId: h.providerAccountId,
+        publicId: randomBytes(32).toString("base64url"),
+        assignedAgentId: h.agentId,
+        status: "active",
+        setup: { step: "complete", runtimeGeneration: 1 } as InternalSetupState,
+      });
+    }
+
+    // Disable Endpoint A's number so both B and C race to claim it concurrently.
+    await db
+      .update(chatVoicePhoneLines)
+      .set({ enabled: false })
+      .where(and(eq(chatVoicePhoneLines.companyId, h.companyId), eq(chatVoicePhoneLines.endpointId, h.endpointId)));
+
+    // Barrier ensures both concurrent requests finish listPhoneNumbers() before either enters the DB transaction.
+    let listArrivals = 0;
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+    let spekoAssignedA: string | null = null;
+    let spekoAssignedB: string | null = null;
+    const assignedCalls: Array<{ numberId: string; agentId: string }> = [];
+
+    const listNumbers = vi.fn(async () => {
+      listArrivals += 1;
+      if (listArrivals === 2) releaseBarrier();
+      if (listArrivals <= 2) await barrier;
+      return [
+        {
+          id: h.providerNumberId,
+          organizationId: h.providerAccountId,
+          e164: h.phoneNumber,
+          label: "Line 1",
+          agentId: spekoAssignedA,
+          routeToBrokerId: null,
+          suspendedAt: null,
+          direction: "both" as const,
+          setupStatus: { status: "ready" as const, inboundReady: true, outboundReady: true, issues: [] },
+        },
+        {
+          id: secondNumberId,
+          organizationId: h.providerAccountId,
+          e164: secondPhoneNumber,
+          label: "Line 2",
+          agentId: spekoAssignedB,
+          routeToBrokerId: null,
+          suspendedAt: null,
+          direction: "both" as const,
+          setupStatus: { status: "ready" as const, inboundReady: true, outboundReady: true, issues: [] },
+        },
+      ];
+    });
+    const assignNumber = vi.fn(async (numberId: string, targetAgentId: string) => {
+      assignedCalls.push({ numberId, agentId: targetAgentId });
+      if (numberId === h.providerNumberId) spekoAssignedA = targetAgentId;
+      if (numberId === secondNumberId) spekoAssignedB = targetAgentId;
+    });
+
+    const service = voiceSessionService(db, {
+      allowLocalBoard: true,
+      credentials: async (endpoint) => ({
+        apiKey: "sk_test",
+        agentId: endpoint.id === secondEndpointId
+          ? secondProviderAgentId
+          : endpoint.id === thirdEndpointId
+            ? thirdProviderAgentId
+            : h.providerAgentId,
+        signingSecret: h.signingSecret,
+      }),
+      provider: () => ({ ...h.mockProvider, listPhoneNumbers: listNumbers, assignPhoneNumber: assignNumber }) as unknown as ReturnType<typeof createSpekoProvider>,
+      onQuestionAnswered: vi.fn(),
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as unknown as { actor: { type: "board"; userId: string; source: "local_implicit"; isInstanceAdmin: true } }).actor = {
+        type: "board",
+        userId: h.callerId,
+        source: "local_implicit",
+        isInstanceAdmin: true,
+      };
+      next();
+    });
+    app.use("/api", voiceSessionRoutes(db, service));
+    app.use(errorHandler);
+
+    // 1. Concurrent claim race: exactly one 200, one 409, and Speko assignPhoneNumber called once for the DB winner.
+    const [raceB, raceC] = await Promise.all([
+      request(app).put(`/api/companies/${h.companyId}/voice-phone/${secondEndpointId}`).send({ numberId: h.providerNumberId, enabled: true }),
+      request(app).put(`/api/companies/${h.companyId}/voice-phone/${thirdEndpointId}`).send({ numberId: h.providerNumberId, enabled: true }),
+    ]);
+    const statuses = [raceB.status, raceC.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 409]);
+    expect(assignedCalls).toHaveLength(1);
+    const [winnerRow] = await db
+      .select()
+      .from(chatVoicePhoneLines)
+      .where(eq(chatVoicePhoneLines.providerNumberId, h.providerNumberId));
+    const expectedWinnerAgent = winnerRow?.endpointId === secondEndpointId ? secondProviderAgentId : thirdProviderAgentId;
+    expect(assignedCalls[0]).toEqual({ numberId: h.providerNumberId, agentId: expectedWinnerAgent });
+
+    // 2. Concurrent crossed swap: B owns disabled number 1, C owns disabled number 2; swap concurrently with zero deadlocks.
+    await db.delete(chatVoicePhoneLines).where(eq(chatVoicePhoneLines.companyId, h.companyId));
+    await db.insert(chatVoicePhoneLines).values([
+      { companyId: h.companyId, endpointId: secondEndpointId, providerNumberId: h.providerNumberId, phoneNumber: h.phoneNumber, enabled: false, guestIntake: false },
+      { companyId: h.companyId, endpointId: thirdEndpointId, providerNumberId: secondNumberId, phoneNumber: secondPhoneNumber, enabled: false, guestIntake: false },
+    ]);
+    spekoAssignedA = null;
+    spekoAssignedB = null;
+
+    const [swapB, swapC] = await Promise.all([
+      request(app).put(`/api/companies/${h.companyId}/voice-phone/${secondEndpointId}`).send({ numberId: secondNumberId, enabled: false }),
+      request(app).put(`/api/companies/${h.companyId}/voice-phone/${thirdEndpointId}`).send({ numberId: h.providerNumberId, enabled: false }),
+    ]);
+    expect(swapB.status).toBe(200);
+    expect(swapC.status).toBe(200);
+
+    const swappedRows = await db
+      .select()
+      .from(chatVoicePhoneLines)
+      .where(eq(chatVoicePhoneLines.companyId, h.companyId));
+    expect(swappedRows.find((r) => r.endpointId === secondEndpointId)?.providerNumberId).toBe(secondNumberId);
+    expect(swappedRows.find((r) => r.endpointId === thirdEndpointId)?.providerNumberId).toBe(h.providerNumberId);
+  });
 });
