@@ -253,7 +253,7 @@ describeEmbeddedPostgres("attention retention failed_run against PostgreSQL", ()
           );
           expect(rCtxJoinNode, `${label} ${mode} should join r_ctx outside Limit`).toBeDefined();
           if (label === "unscoped") {
-            const innerPageLimit = limitNodes.find((limitNode) =>
+            const innerPageLimit = limitNodes.findLast((limitNode) =>
               collectPlanNodes(limitNode).some(
                 (child) => child["Relation Name"] === "heartbeat_runs" && child.Alias === "r",
               ),
