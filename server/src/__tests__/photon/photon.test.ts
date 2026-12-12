@@ -951,4 +951,34 @@ describe("Photon native prompts and media", () => {
     oversized.writeUInt32BE(100_000, at + 8);
     expect(() => validateHeifDimensions(oversized)).toThrow("pixel limit");
   });
+  it("strips Apple Messages U+FFFC attachment placeholders from inbound message text", () => {
+    const f = photonFixture();
+    const baseRaw = {
+      guid: "msg-fffc-1",
+      chatGuids: ["any;-;+15550001111"],
+      isFromMe: false,
+      isSystemMessage: false,
+      isServiceMessage: false,
+      dateCreated: new Date().toISOString(),
+      sender: { address: "+15550001111", service: "iMessage" },
+      paperclipIsGroup: false,
+    };
+    const attachmentOnly = f.adapter.parseMessage({
+      ...baseRaw,
+      content: { text: "\uFFFC", attachments: [] },
+    } as never);
+    expect(attachmentOnly.text).toBe("");
+    const captioned = f.adapter.parseMessage({
+      ...baseRaw,
+      guid: "msg-fffc-2",
+      content: { text: "\uFFFC Look at this photo", attachments: [] },
+    } as never);
+    expect(captioned.text).toBe("Look at this photo");
+    const plain = f.adapter.parseMessage({
+      ...baseRaw,
+      guid: "msg-fffc-3",
+      content: { text: "Normal message", attachments: [] },
+    } as never);
+    expect(plain.text).toBe("Normal message");
+  });
 });
