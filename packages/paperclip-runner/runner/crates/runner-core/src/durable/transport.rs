@@ -403,12 +403,16 @@ fn configure_prp_tcp_stream(stream: &TcpStream) -> io::Result<()> {
 fn validate_listener_authority(authority: &str) -> Result<SocketAddr, DurableRunnerError> {
     let address: SocketAddr = authority.parse().map_err(|_| {
         DurableRunnerError::invalid(
-            "runner listener address must be 0.0.0.0 with a port in 1..=65535",
+            "runner listener address must be 0.0.0.0 or 127.0.0.1 with a port in 1..=65535",
         )
     })?;
-    if !address.is_ipv4() || !address.ip().is_unspecified() || address.port() == 0 {
+    let allowed_ipv4 = match address.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_unspecified() || ip == std::net::Ipv4Addr::LOCALHOST,
+        std::net::IpAddr::V6(_) => false,
+    };
+    if !allowed_ipv4 || address.port() == 0 {
         return Err(DurableRunnerError::invalid(
-            "runner listener address must be 0.0.0.0 with a port in 1..=65535",
+            "runner listener address must be 0.0.0.0 or 127.0.0.1 with a port in 1..=65535",
         ));
     }
     Ok(address)
@@ -2955,5 +2959,27 @@ mod tests {
         assert!(final_state.pending_terminal_delivery.is_none());
         assert_eq!(final_state.reconnect_count, 1);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn listener_authority_accepts_loopback_and_rejects_other_addresses() {
+        assert_eq!(
+            validate_listener_authority("127.0.0.1:43128").unwrap(),
+            "127.0.0.1:43128".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            validate_listener_authority("0.0.0.0:43127").unwrap(),
+            "0.0.0.0:43127".parse::<SocketAddr>().unwrap()
+        );
+        for invalid in [
+            "127.0.0.1:0",
+            "0.0.0.0:0",
+            "127.0.0.2:43128",
+            "192.168.1.50:43128",
+            "[::1]:43128",
+            "[::]:43128",
+        ] {
+            assert!(validate_listener_authority(invalid).is_err(), "{invalid}");
+        }
     }
 }

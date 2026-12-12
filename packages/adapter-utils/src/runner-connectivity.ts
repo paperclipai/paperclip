@@ -1,4 +1,6 @@
 import type { AdapterExecutionTarget } from "./execution-target.js";
+import type { SshRemoteExecutionSpec } from "./ssh.js";
+import { acquireSshRunnerIngress, hasSshTunnelSpec } from "./ssh-runner-tunnel.js";
 
 export const PAPERCLIP_RUNNER_INGRESS_PORT = 43_127;
 export const PAPERCLIP_RUNNER_CONNECT_PATH_PREFIX = "/api/runner/v1/connect";
@@ -9,7 +11,7 @@ export interface SecretHeader {
 }
 
 export interface RunnerIngressEndpoint {
-  readonly kind: "authenticated_websocket";
+  readonly kind: "authenticated_websocket" | "ssh_loopback_websocket";
   readonly websocketUrl: string;
   readonly secretHeaders: readonly SecretHeader[];
   readonly generation: string;
@@ -30,6 +32,13 @@ export type PaperclipRunnerTransport =
   | {
       readonly mode: "provider_ingress";
       readonly listenAddress: "0.0.0.0";
+      readonly listenPort: number;
+      readonly listenPath: string;
+      readonly ingress: RunnerIngressEndpoint;
+    }
+  | {
+      readonly mode: "ssh_tunnel";
+      readonly listenAddress: "127.0.0.1";
       readonly listenPort: number;
       readonly listenPath: string;
       readonly ingress: RunnerIngressEndpoint;
@@ -116,6 +125,10 @@ export async function resolvePaperclipRunnerTransport(input: {
     port: number;
     path: string;
   }) => Promise<RunnerIngressEndpoint>;
+  acquireSshRunnerIngress?: (input: {
+    spec: SshRemoteExecutionSpec;
+    path: string;
+  }) => Promise<{ remotePort: number; ingress: RunnerIngressEndpoint }>;
 } & RunnerIngressAuthorization): Promise<PaperclipRunnerTransport> {
   if (input.target.kind === "local") {
     return { mode: "local_loopback", connectUrl: input.localConnectUrl };
@@ -177,6 +190,22 @@ export async function resolvePaperclipRunnerTransport(input: {
       ...(input.runnerCaBundlePath
         ? { caBundlePath: input.runnerCaBundlePath }
         : {}),
+    };
+  }
+
+  if (input.target.transport === "ssh" && hasSshTunnelSpec(input.target.spec)) {
+    const path = connectPath(input.runId);
+    const acquire = input.acquireSshRunnerIngress ?? acquireSshRunnerIngress;
+    const { remotePort, ingress } = await acquire({
+      spec: input.target.spec,
+      path,
+    });
+    return {
+      mode: "ssh_tunnel",
+      listenAddress: "127.0.0.1",
+      listenPort: remotePort,
+      listenPath: path,
+      ingress,
     };
   }
 

@@ -6199,6 +6199,24 @@ describe("remote runner build metadata", () => {
         "listen_ws",
       ),
     ).toThrow("runner_remote_transport_capability_missing:listen_ws");
+    expect(() =>
+      assertRemoteRunnerBuildMetadata(
+        {
+          ...current,
+          prpTransportModes: ["dial_ws_loopback", "dial_wss", "listen_ws"],
+        },
+        "listen_ws_loopback",
+      ),
+    ).toThrow("runner_remote_transport_capability_missing:listen_ws_loopback");
+    expect(() =>
+      assertRemoteRunnerBuildMetadata(
+        {
+          ...current,
+          prpTransportModes: ["dial_ws_loopback", "dial_wss", "listen_ws", "listen_ws_loopback"],
+        },
+        "listen_ws_loopback",
+      ),
+    ).not.toThrow();
   });
 });
 
@@ -6210,6 +6228,21 @@ describe("remote runner transport authorization", () => {
     remoteCwd: "/workspace",
     leaseId: "lease-1",
     effectiveCapabilities: { runnerWebSocketIngress: true },
+  } as const;
+  const sshTarget = {
+    kind: "remote",
+    transport: "ssh",
+    remoteCwd: "/workspace",
+    spec: {
+      host: "100.64.0.10",
+      port: 22,
+      username: "runner",
+      remoteWorkspacePath: "/workspace",
+      remoteCwd: "/workspace",
+      privateKey: null,
+      knownHosts: null,
+      strictHostKeyChecking: true,
+    },
   } as const;
 
   it("fails before selecting sandbox ingress for an unauthorized run", () => {
@@ -6228,6 +6261,22 @@ describe("remote runner transport authorization", () => {
         runnerIngressAuthorized: true,
       }),
     ).toBe("listen_ws");
+  });
+
+  it("selects listen_ws_loopback for SSH targets without a public URL and dial_wss when configured", () => {
+    expect(
+      resolveRemoteRunnerTransportMode({
+        target: sshTarget as never,
+        runnerIngressAuthorized: false,
+      }),
+    ).toBe("listen_ws_loopback");
+    expect(
+      resolveRemoteRunnerTransportMode({
+        target: sshTarget as never,
+        runnerIngressAuthorized: false,
+        runnerPublicUrl: "wss://core.example",
+      }),
+    ).toBe("dial_wss");
   });
 });
 

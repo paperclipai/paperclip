@@ -147,9 +147,15 @@ export class WsJsonWireConnection implements PrpWireConnection {
 
 function validateEndpoint(endpoint: RunnerIngressEndpoint): void {
   const url = new URL(endpoint.websocketUrl);
+  const validAuthenticated =
+    endpoint.kind === "authenticated_websocket" && url.protocol === "wss:";
+  const validSshLoopback =
+    endpoint.kind === "ssh_loopback_websocket" &&
+    url.protocol === "ws:" &&
+    url.hostname === "127.0.0.1" &&
+    endpoint.secretHeaders.length === 0;
   if (
-    endpoint.kind !== "authenticated_websocket" ||
-    url.protocol !== "wss:" ||
+    (!validAuthenticated && !validSshLoopback) ||
     url.username ||
     url.password ||
     url.search ||

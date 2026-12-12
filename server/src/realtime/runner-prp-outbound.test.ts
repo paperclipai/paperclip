@@ -660,4 +660,55 @@ describe("runner provider-ingress WebSocket wire", () => {
       vi.useRealTimers();
     }
   });
+
+  it("accepts ssh_loopback_websocket on 127.0.0.1 and rejects non-loopback or header-bearing endpoints", async () => {
+    const valid = {
+      kind: "ssh_loopback_websocket" as const,
+      websocketUrl: "ws://127.0.0.1:54321/api/runner/v1/connect/run-ssh",
+      secretHeaders: [],
+      generation: "ssh-tunnel-1",
+      refresh: async () => valid,
+      close: async () => undefined,
+    };
+    let active = 0;
+    const attachWireConnection = vi.fn((wire: WsJsonWireConnection) => {
+      active += 1;
+      wire.onClose(() => { active -= 1; });
+      return { isAuthenticated: () => true };
+    });
+    const handle = connectRunnerPrpIngress({
+      authority: {
+        attachWireConnection,
+        activeRunnerConnectionCount: () => active,
+      } as unknown as DurablePrpControlPlane,
+      endpoint: valid,
+      startupDeadlineMs: 5_000,
+      recoveryGraceMs: 0,
+    });
+    void handle.failure.catch(() => undefined);
+    await handle.ready;
+    expect(attachWireConnection).toHaveBeenCalledOnce();
+    await handle.close();
+
+    for (const invalid of [
+      { ...valid, websocketUrl: "ws://192.168.1.50:54321/api/runner/v1/connect/run-ssh" },
+      { ...valid, websocketUrl: "ws://localhost:54321/api/runner/v1/connect/run-ssh" },
+      { ...valid, websocketUrl: "wss://127.0.0.1:54321/api/runner/v1/connect/run-ssh" },
+      { ...valid, secretHeaders: [{ name: "Authorization", value: "unexpected" }] },
+      { ...valid, websocketUrl: "ws://127.0.0.1:54321/api/runner/v1/connect/run-ssh?bad=1" },
+    ]) {
+      const rejected = connectRunnerPrpIngress({
+        authority: {
+          attachWireConnection: vi.fn(),
+          activeRunnerConnectionCount: () => 0,
+        } as unknown as DurablePrpControlPlane,
+        endpoint: invalid,
+        startupDeadlineMs: 0,
+        recoveryGraceMs: 0,
+      });
+      void rejected.failure.catch(() => undefined);
+      await expect(rejected.ready).rejects.toMatchObject({ code: "runner_ingress_unavailable" });
+      await rejected.close();
+    }
+  });
 });

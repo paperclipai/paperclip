@@ -284,3 +284,66 @@ it("validates connectivity before resolving provider artifacts without acquiring
   expect(prepare).toHaveBeenCalledExactlyOnceWith("listen_ws");
   expect(transport.connect).not.toHaveBeenCalled();
 });
+
+it("selects listen_ws_loopback and SSH tunnel for complete SSH targets when no public URL is configured", async () => {
+  const fullSsh = {
+    kind: "remote",
+    transport: "ssh",
+    remoteCwd: "/workspace",
+    spec: {
+      host: "100.64.0.10",
+      port: 22,
+      username: "runner",
+      remoteWorkspacePath: "/workspace",
+      remoteCwd: "/workspace",
+      privateKey: null,
+      knownHosts: null,
+      strictHostKeyChecking: true,
+    },
+  } as AdapterExecutionTarget;
+  const tunnelEndpoint: RunnerIngressEndpoint = {
+    kind: "ssh_loopback_websocket",
+    websocketUrl: "ws://127.0.0.1:54321/api/runner/v1/connect/run-a",
+    secretHeaders: [],
+    generation: "ssh-tunnel-1",
+    refresh: vi.fn(),
+    close: vi.fn(async () => {}),
+  };
+  const acquireSshRunnerIngress = vi.fn(async () => ({
+    remotePort: 43128,
+    ingress: tunnelEndpoint,
+  }));
+  const prepare = vi.fn(async () => {});
+  let started!: () => void;
+  const processStarted = new Promise<void>(resolve => { started = resolve; });
+
+  await prepareNativeRemoteRunner({ target: fullSsh, runId: "run-a", prepareRemote: prepare });
+  expect(prepare).toHaveBeenCalledExactlyOnceWith("listen_ws_loopback");
+  expect(acquireSshRunnerIngress).not.toHaveBeenCalled();
+
+  prepare.mockClear();
+  const driver = createNativeRunnerExecutionDriver({
+    target: fullSsh,
+    binding,
+    prepareRemote: prepare,
+    processStarted,
+    acquireSshRunnerIngress,
+  });
+  const connection = await driver.controlPlaneRegistration!(authority);
+  expect(prepare).toHaveBeenCalledExactlyOnceWith("listen_ws_loopback");
+  expect(prepare.mock.invocationCallOrder[0]).toBeLessThan(acquireSshRunnerIngress.mock.invocationCallOrder[0]);
+  expect(connection.connection).toEqual({
+    mode: "listen",
+    listenAddress: "127.0.0.1",
+    listenPort: 43128,
+    listenPath: "/api/runner/v1/connect/run-a",
+  });
+  await connection.activate!();
+  expect(transport.connect).not.toHaveBeenCalled();
+  started();
+  await connection.ready!();
+  expect(transport.connect).toHaveBeenCalledWith(expect.objectContaining({ authority, endpoint: tunnelEndpoint }));
+  expect(transport.register).not.toHaveBeenCalled();
+  await connection.release();
+  expect(transport.connect.mock.results[0].value.close).toHaveBeenCalledOnce();
+});
