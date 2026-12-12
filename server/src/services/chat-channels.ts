@@ -1247,7 +1247,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                       })
                   : undefined,
               onReaction:
-                record.endpoint.capabilities.reactions === true
+                record.endpoint.capabilities.reactions === true ||
+                CAPABILITIES[record.endpoint.provider]?.reactions === true
                   ? (event) => handleReaction(event, context)
                   : undefined,
               // Dynamic options remain unregistered. Native question buttons and
