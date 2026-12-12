@@ -5,6 +5,8 @@ import {
 } from "../constants.js";
 import { objectWithoutDefaults } from "./partial.js";
 
+const COMPANY_ISSUE_PREFIX_RE = /^[A-Z]{1,10}$/;
+
 const logoAssetIdSchema = z.string().guid().nullable().optional();
 const feedbackDataSharingTermsVersionSchema = z.string().min(1).nullable().optional();
 
@@ -35,6 +37,7 @@ export const updateCompanySchema = objectWithoutDefaults(
     .partial()
     .extend({
       status: z.enum(COMPANY_STATUSES).optional(),
+      issuePrefix: z.string().trim().toUpperCase().regex(COMPANY_ISSUE_PREFIX_RE).optional(),
       spentMonthlyCents: z.number().int().nonnegative().optional(),
       // PAP-749 task 1d-lite: the default decision owner (a user). `null` clears
       // it, sending ownerless cards back to Unassigned.

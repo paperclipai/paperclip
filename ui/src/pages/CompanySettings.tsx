@@ -54,6 +54,7 @@ export function CompanySettings() {
   // General settings local state
   const [companyName, setCompanyName] = useState("");
   const [description, setDescription] = useState("");
+  const [issuePrefix, setIssuePrefix] = useState("");
   const [logoUrl, setLogoUrl] = useState("");
   const [logoUploadError, setLogoUploadError] = useState<string | null>(null);
   const [governance, setGovernance] = useState<InteractionResolverGovernance>({});
@@ -64,31 +65,39 @@ export function CompanySettings() {
   // wipe an unsaved name or description draft.
   const savedName = selectedCompany?.name ?? null;
   const savedDescription = selectedCompany?.description ?? "";
+  const savedIssuePrefix = selectedCompany?.issuePrefix ?? "";
   const savedLogoUrl = selectedCompany?.logoUrl ?? "";
   const savedGovernance = selectedCompany?.interactionResolverGovernance;
   useEffect(() => {
     if (savedName === null) return;
     setCompanyName(savedName);
     setDescription(savedDescription);
-  }, [selectedCompanyId, savedName, savedDescription]);
+    setIssuePrefix(savedIssuePrefix);
+  }, [selectedCompanyId, savedName, savedDescription, savedIssuePrefix]);
   useEffect(() => {
     if (savedName === null) return;
     setLogoUrl(savedLogoUrl);
     setGovernance(savedGovernance ?? {});
   }, [selectedCompanyId, savedName, savedLogoUrl, savedGovernance]);
 
+  const issuePrefixDirty = !!selectedCompany && issuePrefix !== selectedCompany.issuePrefix;
   const generalDirty =
     !!selectedCompany &&
     (companyName !== selectedCompany.name ||
-      description !== (selectedCompany.description ?? ""));
+      description !== (selectedCompany.description ?? "") ||
+      issuePrefixDirty);
 
   const generalMutation = useMutation({
     mutationFn: (data: {
       name: string;
       description: string | null;
+      issuePrefix?: string;
     }) => companiesApi.update(selectedCompanyId!, data),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    onSuccess: async (company, data) => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+      if (data.issuePrefix !== undefined) {
+        navigate(`/${company.issuePrefix}/company/settings`, { replace: true });
+      }
     }
   });
 
@@ -257,9 +266,16 @@ export function CompanySettings() {
   }
 
   function handleSaveGeneral() {
+    if (issuePrefixDirty) {
+      const confirmed = window.confirm(
+        `Change the task ID prefix to ${issuePrefix}? Existing task IDs are renumbered and old task links stop resolving.`
+      );
+      if (!confirmed) return;
+    }
     generalMutation.mutate({
       name: companyName.trim(),
-      description: description.trim() || null
+      description: description.trim() || null,
+      ...(issuePrefixDirty ? { issuePrefix } : {})
     });
   }
 
@@ -290,6 +306,20 @@ export function CompanySettings() {
               </p>
             )}
           </Field>
+          {!isCloudManaged && (
+            <Field
+              label="Task ID prefix"
+              hint="The short code at the start of task IDs and organization URLs."
+            >
+              <input
+                className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                type="text"
+                value={issuePrefix}
+                maxLength={10}
+                onChange={(e) => setIssuePrefix(e.target.value.toUpperCase().replace(/[^A-Z]/g, ""))}
+              />
+            </Field>
+          )}
           <Field
             label="Description"
             hint="Optional description shown in the organization profile."
@@ -369,7 +399,7 @@ export function CompanySettings() {
           <Button
             size="sm"
             onClick={handleSaveGeneral}
-            disabled={generalMutation.isPending || !companyName.trim()}
+            disabled={generalMutation.isPending || !companyName.trim() || !issuePrefix}
           >
             {generalMutation.isPending ? "Saving..." : "Save changes"}
           </Button>

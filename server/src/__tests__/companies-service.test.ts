@@ -1189,6 +1189,128 @@ describeEmbeddedPostgres("companyService", () => {
         issues: ["ACM-1", "ACM-12", null],
       });
     });
+
+    describe("explicit issue prefix", () => {
+      beforeEach(() => {
+        delete process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
+      });
+
+      it("sets the requested prefix and re-keys issue identifiers", async () => {
+        const companyId = await seedCompanyWithWork("Acme Robotics", "ACM");
+
+        const updated = await companyService(db).update(companyId, { issuePrefix: "ROBO" }, TEST_ACTOR);
+
+        expect(updated).toMatchObject({ name: "Acme Robotics", issuePrefix: "ROBO" });
+        await expect(readIdentifiers(companyId)).resolves.toEqual({
+          issues: ["ROBO-1", "ROBO-12", null],
+        });
+
+        const logged = await db
+          .select({ details: activityLog.details })
+          .from(activityLog)
+          .where(and(
+            eq(activityLog.companyId, companyId),
+            eq(activityLog.action, "company.updated"),
+          ));
+        expect(logged).toHaveLength(1);
+        expect(logged[0]).toMatchObject({
+          details: {
+            source: "company_settings",
+            reason: "issue_prefix_set",
+            previousIssuePrefix: "ACM",
+            issuePrefix: "ROBO",
+            issuesRekeyed: 2,
+          },
+        });
+      });
+
+      it("keeps the requested prefix when the same update also renames the company", async () => {
+        const companyId = await seedCompanyWithWork("Acme Robotics", "ACM");
+
+        const updated = await companyService(db).update(
+          companyId,
+          { name: "Northwind Traders", issuePrefix: "ROBO" },
+          TEST_ACTOR,
+        );
+
+        expect(updated).toMatchObject({ name: "Northwind Traders", issuePrefix: "ROBO" });
+        await expect(readIdentifiers(companyId)).resolves.toEqual({
+          issues: ["ROBO-1", "ROBO-12", null],
+        });
+      });
+
+      it("rejects a prefix another company holds and changes nothing", async () => {
+        await db.insert(companies).values({ name: "Northwind Holdings", issuePrefix: "NOR" });
+        const companyId = await seedCompanyWithWork("Acme Robotics", "ACM");
+
+        await expect(
+          companyService(db).update(companyId, { issuePrefix: "NOR" }, TEST_ACTOR),
+        ).rejects.toMatchObject({ status: 409 });
+
+        const [row] = await db
+          .select({ issuePrefix: companies.issuePrefix })
+          .from(companies)
+          .where(eq(companies.id, companyId));
+        expect(row?.issuePrefix).toBe("ACM");
+        await expect(readIdentifiers(companyId)).resolves.toEqual({
+          issues: ["ACM-1", "ACM-12", null],
+        });
+      });
+
+      it("writes no prefix activity when the requested prefix is the current one", async () => {
+        const companyId = await seedCompanyWithWork("Acme Robotics", "ACM");
+
+        const updated = await companyService(db).update(companyId, { issuePrefix: "ACM" }, TEST_ACTOR);
+
+        expect(updated?.issuePrefix).toBe("ACM");
+        const logged = await db
+          .select({ id: activityLog.id })
+          .from(activityLog)
+          .where(eq(activityLog.companyId, companyId));
+        expect(logged).toHaveLength(0);
+      });
+
+      it("rejects a prefix that is the name of an app route", async () => {
+        const companyId = await seedCompanyWithWork("Acme Robotics", "ACM");
+
+        await expect(
+          companyService(db).update(companyId, { issuePrefix: "SKILLS" }, TEST_ACTOR),
+        ).rejects.toMatchObject({ status: 422 });
+
+        await expect(readIdentifiers(companyId)).resolves.toEqual({
+          issues: ["ACM-1", "ACM-12", null],
+        });
+      });
+
+      it("still re-derives the prefix on a managed rename that repeats the current prefix", async () => {
+        process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = "test-server-token";
+        const companyId = await seedCompanyWithWork("Acme Robotics", "ACM");
+
+        const updated = await companyService(db).update(
+          companyId,
+          { name: "Northwind Traders", issuePrefix: "ACM" },
+          TEST_ACTOR,
+        );
+
+        expect(updated).toMatchObject({ name: "Northwind Traders", issuePrefix: "NOR" });
+        await expect(readIdentifiers(companyId)).resolves.toEqual({
+          issues: ["NOR-1", "NOR-12", null],
+        });
+      });
+
+      it("rejects a different prefix on a managed instance", async () => {
+        process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = "test-server-token";
+        const companyId = await seedCompanyWithWork("Acme Robotics", "ACM");
+
+        await expect(
+          companyService(db).update(companyId, { issuePrefix: "ROBO" }, TEST_ACTOR),
+        ).rejects.toMatchObject({ status: 422 });
+
+        await expect(readIdentifiers(companyId)).resolves.toEqual({
+          issues: ["ACM-1", "ACM-12", null],
+        });
+      });
+    });
   });
 
 });

@@ -104,6 +104,7 @@ export const companiesApi = {
         Company,
         | "name"
         | "description"
+        | "issuePrefix"
         | "status"
         | "budgetMonthlyCents"
         | "defaultDecisionOwnerUserId"

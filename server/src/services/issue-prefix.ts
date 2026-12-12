@@ -3,6 +3,7 @@ import { and, eq, sql } from "drizzle-orm";
 import type { PgColumn } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { companies, issues } from "@paperclipai/db";
+import { BOARD_ROUTE_ROOTS } from "./agent-invented-host-links.js";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -19,6 +20,13 @@ export const ISSUE_PREFIX_FALLBACK = "CMP";
  * the loop is bounded to keep a pathological data set from spinning forever.
  */
 export const MAX_ISSUE_PREFIX_ATTEMPTS = 10_000;
+
+const GLOBAL_ROUTE_ROOTS = ["api", "auth", "invite", "docs", "instance", "onboarding", "runs", "budgets"];
+
+export function isReservedIssuePrefix(prefix: string) {
+  const root = prefix.toLowerCase();
+  return BOARD_ROUTE_ROOTS.has(root) || GLOBAL_ROUTE_ROOTS.includes(root);
+}
 
 /**
  * The letters a company name contributes to its issue prefix.
