@@ -741,8 +741,9 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
         const rmCheck = resolveTargetRecordsInDb(recordRow.databaseId, col.relationTargetDatabaseId, op.remove, actor, true);
         if (!rmCheck.ok) return rmCheck.response;
         const rmIds = new Set(rmCheck.targets.map((t) => t.id));
-        const nextCount = currentIds.filter((id) => !rmIds.has(id)).length + addCheck.targets.filter((t) => !currentIds.includes(t.id)).length;
-        if (col.required && nextCount === 0) {
+        const finalIds = new Set(currentIds.filter((id) => !rmIds.has(id)));
+        for (const t of addCheck.targets) finalIds.add(t.id);
+        if (col.required && finalIds.size === 0) {
           return errRes(400, "required", `Required relation column "${col.key}" cannot be empty`);
         }
         if ((col.config.cardinality ?? "many") === "one" && addCheck.targets.length > 1) {

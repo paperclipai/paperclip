@@ -551,6 +551,7 @@ export async function updateDatabase(
 ): Promise<RecordDatabaseDetail> {
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
+    await acquireCompanyDatabasePathLockInTx(tx, companyId);
     const prelim = await resolveDatabaseOrThrow(tx, companyId, dbRef, {
       includeArchived: input.archived === false,
     });
@@ -570,7 +571,6 @@ export async function updateDatabase(
       input.archived === true ? false : input.archived === false ? true : existing.archivedAt === null;
 
     if (willBeActive && (input.path !== undefined || existing.archivedAt !== null)) {
-      await acquireCompanyDatabasePathLockInTx(tx, companyId);
       const existingActive = await tx
         .select({ id: recordDatabases.id, path: recordDatabases.path })
         .from(recordDatabases)

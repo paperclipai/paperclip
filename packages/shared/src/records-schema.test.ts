@@ -1211,6 +1211,12 @@ describe("@paperclipai/shared/sdk board.records", () => {
         targetRecords: [createdId],
       }),
     ).rejects.toMatchObject({ status: 400 });
+    const sameAddRemove = await owner.records.update(openCand.id, {
+      properties: {
+        private_note: { add: [createdId], remove: [createdId] },
+      },
+    });
+    expect(Object.values(sameAddRemove.relationsByColumnId ?? {}).flat()).toHaveLength(1);
     const seenByOther = await otherUser.records.get(openCand.id);
     const redactedItems = Object.values(seenByOther.relationsByColumnId ?? {}).flat();
     expect(redactedItems).toHaveLength(1);
