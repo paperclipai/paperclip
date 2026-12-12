@@ -7,6 +7,7 @@ type MarkdownNode = {
 };
 
 const BARE_ISSUE_IDENTIFIER_RE = /^[A-Z][A-Z0-9]*-\d+$/i;
+const ISSUE_PLACEHOLDER_RE = /[{}<>]/;
 const ISSUE_SCHEME_RE = /^issue:\/\/:?([^?#\s]+)([?#].*)?$/i;
 const ISSUE_REFERENCE_TOKEN_RE = /issue:\/\/:?[^\s<>()]+|https?:\/\/[^\s<>()]+|\/(?:[^\s<>()/]+\/)*issues\/[A-Z][A-Z0-9]*-\d+(?=$|[\s<>)\],.;!?:])|\b[A-Z][A-Z0-9]*-\d+\b/gi;
 
@@ -21,7 +22,7 @@ export function parseIssuePathIdFromPath(pathOrUrl: string | null | undefined): 
   const issueIndex = segments.findIndex((segment) => segment === "issues");
   if (issueIndex === -1 || issueIndex === segments.length - 1) return null;
   const issuePathId = decodeURIComponent(segments[issueIndex + 1] ?? "");
-  if (!issuePathId || issuePathId.startsWith(":")) return null;
+  if (!issuePathId || issuePathId.startsWith(":") || ISSUE_PLACEHOLDER_RE.test(issuePathId)) return null;
   return BARE_ISSUE_IDENTIFIER_RE.test(issuePathId) ? issuePathId.toUpperCase() : issuePathId;
 }
 
@@ -34,6 +35,7 @@ export function parseIssueReferenceFromHref(
   const issueSchemeMatch = trimmed.match(ISSUE_SCHEME_RE);
   if (issueSchemeMatch?.[1]) {
     const issuePathId = decodeURIComponent(issueSchemeMatch[1]);
+    if (ISSUE_PLACEHOLDER_RE.test(issuePathId)) return null;
     return {
       issuePathId,
       href: issueHref(issuePathId, issueSchemeMatch[2] ?? "", null, knownPrefixes),
