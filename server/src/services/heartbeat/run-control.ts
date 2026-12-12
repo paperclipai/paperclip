@@ -26,7 +26,7 @@ import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-sta
 import { preserveNativeFailedWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
 import { NativeWorkspaceFinalizationBusyError } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { readNativeWorkspaceSyncReference } from "../native-runtime/native-workspace-sync.js";
-import { isAiAuthenticationBlocked, isProviderAccessActionRequired } from "../ai-auth-failure.js";
+import { isProviderAccessRecoverySuppressed } from "../ai-auth-failure.js";
 import {
   nativeRetryCancellationCommitCondition,
   nativeRetryCancellationEligible,
@@ -1049,8 +1049,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         now: new Date(),
         // A durable authentication card owns recovery. Uncarded auth or access
         // failures also wait for the user instead of triggering immediate retries.
-        suppressImmediateRecovery: options.suppressImmediateRecovery || isAiAuthenticationBlocked(source)
-          || ((source?.livenessState === "blocked" || source?.livenessState === "failed") && isProviderAccessActionRequired(source)),
+        suppressImmediateRecovery: options.suppressImmediateRecovery || isProviderAccessRecoverySuppressed(source),
         ...(options.resumeStrandedQueue ? { resumeStrandedQueue: true } : {}),
       });
       if (options.deferredPostCommitEffects) {

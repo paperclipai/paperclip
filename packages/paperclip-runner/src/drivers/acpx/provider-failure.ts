@@ -111,13 +111,13 @@ const ACPX_GENERIC_TERMINAL_FAILURE = /^(?:ACP|ACPX) agent reported a terminal [
 function sessionAccessCategory(failure: AcpxTerminalSessionFailure | undefined): ProviderFailure["category"] | undefined {
   if (failure?.category !== "access") return undefined;
   const text = [failure.title, failure.details].filter(value => typeof value === "string").join("\n");
-  if (/\b401\b|oauth_org_not_allowed|not logged in|(?:^|[\s"'`])\/login\b|sign[- ]?in|log[- ]?in|invalid api[- ]?key|authentication|unauthenticated|unauthorized/i.test(text)) {
+  if (/\b401\b|oauth_org_not_allowed|not logged in|(?:^|[\s"'`])\/login\b|sign[- ]?in|log[- ]?in|re-?authenticate|invalid (?:api[- ]?key|token|credentials?)|missing (?:api[- ]?key|credentials?)|expired (?:token|session|credentials?)|authentication|unauthenticated|unauthorized/i.test(text)) {
     return "authentication";
   }
-  if (/\b403\b|forbidden|permission denied|not authorized for|organization does not allow/i.test(text)) {
+  if (/\b403\b|forbidden|permission denied|access denied|not authorized|insufficient permissions?|organization does not allow/i.test(text)) {
     return "permission";
   }
-  return "authentication";
+  return undefined;
 }
 
 function ownMissingLoginCategory(ownMessage: boolean, message: string): ProviderFailure["category"] | undefined {

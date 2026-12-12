@@ -1,3 +1,4 @@
+import { sql, type SQL } from "drizzle-orm";
 import { AI_PROVIDERS, AI_CONNECTION_CAPABILITIES, isAiConnectionCompatible, readProviderFailure, type AiConnectionBinding, type AiProvider } from "@paperclipai/shared";
 
 type AuthenticationFailure = {
@@ -70,12 +71,35 @@ export function isAiAuthenticationBlocked(run: (AuthenticationFailure & { livene
   return run?.livenessState === "blocked" && isAiAuthenticationRepairable(run);
 }
 
+export const PROVIDER_ACCESS_FAILURE_CATEGORIES = ["authentication", "permission"] as const;
+
+/** Whether a failed run requires an AI account sign-in or reconnect (excludes sandbox and permission denials). */
+export function isAiAuthenticationActionRequired(run: AuthenticationFailure | null | undefined): boolean {
+  if (!run) return false;
+  if (isAiAuthenticationRepairable(run)) return true;
+  const failure = readProviderFailure(record(run.resultJson)?.providerFailure);
+  return failure?.category === "authentication" && failure.provider !== "sandbox";
+}
+
 /** Any provider authentication or permission refusal requires user action before retrying. */
 export function isProviderAccessActionRequired(run: AuthenticationFailure | null | undefined): boolean {
   if (!run) return false;
   const failure = readProviderFailure(record(run.resultJson)?.providerFailure);
-  if (failure?.category === "authentication" || failure?.category === "permission") return true;
+  if (failure && (PROVIDER_ACCESS_FAILURE_CATEGORIES as readonly string[]).includes(failure.category)) return true;
   return isAiAuthenticationRepairable(run);
+}
+
+/** SQL twin for `result_json.providerFailure.category` access refusals in automatic-continuation queries. */
+export function providerAccessFailureSql(alias: string): SQL {
+  const categories = sql.join(PROVIDER_ACCESS_FAILURE_CATEGORIES.map(value => sql`${value}`), sql`, `);
+  return sql`coalesce(${sql.raw(`${alias}.result_json`)}#>>'{providerFailure,category}', '') in (${categories})`;
+}
+
+/** Suppress immediate release-time recovery for blocked or failed provider access runs. */
+export function isProviderAccessRecoverySuppressed(
+  run: (AuthenticationFailure & { livenessState?: string | null }) | null | undefined,
+): boolean {
+  return (run?.livenessState === "blocked" || run?.livenessState === "failed") && isProviderAccessActionRequired(run);
 }
 
 export function aiBindingForAuthRecovery(

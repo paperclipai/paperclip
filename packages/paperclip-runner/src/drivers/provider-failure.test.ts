@@ -105,8 +105,9 @@ describe("provider failure boundary", () => {
       .toMatchObject({ error: { providerFailure: { category: "authentication", retryability: "requires_action" } } });
     expect(acpxTerminalResult(failed, "claude", {}, { category: "access", title: "Invalid API key · Please run /login" }))
       .toMatchObject({ error: { providerFailure: { category: "authentication", retryability: "requires_action" } } });
+    // Uncued access failures stay unknown rather than prescribing sign-in permanently.
     expect(acpxTerminalResult(failed, "claude", {}, { category: "access", title: "Access check failed." }))
-      .toMatchObject({ error: { providerFailure: { category: "authentication", retryability: "requires_action", message: "Access check failed." } } });
+      .toMatchObject({ error: { providerFailure: { category: "unknown", retryability: "unknown", message: "Access check failed." } } });
     for (const title of [
       "403 Forbidden: You do not have access to this resource.",
       "Permission denied for this workspace.",

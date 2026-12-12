@@ -97,6 +97,18 @@ describe("heartbeat retry module callbacks", () => {
     expect(deps.appendRunEvent).not.toHaveBeenCalled();
   });
 
+  it.each(["authentication", "permission"] as const)("does not schedule provider work for %s failures that require user action", async (category) => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    const run = { ...unitRun(), errorCode: "adapter_failed", resultJson: { errorFamily: "transient_upstream",
+      providerFailure: { schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "turn",
+        category, message: "Not logged in · Please run /login", retryability: "requires_action" } } } as Run;
+    const result = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(run, {} as Agent);
+    expect(result).toMatchObject({ outcome: "not_scheduled", issueId: "issue" });
+    expect(database.access).not.toHaveBeenCalled();
+    expect(deps.appendRunEvent).not.toHaveBeenCalled();
+  });
+
   it.each(["missing_run", "missing_agent"] as const)("keeps %s lookup behavior and requests the full source result", async (outcome) => {
     const database = guardedDatabase();
     const deps = callbacks();

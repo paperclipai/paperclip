@@ -11,7 +11,7 @@ import { agents, agentWakeupRequests, approvals, chatActions, companies, environ
 import { unionAll } from "drizzle-orm/pg-core";
 import { HEARTBEAT_RUN_STATUSES, readProviderFailure, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { captureTaskInterruptionFailure } from "../sentry.js";
-import { isAiAuthenticationBlocked, isProviderAccessActionRequired } from "./ai-auth-failure.js";
+import { isAiAuthenticationActionRequired, isAiAuthenticationBlocked } from "./ai-auth-failure.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
 import { describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
@@ -453,7 +453,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   }
   if (run.status === "failed" && isProviderQuotaActionRequired(run, new Date(now)))
     return { ...base, responsibility: "user", state: "waiting_for_user", userAction: "provider_billing", canRetry: true };
-  if (run.status === "failed" && isProviderAccessActionRequired(run))
+  if (run.status === "failed" && isAiAuthenticationActionRequired(run))
     return { ...base, responsibility: "user", state: "waiting_for_user", userAction: "reconnect", canRetry: true };
   // A /swarm the swarm route refused for a reason the person must change (the
   // model, a planning run, extra tool servers): Retry would meet the same

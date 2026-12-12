@@ -8,9 +8,18 @@ import { ProviderFailureNotice } from "./ProviderFailureNotice";
 vi.mock("@/lib/router", async () => ({ Link: (await import("react-router-dom")).Link }));
 
 const render = (failure: ProviderFailure) => renderToStaticMarkup(<ProviderFailureNotice failure={failure} />);
-const renderBlocker = (presentation: TaskInterruptionPresentation) => renderToStaticMarkup(
+const renderBlocker = (
+  presentation: TaskInterruptionPresentation,
+  options?: { preconfiguredHome?: boolean; agentConfigHref?: string },
+) => renderToStaticMarkup(
   <MemoryRouter>
-    <ExecutionBlockerNotice presentation={presentation} canRetry onRetry={() => {}} />
+    <ExecutionBlockerNotice
+      presentation={presentation}
+      canRetry
+      onRetry={() => {}}
+      preconfiguredHome={options?.preconfiguredHome}
+      agentConfigHref={options?.agentConfigHref}
+    />
   </MemoryRouter>,
 );
 
@@ -70,7 +79,25 @@ it("clearly notifies the user that sign-in is required and never claims automati
     sourceRunIds: ["run-auth-legacy"],
     observedRunId: "run-auth-legacy",
   });
-  expect(fallbackHtml).toContain("Sign-in required. Sign in or connect an AI account for this agent, then retry.");
+  expect(fallbackHtml).toContain("Sign-in required");
+  expect(fallbackHtml).toContain("Sign in or connect an AI account for this agent, then retry.");
   expect(fallbackHtml).toContain("Sign in to AI account");
   expect(fallbackHtml).toContain("Retry");
+
+  const preconfiguredHtml = renderBlocker({
+    intentId: null,
+    responsibility: "user",
+    state: "waiting_for_user",
+    userAction: "reconnect",
+    canRetry: true,
+    nextRetryAt: null,
+    providerFailure: failure,
+    sourceRunIds: ["run-auth-preconf"],
+    observedRunId: "run-auth-preconf",
+  }, { preconfiguredHome: true, agentConfigHref: "/agents/claudecoder/runtime" });
+  expect(preconfiguredHtml).toContain("preconfigured host CLI home, which ignores managed AI connections");
+  expect(preconfiguredHtml).toContain("Agent configuration");
+  expect(preconfiguredHtml).toContain("/agents/claudecoder/runtime");
+  expect(preconfiguredHtml).not.toContain("Sign in to AI account");
+  expect(preconfiguredHtml).toContain("Retry");
 });

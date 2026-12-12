@@ -505,11 +505,15 @@ it("projects uncarded authentication and permission failures as user-owned witho
   // When an inline connection card owns recovery (livenessState === "blocked"), manual Retry stays off.
   expect(projectTaskInterruption(issue, { ...input, run: { ...failed, livenessState: "blocked" } }))
     .toMatchObject({ state: "waiting_for_user", responsibility: "user", userAction: "reconnect", canRetry: false });
-  // Permission denials also stay user-owned with Retry available and no automatic retry countdown.
+  // Non-AI-signin refusals (403 permission denials and sandbox credentials) keep Retry without prescribing AI account reconnect.
   expect(projectTaskInterruption(issue, {
     ...input,
     run: { ...failed, resultJson: { providerFailure: { ...providerFailure, category: "permission", message: "403 Forbidden" } } },
-  })).toMatchObject({ state: "waiting_for_user", responsibility: "user", userAction: "reconnect", canRetry: true, nextRetryAt: null });
+  })).toMatchObject({ state: "failed", userAction: null, canRetry: true, nextRetryAt: null });
+  expect(projectTaskInterruption(issue, {
+    ...input,
+    run: { ...failed, resultJson: { providerFailure: { ...providerFailure, provider: "sandbox", message: "Sandbox credentials rejected" } } },
+  })).toMatchObject({ state: "failed", userAction: null, canRetry: true, nextRetryAt: null });
 });
 
 describe("task project-access interruption", () => {
