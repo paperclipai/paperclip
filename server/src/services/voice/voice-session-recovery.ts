@@ -8,10 +8,10 @@ type Session = typeof chatVoiceSessions.$inferSelect;
 export type VoiceRecoveryEntry = { id: string; companyId: string; endpointId: string; connectionId: string; dueAt: number };
 type Candidate<T = Pick<Session, "id" | "companyId" | "endpointId" | "providerSessionId" | "expiresAt" | "updatedAt" | "generation" | "state" | "errorCode">> = { session: T; connectionId: string; endpointStatus: string; enabled: boolean; generation: number };
 
-export function voiceSessionRecoveryAt(row: Candidate, featureEnabled: boolean): number {
+export function voiceSessionRecoveryAt(row: Candidate): number {
   const session = row.session;
   if (!session.providerSessionId) return session.expiresAt.getTime() + 120_001;
-  const changed = !featureEnabled || !row.enabled || !["active", "verifying"].includes(row.endpointStatus)
+  const changed = !row.enabled || !["active", "verifying"].includes(row.endpointStatus)
     || session.generation !== row.generation || session.state === "ending";
   if (changed) return session.errorCode === "cleanup_pending" ? session.updatedAt.getTime() + 30_000 : 0;
   if (["connecting", "active"].includes(session.state)) return Math.min(session.expiresAt.getTime(), session.updatedAt.getTime() + 30_000);
@@ -52,7 +52,7 @@ export function voiceSessionRecovery(db: Db, operations: {
     const rows = await candidates(scope, signal);
     if (!rows.length) return [];
     return rows.map(row => ({ id: row.session.id, companyId: row.session.companyId, endpointId: row.session.endpointId,
-      connectionId: row.connectionId, dueAt: voiceSessionRecoveryAt(row, true) }));
+      connectionId: row.connectionId, dueAt: voiceSessionRecoveryAt(row) }));
   }
   type Parent = { id: string; companyId: string; connectionId: string; signature: string | null };
   type Scan = { phase: "parents" | "sessions"; cursor?: string; parents: Map<string, Parent> };
@@ -82,7 +82,7 @@ export function voiceSessionRecovery(db: Db, operations: {
         .orderBy(chatEndpoints.id).limit(100);
       const next = new Map(scan.parents);
       for (const row of page) remember(next, { id: row.id, companyId: row.companyId, connectionId: row.connectionId,
-        signature: JSON.stringify([row.connectionId, row.endpointStatus, row.enabled, row.generation, true]) });
+        signature: JSON.stringify([row.connectionId, row.endpointStatus, row.enabled, row.generation]) });
       signal?.throwIfAborted();
       if (page.length === 100) {
         scans.set(key, { phase: "parents", cursor: page[page.length - 1].id, parents: next });
@@ -108,9 +108,9 @@ export function voiceSessionRecovery(db: Db, operations: {
       .orderBy(chatVoiceSessions.id).limit(100);
     const next = new Map(scan.parents);
     for (const row of page) remember(next, { id: row.session.endpointId, companyId: row.session.companyId, connectionId: row.connectionId,
-      signature: JSON.stringify([row.connectionId, row.endpointStatus, row.enabled, row.generation, true]) });
+      signature: JSON.stringify([row.connectionId, row.endpointStatus, row.enabled, row.generation]) });
     const rows = page.map(row => ({ id: row.session.id, companyId: row.session.companyId, endpointId: row.session.endpointId,
-      connectionId: row.connectionId, dueAt: voiceSessionRecoveryAt(row, true) }));
+      connectionId: row.connectionId, dueAt: voiceSessionRecoveryAt(row) }));
     signal?.throwIfAborted();
     const complete = page.length < 100;
     if (!complete) scans.set(key, { phase: "sessions", cursor: page[page.length - 1].session.id, parents: next });
@@ -128,7 +128,7 @@ export function voiceSessionRecovery(db: Db, operations: {
     const scope = { kind: "session", id } as const;
     const [row] = await candidates(scope, signal);
     if (!row) return null;
-    if (voiceSessionRecoveryAt(row, true) <= Date.now()) {
+    if (voiceSessionRecoveryAt(row) <= Date.now()) {
       signal?.throwIfAborted();
       const session = row.session;
       try {
