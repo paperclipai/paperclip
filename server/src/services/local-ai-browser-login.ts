@@ -118,6 +118,10 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "googl
         CODEX_HOME: provider === "openai" ? home : process.env.CODEX_HOME,
         GROK_HOME: provider === "xai" ? home : process.env.GROK_HOME,
         BROWSER: "true",
+        ...(provider === "anthropic" ? {
+          CLAUDE_CODE_FULL_SIGN_IN_LINK: "1",
+          CLAUDE_CODE_DISABLE_MOUSE: "1",
+        } : {}),
       };
       return new Promise((resolve, reject) => {
         child = spawn("python3", ["-u", "-c", PYTHON_PTY_BRIDGE, executable, ...args], { env, stdio: ["pipe", "pipe", "pipe"] });
