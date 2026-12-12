@@ -2495,6 +2495,173 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
   });
 
+  // Mirrors PATCH /issues/:id from the run that hands its own task over: the route stops that run with the
+  // reassignment cancellation, then wakes the next participant while the stopped run still holds its lease.
+  async function handOffWhileStoppedRunHoldsLease(input: {
+    reason: "execution_review_requested" | "execution_changes_requested" | "issue_assigned";
+    nextStatus: "in_review" | "in_progress" | "todo";
+    leaseRelease: "during_cleanup" | "after_cleanup";
+    namesStoppedRun: boolean;
+    otherAgentSavedWake?: boolean;
+  }) {
+    const { reason, nextStatus, leaseRelease, namesStoppedRun } = input;
+    const { companyId, agentId, runId, issueId } = await seedQueuedIssueRunFixture();
+    const [next] = await db.insert(agents).values({ companyId, name: "Next participant", role: "engineer",
+      status: "idle", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} }).returning();
+    const nextAgentId = next!.id;
+    let otherAgentId: string | null = null;
+    if (input.otherAgentSavedWake) {
+      // An older wake that a third agent saved on the same issue. It is not the handoff's wake.
+      const [other] = await db.insert(agents).values({ companyId, name: "Other agent", role: "engineer",
+        status: "idle", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} }).returning();
+      otherAgentId = other!.id;
+      const commentId = randomUUID();
+      await db.insert(agentWakeupRequests).values({ companyId, agentId: otherAgentId, source: "automation",
+        triggerDetail: "system", reason: "issue_commented", status: "deferred_issue_execution",
+        requestedAt: new Date(Date.now() - 120_000), updatedAt: new Date(Date.now() - 120_000),
+        payload: { issueId, commentId, _paperclipWakeContext: { issueId, wakeReason: "issue_commented",
+          wakeCommentIds: [commentId] } } });
+    }
+    const interrupted = namesStoppedRun ? { interruptedRunId: runId } : {};
+    const executionStage = reason === "issue_assigned" ? undefined
+      : { wakeRole: reason === "execution_review_requested" ? "reviewer" : "executor" };
+    let heartbeat!: ReturnType<typeof heartbeatService>;
+    let cancellation: ReturnType<typeof heartbeat.cancelRun> | undefined;
+    let handedOff = false;
+    let wokeDuringCleanup: unknown;
+    let savedDuringCleanup: typeof agentWakeupRequests.$inferSelect | undefined;
+    const originalFactory = environmentOrchestrator.environmentRunOrchestrator;
+    const release = vi.fn(async () => {
+      if (!handedOff) {
+        handedOff = true;
+        await db.update(issues).set({ status: nextStatus, assigneeAgentId: nextAgentId }).where(eq(issues.id, issueId));
+        wokeDuringCleanup = await heartbeat.wakeup(nextAgentId, executionStage ? {
+          source: "assignment", triggerDetail: "system", reason,
+          payload: { issueId, mutation: "update", executionStage, ...interrupted },
+          requestedByActorType: "agent", requestedByActorId: agentId,
+          contextSnapshot: { issueId, taskId: issueId, wakeReason: reason, source: "issue.execution_stage",
+            executionStage, ...interrupted },
+        } : {
+          // A bare reassignment: no handoff comment, so nothing else would keep this wake.
+          source: "assignment", triggerDetail: "system", reason,
+          payload: { issueId, mutation: "update", ...interrupted },
+          requestedByActorType: "agent", requestedByActorId: agentId,
+          contextSnapshot: { issueId, source: "issue.update", ...interrupted },
+        });
+        [savedDuringCleanup] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, nextAgentId));
+      }
+      if (leaseRelease === "during_cleanup") {
+        await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() })
+          .where(eq(environmentLeases.heartbeatRunId, runId));
+      }
+      return { released: [], errors: [] };
+    });
+    const factory = vi.spyOn(environmentOrchestrator, "environmentRunOrchestrator").mockImplementation((...args) => ({
+      ...originalFactory(...args), releaseForRun: release,
+    }));
+    heartbeat = heartbeatService(db);
+    mockAdapterExecute.mockImplementationOnce(async (execution?: unknown) => {
+      const invocation = execution as { onCancellationReady: () => Promise<void>; onDispatch: () => void };
+      await invocation.onCancellationReady();
+      invocation.onDispatch();
+      await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId,
+        provider: "local", status: "active", leasePolicy: "ephemeral" });
+      cancellation = heartbeat.cancelRun(runId, "Cancelled before issue reassignment", {
+        errorCode: "issue_reassigned",
+        resultJson: { reassignmentStopConfirmed: true, issueMutationStopId: randomUUID() },
+        eventMessage: "run cancelled before issue reassignment",
+        eventPayload: { issueId },
+      });
+      void cancellation.catch(() => undefined);
+      await waitForValue(async () => adapterExecutionControls.get(runId)?.controller.signal.aborted);
+      return { exitCode: 1, signal: "SIGTERM", timedOut: false, errorMessage: "Cancelled before issue reassignment",
+        resultJson: { executionCancellation: { state: "acknowledged" } },
+        summary: "Stopped for handoff", provider: "test", model: "test-model" };
+    });
+    try {
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+      expect((await cancellation)?.status).toBe("cancelled");
+      expect(release).toHaveBeenCalled();
+      expect(wokeDuringCleanup).toBeNull();
+      const [author] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(author).toMatchObject({ status: "cancelled", errorCode: "issue_reassigned" });
+      return { heartbeat, runId, issueId, nextAgentId, otherAgentId, savedDuringCleanup };
+    } finally {
+      factory.mockRestore();
+    }
+  }
+
+  it.each([
+    ["execution_review_requested", "in_review", "during_cleanup"],
+    ["execution_changes_requested", "in_progress", "during_cleanup"],
+    ["issue_assigned", "todo", "during_cleanup"],
+    ["execution_review_requested", "in_review", "after_cleanup"],
+    ["issue_assigned", "todo", "after_cleanup"],
+  ] as const)("starts the next participant once the handing-off run releases its lease (%s, %s, lease released %s)",
+    async (reason, nextStatus, leaseRelease) => {
+      const { heartbeat, runId, issueId, nextAgentId, savedDuringCleanup } = await handOffWhileStoppedRunHoldsLease({
+        reason, nextStatus, leaseRelease, namesStoppedRun: true,
+      });
+      expect(savedDuringCleanup).toMatchObject({ status: "deferred_issue_execution", reason,
+        payload: expect.objectContaining({ executionWait: expect.objectContaining({ cause: "execution_owner_active", runId }) }) });
+      if (leaseRelease === "after_cleanup") {
+        // The lease outlives the executor's cleanup: the saved wake waits, then the deferred-receipt sweep admits it.
+        expect(await selectRecoveryRunsByAgent(nextAgentId)).toHaveLength(0);
+        expect((await selectRecoveryWakesByAgent(nextAgentId))[0]?.status).toBe("deferred_issue_execution");
+        // A sweep that runs while the lease is still held keeps the wake saved, with its handoff marker.
+        await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 60_000) })
+          .where(eq(agentWakeupRequests.agentId, nextAgentId));
+        await heartbeat.resumeQueuedRuns();
+        expect(await selectRecoveryRunsByAgent(nextAgentId)).toHaveLength(0);
+        expect((await selectRecoveryWakesByAgent(nextAgentId))[0]).toMatchObject({ status: "deferred_issue_execution",
+          payload: expect.objectContaining({ executionWait: expect.objectContaining({ cause: "execution_owner_active", runId }) }) });
+        await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() })
+          .where(eq(environmentLeases.heartbeatRunId, runId));
+        await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 60_000) })
+          .where(eq(agentWakeupRequests.agentId, nextAgentId));
+        await heartbeat.resumeQueuedRuns();
+      }
+      const handoffRuns = async () => (await selectRecoveryRunsByAgent(nextAgentId))
+        .filter(candidate => candidate.contextSnapshot?.issueId === issueId && candidate.contextSnapshot?.wakeReason === reason);
+      const nextRun = await waitForValue(async () => (await handoffRuns())[0]);
+      expect(nextRun?.contextSnapshot).toMatchObject({ issueId, wakeReason: reason, interruptedRunId: runId });
+      // The saved wake itself starts that run: nothing stays parked and the handoff starts exactly one run.
+      // (Later disposition follow-ups of this fixture are not handoff runs.)
+      const wakes = await selectRecoveryWakesByAgent(nextAgentId);
+      expect(wakes.filter(wake => wake.status === "deferred_issue_execution")).toHaveLength(0);
+      expect(wakes.find(wake => wake.id === savedDuringCleanup!.id)).toMatchObject({ runId: nextRun!.id });
+      expect(await handoffRuns()).toHaveLength(1);
+      await waitForRunToSettle(heartbeat, nextRun!.id);
+      await heartbeat.drainActiveRunExecutions();
+    }, 60_000);
+
+  it("promotes only the new assignee's handoff wake when another agent saved an older wake on the issue", async () => {
+    const { heartbeat, issueId, nextAgentId, otherAgentId, savedDuringCleanup } = await handOffWhileStoppedRunHoldsLease({
+      reason: "issue_assigned", nextStatus: "todo", leaseRelease: "during_cleanup", namesStoppedRun: true, otherAgentSavedWake: true,
+    });
+    const nextRun = await waitForValue(async () => (await selectRecoveryRunsByAgent(nextAgentId))
+      .find(candidate => candidate.contextSnapshot?.issueId === issueId && candidate.contextSnapshot?.wakeReason === "issue_assigned"));
+    expect((await selectRecoveryWakesByAgent(nextAgentId)).find(wake => wake.id === savedDuringCleanup!.id))
+      .toMatchObject({ runId: nextRun!.id });
+    await heartbeat.resumeQueuedRuns();
+    // The other agent's saved wake starts nothing: its task messages stay with the current assignee.
+    expect(await selectRecoveryRunsByAgent(otherAgentId!)).toHaveLength(0);
+    expect(await selectRecoveryWakesByAgent(otherAgentId!)).toEqual([
+      expect.objectContaining({ reason: "issue_commented", runId: null }),
+    ]);
+    await waitForRunToSettle(heartbeat, nextRun!.id);
+    await heartbeat.drainActiveRunExecutions();
+  }, 60_000);
+
+  it("keeps a wake skipped when the owner it meets is not the run its request stopped", async () => {
+    const { nextAgentId, savedDuringCleanup } = await handOffWhileStoppedRunHoldsLease({
+      reason: "issue_assigned", nextStatus: "todo", leaseRelease: "after_cleanup", namesStoppedRun: false,
+    });
+    expect(savedDuringCleanup).toMatchObject({ status: "skipped", reason: "execution_reconciliation_required" });
+    expect(await selectRecoveryRunsByAgent(nextAgentId)).toHaveLength(0);
+  }, 60_000);
+
   it("keeps an unsafe Stop blocked when recovery sees a deferred human comment", async () => {
     const { companyId, agentId, issueId, runId } = await seedStrandedIssueFixture({
       status: "in_progress", runStatus: "cancelled",

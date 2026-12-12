@@ -22,7 +22,7 @@ export function createWakeRecoveryDeferral<Publication>(
   store: WakeRecoveryDeferralStore<Publication>,
 ) {
   return async function defer({
-    request, existingRequestId, commentId, contextSnapshot, condition, nextAction, coalesce, publications,
+    request, existingRequestId, commentId, contextSnapshot, condition, nextAction, coalesce, publications, handoffRunId,
   }: {
     request: ReceiptSeed;
     existingRequestId?: string;
@@ -32,12 +32,16 @@ export function createWakeRecoveryDeferral<Publication>(
     nextAction: string;
     coalesce: boolean;
     publications: Publication[];
+    /** The run this same request stopped to hand the issue over, when it is the only blocker. */
+    handoffRunId?: string | null;
   }): Promise<{ kind: "deferred"; admitted?: true }> {
     if (existingRequestId) {
       const saved = await store.updateWait({ requestId: existingRequestId, agentId: request.agentId, condition, publications });
       return saved ? { kind: "deferred", admitted: true } : { kind: "deferred" };
     }
-    if (durableChat || commentId || hasInteractionContinuationWakeContext(contextSnapshot) ||
+    // A handoff wake has no comment to keep, but it is still the next participant's only start signal:
+    // save it so admission runs again once the stopped run releases its process and lease.
+    if (durableChat || commentId || handoffRunId || hasInteractionContinuationWakeContext(contextSnapshot) ||
       readNonEmptyString(contextSnapshot.nativeStatusWakeIntentId)) {
       const commentIds = [...new Set([...queuedCommentIdsFromRunContext(contextSnapshot), ...(commentId ? [commentId] : [])])];
       await store.insertDeferred({
@@ -45,7 +49,7 @@ export function createWakeRecoveryDeferral<Publication>(
         payload: withQueuedCommentIdsInWakePayload({
           ...request.payload, issueId,
           [DEFERRED_WAKE_CONTEXT_KEY]: contextSnapshot,
-          executionWait: condition,
+          executionWait: handoffRunId ? { ...condition, cause: "execution_owner_active", runId: handoffRunId } : condition,
         }, commentIds),
       });
     } else {
