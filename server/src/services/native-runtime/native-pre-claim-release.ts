@@ -37,7 +37,7 @@ export async function nativePreClaimFailureCanRelease(
       eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id),
       eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, NATIVE_PRE_CLAIM_FAILURE_CODE),
       eq(heartbeatRuns.nativeIssueId, issueId), nativePreClaimZeroProviderWork(),
-      isNull(heartbeatRuns.startedAt), isNull(nativeRunFinalizations.resultId),
+      isNull(nativeRunFinalizations.resultId),
       eq(nativeRunFinalizations.phase, "terminal_failure"),
       sql`${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb`,
       sql`not exists (select 1 from ${environmentLeases} lease where lease.company_id = ${heartbeatRuns.companyId}

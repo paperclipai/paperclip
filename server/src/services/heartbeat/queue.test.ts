@@ -1217,14 +1217,14 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     const { company, agent, issue, run, pending } = seeded;
     await db.update(issueComments).set({ authorAgentId: null, authorType: "user", authorUserId: "queue-test-user" })
       .where(eq(issueComments.issueId, issue.id));
-    await db.update(heartbeatRuns).set({ status: "failed", startedAt: null,
+    await db.update(heartbeatRuns).set({ status: "failed", startedAt: new Date(),
       errorCode: "native_continuation_requires_reconciliation",
       resultJson: { executionRecovery: { providerWorkStarted: false } },
     }).where(eq(heartbeatRuns.id, run.id));
     await db.update(nativeRunFinalizations).set({ phase: "terminal_failure",
       failureCode: "native_continuation_requires_reconciliation",
     }).where(eq(nativeRunFinalizations.runId, run.id));
-    if (evidence === "started") await db.update(heartbeatRuns).set({ startedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+    if (evidence === "started") await db.update(heartbeatRuns).set({ processStartedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
     if (evidence === "process") await db.update(heartbeatRuns).set({ processPid: 12345 }).where(eq(heartbeatRuns.id, run.id));
     if (evidence === "provider_work") await db.update(heartbeatRuns).set({ resultJson: { executionRecovery: { providerWorkStarted: true } } }).where(eq(heartbeatRuns.id, run.id));
     if (evidence === "provider_event") await db.insert(heartbeatRunEvents).values({ companyId: company.id, runId: run.id, agentId: agent.id, seq: 1, eventType: "provider.event" });

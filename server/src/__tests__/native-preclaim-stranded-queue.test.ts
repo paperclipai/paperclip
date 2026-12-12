@@ -33,7 +33,7 @@ describe("native pre-claim stranded queue resume", () => {
       runtimeConfig: { heartbeat: { enabled: true, intervalSec: 0, wakeOnDemand: true } } }).returning();
     const [issue] = await db.insert(issues).values({ companyId, title: "Resume saved task", status: "todo", assigneeAgentId: agent.id }).returning();
     const [source] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, issueId: issue.id,
-      status: "failed", finishedAt: new Date(), responsibleUserId: actorId, errorCode: "process_failed",
+      status: "failed", startedAt: new Date(), finishedAt: new Date(), responsibleUserId: actorId, errorCode: "process_failed",
       contextSnapshot: { issueId: issue.id }, resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).returning();
     return { companyId, agent, issue, source, actorId };
   }
@@ -46,7 +46,7 @@ describe("native pre-claim stranded queue resume", () => {
       .where(eq(heartbeatRuns.id, f.source.id));
     if (gate !== "missing_finalization") await db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: f.issue.id,
       runId: f.source.id, phase: "terminal_failure", failureCode: code });
-    if (gate === "started") await db.update(heartbeatRuns).set({ startedAt: new Date() }).where(eq(heartbeatRuns.id, f.source.id));
+    if (gate === "started") await db.update(heartbeatRuns).set({ processStartedAt: new Date() }).where(eq(heartbeatRuns.id, f.source.id));
     if (gate === "process") await db.update(heartbeatRuns).set({ processPid: 123 }).where(eq(heartbeatRuns.id, f.source.id));
     if (gate === "provider_work") await db.update(heartbeatRuns).set({ resultJson: { executionRecovery: { providerWorkStarted: true } } }).where(eq(heartbeatRuns.id, f.source.id));
     if (gate === "claim") await db.update(nativeRunFinalizations).set({ attempt: 1, controllerGeneration: 1 }).where(eq(nativeRunFinalizations.runId, f.source.id));
