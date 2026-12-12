@@ -3252,3 +3252,6 @@ export * from "./onboarding-telemetry.js";
 export * from "./upstream-failure-codes.js";
 export * from "./headless/index.js";
 export * from "./unified-labels.js";
+export * from "./types/records.js";
+export * from "./validators/records.js";
+export * from "./records-schema.js";
