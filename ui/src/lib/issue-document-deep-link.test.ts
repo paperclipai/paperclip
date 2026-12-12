@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chatSidebarDocumentHash, resolveIssueDocumentDeepLink, sameIssueDocumentHash } from "./issue-document-deep-link";
+import { chatSidebarDocumentHash, resolveIssueDocumentDeepLink, sameIssueDocumentHash, shouldDropDocumentHashOnPanelClose } from "./issue-document-deep-link";
 
 describe("resolveIssueDocumentDeepLink", () => {
   it("preserves continuation-summary routing", () => {
@@ -76,5 +76,34 @@ describe("chatSidebarDocumentHash", () => {
     "/PAP/issues/%E0%A4%A#document-plan",
   ])("preserves normal navigation to %s", (href) => {
     expect(chatSidebarDocumentHash(href, current, references)).toBeNull();
+  });
+});
+
+describe("shouldDropDocumentHashOnPanelClose", () => {
+  const open = { open: true, scope: "desktop:user-1:issue-1" };
+  const closed = { open: false, scope: "desktop:user-1:issue-1" };
+
+  it("drops a document hash when the user closes the panel", () => {
+    expect(shouldDropDocumentHashOnPanelClose(open, closed, "#document-notes")).toBe(true);
+    expect(shouldDropDocumentHashOnPanelClose(open, closed, "#document-plan")).toBe(true);
+    expect(shouldDropDocumentHashOnPanelClose(open, closed, "#document-continuation-summary")).toBe(true);
+  });
+
+  it("keeps the hash when the panel did not go from open to closed", () => {
+    expect(shouldDropDocumentHashOnPanelClose(closed, closed, "#document-notes")).toBe(false);
+    expect(shouldDropDocumentHashOnPanelClose(closed, open, "#document-notes")).toBe(false);
+    expect(shouldDropDocumentHashOnPanelClose(open, open, "#document-notes")).toBe(false);
+  });
+
+  it("keeps the hash when the layout, account or issue changed with the close", () => {
+    expect(shouldDropDocumentHashOnPanelClose(open, { open: false, scope: "mobile:user-1:issue-1" }, "#document-notes")).toBe(false);
+    expect(shouldDropDocumentHashOnPanelClose(open, { open: false, scope: "desktop:coordinator:user-1:issue-1" }, "#document-notes")).toBe(false);
+    expect(shouldDropDocumentHashOnPanelClose(open, { open: false, scope: "desktop:user-1:issue-2" }, "#document-notes")).toBe(false);
+    expect(shouldDropDocumentHashOnPanelClose({ open: true, scope: null }, { open: false, scope: null }, "#document-notes")).toBe(false);
+  });
+
+  it("ignores hashes that do not name a document", () => {
+    expect(shouldDropDocumentHashOnPanelClose(open, closed, "")).toBe(false);
+    expect(shouldDropDocumentHashOnPanelClose(open, closed, "#work-product-1")).toBe(false);
   });
 });
