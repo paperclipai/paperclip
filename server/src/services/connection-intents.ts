@@ -608,7 +608,7 @@ export function connectionIntentService(db: Db) {
     const yieldingServices = new Set<string>();
     const discoveryMethods = (app: (typeof APP_STORE_DEFINITIONS)[number]) => getAvailableConnectionMethods(app)
       .filter(method => method.purpose !== "channel" || app.slug === "agentmail"
-        || method.provider === "github" || settings.enableChatConnectors);
+        || method.provider === "github" || method.provider === "speko" || settings.enableChatConnectors);
     const connectionsByService = new Map<string, ToolConnection[]>();
     for (const connection of inventory.connections) {
       if (connection.status === "archived") continue;

@@ -6,7 +6,7 @@ import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notificat
 import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
-import { projectCommittedRun, recoveredExecutionFailureMetadata, settleNativeTerminalWake } from "./native-run-projection.js";
+import { projectCommittedRun, recoveredExecutionFailureMetadata, recoveredFailedLivenessFields, settleNativeTerminalWake } from "./native-run-projection.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
@@ -2157,6 +2157,7 @@ export async function finalizeNativeRun(input: {
         sql`${heartbeatRuns.resultJson} is distinct from ${projectedResult}`,
         sql`${heartbeatRuns.error} is distinct from ${projectedError}`,
         sql`${heartbeatRuns.errorCode} is distinct from ${projectedErrorCode}`,
+        ...(clearExecutionFailure && projectedStatus === "succeeded" ? [eq(heartbeatRuns.livenessState, "failed")] : []),
         ...(input.projectRunStatus ? [
           sql`${heartbeatRuns.status} is distinct from ${projectedRunStatus}`,
           isNull(heartbeatRuns.finishedAt),
@@ -2177,6 +2178,7 @@ export async function finalizeNativeRun(input: {
           nativePhase: finalizationPhase,
           nativePhaseUpdatedAt: now,
           ...(clearExecutionFailure || providerFailure || projectsFailedStatus ? { error: projectedError, errorCode: projectedErrorCode } : {}),
+          ...(clearExecutionFailure && projectedStatus === "succeeded" ? recoveredFailedLivenessFields() : {}),
           resultJson: projectedResult,
           updatedAt: now,
         })

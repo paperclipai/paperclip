@@ -262,6 +262,7 @@ function MarkdownExternalLink({
   const title = titleParts.filter(Boolean).join(" · ");
   if (recognizeLinkPreview(href)) {
     const knownState: LinkPreviewState = reference.statusIconKey === "git-merge" || reference.statusLabel === "Merged" ? "merged"
+      : reference.statusIconKey === "git-merge-queue" || reference.statusLabel === "Queued" ? "queued"
       : reference.statusLabel === "Merge conflicts" ? "conflicts"
       : reference.statusLabel === "Draft" ? "draft"
       : reference.statusCategory === "open" ? "open"

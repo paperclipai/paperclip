@@ -21,6 +21,7 @@ import {
   userSecretDefinitions,
 } from "@paperclipai/db";
 import type {
+  ToolCredentialSecretRef,
   AgentApiKeyScope,
   AgentEnvConfig,
   CompanySecretBindingTarget,
@@ -110,6 +111,42 @@ const AGENT_ACCESS_CONFIG_PATH_PREFIX = "access.";
 // resolves the recorded connection secret under this id so the audit trail
 // marks the read as an orphan-sandbox teardown, not a normal environment read.
 export const SANDBOX_CLEANUP_CONSUMER_ID = "environment-sandbox-cleanup";
+
+export type SecretSystemPurpose = "tailscale_network" | "connection_oauth";
+
+export const CONNECTION_OAUTH_TOKEN_CONFIG_PATHS = ["oauth.access_token", "oauth.refresh_token"] as const;
+const CONNECTION_SYSTEM_CONSUMER_IDS: ReadonlySet<string> = new Set(["workspace-git-credential"]);
+
+function connectionCredentialRefsMatch(
+  refs: typeof toolConnections.credentialSecretRefs | typeof connectionGrants.credentialSecretRefs,
+  secretIds: readonly string[],
+  configPaths?: readonly string[],
+) {
+  const ids = sql.join(secretIds.map((id) => sql`${id}`), sql`, `);
+  const pathFilter = configPaths
+    ? sql` and ref->>'configPath' in (${sql.join(configPaths.map((path) => sql`${path}`), sql`, `)})`
+    : sql``;
+  return sql`exists (select 1 from jsonb_array_elements(${refs}) as ref where ref->>'secretId' in (${ids})${pathFilter})`;
+}
+
+type ResolutionConsumer = { consumerType: string; consumerId: string } | undefined;
+
+function isConnectionConsumer(consumer: { consumerType: string; consumerId: string }): boolean {
+  return consumer.consumerType === "tool_connection" ||
+    (consumer.consumerType === "system" && CONNECTION_SYSTEM_CONSUMER_IDS.has(consumer.consumerId));
+}
+
+export function systemPurposeAllowsResolution(
+  secretPurpose: string | null,
+  requestedPurpose: SecretSystemPurpose | null,
+  consumers: ReadonlyArray<ResolutionConsumer>,
+): boolean {
+  if (secretPurpose === requestedPurpose) return true;
+  if (secretPurpose !== "connection_oauth" || requestedPurpose !== null) return false;
+  const present = consumers.filter((consumer): consumer is NonNullable<ResolutionConsumer> => consumer !== undefined);
+  return present.length > 0 && present.every(isConnectionConsumer);
+}
+
 // System consumer id for a device-login account-home secret check. A device
 // login resolves a pre-existing secret's value under this id, so the audit
 // trail marks the read as a same-account idempotency check, not a normal
@@ -1265,21 +1302,105 @@ export function secretService(db: Db | DbTransaction) {
     companyId: string,
     secretId: string,
     source: Pick<Db | DbTransaction, "select"> = db,
-    lock?: "key share",
   ) {
-    const secret = await getById(secretId, source, lock);
-    if (!secret) throw notFound("Secret not found");
-    if (secret.status === "deleted") throw notFound("Secret not found");
-    if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
-    if (secret.scope !== "company") throw unprocessable("Secret references require company-scoped secrets");
-    if (secret.systemPurpose) throw forbidden("System-owned secrets cannot be bound to agent or environment credentials");
+    const [secret] = await assertSecretsBindable(companyId, [secretId], source);
     return secret;
   }
 
-  async function lockCompanySecretsForBindings(executor: SecretBindingDb, companyId: string, refs: Array<{ secretId: string }>) {
-    for (const secretId of [...new Set(refs.map((ref) => ref.secretId))].sort()) {
-      await assertSecretInCompany(companyId, secretId, executor, "key share");
+  /** Every check a secret must pass before anything binds it; the only binding validator. */
+  async function assertSecretsBindable(
+    companyId: string,
+    secretIds: string[],
+    source: Pick<Db | DbTransaction, "select"> = db,
+    lock?: "key share",
+  ) {
+    const secrets = [];
+    for (const secretId of secretIds) {
+      const secret = await getById(secretId, source, lock);
+      if (!secret) throw notFound("Secret not found");
+      if (secret.status === "deleted") throw notFound("Secret not found");
+      if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
+      if (secret.scope !== "company") throw unprocessable("Secret references require company-scoped secrets");
+      if (secret.systemPurpose) throw forbidden("System-owned secrets cannot be bound to agent or environment credentials");
+      secrets.push(secret);
     }
+    await assertNoConnectionOAuthTokens(companyId, secretIds, source);
+    return secrets;
+  }
+
+  /**
+   * A connection's sign-in token may be read without a binding only by that
+   * connection. Tagged tokens are already held to this by their system purpose;
+   * this covers tokens that predate the tag.
+   */
+  async function assertNoContextFreeConnectionTokenRead(
+    companyId: string,
+    secret: { id: string; systemPurpose?: string | null },
+    bindingContext: unknown,
+    accessContext: { consumerType: string; consumerId: string } | null | undefined,
+  ) {
+    if (secret.systemPurpose || bindingContext || accessContext?.consumerType !== "system") return;
+    if (isConnectionConsumer(accessContext)) return;
+    if ((await findConnectionOAuthTokenSecretIds(companyId, [secret.id])).size > 0) {
+      throw forbidden("Connection sign-in tokens are used only by their connection", { code: "secret_connection_oauth" });
+    }
+  }
+
+  // A release without the label can create connection tokens while a deploy
+  // overlaps; the first read by this release labels them.
+  async function labelUnlabelledConnectionToken(
+    companyId: string,
+    secret: { id: string; scope: string; systemPurpose?: string | null },
+    accessContext: { consumerType: string; consumerId: string; configPath?: string | null } | null | undefined,
+  ) {
+    if (secret.systemPurpose || secret.scope !== "company" || !accessContext || !isConnectionConsumer(accessContext)) return;
+    if (!(CONNECTION_OAUTH_TOKEN_CONFIG_PATHS as readonly string[]).includes(accessContext.configPath ?? "")) return;
+    if ((await findConnectionOAuthTokenSecretIds(companyId, [secret.id])).size === 0) return;
+    await db.update(companySecrets).set({ systemPurpose: "connection_oauth" }).where(and(
+      eq(companySecrets.id, secret.id), eq(companySecrets.companyId, companyId), isNull(companySecrets.systemPurpose),
+    ));
+  }
+
+  async function assertNoConnectionOAuthTokens(
+    companyId: string,
+    secretIds: string[],
+    source: Pick<Db | DbTransaction, "select"> = db,
+  ) {
+    if ((await findConnectionOAuthTokenSecretIds(companyId, secretIds, source)).size > 0) {
+      throw forbidden("Connection sign-in tokens cannot be bound to agent or environment credentials", {
+        code: "secret_connection_oauth",
+      });
+    }
+  }
+
+  async function findConnectionOAuthTokenSecretIds(
+    companyId: string,
+    secretIds: string[],
+    source: Pick<Db | DbTransaction, "select"> = db,
+  ): Promise<Set<string>> {
+    const ids = [...new Set(secretIds)];
+    const found = new Set<string>();
+    if (ids.length === 0) return found;
+    const paths: readonly string[] = CONNECTION_OAUTH_TOKEN_CONFIG_PATHS;
+    const collect = (rows: Array<{ refs: ToolCredentialSecretRef[] }>) => {
+      for (const row of rows) {
+        for (const ref of row.refs) {
+          if (ids.includes(ref.secretId) && paths.includes(ref.configPath)) found.add(ref.secretId);
+        }
+      }
+    };
+    collect(await source.select({ refs: toolConnections.credentialSecretRefs }).from(toolConnections)
+      .where(and(eq(toolConnections.companyId, companyId),
+        connectionCredentialRefsMatch(toolConnections.credentialSecretRefs, ids, CONNECTION_OAUTH_TOKEN_CONFIG_PATHS))));
+    collect(await source.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
+      .where(and(eq(connectionGrants.companyId, companyId),
+        connectionCredentialRefsMatch(connectionGrants.credentialSecretRefs, ids, CONNECTION_OAUTH_TOKEN_CONFIG_PATHS))));
+    return found;
+  }
+
+  async function lockCompanySecretsForBindings(executor: SecretBindingDb, companyId: string, refs: Array<{ secretId: string }>) {
+    const secretIds = [...new Set(refs.map((ref) => ref.secretId))].sort();
+    await assertSecretsBindable(companyId, secretIds, executor, "key share");
   }
 
   async function getProviderConfigById(id: string) {
@@ -1431,7 +1552,7 @@ export function secretService(db: Db | DbTransaction) {
     options?: SecretResolutionOptions,
     readOnlyEnvironmentInspection = false,
     preloaded?: { secret: typeof companySecrets.$inferSelect; version: typeof companySecretVersions.$inferSelect | null },
-    systemPurpose?: "tailscale_network",
+    systemPurpose?: SecretSystemPurpose,
   ): Promise<RuntimeSecretResolution> {
     const bindingContext = options?.bindingContext;
     const accessContext = options?.accessContext ?? bindingContext;
@@ -1456,10 +1577,15 @@ export function secretService(db: Db | DbTransaction) {
       if (secret.status !== "active") {
         throw unprocessable("Secret is not active", { code: "secret_inactive" });
       }
-      if ((secret.systemPurpose ?? null) !== (systemPurpose ?? null)) {
+      if (!systemPurposeAllowsResolution(secret.systemPurpose ?? null, systemPurpose ?? null, [
+        bindingContext,
+        accessContext,
+      ])) {
         throw forbidden("System-owned secrets require their server-only consumer", { code: "secret_system_only" });
       }
+      await assertNoContextFreeConnectionTokenRead(companyId, secret, bindingContext, accessContext);
       const binding = await assertBindingContext(companyId, secret.id, bindingContext);
+      if (!readOnlyEnvironmentInspection) await labelUnlabelledConnectionToken(companyId, secret, accessContext);
       const versionRow = preloaded?.secret === secret && preloaded.version?.version === resolvedVersion
         ? preloaded.version : await getSecretVersion(secret.id, resolvedVersion);
       if (!versionRow) throw new HttpError(404, "Secret version not found", { code: "version_missing" });
@@ -2002,6 +2128,7 @@ export function secretService(db: Db | DbTransaction) {
     if (!record) throw unprocessable(`${opts?.fieldPath ?? "env"} must be an object`);
 
     const normalized: AgentEnvConfig = {};
+    const referencedSecretIds: string[] = [];
     for (const [key, rawBinding] of Object.entries(record)) {
       assertSafeEnvName(key);
 
@@ -2028,7 +2155,7 @@ export function secretService(db: Db | DbTransaction) {
         continue;
       }
 
-      await assertSecretInCompany(companyId, binding.secretId);
+      referencedSecretIds.push(binding.secretId);
       normalized[key] = {
         type: "secret_ref",
         secretId: binding.secretId,
@@ -2037,6 +2164,7 @@ export function secretService(db: Db | DbTransaction) {
         projectionAllowlistKey: binding.projectionAllowlistKey,
       };
     }
+    await assertSecretsBindable(companyId, referencedSecretIds);
     return normalized;
   }
 
@@ -2300,7 +2428,7 @@ export function secretService(db: Db | DbTransaction) {
     },
     actor?: { userId?: string | null; agentId?: string | null },
     instanceOwner?: InstanceSecretOwner,
-    systemPurpose?: "tailscale_network",
+    systemPurpose?: SecretSystemPurpose,
   ) {
     const existing = instanceOwner ? null : await getByName(companyId, input.name);
     if (existing) throw conflict(`Secret already exists: ${input.name}`);
@@ -3623,9 +3751,9 @@ export function secretService(db: Db | DbTransaction) {
         ne(companySecrets.status, "deleted"),
       ));
     if (values.length === 0) return;
-    const valueIds = sql.join(values.map((value) => sql`${value.id}`), sql`, `);
+    const valueIds = values.map((value) => value.id);
     const refersToValue = (refs: typeof toolConnections.credentialSecretRefs | typeof connectionGrants.credentialSecretRefs) =>
-      sql`exists (select 1 from jsonb_array_elements(${refs}) as ref where ref->>'secretId' in (${valueIds}))`;
+      connectionCredentialRefsMatch(refs, valueIds);
     const [connection] = await db
       .select({ name: toolConnections.name })
       .from(toolConnections)
@@ -4836,11 +4964,11 @@ export function secretService(db: Db | DbTransaction) {
     getByName,
     getByKey,
     resolveSecretValue,
-    resolveSystemSecretValue: async (companyId: string, secretId: string, version: number | "latest", purpose: "tailscale_network", consumerId: string) =>
+    resolveSystemSecretValue: async (companyId: string, secretId: string, version: number | "latest", purpose: Exclude<SecretSystemPurpose, "connection_oauth">, consumerId: string) =>
       (await resolveSecretValueInternal(companyId, secretId, version, {
         accessContext: { consumerType: "system", consumerId, actorType: "system", actorId: null },
       }, false, undefined, purpose)).value,
-    createSystemSecret: async (companyId: string, input: Parameters<typeof createSecretUnlocked>[1], purpose: "tailscale_network",
+    createSystemSecret: async (companyId: string, input: Parameters<typeof createSecretUnlocked>[1], purpose: SecretSystemPurpose,
       actor?: { userId?: string | null; agentId?: string | null }) =>
       withAccountHomeSecretMutationLock(undefined, companyId, async () => {
         if (input.value) await assertAccountHomeCacheDirStillValid(undefined, companyId, input.value);
@@ -5161,6 +5289,9 @@ export function secretService(db: Db | DbTransaction) {
             { code: "secret_missing", configPath: ref.configPath },
           );
         }
+        if (secret.systemPurpose) {
+          throw forbidden("System-owned secrets cannot be bound to agent or environment credentials");
+        }
         assertSecretBindingConfigPath({ targetType: target.targetType, configPath: ref.configPath });
         const projectionClass = ref.projectionClass ?? "unclassified";
         const projectionAllowlistKey = ref.projectionAllowlistKey ?? null;
@@ -5180,6 +5311,14 @@ export function secretService(db: Db | DbTransaction) {
           projectionClass,
           projectionAllowlistKey,
         });
+      }
+
+      const secretIdsByCompany = new Map<string, string[]>();
+      for (const ref of normalizedRefs) {
+        secretIdsByCompany.set(ref.companyId, [...(secretIdsByCompany.get(ref.companyId) ?? []), ref.secretId]);
+      }
+      for (const [companyId, secretIds] of secretIdsByCompany) {
+        await assertNoConnectionOAuthTokens(companyId, secretIds, readDb);
       }
 
       const writeBindings = async (executor: SecretBindingDb) => {

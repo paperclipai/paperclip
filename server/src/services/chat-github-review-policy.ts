@@ -202,11 +202,14 @@ export function validateGitHubReviewAssessment(
   if (!parsed.success) {
     throw badRequest(
       `Invalid review assessment: ${parsed.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`).join("; ")}`,
+      { reasonCode: "github_review_assessment_invalid" },
     );
   }
   const assessment = parsed.data;
   if (assessment.reviewedCommit !== headSha.toLowerCase())
-    throw conflict("The assessment is for a different pull request head.");
+    throw conflict("The assessment is for a different pull request head.", {
+      reasonCode: "github_review_head_changed",
+    });
   for (const path of [
     ...assessment.coverage.reviewedPaths,
     ...assessment.findings.map((f) => f.path),
@@ -219,6 +222,7 @@ export function validateGitHubReviewAssessment(
     )
       throw badRequest(
         "The assessment includes an excluded or invalid file path.",
+        { reasonCode: "github_review_path_excluded" },
       );
   }
   // Display filters affect publication only; the full assessment stays intact.
@@ -227,7 +231,10 @@ export function validateGitHubReviewAssessment(
       (f) => !policy.findingCategories.includes(f.category),
     )
   )
-    throw badRequest(`The assessment contains an unknown finding category. Accepted finding categories: ${JSON.stringify(policy.findingCategories)}. Use an accepted category or put the finding in the summary.`);
+    throw badRequest(
+      `The assessment contains an unknown finding category. Accepted finding categories: ${JSON.stringify(policy.findingCategories)}. Use an accepted category or put the finding in the summary.`,
+      { reasonCode: "github_review_finding_category_invalid" },
+    );
   return assessment;
 }
 

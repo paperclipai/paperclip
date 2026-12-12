@@ -564,7 +564,7 @@ Coordinator navigation uses **Chat**, **Tasks**, and **Inbox**. Inbox uses the
 inbox icon and keeps the existing decision feed, its count, and decision history
 at `/decisions`. The previous Inbox destination under More is removed.
 
-Inbox opens to **Needs you** with **Assigned to you** selected. The assignee,
+Inbox opens to **Needs attention** with **Assigned to you** selected. The assignee,
 agent, project, and grouping choices are saved per person and company, so the
 next visit opens the same way (a board member who picks **All assignees** keeps
 it); a link that names a view still opens that view. Its badge counts
@@ -575,16 +575,18 @@ reported reset is unknown, each task’s linked retry attempts share one card.
 Automatic retries update its attempt count and preserve a personal archive.
 A collapsible group brings these task cards together. Each card shows its own
 retry state and distinguishes a scheduled recheck from a reported reset. Exhausted retries
-return to Needs you when someone must act. Resumed or closed tasks leave the
+return to Needs attention when someone must act. Resumed or closed tasks leave the
 group. **History** includes decision receipts and failed or
 provider-held runs on accessible tasks. Open a card’s ellipsis menu to choose
 **Archive for me**. The confirmation offers **Undo**. Archiving a provider episode covers later failures in the same
 window until the required action changes. Personal archive leaves approvals pending.
 The assignee filter can show all accessible
-assignees, a particular person, ownerless requests, or company alerts. Cards for
-someone else prepend that person's name to the action label; your own cards omit
-your name. Routing validates who may reassign a request and whether its recipient
-may answer it.
+assignees, a particular person, ownerless requests, or company alerts. Cards
+show what to do and who asked on the left, and **For you**, **For [name]**, or
+**No owner yet** alongside the timestamp when applicable. Company-wide notices
+are distinct from ownerless requests. On mobile, ownership, time, and the menu
+come before the action and requester. Routing validates who may reassign a request
+and whether its recipient may answer it.
 
 Decision, problem, and update cards use the compact Paper design. Each type keeps
 its own context and supported actions, with the primary action at the right of

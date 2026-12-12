@@ -109,6 +109,7 @@ import {
   updateIssueRequestSchema,
   stalledReviewDecisionSchema,
   createIssueLabelSchema,
+  updateIssueLabelSchema,
   addIssueCommentSchema,
   checkoutIssueSchema,
   linkIssueApprovalSchema,
@@ -331,6 +332,7 @@ import {
   finishToolAppSchema,
   reconnectToolAppSchema,
   startToolOAuthSchema,
+  completeToolOAuthCodeSchema,
   updateToolConnectionSchema,
   putToolConnectionInstallsSchema,
   toolConnectionTestCallSchema,
@@ -5532,6 +5534,18 @@ registry.registerPath({
     body: jsonBody(createIssueLabelSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/api/labels/{labelId}",
+  tags: ["issues"],
+  summary: "Update a label",
+  request: {
+    params: z.object({ labelId: z.string() }),
+    body: jsonBody(updateIssueLabelSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 404: r.notFound },
 });
 
 registry.registerPath({
@@ -10982,7 +10996,7 @@ registry.registerPath({
 const linkPreviewResultSchema = z.object({
   preview: z.object({
     target: z.object({ provider: z.string(), kind: z.string(), canonicalUrl: z.string(), label: z.string() }),
-    title: z.string(), state: z.enum(["unknown", "open", "draft", "merged", "closed", "conflicts"]),
+    title: z.string(), state: z.enum(["unknown", "open", "draft", "queued", "merged", "closed", "conflicts"]),
     author: z.string().nullable(), updatedAt: z.string().nullable(),
   }).nullable(),
   maxAgeMs: z.number(),
@@ -13479,6 +13493,14 @@ registerCurrentRoute({
   path: "/api/tools/oauth/callback",
   tags: ["tool-access"],
   summary: "Handle a tool app OAuth callback",
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/tools/oauth/{connectionId}/complete-code",
+  tags: ["tool-access"],
+  summary: "Complete a direct tool app OAuth flow from a pasted authorization code or callback URL",
+  body: completeToolOAuthCodeSchema,
 });
 
 registerCurrentRoute({

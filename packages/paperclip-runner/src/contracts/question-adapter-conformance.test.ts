@@ -15,6 +15,7 @@ import {
   type PaperclipQuestionSet,
 } from "./question-set.js";
 import type { HarnessRuntimeRequest } from "./harness-driver.js";
+import { bridgedCodexQuestionParams } from "../live/runnerd-codex-transport.js";
 
 interface QuestionAdapterFixture {
   schema: "paperclip.question_adapter_fixture.v1";
@@ -66,6 +67,18 @@ describe("question adapter conformance fixtures", () => {
     expect(
       parsePaperclipQuestionResponse(acpxExpected, acpx.canonicalResponse),
     ).toEqual(acpx.canonicalResponse);
+  });
+
+  it("keeps an opted-out Codex choice closed across the Runner bridge", async () => {
+    const codex = await fixture("codex");
+    const method = String(codex.nativeRequest.method);
+    const runnerForm = parsePaperclipQuestionSet(codex.canonicalQuestionSet);
+    const params = bridgedCodexQuestionParams({ requestId: "fixture-request", input: runnerForm }, method, "thread", "turn");
+    expect(params).not.toBeNull();
+    const rendered = normalizeCodexQuestionSet(method, params!, createCodexQuestionResponseContext());
+    expect(rendered?.questions[0]?.customAnswer).toBeUndefined();
+    expect(rendered?.questions[0]?.options).toEqual(runnerForm.questions[0]?.options);
+    expect(parsePaperclipQuestionResponse(rendered!, codex.canonicalResponse)).toEqual(codex.canonicalResponse);
   });
 
   it("converts one canonical response back to each provider shape", async () => {
