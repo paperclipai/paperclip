@@ -806,6 +806,12 @@
       "provider": "Trello",
       "catalogVisible": true,
       "localAsset": "/brands/apps/trello.svg"
+    },
+    {
+      "slug": "customer-io",
+      "provider": "Customer.io",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/customer-io.svg"
     }
   ]
 }
