@@ -2970,6 +2970,60 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   overflow-x: auto;
 }
 
+.paperclip-mermaid-interactive {
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.paperclip-mermaid-interactive:hover,
+.paperclip-mermaid-interactive:focus-visible {
+  border-color: color-mix(in oklab, var(--foreground) 25%, var(--border));
+}
+
+.paperclip-mermaid-expand-hint {
+  position: absolute;
+  top: 0.4rem;
+  right: 0.4rem;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.3rem;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) - 4px);
+  background-color: color-mix(in oklab, var(--background) 85%, transparent);
+  color: var(--muted-foreground);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease, color 150ms ease;
+}
+
+.paperclip-mermaid-interactive:hover .paperclip-mermaid-expand-hint,
+.paperclip-mermaid-interactive:focus-visible .paperclip-mermaid-expand-hint {
+  opacity: 1;
+  color: var(--foreground);
+}
+
+.paperclip-mermaid-gallery {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background-color: var(--card);
+  color: var(--card-foreground);
+  max-width: 90vw;
+  max-height: 82vh;
+}
+
+.paperclip-mermaid-gallery svg {
+  display: block;
+  width: min(82vw, 68rem);
+  max-width: 82vw !important;
+  max-height: 76vh;
+  height: auto;
+}
+
 .paperclip-mermaid svg {
   display: block;
   width: max-content;
