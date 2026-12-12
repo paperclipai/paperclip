@@ -46,6 +46,7 @@ jobs:
     with:
       ref: ${{ github.sha }}
       runner_chaos_evals: false
+      vitest_retry: ${{ vars.CI_VITEST_RETRY || '1' }}
 
   # Owner decision (2026-11-12): the Runner chaos evals are NOT a publication
   # prerequisite. They still run on every admitted master commit and still
