@@ -8267,35 +8267,80 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   // controller-fencing and physical-process checks. Only suspension is cached.
   if (!movedAllocation && input.execution.session.lifecyclePolicy.mode === "warm" && state.lifecycle !== "suspended") return;
   if (state.lifecycle !== "suspended" || !Array.isArray(state.outbox) || state.outbox.length !== 0
-    || (state.pendingTerminalDelivery != null && !isUndeliveredSuspendReceipt(state, root))
-    || state.pendingProviderCleanup != null || state.warmTransition != null) {
+    || state.warmTransition != null
+    || ((state.pendingTerminalDelivery != null || state.pendingProviderCleanup != null)
+      && !readsControlPlaneSuspendSettlement(state, root))) {
     throw new Error("native_controller_recovery_missing_evidence:runner_not_settled");
   }
   savePluginRunnerCheckpoint(root, state, prior);
 }
 
-/** The Runner saves `suspended` and a terminal fence for its suspend result
- * before it sends that result. When a restart stops the controller first, the
- * fence stays: the suspension finished, and only its acknowledgement is
- * missing. A later authorized Runner process reconciles that receipt, so it
- * does not hold the suspended state. Any other fence (a turn's terminal, a
- * provider cleanup, unsent events), or a journal that lacks the command,
- * names it differently or holds a later command still refuses. */
-function isUndeliveredSuspendReceipt(state: Record<string, unknown>, root: string): boolean {
-  const pending = record(state.pendingTerminalDelivery);
-  if (pending.commandType !== "runner.suspend" || pending.lifecycle !== "suspended"
-    || typeof pending.commandId !== "string" || !pending.commandId
-    || !Number.isSafeInteger(pending.controllerSeq) || Number(pending.controllerSeq) <= 0
-    || pending.controllerSeq !== state.lastControllerCommandSeq) return false;
+/**
+ * A controller restart or staged recovery interruption can leave a suspended
+ * Runner holding either an undelivered `runner.suspend` terminal receipt or
+ * its post-reconciliation `pendingProviderCleanup` fence for that exact suspend,
+ * optionally followed by unexecuted pre-turn recovery maintenance probes left
+ * behind when the next attempt's Runner exited during fence reconciliation.
+ * Any other fence, non-empty outbox, warm transition, or executed/non-probe
+ * trailing command still fails closed.
+ */
+function isReconcilableSuspendReceiptState(
+  state: Record<string, unknown>,
+  control: Record<string, unknown>,
+): boolean {
+  if (
+    state.lifecycle !== "suspended" ||
+    !Array.isArray(state.outbox) ||
+    state.outbox.length !== 0 ||
+    state.warmTransition != null
+  ) {
+    return false;
+  }
+  const hasTerminal = state.pendingTerminalDelivery != null;
+  const hasCleanup = state.pendingProviderCleanup != null;
+  if (!hasTerminal && !hasCleanup) return true;
+  if (hasTerminal && hasCleanup) return false;
+  const pending = record(hasTerminal ? state.pendingTerminalDelivery : state.pendingProviderCleanup);
+  if (
+    pending.commandType !== "runner.suspend" ||
+    pending.lifecycle !== "suspended" ||
+    typeof pending.commandId !== "string" ||
+    !pending.commandId ||
+    !Number.isSafeInteger(pending.controllerSeq) ||
+    Number(pending.controllerSeq) <= 0 ||
+    pending.controllerSeq !== state.lastControllerCommandSeq
+  ) {
+    return false;
+  }
+  const commands = Array.isArray(control.commands) ? control.commands.map(record) : [];
+  const matching = commands.filter(command => command.commandId === pending.commandId);
+  if (
+    matching.length !== 1 ||
+    matching[0]!.type !== "runner.suspend" ||
+    matching[0]!.controllerSeq !== pending.controllerSeq ||
+    (hasCleanup && matching[0]!.status === "pending")
+  ) {
+    return false;
+  }
+  const processed = record(state.processedCommands);
+  return commands.every(command => {
+    const seq = Number(command.controllerSeq);
+    if (!(seq > Number(pending.controllerSeq))) return true;
+    const commandId = typeof command.commandId === "string" ? command.commandId : "";
+    return (
+      command.status === "pending" &&
+      command.result == null &&
+      (command.type === "session.open" || command.type === "runner.drain" || command.type === "turn.stop") &&
+      (!commandId || !Object.prototype.hasOwnProperty.call(processed, commandId))
+    );
+  });
+}
+
+function readsControlPlaneSuspendSettlement(state: Record<string, unknown>, root: string): boolean {
   try {
     const control = record(JSON.parse(readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
       NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8")));
-    const commands = Array.isArray(control.commands) ? control.commands.map(record) : [];
-    const matching = commands.filter(command => command.commandId === pending.commandId);
-    // The suspend must be journaled exactly once and be the controller's last command.
-    return matching.length === 1 && matching[0]!.type === "runner.suspend"
-      && matching[0]!.controllerSeq === pending.controllerSeq
-      && commands.every(command => !(Number(command.controllerSeq) > Number(pending.controllerSeq)));
+    return isReconcilableSuspendReceiptState(state, control);
   } catch {
     return false;
   }
@@ -16707,9 +16752,8 @@ async function verifyStagedRemoteRunner(input: {
     }
   }
   if (state.lifecycle !== "suspended") return verify();
-  const settled = (value: Record<string, unknown>) => sameIdentity(value) && value.lifecycle === "suspended" &&
-    Array.isArray(value.outbox) && value.outbox.length === 0 && value.pendingTerminalDelivery == null &&
-    value.pendingProviderCleanup == null && value.warmTransition == null;
+  const settled = (value: Record<string, unknown>) =>
+    sameIdentity(value) && isReconcilableSuspendReceiptState(value, control);
   if (!settled(state)) throw new Error("native_runner_staged_attachment_source_unsettled");
   try {
     const retiring = await verify();

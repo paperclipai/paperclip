@@ -158,3 +158,144 @@ it("restarts only for the exact settled suspend left by an earlier attempt", () 
   expect(proven(runnerState({ processedCommands: {} }))).toBe(false);
   expect(proven(runnerState({ runId: "other-run" }))).toBe(false);
 });
+
+it("recovers a staged follow-up after carried-suspend reconciliation leaves pendingProviderCleanup", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runnerd-staged-cleanup-"));
+  const callsPath = join(root, "calls.log");
+  const sourceIdentity = {
+    runnerInstanceId: "staged-cleanup-runner",
+    environmentLeaseId: "staged-cleanup-lease",
+    runId: "staged-cleanup-source-run",
+    normalizedSessionId: "staged-cleanup-session",
+    turnId: "staged-cleanup-source-turn",
+    itemId: "staged-cleanup-source-item",
+  };
+  const targetIdentity = {
+    ...sourceIdentity,
+    runId: "staged-cleanup-target-run",
+    turnId: "staged-cleanup-target-turn",
+    itemId: "staged-cleanup-target-item",
+  };
+  const options = {
+    runnerBinary: defaultCapabilityRunnerdBinary(),
+    codexCommand: fakeCodex,
+    codexArgs: fakeCodexArgs(root, "--call-log", callsPath),
+    stateDirectory: root,
+    lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 },
+  };
+  const kill = (pid: number | null | undefined) => {
+    if (!pid) return;
+    try { process.kill(pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+  };
+  const first = createCapabilityRunnerdCodexTransport({ ...options, prpIdentity: sourceIdentity });
+  let attempt1: ReturnType<typeof createCapabilityRunnerdCodexTransport> | undefined;
+  let attempt2: ReturnType<typeof createCapabilityRunnerdCodexTransport> | undefined;
+  try {
+    const opened = await first.transport.request("thread/start", { cwd: tmpdir(), dynamicTools: [] });
+    const openedThread = opened.thread as { id: string; sessionId: string };
+    const thread = { id: openedThread.id, sessionId: openedThread.sessionId };
+    await first.transport.close();
+
+    // Leave runner-state in the fenced undelivered runner.suspend state with
+    // codex-provider-state still at session_open (no turn.stop before suspend).
+    const controlPath = join(root, "control-plane", "control-plane-state.json");
+    const control = JSON.parse(await readFile(controlPath, "utf8"));
+    const suspend = control.commands.findLast((command: { type: string }) => command.type === "runner.suspend");
+    expect(suspend).toMatchObject({ status: "completed" });
+    Object.assign(suspend, {
+      status: "failed",
+      result: {
+        commandId: suspend.commandId,
+        controllerSeq: suspend.controllerSeq,
+        commandType: "runner.suspend",
+        status: "failed",
+        result: { code: "execution_indeterminate", message: "controller lost ack before suspend completed" },
+      },
+    });
+    await writeFile(controlPath, JSON.stringify(control));
+
+    const runnerPath = join(root, "runner", "runner-state.json");
+    const runner = JSON.parse(await readFile(runnerPath, "utf8"));
+    expect(runner.lastControllerCommandSeq).toBe(suspend.controllerSeq);
+    runner.processedCommands[suspend.commandId] = {
+      ...runner.processedCommands[suspend.commandId],
+      status: "indeterminate",
+      result: { code: "execution_indeterminate", message: "controller lost ack before suspend completed" },
+    };
+    runner.lifecycle = "suspended";
+    runner.pendingTerminalDelivery = {
+      commandId: suspend.commandId,
+      controllerSeq: suspend.controllerSeq,
+      commandType: "runner.suspend",
+      lifecycle: "suspended",
+    };
+    await writeFile(runnerPath, JSON.stringify(runner));
+
+    const readRunnerState = async () => JSON.parse(await readFile(runnerPath, "utf8"));
+    const stagedOptions = {
+      ...options,
+      prpIdentity: targetIdentity,
+      resumeProviderSession: { driverSessionId: thread.id, providerSessionId: thread.sessionId },
+      prepareExternalRunnerState: async () => undefined,
+      readRunnerState,
+      onStagedRunAttachment: async () => undefined,
+    };
+
+    // Attempt 1 queues session.open and stages the target run attachment,
+    // while runnerd reconciles pendingTerminalDelivery -> pendingProviderCleanup and exits 0.
+    attempt1 = createCapabilityRunnerdCodexTransport(stagedOptions);
+    await expect(attempt1.transport.request("thread/read", {})).rejects.toThrow(
+      /runnerd exited/,
+    );
+    await attempt1.transport.close().catch(() => undefined);
+
+    const afterAttempt1 = await readRunnerState();
+    expect(afterAttempt1.lifecycle).toBe("suspended");
+    expect(afterAttempt1.pendingTerminalDelivery).toBeNull();
+    expect(afterAttempt1.pendingProviderCleanup).toMatchObject({
+      commandId: suspend.commandId,
+      controllerSeq: suspend.controllerSeq,
+      commandType: "runner.suspend",
+      lifecycle: "suspended",
+    });
+
+    // Attempt 2 retries with pendingProviderCleanup and Attempt 1's unexecuted
+    // session.open probe still queued in control-plane-state.json.
+    attempt2 = createCapabilityRunnerdCodexTransport(stagedOptions);
+    const read = await attempt2.transport.request("thread/read", {});
+    expect(read.thread).toMatchObject(thread);
+
+    const turnDone = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timed out waiting for turn/completed")), 10_000);
+      void (async () => {
+        for await (const event of attempt2!.transport.notifications()) {
+          if (event.method === "turn/completed") {
+            clearTimeout(timer);
+            resolve();
+            return;
+          }
+        }
+      })().catch(error => {
+        clearTimeout(timer);
+        reject(error);
+      });
+    });
+    await attempt2.transport.request("turn/start", {
+      input: [{ type: "text", text: "Continue after provider cleanup" }],
+    });
+    await turnDone;
+
+    const finalRunner = await readRunnerState();
+    expect(finalRunner.pendingProviderCleanup ?? null).toBeNull();
+    expect(finalRunner.runId).toBe(targetIdentity.runId);
+  } finally {
+    await Promise.allSettled([first.transport.close(), attempt1?.transport.close(), attempt2?.transport.close()]);
+    for (const bundle of [first, attempt1, attempt2]) {
+      const evidence = bundle?.evidence();
+      kill(evidence?.runnerPid);
+      kill(evidence?.providerPid);
+    }
+    await vi.waitFor(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+}, 45_000);

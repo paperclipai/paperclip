@@ -3211,6 +3211,101 @@ export class DurablePrpControlPlane {
     this.#store.commit(candidate);
   }
 
+  /**
+   * Drop any unexecuted pre-turn recovery probes queued past a settled
+   * `runner.suspend` cleanup fence, then reuse or queue the exact `turn.stop`
+   * required by `runnerd` before accepting further commands.
+   */
+  prepareTurnStopForProviderCleanup(runnerState: Record<string, unknown>): string {
+    this.#store.assertWritable();
+    if (this.#connections.size > 0) {
+      throw new Error("native_runner_provider_cleanup_active_connection");
+    }
+    const runnerIdentity = {
+      runnerInstanceId: runnerState.runnerInstanceId,
+      environmentLeaseId: runnerState.environmentLeaseId,
+      runId: runnerState.runId,
+      normalizedSessionId: runnerState.normalizedSessionId,
+      turnId: runnerState.turnId,
+      itemId: runnerState.itemId,
+    };
+    if (
+      runnerState.schema !== "paperclip.runner.durable.state.v1" ||
+      !exactIdentity(runnerIdentity) ||
+      canonicalJson(runnerIdentity) !== canonicalJson(this.#identity)
+    ) {
+      throw new Error("native_runner_provider_cleanup_identity_mismatch");
+    }
+    if (
+      runnerState.lifecycle !== "suspended" ||
+      !Array.isArray(runnerState.outbox) ||
+      runnerState.outbox.length !== 0 ||
+      runnerState.pendingTerminalDelivery != null ||
+      runnerState.warmTransition != null ||
+      this.#store.state.warmTransition != null
+    ) {
+      throw new Error("native_runner_provider_cleanup_runner_unsettled");
+    }
+    const fence = isRecord(runnerState.pendingProviderCleanup) ? runnerState.pendingProviderCleanup : null;
+    if (
+      !fence ||
+      fence.commandType !== "runner.suspend" ||
+      fence.lifecycle !== "suspended" ||
+      typeof fence.commandId !== "string" ||
+      !fence.commandId ||
+      !Number.isSafeInteger(fence.controllerSeq) ||
+      Number(fence.controllerSeq) <= 0 ||
+      fence.controllerSeq !== runnerState.lastControllerCommandSeq
+    ) {
+      throw new Error("native_runner_provider_cleanup_fence_invalid");
+    }
+    const fenceSeq = Number(fence.controllerSeq);
+    const suspendMatches = this.#store.state.commands.filter(
+      command => command.commandId === fence.commandId,
+    );
+    if (
+      suspendMatches.length !== 1 ||
+      suspendMatches[0]!.type !== "runner.suspend" ||
+      suspendMatches[0]!.controllerSeq !== fenceSeq ||
+      suspendMatches[0]!.status === "pending"
+    ) {
+      throw new Error("native_runner_provider_cleanup_fence_mismatch");
+    }
+    const processed = isRecord(runnerState.processedCommands) ? runnerState.processedCommands : {};
+    const trailing = this.#store.state.commands.filter(
+      command => command.controllerSeq > fenceSeq,
+    );
+    for (const command of trailing) {
+      if (
+        command.status !== "pending" ||
+        command.result !== null ||
+        (command.type !== "session.open" && command.type !== "runner.drain" && command.type !== "turn.stop") ||
+        Object.prototype.hasOwnProperty.call(processed, command.commandId)
+      ) {
+        throw new Error("native_runner_provider_cleanup_trailing_command_unsafe");
+      }
+    }
+    const existingStop =
+      trailing[0]?.type === "turn.stop" && trailing[0].controllerSeq === fenceSeq + 1
+        ? trailing[0]
+        : null;
+    const dropFromIndex = existingStop ? 1 : 0;
+    const toDrop = trailing.slice(dropFromIndex);
+    if (toDrop.length > 0) {
+      const dropIds = new Set(toDrop.map(command => command.commandId));
+      const candidate = structuredClone(this.#store.state);
+      candidate.commands = candidate.commands.filter(command => !dropIds.has(command.commandId));
+      for (const commandId of dropIds) {
+        delete candidate.commandDeliveryCounts[commandId];
+      }
+      this.#store.commit(candidate);
+    }
+    if (existingStop) {
+      return existingStop.commandId;
+    }
+    return this.queueCommand("turn.stop", {}).commandId;
+  }
+
   queueCommand(
     type: string,
     payload: Record<string, unknown> = {},

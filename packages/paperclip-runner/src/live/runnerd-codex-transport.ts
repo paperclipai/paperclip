@@ -7138,7 +7138,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         } else {
           if (!this.options.readRunnerState || !this.options.prepareExternalRunnerState) throw new Error("native_runner_prp_run_rotation_unavailable");
           await this.options.prepareExternalRunnerState();
-          assertSuspendedRunnerState(await this.options.readRunnerState(), identity);
+          candidateRunnerState = await this.options.readRunnerState();
+          assertSuspendedRunnerState(candidateRunnerState, identity);
         }
       }
       sourceAttachmentTarget = queuedSourceAttachment ? null : desiredIdentity;
@@ -7458,6 +7459,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // Reconnecting the exact run authority has no run.attach command to wake
     // provider restoration. Queue a unique, side-effect-free barrier before
     // runnerd starts so every provider backend restores its durable session.
+    const providerCleanupStopCommandId =
+      sourceAttachmentTarget !== null && candidateRunnerState?.pendingProviderCleanup != null
+        ? core.prepareTurnStopForProviderCleanup(candidateRunnerState)
+        : null;
     const recoveryProbeCommandId =
       warmRecovery === null && exactAuthority && runAttachment === null
         ? `command_resume_probe_${randomUUID().replaceAll("-", "")}`
@@ -7846,6 +7851,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // restores the provider. An adopted runner had no launch step.
     if (adoptedRunner) this.#startupSteps?.begin("provider.session.load");
     else this.#startupSteps?.advance("runner.process.launch", "provider.session.load");
+    if (providerCleanupStopCommandId !== null) {
+      await this.#waitCommand("turn.stop", providerCleanupStopCommandId, admissionDeadline, true);
+    }
     if (recoveryProbeCommandId !== null) {
       await this.#waitCommand(sourceAttachmentTarget ? "session.open" : "runner.drain", recoveryProbeCommandId, admissionDeadline, true);
       if (this.#checkpointProviderIdentityExpectation !== null) {
