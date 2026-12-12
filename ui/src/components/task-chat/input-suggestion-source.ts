@@ -91,7 +91,7 @@ export function findInputSuggestion(
   if (!reply?.id || (previousReply && time(previousReply.createdAt) === time(reply.createdAt)) ||
       ("clientStatus" in reply && reply.clientStatus) ||
       reply.createdByRunId !== run.runId || reply.authorAgentId !== run.agentId ||
-      reply.authorUserId != null || time(reply.createdAt) < time(run.startedAt) || time(reply.createdAt) > time(run.finishedAt) ||
+      reply.authorUserId != null || time(reply.createdAt) < time(run.startedAt) ||
       (scope.generation !== null && reply.conversationSessionGeneration !== scope.generation) ||
       reply.onBehalfOfUserId != null ||
       reply.presentation?.kind === "system_notice" || (reply.origin !== undefined && reply.origin !== "comment") ||

@@ -104,9 +104,17 @@ describe("input suggestion source", () => {
     expect(findInputSuggestion(scope, covered(reply, newerReply), [run], true)).toBeNull();
   });
 
-  it("rejects incomplete input coverage, replies after finish, and a reply outside the two-run window", () => {
+  it("uses the bound final reply saved after the run finishes", () => {
+    const finalReply = { ...reply, createdAt: at(5) };
+    const viewerReply = { ...older, id: "new-input", authorUserId: scope.viewerId, createdAt: at(4) };
+    expect(findInputSuggestion(scope, covered(finalReply), [run], true)?.text).toBe(suggestion);
+    expect(findInputSuggestion(scope, covered({ ...finalReply, createdByRunId: "another-run" }), [run], true)).toBeNull();
+    expect(findInputSuggestion(scope, covered(finalReply, viewerReply), [run], true)).toBeNull();
+  });
+
+  it("rejects incomplete input coverage, replies before the run, and a reply outside the two-run window", () => {
     expect(findInputSuggestion(scope, [reply], [run], true)).toBeNull();
-    expect(findInputSuggestion(scope, [{ ...reply, createdAt: at(5) }], [run], false)).toBeNull();
+    expect(findInputSuggestion(scope, [{ ...reply, createdAt: at(1) }], [run], false)).toBeNull();
     expect(findInputSuggestion(scope, [reply], [run, run, run], false)).toBeNull();
   });
 
