@@ -1283,7 +1283,8 @@ ACPX adapters use the existing ACPX permission policy. Explicit native Codex too
 deny/prompt rules remain effective; requested approvals use the existing PRP
 permission request, bound to the active thread and turn. Only one-time accept, decline or cancel
 decisions are accepted. Shell escalation stays disabled.
-Preconfigured Claude remains unattended and rejects approval requests.
+Preconfigured Claude remains unattended and honors the agent's configured
+`acpxPermissionMode` (`approve-all`) for prompts that pass local deny rules and hooks.
 
 The relay forwards tool schemas and native MCP content. For native Codex
 0.160/0.162, image-bearing results put structured metadata in a text block instead of
