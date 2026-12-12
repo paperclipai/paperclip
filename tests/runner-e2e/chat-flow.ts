@@ -25,6 +25,7 @@ import { CHAT_FEATURE_SUITE } from "./chat-feature-cases.js";
 import { runChatFeatureFlow } from "./chat-feature-flow.js";
 import { needsChatCompletionProof, verifyChatCompletion, type ChatCompletionEvidence } from "./chat-completion-proof.js";
 import { chatRunEvidenceApi, readChatRuns, type OwnedChatRunEvidenceObserver } from "./chat-run-evidence-observer.js";
+import { submitChatComposer } from "./user-actions.js";
 
 export function retryChatCompletionObservation(error: unknown) {
   return !(error instanceof Error && error.message.startsWith("Chat completion proof:"));
@@ -367,12 +368,7 @@ export async function sendChatMessage(page: Page, message: string, remainingBudg
     .locator('[contenteditable="true"], textarea')
     .first()
     .fill(message, options());
-  const send = page.getByTestId("task-chat-composer-send").last();
-  if (beforeSubmit) {
-    await send.click({ ...options(), trial: true });
-    await beforeSubmit();
-  }
-  await send.click(options());
+  await submitChatComposer(page, remainingBudget, beforeSubmit);
   remainingBudget?.();
 }
 

@@ -593,7 +593,7 @@ the request and Send is ready. Both writes must finish before the click. Chat
 navigation uses the campaign deadline and reports `hire_chat_navigation_failed`
 if the browser cannot open the chat.
 For each delegated task, the journey saves its creation intent after the exact
-mention chips are ready and before it clicks Send. Navigation or editor failures
+mention chips are ready and Send is actionable. Navigation or editor failures
 before that boundary do not leave an intent for an unsubmitted request. A failed
 intent save stops the send. Once submission can occur, the intent remains subject
 to the existing creation-receipt and uncertain-outcome cleanup checks.
