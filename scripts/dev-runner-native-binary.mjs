@@ -87,3 +87,8 @@ export function paperclipRunnerBinaryNeedsBuild({
 
   return buildInputs.some((input) => newestMtimeMs(input) > binaryStat.mtimeMs);
 }
+
+export async function buildServerChildPrerequisites({ buildPluginSdk, buildPaperclipRunner }) {
+  await buildPluginSdk();
+  await buildPaperclipRunner();
+}
