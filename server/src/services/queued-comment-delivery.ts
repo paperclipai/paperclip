@@ -1,5 +1,5 @@
 import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
-import { activityLog, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 
@@ -7,6 +7,52 @@ import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 export const EXTERNAL_CHAT_MESSAGE_WAKE_REASON = "External chat message received";
 /** The mutation an inbound chat message wake records. */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION = "chat_message_received";
+
+/** Verify the original receipt even when a pre-provider wait gave the retry a system receipt. */
+export async function isDependencyChatReply(db: Pick<Db, "select">, input: {
+  companyId: string; agentId: string; issueId: string; runId: string; context: Record<string, unknown>;
+}): Promise<boolean> {
+  const { companyId, agentId, issueId, context } = input;
+  const commentId = context.wakeCommentId;
+  if (context.dependencyBlockedInteraction !== true || typeof commentId !== "string" || !commentId ||
+      typeof context.chatConversationId !== "string" || !context.chatConversationId) return false;
+
+  let runId: string = input.runId;
+  let wait: string | null = null;
+  // Match the bounded ancestry check for unstarted user turns in run dispatch.
+  for (let hop = 0; hop <= 8; hop++) {
+    const [row] = await db.select({
+      parent: heartbeatRuns.retryOfRunId, retryReason: heartbeatRuns.scheduledRetryReason,
+      status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
+      recovery: sql<Record<string, unknown> | null>`${heartbeatRuns.resultJson}->'executionRecovery'`,
+      key: agentWakeupRequests.idempotencyKey, reason: agentWakeupRequests.reason,
+      payload: agentWakeupRequests.payload,
+    }).from(heartbeatRuns).innerJoin(agentWakeupRequests, and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+      eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId), eq(agentWakeupRequests.runId, heartbeatRuns.id),
+    )).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, runId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+      sql`${heartbeatRuns.contextSnapshot}->>'chatConversationId' = ${context.chatConversationId}`,
+      sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${commentId}`,
+      sql`${heartbeatRuns.contextSnapshot}->'dependencyBlockedInteraction' = 'true'::jsonb`,
+    ));
+    if (!row) return false;
+    if (wait && (row.status !== "cancelled" || row.errorCode !== wait ||
+        row.recovery?.providerWorkStarted !== false ||
+        row.recovery.kind !== (wait === "workspace_busy" ? "workspace_wait" : "ai_connection_wait"))) return false;
+    if (row.key?.startsWith("chat-inbound:")) {
+      return row.reason === EXTERNAL_CHAT_MESSAGE_WAKE_REASON &&
+        row.payload?.mutation === EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION &&
+        row.payload.issueId === issueId && row.payload.wakeCommentId === commentId;
+    }
+    if (!row.parent || (row.retryReason !== "workspace_busy" && row.retryReason !== "ai_connection_busy")) return false;
+    wait = row.retryReason;
+    runId = row.parent;
+  }
+  return false;
+}
+
 
 /**
  * Per-comment consumption (work-intent outbox, invariant 4). A succeeded run

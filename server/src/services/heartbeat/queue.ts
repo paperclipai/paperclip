@@ -8,7 +8,7 @@ import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolate
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
 import { refreshRunStartYieldIfStale } from "../run-start-handover.js";
-import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION } from "../queued-comment-delivery.js";
+import { deliveredQueuedCommentIds, isDependencyChatReply, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION } from "../queued-comment-delivery.js";
 import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
@@ -1338,30 +1338,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const readiness = dependencyReadiness.get(issueId);
       const unresolvedBlockerCount = readiness?.unresolvedBlockerCount ?? 0;
       // The run's wake request records who asked for it.
-      const wake = unresolvedBlockerCount > 0 && run.wakeupRequestId
-        ? await db.select({
-            actor: agentWakeupRequests.requestedByActorType,
-            key: agentWakeupRequests.idempotencyKey,
-            runId: agentWakeupRequests.runId,
-            reason: agentWakeupRequests.reason,
-            payload: agentWakeupRequests.payload,
-          }).from(agentWakeupRequests).where(and(
-            eq(agentWakeupRequests.companyId, run.companyId),
-            eq(agentWakeupRequests.agentId, run.agentId),
-            eq(agentWakeupRequests.id, run.wakeupRequestId),
-          )).then(rows => rows[0])
-        : null;
       const blockerStallVerified = unresolvedBlockerCount > 0 && await verifyBlockerStallWake(db, {
         companyId: run.companyId, issueId, contextSnapshot: context,
-        requestedByActorType: wake?.actor ?? null,
+        requestedByActorType: run.wakeupRequestId
+          ? (await db.select({ actor: agentWakeupRequests.requestedByActorType }).from(agentWakeupRequests)
+            .where(eq(agentWakeupRequests.id, run.wakeupRequestId)).then(rows => rows[0]?.actor ?? null))
+          : null,
       });
-      // Recheck the admitted chat receipt. A wake label alone is not a reply.
-      const chatReply = context.dependencyBlockedInteraction === true &&
-        wake?.key?.startsWith("chat-inbound:") &&
-        wake.runId === run.id && wake.reason === EXTERNAL_CHAT_MESSAGE_WAKE_REASON &&
-        wake.payload?.mutation === EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION &&
-        wake.payload.issueId === issueId && Boolean(context.wakeCommentId) &&
-        wake.payload.wakeCommentId === context.wakeCommentId;
       const monitorWakeVerified = unresolvedBlockerCount > 0 && await verifyIssueMonitorWake(db, {
         companyId: run.companyId,
         issueId,
@@ -1371,7 +1354,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
       if (
         unresolvedBlockerCount > 0 &&
-        !chatReply &&
+        !await isDependencyChatReply(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id, context }) &&
         !allowsDependencyBlockedWake(
           context,
           ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,

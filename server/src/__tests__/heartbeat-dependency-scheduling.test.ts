@@ -199,7 +199,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
   });
 
 
-  it.each(["board", "chat"])("keeps blocked descendants idle except for a %s reply until their blockers resolve", async channel => {
+  it.each(["board", "chat", "chat after a workspace wait"])("keeps assigned work blocked while delivering a reply via %s", async channel => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const blockerId = randomUUID();
@@ -316,11 +316,16 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
       payload: { issueId: blockedIssueId, mutation: EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, wakeCommentId: commentId },
       contextSnapshot: { issueId: blockedIssueId, source: "chat:slack", wakeCommentId: commentId, chatConversationId: randomUUID() },
     } as const;
-    if (channel === "chat") {
+    const workspace = channel === "chat after a workspace wait"
+      ? vi.spyOn(workspacePreparation, "prepareHeartbeatWorkspace").mockRejectedValueOnce(
+        new WorkspaceBusyDeferral({ holder: { runId: randomUUID(), agentId, issueId: blockerId, issueIdentifier: null },
+          executionWorkspaceId: randomUUID(), wasIssueAssignee: true, deferralAttempt: 0 }))
+      : null;
+    if (channel !== "board") {
       // The labels and comment alone do not establish inbound authorization.
       expect(await heartbeat.wakeup(agentId, chat)).toBeNull();
     }
-    const interactionWake = await heartbeat.wakeup(agentId, channel === "chat" ? {
+    const interactionWake = await heartbeat.wakeup(agentId, channel !== "board" ? {
       ...chat,
       durableChatRequest: createDurableChatWakeupRequest({
         id: randomUUID(), companyId, issueId: blockedIssueId, agentId, commentId,
@@ -343,13 +348,23 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     // Join the admitted execution before inspecting its persisted outcome.
     await heartbeat.drainActiveRunExecutions();
 
+    let replyRunId = interactionWake!.id;
+    if (workspace) {
+      workspace.mockRestore();
+      const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, replyRunId));
+      expect(retry).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "workspace_busy" });
+      expect((await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 300_000))).runIds).toContain(retry.id);
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+      replyRunId = retry.id;
+    }
     const interactionRun = await db
       .select({
         status: heartbeatRuns.status,
         contextSnapshot: heartbeatRuns.contextSnapshot,
       })
       .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, interactionWake!.id))
+      .where(eq(heartbeatRuns.id, replyRunId))
       .then((rows) => rows[0] ?? null);
 
     expect(interactionRun?.status).toBe("succeeded");
