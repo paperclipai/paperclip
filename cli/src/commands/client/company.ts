@@ -392,7 +392,7 @@ export function buildDefaultImportAdapterOverrides(
   const overrides = Object.fromEntries(
     preview.manifest.agents
       .filter((agent) => selectedAgentSlugs.size === 0 || selectedAgentSlugs.has(agent.slug))
-      .filter((agent) => agent.adapterType === "process")
+      .filter((agent) => agent.adapterType === "process" && agent.adapterTypeExplicit !== true)
       .map((agent) => [
         agent.slug,
         {
