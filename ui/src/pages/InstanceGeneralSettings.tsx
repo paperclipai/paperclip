@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { PatchInstanceGeneralSettings, BackupRetentionPolicy } from "@paperclipai/shared";
 import {
+  DEFAULT_WAKE_HOLD_MINUTES,
+  MAX_WAKE_HOLD_MINUTES,
   DAILY_RETENTION_PRESETS,
   WEEKLY_RETENTION_PRESETS,
   MONTHLY_RETENTION_PRESETS,
@@ -81,6 +83,9 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
 
   const censorUsernameInLogs = generalQuery.data?.censorUsernameInLogs === true;
   const feedbackDataSharingPreference = generalQuery.data?.feedbackDataSharingPreference ?? "prompt";
+  const holdBackgroundWakes = generalQuery.data?.holdBackgroundWakes !== false;
+  const holdCommentWakes = generalQuery.data?.holdCommentWakes !== false;
+  const wakeHoldMinutes = generalQuery.data?.wakeHoldMinutes ?? DEFAULT_WAKE_HOLD_MINUTES;
   const backupRetention: BackupRetentionPolicy = generalQuery.data?.backupRetention ?? DEFAULT_BACKUP_RETENTION;
   const hiddenSettings = new Set(healthQuery.data?.hiddenSettings ?? []);
   const showDeploymentStatus = !hiddenSettings.has("instance.general.deploymentStatus");
@@ -176,6 +181,58 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
         </div>
       </section>
       )}
+
+      <section>
+        <div className="space-y-4">
+          <div className="space-y-1.5">
+            <h2 className="text-sm font-semibold">Wake hold</h2>
+            <p className="max-w-2xl text-sm text-muted-foreground">
+              When a held wake arrives for a task with no queued or running run, the run waits this many minutes.
+              Wakes for the same agent and task in that time join the same run. Assignments, approvals and runs you
+              start by hand never wait.
+            </p>
+          </div>
+          <div className="flex items-center justify-between gap-4">
+            <div className="text-sm">Hold background wakes (monitors, retries, repairs, recovery)</div>
+            <ToggleSwitch
+              checked={holdBackgroundWakes}
+              onCheckedChange={() => updateGeneralMutation.mutate({ holdBackgroundWakes: !holdBackgroundWakes })}
+              disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
+              aria-label="Toggle background wake hold"
+            />
+          </div>
+          <div className="flex items-center justify-between gap-4">
+            <div className="text-sm">Hold comment wakes (comments and question-card answers)</div>
+            <ToggleSwitch
+              checked={holdCommentWakes}
+              onCheckedChange={() => updateGeneralMutation.mutate({ holdCommentWakes: !holdCommentWakes })}
+              disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
+              aria-label="Toggle comment wake hold"
+            />
+          </div>
+          <label className="flex items-center justify-between gap-4 text-sm">
+            <span>Hold time (minutes)</span>
+            <input
+              key={wakeHoldMinutes}
+              type="number"
+              min={1}
+              max={MAX_WAKE_HOLD_MINUTES}
+              defaultValue={wakeHoldMinutes}
+              disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
+              aria-label="Wake hold minutes"
+              className="w-20 rounded-md border border-border bg-background px-2 py-1 text-sm"
+              onBlur={(event) => {
+                const next = Number(event.currentTarget.value);
+                if (!Number.isInteger(next) || next < 1 || next > MAX_WAKE_HOLD_MINUTES || next === wakeHoldMinutes) {
+                  event.currentTarget.value = String(wakeHoldMinutes);
+                  return;
+                }
+                updateGeneralMutation.mutate({ wakeHoldMinutes: next });
+              }}
+            />
+          </label>
+        </div>
+      </section>
 
       {showBackupRetention && (
       <section>

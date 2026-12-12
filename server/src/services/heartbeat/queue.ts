@@ -210,6 +210,7 @@ import type { HeartbeatServiceOptions } from "../heartbeat.js";
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { HeartbeatRetryDependencies } from "./retries.js";
+import { WAKE_HOLD_CONTEXT_KEY, classifyWakeHold, isWakeHeld, wakeHoldOffByEnv, wakeHoldUntil } from "./wake-hold.js";
 import type { HeartbeatRecoveryDependencies, createHeartbeatRecovery } from "./recovery.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./recovery.js";
 import { executeIssuePostCommitActions, type IssuePostCommitAction, type issueService } from "../issues.js";
@@ -246,7 +247,8 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   treeControlSvc: Pick<ReturnType<typeof issueTreeControlService>, "getActivePauseHoldGate">;
   budgets: Pick<ReturnType<typeof budgetService>, "getInvocationBlock">
     & Partial<Pick<ReturnType<typeof budgetService>, "recordRunAttempt" | "markRunAttemptPreLeaseFailed">>;
-  instanceSettings: Pick<ReturnType<typeof instanceSettingsService>, "getExperimental">;
+  instanceSettings: Pick<ReturnType<typeof instanceSettingsService>, "getExperimental">
+    & Partial<Pick<ReturnType<typeof instanceSettingsService>, "getGeneral">>;
   runDispatch: Pick<ReturnType<typeof createRunDispatch>, "cancelStaleQueuedRun">;
   wakeQueue: Pick<ReturnType<typeof createWakeQueue>, "preflightIssueWake" | "admitIssueWake">;
   activeRunExecutions: Set<string>;
@@ -2642,6 +2644,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             continuesChain: true, triedRunIds: new Set([...triedRunIds, ...triedThisPass]) });
           break;
         }
+        if (isWakeHeld(candidate.contextSnapshot)) continue;
         const start = await reserveAutomaticRunStart(db, candidate, { personOrigin: dispatcher.personOrigin(candidate) });
         if (start.held) continue;
         claimAttempts += 1;
@@ -5136,6 +5139,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 .where(eq(agents.id, agentId));
             }
             return { kind: "skipped" as const };
+          }
+
+          const wakeHoldKind = isConversation(issue) || wakeHoldOffByEnv() ? null : classifyWakeHold({
+            source, triggerDetail, reason, issueId: issue.id, manualUserWake: opts.manualUserWake,
+            hasExactReceipt: Boolean(executionWaitRequestId || receiptRequest || opts.taskRetryRequestId
+              || opts.queuedCommentInterruptId || opts.queuedCommentRequestId),
+          });
+          if (wakeHoldKind && instanceSettings.getGeneral) {
+            const holdUntil = wakeHoldUntil(wakeHoldKind, await instanceSettings.getGeneral());
+            if (holdUntil) enrichedContextSnapshot[WAKE_HOLD_CONTEXT_KEY] = holdUntil.toISOString();
           }
 
           const freshRecovery = await busyRecovery.checkFreshAdmission();
