@@ -1,4 +1,5 @@
 import { slackPublicationCard } from "../slack/cards.js";
+import { isTelegramMessageNotModifiedError } from "../telegram/callback-dedupe.js";
 import { telegramPublicationCard } from "../telegram/interactions.js";
 import type { PublicationTransportInput } from "./types.js";
 import { createPhotonPublicationDelivery } from "../imessage-photon/publications.js";
@@ -101,7 +102,15 @@ async function attemptProviderPublication<T>(
   return await send();
 }
 
+function isProviderEditUnchangedError(
+  provider: ChatProvider,
+  error: unknown,
+): boolean {
+  return provider === "telegram" && isTelegramMessageNotModifiedError(error);
+}
+
 async function editOrPostProviderPublication<T>(
+  provider: ChatProvider,
   edit: () => Promise<T>,
   post: () => Promise<T>,
   notModifiedResult?: () => T,
@@ -109,20 +118,13 @@ async function editOrPostProviderPublication<T>(
   try {
     return await edit();
   } catch (error) {
-    // Telegram returns HTTP 400 "Bad Request: message is not modified" when an
-    // edit produces identical rendered text and markup. Treat that as an
-    // idempotent success instead of failing or posting a duplicate message.
-    const message = error instanceof Error ? error.message : String(error ?? "");
-    if (
-      notModifiedResult &&
-      message.toLowerCase().includes("message is not modified")
-    ) {
+    if (notModifiedResult && isProviderEditUnchangedError(provider, error)) {
       return notModifiedResult();
     }
-    // A definite 404 (or Telegram "message to edit not found" / "message can't
-    // be edited") proves the old progress comment can no longer be edited. It is
-    // therefore safe to create a replacement without risking a duplicate.
-    // Ambiguous transport failures must still enter delivery_unknown.
+    // A definite 404 (or provider resource-unavailable error) proves the old
+    // progress comment can no longer be edited. It is therefore safe to create
+    // a replacement without risking a duplicate. Ambiguous transport failures
+    // must still enter delivery_unknown.
     if (classifyChatPublicationError(error, 1).kind !== "resource_unavailable")
       throw error;
     return await post();
@@ -328,6 +330,7 @@ function safeCardForPublication(
       return await attemptProviderPublication(async () =>
         input.replaceProviderMessageId
           ? await editOrPostProviderPublication(
+              input.endpoint.provider,
               () =>
                 thread.adapter.editMessage(
                   thread.id,
@@ -361,6 +364,7 @@ function safeCardForPublication(
       return await attemptProviderPublication(async () =>
         input.replaceProviderMessageId
           ? await editOrPostProviderPublication(
+              input.endpoint.provider,
               () =>
                 thread.adapter.editMessage(
                   thread.id,
@@ -406,6 +410,7 @@ function safeCardForPublication(
       return await attemptProviderPublication(async () =>
         input.replaceProviderMessageId
           ? await editOrPostProviderPublication(
+              input.endpoint.provider,
               () =>
                 thread.adapter.editMessage(
                   thread.id,
@@ -439,6 +444,7 @@ function safeCardForPublication(
     return await attemptProviderPublication(async () =>
       input.replaceProviderMessageId
         ? await editOrPostProviderPublication(
+            input.endpoint.provider,
             () =>
               thread.adapter.editMessage(
                 thread.id,

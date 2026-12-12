@@ -829,6 +829,10 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
     expect(migratedCompleted?.state).toBe("completed");
     expect(migratedActive?.externalThreadId).toBe("telegram:-100444000");
     expect(migratedActive?.state).toBe("active");
+    expect(migratedActive!.sessionGeneration).toBeGreaterThan(
+      migratedCompleted!.sessionGeneration,
+    );
+    expect(migratedCompleted!.sessionGeneration).toBeGreaterThan(1);
   });
 
   it("handles rapid concurrent message bursts and duplicate deliveries without losing or duplicating work", async () => {

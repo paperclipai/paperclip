@@ -12,8 +12,6 @@ import {
   parseChatProviderLifecycle,
   type ChatProviderLifecycleEffect,
 } from "../../chat-provider-lifecycle.js";
-import { notifyChatConnectionHealth } from "../connection-health-notifications.js";
-import { notifyChatEndpointConfiguration } from "../configuration-work-notifications.js";
 import { notifyChatReceiver } from "../runtime/receiver-work-notifications.js";
 import type {
   DbTransaction,
@@ -523,8 +521,6 @@ export async function handleTelegramPollingFatalError(
     );
     if (!endpoint) return false;
     await notifyChatReceiver(tx, endpoint);
-    await notifyChatEndpointConfiguration(tx, endpoint);
-    await notifyChatConnectionHealth(tx, endpoint);
     const setupGeneration = (
       endpoint.setup as { runtimeGeneration?: unknown } | null | undefined
     )?.runtimeGeneration;

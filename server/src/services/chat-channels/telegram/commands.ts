@@ -1,4 +1,4 @@
-import { linearControlCommand, type chatSurfaceKind } from "../inbound/surfaces.js";
+import { commandTargetsBot, linearControlCommand, type chatSurfaceKind } from "../inbound/surfaces.js";
 import type { DbTransaction, EndpointRow, LifecycleRuntimeFence, RuntimeContext } from "../runtime-types.js";
 import { createProviderEffects, type ProviderEffectTarget } from "../provider-effects.js";
 
@@ -43,9 +43,7 @@ export function telegramGuidanceCommand(
 ): "start" | "task" | "unknown" | null {
   const match = /^\/([a-z][\w-]*)(?:@([\w.-]+))?(?:\s|$)/i.exec(text.trim());
   const command = match?.[1]?.toLowerCase();
-  const targetBot = match?.[2]?.toLowerCase();
-  const normalizedOwnBot = botUsername?.replace(/^@/, "").trim().toLowerCase();
-  if (targetBot && normalizedOwnBot && targetBot !== normalizedOwnBot) {
+  if (!commandTargetsBot(match?.[2], botUsername)) {
     return null;
   }
   if (

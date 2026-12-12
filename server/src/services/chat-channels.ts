@@ -54,7 +54,7 @@ import { createMessageResourceAdmission } from "./chat-channels/inbound/resource
 import type { DiscordGatewayOwnership } from "./chat-channels/runtime-types.js";
 import { createInboundAdmission } from "./chat-channels/inbound/admission.js";
 import { createInboundEnvelope } from "./chat-channels/inbound/envelope.js";
-import { sameTeamsThreadIdentity, durableExternalThreadIdentity, canonicalProviderResourceId, nonDirectDestinationAllowed, linearControlCommand, actionThreadMatchesConversation } from "./chat-channels/inbound/surfaces.js";
+import { sameTeamsThreadIdentity, durableExternalThreadIdentity, canonicalProviderResourceId, nonDirectDestinationAllowed, isIgnorableAuthor, linearControlCommand, actionThreadMatchesConversation } from "./chat-channels/inbound/surfaces.js";
 import { createChatInboundAuthority } from "./chat-channels/inbound/authorization.js";
 import { createTeamsRoutes } from "./chat-channels/microsoft-teams/routes.js";
 import type { LiveInboundMessage } from "./chat-channels/runtime-types.js";
@@ -1573,13 +1573,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     slackSlashControl = false,
   ) {
     if (endpoint.provider === "telegram" && telegramIgnoresInboundMessage(message)) return;
-    if (
-      message.author.isMe ||
-      message.author.isBot === true ||
-      message.author.isBot === "unknown" ||
-      message.author.isSystem
-    )
-      return;
+    if (isIgnorableAuthor(message.author)) return;
     // One provider message can match both a mention handler and the catch-all
     // new-message handler. The trigger is policy metadata, not provider event
     // identity, so it must not defeat durable deduplication.
@@ -1591,40 +1585,42 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             conversationDrainKey(endpoint.id, thread.id),
           ) ?? Date.now() + reorderWindow)
         : null;
-    const discordGatewayAdmissionState: {
-      lost?: DiscordGatewayOwnership;
+    const leasedReceiverState: {
       renewed?: {
         expiresAt: Date;
         ownership: DiscordGatewayOwnership;
       };
     } = {};
-    const admission = await admitInboundMessage({ endpoint, thread, message, trigger, runtimeContext, admittedDeliveryId, deferDrainUntilFollowup, scheduledAt, envelope: { providerEventId, addressed, eventKind, normalized, redactedDestinationNormalized, githubAutomatic, githubIssue } }, discordGatewayAdmissionState);
+    const admission = await admitInboundMessage({ endpoint, thread, message, trigger, runtimeContext, admittedDeliveryId, deferDrainUntilFollowup, scheduledAt, envelope: { providerEventId, addressed, eventKind, normalized, redactedDestinationNormalized, githubAutomatic, githubIssue } }, leasedReceiverState);
     // The database token is authoritative. Publish its new expiry to the
     // process-local fast path only after the admission transaction commits.
     // Conversely, synchronously fence an obsolete local owner after a failed
     // token CAS, then stop it without awaiting the callback it may be serving.
-    const renewedDiscordOwnership = discordGatewayAdmissionState.renewed;
+    const renewedOwnership = leasedReceiverState.renewed;
     if (
-      renewedDiscordOwnership &&
+      renewedOwnership &&
       discordGatewayOwnerships.get(endpoint.id) ===
-        renewedDiscordOwnership.ownership &&
-      !renewedDiscordOwnership.ownership.stopping
+        renewedOwnership.ownership &&
+      !renewedOwnership.ownership.stopping
     ) {
-      renewedDiscordOwnership.ownership.expiresAt =
-        renewedDiscordOwnership.expiresAt;
+      renewedOwnership.ownership.expiresAt =
+        renewedOwnership.expiresAt;
     }
-    const lostDiscordOwnership = discordGatewayAdmissionState.lost;
-    if (
-      lostDiscordOwnership &&
-      discordGatewayOwnerships.get(endpoint.id) === lostDiscordOwnership
-    ) {
-      lostDiscordOwnership.stopping = true;
-      void stopDiscordGatewayOwnership(lostDiscordOwnership);
-    }
-    if (lostDiscordOwnership && endpoint.provider === "telegram") {
-      throw conflict("Telegram polling lease ownership lost during admission", {
-        code: "telegram_polling_lease_lost",
-      });
+    if (admission?.kind === "lease_lost") {
+      const lostOwnership = admission.ownership;
+      if (
+        lostOwnership &&
+        discordGatewayOwnerships.get(endpoint.id) === lostOwnership
+      ) {
+        lostOwnership.stopping = true;
+        void stopDiscordGatewayOwnership(lostOwnership);
+      }
+      if (endpoint.provider === "telegram") {
+        throw conflict("Leased chat receiver ownership lost during admission", {
+          code: "chat_receiver_lease_lost",
+        });
+      }
+      return;
     }
     if (!admittedDeliveryId && admission?.candidate) {
       recordChatWebhookReceipt(

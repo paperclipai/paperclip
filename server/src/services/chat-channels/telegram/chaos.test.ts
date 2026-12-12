@@ -22,6 +22,12 @@ import {
   sendTelegramCallbackNotice,
   TELEGRAM_PRIVATE_ACTION_UNAVAILABLE,
 } from "../../chat-telegram-ephemeral.js";
+import {
+  hardenTelegramAdapter,
+  stripUnpairedSurrogates,
+} from "./adapter-hardening.js";
+import { createTelegramCallbackDedupe } from "./callback-dedupe.js";
+import { createTelegramCardState } from "./card-state.js";
 import { telegramInboundControls, telegramGuidanceCommand } from "./commands.js";
 import { telegramPublicationCard } from "./interaction-cards.js";
 import {
@@ -102,7 +108,9 @@ describe("Telegram chaos & stress regressions (unit)", () => {
       });
 
     try {
-      const adapter = new TelegramAdapter({ botToken: "123456:test-token" });
+      const adapter = hardenTelegramAdapter(
+        new TelegramAdapter({ botToken: "123456:test-token" }),
+      );
       await adapter.editMessage("telegram:-100999", "-100999:42", {
         markdown: "Updated **progress** answer",
       });
@@ -173,7 +181,9 @@ describe("Telegram chaos & stress regressions (unit)", () => {
       });
 
     try {
-      const adapter = new TelegramAdapter({ botToken: "123456:test-token" });
+      const adapter = hardenTelegramAdapter(
+        new TelegramAdapter({ botToken: "123456:test-token" }),
+      );
       await adapter.postMessage("telegram:-100888:1", "Hello General topic");
       const sendCall = calls.find((c) => c.method === "sendMessage");
       expect(sendCall).toBeDefined();
@@ -602,5 +612,168 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     await expect(
       makeHandler(400)({ update_id: 903, message: { text: "malformed" } }),
     ).resolves.toBe(false);
+  });
+
+  it("strips lone UTF-16 surrogates and General forum topic id in hardened Telegram adapter", () => {
+    expect(stripUnpairedSurrogates("ok 🚀\uD83D end")).toBe("ok 🚀 end");
+    expect(stripUnpairedSurrogates("\uDE00leading")).toBe("leading");
+    expect(stripUnpairedSurrogates("clean 🎉 text")).toBe("clean 🎉 text");
+  });
+
+  it("fails closed on @otherbot commands when own botUsername is null or empty", () => {
+    expect(linearControlCommand("/close@otherbot", null)).toBeNull();
+    expect(linearControlCommand("/status@otherbot", "")).toBeNull();
+    expect(linearControlCommand("/close", null)).toBe("close");
+    expect(linearControlCommand("/close@mybot", "mybot")).toBe("close");
+    expect(telegramGuidanceCommand("/start@otherbot", null)).toBeNull();
+    expect(telegramGuidanceCommand("/task@otherbot do x", "")).toBeNull();
+    expect(telegramGuidanceCommand("/start", null)).toBe("start");
+    expect(telegramGuidanceCommand("/task@mybot do x", "@mybot")).toBe("task");
+  });
+
+  it("releases callback dedupe lease on failure so Telegram retries succeed, and blocks retries after completion", async () => {
+    const persistence = createMemoryPersistence();
+    const dedupe = createTelegramCallbackDedupe(persistence);
+
+    const first = await dedupe.claimCallback({
+      companyId: "c1",
+      endpointId: "e1",
+      callbackId: "cb-retry-1",
+      control: "custom_answer",
+      publicationId: "pub-1",
+    });
+    expect(first.claimed).toBe(true);
+
+    // Concurrent duplicate while in-flight is rejected.
+    const concurrent = await dedupe.claimCallback({
+      companyId: "c1",
+      endpointId: "e1",
+      callbackId: "cb-retry-1",
+      control: "custom_answer",
+      publicationId: "pub-1",
+    });
+    expect(concurrent.claimed).toBe(false);
+
+    // Simulating a DB error releases the lease so Telegram's retry succeeds.
+    if (first.claimed) await first.release();
+
+    const retry = await dedupe.claimCallback({
+      companyId: "c1",
+      endpointId: "e1",
+      callbackId: "cb-retry-1",
+      control: "custom_answer",
+      publicationId: "pub-1",
+    });
+    expect(retry.claimed).toBe(true);
+    if (retry.claimed) await retry.complete();
+
+    // Once completed, subsequent retries are deduplicated.
+    const afterComplete = await dedupe.claimCallback({
+      companyId: "c1",
+      endpointId: "e1",
+      callbackId: "cb-retry-1",
+      control: "custom_answer",
+      publicationId: "pub-1",
+    });
+    expect(afterComplete.claimed).toBe(false);
+  });
+
+  it("serializes and converges overlapping card edits so slow edit A never overwrites newer click C", async () => {
+    const persistence = createMemoryPersistence();
+    const cardState = createTelegramCardState(persistence);
+    const payload = {
+      text: "Pick options",
+      card: {
+        body: "Pick options",
+        selection: {
+          multiple: true,
+          options: [
+            { actionId: "tok_a", label: "Alpha" },
+            { actionId: "tok_b", label: "Beta" },
+            { actionId: "tok_c", label: "Gamma" },
+          ],
+          submitActionId: "tok_submit",
+          submitLabel: "Submit",
+        },
+        actions: [],
+      },
+    } as const;
+
+    const rA = await cardState.updateCardStateCas("c1", "e1", "pub-race", () => ({
+      page: 0,
+      selectedActionIds: ["tok_a"],
+    }));
+
+    const renderedCards: unknown[] = [];
+    let releaseFirstEdit!: () => void;
+    let firstEditStarted!: () => void;
+    const firstEditStartedPromise = new Promise<void>((r) => {
+      firstEditStarted = r;
+    });
+    const firstEditGate = new Promise<void>((r) => {
+      releaseFirstEdit = r;
+    });
+
+    let editCall = 0;
+    const runtimeThread = {
+      id: "telegram:123",
+      adapter: {
+        async editMessage(
+          _threadId: string,
+          _messageId: string,
+          body: { card: unknown },
+        ) {
+          editCall += 1;
+          if (editCall === 1) {
+            firstEditStarted();
+            await firstEditGate;
+          }
+          renderedCards.push(body.card);
+        },
+      },
+    } as never;
+
+    // Click A starts slow edit.
+    const syncA = cardState.syncCardMessage({
+      companyId: "c1",
+      endpointId: "e1",
+      publicationId: "pub-race",
+      payload: payload as never,
+      runtimeThread,
+      messageId: "123:55",
+      initialState: rA.nextState,
+      initialVersion: rA.writtenVersion,
+    });
+    await firstEditStartedPromise;
+
+    // While A's edit is in-flight, B and C advance CAS state.
+    await cardState.updateCardStateCas("c1", "e1", "pub-race", () => ({
+      page: 0,
+      selectedActionIds: ["tok_a", "tok_b"],
+    }));
+    const rC = await cardState.updateCardStateCas("c1", "e1", "pub-race", () => ({
+      page: 0,
+      selectedActionIds: ["tok_a", "tok_b", "tok_c"],
+    }));
+
+    const syncC = cardState.syncCardMessage({
+      companyId: "c1",
+      endpointId: "e1",
+      publicationId: "pub-race",
+      payload: payload as never,
+      runtimeThread,
+      messageId: "123:55",
+      initialState: rC.nextState,
+      initialVersion: rC.writtenVersion,
+    });
+
+    releaseFirstEdit();
+    await Promise.all([syncA, syncC]);
+
+    // The final edit rendered to Telegram must contain all three checked options (A, B, C).
+    const finalRendered = JSON.stringify(renderedCards[renderedCards.length - 1]);
+    expect(finalRendered).toContain("☑ Alpha");
+    expect(finalRendered).toContain("☑ Beta");
+    expect(finalRendered).toContain("☑ Gamma");
   });
 });

@@ -323,7 +323,19 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       let activatedEndpoint!: EndpointRow;
       try {
         await managementContext?.reauthorize();
-      await mutate(async (tx) => {
+        // Drop queued Telegram long-polling updates and reset the polling
+        // offset BEFORE committing status="active" and waking receiver workers.
+        // While status remains "paused", no poller can race ahead of the drop,
+        // no post-activation messages are erased, and a transient Telegram
+        // error leaves the connection safely paused instead of "attention".
+        if (endpoint.provider === "telegram") {
+          await dropTelegramPendingUpdatesOnResume(
+            endpoint,
+            credentials,
+            credentialLease,
+          );
+        }
+        await mutate(async (tx) => {
           await credentialLease.assertOwned(tx);
           const resumedAt = new Date();
           const current = await tx
@@ -398,12 +410,6 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         await invalidateRuntime(endpoint.id);
         if (activatedEndpoint.provider === "discord")
           await reconcileDiscordCommands(endpoint.id, credentialLease, true);
-        if (activatedEndpoint.provider === "telegram")
-          await dropTelegramPendingUpdatesOnResume(
-            activatedEndpoint,
-            credentials,
-            credentialLease,
-          );
         await runtimeFor(activatedEndpoint, {
           requireDiscordOwnership: isLeasedChatEndpoint(activatedEndpoint),
           waitForDiscordOwnership: isLeasedChatEndpoint(activatedEndpoint),

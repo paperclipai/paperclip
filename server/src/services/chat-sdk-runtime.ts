@@ -123,6 +123,7 @@ import {
   TelegramPollingLoop,
   type TelegramPolledUpdate,
 } from "./chat-channels/telegram/polling.js";
+import { hardenTelegramAdapter } from "./chat-channels/telegram/adapter-hardening.js";
 import {
   createPaperclipChatSdkState,
   type ChatSdkStatePersistence,
@@ -1515,7 +1516,7 @@ function createProviderAdapter(
         nativeStreaming: true,
         userName: config.userName,
       };
-      const adapter = createTelegramAdapter(adapterConfig);
+      const adapter = hardenTelegramAdapter(createTelegramAdapter(adapterConfig));
       const parser = adapter as unknown as {
         extractAttachments(raw: TelegramRawMessage): Attachment[];
         parseTelegramMessage(

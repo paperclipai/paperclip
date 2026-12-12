@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -96,17 +96,20 @@ export function TelegramSetup() {
   });
   const resumeView = useQueryView(resumeQuery);
 
+  const previousResumeEndpointIdRef = useRef(resumeEndpointId);
   useEffect(() => {
+    if (previousResumeEndpointIdRef.current === resumeEndpointId) return;
+    previousResumeEndpointIdRef.current = resumeEndpointId;
     setViewedStep(null);
     setIdentityReady(false);
     setBotToken("");
     setSetupError(null);
     if (!resumeEndpointId) {
       setEndpoint(null);
-      setAgentId("");
+      setAgentId(preselectedAgent);
       setAvatarDone(false);
     }
-  }, [resumeEndpointId]);
+  }, [resumeEndpointId, preselectedAgent]);
 
   useEffect(() => {
     if (!resumeQuery.data) return;

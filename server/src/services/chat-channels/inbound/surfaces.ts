@@ -154,15 +154,37 @@ function nonDirectDestinationAllowed(
   return resource.enabled;
 }
 
+function isIgnorableAuthor(author: {
+  isMe?: boolean;
+  isBot?: boolean | "unknown";
+  isSystem?: boolean;
+}): boolean {
+  return (
+    Boolean(author.isMe) ||
+    author.isBot === true ||
+    author.isBot === "unknown" ||
+    Boolean(author.isSystem)
+  );
+}
+
+function commandTargetsBot(
+  targetBot: string | undefined,
+  botUsername?: string | null,
+): boolean {
+  if (!targetBot) return true;
+  const normalizedOwnBot = botUsername?.replace(/^@/, "").trim().toLowerCase();
+  // Fail closed when a command explicitly addresses @somebot and our own
+  // username is unknown or does not match.
+  return Boolean(normalizedOwnBot) && targetBot.toLowerCase() === normalizedOwnBot;
+}
+
 function linearControlCommand(
   text: string,
   botUsername?: string | null,
 ): "new" | "close" | "status" | null {
   const match = /^\/(new|close|status)(?:@([\w.-]+))?\s*$/i.exec(text.trim());
   if (!match) return null;
-  const targetBot = match[2]?.toLowerCase();
-  const normalizedOwnBot = botUsername?.replace(/^@/, "").trim().toLowerCase();
-  if (targetBot && normalizedOwnBot && targetBot !== normalizedOwnBot) {
+  if (!commandTargetsBot(match[2], botUsername)) {
     return null;
   }
   return (
@@ -186,5 +208,5 @@ function actionThreadMatchesConversation(
   );
 }
 
-export { providerResourceType, sameTeamsThreadIdentity, durableExternalThreadIdentity, teamsThreadRootMessageId, canonicalProviderResourceId, providerResourceLabelFromThread, chatSurfaceKind, nonDirectDestinationAllowed, linearControlCommand, actionThreadMatchesConversation };
+export { providerResourceType, sameTeamsThreadIdentity, durableExternalThreadIdentity, teamsThreadRootMessageId, canonicalProviderResourceId, providerResourceLabelFromThread, chatSurfaceKind, nonDirectDestinationAllowed, isIgnorableAuthor, commandTargetsBot, linearControlCommand, actionThreadMatchesConversation };
 export type { ChatSurfaceKind };
