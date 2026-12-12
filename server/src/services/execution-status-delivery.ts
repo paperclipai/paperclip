@@ -1,8 +1,10 @@
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { canonicalExecutionUuid } from "./execution-identity.js";
+import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import { publishLiveEvent } from "./live-events.js";
 import { logger } from "../middleware/logger.js";
+import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 
 /** Status delivery is at-least-once; clients invalidate by run id. It grants no execution authority. */
 export async function deliverExecutionStatuses(
@@ -19,6 +21,12 @@ export async function deliverExecutionStatuses(
       agentId: heartbeatRuns.agentId,
       issueId: issues.id,
       status: heartbeatRuns.status,
+      invocationSource: heartbeatRuns.invocationSource,
+      triggerDetail: heartbeatRuns.triggerDetail,
+      error: heartbeatRuns.error,
+      errorCode: heartbeatRuns.errorCode,
+      resultJson: heartbeatRuns.resultJson,
+      contextSnapshot: heartbeatRuns.contextSnapshot,
       startedAt: heartbeatRuns.startedAt,
       finishedAt: heartbeatRuns.finishedAt,
       executionStatusDeliveryId: heartbeatRuns.executionStatusDeliveryId,
@@ -36,21 +44,45 @@ export async function deliverExecutionStatuses(
     )
     .where(isNotNull(heartbeatRuns.executionStatusDeliveryId))
     .limit(100);
+  const runsByCompany = new Map<string, typeof rows>();
+  for (const run of rows) {
+    const peers = runsByCompany.get(run.companyId) ?? [];
+    peers.push(run);
+    runsByCompany.set(run.companyId, peers);
+  }
+  const redactedRunById = new Map<string, (typeof rows)[number]>();
+  const redactions = createRunSecretRedactionRegistry(db);
+  for (const [companyId, peers] of runsByCompany) {
+    try {
+      const redact = await redactions.prepareRedactorForRuns(companyId, peers.map((run) => run.id), null, {
+        preloadedRegistries: new Map(peers.map((run) => [run.id, { contextSnapshot: run.contextSnapshot }])),
+      });
+      for (const redacted of redact(peers)) redactedRunById.set(redacted.id, redacted);
+    } catch (error) {
+      if (options.failpoint) throw error;
+      logger.warn(
+        { companyId, err: error },
+        "Execution status redaction preparation failed; those deliveries stay pending",
+      );
+    }
+  }
   let delivered = 0;
   for (const run of rows) {
+    const redacted = redactedRunById.get(run.id);
+    if (!redacted) {
+      logger.warn(
+        { runId: run.id },
+        "Execution status delivery remains pending",
+      );
+      continue;
+    }
     try {
       (options.publish ?? publishLiveEvent)({
         companyId: run.companyId,
         type: "heartbeat.run.status",
         payload: {
-          // This retryable broadcast only invalidates caches. Provider output,
-          // errors, and tool results stay behind the run API's access/redaction policy.
-          runId: run.id,
-          agentId: run.agentId,
+          ...buildHeartbeatRunStatusLiveEventPayload(redacted),
           issueId: run.issueId,
-          status: run.status,
-          startedAt: run.startedAt?.toISOString() ?? null,
-          finishedAt: run.finishedAt?.toISOString() ?? null,
           deliveryId: run.executionStatusDeliveryId,
         },
       });
