@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { agents, budgetReservations, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agents, budgetReservations, budgetRunAttempts, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { centsToUnits, unitsToCents } from "@paperclipai/shared";
 import { conflict, notFound } from "../errors.js";
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
@@ -23,6 +23,32 @@ export async function lockRunBudgetRecoveryOwnerInTransaction(
   if (!coordinator || coordinator.leaseOwner !== recoveryLeaseOwner
     || await readOwnNativeRecoveryClaimLease(tx, { companyId, runId, leaseOwner: recoveryLeaseOwner }) === "lost")
     throw conflict("Native recovery no longer owns provider dispatch");
+}
+
+async function isAdmittedRunAttemptOwnBudgetHold(
+  tx: Db,
+  companyId: string,
+  runId: string,
+  agent: { status: string; lifecycleState: string; pauseReason: string | null; lifecycleHolds: string[] } | undefined,
+): Promise<boolean> {
+  if (!agent) return false;
+  const budgetOnlyPause =
+    (agent.status === "paused" || agent.lifecycleState === "pausing") &&
+    agent.pauseReason === "budget" &&
+    !agent.lifecycleHolds.some((hold) => hold !== "budget");
+  if (!budgetOnlyPause) return false;
+  const [attempt] = await tx
+    .select({ id: budgetRunAttempts.id })
+    .from(budgetRunAttempts)
+    .where(
+      and(
+        eq(budgetRunAttempts.companyId, companyId),
+        eq(budgetRunAttempts.heartbeatRunId, runId),
+        eq(budgetRunAttempts.outcome, "admitted"),
+      ),
+    )
+    .limit(1);
+  return Boolean(attempt);
 }
 
 /** Called by the final dispatch gate with the company and run already locked.
@@ -58,9 +84,20 @@ export async function recheckRunBudgetReservationInTransaction(
     .evaluateAdmission(run.companyId, run.agentId, { projectId: reservation.projectId, runId: run.id,
       admittedRecovery: Boolean(recoveryLeaseOwner) });
   if (block) return block.reason;
-  const [agent] = await tx.select({ status: agents.status, lifecycleState: agents.lifecycleState }).from(agents)
+  const [agent] = await tx
+    .select({
+      status: agents.status,
+      lifecycleState: agents.lifecycleState,
+      pauseReason: agents.pauseReason,
+      lifecycleHolds: agents.lifecycleHolds,
+    })
+    .from(agents)
     .where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId)));
-  if (!agent || agent.lifecycleState !== "ready" || ["paused", "terminated", "pending_approval"].includes(agent.status))
+  if (
+    !agent ||
+    ((agent.lifecycleState !== "ready" || ["paused", "terminated", "pending_approval"].includes(agent.status)) &&
+      !(await isAdmittedRunAttemptOwnBudgetHold(tx, run.companyId, run.id, agent)))
+  )
     return "Agent is paused or its lifecycle is not ready for new work";
   // An owned recovery reuses the hold reserveRunBudget already admitted;
   // other runs' holds filling the budget must not refuse it.
@@ -153,9 +190,20 @@ export async function reserveRunBudget(db: Db, companyId: string, runId: string,
     if (block) return { admissionBlockReason: block.reason };
     // A budget release can start asynchronous resume hooks. Capacity alone
     // does not authorize dispatch before that lifecycle operation is ready.
-    const [agent] = await tx.select({ status: agents.status, lifecycleState: agents.lifecycleState }).from(agents)
+    const [agent] = await tx
+      .select({
+        status: agents.status,
+        lifecycleState: agents.lifecycleState,
+        pauseReason: agents.pauseReason,
+        lifecycleHolds: agents.lifecycleHolds,
+      })
+      .from(agents)
       .where(and(eq(agents.companyId, companyId), eq(agents.id, run.agentId)));
-    if (!agent || agent.lifecycleState !== "ready" || ["paused", "terminated", "pending_approval"].includes(agent.status))
+    if (
+      !agent ||
+      ((agent.lifecycleState !== "ready" || ["paused", "terminated", "pending_approval"].includes(agent.status)) &&
+        !(await isAdmittedRunAttemptOwnBudgetHold(tx, companyId, run.id, agent)))
+    )
       return { admissionBlockReason: "Agent is paused or its lifecycle is not ready for new work" };
     const amount = policies.reduce((max, policy) => { const next = centsToUnits(policy.reservationCents); return next > max ? next : max; }, 0n);
     for (const [index, policy] of policies.entries()) {

@@ -12,6 +12,7 @@ import {
   browserUseSessions,
   budgetIncidents,
   budgetPolicies,
+  budgetReservations,
   budgetRunAttempts,
   companies,
   companyMemberships,
@@ -36,6 +37,7 @@ import {
 } from "../services/ai-billing-policy.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { budgetService, classifyRunAttemptTrigger } from "../services/budgets.js";
+import { reserveRunBudget } from "../services/budget-reservations.js";
 import {
   emergencyResumeCompany,
   emergencyStopCompany,
@@ -98,6 +100,7 @@ describeEmbeddedPostgres("budget guardrails: attempted-run cap, emergency stop, 
 
   afterEach(async () => {
     await db.delete(activityLog);
+    await db.delete(budgetReservations);
     await db.delete(budgetRunAttempts);
     await db.delete(budgetIncidents);
     await db.delete(approvals);
@@ -286,6 +289,49 @@ describeEmbeddedPostgres("budget guardrails: attempted-run cap, emergency stop, 
       );
       expect(burstResults.filter((r) => r.allowed)).toHaveLength(2);
       expect(burstResults.filter((r) => !r.allowed)).toHaveLength(3);
+    });
+
+    it("permits an agent-scoped cap of 1 to reserve budget for attempt #1 while blocking attempt #2", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const budgets = budgetService(db);
+
+      await budgets.upsertPolicy(
+        companyId,
+        {
+          scopeType: "agent",
+          scopeId: agentId,
+          metric: "attempted_runs",
+          windowKind: "rolling_24h",
+          amount: 1,
+          hardStopEnabled: true,
+        },
+        "user-1",
+      );
+
+      const run1Id = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: run1Id, companyId, agentId, status: "running" });
+
+      // Attempt #1 fills the cap of 1 and pauses the agent for subsequent work
+      const attempt1 = await budgets.recordRunAttempt(companyId, {
+        agentId,
+        heartbeatRunId: run1Id,
+        triggerKind: "manual",
+      });
+      expect(attempt1.allowed).toBe(true);
+
+      // Attempt #1 must STILL pass reserveRunBudget without blocking itself
+      const reservation = await reserveRunBudget(db, companyId, run1Id, null);
+      expect(reservation.runId).toBe(run1Id);
+
+      // Attempt #2 is blocked pre-lease
+      const run2Id = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: run2Id, companyId, agentId, status: "queued" });
+      const attempt2 = await budgets.recordRunAttempt(companyId, {
+        agentId,
+        heartbeatRunId: run2Id,
+        triggerKind: "manual",
+      });
+      expect(attempt2.allowed).toBe(false);
     });
   });
 
