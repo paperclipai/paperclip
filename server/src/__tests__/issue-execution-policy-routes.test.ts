@@ -82,6 +82,10 @@ const mockRunnerGoalService = vi.hoisted(() => ({
 }));
 
 function registerModuleMocks() {
+  vi.doMock("../services/task-workspace-access.js", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../services/task-workspace-access.js")>()),
+    assertAssigneeCanAccessTaskUpdate: vi.fn(async () => undefined),
+  }));
   vi.doMock("../services/queued-interaction-response.js", () => ({
     hasQueuedInteractionResponse: mockHasQueuedInteractionResponse,
   }));

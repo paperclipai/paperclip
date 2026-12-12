@@ -185,6 +185,10 @@ function registerRouteMocks() {
       ...actual.instanceSettingsService(...args), getExperimental: mockGetExperimental,
     }) };
   });
+  vi.doMock("../services/task-workspace-access.js", async () => ({
+    ...await vi.importActual<typeof import("../services/task-workspace-access.js")>("../services/task-workspace-access.js"),
+    assertAssigneeCanAccessTaskUpdate: vi.fn(async () => undefined),
+  }));
   vi.doMock("../services/task-retry.js", () => ({ requestTaskRetry: mockRequestTaskRetry }));
   vi.doMock("../services/agent-task-retry.js", () => ({ agentOwnsRun: async () => true,
     agentTaskRetryActor: mockAgentTaskRetryActor, recordAgentTaskRetry: async () => undefined }));

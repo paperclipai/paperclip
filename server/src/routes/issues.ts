@@ -3,6 +3,7 @@ import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
+import { assertAssigneeCanAccessTaskUpdate } from "../services/task-workspace-access.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
 import { notifyNativeStatusReassessment } from "../services/native-status-reassessment-notifications.js";
@@ -16447,6 +16448,26 @@ export function issueRoutes(
 
       if (nextAssigneeAgentId && nextAssigneeUserId) throw unprocessable("Issue can only have one assignee");
 
+      if (nextAssigneeAgentId && nextAssigneeAgentId !== existing.assigneeAgentId) {
+        await assertAssigneeCanAccessTaskUpdate(db, {
+          companyId: existing.companyId, issueId: existing.id, assigneeAgentId: nextAssigneeAgentId, caller: req.actor,
+          update: {
+            projectId: updateFields.projectId,
+            executionWorkspaceId: updateFields.executionWorkspaceId,
+            projectWorkspaceId: updateFields.projectWorkspaceId,
+            executionWorkspacePreference: updateFields.executionWorkspacePreference,
+            executionWorkspaceSettings: updateFields.executionWorkspaceSettings,
+            assigneeAdapterOverrides: updateFields.assigneeAdapterOverrides,
+            executionPolicy: updateFields.executionPolicy,
+          } as Parameters<typeof assertAssigneeCanAccessTaskUpdate>[1]["update"],
+        }, {
+          workspaces: executionWorkspacesSvc,
+          isolatedWorkspacesEnabled: async () => (await instanceSettings.getExperimental()).enableIsolatedWorkspaces,
+          resolveStoppingRun: async () => req.actor.source !== "mcp_oauth" && existing.assigneeAgentId
+            ? await resolveActiveIssueRun(existing) ?? await resolveQueuedOutgoingAssigneeRun(existing)
+            : null,
+        });
+      }
       // Only this request may finish a mutation that intentionally stops its
       // own run (for example handing work to a signoff reviewer).
       const issueMutationStopId = randomUUID();

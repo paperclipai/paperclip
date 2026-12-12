@@ -13,6 +13,10 @@ vi.mock("../services/claude-code-version-failure.js", async (importOriginal) => 
   readTaskClaudeCodeRetryBlock: vi.fn(async () => undefined),
 }));
 
+vi.mock("../services/task-workspace-access.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/task-workspace-access.js")>()),
+  assertAssigneeCanAccessTaskUpdate: vi.fn(async () => undefined),
+}));
 vi.mock("../services/fast-responses.js", () => ({
   enqueueFastResponse: vi.fn(async () => undefined),
 }));
