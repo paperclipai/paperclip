@@ -3960,13 +3960,15 @@ export function createToolGatewayService(
           .execute(session, tool.upstreamToolName ?? "", parameters, invocationId);
         return { content: JSON.stringify(data), data };
       } catch (error) {
-        // Complete request identities can reach the publication owner through
-        // fresh execution instead of receipt replay. Preserve the same conflict
-        // category for changed content without reclassifying stale-head or
-        // assessment-coverage conflicts from that owner.
-        if (error instanceof HttpError && error.status === 409
-          && asRecord(error.details)?.reasonCode === "github_idempotency_conflict") {
-          throw new ToolGatewayHttpError(error.status, error.message, "github_idempotency_conflict", asRecord(error.details) ?? {});
+        if (error instanceof HttpError) {
+          const details = asRecord(error.details) ?? {};
+          const reasonCode =
+            typeof details.reasonCode === "string" && details.reasonCode.trim().length > 0
+              ? details.reasonCode
+              : typeof details.code === "string" && details.code.trim().length > 0
+                ? details.code
+                : "github_operation_rejected";
+          throw new ToolGatewayHttpError(error.status, error.message, reasonCode, details);
         }
         throw error;
       }

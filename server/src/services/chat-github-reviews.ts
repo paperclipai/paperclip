@@ -712,6 +712,7 @@ export function githubChatReviewService(
     if (source.isIssue)
       throw conflict(
         "This task is bound to a GitHub issue. Pull request review tools require a PR conversation.",
+        { reasonCode: "github_review_requires_pull_request" },
       );
     const pull = await api.request<Pull>(`/pulls/${source.number}`);
     const automatic = source.delivery.normalizedEvent.githubAutomatic as
@@ -829,7 +830,9 @@ export function githubChatReviewService(
         parsed.path.includes("\\") ||
         githubReviewPathIsExcluded(parsed.path, source.policy)
       )
-        throw forbidden("This path is excluded from the review");
+        throw forbidden("This path is excluded from the review", {
+          reasonCode: "github_review_path_excluded",
+        });
       const result = await api.request<Record<string, unknown>>(
         `/contents/${parsed.path.split("/").map(encodeURIComponent).join("/")}?ref=${parsed.revision === "head" ? pull.head.sha : pull.base.sha}`,
       );
@@ -849,10 +852,13 @@ export function githubChatReviewService(
         .strict()
         .safeParse(input);
       if (!parsed.success)
-        throw new HttpError(400, "Provide the reviewedCommit from PR metadata");
+        throw new HttpError(400, "Provide the reviewedCommit from PR metadata", {
+          reasonCode: "github_review_commit_invalid",
+        });
       if (parsed.data.reviewedCommit !== pull.head.sha)
         throw conflict(
           "The PR head changed. Read current metadata before starting a review.",
+          { reasonCode: "github_review_head_changed" },
         );
       const review = await reviewForHead(source, pull);
       return {
@@ -881,6 +887,7 @@ export function githubChatReviewService(
         if (page === 30 && assessment.complete)
           throw conflict(
             "GitHub's file listing was truncated. Submit an incomplete review.",
+            { reasonCode: "github_review_files_truncated" },
           );
       }
       const permittedFiles = files.filter(
@@ -907,6 +914,7 @@ export function githubChatReviewService(
       )
         throw conflict(
           "Each inline finding must identify a line and side in GitHub's current diff. Move findings outside the available diff into the summary.",
+          { reasonCode: "github_review_finding_line_not_in_diff" },
         );
       if (
         assessment.findings.some((f) => !paths.has(f.path)) ||
@@ -914,6 +922,7 @@ export function githubChatReviewService(
       )
         throw conflict(
           "Assessment coverage and findings must refer to this PR's allowed changed files",
+          { reasonCode: "github_review_path_not_in_pr" },
         );
       const coverageGap = assessment.complete
         ? githubCompleteCoverageGap(
@@ -921,7 +930,10 @@ export function githubChatReviewService(
             assessment.coverage,
           )
         : null;
-      if (coverageGap) throw conflict(coverageGap);
+      if (coverageGap)
+        throw conflict(coverageGap, {
+          reasonCode: "github_review_coverage_incomplete",
+        });
       // Commit the immutable assessment and its publication together. A restart
       // must never leave a stored result with no durable publication intent.
       const actionId = await db.transaction(async (tx) => {
@@ -979,7 +991,9 @@ export function githubChatReviewService(
     if (name === "formal_review") {
       const parsed = formalSchema.parse(input);
       if (parsed.reviewedCommit !== pull.head.sha)
-        throw conflict("The PR head changed. Review the new commits first.");
+        throw conflict("The PR head changed. Review the new commits first.", {
+          reasonCode: "github_review_head_changed",
+        });
       assertFormalPermission(source.policy, parsed.event);
       const [assessed] = await db
         .select()
@@ -994,7 +1008,9 @@ export function githubChatReviewService(
           ),
         );
       if (!assessed?.assessment?.complete)
-        throw conflict("Submit a complete assessment before a formal review");
+        throw conflict("Submit a complete assessment before a formal review", {
+          reasonCode: "github_review_complete_assessment_required",
+        });
       const actionId = await stage(
         source,
         "formal_review",
@@ -1015,7 +1031,9 @@ export function githubChatReviewService(
     if (
       !(event === "APPROVE" ? policy.allowApprove : policy.allowRequestChanges)
     )
-      throw forbidden(`Formal ${event} reviews are disabled for this bot`);
+      throw forbidden(`Formal ${event} reviews are disabled for this bot`, {
+        reasonCode: "github_formal_review_disabled",
+      });
   }
   async function assertPublicationAuthority(
     source: Awaited<ReturnType<typeof scope>>,
