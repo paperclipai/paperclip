@@ -4,6 +4,7 @@ import { AgentObservabilitySettingsSection } from "../components/observability/A
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  type AiBillingPolicy,
   type InteractionResolverGovernance,
   type IssueThreadInteractionKind,
 } from "@paperclipai/shared";
@@ -35,6 +36,8 @@ import {
   ToggleField,
 } from "../components/agent-config-primitives";
 import { InstanceGeneralSettings } from "./InstanceGeneralSettings";
+import { CompanyAiBillingPolicyCard } from "../components/CompanyAiBillingPolicyCard";
+import { CompanyEmergencyStopCard } from "../components/CompanyEmergencyStopCard";
 
 export function CompanySettings() {
   const {
@@ -100,6 +103,36 @@ export function CompanySettings() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
     }
+  });
+
+  const aiBillingPolicyMutation = useMutation({
+    mutationFn: (aiBillingPolicy: AiBillingPolicy) =>
+      companiesApi.update(selectedCompanyId!, { aiBillingPolicy }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    },
+  });
+
+  const stopStatusQuery = useQuery({
+    queryKey: ["companies", selectedCompanyId, "stop-status"],
+    queryFn: () => companiesApi.stopStatus(selectedCompanyId!),
+    enabled: !!selectedCompanyId,
+  });
+
+  const emergencyStopMutation = useMutation({
+    mutationFn: (reason: string | null) => companiesApi.emergencyStop(selectedCompanyId!, reason),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+      queryClient.invalidateQueries({ queryKey: ["companies", selectedCompanyId, "stop-status"] });
+    },
+  });
+
+  const emergencyResumeMutation = useMutation({
+    mutationFn: () => companiesApi.emergencyResume(selectedCompanyId!),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+      queryClient.invalidateQueries({ queryKey: ["companies", selectedCompanyId, "stop-status"] });
+    },
   });
 
   // Members populate the default decision owner and budget owner pickers.
@@ -452,6 +485,34 @@ export function CompanySettings() {
         />
       </div>
       <AgentObservabilitySettingsSection companyId={selectedCompanyId!} />
+
+      <CompanyAiBillingPolicyCard
+        companyName={selectedCompany.name}
+        policy={selectedCompany.aiBillingPolicy ?? "allow_paid"}
+        onChangePolicy={(nextPolicy) => aiBillingPolicyMutation.mutate(nextPolicy)}
+        isSaving={aiBillingPolicyMutation.isPending}
+        error={aiBillingPolicyMutation.error ? describeError(aiBillingPolicyMutation.error).body : null}
+      />
+
+      {stopStatusQuery.data && (
+        <CompanyEmergencyStopCard
+          companyName={selectedCompany.name}
+          status={stopStatusQuery.data}
+          onEmergencyStop={(reason) => emergencyStopMutation.mutate(reason)}
+          onResume={() => emergencyResumeMutation.mutate()}
+          onRefresh={() => stopStatusQuery.refetch()}
+          isStopping={emergencyStopMutation.isPending}
+          isResuming={emergencyResumeMutation.isPending}
+          isRefreshing={stopStatusQuery.isFetching}
+          error={
+            emergencyStopMutation.error
+              ? describeError(emergencyStopMutation.error).body
+              : emergencyResumeMutation.error
+                ? describeError(emergencyResumeMutation.error).body
+                : null
+          }
+        />
+      )}
 
       <InstanceGeneralSettings embedded />
 
