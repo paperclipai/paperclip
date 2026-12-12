@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
 import {
   chatActions, chatConversations, chatDeliveries, chatEndpoints,
   chatEndpointResources, chatGitHubConfigurations, chatMessageLinks, heartbeatRuns, issues,
@@ -20,6 +20,7 @@ import { projectSafeChatPublicationText } from "./chat-publication-projection.js
 import type { GitHubAutomaticPolicyContext } from "./chat-github-review-policy.js";
 import { githubResponseAuthorityFields } from "./chat-channels/github/response-authority-read.js";
 import { githubRunReplyState } from "./chat-run-publications.js";
+import { stageGitHubDeliveryReceiptRemoval } from "./chat-receipt-reactions.js";
 import { logActivity } from "./activity-log.js";
 import { boundRunIssueId } from "./run-task-binding.js";
 import { chatRunSourceMessageId } from "./chat-channels/run-origin.js";
@@ -109,10 +110,16 @@ export async function writeGitHubResponseComment(
   // that request against the comment as it stands, so nothing retries it later.
   const settleStatus = async (current: { id: string; url: string }, code: string) => {
     if (shared) await retireLegacyResponsePlaceholder(source, response.result, current, api, assertCurrent);
-    await lease.commit(async tx => { await tx.update(chatActions).set({ status: "processed", result: {
-      ...current, final: true, code, versionAt: versionAt.toISOString(),
-    }, updatedAt: new Date() }).where(and(eq(chatActions.id, response.id),
-      sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`)); });
+    await lease.commit(async tx => {
+      await tx.update(chatActions).set({ status: "processed", result: {
+        ...current, final: true, code, versionAt: versionAt.toISOString(),
+      }, updatedAt: new Date() }).where(and(eq(chatActions.id, response.id),
+        sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
+      await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+        companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+        conversationId: source.conversation.id, deliveryId: source.delivery.id,
+      });
+    });
     return current;
   };
   if (target.result?.id && Date.parse(String(target.result.versionAt)) > versionAt.getTime()) {
@@ -193,6 +200,12 @@ export async function writeGitHubResponseComment(
       ...receipt, final: input.final || alreadyFinal, versionAt: versionAt.toISOString(),
       ...(input.pausedVersion ? { pausedVersion: input.pausedVersion } : {}),
     }, updatedAt: new Date() }).where(eq(chatActions.id, response.id));
+    if (input.final || alreadyFinal) {
+      await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+        companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+        conversationId: source.conversation.id, deliveryId: source.delivery.id,
+      });
+    }
     await logActivity(tx as unknown as Db, { companyId: source.endpoint.companyId,
       actorType: "system", actorId: "github-response", action: "chat_github.response_updated",
       entityType: "chat_endpoint", entityId: source.endpoint.id,
@@ -249,7 +262,6 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       await assertCurrent();
       let onlyExisting = false;
       let finalVersionAt: Date | undefined;
-      let requestRunning = false;
       let requestPaused = false;
       let preserveFinal = false;
       let pausedVersion: string | undefined;
@@ -264,7 +276,8 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         if (execution.reply === "unsettled") {
           // An acknowledged request waits for its reply to settle without
           // spending delivery retries; the terminal sweep reads it again.
-          if (existing.status === "processed" && existing.result?.id) return { id: String(existing.result.id), url: String(existing.result.url) };
+          if (existing.status === "processed" && (existing.result?.id || existing.result?.code === "deferred_until_result"))
+            return existing.result?.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
           throw conflict("GitHub reply is still being resolved");
         }
         if (execution.presentationPending) return;
@@ -277,6 +290,10 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
               result: { ...existing.result, final: true, code: "passive_response_wait" }, updatedAt: new Date(),
             }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId),
               sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
+            await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+              companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+              conversationId: source.conversation.id, deliveryId: source.delivery.id,
+            });
           });
           return;
         }
@@ -284,7 +301,6 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         if (execution.paused && existing.status === "processed" && existing.result?.id && existing.result?.pausedVersion === execution.version)
           return existing.result.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
         pausedVersion = execution.paused ? execution.version : undefined;
-        requestRunning = execution.running;
         requestPaused = execution.paused;
         preserveFinal = execution.reply === "confirmed";
         onlyExisting = preserveFinal && !existing.result?.id;
@@ -320,6 +336,52 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
               (fast.request.expiresAt.getTime() > Date.now() &&
                 (["pending", "running"].includes(fast.request.status) ||
                   ["pending", "retry"].includes(fast.publicationState ?? ""))))) return;
+          // Do not post a placeholder "Working on this…" / "Review queued…"
+          // comment on GitHub. Automatic PR reviews report live status through
+          // the GitHub Check Run, and explicit @mentions use the eyes receipt
+          // reaction; the first comment is posted only when results (or a
+          // terminal status notice) are ready so subscribers get notified once.
+          await lease.commit(async tx => {
+            await tx.update(chatActions).set({
+              status: "processed",
+              result: {
+                ...existing.result,
+                final: false,
+                code: "deferred_until_result",
+                versionAt: source.delivery.createdAt.toISOString(),
+              },
+              updatedAt: new Date(),
+            }).where(and(eq(chatActions.id, existing.id), sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
+          });
+          return existing.result?.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
+        }
+      }
+      if (isMainPullResponse(source)) {
+        const versionAt = finalVersionAt ?? new Date();
+        const [newer] = await db.select({ id: chatActions.id }).from(chatActions)
+          .innerJoin(chatDeliveries, and(eq(chatDeliveries.id, chatActions.deliveryId), eq(chatDeliveries.companyId, chatActions.companyId)))
+          .where(and(
+            eq(chatActions.companyId, source.endpoint.companyId),
+            eq(chatActions.endpointId, source.endpoint.id),
+            eq(chatActions.conversationId, source.conversation.id),
+            eq(chatActions.kind, "github_response_comment"),
+            ne(chatActions.deliveryId, deliveryId),
+            gt(chatDeliveries.createdAt, source.delivery.createdAt),
+          )).limit(1);
+        if (newer) {
+          const existing = await stageResponse(db, source);
+          await lease.commit(async tx => {
+            await tx.update(chatActions).set({
+              status: "processed",
+              result: { ...existing.result, final: true, code: "status_superseded", versionAt: versionAt.toISOString() },
+              updatedAt: new Date(),
+            }).where(and(eq(chatActions.id, existing.id), sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
+            await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+              companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+              conversationId: source.conversation.id, deliveryId: source.delivery.id,
+            });
+          });
+          return existing.result?.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
         }
       }
       const github = await githubBotRepositoryClient(db, source.endpoint.companyId, source.endpoint.id, source.repositoryId, lease.fetch);
@@ -327,13 +389,19 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       const api: Api = { request: (path, options) => github(`${prefix}${path}`, options) };
       if (onlyExisting && !(await findResponseComment(source, api))) {
         const existing = await stageResponse(db, source);
-        await lease.commit(async tx => { await tx.update(chatActions).set({ status: "cancelled", result: { final: true, code: "run_already_answered" }, updatedAt: new Date() }).where(eq(chatActions.id, existing.id)); });
+        await lease.commit(async tx => {
+          await tx.update(chatActions).set({ status: "cancelled", result: { final: true, code: "run_already_answered" }, updatedAt: new Date() }).where(eq(chatActions.id, existing.id));
+          await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+            companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+            conversationId: source.conversation.id, deliveryId: source.delivery.id,
+          });
+        });
         return;
       }
       return writeGitHubResponseComment(db, source, api, lease,
-        { body: finalBody ?? (isMainPullResponse(source) && !requestRunning ? "Review queued…" : "Working on this…"), final: finalBody !== undefined && !requestPaused,
-          acknowledgement: finalBody === undefined, status: finalBody !== undefined, preserveFinal, pausedVersion,
-          ...(finalBody !== undefined ? { versionAt: finalVersionAt ?? new Date() } : {}) }, assertCurrent);
+        { body: finalBody, final: !requestPaused,
+          acknowledgement: false, status: true, preserveFinal, pausedVersion,
+          versionAt: finalVersionAt ?? new Date() }, assertCurrent);
     });
   }
   async function requestsForRun(input: { companyId: string; endpointId: string; issueId: string; runId: string }) {

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { trace, type Span } from "@opentelemetry/api";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   agents,
@@ -8,6 +8,7 @@ import {
   chatActions,
   chatDeliveries,
   chatEndpoints,
+  chatGitHubReviews,
   companySkills,
   companies,
   heartbeatRuns,
@@ -259,6 +260,7 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       const f = await subscribedGitHubFixture(threadId);
       await addPeerGitHubBot(f);
       const wakeCount = f.wakeup.mock.calls.length;
+      const reactionsBefore = [...(f.runtime.endpoints.get(f.endpoint.id)?.reactions ?? [])];
       const message = makeMessage({ id: "41902", text: "@GONZO[bot] tell me a joke", userId: "42", userName: "octocat" });
       const send = () => deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread: f.thread, trigger: "subscribed_message", message });
       await send(); await send();
@@ -269,8 +271,8 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       expect(JSON.stringify(rows[0].normalizedEvent)).not.toContain("tell me a joke");
       expect(await readIssueCommentsByIssueId(f.conversation.issueId!)).toHaveLength(1);
       expect(f.wakeup).toHaveBeenCalledTimes(wakeCount);
-      expect(f.runtime.endpoints.get(f.endpoint.id)?.reactions).toEqual([]);
-      expect(f.responseWrites).toHaveLength(1);
+      expect(f.runtime.endpoints.get(f.endpoint.id)?.reactions).toEqual(reactionsBefore);
+      expect(f.responseWrites).toHaveLength(0);
       expect(await f.service.listActivity(f.endpoint.id)).toEqual(expect.arrayContaining([
         expect.objectContaining({ status: "filtered", detail: "GitHub message explicitly addresses a different recipient" }),
       ]));
@@ -561,7 +563,7 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       expect(delivery.state).toBe("filtered");
       expect(f.wakeup).toHaveBeenCalledTimes(wakeCount);
       expect(await readIssueCommentsByIssueId(f.conversation.issueId!)).toHaveLength(1);
-      expect(f.responseWrites).toHaveLength(1);
+      expect(f.responseWrites).toHaveLength(0);
     });
 
     it("reconciles a GitHub working comment when execution stops without a publication", async () => {
@@ -639,7 +641,7 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       const lost = new Set<string>();
       f.setSupplementalProviderFetch(async (input, init) => {
         const response = await f.provider(input, init);
-        if (init?.method === "POST" && /\/(?:comments|check-runs)$/.test(String(input)) && !lost.has(String(input))) {
+        if (init?.method === "POST" && /\/(?:pulls\/\d+\/comments|check-runs)$/.test(String(input)) && !lost.has(String(input))) {
           lost.add(String(input));
           throw new Error("Provider accepted the write but the response was lost");
         }
@@ -671,7 +673,7 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
           checks.push(JSON.parse(String(init.body)));
           return Response.json({ id: 419, html_url: "https://github.com/checks/419" });
         }
-        if (url.includes("/issues/comments/") && init?.method === "PATCH" && ++summaryAttempts === 1)
+        if (url.endsWith("/issues/418/comments") && init?.method === "POST" && ++summaryAttempts === 1)
           return new Response("Temporary provider failure", { status: providerStatus, headers: { "retry-after": "1" } });
         return undefined;
       });
@@ -704,5 +706,70 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       await expect(gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: assessment, idempotencyKey })).rejects.toThrow();
       expect(summaryAttempts).toBe(2);
     }, 25_000);
+
+    it("publishes GitHub check runs under the configured custom checkName", async () => {
+      const f = await publicationRetryFixture();
+      await db.update(chatGitHubReviews).set({
+        policySnapshot: sql`jsonb_set(${chatGitHubReviews.policySnapshot}, '{checkName}', '"Nuclear Review"'::jsonb)`,
+      }).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
+      const checkQueries: string[] = [];
+      const checkBodies: Record<string, unknown>[] = [];
+      f.setSupplementalProviderFetch(async (input, init) => {
+        const url = String(input);
+        if (url.includes("/check-runs?")) checkQueries.push(url);
+        if (url.endsWith("/check-runs") && init?.method === "POST")
+          checkBodies.push(JSON.parse(String(init.body)));
+        return f.provider(input, init);
+      });
+      const result = await f.service.execute(f.session, "submit_review", f.assessment, "custom-check-name");
+      expect(result).toMatchObject({ status: "processed", score: 3, conclusion: "neutral" });
+      expect(checkBodies).toEqual([expect.objectContaining({ name: "Nuclear Review", status: "completed" })]);
+      expect(checkQueries.some(url => url.includes("check_name=Nuclear%20Review"))).toBe(true);
+    });
+
+    it("completes an existing in_progress check by external_id even if checkName was renamed mid-review", async () => {
+      const f = await publicationRetryFixture();
+      await db.update(chatGitHubReviews).set({
+        policySnapshot: sql`jsonb_set(${chatGitHubReviews.policySnapshot}, '{checkName}', '"Renamed Review"'::jsonb)`,
+      }).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
+      const externalId = `${f.endpoint.id}:418:${f.assessment.reviewedCommit}`;
+      const patched: Array<{ path: string; body: Record<string, unknown> }> = [];
+      f.setSupplementalProviderFetch(async (input, init) => {
+        const url = String(input);
+        if (url.includes("/check-runs?check_name=")) return Response.json({ check_runs: [] });
+        if (url.includes("/check-runs?per_page=100")) {
+          return Response.json({
+            check_runs: [
+              {
+                id: 776,
+                name: "Older Completed Review",
+                status: "completed",
+                external_id: externalId,
+                app: { id: Number(f.endpoint.botExternalId) },
+              },
+              {
+                id: 777,
+                name: "Original Review",
+                status: "in_progress",
+                external_id: externalId,
+                app: { id: Number(f.endpoint.botExternalId) },
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/check-runs/777") && init?.method === "PATCH") {
+          patched.push({ path: url, body: JSON.parse(String(init.body)) });
+          return Response.json({ id: 777, html_url: "https://github.com/checks/777" });
+        }
+        return f.provider(input, init);
+      });
+      const result = await f.service.execute(f.session, "submit_review", f.assessment, "renamed-check-completion");
+      expect(result).toMatchObject({ status: "processed", score: 3, conclusion: "neutral" });
+      expect(patched).toEqual([
+        expect.objectContaining({
+          body: expect.objectContaining({ name: "Original Review", status: "completed", conclusion: "neutral" }),
+        }),
+      ]);
+    });
   });
 });
