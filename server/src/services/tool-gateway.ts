@@ -9337,9 +9337,6 @@ export function createToolGatewayService(
         return { result, sourceTemplateKey, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution };
       }
     } catch (error) {
-      // The app never got the answers this call carried: the next identical call sends them.
-      if (elicitationClaim) await releaseElicitationRound(elicitationClaim.row).catch(() => undefined);
-      for (const used of legacyAnswered.splice(0)) await releaseElicitationRound(used.row).catch(() => undefined);
       if (error instanceof ToolGatewayHttpError && error.reasonCode === "snapshot_reference_expired") {
         execution.request.dispatched = false;
       }
@@ -9412,6 +9409,10 @@ export function createToolGatewayService(
       );
     } finally {
       clearTimeout(timer);
+      // Unspent answers remain available on errors and early returns, including
+      // a Google preflight refusal before the confirmed call was sent.
+      if (elicitationClaim) await releaseElicitationRound(elicitationClaim.row).catch(() => undefined);
+      for (const used of legacyAnswered.splice(0)) await releaseElicitationRound(used.row).catch(() => undefined);
       progressReporter?.finish();
     }
   }
