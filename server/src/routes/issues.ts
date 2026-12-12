@@ -173,11 +173,12 @@ import {
   submitIssueThreadInteractionVerdictsSchema,
   updateIssueWorkProductSchema,
   updateDocumentAnnotationThreadSchema,
-  upsertIssueDocumentSchema,
+  putIssueDocumentSchema,
   updateIssueSchema,
   isClosedIsolatedExecutionWorkspace,
   isMarkdownArtifactWorkProduct,
   isMarkdownAttachmentContent,
+  MARKDOWN_REVIEW_DOCUMENT_MAX_BYTES,
   isUuidLike,
   type IssueCreationSource,
   type IssueParentAdjustment,
@@ -11777,6 +11778,7 @@ export function issueRoutes(
     const doc = await documentsSvc.getIssueDocumentByKey(
       issue.id,
       keyParsed.data,
+      { includeAttachmentSource: true },
     );
     if (!doc) {
       res.status(404).json({ error: "Document not found" });
@@ -12229,7 +12231,7 @@ export function issueRoutes(
 
   router.put(
     "/issues/:id/documents/:key",
-    validate(upsertIssueDocumentSchema),
+    validate(putIssueDocumentSchema),
     async (req, res) => {
       const id = req.params.id as string;
       const issue = await getAccessibleResource(
@@ -12257,18 +12259,41 @@ export function issueRoutes(
         return;
       }
 
+      const input = req.body.attachmentCreation ?? req.body;
+      let attachmentSource: { id: string; assetId: string; companyId: string } | undefined;
+      if (req.body.attachmentCreation !== undefined) {
+        const attachmentId = String(input.sourceAttachmentId).toLowerCase();
+        if (keyParsed.data !== `attachment-${attachmentId}`) {
+          throw unprocessable("Invalid attachment document creation intent", { code: "invalid_attachment_creation" });
+        }
+        if (input.body.includes("\0")) throw unprocessable("Markdown draft contains NUL");
+        const source = await svc.getAttachmentById(attachmentId);
+        if (!source || source.issueId !== issue.id || source.companyId !== issue.companyId) {
+          throw notFound("Attachment not found");
+        }
+        const attachment = await getAccessibleResource(req, res, Promise.resolve(source), "Attachment not found");
+        if (!attachment || !(await assertIssueReadAllowed(req, res, issue))) return;
+        if (!isMarkdownAttachmentContent(attachment)) throw new HttpError(415, "Attachment is not Markdown");
+        if (attachment.byteSize > MARKDOWN_REVIEW_DOCUMENT_MAX_BYTES ||
+          Buffer.byteLength(input.body, "utf8") > MARKDOWN_REVIEW_DOCUMENT_MAX_BYTES) {
+          throw new HttpError(413, "Attachment or draft exceeds the Markdown size limit");
+        }
+        attachmentSource = { id: attachment.id, assetId: attachment.assetId, companyId: attachment.companyId };
+      }
+
       const actor = getActorInfo(req);
       const sourceTrust = await sourceTrustForActorWrite(issue, actor);
       const referenceSummaryBefore =
         await issueReferencesSvc.listIssueReferenceSummary(issue.id);
       const result = await documentsSvc.upsertIssueDocument({
+        ...(attachmentSource ? { attachmentSource } : {}),
         issueId: issue.id,
-        key: keyParsed.data,
-        title: req.body.title ?? null,
-        format: req.body.format,
-        body: req.body.body,
-        changeSummary: req.body.changeSummary ?? null,
-        baseRevisionId: req.body.baseRevisionId ?? null,
+        key: attachmentSource ? `attachment-${attachmentSource.id}` : keyParsed.data,
+        title: input.title ?? null,
+        format: input.format,
+        body: input.body,
+        changeSummary: input.changeSummary ?? null,
+        baseRevisionId: input.baseRevisionId ?? null,
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
         createdByRunId: actor.runId ?? null,

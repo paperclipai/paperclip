@@ -178,3 +178,62 @@ it("keeps the fetched conflict revision until the document list has a newer revi
     vi.unstubAllGlobals();
   }
 });
+
+it("projects one document editor without replacing its draft", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const report = createIssueDocument({ key: "report", title: "Report", body: "Original report" });
+  const later = createIssueDocument({ id: "document-2", key: "follow-up", title: "Follow-up" });
+  api.listDocuments.mockResolvedValue([report, later]);
+  api.upsertDocument.mockClear();
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const issue = createIssue();
+  let surfaces!: import("./IssueDocumentsSection").IssueDocumentEditorSurfaces;
+  const render = (key?: string, task = issue) => act(async () => root.render(
+    <QueryClientProvider client={client}>
+      <IssueDocumentsSection issue={task} canDeleteDocuments={false} generalDocumentsOnly renderSurfaces={(next) => {
+        surfaces = next;
+        return key ? next.document(key) : next.list();
+      }} />
+    </QueryClientProvider>,
+  ));
+  try {
+    await render();
+    await vi.waitFor(() => expect(container.querySelector("#document-report")).not.toBeNull());
+    expect(surfaces.beginPanelEdit({ ...report, latestRevisionId: "different" })).toBe(false);
+    expect(surfaces.beginPanelEdit({ ...report, lockedAt: new Date() })).toBe(false);
+    expect(surfaces.beginPanelEdit({ ...report, companyId: "different" })).toBe(false);
+    await act(async () => {
+      expect(surfaces.beginPanelEdit(report)).toBe(true);
+      expect(surfaces.beginPanelEdit(later)).toBe(false);
+      expect(surfaces.beginPanelEdit(report)).toBe(true);
+    });
+    const input = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Document body"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Local report draft");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(surfaces.beginPanelEdit(later)).toBe(false);
+    expect(surfaces.beginPanelEdit(report)).toBe(true);
+    await render("report");
+    expect(container.querySelector("#document-follow-up")).toBeNull();
+    expect(container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Document body"]')?.value).toBe("Local report draft");
+    expect(api.upsertDocument).not.toHaveBeenCalled();
+    const nextIssue = { ...issue, id: "issue-2" };
+    const nextReport = { ...report, id: "next-document", issueId: nextIssue.id };
+    api.listDocuments.mockResolvedValue([nextReport]);
+    await render(undefined, nextIssue);
+    await vi.waitFor(() => expect(container.querySelector("#document-report")).not.toBeNull());
+    expect(surfaces.editingKey).toBeNull();
+    await act(async () => { expect(surfaces.beginPanelEdit({ ...nextReport, latestRevisionNumber: nextReport.latestRevisionNumber + 1, latestRevisionId: "newer", body: "Newer report" })).toBe(true); });
+    expect(container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Document body"]')?.value).toBe("Newer report");
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    container.remove();
+    window.localStorage.clear();
+    vi.unstubAllGlobals();
+  }
+});

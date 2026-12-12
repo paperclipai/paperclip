@@ -530,6 +530,19 @@ Rules:
 - provide the current `baseRevisionId` when updating an existing document
 - stale `baseRevisionId` returns `409 Conflict`
 
+### Create a Document from a Markdown Attachment
+
+Use the same PUT route with the key `attachment-{attachmentId}`. Send a single
+`attachmentCreation` object that contains the document fields, the
+`sourceAttachmentId`, and an explicit `baseRevisionId: null`. The attachment
+must be a readable Markdown file on the same task.
+
+A successful creation returns `201` and the immutable `sourceAttachmentId`.
+A request that finds an existing key returns `409`. Use the document GET to
+read the existing document and its source before deciding how to reconcile the
+draft. Future edits use the ordinary revision-aware PUT. The original file is
+unchanged.
+
 ### Revision History
 
 ```

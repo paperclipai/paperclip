@@ -117,7 +117,8 @@ import {
   createIssueWorkProductSchema,
   updateIssueWorkProductSchema,
   issueDocumentKeySchema,
-  upsertIssueDocumentSchema,
+  issueDocumentFormatSchema,
+  putIssueDocumentSchema,
   restoreIssueDocumentRevisionSchema,
   upsertIssueFeedbackVoteSchema,
   upsertIssueWatchdogSchema,
@@ -5132,16 +5133,65 @@ registry.registerPath({
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
 
+const savedIssueDocumentSchema = z.object({
+  id: z.string().uuid(),
+  companyId: z.string().uuid(),
+  issueId: z.string().uuid(),
+  key: z.string(),
+  title: z.string().nullable(),
+  format: issueDocumentFormatSchema,
+  body: z.string(),
+  latestRevisionId: z.string().uuid(),
+  latestRevisionNumber: z.number().int(),
+  createdByAgentId: z.string().nullable(),
+  createdByUserId: z.string().nullable(),
+  updatedByAgentId: z.string().nullable(),
+  updatedByUserId: z.string().nullable(),
+  lockedAt: z.date().nullable(),
+  lockedByAgentId: z.string().nullable(),
+  lockedByUserId: z.string().nullable(),
+  sourceTrust: z.record(z.string(), z.unknown()).nullable(),
+  createdAt: z.date(),
+  updatedAt: z.date(),
+});
+
 registry.registerPath({
   method: "put",
   path: "/api/issues/{id}/documents/{key}",
   tags: ["issues"],
   summary: "Upsert an issue document",
+  description:
+    "For a Markdown attachment on this issue, use the key attachment-{sourceAttachmentId} and send only attachmentCreation with baseRevisionId set to null. An existing key returns 409 for this form. Use the ordinary document body for subsequent edits.",
   request: {
     params: z.object({ id: z.string(), key: z.string() }),
-    body: jsonBody(upsertIssueDocumentSchema),
+    // Preserve the null-only base revision and forbidden fields on ordinary writes.
+    body: {
+      required: true,
+      content: {
+        "application/json": {
+          schema: z.toJSONSchema(putIssueDocumentSchema, { target: "openapi-3.0", io: "input" }),
+        },
+      },
+    },
   },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+  responses: {
+    200: r.ok(savedIssueDocumentSchema),
+    201: {
+      ...r.ok(savedIssueDocumentSchema.extend({
+        latestRevisionNumber: z.literal(1),
+        sourceAttachmentId: z.string().uuid().optional(),
+      })),
+      description: "Created issue document. Attachment creation includes the immutable sourceAttachmentId.",
+    },
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    413: r.payloadTooLarge,
+    415: r.unsupportedMediaType,
+    422: r.unprocessable,
+  },
 });
 
 registry.registerPath({

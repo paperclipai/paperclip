@@ -39,6 +39,7 @@ import type {
   IssueTreeControlPreview,
   IssueTreeHold,
   IssueWatchdog,
+  IssueDocumentAttachmentCreation,
   IssueWorkProduct,
   RunnerGoalActionAccepted,
   RunnerGoalActionRequest,
@@ -49,7 +50,8 @@ import type {
   UpsertIssueWatchdog,
   UpsertIssueDocument,
 } from "@paperclipai/shared";
-import { api, ApiError, detachInflightGet, type RequestOptions } from "./client";
+import { api, ApiError, detachInflightGet, requestResponse, type RequestOptions } from "./client";
+import { readApiJson } from "./response";
 import { CommentSubmissionUnknownError } from "../lib/comment-submit-result";
 import { classifySendFailure } from "../lib/pending-send";
 import { interactionResolutionErrorCode } from "../lib/interaction-resolution-error";
@@ -767,10 +769,24 @@ export const issuesApi = {
     api.get<IssueDocument[]>(
       `/issues/${id}/documents${options?.includeSystem ? "?includeSystem=true" : ""}`,
     ),
-  getDocument: (id: string, key: string) =>
+  getDocument: (id: string, key: string, options?: RequestOptions) =>
     api.get<IssueDocument>(
       `/issues/${id}/documents/${encodeURIComponent(key)}`,
+      options,
     ),
+  getAttachmentDocument: (id: string, key: string) =>
+    api.get<IssueDocument>(
+      `/issues/${id}/documents/${encodeURIComponent(key)}`,
+      { fresh: true, cache: "no-store" },
+    ),
+  createAttachmentDocument: async (id: string, key: string, attachmentCreation: IssueDocumentAttachmentCreation) => {
+    const response = await requestResponse(`/issues/${id}/documents/${encodeURIComponent(key)}`, {
+      method: "PUT",
+      body: JSON.stringify({ attachmentCreation }),
+    });
+    if (response.status !== 201) throw new Error("The document creation receipt could not be confirmed");
+    return readApiJson<IssueDocument>(response);
+  },
   upsertDocument: (id: string, key: string, data: UpsertIssueDocument) =>
     api.put<IssueDocument>(
       `/issues/${id}/documents/${encodeURIComponent(key)}`,
