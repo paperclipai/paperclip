@@ -1329,6 +1329,7 @@ export function aiConnectionService(db: Db) {
     } else if (!options.canManageShared) {
       throw forbidden("Missing connections:configure permission");
     }
+    const now = new Date();
     await db
       .update(toolConnections)
       .set({
@@ -1338,8 +1339,9 @@ export function aiConnectionService(db: Db) {
             ...metadata.data,
             usePaidCredits: input.usePaidCredits,
           },
+          ...(input.usePaidCredits ? { aiPaidCreditsEnabledAt: now.toISOString() } : {}),
         },
-        updatedAt: new Date(),
+        updatedAt: now,
       })
       .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, companyId)));
     return {

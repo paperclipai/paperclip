@@ -7,6 +7,7 @@ type RetryAwareRun = {
   scheduledRetryAttempt?: number | null;
   scheduledRetryReason?: string | null;
   retryExhaustedReason?: string | null;
+  contextSnapshot?: Record<string, unknown> | null;
 };
 
 export type RunRetryStateSummary = {
@@ -51,11 +52,17 @@ export function describeRunRetryState(run: RetryAwareRun): RunRetryStateSummary 
       ? run.scheduledRetryAttempt
       : null;
   const attemptLabel = attempt ? `Attempt ${attempt}` : null;
-  const reasonLabel = formatRetryReason(run.scheduledRetryReason);
+  const isLegacyProviderLimitWait =
+    run.scheduledRetryReason === "ai_connection_pool_wait" &&
+    run.contextSnapshot?.wakeReason === "provider_limit_retry";
+  const effectiveRetryReason = isLegacyProviderLimitWait
+    ? "provider_limit_wait"
+    : run.scheduledRetryReason;
+  const reasonLabel = formatRetryReason(effectiveRetryReason);
   const retryOfRunId = readNonEmptyString(run.retryOfRunId);
   const exhaustedReason = readNonEmptyString(run.retryExhaustedReason);
   const dueAt = run.scheduledRetryAt ? formatDateTime(run.scheduledRetryAt) : null;
-  const isMaxTurnContinuation = run.scheduledRetryReason === "max_turns_continuation";
+  const isMaxTurnContinuation = effectiveRetryReason === "max_turns_continuation";
   const hasRetryMetadata =
     Boolean(retryOfRunId)
     || Boolean(reasonLabel)
@@ -68,9 +75,9 @@ export function describeRunRetryState(run: RetryAwareRun): RunRetryStateSummary 
   if (run.status === "scheduled_retry") {
     return {
       kind: "scheduled",
-      badgeLabel: run.scheduledRetryReason === "provider_limit_wait"
+      badgeLabel: effectiveRetryReason === "provider_limit_wait"
         ? "Provider usage limit"
-        : run.scheduledRetryReason === "ai_connection_pool_wait"
+        : effectiveRetryReason === "ai_connection_pool_wait"
           ? "Pool exhausted"
           : isMaxTurnContinuation
             ? "Continuation scheduled"

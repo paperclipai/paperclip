@@ -30,6 +30,21 @@ describe("runRetryState", () => {
     expect(
       describeRunRetryState({
         status: "scheduled_retry",
+        retryOfRunId: "run-legacy-limit",
+        scheduledRetryAttempt: 1,
+        scheduledRetryReason: "ai_connection_pool_wait",
+        scheduledRetryAt: "2026-04-18T20:15:00.000Z",
+        contextSnapshot: { wakeReason: "provider_limit_retry" },
+      }),
+    ).toMatchObject({
+      kind: "scheduled",
+      badgeLabel: "Provider usage limit",
+      detail: "Attempt 1 · Waiting for provider usage to reset",
+    });
+
+    expect(
+      describeRunRetryState({
+        status: "scheduled_retry",
         retryOfRunId: "run-pool",
         scheduledRetryAttempt: 1,
         scheduledRetryReason: "ai_connection_pool_wait",
