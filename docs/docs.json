@@ -128,6 +128,7 @@
               "api/issues",
               "api/approvals",
               "api/attention",
+              "api/headless-operator",
               "api/goals-and-projects",
               "api/costs",
               "api/secrets",
