@@ -130,6 +130,7 @@
       "@agentclientprotocol/codex-acp@1.6.2>@openai/codex": "0.170.0",
       "@agentclientprotocol/claude-agent-acp@0.73.0>@anthropic-ai/claude-agent-sdk": "0.3.328",
       "rollup": ">=4.59.0",
+      "cross-spawn@<7.1.0": "^7.1.0",
       "react": "^19.2.8",
       "react-dom": "^19.2.8",
       "@codemirror/state": "^6.7.2",
