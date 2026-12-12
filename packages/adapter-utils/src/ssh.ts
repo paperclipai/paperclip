@@ -1802,6 +1802,37 @@ export async function buildSshSpawnTarget(input: {
   };
 }
 
+export const SSH_RUN_STOPPED_MARKER = "paperclip-run-stopped";
+
+export function buildSshRunStopScript(runId: string): string {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(runId)) {
+    throw new Error(`Invalid run id: ${runId}`);
+  }
+  return [
+    `paperclip_tag=${shellQuote(`PAPERCLIP_RUN_ID=${runId}`)}`,
+    'tr "\\000" "\\n" < /proc/$$/environ 2>/dev/null | grep -q . || exit 3',
+    'paperclip_scan() { grep -lzxF "$paperclip_tag" /proc/[0-9]*/environ 2>/dev/null | sed -n "s#^/proc/\\([0-9]*\\)/environ\\$#\\1#p" | tr "\\n" " "; }',
+    "paperclip_try=0",
+    "while :; do",
+    '  paperclip_pids=$(paperclip_scan)',
+    `  if [ -z "$paperclip_pids" ]; then echo ${SSH_RUN_STOPPED_MARKER}; exit 0; fi`,
+    '  paperclip_try=$((paperclip_try + 1))',
+    '  [ "$paperclip_try" -gt 10 ] && exit 4',
+    '  kill -KILL $paperclip_pids 2>/dev/null',
+    "  sleep 1",
+    "done",
+  ].join("\n");
+}
+
+export async function stopAndVerifySshRun(config: SshConnectionConfig, runId: string): Promise<boolean> {
+  try {
+    const result = await runSshCommand(config, buildSshRunStopScript(runId), { timeoutMs: 30_000 });
+    return result.stdout.split("\n").includes(SSH_RUN_STOPPED_MARKER);
+  } catch {
+    return false;
+  }
+}
+
 export async function syncDirectoryToSsh(input: {
   spec: SshRemoteExecutionSpec;
   localDir: string;
