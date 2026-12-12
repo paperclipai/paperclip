@@ -2,6 +2,7 @@ import { z } from "zod";
 import { mcpAgentModelConfig } from "./agent-config.js";
 import {
   updateIssueSchema, upsertIssueDocumentSchema, updateAgentSchema, upsertAgentInstructionsFileSchema,
+  createAgentHireSchema, AGENT_ADAPTER_TYPES, AGENT_ROLES,
   aiRuntimeConnectionBindingSchema, createProjectSchema, updateProjectSchema,
   companySkillCreateSchema, companySkillUpdateSchema, companySkillFileUpdateSchema,
   createIssueWorkProductSchema, updateIssueWorkProductSchema,
@@ -17,8 +18,15 @@ const taskChanges = updateIssueSchema.pick({ title: true, description: true, ass
   title: z.string().trim().min(1).max(240).optional(), description: z.string().max(524288).nullable().optional(),
   assigneeAgentId: z.uuid().nullable().optional(), blockedByIssueIds: z.array(z.uuid()).max(100).optional(),
 }).strict();
-const agentChanges = updateAgentSchema.pick({ name: true, role: true, title: true, icon: true, reportsTo: true, capabilities: true, desiredSkills: true, budgetMonthlyCents: true }).extend({
-  adapterConfig: z.object({ model: z.string().trim().min(1).max(256).optional(), reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]).optional() }).strict().optional(),
+const modelConfig = z.object({ model: z.string().trim().min(1).max(256).optional(), reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]).optional() }).strict();
+const agentDefinition = createAgentHireSchema.pick({ title: true, capabilities: true, budgetMonthlyCents: true }).extend({
+  name: z.string().trim().min(1), role: z.enum(AGENT_ROLES),
+  reportsTo: z.uuid().nullable().optional(),
+  adapterType: z.enum(AGENT_ADAPTER_TYPES).default("process"),
+  adapterConfig: modelConfig.optional(),
+}).strict();
+const agentChanges = updateAgentSchema.pick({ name: true, role: true, title: true, icon: true, reportsTo: true, capabilities: true, desiredSkills: true, budgetMonthlyCents: true, expectedConfigurationRevision: true }).extend({
+  adapterConfig: modelConfig.optional(),
   runtimeConfig: z.object({ aiConnection: aiRuntimeConnectionBindingSchema }).strict().optional(),
 }).strict();
 const projectFields = { name: true, description: true, status: true, leadAgentId: true, goalIds: true, targetDate: true, color: true, icon: true } as const;
@@ -26,7 +34,7 @@ const skillMetadata = companySkillUpdateSchema.unwrap().pick({ description: true
 const deliverableFields = { type: true, provider: true, externalId: true, title: true, url: true, status: true, isPrimary: true, summary: true } as const;
 // Approval decisions are not exposed by changing a work product's review state/status.
 const deliverableStatus = z.enum(["active", "ready_for_review", "closed", "failed", "archived", "draft"]);
-const agentFields = ["id", "companyId", "name", "role", "title", "icon", "status", "reportsTo", "capabilities", "desiredSkills", "budgetMonthlyCents", "adapterType"];
+const agentFields = ["id", "companyId", "name", "role", "title", "icon", "status", "reportsTo", "capabilities", "desiredSkills", "budgetMonthlyCents", "adapterType", "configurationRevision"];
 const projectOutputFields = ["id", "companyId", "name", "description", "status", "leadAgentId", "goalIds", "targetDate", "color", "icon", "repositories"];
 const workFields = ["id", "issueId", "type", "provider", "externalId", "title", "url", "status", "isPrimary", "summary", "metadata", "updatedAt"];
 const skillFields = ["id", "companyId", "name", "slug", "key", "description", "markdown", "versionId", "currentVersionId", "latestVersionId", "categories", "tagline", "iconUrl", "color", "authorName", "homepageUrl", "sharingScope", "updatedAt"];
@@ -103,6 +111,21 @@ export const expandedMcpCapabilities: Capability[] = [
   {
     name: "paperclip_get_agent", description: "Get an agent's identity and non-secret operating configuration. Credentials, environment variables and permission policies are not returned.",
     schema: z.object(agent).strict(), run: async (p, a, api) => ({ agent: agentOutput(await api(p, "GET", `/agents/${pathId(a.agentId)}/configuration`)) }),
+  },
+  {
+    name: "paperclip_create_agent_hire", configure: true,
+    description: "Hire an agent as the connected person using narrow non-secret settings. Requires configuration consent. Company policy determines whether the agent awaits approval or is created immediately; this tool does not approve hires. Reuse requestId on retries; never use a new requestId after an unknown outcome.",
+    schema: z.object({ ...company, requestId, definition: agentDefinition }).strict(),
+    run: async (p, a, api) => {
+      const result = object(await api(p, "POST", `/companies/${pathId(a.companyId)}/agent-hires`, a.definition));
+      return { agent: agentOutput(result.agent), approval: result.approval == null ? null : pick(result.approval, ["id", "type", "status", "createdAt"]) };
+    },
+  },
+  {
+    name: "paperclip_pause_agent", configure: true, destructive: true,
+    description: "Pause an agent immediately as the connected person and cancel its active work. Requires configuration consent. This does not create an approval request. Reuse requestId on retries; never use a new requestId after an unknown outcome.",
+    schema: z.object({ ...agent, requestId }).strict(),
+    run: async (p, a, api) => ({ agent: agentOutput(await api(p, "POST", `/agents/${pathId(a.agentId)}/pause`)) }),
   },
   {
     name: "paperclip_update_agent", configure: true, destructive: true,
