@@ -40,6 +40,7 @@ type Origin = Pick<
   | "richPath"
 >;
 const origins = new WeakMap<Attachment, Origin>();
+const mediaGroups = new WeakMap<Attachment, string>();
 const KINDS = new Set<MediaKind>([
   "voice",
   "audio",
@@ -312,6 +313,9 @@ export function normalizeTelegramMediaAttachments(
       principalExternalId: String(author.id),
       metadataSha256: metadataHash(attachment),
     });
+    if (typeof raw.media_group_id === "string" && raw.media_group_id.length > 0) {
+      mediaGroups.set(attachment, raw.media_group_id);
+    }
     return attachment;
   };
   if (kind === "live_photo") {
@@ -441,6 +445,32 @@ export function retainTelegramMediaProvenance(
 ): Attachment {
   origins.set(attachment, locator);
   return attachment;
+}
+
+export function rebindTelegramMediaGroupOrigins(message: {
+  id: string;
+  threadId: string;
+  author: { userId: string };
+  raw?: unknown;
+  attachments?: Attachment[];
+}): void {
+  if (!message.attachments?.length || !record(message.raw)) return;
+  const groupId = message.raw.media_group_id;
+  if (typeof groupId !== "string" || groupId.length === 0) return;
+  for (const attachment of message.attachments) {
+    if (mediaGroups.get(attachment) !== groupId) continue;
+    const origin = origins.get(attachment);
+    if (
+      !origin ||
+      origin.threadId !== message.threadId ||
+      origin.principalExternalId !== message.author.userId
+    ) {
+      continue;
+    }
+    if (origin.messageId !== message.id) {
+      origins.set(attachment, { ...origin, messageId: message.id });
+    }
+  }
 }
 
 function mp4Kind(bytes: Buffer): "audio/mp4" | "video/mp4" | null {

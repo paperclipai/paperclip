@@ -267,7 +267,7 @@ export async function sendTelegramCallbackNotice(
         signal: controller.signal,
         body: JSON.stringify({
           chat_id: receipt.chatId,
-          ...(receipt.messageThreadId === null
+          ...(receipt.messageThreadId === null || receipt.messageThreadId === 1
             ? {}
             : { message_thread_id: receipt.messageThreadId }),
           text: input.text,
@@ -340,11 +340,17 @@ export async function sendTelegramCallbackNotice(
     throw unknown();
   }
   const result = body.result;
+  const expectedResultThreadId =
+    receipt.messageThreadId === 1 ? null : receipt.messageThreadId;
+  const actualResultThreadId = result && record(result) ? (result.message_thread_id ?? null) : null;
+  const threadMatches =
+    actualResultThreadId === receipt.messageThreadId ||
+    actualResultThreadId === expectedResultThreadId;
   if (
     !record(result) ||
     !record(result.chat) ||
     String(result.chat.id) !== receipt.chatId ||
-    (result.message_thread_id ?? null) !== receipt.messageThreadId ||
+    !threadMatches ||
     !record(result.from) ||
     String(result.from.id) !== receipt.botUserId ||
     result.from.is_bot !== true

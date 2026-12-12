@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { chatConversations, chatEndpointResources, chatEndpoints, type Db } from "@paperclipai/db";
 import { notifyChatRunMilestones } from "../../chat-run-milestone-notifications.js";
 import type { ChatProviderLifecycleEffect } from "../../chat-provider-lifecycle.js";
@@ -76,36 +76,112 @@ export async function migrateTelegramResourceConversations(
     eq(chatConversations.endpointId, currentEndpoint.id),
     eq(chatConversations.resourceId, previousResource.id),
   );
-  const migrated = await tx.select({ issueId: chatConversations.issueId })
-    .from(chatConversations).where(affected).for("update");
+  const migrated = await tx
+    .select({
+      id: chatConversations.id,
+      issueId: chatConversations.issueId,
+      state: chatConversations.state,
+      externalThreadId: chatConversations.externalThreadId,
+      sessionGeneration: chatConversations.sessionGeneration,
+      createdAt: chatConversations.createdAt,
+    })
+    .from(chatConversations)
+    .where(affected)
+    .orderBy(
+      asc(chatConversations.sessionGeneration),
+      asc(chatConversations.createdAt),
+      asc(chatConversations.id),
+    )
+    .for("update");
   // Migration restores the binding before generic resource availability runs.
-  // Register the wake here, within the same owning transaction as that change.
-  for (const issueId of new Set(migrated.map(row => row.issueId))) {
+  for (const issueId of new Set(
+    migrated.filter((row) => row.state === "active").map((row) => row.issueId),
+  )) {
     await notifyChatRunMilestones(tx, { companyId: currentEndpoint.companyId, issueId });
   }
   const previousThreadPrefix = `telegram:${previousProviderResourceId}`;
   const migratedThreadPrefix = `telegram:${providerResourceId}`;
-  await tx
-    .update(chatConversations)
-    .set({
-      resourceId: resource.id,
-      // Telegram SDK threads use the namespaced channel id. Keep
-      // the migrated row in that canonical shape so the first
-      // reply from the replacement supergroup finds this same
-      // task instead of creating a second conversation.
-      externalConversationId: migratedThreadPrefix,
-      externalThreadId: sql<string>`case
-                    when ${chatConversations.externalThreadId} = ${previousThreadPrefix} then ${migratedThreadPrefix}
-                    when ${chatConversations.externalThreadId} like ${`${previousThreadPrefix}:%`}
-                      then ${migratedThreadPrefix} || substring(
-                        ${chatConversations.externalThreadId}
-                        from char_length(${previousThreadPrefix}) + 1
-                      )
-                    else ${chatConversations.externalThreadId}
-                  end`,
-      externalLabel: migratedLabel,
-      state: "active",
-      updatedAt: now,
+
+  const existingDestRows = await tx
+    .select({
+      id: chatConversations.id,
+      state: chatConversations.state,
+      externalThreadId: chatConversations.externalThreadId,
+      sessionGeneration: chatConversations.sessionGeneration,
     })
-    .where(affected);
+    .from(chatConversations)
+    .where(
+      and(
+        eq(chatConversations.companyId, currentEndpoint.companyId),
+        eq(chatConversations.endpointId, currentEndpoint.id),
+        eq(chatConversations.externalConversationId, migratedThreadPrefix),
+      ),
+    )
+    .orderBy(asc(chatConversations.sessionGeneration))
+    .for("update");
+  const destRowsByThread = new Map<
+    string,
+    Array<(typeof existingDestRows)[number]>
+  >();
+  for (const row of existingDestRows) {
+    const list = destRowsByThread.get(row.externalThreadId) ?? [];
+    list.push(row);
+    destRowsByThread.set(row.externalThreadId, list);
+  }
+
+  const migratedByTargetThread = new Map<
+    string,
+    Array<(typeof migrated)[number]>
+  >();
+  for (const row of migrated) {
+    const nextThreadId =
+      row.externalThreadId === previousThreadPrefix
+        ? migratedThreadPrefix
+        : row.externalThreadId.startsWith(`${previousThreadPrefix}:`)
+          ? `${migratedThreadPrefix}${row.externalThreadId.slice(previousThreadPrefix.length)}`
+          : row.externalThreadId;
+    const list = migratedByTargetThread.get(nextThreadId) ?? [];
+    list.push(row);
+    migratedByTargetThread.set(nextThreadId, list);
+  }
+
+  for (const [nextThreadId, sourceRows] of migratedByTargetThread.entries()) {
+    const destRows = destRowsByThread.get(nextThreadId) ?? [];
+    const maxDestGen = destRows.reduce(
+      (max, row) => Math.max(max, row.sessionGeneration),
+      0,
+    );
+    const shiftAllSourceRows = destRows.length > 0;
+    let nextAssignedGen = maxDestGen;
+    for (const row of sourceRows) {
+      const nextGeneration = shiftAllSourceRows
+        ? ++nextAssignedGen
+        : row.sessionGeneration;
+      await tx
+        .update(chatConversations)
+        .set({
+          resourceId: resource.id,
+          externalConversationId: migratedThreadPrefix,
+          externalThreadId: nextThreadId,
+          sessionGeneration: nextGeneration,
+          externalLabel: migratedLabel,
+          updatedAt: now,
+        })
+        .where(eq(chatConversations.id, row.id));
+    }
+    if (shiftAllSourceRows && !sourceRows.some((row) => row.state === "active")) {
+      const latestDestActive = [...destRows]
+        .reverse()
+        .find((row) => row.state === "active");
+      if (latestDestActive && latestDestActive.sessionGeneration <= nextAssignedGen) {
+        await tx
+          .update(chatConversations)
+          .set({
+            sessionGeneration: nextAssignedGen + 1,
+            updatedAt: now,
+          })
+          .where(eq(chatConversations.id, latestDestActive.id));
+      }
+    }
+  }
 }

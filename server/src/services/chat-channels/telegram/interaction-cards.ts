@@ -14,6 +14,7 @@ export const TELEGRAM_UNPAGINATED_MAX_OPTIONS = 8;
 export interface TelegramCardState {
   page: number;
   selectedActionIds?: string[];
+  appliedCallbacks?: string[];
 }
 
 export function nativeTelegramTextQuestion(
@@ -224,6 +225,14 @@ export function defaultSelectionTokens(
     .map((option) => option.actionId);
 }
 
+const TELEGRAM_CARD_BODY_MAX_CHARS = 3_200;
+
+function clampTelegramCardBody(body: string): string {
+  const points = Array.from(body);
+  if (points.length <= TELEGRAM_CARD_BODY_MAX_CHARS) return body;
+  return `${points.slice(0, TELEGRAM_CARD_BODY_MAX_CHARS - 1).join("").trimEnd()}…`;
+}
+
 /**
  * Renders a Paperclip SafeChatPublicationPayload as a Telegram CardElement
  * whose inline-keyboard buttons strictly obey Telegram's 64-byte callback_data
@@ -236,7 +245,7 @@ export function telegramPublicationCard(
   const card = payload.card;
   if (!card) return null;
   const children: CardElement["children"] = [];
-  if (card.body) children.push(CardText(card.body));
+  if (card.body) children.push(CardText(clampTelegramCardBody(card.body)));
 
   const selection = card.selection;
   const footerActions = (card.actions ?? []).map((action) =>
@@ -330,9 +339,19 @@ export function telegramPublicationCard(
       );
     }
     submitRow.push(...footerActions);
-    if (submitRow.length) children.push(Actions(submitRow));
+    if (submitRow.length) {
+      for (let i = 0; i < submitRow.length; i += 2) {
+        children.push(Actions(submitRow.slice(i, i + 2)));
+      }
+    }
   } else if (footerActions.length) {
-    children.push(Actions(footerActions));
+    if (footerActions.length <= 2) {
+      children.push(Actions(footerActions));
+    } else {
+      for (const actionButton of footerActions) {
+        children.push(Actions([actionButton]));
+      }
+    }
   }
 
   return Card({ title: card.title, children });

@@ -690,6 +690,14 @@ export function createTelegramMaintenance(db: Db, options: TelegramMaintenanceOp
     endpoint: EndpointRow,
     context: LifecycleRuntimeFence,
   ): Promise<boolean> {
+    if (
+      endpoint.provider === "telegram" &&
+      endpoint.setup.telegramTransport === "long_polling" &&
+      Boolean(endpoint.botExternalId) &&
+      Boolean(endpoint.setup.webhookVerifiedAt)
+    ) {
+      return true;
+    }
     const scope = telegramStopSubscriptionScope(endpoint, context);
     if (!scope) return false;
     const [receipt] = await db

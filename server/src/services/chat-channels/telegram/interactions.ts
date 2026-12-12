@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { and, desc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import type { ActionEvent, Author } from "chat";
 import type { Db } from "@paperclipai/db";
@@ -10,6 +9,7 @@ import {
   chatMessageLinks,
   chatPublications,
   issues,
+  issueThreadInteractions,
 } from "@paperclipai/db";
 import type {
   IssueThreadInteraction,
@@ -22,10 +22,20 @@ import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 import { issueThreadInteractionService } from "../../issue-thread-interactions.js";
 import { questionResponseDeliveryService } from "../../question-response-delivery.js";
 import { logActivity } from "../../activity-log.js";
-import { readTelegramCallbackProvenance } from "../../chat-telegram-ephemeral.js";
 import type { ChatEndpointRuntime } from "../../voice/voice-runtime.js";
 import type { createProviderEffects, ProviderEffectTarget } from "../provider-effects.js";
 import type { DbTransaction, EndpointRecord, EndpointRow, LifecycleRuntimeFence, RuntimeContext } from "../runtime-types.js";
+import { isIgnorableAuthor } from "../inbound/surfaces.js";
+import {
+  createTelegramCallbackDedupe,
+  telegramCallbackQueryId,
+} from "./callback-dedupe.js";
+import {
+  createTelegramCardState,
+  type TelegramCardCallbackUpdate,
+} from "./card-state.js";
+import { telegramIgnoresInboundMessage } from "./messages.js";
+import { handleTelegramCustomAnswerPrompt } from "./reply-prompt.js";
 import {
   defaultSelectionTokens,
   TELEGRAM_INLINE_PAGE_SIZE,
@@ -50,38 +60,6 @@ export {
   validateTelegramQuestionTextAnswer,
   type TelegramCardState,
 } from "./interaction-cards.js";
-
-const TELEGRAM_CARD_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
-const TELEGRAM_CARD_STATE_CAS_ATTEMPTS = 16;
-
-function cardStateStorageKey(publicationId: string): string {
-  const digest = createHash("sha256")
-    .update(telegramCardStateKey(publicationId))
-    .digest("hex");
-  return `telegram-card:${digest}`;
-}
-
-function decodeCardState(raw: unknown): TelegramCardState | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const record = raw as { page?: unknown; selectedActionIds?: unknown };
-  return {
-    page:
-      typeof record.page === "number" &&
-      Number.isSafeInteger(record.page) &&
-      record.page >= 0
-        ? record.page
-        : 0,
-    ...(Array.isArray(record.selectedActionIds) &&
-    record.selectedActionIds.every((item) => typeof item === "string")
-      ? { selectedActionIds: record.selectedActionIds as string[] }
-      : {}),
-  };
-}
-
-function isTelegramMessageNotModifiedError(error: unknown): boolean {
-  const text = error instanceof Error ? error.message : String(error ?? "");
-  return text.toLowerCase().includes("message is not modified");
-}
 
 type TelegramInteractionsOptions = {
   persistence: ChatSdkStatePersistence;
@@ -135,62 +113,13 @@ export function createTelegramInteractions(
     processPendingPublications,
   } = options;
 
-  async function loadCardState(
-    companyId: string,
-    endpointId: string,
-    publicationId: string,
-  ): Promise<{ state: TelegramCardState | null; version: number | null }> {
-    const record = await persistence.read(
-      { companyId, endpointId },
-      cardStateStorageKey(publicationId),
-    );
-    if (!record) return { state: null, version: null };
-    if (record.expiresAt && record.expiresAt.getTime() <= Date.now()) {
-      return { state: null, version: record.version };
-    }
-    return { state: decodeCardState(record.value), version: record.version };
-  }
-
-  /**
-   * Atomically updates shared Telegram card state using optimistic CAS so
-   * rapid overlapping button taps never overwrite each other's toggles.
-   */
-  async function updateCardStateCas(
-    companyId: string,
-    endpointId: string,
-    publicationId: string,
-    updater: (current: TelegramCardState | null) => TelegramCardState,
-  ): Promise<{
-    previousState: TelegramCardState | null;
-    nextState: TelegramCardState;
-    writtenVersion: number;
-  }> {
-    const key = cardStateStorageKey(publicationId);
-    for (let attempt = 0; attempt < TELEGRAM_CARD_STATE_CAS_ATTEMPTS; attempt += 1) {
-      const { state: current, version } = await loadCardState(
-        companyId,
-        endpointId,
-        publicationId,
-      );
-      const nextState = updater(current);
-      const written = await persistence.compareAndSet({
-        companyId,
-        endpointId,
-        key,
-        expectedVersion: version,
-        value: nextState,
-        expiresAt: new Date(Date.now() + TELEGRAM_CARD_STATE_TTL_MS),
-      });
-      if (written) {
-        return {
-          previousState: current,
-          nextState,
-          writtenVersion: (version ?? 0) + 1,
-        };
-      }
-    }
-    throw new Error("Could not update Telegram card state after concurrent clicks");
-  }
+  const { claimCallback } = createTelegramCallbackDedupe(persistence);
+  const {
+    loadCardState,
+    applyCardCallbackCas,
+    rollbackCardCallback,
+    syncCardMessage,
+  } = createTelegramCardState(persistence);
 
   async function resolveTelegramSelectionValues(input: {
     companyId: string;
@@ -214,18 +143,10 @@ export function createTelegramInteractions(
     event: ChatSdkCallbackEvent<ActionEvent>,
     text: string,
   ): Promise<void> {
-    if (!endpoint.botExternalId) return;
-    const receipt = readTelegramCallbackProvenance(event.telegramCallback, {
-      companyId: endpoint.companyId,
-      endpointId: endpoint.id,
-      botUserId: endpoint.botExternalId,
-      threadId: event.event.threadId,
-      messageId: event.event.messageId,
-      userId: event.event.user.userId,
-    });
-    if (!receipt) return;
-    const endpointRuntime = await runtimeFor(endpoint);
-    await endpointRuntime.sendTelegramCallbackNotice(receipt, text).catch(() => undefined);
+    const thread =
+      event.event.thread ??
+      (await runtimeFor(endpoint)).thread(event.event.threadId);
+    await thread.post(text).catch(() => undefined);
   }
 
   async function handleTelegramCardControl(input: {
@@ -272,106 +193,117 @@ export function createTelegramInteractions(
     const payload = publication.payload as SafeChatPublicationPayload;
     const selection = payload.card?.selection;
 
-    if (control === "toggle" || control === "page_prev" || control === "page_next") {
-      if (!selection) return deny(safelyKnown);
-      const pageSize =
-        selection.options.length > TELEGRAM_UNPAGINATED_MAX_OPTIONS
-          ? TELEGRAM_INLINE_PAGE_SIZE
-          : selection.options.length;
-      const pageCount = Math.max(
-        1,
-        Math.ceil(selection.options.length / pageSize),
-      );
+    const callbackClaim = await claimCallback({
+      companyId: record.endpoint.companyId,
+      endpointId: record.endpoint.id,
+      callbackId: telegramCallbackQueryId(event),
+      control,
+      publicationId: publication.id,
+    });
+    if (!callbackClaim.claimed) return;
 
-      let casResult: {
-        previousState: TelegramCardState | null;
-        nextState: TelegramCardState;
-        writtenVersion: number;
-      };
-      try {
-        casResult = await updateCardStateCas(
-          record.endpoint.companyId,
-          record.endpoint.id,
-          publication.id,
-          (saved) => {
-            const current: TelegramCardState = saved ?? {
+    try {
+      if (
+        control === "toggle" ||
+        control === "page_prev" ||
+        control === "page_next"
+      ) {
+        if (!selection) {
+          await callbackClaim.complete();
+          return deny(safelyKnown);
+        }
+        const pageSize =
+          selection.options.length > TELEGRAM_UNPAGINATED_MAX_OPTIONS
+            ? TELEGRAM_INLINE_PAGE_SIZE
+            : selection.options.length;
+        const pageCount = Math.max(
+          1,
+          Math.ceil(selection.options.length / pageSize),
+        );
+
+        const optionToken =
+          typeof tokenPayload.optionToken === "string"
+            ? tokenPayload.optionToken
+            : event.event.actionId;
+        const toggleOption = (state: TelegramCardState): TelegramCardState => {
+          const selected = new Set(
+            state.selectedActionIds ?? defaultSelectionTokens(selection),
+          );
+          if (selected.has(optionToken)) selected.delete(optionToken);
+          else selected.add(optionToken);
+          return { ...state, selectedActionIds: [...selected] };
+        };
+
+        let casResult: TelegramCardCallbackUpdate;
+        try {
+          casResult = await applyCardCallbackCas({
+            companyId: record.endpoint.companyId,
+            endpointId: record.endpoint.id,
+            publicationId: publication.id,
+            callbackId: telegramCallbackQueryId(event),
+            initialState: () => ({
               page: 0,
               selectedActionIds: selection.multiple
                 ? defaultSelectionTokens(selection)
                 : undefined,
-            };
-            const nextState: TelegramCardState = {
-              page: current.page,
-              ...(current.selectedActionIds
-                ? { selectedActionIds: [...current.selectedActionIds] }
-                : {}),
-            };
-            if (control === "page_prev") {
-              nextState.page = Math.max(0, current.page - 1);
-            } else if (control === "page_next") {
-              nextState.page = Math.min(pageCount - 1, current.page + 1);
-            } else if (control === "toggle") {
-              const optionToken =
-                typeof tokenPayload.optionToken === "string"
-                  ? tokenPayload.optionToken
-                  : event.event.actionId;
-              const selected = new Set(
-                nextState.selectedActionIds ?? defaultSelectionTokens(selection),
-              );
-              if (selected.has(optionToken)) selected.delete(optionToken);
-              else selected.add(optionToken);
-              nextState.selectedActionIds = [...selected];
-            }
-            return nextState;
-          },
-        );
-      } catch {
-        await sendTelegramCallbackAlert(
-          record.endpoint,
-          event,
-          "Too many simultaneous updates. Please tap the option again.",
-        );
-        return;
-      }
-
-      const updatedCard = telegramPublicationCard(payload, casResult.nextState);
-      if (updatedCard) {
-        const endpointRuntime = await runtimeFor(record.endpoint);
-        const runtimeThread = endpointRuntime.thread(conversation.externalThreadId);
-        try {
-          await runtimeThread.adapter.editMessage(
-            runtimeThread.id,
-            event.event.messageId,
-            {
-              card: updatedCard,
-              fallbackText: payload.text,
+            }),
+            apply: (current) => {
+              const nextState: TelegramCardState = {
+                ...current,
+                ...(current.selectedActionIds
+                  ? { selectedActionIds: [...current.selectedActionIds] }
+                  : {}),
+              };
+              if (control === "page_prev") {
+                nextState.page = Math.max(0, current.page - 1);
+              } else if (control === "page_next") {
+                nextState.page = Math.min(pageCount - 1, current.page + 1);
+              } else if (control === "toggle") {
+                return toggleOption(nextState);
+              }
+              return nextState;
             },
+            revert: control === "toggle" ? toggleOption : undefined,
+          });
+        } catch {
+          await callbackClaim.release();
+          await sendTelegramCallbackAlert(
+            record.endpoint,
+            event,
+            "Too many simultaneous updates. Please tap the option again.",
           );
-        } catch (error) {
-          if (!isTelegramMessageNotModifiedError(error)) {
-            // Roll back our version if nobody else updated the card since, so
-            // Submit never applies hidden choices that failed to render.
-            const key = cardStateStorageKey(publication.id);
-            if (casResult.previousState) {
-              await persistence
-                .compareAndSet({
-                  companyId: record.endpoint.companyId,
-                  endpointId: record.endpoint.id,
-                  key,
-                  expectedVersion: casResult.writtenVersion,
-                  value: casResult.previousState,
-                  expiresAt: new Date(Date.now() + TELEGRAM_CARD_STATE_TTL_MS),
-                })
-                .catch(() => undefined);
+          return;
+        }
+
+        const updatedCard = telegramPublicationCard(payload, casResult.nextState);
+        if (updatedCard) {
+          const endpointRuntime = await runtimeFor(record.endpoint);
+          const runtimeThread = endpointRuntime.thread(
+            conversation.externalThreadId,
+          );
+          try {
+            await syncCardMessage({
+              companyId: record.endpoint.companyId,
+              endpointId: record.endpoint.id,
+              publicationId: publication.id,
+              payload,
+              runtimeThread,
+              messageId: event.event.messageId,
+              initialState: casResult.nextState,
+              initialVersion: casResult.writtenVersion,
+            });
+            await callbackClaim.complete();
+          } catch {
+            const rolledBack = await rollbackCardCallback({
+              companyId: record.endpoint.companyId,
+              endpointId: record.endpoint.id,
+              publicationId: publication.id,
+              update: casResult,
+            });
+            if (rolledBack) {
+              await callbackClaim.release();
             } else {
-              await persistence
-                .deleteIfVersion({
-                  companyId: record.endpoint.companyId,
-                  endpointId: record.endpoint.id,
-                  key,
-                  expectedVersion: casResult.writtenVersion,
-                })
-                .catch(() => undefined);
+              await callbackClaim.complete();
             }
             await sendTelegramCallbackAlert(
               record.endpoint,
@@ -379,101 +311,48 @@ export function createTelegramInteractions(
               "Could not update the card in Telegram. Please try again.",
             );
           }
-        }
-      }
-      return;
-    }
-
-    if (control === "custom_answer") {
-      if (interaction.kind !== "ask_user_questions") return deny(safelyKnown);
-      const question = interaction.payload.questions[0];
-      if (!question || !question.allowOther) return deny(safelyKnown);
-
-      const promptText = `Reply directly to this message with your custom answer for:\n\n${question.prompt}`;
-      const thread =
-        event.event.thread ??
-        (await runtimeFor(record.endpoint)).thread(
-          conversation.externalThreadId,
-        );
-      const sent = await thread.post(promptText).catch(() => null);
-      if (!sent) return;
-
-      await db.transaction(async (tx) => {
-        const existing = await tx
-          .select()
-          .from(chatActions)
-          .where(
-            and(
-              eq(chatActions.companyId, record.endpoint.companyId),
-              eq(chatActions.endpointId, record.endpoint.id),
-              eq(chatActions.conversationId, conversation.id),
-              eq(chatActions.kind, "telegram_reply_question"),
-              eq(chatActions.status, "issued"),
-              sql`${chatActions.payload}->>'interactionId' = ${interaction.id}`,
-            ),
-          )
-          .for("update")
-          .then((rows) => rows[0] ?? null);
-
-        if (existing) {
-          const prevIds = Array.isArray(existing.payload.promptMessageIds)
-            ? (existing.payload.promptMessageIds as string[])
-            : [];
-          await tx
-            .update(chatActions)
-            .set({
-              payload: {
-                ...existing.payload,
-                promptMessageIds: [...new Set([...prevIds, sent.id])],
-              },
-              updatedAt: new Date(),
-            })
-            .where(eq(chatActions.id, existing.id));
         } else {
-          await tx
-            .insert(chatActions)
-            .values({
-              companyId: record.endpoint.companyId,
-              endpointId: record.endpoint.id,
-              conversationId: conversation.id,
-              kind: "telegram_reply_question",
-              providerActionId: `telegram_reply:${publication.id}`,
-              payload: {
-                version: 1,
-                publicationId: publication.id,
-                interactionId: interaction.id,
-                questionId: question.id,
-                mode: "other",
-                promptMessageIds: [sent.id],
-                expiresAt: tokenPayload.expiresAt,
-              },
-              status: "issued",
-            })
-            .onConflictDoNothing();
+          await callbackClaim.complete();
         }
-        await tx
-          .insert(chatActions)
-          .values({
-            companyId: record.endpoint.companyId,
-            endpointId: record.endpoint.id,
-            conversationId: conversation.id,
-            kind: "telegram_reply_prompt",
-            providerActionId: `telegram_reply_prompt:${sent.id}`,
-            payload: {
-              version: 1,
-              publicationId: publication.id,
-              interactionId: interaction.id,
-              expiresAt: tokenPayload.expiresAt,
-            },
-            status: "issued",
-          })
-          .onConflictDoNothing();
-      });
-      void runtimeContext;
-      return;
-    }
+        return;
+      }
 
-    return deny(safelyKnown);
+      if (control === "custom_answer") {
+        const result = await handleTelegramCustomAnswerPrompt(
+          db,
+          {
+            runtimeFor,
+            requireCurrentExternalActionAuthorization,
+            isExternalActionAuthorizationChange,
+            sendCallbackAlert: sendTelegramCallbackAlert,
+          },
+          {
+            record,
+            event,
+            runtimeContext,
+            conversation,
+            principal,
+            publication,
+            interaction,
+            tokenPayload,
+            deny,
+            safelyKnown,
+          },
+        );
+        if (result.committed) {
+          await callbackClaim.complete();
+        } else {
+          await callbackClaim.release();
+        }
+        return;
+      }
+
+      await callbackClaim.complete();
+      return deny(safelyKnown);
+    } catch (error) {
+      await callbackClaim.release();
+      throw error;
+    }
   }
 
   /**
@@ -489,6 +368,10 @@ export function createTelegramInteractions(
   }): Promise<boolean> {
     const { endpoint, event, runtimeContext } = input;
     if (endpoint.provider !== "telegram") return false;
+    if (telegramIgnoresInboundMessage(event.message)) return false;
+    if (isIgnorableAuthor(event.message.author)) {
+      return false;
+    }
     const replyToId = telegramReplyToMessageId(event.message.raw);
     if (!replyToId) return false;
 
@@ -680,11 +563,12 @@ export function createTelegramInteractions(
 
     if (
       !destinationAllowed ||
-      principal.linkedDenied ||
-      !principal.userId ||
       principal.principal.kind !== "user" ||
       principal.principal.isBot
     ) {
+      return true;
+    }
+    if (principal.linkedDenied || !principal.userId) {
       await postReplyNotice(
         "Link your Telegram account to Paperclip with /connect before answering this question.",
         "unauthorized",
@@ -882,6 +766,13 @@ export function createTelegramInteractions(
           "Your account is no longer authorized to answer this question.",
           "auth_changed",
         );
+        return true;
+      }
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        (error as { status?: unknown }).status === 409
+      ) {
         return true;
       }
       throw error;
