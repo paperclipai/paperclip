@@ -722,6 +722,13 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     setEnvironmentEditorKey(key => key + 1);
   }, []);
 
+  const invalidateAdapterModels = useCallback(() => {
+    if (!selectedCompanyId) return;
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.agents.adapterModelsForCompany(selectedCompanyId),
+    });
+  }, [queryClient, selectedCompanyId]);
+
   const handleSave = useCallback(async () => {
     if (isCreate) return;
     const flushResult = flushEnvironmentDraft();
@@ -738,7 +745,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       : overlay;
     if (!isOverlayDirty(nextOverlay)) return;
     await props.onSave(buildAgentUpdatePatch(props.agent, nextOverlay));
-  }, [isCreate, isDirty, overlay, props]);
+    invalidateAdapterModels();
+  }, [isCreate, isDirty, overlay, props, invalidateAdapterModels]);
 
   useEffect(() => {
     if (!isCreate) {
@@ -968,6 +976,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       backgroundSaveInFlightRef.current = false;
     }
     invalidateUserSecretDefinitions();
+    invalidateAdapterModels();
   };
 
   // Create mode: bind the fixed reference to an existing stored login with no new
@@ -1233,7 +1242,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const allowAdapterRefresh = supportsAdapterModelRefresh(adapterType)
     && (!cloud || modelAdapterType !== "claude_local" || runnerAvailability?.modelCatalogRefreshable === true);
   const modelQueryKey = selectedCompanyId
-    ? queryKeys.agents.adapterModels(selectedCompanyId, modelAdapterType, currentDefaultEnvironmentId || null, modelCacheIdentity)
+    ? queryKeys.agents.adapterModels(selectedCompanyId, modelAdapterType, currentDefaultEnvironmentId || null, modelCacheIdentity, editAgentId)
     : ["agents", "none", "adapter-models", adapterType];
   const fetchedModelsQuery = useQuery({
     queryKey: modelQueryKey,
@@ -1649,7 +1658,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
         environmentId: currentDefaultEnvironmentId || null,
         provider: modelProvider,
         ...(runnerAcpxAgent ? { acpxAgent: runnerAcpxAgent } : {}),
-        ...(accountBoundCatalog ? { aiConnection: modelAiBinding, agentId: isCreate ? undefined : props.agent.id } : {}),
+        ...(accountBoundCatalog ? { aiConnection: modelAiBinding } : {}),
+        agentId: isCreate ? undefined : props.agent.id,
       });
       queryClient.setQueryData(modelQueryKey, refreshed);
       setModelRefreshes(previous => {
