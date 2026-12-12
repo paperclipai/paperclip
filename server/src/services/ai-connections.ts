@@ -350,6 +350,7 @@ export function aiConnectionService(db: Db) {
         method: metadata.data.method,
         provider: metadata.data.provider,
         routing: metadata.data.routing,
+        usePaidCredits: metadata.data.usePaidCredits,
       },
       { forRunAdmission: true },
     );
@@ -679,6 +680,7 @@ export function aiConnectionService(db: Db) {
       method: input.method,
       provider: input.provider,
       routing,
+      usePaidCredits: "usePaidCredits" in input ? (input as { usePaidCredits?: boolean }).usePaidCredits : undefined,
     });
     if (!(await membership(companyId, userId)))
       throw forbidden("An active company member must own this connection");
@@ -1350,6 +1352,14 @@ export function aiConnectionService(db: Db) {
       metadata.data.routing
     ) {
       throw unprocessable("Paid credit settings are only available for Google Antigravity sign-in connections");
+    }
+    if (input.usePaidCredits) {
+      await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
+        method: metadata.data.method,
+        provider: metadata.data.provider,
+        routing: metadata.data.routing,
+        usePaidCredits: input.usePaidCredits,
+      });
     }
     const grants = await db
       .select({ id: connectionGrants.id, kind: connectionGrants.kind, subjectUserId: connectionGrants.subjectUserId, status: connectionGrants.status })

@@ -1286,6 +1286,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }));
       if (activePauseHold && !treeHoldInteractionWake) {
         const refuse = async () => {
+          await budgets.markRunAttemptPreLeaseFailed?.(run.companyId, {
+            agentId: run.agentId,
+            projectId: readNonEmptyString(context.projectId),
+            heartbeatRunId: run.id,
+            triggerKind: "pre_lease_failed",
+          });
           // Record the covering hold so its release re-dispatches this work once.
           await cancelRunInternal(
             run.id,

@@ -2438,7 +2438,16 @@ registry.registerPath({
   path: "/api/companies/{companyId}/emergency-stop",
   tags: ["companies"],
   summary: "Trigger immediate company Emergency STOP",
-  request: { params: z.object({ companyId: z.string() }) },
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: {
+      content: {
+        "application/json": {
+          schema: z.object({ reason: z.string().trim().max(500).nullable().optional() }),
+        },
+      },
+    },
+  },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
@@ -2447,7 +2456,16 @@ registry.registerPath({
   path: "/api/companies/{companyId}/emergency-resume",
   tags: ["companies"],
   summary: "Resume a company from Emergency STOP",
-  request: { params: z.object({ companyId: z.string() }) },
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: {
+      content: {
+        "application/json": {
+          schema: z.object({ reason: z.string().trim().max(500).nullable().optional() }),
+        },
+      },
+    },
+  },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 

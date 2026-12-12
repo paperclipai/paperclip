@@ -86,9 +86,10 @@ export function CompanyEmergencyStopCard({
   const [confirming, setConfirming] = useState(false);
   const [reasonDraft, setReasonDraft] = useState(status.stopReason ?? "");
 
-  const isStopped = status.admissionBlocked;
-  const isVerified = status.verifiedStopped;
-  const hasUnconfirmedLeases = isStopped && !isVerified && status.liveProviderSandboxes > 0 && status.activeRuns === 0;
+  const isStopped = status.emergencyStopped;
+  const isOtherNonActive = !status.emergencyStopped && status.admissionBlocked;
+  const isVerified = isStopped && status.verifiedStopped;
+  const hasUnconfirmedLeases = isStopped && !isVerified && status.unconfirmedLeases.length > 0 && status.activeRuns === 0;
   const isDraining = isStopping || (isStopped && !isVerified && !hasUnconfirmedLeases);
   const queuedTotal = status.queuedRuns + status.scheduledRetryRuns;
   const activeWorkTotal = status.activeRuns + status.activeBrowserSessions;
@@ -178,7 +179,7 @@ export function CompanyEmergencyStopCard({
               </CardDescription>
             </div>
 
-            {!isStopped && !confirming && onEmergencyStop && (
+            {!isStopped && !isOtherNonActive && !confirming && onEmergencyStop && (
               <Button variant="destructive" size="sm" onClick={() => setConfirming(true)} disabled={isStopping}>
                 <OctagonX className="mr-1.5 h-4 w-4" />
                 Emergency STOP

@@ -1081,7 +1081,7 @@ export function Costs({
                             summary={summary}
                             onWindowKindChange={
                               summary.metric === "attempted_runs"
-                                ? (windowKind) => policyMutation.mutate({ summary, changes: { windowKind } })
+                                ? (windowKind) => policyMutation.mutate({ summary, changes: { amount: summary.amount, windowKind } })
                                 : undefined
                             }
                             onReservationChange={(reservationCents) => policyMutation.mutate({ summary, changes: { reservationCents } })}

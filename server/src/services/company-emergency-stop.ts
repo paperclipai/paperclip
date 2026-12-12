@@ -10,7 +10,7 @@ import {
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import type { CompanyStatus, CompanyStopStatus, PauseReason } from "@paperclipai/shared";
-import { notFound } from "../errors.js";
+import { notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
 import { logActivity } from "./activity-log.js";
@@ -137,7 +137,7 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
   const activeBrowserSessions = Number(browserSessionRow.value ?? 0);
   const activeControllerLeases = Number(controllerLeaseRow.value ?? 0);
   const liveProviderSandboxes = activeLeaseRows.filter(
-    (lease) => lease.status === "active" || lease.status === "pending_cleanup",
+    (lease) => lease.status === "active" || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed",
   ).length;
   const terminationReceipts = Number(receiptRow.value ?? 0);
   const admissionBlocked = company.status !== "active";
@@ -149,7 +149,8 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
     activeRuns === 0 &&
     activeBrowserSessions === 0 &&
     activeControllerLeases === 0 &&
-    liveProviderSandboxes === 0;
+    liveProviderSandboxes === 0 &&
+    activeLeaseRows.length === 0;
 
   return {
     companyId,
@@ -402,6 +403,14 @@ export async function emergencyResumeCompany(
       .where(eq(companies.id, companyId))
       .for("update");
     if (!existing) throw notFound("Company not found");
+    if (existing.status === "archived") {
+      throw unprocessable("Archived companies cannot be resumed via Emergency Resume; use the normal company unarchive flow.");
+    }
+    if (existing.status !== "paused" || existing.pauseReason !== "emergency_stop") {
+      throw unprocessable(
+        "Company is not paused by Emergency STOP; use the normal status or budget incident resolution flow instead.",
+      );
+    }
 
     await notifyMuseContactVerification(tx, { companyId });
     await notifyRunDispatch(tx, { companyId, everyTask: true });

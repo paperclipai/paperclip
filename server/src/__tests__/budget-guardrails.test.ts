@@ -249,6 +249,36 @@ describeEmbeddedPostgres("budget guardrails: attempted-run cap, emergency stop, 
         triggerKind: "webhook",
       });
       expect(afterResume.allowed).toBe(true);
+
+      // Switching rolling window updates the canonical attempted_runs policy in place (no duplicate)
+      const switched = await restartedBudgets.upsertPolicy(
+        companyId,
+        {
+          scopeType: "company",
+          scopeId: companyId,
+          metric: "attempted_runs",
+          windowKind: "rolling_24h",
+          amount: 6,
+        },
+        "user-1",
+      );
+      expect(switched.windowKind).toBe("rolling_24h");
+      const allRunCapPolicies = (await restartedBudgets.listPolicies(companyId)).filter(
+        (p) => p.metric === "attempted_runs",
+      );
+      expect(allRunCapPolicies).toHaveLength(1);
+
+      // Concurrent burst admission cannot exceed the remaining cap (cap=6, observed=4 -> only 2 more allowed)
+      const burstResults = await Promise.all(
+        Array.from({ length: 5 }, (_, idx) =>
+          restartedBudgets.recordRunAttempt(companyId, {
+            agentId,
+            triggerKind: idx % 2 === 0 ? "scheduled" : "delegated",
+          }),
+        ),
+      );
+      expect(burstResults.filter((r) => r.allowed)).toHaveLength(2);
+      expect(burstResults.filter((r) => !r.allowed)).toHaveLength(3);
     });
   });
 
@@ -366,6 +396,19 @@ describeEmbeddedPostgres("budget guardrails: attempted-run cap, emergency stop, 
       expect(status.unconfirmedLeases[0].providerLeaseId).toBe("daytona-sbx-123");
       expect(status.verifiedStopped).toBe(false);
 
+      // Failed cleanup lease must NOT report verifiedStopped = true
+      await db
+        .update(environmentLeases)
+        .set({
+          status: "released",
+          cleanupStatus: "failed",
+          releasedAt: new Date(),
+        })
+        .where(eq(environmentLeases.id, sandboxLeaseId));
+      const failedCleanupStatus = await getCompanyStopStatus(db, companyId);
+      expect(failedCleanupStatus.verifiedStopped).toBe(false);
+      expect(failedCleanupStatus.unconfirmedLeases).toHaveLength(1);
+
       // Simulate Daytona sandbox teardown confirmation receipt
       await db
         .update(environmentLeases)
@@ -402,6 +445,18 @@ describeEmbeddedPostgres("budget guardrails: attempted-run cap, emergency stop, 
       expect(resumed.admissionBlocked).toBe(false);
       expect(resumed.stopReason).toBeNull();
       expect(resumed.stoppedAt).toBeNull();
+
+      // Emergency resume must reject non-emergency pauses (e.g. budget pause or archived)
+      await db
+        .update(companies)
+        .set({ status: "paused", pauseReason: "budget", pausedAt: new Date() })
+        .where(eq(companies.id, companyId));
+      await expect(
+        emergencyResumeCompany(db, companyId, {
+          reason: "Attempt to bypass budget pause",
+          actor: { actorType: "user", actorId: "owner-1" },
+        }),
+      ).rejects.toMatchObject({ status: 422 });
     });
   });
 
@@ -445,6 +500,38 @@ describeEmbeddedPostgres("budget guardrails: attempted-run cap, emergency stop, 
           provider: "openai",
         }),
       ).resolves.toBeUndefined();
+
+      // Google Antigravity defaults usePaidCredits to true -> blocked unless explicitly false
+      await expect(
+        assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
+          method: "subscription",
+          provider: "google",
+        }),
+      ).rejects.toMatchObject({
+        status: 422,
+        details: { code: AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE },
+      });
+      await expect(
+        assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
+          method: "subscription",
+          provider: "google",
+          usePaidCredits: false,
+        }),
+      ).resolves.toBeUndefined();
+
+      // Additional paid env vars (DeepSeek, Anthropic auth token) also fail closed
+      await expect(
+        assertCompanyAiBillingPolicyAllowsRunEnv(db, companyId, { DEEPSEEK_API_KEY: "ds-live" }),
+      ).rejects.toMatchObject({
+        status: 422,
+        details: { code: AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE },
+      });
+      await expect(
+        assertCompanyAiBillingPolicyAllowsRunEnv(db, companyId, { ANTHROPIC_AUTH_TOKEN: "tok-live" }),
+      ).rejects.toMatchObject({
+        status: 422,
+        details: { code: AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE },
+      });
 
       // 2. HTTP route rejects API key creation BEFORE validating key externally
       const app = createTestApp(db, {
