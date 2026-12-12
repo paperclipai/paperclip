@@ -77,93 +77,40 @@ export function voiceInboundService(db: Db, options: {
     const credentials = await options.credentials(row, context.fingerprint), client = provider(credentials.apiKey);
     let numbers = await client.listPhoneNumbers(), number = numbers.find(n => n.id === input.numberId && n.organizationId === row.providerAccountId);
     if (!number || number.agentId && number.agentId !== credentials.agentId || number.routeToBrokerId || number.suspendedAt || number.direction === "outbound") throw conflict("Choose an available incoming number in this Speko workspace");
-    const needsSpekoAssign = input.enabled && !number.agentId;
-    if (input.enabled && !needsSpekoAssign && !number.setupStatus.inboundReady) throw conflict("This number is not ready. Complete verification, credits or SIP setup in Speko, then refresh.");
     const assertNumberAssignable = (owner: { companyId: string; enabled: boolean } | undefined) => {
       if (!owner) return;
       if (owner.companyId !== companyId) throw conflict("This phone number is already configured on another voice connection.");
       if (owner.enabled) throw conflict("This phone number is already enabled on another voice connection. Disable incoming calls there before reassigning it.");
     };
-    const lockPhoneLineScope = async (tx: VoiceTransaction, ...providerNumberIds: string[]) => {
-      // Acquire company lock before sorted per-number locks in a strict 2-level hierarchy so
-      // same-company crossed swaps serialize cleanly and cross-company claims never deadlock.
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`voice-phone-company:${companyId}`}, 0))`);
-      for (const numberId of [...new Set(providerNumberIds)].sort()) {
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`voice-phone-number:${numberId}`}, 0))`);
-      }
-    };
-    const previousLine = await db.transaction(async tx => {
+    await db.transaction(async tx => {
       await manager(companyId, caller, tx);
       const current = await boardStore.endpointContext(tx, companyId, endpointId);
       if (current.fingerprint !== context.fingerprint || current.generation !== context.generation) throw conflict("Voice configuration changed. Refresh before saving.");
-      await lockPhoneLineScope(tx, number!.id);
+      // Acquire company lock before per-number lock in a strict 2-level hierarchy so
+      // same-company crossed swaps serialize cleanly and cross-company claims never deadlock.
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`voice-phone-company:${companyId}`}, 0))`);
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`voice-phone-number:${number!.id}`}, 0))`);
       const [owner] = await tx
         .select({ companyId: chatVoicePhoneLines.companyId, endpointId: chatVoicePhoneLines.endpointId, enabled: chatVoicePhoneLines.enabled })
         .from(chatVoicePhoneLines)
         .where(and(eq(chatVoicePhoneLines.providerNumberId, number!.id), ne(chatVoicePhoneLines.endpointId, endpointId)))
         .for("update");
       assertNumberAssignable(owner);
-      const [prior] = await tx
-        .select()
-        .from(chatVoicePhoneLines)
-        .where(and(eq(chatVoicePhoneLines.companyId, companyId), eq(chatVoicePhoneLines.endpointId, endpointId)))
-        .for("update");
+      // Only a verified connection holding the lock can change Speko routing; any failure rolls back cleanly.
+      if (input.enabled && !number!.agentId) {
+        await client.assignPhoneNumber(number!.id, credentials.agentId);
+        numbers = await client.listPhoneNumbers(); number = numbers.find(n => n.id === input.numberId);
+      }
+      if (input.enabled && (!number || number.agentId !== credentials.agentId || !number.setupStatus.inboundReady)) throw conflict("This number is not ready. Complete verification, credits or SIP setup in Speko, then refresh.");
+      if (!number) throw conflict("Speko could not confirm this phone number");
       if (owner) {
         await tx
           .delete(chatVoicePhoneLines)
-          .where(and(eq(chatVoicePhoneLines.companyId, companyId), eq(chatVoicePhoneLines.endpointId, owner.endpointId), eq(chatVoicePhoneLines.providerNumberId, number!.id), eq(chatVoicePhoneLines.enabled, false)));
+          .where(and(eq(chatVoicePhoneLines.companyId, companyId), eq(chatVoicePhoneLines.endpointId, owner.endpointId), eq(chatVoicePhoneLines.providerNumberId, number.id), eq(chatVoicePhoneLines.enabled, false)));
       }
-      await tx.insert(chatVoicePhoneLines).values({companyId, endpointId, providerNumberId: number!.id, phoneNumber: number!.e164, enabled: input.enabled, guestIntake: input.guestIntake ?? false, lowTrustEnvironmentId: input.lowTrustEnvironmentId ?? null}).onConflictDoUpdate({target: chatVoicePhoneLines.endpointId, set: {providerNumberId: number!.id, phoneNumber: number!.e164, enabled: input.enabled, guestIntake: input.guestIntake ?? false, ...(input.lowTrustEnvironmentId !== undefined ? {lowTrustEnvironmentId: input.lowTrustEnvironmentId} : {}), updatedAt: new Date()}});
-      if (!needsSpekoAssign) {
-        await tx.insert(activityLog).values({companyId, actorType: "user", actorId: caller.id, action: "voice.phone_line.configured", entityType: "chat_endpoint", entityId: endpointId, details: {enabled: input.enabled, guestIntake: input.guestIntake ?? false}});
-      }
-      return prior ?? null;
+      await tx.insert(chatVoicePhoneLines).values({companyId, endpointId, providerNumberId: number.id, phoneNumber: number.e164, enabled: input.enabled, guestIntake: input.guestIntake ?? false, lowTrustEnvironmentId: input.lowTrustEnvironmentId ?? null}).onConflictDoUpdate({target: chatVoicePhoneLines.endpointId, set: {providerNumberId: number.id, phoneNumber: number.e164, enabled: input.enabled, guestIntake: input.guestIntake ?? false, ...(input.lowTrustEnvironmentId !== undefined ? {lowTrustEnvironmentId: input.lowTrustEnvironmentId} : {}), updatedAt: new Date()}});
+      await tx.insert(activityLog).values({companyId, actorType: "user", actorId: caller.id, action: "voice.phone_line.configured", entityType: "chat_endpoint", entityId: endpointId, details: {enabled: input.enabled, guestIntake: input.guestIntake ?? false}});
     });
-    // Only the connection that won the DB reservation can change Speko routing.
-    if (needsSpekoAssign) {
-      try {
-        await client.assignPhoneNumber(number.id, credentials.agentId);
-        numbers = await client.listPhoneNumbers(); number = numbers.find(n => n.id === input.numberId);
-        if (!number || number.agentId !== credentials.agentId || !number.setupStatus.inboundReady) throw conflict("This number is not ready. Complete verification, credits or SIP setup in Speko, then refresh.");
-        await db.insert(activityLog).values({companyId, actorType: "user", actorId: caller.id, action: "voice.phone_line.configured", entityType: "chat_endpoint", entityId: endpointId, details: {enabled: input.enabled, guestIntake: input.guestIntake ?? false}});
-      } catch (error) {
-        await db.transaction(async tx => {
-          await lockPhoneLineScope(tx, input.numberId, ...(previousLine ? [previousLine.providerNumberId] : []));
-          const [current] = await tx
-            .select({ providerNumberId: chatVoicePhoneLines.providerNumberId })
-            .from(chatVoicePhoneLines)
-            .where(and(eq(chatVoicePhoneLines.companyId, companyId), eq(chatVoicePhoneLines.endpointId, endpointId)))
-            .for("update");
-          if (current?.providerNumberId !== input.numberId) return;
-          if (previousLine) {
-            const [priorTaken] = previousLine.providerNumberId === input.numberId
-              ? []
-              : await tx
-                  .select({ endpointId: chatVoicePhoneLines.endpointId })
-                  .from(chatVoicePhoneLines)
-                  .where(and(eq(chatVoicePhoneLines.providerNumberId, previousLine.providerNumberId), ne(chatVoicePhoneLines.endpointId, endpointId)));
-            if (!priorTaken) {
-              await tx
-                .update(chatVoicePhoneLines)
-                .set({
-                  providerNumberId: previousLine.providerNumberId,
-                  phoneNumber: previousLine.phoneNumber,
-                  enabled: previousLine.enabled,
-                  guestIntake: previousLine.guestIntake,
-                  lowTrustEnvironmentId: previousLine.lowTrustEnvironmentId,
-                  updatedAt: new Date(),
-                })
-                .where(and(eq(chatVoicePhoneLines.companyId, companyId), eq(chatVoicePhoneLines.endpointId, endpointId)));
-              return;
-            }
-          }
-          await tx
-            .delete(chatVoicePhoneLines)
-            .where(and(eq(chatVoicePhoneLines.companyId, companyId), eq(chatVoicePhoneLines.endpointId, endpointId), eq(chatVoicePhoneLines.providerNumberId, input.numberId)));
-        });
-        throw error;
-      }
-    }
     return configuration(companyId, endpointId, caller);
   }
   function token(row: Endpoint, providerSessionId: string, generation: number, secret: string) {
