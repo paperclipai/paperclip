@@ -1,3 +1,5 @@
+import { createDurableChatWakeupRequest } from "../services/durable-chat-wakeup.js";
+import { EXTERNAL_CHAT_MESSAGE_WAKE_REASON, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION } from "../services/queued-comment-delivery.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -197,7 +199,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
   });
 
 
-  it("keeps blocked descendants idle until their blockers resolve", async () => {
+  it.each(["board", "chat"])("keeps blocked descendants idle except for a %s reply until their blockers resolve", async channel => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const blockerId = randomUUID();
@@ -308,7 +310,24 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
       authorType: "user", authorUserId: "responsible-user",
       body: "Explain the current dependency without starting blocked work.",
     });
-    const interactionWake = await heartbeat.wakeup(agentId, {
+    const chat = {
+      source: "assignment", triggerDetail: "system", reason: EXTERNAL_CHAT_MESSAGE_WAKE_REASON,
+      requestedByActorType: "user", requestedByActorId: "responsible-user",
+      payload: { issueId: blockedIssueId, mutation: EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, wakeCommentId: commentId },
+      contextSnapshot: { issueId: blockedIssueId, source: "chat:slack", wakeCommentId: commentId, chatConversationId: randomUUID() },
+    } as const;
+    if (channel === "chat") {
+      // The labels and comment alone do not establish inbound authorization.
+      expect(await heartbeat.wakeup(agentId, chat)).toBeNull();
+    }
+    const interactionWake = await heartbeat.wakeup(agentId, channel === "chat" ? {
+      ...chat,
+      durableChatRequest: createDurableChatWakeupRequest({
+        id: randomUUID(), companyId, issueId: blockedIssueId, agentId, commentId,
+        requestedByActorType: "user", requestedByActorId: "responsible-user", requestedAt: new Date(),
+        authorize: async () => {},
+      }),
+    } : {
       source: "automation",
       triggerDetail: "system",
       reason: "issue_commented",
