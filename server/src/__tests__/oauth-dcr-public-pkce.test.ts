@@ -4,7 +4,7 @@ import { createOAuthClientProtocol } from "../services/tool-access/oauth/client.
 describe("OAuth DCR public PKCE registration compatibility", () => {
   it("accepts a DCR response returning token_endpoint_auth_method=none and grant_types=[authorization_code]", async () => {
     const protocol = createOAuthClientProtocol({
-      assertOAuthEndpointUrl: async (_kind, rawUrl) => new URL(rawUrl),
+      assertOAuthEndpointUrl: (_kind, rawUrl) => String(rawUrl),
       fetchRemoteHttpUrl: async () =>
         new Response(
           JSON.stringify({
@@ -20,6 +20,8 @@ describe("OAuth DCR public PKCE registration compatibility", () => {
 
     const result = await protocol.requestOAuthClientRegistration({
       endpoints: {
+        provider: "gitlab",
+        scopes: ["api", "read_user"],
         authorizationUrl: "https://gitlab.com/oauth/authorize",
         tokenUrl: "https://gitlab.com/oauth/token",
         registrationUrl: "https://gitlab.com/oauth/register",
@@ -37,7 +39,7 @@ describe("OAuth DCR public PKCE registration compatibility", () => {
 
   it("still rejects mismatched confidential auth methods when token_endpoint_auth_method is not none", async () => {
     const protocol = createOAuthClientProtocol({
-      assertOAuthEndpointUrl: async (_kind, rawUrl) => new URL(rawUrl),
+      assertOAuthEndpointUrl: (_kind, rawUrl) => String(rawUrl),
       fetchRemoteHttpUrl: async () =>
         new Response(
           JSON.stringify({
@@ -54,6 +56,8 @@ describe("OAuth DCR public PKCE registration compatibility", () => {
     await expect(
       protocol.requestOAuthClientRegistration({
         endpoints: {
+          provider: "provider",
+          scopes: ["read"],
           authorizationUrl: "https://provider.example/oauth/authorize",
           tokenUrl: "https://provider.example/oauth/token",
           registrationUrl: "https://provider.example/oauth/register",
