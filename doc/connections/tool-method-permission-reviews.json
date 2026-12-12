@@ -3166,6 +3166,25 @@
       "liveProof": "2026-12-10: Connected a personal Buffer API key live on paperclip.staging.paperclip.app against https://mcp.buffer.com/mcp (organization connection available to Any agent), discovering all 24 Buffer MCP actions with Allowed defaults. Verified 3 live agent tool executions via the Buffer connection: get_account, list_channels, and get_aggregated_post_metrics (confirming insights:read analytics work over personal API keys).",
       "keyPermissions": "Create a personal API key in Buffer under Settings → API (https://publish.buffer.com/settings/api). Personal API keys act across every organization and channel in your Buffer account and include post metrics access.",
       "evidenceLimit": "Sole active Buffer connection method across hosted and self-hosted Paperclip deployments. Buffer's DCR OAuth endpoint rejects non-allowlisted HTTPS callback domains and https://mcp.buffer.com/mcp rejects Buffer App Client OAuth tokens with HTTP 401, so both managed and mcp-oauth methods are retired from new setup while remaining server-side compatible for already-persisted connections."
+    },
+    {
+      "app": "fathom",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp"
+      ],
+      "capability": "read",
+      "supportedActions": "Read-only access to the signed-in Fathom user's identity, teams, meeting list, AI summaries, action items, full transcripts with timestamped deep links, person/speaker search, and topic/semantic search across accessible recordings (12 read-only tools; no write or delete tools exposed by Fathom MCP).",
+      "evidence": [
+        "https://developers.fathom.ai/mcp",
+        "https://api.fathom.ai/.well-known/oauth-protected-resource",
+        "https://api.fathom.ai/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "2026-12-12: Isolated local Paperclip instance (connector-fathom, port 3104). Non-registering preflight passed (endpointReachable:true, metadataFound:true, registrationAdvertised:true). Real DCR OAuth browser consent against https://api.fathom.ai/mcp connected cleanly and discovered all 12 read-only tools (Read 12 / Write 0 / Destructive 0). Permissions UI Test passed for get_identity (0.2s) and list_meetings (returned 1 demo meeting). Toggling list_teams Off persisted across catalog refresh and reload, then re-enabled to Allowed. DeepSeek V4.1 Flash 1017 chaos battery verified cold user-intent recall with clickable timestamp links using Track D agentInstructions and clean handling of nonexistent person/recording_id queries. Connection removal returned 200 and post-revoke test-calls failed closed with HTTP 404 tool_not_found. Canary secret scan across connection, catalog, grants, installs, and activity responses found 0 raw secrets.",
+      "evidenceLimit": "Fathom's hosted MCP server exposes 12 read-only tools; write/delete governance and forced token-expiry refresh were not applicable/not run in this read-only proof."
     }
   ]
 }

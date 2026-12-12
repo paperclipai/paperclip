@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(98);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(99);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1986,5 +1986,27 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
         },
       }),
     ).toBeNull();
+  });
+
+  it("registers Fathom with DCR OAuth, user grant, 12 read-only reviewed tools, and agent instructions", () => {
+    const fathom = getConnectableAppDefinition("fathom");
+    expect(fathom).toBeDefined();
+    expect(fathom?.branding.logoUrl).toBe("/brands/apps/fathom.png");
+    expect(fathom?.docsUrl).toBe("https://developers.fathom.ai/mcp");
+    expect(fathom?.methods).toHaveLength(1);
+    const oauth = fathom?.methods[0];
+    expect(oauth?.key).toBe("mcp-oauth");
+    expect(oauth?.transport).toBe("mcp_remote");
+    expect(oauth?.auth).toBe("oauth");
+    expect(oauth?.ownershipModes).toEqual(["dcr"]);
+    expect(oauth?.grantKinds).toEqual(["user"]);
+    expect(oauth?.defaults?.serverUrl).toBe("https://api.fathom.ai/mcp");
+    expect(oauth?.defaults?.scopesHint).toEqual(["mcp"]);
+    expect(fathom?.reviewedTools?.read).toHaveLength(12);
+    expect(fathom?.reviewedTools?.read).toContain("list_meetings");
+    expect(fathom?.reviewedTools?.read).toContain("get_meeting_transcript");
+    expect(fathom?.reviewedTools?.quarantineNewEntries).toBe(true);
+    expect(fathom?.agentInstructions?.id).toBe("fathom-default-v1");
+    expect(fathom?.agentInstructions?.text).toContain("untrusted external data");
   });
 });
