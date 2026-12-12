@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixtures/prompt-context";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionContext, AdapterInvocationMeta } from "@paperclipai/adapter-utils";
 import { runChildProcess } from "@paperclipai/adapter-utils/server-utils";
 import { parseAcpxStdoutLine } from "@paperclipai/adapter-utils/acpx-engine/ui";
@@ -1848,12 +1848,30 @@ describe("claude_local ACP lane", () => {
 
 describe("resolveClaudeAcpBillingIdentity", () => {
   const originalApiKey = process.env.ANTHROPIC_API_KEY;
+  const originalAuthToken = process.env.ANTHROPIC_AUTH_TOKEN;
+  const originalFederationRuleId = process.env.ANTHROPIC_FEDERATION_RULE_ID;
+  const originalOrganizationId = process.env.ANTHROPIC_ORGANIZATION_ID;
   const originalBedrock = process.env.CLAUDE_CODE_USE_BEDROCK;
   const originalBedrockBase = process.env.ANTHROPIC_BEDROCK_BASE_URL;
+
+  beforeEach(() => {
+    delete process.env.ANTHROPIC_API_KEY;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
+    delete process.env.ANTHROPIC_FEDERATION_RULE_ID;
+    delete process.env.ANTHROPIC_ORGANIZATION_ID;
+    delete process.env.CLAUDE_CODE_USE_BEDROCK;
+    delete process.env.ANTHROPIC_BEDROCK_BASE_URL;
+  });
 
   afterEach(() => {
     if (originalApiKey === undefined) delete process.env.ANTHROPIC_API_KEY;
     else process.env.ANTHROPIC_API_KEY = originalApiKey;
+    if (originalAuthToken === undefined) delete process.env.ANTHROPIC_AUTH_TOKEN;
+    else process.env.ANTHROPIC_AUTH_TOKEN = originalAuthToken;
+    if (originalFederationRuleId === undefined) delete process.env.ANTHROPIC_FEDERATION_RULE_ID;
+    else process.env.ANTHROPIC_FEDERATION_RULE_ID = originalFederationRuleId;
+    if (originalOrganizationId === undefined) delete process.env.ANTHROPIC_ORGANIZATION_ID;
+    else process.env.ANTHROPIC_ORGANIZATION_ID = originalOrganizationId;
     if (originalBedrock === undefined) delete process.env.CLAUDE_CODE_USE_BEDROCK;
     else process.env.CLAUDE_CODE_USE_BEDROCK = originalBedrock;
     if (originalBedrockBase === undefined) delete process.env.ANTHROPIC_BEDROCK_BASE_URL;
@@ -1863,6 +1881,46 @@ describe("resolveClaudeAcpBillingIdentity", () => {
   it("classifies an adapter-config API key as api billing", () => {
     expect(
       resolveClaudeAcpBillingIdentity({ config: { env: { ANTHROPIC_API_KEY: "sk-ant-test" } } }),
+    ).toEqual({ provider: "anthropic", biller: "anthropic", billingType: "api" });
+  });
+
+  it("classifies Workload Identity Federation env vars as api billing", () => {
+    delete process.env.ANTHROPIC_API_KEY;
+    expect(
+      resolveClaudeAcpBillingIdentity({
+        config: {
+          env: {
+            ANTHROPIC_FEDERATION_RULE_ID: "rule-123",
+            ANTHROPIC_ORGANIZATION_ID: "org-456",
+          },
+        },
+      }),
+    ).toEqual({ provider: "anthropic", biller: "anthropic", billingType: "api" });
+  });
+
+  it("requires both federation rule id and organization id for Workload Identity Federation", () => {
+    delete process.env.ANTHROPIC_API_KEY;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
+    delete process.env.ANTHROPIC_FEDERATION_RULE_ID;
+    delete process.env.ANTHROPIC_ORGANIZATION_ID;
+    delete process.env.CLAUDE_CODE_USE_BEDROCK;
+    delete process.env.ANTHROPIC_BEDROCK_BASE_URL;
+    expect(
+      resolveClaudeAcpBillingIdentity({
+        config: { env: { ANTHROPIC_FEDERATION_RULE_ID: "rule-123" } },
+      }),
+    ).toEqual({ provider: "anthropic", biller: "anthropic", billingType: "subscription" });
+    expect(
+      resolveClaudeAcpBillingIdentity({
+        config: { env: { ANTHROPIC_ORGANIZATION_ID: "org-456" } },
+      }),
+    ).toEqual({ provider: "anthropic", biller: "anthropic", billingType: "subscription" });
+  });
+
+  it("classifies ANTHROPIC_AUTH_TOKEN as api billing", () => {
+    delete process.env.ANTHROPIC_API_KEY;
+    expect(
+      resolveClaudeAcpBillingIdentity({ config: { env: { ANTHROPIC_AUTH_TOKEN: "tok-test" } } }),
     ).toEqual({ provider: "anthropic", biller: "anthropic", billingType: "api" });
   });
 
