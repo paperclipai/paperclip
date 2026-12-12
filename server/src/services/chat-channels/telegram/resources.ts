@@ -94,8 +94,6 @@ export async function migrateTelegramResourceConversations(
     )
     .for("update");
   // Migration restores the binding before generic resource availability runs.
-  // Wake only active conversations so previously closed/completed threads do
-  // not resurrect into the migrated supergroup.
   for (const issueId of new Set(
     migrated.filter((row) => row.state === "active").map((row) => row.issueId),
   )) {
@@ -104,10 +102,6 @@ export async function migrateTelegramResourceConversations(
   const previousThreadPrefix = `telegram:${previousProviderResourceId}`;
   const migratedThreadPrefix = `telegram:${providerResourceId}`;
 
-  // Avoid unique constraint collisions on chat_conversations_thread_uq if any
-  // conversation rows already exist on the destination supergroup, while
-  // preserving source generation ordering so the latest active conversation
-  // never gets outranked by an older completed row.
   const existingDestRows = await tx
     .select({
       id: chatConversations.id,
@@ -167,9 +161,6 @@ export async function migrateTelegramResourceConversations(
         .update(chatConversations)
         .set({
           resourceId: resource.id,
-          // Telegram SDK threads use the namespaced channel id. Keep the
-          // migrated row in that canonical shape while preserving its state
-          // (active vs completed) so closed tasks stay closed across migration.
           externalConversationId: migratedThreadPrefix,
           externalThreadId: nextThreadId,
           sessionGeneration: nextGeneration,
@@ -178,9 +169,6 @@ export async function migrateTelegramResourceConversations(
         })
         .where(eq(chatConversations.id, row.id));
     }
-    // If the migrated source had only completed conversations while the
-    // destination already had an active conversation, keep the destination's
-    // latest active conversation strictly highest so it is not superseded.
     if (shiftAllSourceRows && !sourceRows.some((row) => row.state === "active")) {
       const latestDestActive = [...destRows]
         .reverse()

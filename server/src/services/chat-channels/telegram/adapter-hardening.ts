@@ -1,9 +1,5 @@
 import type { TelegramAdapter } from "@chat-adapter/telegram";
 
-/**
- * Strip any unpaired UTF-16 surrogates from a string so Telegram Bot API JSON
- * and multipart payloads never fail UTF-8 validation after slicing near emoji.
- */
 export function stripUnpairedSurrogates(value: string): string {
   let result = "";
   let changed = false;
@@ -102,17 +98,6 @@ type InternalTelegramAdapter = {
   rememberRichMessageFailure?: (error: unknown, method: string) => void;
 };
 
-/**
- * Apply Paperclip runtime hardening to a TelegramAdapter instance without
- * mutating the pinned pnpm patch or lockfile:
- * 1. Omit Telegram's General forum topic id (`message_thread_id: 1` / `"1"`)
- *    from both JSON and FormData payloads, where Bot API rejects it.
- * 2. Strip lone UTF-16 surrogates from outbound `text` / `caption` payloads.
- * 3. Preserve `parameters.migrate_to_chat_id` on 4xx ValidationErrors so
- *    supergroup migration recovery can remap chat ids automatically.
- * 4. Treat Telegram's `editMessageText` `"message text is empty"` rejection of
- *    `rich_message`-only edits as a rich-message fallback signal.
- */
 export function hardenTelegramAdapter<T extends TelegramAdapter>(adapter: T): T {
   const internal = adapter as unknown as InternalTelegramAdapter;
   if (typeof internal.telegramFetch === "function") {

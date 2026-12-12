@@ -173,8 +173,6 @@ function commandTargetsBot(
 ): boolean {
   if (!targetBot) return true;
   const normalizedOwnBot = botUsername?.replace(/^@/, "").trim().toLowerCase();
-  // Fail closed when a command explicitly addresses @somebot and our own
-  // username is unknown or does not match.
   return Boolean(normalizedOwnBot) && targetBot.toLowerCase() === normalizedOwnBot;
 }
 

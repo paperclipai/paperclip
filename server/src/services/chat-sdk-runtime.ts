@@ -1568,9 +1568,6 @@ function createProviderAdapter(
           caption: undefined,
           entities: [],
           caption_entities: [],
-          // Preserve minimal reply identity so group replies to the bot with
-          // rich_message retain isMention / replyTo without exposing nested
-          // rich_message trees to the legacy converter.
           reply_to_message:
             rawReply && typeof rawReply === "object"
               ? {

@@ -447,12 +447,6 @@ export function retainTelegramMediaProvenance(
   return attachment;
 }
 
-/**
- * When @chat-adapter/telegram coalesces a media group (album) into a single
- * combined Message whose id is the final item's message_id, rebind each
- * member attachment's origin messageId to that combined id if and only if it
- * shares the same media_group_id, threadId, and sender principal.
- */
 export function rebindTelegramMediaGroupOrigins(message: {
   id: string;
   threadId: string;

@@ -35,10 +35,6 @@ export function createTelegramPublicationPreparation(db: Db, options: Publicatio
       // turn the second half of a code fence, link, or list into unrelated
       // plain text even though concatenating the source parts is lossless.
       // Preserve structured long Markdown as one document. When this is a run
-      // final (or replaces an inbound-wake queued placeholder), first complete
-      // its existing placeholder, then send the file through a separate ordered
-      // outbox row because Telegram cannot add an attachment while editing that
-      // placeholder.
       const replacesProgressMessage = Boolean(
         (await runPublicationToReplace(publication, persisted)) ??
           (await inboundWakePublicationToReplace?.(publication, persisted)),

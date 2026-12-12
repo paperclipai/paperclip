@@ -323,11 +323,6 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       let activatedEndpoint!: EndpointRow;
       try {
         await managementContext?.reauthorize();
-        // Drop queued Telegram long-polling updates and reset the polling
-        // offset BEFORE committing status="active" and waking receiver workers.
-        // While status remains "paused", no poller can race ahead of the drop,
-        // no post-activation messages are erased, and a transient Telegram
-        // error leaves the connection safely paused instead of "attention".
         if (endpoint.provider === "telegram") {
           await dropTelegramPendingUpdatesOnResume(
             endpoint,

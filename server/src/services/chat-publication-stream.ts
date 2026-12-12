@@ -150,10 +150,6 @@ export function splitTelegramPublicationText(text: string): string[] {
         break;
       }
 
-      // Long ordinary prose remains native Telegram text. Prefer paragraph,
-      // line, then word boundaries without dropping their separators. A text
-      // run with no usable boundary still falls back to the hard, code-point
-      // safe ceiling.
       const minimumPreferredEnd = offset + Math.floor(maxCodePoints / 2);
       let end = hardEnd;
       for (const separator of ["\n\n", "\n", " ", "\t"] as const) {

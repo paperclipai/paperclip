@@ -124,7 +124,6 @@ describe("Telegram chaos & stress regressions (unit)", () => {
       expect(calls[1]?.method).toBe("editMessageText");
       expect(calls[1]?.body).toHaveProperty("text");
       expect(calls[1]?.body).toHaveProperty("parse_mode", "MarkdownV2");
-      // Second edit must remember richMessagesAvailable = false and go straight to regular edit.
       expect(calls[2]?.method).toBe("editMessageText");
       expect(calls[2]?.body).not.toHaveProperty("rich_message");
       expect(calls[2]?.body).toHaveProperty("text");
@@ -232,11 +231,9 @@ describe("Telegram chaos & stress regressions (unit)", () => {
 
     try {
       const adapter = new TelegramAdapter({ botToken: "123456:test-token" });
-      // Plain text (string) hitting 4096 UTF-16 boundary right on a surrogate pair
       const payload = `a${"🚀".repeat(2500)}`;
       await adapter.postMessage("telegram:123", payload);
       expect(sentText.length).toBeLessThanOrEqual(4096);
-      // Verify no lone surrogate exists in sentText
       let hasLoneSurrogate = false;
       for (let i = 0; i < sentText.length; i += 1) {
         const code = sentText.charCodeAt(i);
@@ -333,8 +330,6 @@ describe("Telegram chaos & stress regressions (unit)", () => {
   });
 
   it("handles <=1,600-code-point text that expands past Telegram's 4,096 UTF-16 ceiling", () => {
-    // <=1,600-code-point structured Markdown whose rendered MarkdownV2 exceeds 4,096 UTF-16 units
-    // (one wide cell forces tableToAscii to pad every column across all rows)
     const header = "| A | B | C | D |";
     const sep = "| --- | --- | --- | --- |";
     const wideCell = "w".repeat(60);
@@ -346,7 +341,6 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     expect(Array.from(wideTable).length).toBeLessThanOrEqual(1600);
     expect(telegramMarkdownRequiresAttachment(wideTable)).toBe(true);
 
-    // Heavy MarkdownV2-escaped plain text (2,200 chars -> 4,400 escaped UTF-16 units > 4,096)
     const heavyPunctuation = "a.".repeat(1500);
     const parts = splitTelegramPublicationText(heavyPunctuation);
     expect(parts.length).toBeGreaterThan(1);
@@ -391,7 +385,6 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     expect(telegramGuidanceCommand("/help@otherbot", "my_bot")).toBeNull();
     expect(telegramGuidanceCommand("/help@my_bot", "my_bot")).toBe("unknown");
 
-    // Unwrapped `/task@my_bot /deploy prod` must NOT be treated as an unknown slash command
     const deployTask = telegramInboundControls("/deploy prod", "linear_group", {
       botUsername: "my_bot",
       raw: { text: "/task@my_bot /deploy prod" },
@@ -399,14 +392,12 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     expect(deployTask.controlCommand).toBeNull();
     expect(deployTask.guidanceCommand).toBeNull();
 
-    // Unwrapped `/task@my_bot /close` must NOT close the conversation
     const closeTask = telegramInboundControls("/close", "linear_group", {
       botUsername: "my_bot",
       raw: { text: "/task@my_bot /close" },
     });
     expect(closeTask.controlCommand).toBeNull();
 
-    // Bare `/task@my_bot` with photo attachment must NOT be discarded as bare guidance
     const captionedMedia = telegramInboundControls("/task", "linear_group", {
       botUsername: "my_bot",
       raw: { caption: "/task@my_bot" },
@@ -477,7 +468,6 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     );
     expect(attachments.length).toBeGreaterThan(0);
 
-    // Combined album message carries message_id 102
     rebindTelegramMediaGroupOrigins({
       id: "9001:102",
       threadId: "telegram:9001",
@@ -548,7 +538,6 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     await loop.stop();
     expect(maxConcurrent).toBe(2);
 
-    // Lease lost DURING onUpdate must NOT persist offset!
     const p2 = createMemoryPersistence();
     let owned = true;
     let seen = 0;
@@ -569,7 +558,7 @@ describe("Telegram chaos & stress regressions (unit)", () => {
       assertOwned: async () => owned,
       onUpdate: async () => {
         seen += 1;
-        owned = false; // Lease lost mid-admission even if onUpdate returned true!
+        owned = false;
         return true;
       },
     });
@@ -644,7 +633,6 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     });
     expect(first.claimed).toBe(true);
 
-    // Concurrent duplicate while in-flight is rejected.
     const concurrent = await dedupe.claimCallback({
       companyId: "c1",
       endpointId: "e1",
@@ -654,7 +642,6 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     });
     expect(concurrent.claimed).toBe(false);
 
-    // Simulating a DB error releases the lease so Telegram's retry succeeds.
     if (first.claimed) await first.release();
 
     const retry = await dedupe.claimCallback({
@@ -667,7 +654,6 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     expect(retry.claimed).toBe(true);
     if (retry.claimed) await retry.complete();
 
-    // Once completed, subsequent retries are deduplicated.
     const afterComplete = await dedupe.claimCallback({
       companyId: "c1",
       endpointId: "e1",
@@ -733,7 +719,6 @@ describe("Telegram chaos & stress regressions (unit)", () => {
       },
     } as never;
 
-    // Click A starts slow edit.
     const syncA = cardState.syncCardMessage({
       companyId: "c1",
       endpointId: "e1",
@@ -746,7 +731,6 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     });
     await firstEditStartedPromise;
 
-    // While A's edit is in-flight, B and C advance CAS state.
     await cardState.updateCardStateCas("c1", "e1", "pub-race", () => ({
       page: 0,
       selectedActionIds: ["tok_a", "tok_b"],
@@ -770,7 +754,6 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     releaseFirstEdit();
     await Promise.all([syncA, syncC]);
 
-    // The final edit rendered to Telegram must contain all three checked options (A, B, C).
     const finalRendered = JSON.stringify(renderedCards[renderedCards.length - 1]);
     expect(finalRendered).toContain("☑ Alpha");
     expect(finalRendered).toContain("☑ Beta");
@@ -796,18 +779,15 @@ describe("Telegram chaos & stress regressions (unit)", () => {
         revert: toggleA,
       });
 
-    // First delivery saves the toggle together with its callback marker.
     const first = await apply("cb-1");
     expect(first.alreadyApplied).toBe(false);
     expect(first.nextState.selectedActionIds).toEqual(["tok_a"]);
 
-    // An overlapping redelivery keeps the selection and takes over the render.
     const redelivery = await apply("cb-1");
     expect(redelivery.alreadyApplied).toBe(true);
     expect(redelivery.nextState.selectedActionIds).toEqual(["tok_a"]);
     expect(redelivery.writtenVersion).toBe(first.writtenVersion + 1);
 
-    // The slower first delivery can no longer roll back what the redelivery rendered.
     expect(
       await cardState.rollbackCardState({
         companyId: "c1",
@@ -818,7 +798,6 @@ describe("Telegram chaos & stress regressions (unit)", () => {
       }),
     ).toBe(false);
 
-    // If the redelivery render fails, its rollback undoes the tap and clears the marker.
     expect(redelivery.rollback?.state?.selectedActionIds).toEqual([]);
     expect(
       await cardState.rollbackCardState({
@@ -830,12 +809,10 @@ describe("Telegram chaos & stress regressions (unit)", () => {
       }),
     ).toBe(true);
 
-    // A retry after the rollback applies the tap again exactly once.
     const retry = await apply("cb-1");
     expect(retry.alreadyApplied).toBe(false);
     expect(retry.nextState.selectedActionIds).toEqual(["tok_a"]);
 
-    // A different tap on the same option still toggles normally.
     const secondTap = await apply("cb-2");
     expect(secondTap.alreadyApplied).toBe(false);
     expect(secondTap.nextState.selectedActionIds).toEqual([]);
@@ -897,8 +874,6 @@ describe("Telegram chaos & stress regressions (unit)", () => {
       adapter: { async editMessage() { return undefined; } },
     } as never;
 
-    // First delivery renders successfully; a redelivery whose edit fails
-    // keeps the visible choice so Submit still applies it.
     const shown = await apply("pub-shown", "cb-shown");
     await cardState.syncCardMessage({
       companyId: "c1",
@@ -915,21 +890,17 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     expect(await rollback("pub-shown", shownRedelivery)).toBe(false);
     expect(await selected("pub-shown")).toEqual(["tok_a"]);
 
-    // No render showed the first delivery's change; a failed redelivery
-    // reverts it so the unseen choice is not submittable.
     await apply("pub-unseen", "cb-unseen");
     const unseenRedelivery = await apply("pub-unseen", "cb-unseen");
     expect(unseenRedelivery.alreadyApplied).toBe(true);
     expect(await rollback("pub-unseen", unseenRedelivery)).toBe(true);
     expect(await selected("pub-unseen")).toEqual([]);
 
-    // A retry re-applies it as a new application that no render has shown yet.
     const reapplied = await apply("pub-unseen", "cb-unseen");
     expect(reapplied.alreadyApplied).toBe(false);
     expect(reapplied.appliedEntry).not.toBe(unseenRedelivery.appliedEntry);
     expect(await selected("pub-unseen")).toEqual(["tok_a"]);
 
-    // A fresh delivery whose render fails is still rolled back.
     expect(await rollback("pub-unseen", reapplied)).toBe(true);
     expect(await selected("pub-unseen")).toEqual([]);
   });

@@ -49,14 +49,6 @@ export type TelegramCallbackClaim =
       release: () => Promise<void>;
     };
 
-/**
- * Lease-based callback deduplication for Telegram `callback_query.id`.
- *
- * Claims a short in-flight lease while the callback executes. On durable
- * success, promotes the record to `completed` (24h TTL) so webhook/polling
- * retries never double-toggle or double-post. On failure before durable work
- * finishes, releases the lease so Telegram's retry can complete the tap.
- */
 export function createTelegramCallbackDedupe(
   persistence: ChatSdkStatePersistence,
 ) {

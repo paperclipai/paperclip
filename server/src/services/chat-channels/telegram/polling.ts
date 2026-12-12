@@ -291,10 +291,6 @@ export class TelegramPollingLoop {
           const stillOwnedBefore = await this.assertOwned();
           if (!stillOwnedBefore || signal.aborted) return;
 
-          // Dispatch same-album updates concurrently so the Telegram adapter
-          // coalesces the media group instead of timing out each item alone.
-          // Let thrown transient errors propagate to the outer backoff handler
-          // without counting toward permanent poison-update skipping.
           const outcomes =
             groupBatch.length === 1
               ? [await this.onUpdate(groupBatch[0]!)]
@@ -466,9 +462,6 @@ export function createTelegramPolledUpdateHandler(
       Date.now(),
     );
     if (!response.ok) {
-      // Treat 5xx / 429 ingress failures as transient errors so the polling
-      // loop backs off without counting them toward permanent poison-update
-      // skipping; only non-retryable 4xx rejections return false.
       if (response.status >= 500 || response.status === 429) {
         throw new Error(
           `Transient Telegram polled-update ingress error (${response.status})`,

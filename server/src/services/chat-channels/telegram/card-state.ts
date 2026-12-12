@@ -17,7 +17,6 @@ const TELEGRAM_CARD_APPLIED_CALLBACKS_MAX = 64;
 const TELEGRAM_CARD_RENDERED_ENTRIES_MAX = 128;
 const TELEGRAM_CARD_RENDERED_CAS_ATTEMPTS = 8;
 
-/** Short, stable marker for a callback_query.id saved in card state. */
 export function cardCallbackMarker(callbackId: string): string {
   return createHash("sha256")
     .update(`telegram-card-callback:${callbackId}`)
@@ -25,11 +24,6 @@ export function cardCallbackMarker(callbackId: string): string {
     .slice(0, 24);
 }
 
-/**
- * Each application of a callback is saved as `<marker>:<nonce>`. The nonce
- * tells a re-application after a rollback apart from the earlier, reverted
- * one, so render confirmations never carry over to a change nobody saw.
- */
 function callbackEntryMarker(entry: string): string {
   const separator = entry.indexOf(":");
   return separator === -1 ? entry : entry.slice(0, separator);
@@ -74,18 +68,10 @@ function withCallbackEntry(
 }
 
 export type TelegramCardCallbackUpdate = {
-  /** True when an earlier delivery of this callback already saved its change. */
   alreadyApplied: boolean;
   nextState: TelegramCardState;
   writtenVersion: number;
-  /** The saved application of this callback, when it has a callback id. */
   appliedEntry: string | null;
-  /**
-   * State to restore if rendering fails, or null when the change cannot be
-   * reverted safely. `state: null` deletes the saved card state. For an
-   * already-applied callback this is used only while no render of the
-   * change has been confirmed.
-   */
   rollback: { state: TelegramCardState | null } | null;
 };
 
@@ -130,8 +116,6 @@ export function decodeCardState(raw: unknown): TelegramCardState | null {
 }
 
 export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
-  // Serialize Telegram editMessage calls per card in-process so overlapping
-  // rapid clicks never deliver an older card snapshot after a newer one.
   const cardEditChains = new Map<string, Promise<void>>();
 
   async function loadCardState(
@@ -150,10 +134,6 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
     return { state: decodeCardState(record.value), version: record.version };
   }
 
-  /**
-   * Atomically updates shared Telegram card state using optimistic CAS so
-   * rapid overlapping button taps never overwrite each other's toggles.
-   */
   async function updateCardStateCas(
     companyId: string,
     endpointId: string,
@@ -197,20 +177,6 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
     );
   }
 
-  /**
-   * Applies one Telegram callback to the card state exactly once.
-   *
-   * The callback marker is saved in the same CAS write as the change, so a
-   * redelivered callback (webhook retry after the in-flight dedupe lease
-   * expired while the first handler still waits on Telegram) sees its change
-   * already saved and does not apply it again. A redelivery still rewrites the
-   * unchanged state to take ownership of the render: the slower first handler
-   * then cannot roll back a state that the redelivery already rendered.
-   *
-   * `revert` undoes `apply` for an already-saved change (for example a
-   * checkbox toggle). Without it, an already-saved change is kept on render
-   * failure.
-   */
   async function applyCardCallbackCas(input: {
     companyId: string;
     endpointId: string;
@@ -282,11 +248,6 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
     return { entries, version: record.version };
   }
 
-  /**
-   * Records callback applications that a successful Telegram edit made
-   * visible. Kept apart from the card state so it never bumps the card
-   * version that rollback and render reconciliation compare against.
-   */
   async function recordRenderedEntries(
     companyId: string,
     endpointId: string,
@@ -337,16 +298,6 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
     return entries.includes(entry);
   }
 
-  /**
-   * Rolls back one callback after its card render failed. Returns true when
-   * the change was removed, so the callback may be retried.
-   *
-   * A fresh application is restored to the state before it, unless another
-   * tap already built on it. An already-applied redelivery keeps the change
-   * when any earlier render made it visible: Submit must apply what the user
-   * saw. It reverts only a change no render has shown, so an unseen choice
-   * never becomes submittable.
-   */
   async function rollbackCardCallback(input: {
     companyId: string;
     endpointId: string;
@@ -362,8 +313,6 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
         input.endpointId,
         input.publicationId,
         update.appliedEntry,
-        // If the render record cannot be read, protect the original
-        // invariant: never leave a possibly unseen choice submittable.
       ).catch(() => false);
       if (rendered) return false;
     }
@@ -406,11 +355,6 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
       .catch(() => false);
   }
 
-  /**
-   * Serializes card edits per publication and reconciles until the last
-   * completed Telegram edit matches the latest saved CAS version, preventing
-   * out-of-order renders from leaving visible checkboxes behind saved state.
-   */
   async function syncCardMessage(input: {
     companyId: string;
     endpointId: string;
@@ -436,8 +380,6 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
       let targetState = input.initialState;
       let targetVersion = input.initialVersion;
 
-      // Jump straight to the newest persisted state if another tap landed
-      // while we waited for the per-card edit lock.
       const beforeEdit = await loadCardState(
         input.companyId,
         input.endpointId,
@@ -470,9 +412,6 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
             return;
           }
         }
-        // The edit (or Telegram's "not modified" reply) confirms these
-        // callback applications are visible. Record them before releasing
-        // the per-card edit lock so a queued redelivery sees them.
         await recordRenderedEntries(
           input.companyId,
           input.endpointId,

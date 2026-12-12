@@ -121,10 +121,6 @@ async function editOrPostProviderPublication<T>(
     if (notModifiedResult && isProviderEditUnchangedError(provider, error)) {
       return notModifiedResult();
     }
-    // A definite 404 (or provider resource-unavailable error) proves the old
-    // progress comment can no longer be edited. It is therefore safe to create
-    // a replacement without risking a duplicate. Ambiguous transport failures
-    // must still enter delivery_unknown.
     if (classifyChatPublicationError(error, 1).kind !== "resource_unavailable")
       throw error;
     return await post();

@@ -143,10 +143,6 @@ export function createTelegramInteractions(
     event: ChatSdkCallbackEvent<ActionEvent>,
     text: string,
   ): Promise<void> {
-    // Only called after the requester and destination have already been
-    // authorized. Post a concise notice directly to the thread because
-    // sendTelegramCallbackNotice is reserved exclusively for unauthorized
-    // denials with fixed copy.
     const thread =
       event.event.thread ??
       (await runtimeFor(endpoint)).thread(event.event.threadId);
@@ -197,9 +193,6 @@ export function createTelegramInteractions(
     const payload = publication.payload as SafeChatPublicationPayload;
     const selection = payload.card?.selection;
 
-    // Claim a short in-flight lease on callback_query.id so webhook/polling
-    // retries never double-toggle or double-post, while releasing the lease if
-    // processing fails before durable state commits so Telegram retries succeed.
     const callbackClaim = await claimCallback({
       companyId: record.endpoint.companyId,
       endpointId: record.endpoint.id,
@@ -243,9 +236,6 @@ export function createTelegramInteractions(
 
         let casResult: TelegramCardCallbackUpdate;
         try {
-          // The callback marker is saved with the change, so a redelivered
-          // callback whose dedupe lease expired during a slow Telegram edit
-          // never toggles the same option a second time.
           casResult = await applyCardCallbackCas({
             companyId: record.endpoint.companyId,
             endpointId: record.endpoint.id,
@@ -273,7 +263,6 @@ export function createTelegramInteractions(
               }
               return nextState;
             },
-            // A toggle is its own inverse; page moves are not reverted.
             revert: control === "toggle" ? toggleOption : undefined,
           });
         } catch {
@@ -305,10 +294,6 @@ export function createTelegramInteractions(
             });
             await callbackClaim.complete();
           } catch {
-            // A fresh change, or a redelivered one that no render has shown,
-            // is rolled back so Submit never applies a choice the user did
-            // not see. A redelivered change that an earlier render already
-            // showed is kept so Submit still applies the visible choice.
             const rolledBack = await rollbackCardCallback({
               companyId: record.endpoint.companyId,
               endpointId: record.endpoint.id,
@@ -318,9 +303,6 @@ export function createTelegramInteractions(
             if (rolledBack) {
               await callbackClaim.release();
             } else {
-              // The change stays saved: either another tap already built on
-              // top of our CAS write, or an earlier render showed it. Keep this
-              // callback completed to avoid toggling twice.
               await callbackClaim.complete();
             }
             await sendTelegramCallbackAlert(

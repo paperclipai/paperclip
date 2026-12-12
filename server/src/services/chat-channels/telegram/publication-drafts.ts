@@ -461,12 +461,6 @@ export function createTelegramPublicationDrafts(db: Db, options: TelegramPublica
   return { handleTelegramGenerationStopped, reserveTelegramPublicationDraft };
 }
 
-/**
- * Transitions any reserved or in-flight Telegram private draft for a
- * publication attempt out of issued/processing when the attempt ends in a
- * definite failure, retry, or cancellation. Callers must skip this for
- * `delivery_unknown` so an uncertain final send cannot be withdrawn by Stop.
- */
 export async function abortTelegramPublicationDraftAttempt(
   tx: DbTransaction,
   input: {

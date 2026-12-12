@@ -14,11 +14,6 @@ export const TELEGRAM_UNPAGINATED_MAX_OPTIONS = 8;
 export interface TelegramCardState {
   page: number;
   selectedActionIds?: string[];
-  /**
-   * Digests of the Telegram callback queries whose change is part of this
-   * state. Saved together with the change so a redelivered callback never
-   * applies the same tap twice. Never rendered or submitted.
-   */
   appliedCallbacks?: string[];
 }
 
@@ -241,8 +236,7 @@ function clampTelegramCardBody(body: string): string {
 /**
  * Renders a Paperclip SafeChatPublicationPayload as a Telegram CardElement
  * whose inline-keyboard buttons strictly obey Telegram's 64-byte callback_data
- * limit (opaque `pcq:` action IDs with `value: undefined`) and Telegram's
- * per-row button budget (<= 8 buttons per row; 1 option per row when >= 3).
+ * limit (opaque `pcq:` action IDs with `value: undefined`).
  */
 export function telegramPublicationCard(
   payload: SafeChatPublicationPayload,

@@ -58,7 +58,6 @@ async function cleanupOrphanedPromptMessage(
     await thread.adapter.deleteMessage(thread.id, messageId);
     return;
   } catch {
-    // Fall back to editing the prompt if the bot cannot delete messages here.
   }
   await thread.adapter
     .editMessage(
@@ -69,16 +68,6 @@ async function cleanupOrphanedPromptMessage(
     .catch(() => undefined);
 }
 
-/**
- * Posts the Telegram "Other…" custom-answer reply prompt and atomically binds
- * its message id to the pending interaction. If the interaction is no longer
- * pending or authorization changed, cleans up the posted message so no
- * orphaned reply prompt remains in the chat.
- *
- * Returns `true` when the prompt binding committed (dedupe claim should be
- * marked completed) and `false` when it did not commit (caller should release
- * the dedupe claim if retryable).
- */
 export async function handleTelegramCustomAnswerPrompt(
   db: Db,
   deps: TelegramCustomAnswerPromptDeps,

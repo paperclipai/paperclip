@@ -286,13 +286,11 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
     await ctx.service.processPendingPublications();
     await ctx.service.processPendingPublications();
 
-    // Placeholder is edited cleanly with handoff message (not overwritten without file)
     expect(
       ctx.providerRuntime.edits.some((edit) =>
         edit.text.includes("needs a separate attachment"),
       ),
     ).toBe(true);
-    // And paperclip-response.md is uploaded in a separate post() call!
     const attachmentPost = ctx.providerRuntime.posts.find((post) =>
       (post.attachments as Array<{ name?: string }> | undefined)?.some(
         (att) => att.name === "paperclip-response.md",
@@ -364,7 +362,6 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
     expect(submitAction).toBeDefined();
     expect(toggleUs).toBeDefined();
 
-    // 1. Submit with 0 options selected -> must actually post a visible alert to the thread!
     ctx.providerRuntime.posts.length = 0;
     await ctx.callbacks.onAction!({
       endpointId: ctx.endpoint.id,
@@ -394,7 +391,6 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
       ),
     ).toBe(true);
 
-    // 2. Retried callback_query.id on toggle must NOT un-toggle the option!
     const retryCallbackEvent = {
       endpointId: ctx.endpoint.id,
       provider: "telegram" as const,
@@ -419,10 +415,9 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
     };
     ctx.providerRuntime.edits.length = 0;
     await ctx.callbacks.onAction!(retryCallbackEvent);
-    await ctx.callbacks.onAction!(retryCallbackEvent); // exact same callback_query.id retry
+    await ctx.callbacks.onAction!(retryCallbackEvent);
     expect(ctx.providerRuntime.edits).toHaveLength(1);
 
-    // Submit now succeeds with US East still selected (not un-toggled by retry!)
     await ctx.callbacks.onAction!({
       endpointId: ctx.endpoint.id,
       provider: "telegram",
@@ -451,7 +446,6 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
       .where(eq(issueThreadInteractions.id, q04.id));
     expect(resolvedQ04?.status).toBe("answered");
 
-    // 3. Q01 text question: edited_message must be ignored, while `/etc/hosts` reply is preserved untruncated!
     const q01 = await interactions.create(
       { id: ctx.conversation.issueId, companyId: ctx.fixture.companyId },
       {
@@ -489,7 +483,6 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
       );
     const q01MsgNum = Number(q01Pub!.providerMessageId!.split(":").at(-1));
 
-    // Edited message replying to Q01 must NOT resolve it
     await deliverMessage({
       callbacks: ctx.callbacks,
       endpointId: ctx.endpoint.id,
@@ -516,7 +509,6 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
       .where(eq(issueThreadInteractions.id, q01.id));
     expect(stillPending?.status).toBe("pending");
 
-    // Slash command reply `/etc/hosts` via onSlashCommand must NOT truncate to `/etc`
     await ctx.callbacks.onSlashCommand!({
       endpointId: ctx.endpoint.id,
       provider: "telegram",
@@ -609,7 +601,6 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
         ),
       );
     const submitAction = actions.find((a) => a.kind === "question_answer");
-    // Pick the US East toggle by its rendered option, not by row order.
     const usOption = (
       pub!.payload as {
         card?: { selection?: { options: Array<{ actionId: string; label: string }> } };
@@ -696,12 +687,6 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
     };
   }
 
-  /**
-   * Runs a first delivery whose Telegram edit is held, expires its dedupe
-   * lease, and starts the redelivery of the same callback_query.id. The
-   * redelivery's edit queues behind the held edit, so the held edit is
-   * released once the redelivery has written the card state.
-   */
   async function overlapRedelivery(
     ctx: Awaited<ReturnType<typeof seedActiveTelegramDm>>,
     card: Awaited<ReturnType<typeof seedRegionsCard>>,
@@ -769,7 +754,6 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
     expect(lastEdit).toContain("☑ US East");
     expect(lastEdit).not.toContain("☑ EU West");
 
-    // A later redelivery after completion stays deduplicated.
     await ctx.callbacks.onAction!(card.tap("cb-slow-toggle-1"));
 
     const answered = await card.submit("cb-slow-toggle-submit-1");
@@ -782,14 +766,11 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
     const ctx = await seedActiveTelegramDm();
     const card = await seedRegionsCard(ctx);
 
-    // The first delivery saves and renders the choice.
     ctx.providerRuntime.edits.length = 0;
     await ctx.callbacks.onAction!(card.tap("cb-rendered-then-fail-1"));
     expect(ctx.providerRuntime.edits.at(-1)?.text ?? "").toContain("☑ US East");
     expect(await card.savedSelection()).toEqual([card.usToken]);
 
-    // Telegram redelivers the tap after the dedupe record expired, and this
-    // time the card edit fails.
     await card.expireCallbackLease("cb-rendered-then-fail-1");
     ctx.providerRuntime.posts.length = 0;
     ctx.providerRuntime.editError = new Error("Telegram editMessageText timed out");
@@ -804,7 +785,6 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
       ),
     ).toBe(true);
 
-    // The visible choice stays saved, and separate Submit applies it.
     expect(await card.savedSelection()).toEqual([card.usToken]);
     const answered = await card.submit("cb-rendered-then-fail-submit-1");
     expect(answered.status).toBe("answered");
@@ -821,7 +801,6 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
       redeliveryEdit: "fail",
     });
 
-    // Neither render showed the choice, so it is not saved.
     expect(ctx.providerRuntime.edits).toHaveLength(0);
     expect(await card.savedSelection()).toEqual([]);
     ctx.providerRuntime.posts.length = 0;
@@ -833,7 +812,6 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
       ),
     ).toBe(true);
 
-    // The tap was released, so a later retry of the same callback applies it once.
     await ctx.callbacks.onAction!(card.tap("cb-both-fail-1"));
     expect(await card.savedSelection()).toEqual([card.usToken]);
     expect(ctx.providerRuntime.edits.at(-1)?.text ?? "").toContain("☑ US East");
@@ -849,8 +827,6 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
       redeliveryEdit: "ok",
     });
 
-    // The redelivery rendered the choice; the failed first delivery cannot
-    // roll back what is now visible.
     expect(ctx.providerRuntime.edits.at(-1)?.text ?? "").toContain("☑ US East");
     expect(await card.savedSelection()).toEqual([card.usToken]);
     const answered = await card.submit("cb-first-fail-submit-1");
@@ -923,7 +899,6 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
       ),
     ).toBe(true);
 
-    // Telegram 400 Bad Request: message is not modified -> idempotent published without duplicate post
     const runId2 = randomUUID();
     await db.insert(heartbeatRuns).values({
       id: runId2,
@@ -1002,7 +977,6 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
     );
     expect(dropCall).toBeDefined();
 
-    // Supergroup migration with a completed conversation + pre-existing destination row
     const [oldGroup] = await db
       .insert(chatEndpointResources)
       .values({
