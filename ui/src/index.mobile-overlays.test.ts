@@ -80,6 +80,25 @@ describe("index.css mobile toolbar wrapping and bottom-nav clearance", () => {
     expect(mobileSaveBlock!.body).toMatch(/\.agent-settings-with-save-bar\s*\{[^}]*padding-bottom:\s*calc\(var\(--agent-save-bar-clearance\) \+ var\(--tc-composer-visible-nav-offset\)\);/s);
   });
 
+  it("scrolls mobile task chat on the document while the keyboard is closed", () => {
+    expect(css).not.toMatch(/paperclip-app-shell:is\(\[data-mobile="true"\], \[data-keyboard-open="true"\]\)[^\n]*\[data-task-chat-shell\]/);
+    const keyboardLock = css.slice(
+      css.indexOf('html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-task-chat-shell])'),
+      css.indexOf("Mobile task chat scrolls the document"),
+    );
+    expect(keyboardLock).toMatch(/position:\s*fixed;/);
+    expect(keyboardLock).toMatch(/overflow:\s*hidden !important;/);
+    expect(keyboardLock).toMatch(/\.paperclip-app-shell\[data-keyboard-open="true"\]:has\(\[data-task-chat-shell\]\)[\s\S]*overflow:\s*hidden;/);
+
+    const documentFlow = css.slice(
+      css.indexOf("Mobile task chat scrolls the document"),
+      css.indexOf(".paperclip-app-shell[data-mobile=\"true\"]:has([data-task-chat-shell]) #main-content"),
+    );
+    expect(documentFlow).toMatch(/\[data-mobile="true"\]:not\(\[data-keyboard-open="true"\]\)/);
+    expect(documentFlow).toMatch(/\.task-chat-scroll-viewport\s*\{[^}]*position:\s*static;[^}]*overflow:\s*visible;/s);
+    expect(documentFlow).not.toMatch(/position:\s*fixed;/);
+  });
+
   it("applies the 44px coarse-pointer touch floor to anchor buttons while keeping compact icon-sm controls exempt", () => {
     const coarseBlocks = readMediaBlocks(css, "pointer:\\s*coarse");
     const combined = coarseBlocks.map((block) => block.body).join("\n");
