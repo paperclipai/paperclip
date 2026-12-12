@@ -33,7 +33,6 @@ function semanticToolOf(event: Record<string, unknown>): Record<string, unknown>
   return record(record(record(record(event.envelope).payload).payload).semantic_tool);
 }
 
-/** The provider call ID of a saved tool input, or null when it has none. */
 export function toolInputCallId(event: Record<string, unknown>): string | null {
   const callId = semanticToolOf(event).callId;
   return typeof callId === "string" && callId.length > 0 ? callId : null;

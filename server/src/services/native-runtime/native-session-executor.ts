@@ -6334,12 +6334,6 @@ function readSettledRunnerdProjection(root: string, identity: Record<string, str
     // through that interaction, never this Runner. Once that Runner is gone,
     // the committed park settles the input.
     if (!(options.remoteRunnerGone && options.parkedGovernedWait)) {
-      // Once every prior sandbox lease ended, no process can deliver an answer.
-      // A callback this server process no longer runs was orphaned by a
-      // restart. Restart recovery settles that callback as interrupted and
-      // never runs it again (orphaned-tool-callback.ts); retirement settles it
-      // the same way. One this process still runs, or saw fail, stays
-      // outstanding. The owner check below still requires a committed result.
       const orphaned = (event: Record<string, unknown>) => {
         const callId = toolInputCallId(event);
         return options.remoteRunnerGone === true && callId !== null

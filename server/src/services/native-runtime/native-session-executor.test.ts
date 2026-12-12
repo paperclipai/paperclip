@@ -18786,9 +18786,6 @@ describe("runnerd provider runtime wiring", () => {
     }
   });
 
-  // Staging: a server restart cut off the predecessor's connections_search
-  // callback. Its turn still finished and committed, but the input kept no
-  // result, so every follow-up refused with journal_tool_input_unanswered.
   it.each(["settled", "resumed-other-sandbox", "unsettled-journal", "restart-orphaned-tool-input",
     "tool-input-running-here"] as const)("retires the prior controller projection only when settled after a warm predecessor on an inactive sandbox is replaced: %s", async mode => {
     const first = { ...scopedNativeExecution(`warm-created-sandbox-projection-${mode}`),
