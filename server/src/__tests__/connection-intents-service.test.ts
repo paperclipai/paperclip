@@ -245,6 +245,9 @@ describeEmbeddedPostgres("connectionIntentService", () => {
         expect.objectContaining({ service: "github-code-review-bot" }),
         expect.objectContaining({ service: "github" }),
       ]));
+      expect((await service.search(claims, "speko")).results).toEqual(expect.arrayContaining([
+        expect.objectContaining({ service: "speko", state: "available" }),
+      ]));
       expect((await service.search(claims, "slack")).results.some(item =>
         item.methods.some(method => method.purpose === "channel"))).toBe(false);
     } finally {
@@ -266,7 +269,8 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       expect(imessage).toMatchObject({ state: "unavailable", methods: [] });
       expect(imessage?.reason).toMatch(/\[Experimental settings\]\(\/[A-Z0-9]+\/company\/settings\/instance\/experimental\)/);
       expect(off.instruction).toContain("Explain the reason");
-      expect((await service.search(claims, "slack")).results.some(item => item.state === "unavailable" && item.methods.length === 0)).toBe(false);
+      expect((await service.search(claims, "slack")).results.find(item => item.service === "slack")?.state).toBe("available");
+      expect((await service.search(claims, "slackbot")).results.find(item => item.service === "slackbot")).toMatchObject({ state: "unavailable", methods: [] });
       expect((await service.search(claims, "discord")).results.some(item => item.service === "discord" && item.state === "unavailable")).toBe(false);
       const partial = await service.search(claims, "imess");
       expect(partial.results.map(item => item.service)).toEqual(["imessage-photon"]);
@@ -275,6 +279,9 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       const on = (await service.search(claims, "iMessage")).results.find(item => item.service === "imessage-photon");
       expect(on?.state).not.toBe("unavailable");
       expect(on?.methods.some(method => method.purpose === "channel")).toBe(true);
+      const slackbotOn = (await service.search(claims, "slackbot")).results.find(item => item.service === "slackbot");
+      expect(slackbotOn?.state).toBe("available");
+      expect(slackbotOn?.methods.some(method => method.purpose === "channel")).toBe(true);
     } finally {
       await settings.updateExperimental({ enableChatConnectors: previous.enableChatConnectors });
     }

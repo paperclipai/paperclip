@@ -1,3 +1,4 @@
+import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
@@ -149,21 +150,7 @@ const MAX_INLINE_WAKE_ISSUE_DESCRIPTION_CHARS = 12_000;
 
 const MAX_AGENT_SESSION_MESSAGE_CHARS = 12_000;
 
-export const CONFIGURATION_INCOMPLETE_FAILURE_CODE = "configuration_incomplete";
-
-// Pre-dispatch gate outcome: required secret/env bindings are missing, so the
-// run must not be dispatched. Surfaced as a configuration-incomplete blocker
-// routed to a human owner instead of N opaque dispatched-then-failed runs.
-export class ConfigurationIncompleteFailure extends Error {
-  code = CONFIGURATION_INCOMPLETE_FAILURE_CODE;
-  resultJson: Record<string, unknown>;
-
-  constructor(message: string, resultJson: Record<string, unknown>) {
-    super(message);
-    this.name = "ConfigurationIncompleteFailure";
-    this.resultJson = resultJson;
-  }
-}
+export { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 
 export function classifyManagedProjectAuthFailure(error: unknown, agentId: string): unknown {
   if (!isAiConnectionIncompatible(error)) return error;
@@ -792,8 +779,6 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
 
 
 export interface WakeupOptions {
-  /** Internal durable case assignment receipt. Never accepted from public wake payloads. */
-  durableCaseHandoffRequest?: { handoffId: string; wakeupRequestId: string; issueId: string; expectedIssueStatusVersion: number };
   /** Set only by authenticated board wake routes; never copied from caller payloads. */
   manualUserWake?: boolean;
   /** Optional observer called with the exact skip reason when this wake is skipped. */
@@ -2419,6 +2404,7 @@ export async function buildPaperclipWakePayload(input: {
     : null;
   const issueId = readNonEmptyString(input.contextSnapshot.issueId);
   const conversationMode = input.contextSnapshot.conversationMode === true;
+  const boardChat = conversationMode && input.contextSnapshot.source === "issue.comment";
   const continuationSummary = conversationMode ? null : input.continuationSummary ?? null;
   const agentMessage = parseObject(
     input.contextSnapshot[PAPERCLIP_AGENT_MESSAGE_KEY],
@@ -2490,10 +2476,10 @@ export async function buildPaperclipWakePayload(input: {
       missingCommentCount += 1;
       continue;
     }
-    const allowedBodyChars = Math.min(
-      MAX_INLINE_WAKE_COMMENT_BODY_CHARS,
-      remainingBodyChars,
-    );
+    const newestBoardChatComment = boardChat && index === commentIds.length - 1;
+    const allowedBodyChars = newestBoardChatComment
+      ? remainingBodyChars
+      : Math.min(MAX_INLINE_WAKE_COMMENT_BODY_CHARS, remainingBodyChars);
     if (
       selectedComments.length >= MAX_INLINE_WAKE_COMMENTS ||
       allowedBodyChars <= 0

@@ -1,0 +1,991 @@
+import { randomUUID } from "node:crypto";
+import type { Request } from "express";
+import { and, asc, eq } from "drizzle-orm";
+import {
+  agents,
+  companyMemberships,
+  recordDatabasePermissions,
+  recordDatabases,
+  type Db,
+  type RecordColumnRow,
+  type RecordDatabasePermissionRow,
+  type RecordDatabaseRow,
+  type RecordViewRow,
+} from "@paperclipai/db";
+import {
+  normalizeRecordDatabasePath,
+  projectRecordViewFilters,
+  projectRecordViewSorts,
+  RECORD_OPTION_KEY_REGEX,
+  slugifyRecordColumnKey,
+  type CompanyRecordDetail,
+  type CreateRecordSelectOptionInput,
+  type PutRecordDatabasePermissionsInput,
+  type RecordColumn,
+  type RecordColumnConfig,
+  type RecordColumnConfigInput,
+  type RecordColumnKind,
+  type RecordDatabase,
+  type RecordDatabasePermission,
+  type RecordDatabasePermissionsResponse,
+  type RecordDocumentSummary,
+  type RecordPermissionAction,
+  type RecordPropertyValidationIssue,
+  type RecordSchemaColumnLike,
+  type RecordSelectOption,
+  type RecordStatusGroup,
+  type RecordStatusOption,
+  type RecordView,
+} from "@paperclipai/shared";
+import { badRequest, forbidden, unprocessable } from "../../errors.js";
+import { authorizationService, type AuthorizationActor } from "../authorization.js";
+
+export type DbOrTx = Db;
+
+export interface RecordServiceActor {
+  actorType: "user" | "agent";
+  actorId: string;
+  userId: string | null;
+  agentId: string | null;
+  runId?: string | null;
+  isLocalImplicit?: boolean;
+  isInstanceAdmin?: boolean;
+  membershipRole?: string | null;
+  agentRole?: string | null;
+  authActor?: AuthorizationActor;
+}
+
+const RECORD_RUN_ID_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function toAuthorizationActorForRecords(
+  actor: RecordServiceActor,
+  companyId: string,
+): AuthorizationActor {
+  if (actor.authActor) {
+    if (
+      actor.authActor.type === "agent" &&
+      actor.authActor.runId &&
+      !RECORD_RUN_ID_UUID_RE.test(actor.authActor.runId)
+    ) {
+      return {
+        ...actor.authActor,
+        runId: undefined,
+      };
+    }
+    return actor.authActor;
+  }
+  if (actor.actorType === "agent") {
+    return {
+      type: "agent",
+      companyId,
+      agentId: actor.agentId ?? undefined,
+      runId: actor.runId && RECORD_RUN_ID_UUID_RE.test(actor.runId) ? actor.runId : undefined,
+    };
+  }
+  return {
+    type: "board",
+    userId: actor.userId ?? undefined,
+    source: actor.isLocalImplicit ? "local_implicit" : "session",
+    isInstanceAdmin: Boolean(actor.isInstanceAdmin),
+    companyIds: [companyId],
+    ...(actor.membershipRole
+      ? {
+          memberships: [
+            {
+              companyId,
+              membershipRole: actor.membershipRole,
+              status: "active",
+            },
+          ],
+        }
+      : {}),
+  };
+}
+
+export function assertCanCreateRecordDatabase(actor: RecordServiceActor | undefined): void {
+  if (
+    actor?.actorType === "user" &&
+    actor.membershipRole === "viewer" &&
+    !actor.isInstanceAdmin &&
+    !actor.isLocalImplicit
+  ) {
+    throw forbidden("Permission denied: company viewers cannot create record databases", {
+      code: "record_database_permission_denied",
+      action: "create",
+    });
+  }
+}
+
+export class RecordGenerationConflictError extends Error {
+  readonly status = 409;
+  readonly code = "record_generation_conflict" as const;
+  readonly record: CompanyRecordDetail;
+
+  constructor(record: CompanyRecordDetail) {
+    super("record_generation_conflict");
+    this.name = "RecordGenerationConflictError";
+    this.record = record;
+  }
+}
+
+export class RecordPropertiesValidationError extends Error {
+  readonly status = 400;
+  readonly code = "invalid_record_properties" as const;
+  readonly errors: RecordPropertyValidationIssue[];
+
+  constructor(errors: RecordPropertyValidationIssue[], message?: string) {
+    super(
+      message ??
+        (errors.map((e) => `${e.path}: ${e.message}`).join("; ") || "Invalid record properties"),
+    );
+    this.name = "RecordPropertiesValidationError";
+    this.errors = errors;
+  }
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isUuid(value: string): boolean {
+  return UUID_RE.test(value.trim());
+}
+
+export function decodeRefParam(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.includes("%")) return trimmed;
+  try {
+    return decodeURIComponent(trimmed).trim();
+  } catch {
+    return trimmed;
+  }
+}
+
+export function tryNormalizeDatabasePath(raw: string): string | null {
+  try {
+    return normalizeRecordDatabasePath(raw, { allowSubtreePrefix: false }).path;
+  } catch {
+    return null;
+  }
+}
+
+export function slugifyOptionKey(input: string): string {
+  const base = input
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "_")
+    .replace(/^[-_]+|[-_]+$/g, "");
+  const clean = base.length > 0 && /^[a-z0-9]/.test(base) ? base : `opt_${base || "item"}`;
+  const sliced = clean.slice(0, 64).replace(/[-_]+$/g, "") || "option";
+  return RECORD_OPTION_KEY_REGEX.test(sliced) ? sliced : "option";
+}
+
+function deduplicateOptionKey(baseKey: string, usedKeys: Set<string>): string {
+  if (!usedKeys.has(baseKey)) {
+    usedKeys.add(baseKey);
+    return baseKey;
+  }
+  for (let i = 2; i < 10_000; i += 1) {
+    const suffix = `_${i}`;
+    const candidate = `${baseKey.slice(0, Math.max(1, 64 - suffix.length))}${suffix}`;
+    if (!usedKeys.has(candidate)) {
+      usedKeys.add(candidate);
+      return candidate;
+    }
+  }
+  throw unprocessable(`Could not generate unique option key for "${baseKey}"`);
+}
+
+function normalizeOptionsList(
+  kind: "select" | "multi_select" | "status",
+  rawOptions: readonly CreateRecordSelectOptionInput[] | undefined,
+  existingOptions: ReadonlyArray<RecordSelectOption | RecordStatusOption> = [],
+): Array<RecordSelectOption | RecordStatusOption> {
+  if (!rawOptions) {
+    return existingOptions.map((opt) => ({ ...opt }));
+  }
+
+  const existingById = new Map<string, RecordSelectOption | RecordStatusOption>();
+  const existingByKey = new Map<string, RecordSelectOption | RecordStatusOption>();
+  for (const existing of existingOptions) {
+    existingById.set(existing.id, existing);
+    existingByKey.set(existing.key.toLowerCase(), existing);
+  }
+
+  const usedIds = new Set<string>();
+  const usedKeys = new Set<string>();
+  const normalized: Array<RecordSelectOption | RecordStatusOption> = [];
+
+  for (const raw of rawOptions) {
+    const label = raw.label.trim();
+    if (!label) {
+      throw badRequest("Option label must not be empty");
+    }
+
+    let matchedExisting: RecordSelectOption | RecordStatusOption | undefined;
+    if (raw.id && existingById.has(raw.id.trim())) {
+      matchedExisting = existingById.get(raw.id.trim());
+    } else if (!raw.id && raw.key && existingByKey.has(raw.key.trim().toLowerCase())) {
+      const candidate = existingByKey.get(raw.key.trim().toLowerCase())!;
+      if (!usedIds.has(candidate.id)) {
+        matchedExisting = candidate;
+      }
+    }
+
+    const id = raw.id?.trim() || matchedExisting?.id || `opt_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    if (usedIds.has(id)) {
+      throw badRequest(`Duplicate option id "${id}" in column options`);
+    }
+    usedIds.add(id);
+
+    const desiredKey = raw.key ? raw.key.trim().toLowerCase() : slugifyOptionKey(label);
+    if (raw.key && usedKeys.has(desiredKey)) {
+      throw badRequest(`Duplicate option key "${desiredKey}" in column options`);
+    }
+    const key = raw.key ? (usedKeys.add(desiredKey), desiredKey) : deduplicateOptionKey(desiredKey, usedKeys);
+
+    const tone = raw.tone ?? matchedExisting?.tone;
+
+    if (kind === "status") {
+      const existingStatus = matchedExisting as RecordStatusOption | undefined;
+      const group: RecordStatusGroup = raw.group ?? existingStatus?.group ?? "not_started";
+      normalized.push({
+        id,
+        key,
+        label,
+        group,
+        ...(tone ? { tone } : {}),
+      });
+    } else {
+      normalized.push({
+        id,
+        key,
+        label,
+        ...(tone ? { tone } : {}),
+      });
+    }
+  }
+
+  return normalized;
+}
+
+export function normalizeColumnConfigInput(
+  kind: RecordColumnKind,
+  input: RecordColumnConfigInput | undefined,
+  existingConfig?: RecordColumnConfig | null,
+): RecordColumnConfig {
+  const prev = existingConfig ?? {};
+
+  switch (kind) {
+    case "text": {
+      const multiline = input?.multiline ?? prev.multiline;
+      return multiline !== undefined ? { multiline } : {};
+    }
+    case "number": {
+      const format = input?.format ?? prev.format;
+      const currencyCode = input?.currencyCode ?? prev.currencyCode;
+      const precision = input?.precision ?? prev.precision;
+      return {
+        ...(format !== undefined ? { format } : {}),
+        ...(currencyCode !== undefined ? { currencyCode } : {}),
+        ...(precision !== undefined ? { precision } : {}),
+      };
+    }
+    case "boolean":
+    case "url":
+    case "email":
+    case "json":
+      return {};
+    case "date": {
+      const includeTime = input?.includeTime ?? prev.includeTime;
+      return includeTime !== undefined ? { includeTime } : {};
+    }
+    case "user":
+    case "agent": {
+      const multiple = input?.multiple ?? prev.multiple;
+      return multiple !== undefined ? { multiple } : {};
+    }
+    case "files": {
+      const multiple = input?.multiple ?? prev.multiple;
+      const accept = input?.accept ?? prev.accept;
+      return {
+        ...(multiple !== undefined ? { multiple } : {}),
+        ...(accept !== undefined ? { accept } : {}),
+      };
+    }
+    case "relation": {
+      const cardinality = input?.cardinality ?? prev.cardinality ?? "many";
+      return { cardinality };
+    }
+    case "select":
+    case "multi_select": {
+      const options = normalizeOptionsList(kind, input?.options, prev.options ?? []);
+      return { options };
+    }
+    case "status": {
+      const options = normalizeOptionsList("status", input?.options, prev.options ?? []);
+      let defaultOptionId: string | null | undefined = prev.defaultOptionId;
+
+      if (input?.defaultOptionId !== undefined) {
+        defaultOptionId = input.defaultOptionId;
+      } else if (input?.defaultOptionKey !== undefined) {
+        if (input.defaultOptionKey === null) {
+          defaultOptionId = null;
+        } else {
+          const match = options.find(
+            (o) =>
+              o.key.toLowerCase() === input.defaultOptionKey!.toLowerCase() ||
+              o.id === input.defaultOptionKey,
+          );
+          if (!match) {
+            throw badRequest(
+              `defaultOptionKey "${input.defaultOptionKey}" does not match any status option`,
+            );
+          }
+          defaultOptionId = match.id;
+        }
+      }
+
+      if (defaultOptionId) {
+        const resolved = options.find(
+          (o) => o.id === defaultOptionId || o.key.toLowerCase() === defaultOptionId!.toLowerCase(),
+        );
+        if (!resolved) {
+          if (input?.defaultOptionId !== undefined) {
+            throw badRequest(`defaultOptionId "${defaultOptionId}" does not match any status option`);
+          }
+          defaultOptionId = options[0]?.id ?? null;
+        } else {
+          defaultOptionId = resolved.id;
+        }
+      } else if (defaultOptionId === undefined && options.length > 0) {
+        defaultOptionId = null;
+      }
+
+      return {
+        options,
+        ...(defaultOptionId !== undefined ? { defaultOptionId } : {}),
+      };
+    }
+  }
+}
+
+export function deriveUniqueColumnKey(
+  desiredKey: string,
+  existingKeys: ReadonlySet<string>,
+): string {
+  const base = slugifyRecordColumnKey(desiredKey);
+  if (!existingKeys.has(base)) return base;
+  for (let i = 2; i < 10_000; i += 1) {
+    const suffix = `_${i}`;
+    const candidate = `${base.slice(0, Math.max(1, 64 - suffix.length)).replace(/_+$/g, "")}${suffix}`;
+    if (!existingKeys.has(candidate)) return candidate;
+  }
+  throw unprocessable(`Could not derive unique column key from "${desiredKey}"`);
+}
+
+export function deriveReverseRelationColumnMeta(params: {
+  sourceDatabase: Pick<RecordDatabaseRow, "id" | "path" | "name">;
+  targetDatabase: Pick<RecordDatabaseRow, "id" | "path" | "name">;
+  forwardName: string;
+  forwardKey: string;
+  reverseColumnName?: string;
+  reverseColumnKey?: string;
+  existingTargetActiveKeys: ReadonlySet<string>;
+}): { reverseName: string; reverseKey: string; explicitReverseKeyCollision: boolean } {
+  const isSelfRelation = params.sourceDatabase.id === params.targetDatabase.id;
+  const takenKeys = new Set(params.existingTargetActiveKeys);
+  if (isSelfRelation) {
+    takenKeys.add(params.forwardKey);
+  }
+
+  const leafSegment = params.sourceDatabase.path.split("/").pop() || params.sourceDatabase.name;
+  const reverseName =
+    params.reverseColumnName?.trim() ||
+    (isSelfRelation ? `Related ${params.sourceDatabase.name} (${params.forwardName})` : params.sourceDatabase.name);
+
+  if (params.reverseColumnKey) {
+    const explicitKey = params.reverseColumnKey.trim().toLowerCase();
+    if (takenKeys.has(explicitKey)) {
+      return {
+        reverseName,
+        reverseKey: explicitKey,
+        explicitReverseKeyCollision: true,
+      };
+    }
+    return {
+      reverseName,
+      reverseKey: explicitKey,
+      explicitReverseKeyCollision: false,
+    };
+  }
+
+  const seed = params.reverseColumnName
+    ? params.reverseColumnName
+    : isSelfRelation
+      ? `${params.forwardKey}_reverse`
+      : leafSegment;
+  const reverseKey = deriveUniqueColumnKey(seed, takenKeys);
+  return {
+    reverseName,
+    reverseKey,
+    explicitReverseKeyCollision: false,
+  };
+}
+
+export function mapColumnRow(
+  row: RecordColumnRow,
+  meta?: {
+    targetDbById?: ReadonlyMap<string, { path: string; name: string }>;
+    columnKeyById?: ReadonlyMap<string, string>;
+  },
+): RecordColumn {
+  const targetDb = row.relationTargetDatabaseId
+    ? meta?.targetDbById?.get(row.relationTargetDatabaseId)
+    : undefined;
+  const pairedKey = row.pairedColumnId
+    ? meta?.columnKeyById?.get(row.pairedColumnId)
+    : undefined;
+
+  return {
+    id: row.id,
+    companyId: row.companyId,
+    databaseId: row.databaseId,
+    key: row.key,
+    name: row.name,
+    description: row.description ?? null,
+    kind: row.kind,
+    config: row.config ?? {},
+    required: row.required,
+    position: row.position,
+    relationTargetDatabaseId: row.relationTargetDatabaseId ?? null,
+    ...(row.relationTargetDatabaseId
+      ? {
+          relationTargetDatabasePath: targetDb?.path ?? null,
+          relationTargetDatabaseName: targetDb?.name ?? null,
+        }
+      : {}),
+    pairedColumnId: row.pairedColumnId ?? null,
+    ...(row.pairedColumnId ? { pairedColumnKey: pairedKey ?? null } : {}),
+    isCanonicalEdgeOwner: row.isCanonicalEdgeOwner,
+    archivedAt: row.archivedAt ? row.archivedAt.toISOString() : null,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+export function mapViewRow(
+  row: RecordViewRow,
+  activeColumns?: readonly RecordSchemaColumnLike[],
+): RecordView {
+  const rawFilters = Array.isArray(row.filters) ? row.filters : [];
+  const rawSorts = Array.isArray(row.sorts) ? row.sorts : [];
+  return {
+    id: row.id,
+    companyId: row.companyId,
+    databaseId: row.databaseId,
+    name: row.name,
+    layout: row.layout,
+    groupByColumnId: row.groupByColumnId ?? null,
+    filters: activeColumns ? projectRecordViewFilters(rawFilters, activeColumns) : rawFilters,
+    sorts: activeColumns ? projectRecordViewSorts(rawSorts, activeColumns) : rawSorts,
+    visibleColumnIds: row.visibleColumnIds ?? null,
+    settings:
+      row.settings && typeof row.settings === "object" && !Array.isArray(row.settings)
+        ? (row.settings as RecordView["settings"])
+        : {},
+    position: row.position,
+    isDefault: row.isDefault,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+export function mapPermissionRow(row: RecordDatabasePermissionRow): RecordDatabasePermission {
+  return {
+    id: row.id,
+    companyId: row.companyId,
+    databaseId: row.databaseId,
+    principalType: row.principalType,
+    principalId: row.principalId,
+    canRead: row.canRead,
+    canCreate: row.canCreate,
+    canUpdate: row.canUpdate,
+    canDelete: row.canDelete,
+    canManageSchema: row.canManageSchema,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+export function mapDatabaseRow(
+  row: RecordDatabaseRow,
+  extras?: {
+    columns?: RecordColumn[];
+    views?: RecordView[];
+    defaultViewId?: string | null;
+    recordCount?: number;
+    columnCount?: number;
+    effectivePermissions?: Record<RecordPermissionAction, boolean>;
+  },
+): RecordDatabase {
+  return {
+    id: row.id,
+    companyId: row.companyId,
+    path: row.path,
+    name: row.name,
+    singularName: row.singularName ?? null,
+    description: row.description ?? null,
+    icon: row.icon ?? null,
+    instructions: row.instructions ?? null,
+    useTitleInNaturalKey: row.useTitleInNaturalKey,
+    naturalKeyColumnIds: Array.isArray(row.naturalKeyColumnIds) ? row.naturalKeyColumnIds : [],
+    accessMode: row.accessMode,
+    schemaVersion: row.schemaVersion,
+    createdByUserId: row.createdByUserId ?? null,
+    createdByAgentId: row.createdByAgentId ?? null,
+    archivedAt: row.archivedAt ? row.archivedAt.toISOString() : null,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+    ...(extras?.columns !== undefined ? { columns: extras.columns } : {}),
+    ...(extras?.views !== undefined ? { views: extras.views } : {}),
+    ...(extras?.defaultViewId !== undefined ? { defaultViewId: extras.defaultViewId } : {}),
+    ...(extras?.recordCount !== undefined ? { recordCount: extras.recordCount } : {}),
+    ...(extras?.columnCount !== undefined ? { columnCount: extras.columnCount } : {}),
+    ...(extras?.effectivePermissions !== undefined
+      ? { effectivePermissions: extras.effectivePermissions }
+      : {}),
+  };
+}
+
+export function mapDocumentSummary(docRow: {
+  id: string;
+  format: string;
+  latestBody: string;
+  latestRevisionId: string | null;
+  latestRevisionNumber: number;
+  updatedAt: Date;
+  updatedByUserId: string | null;
+  updatedByAgentId: string | null;
+}): RecordDocumentSummary {
+  return {
+    documentId: docRow.id,
+    format: docRow.format,
+    body: docRow.latestBody,
+    latestRevisionId: docRow.latestRevisionId ?? null,
+    latestRevisionNumber: docRow.latestRevisionNumber,
+    updatedAt: docRow.updatedAt.toISOString(),
+    updatedByUserId: docRow.updatedByUserId ?? null,
+    updatedByAgentId: docRow.updatedByAgentId ?? null,
+  };
+}
+
+export async function resolveRecordServiceActorFromAuthorizationActor(
+  db: DbOrTx,
+  authActor: AuthorizationActor,
+  companyId: string,
+): Promise<RecordServiceActor> {
+  if (authActor.type === "agent") {
+    const agentId = authActor.agentId ?? null;
+    let agentRole: string | null = null;
+    if (agentId) {
+      const [agent] = await db
+        .select({ role: agents.role })
+        .from(agents)
+        .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)))
+        .limit(1);
+      agentRole = agent?.role ?? null;
+    }
+    return {
+      actorType: "agent",
+      actorId: agentId ?? "unknown-agent",
+      userId: null,
+      agentId,
+      runId: authActor.runId ?? null,
+      agentRole,
+      authActor,
+    };
+  }
+
+  const isLocalImplicit = authActor.type === "board" && authActor.source === "local_implicit";
+  const isInstanceAdmin = authActor.type === "board" && Boolean(authActor.isInstanceAdmin);
+  const userId = authActor.type === "board" ? (authActor.userId ?? "board") : null;
+
+  let membershipRole: string | null = null;
+  if (authActor.type === "board") {
+    const inlineMembership = authActor.memberships?.find(
+      (item) => item.companyId === companyId && item.status === "active",
+    );
+    if (inlineMembership?.membershipRole) {
+      membershipRole = inlineMembership.membershipRole;
+    } else if (userId && !isLocalImplicit) {
+      const [membership] = await db
+        .select({ membershipRole: companyMemberships.membershipRole })
+        .from(companyMemberships)
+        .where(
+          and(
+            eq(companyMemberships.companyId, companyId),
+            eq(companyMemberships.principalType, "user"),
+            eq(companyMemberships.principalId, userId),
+            eq(companyMemberships.status, "active"),
+          ),
+        )
+        .limit(1);
+      membershipRole = membership?.membershipRole ?? null;
+    }
+  }
+
+  return {
+    actorType: "user",
+    actorId: userId ?? "board",
+    userId,
+    agentId: null,
+    runId: authActor.type === "board" ? (authActor.runId ?? null) : null,
+    isLocalImplicit,
+    isInstanceAdmin,
+    membershipRole,
+    authActor,
+  };
+}
+
+export async function resolveRecordServiceActor(
+  db: DbOrTx,
+  req: Request,
+  companyId: string,
+): Promise<RecordServiceActor> {
+  if (
+    req.actor.type === "agent" &&
+    req.actor.keyScope &&
+    req.actor.keyScope.kind !== "standard"
+  ) {
+    throw forbidden("Record databases are outside this actor's authorization boundary", {
+      code: "record_scope_denied",
+    });
+  }
+  const resolved = await resolveRecordServiceActorFromAuthorizationActor(db, req.actor, companyId);
+  const scopeDecision = await authorizationService(db as Db).decide({
+    actor: toAuthorizationActorForRecords(resolved, companyId),
+    action: "company_scope:read",
+    resource: { type: "company", companyId },
+  });
+  if (!scopeDecision.allowed) {
+    throw forbidden(
+      scopeDecision.explanation || "Record databases are outside this actor's authorization boundary",
+      {
+        code: "record_scope_denied",
+        reason: scopeDecision.reason,
+      },
+    );
+  }
+  return resolved;
+}
+
+function rowToFlags(row: RecordDatabasePermissionRow): Record<RecordPermissionAction, boolean> {
+  return {
+    read: row.canRead,
+    create: row.canCreate,
+    update: row.canUpdate,
+    delete: row.canDelete,
+    manage_schema: row.canManageSchema,
+  };
+}
+
+function applyViewerReadOnlyCap(
+  actor: RecordServiceActor | undefined,
+  flags: Record<RecordPermissionAction, boolean>,
+): Record<RecordPermissionAction, boolean> {
+  if (
+    actor?.actorType === "user" &&
+    actor.membershipRole === "viewer" &&
+    !actor.isInstanceAdmin &&
+    !actor.isLocalImplicit
+  ) {
+    return {
+      read: flags.read,
+      create: false,
+      update: false,
+      delete: false,
+      manage_schema: false,
+    };
+  }
+  return flags;
+}
+
+const ALL_PERMS: Record<RecordPermissionAction, boolean> = {
+  read: true,
+  create: true,
+  update: true,
+  delete: true,
+  manage_schema: true,
+};
+const NO_PERMS: Record<RecordPermissionAction, boolean> = {
+  read: false,
+  create: false,
+  update: false,
+  delete: false,
+  manage_schema: false,
+};
+
+export function evaluateEffectivePermissions(
+  actor: RecordServiceActor | undefined,
+  database: Pick<RecordDatabaseRow, "accessMode" | "createdByUserId">,
+  permissionRows: readonly RecordDatabasePermissionRow[],
+): Record<RecordPermissionAction, boolean> {
+  if (!actor) return { ...ALL_PERMS };
+  if (actor.authActor?.type === "agent" && actor.authActor.keyScope && actor.authActor.keyScope.kind !== "standard") {
+    return { ...NO_PERMS };
+  }
+
+  const isPrivilegedBoardOwner =
+    actor.actorType === "user" &&
+    (Boolean(actor.isLocalImplicit) ||
+      Boolean(actor.isInstanceAdmin) ||
+      actor.membershipRole === "owner" ||
+      Boolean(actor.userId && database.createdByUserId === actor.userId));
+
+  if (database.accessMode === "restricted" && isPrivilegedBoardOwner) {
+    return applyViewerReadOnlyCap(actor, { ...ALL_PERMS });
+  }
+
+  const directRow = permissionRows.find((row) => {
+    if (actor.actorType === "user" && actor.userId) {
+      return row.principalType === "user" && row.principalId === actor.userId;
+    }
+    if (actor.actorType === "agent" && actor.agentId) {
+      return row.principalType === "agent" && row.principalId === actor.agentId;
+    }
+    return false;
+  });
+
+  if (directRow) {
+    return applyViewerReadOnlyCap(actor, rowToFlags(directRow));
+  }
+
+  const candidateRoles = new Set<string>(["*"]);
+  if (actor.actorType === "user") {
+    candidateRoles.add("user");
+    if (actor.membershipRole) {
+      candidateRoles.add(actor.membershipRole.toLowerCase());
+    }
+  } else {
+    candidateRoles.add("agent");
+    if (actor.agentRole) {
+      candidateRoles.add(actor.agentRole.toLowerCase());
+    }
+  }
+
+  const roleRows = permissionRows.filter(
+    (row) => row.principalType === "role" && candidateRoles.has(row.principalId.toLowerCase()),
+  );
+
+  if (roleRows.length > 0) {
+    if (database.accessMode === "restricted") {
+      if (isPrivilegedBoardOwner) {
+        return {
+          read: true,
+          create: true,
+          update: true,
+          delete: true,
+          manage_schema: true,
+        };
+      }
+      return applyViewerReadOnlyCap(actor, {
+        read: roleRows.some((r) => r.canRead),
+        create: roleRows.some((r) => r.canCreate),
+        update: roleRows.some((r) => r.canUpdate),
+        delete: roleRows.some((r) => r.canDelete),
+        manage_schema: roleRows.some((r) => r.canManageSchema),
+      });
+    }
+
+    return applyViewerReadOnlyCap(actor, {
+      read: roleRows.every((r) => r.canRead),
+      create: roleRows.every((r) => r.canCreate),
+      update: roleRows.every((r) => r.canUpdate),
+      delete: roleRows.every((r) => r.canDelete),
+      manage_schema: roleRows.every((r) => r.canManageSchema),
+    });
+  }
+
+  if (database.accessMode === "company_open") {
+    return applyViewerReadOnlyCap(actor, {
+      read: true,
+      create: true,
+      update: true,
+      delete: true,
+      manage_schema: true,
+    });
+  }
+
+  if (isPrivilegedBoardOwner) {
+    return {
+      read: true,
+      create: true,
+      update: true,
+      delete: true,
+      manage_schema: true,
+    };
+  }
+
+  return {
+    read: false,
+    create: false,
+    update: false,
+    delete: false,
+    manage_schema: false,
+  };
+}
+
+export async function loadDatabasePermissionRows(
+  tx: DbOrTx,
+  companyId: string,
+  databaseId: string,
+): Promise<RecordDatabasePermissionRow[]> {
+  return tx
+    .select()
+    .from(recordDatabasePermissions)
+    .where(
+      and(
+        eq(recordDatabasePermissions.companyId, companyId),
+        eq(recordDatabasePermissions.databaseId, databaseId),
+      ),
+    )
+    .orderBy(
+      asc(recordDatabasePermissions.principalType),
+      asc(recordDatabasePermissions.principalId),
+    );
+}
+
+export async function assertDatabasePermission(
+  tx: DbOrTx,
+  database: RecordDatabaseRow,
+  actor: RecordServiceActor | undefined,
+  action: RecordPermissionAction,
+  preloadedRows?: readonly RecordDatabasePermissionRow[],
+): Promise<Record<RecordPermissionAction, boolean>> {
+  const rows =
+    preloadedRows ?? (await loadDatabasePermissionRows(tx, database.companyId, database.id));
+  const effective = evaluateEffectivePermissions(actor, database, rows);
+  if (!effective[action]) {
+    throw forbidden(
+      `Permission denied: missing "${action}" permission on record database "${database.path}"`,
+      {
+        code: "record_database_permission_denied",
+        databaseId: database.id,
+        databasePath: database.path,
+        action,
+      },
+    );
+  }
+  return effective;
+}
+
+export async function getPermissionsForDatabase(
+  db: Db,
+  database: RecordDatabaseRow,
+  actor?: RecordServiceActor,
+): Promise<RecordDatabasePermissionsResponse> {
+  const rows = await loadDatabasePermissionRows(db, database.companyId, database.id);
+  const effective = await assertDatabasePermission(db, database, actor, "read", rows);
+  return {
+    databaseId: database.id,
+    accessMode: database.accessMode,
+    permissions: rows.map(mapPermissionRow),
+    effectivePermissions: effective,
+  };
+}
+
+export async function putPermissionsForDatabase(
+  db: Db,
+  database: RecordDatabaseRow,
+  input: PutRecordDatabasePermissionsInput,
+  actor?: RecordServiceActor,
+): Promise<RecordDatabasePermissionsResponse> {
+  return db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as DbOrTx;
+    await assertDatabasePermission(tx, database, actor, "manage_schema");
+
+    const seenPrincipals = new Set<string>();
+    for (const grant of input.permissions) {
+      const key = `${grant.principalType}:${grant.principalId.trim()}`;
+      if (seenPrincipals.has(key)) {
+        throw badRequest(
+          `Duplicate permission grant for ${grant.principalType} "${grant.principalId}"`,
+        );
+      }
+      seenPrincipals.add(key);
+    }
+
+    const now = new Date();
+    let nextAccessMode = database.accessMode;
+    if (input.accessMode && input.accessMode !== database.accessMode) {
+      nextAccessMode = input.accessMode;
+      await tx
+        .update(recordDatabases)
+        .set({ accessMode: nextAccessMode, updatedAt: now })
+        .where(eq(recordDatabases.id, database.id));
+    }
+
+    await tx
+      .delete(recordDatabasePermissions)
+      .where(
+        and(
+          eq(recordDatabasePermissions.companyId, database.companyId),
+          eq(recordDatabasePermissions.databaseId, database.id),
+        ),
+      );
+
+    const grantsToInsert = [...input.permissions];
+    if (
+      database.accessMode !== "restricted" &&
+      nextAccessMode === "restricted" &&
+      actor?.actorType === "agent" &&
+      actor.agentId &&
+      !seenPrincipals.has(`agent:${actor.agentId}`)
+    ) {
+      grantsToInsert.push({
+        principalType: "agent",
+        principalId: actor.agentId,
+        canRead: true,
+        canCreate: true,
+        canUpdate: true,
+        canDelete: true,
+        canManageSchema: true,
+      });
+    }
+
+    let insertedRows: RecordDatabasePermissionRow[] = [];
+    if (grantsToInsert.length > 0) {
+      insertedRows = await tx
+        .insert(recordDatabasePermissions)
+        .values(
+          grantsToInsert.map((grant) => ({
+            companyId: database.companyId,
+            databaseId: database.id,
+            principalType: grant.principalType,
+            principalId: grant.principalId.trim(),
+            canRead: grant.canRead ?? true,
+            canCreate: grant.canCreate ?? true,
+            canUpdate: grant.canUpdate ?? true,
+            canDelete: grant.canDelete ?? true,
+            canManageSchema: grant.canManageSchema ?? false,
+            createdAt: now,
+            updatedAt: now,
+          })),
+        )
+        .returning();
+    }
+
+    const updatedDb: RecordDatabaseRow = {
+      ...database,
+      accessMode: nextAccessMode,
+      updatedAt: now,
+    };
+    const effective = evaluateEffectivePermissions(actor, updatedDb, insertedRows);
+
+    return {
+      databaseId: database.id,
+      accessMode: nextAccessMode,
+      permissions: insertedRows.map(mapPermissionRow),
+      effectivePermissions: effective,
+    };
+  });
+}

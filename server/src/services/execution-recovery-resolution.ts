@@ -131,7 +131,7 @@ async function validateExecutionReconciliationInScope(
   let operatorContained = false;
   if (decision.controllerStopped !== undefined || decision.controllerAuthorityDigest !== undefined) {
     if (!decision.controllerStopped || !decision.controllerAuthorityDigest || !input.controllerContainment
-      || input.workspaceRepairOnly) throw conflict("Original-host controller containment requires its exact board recovery action.");
+      || input.workspaceRepairOnly) throw conflict("Original-host controller containment requires its exact user recovery action.");
     if (!telemetryDb) {
       throw new Error("controller_containment_requires_root_telemetry_db");
     }

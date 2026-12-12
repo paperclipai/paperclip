@@ -37,6 +37,7 @@ import { SidebarShell } from "./SidebarShell";
 import { SecondarySidebar } from "./SecondarySidebar";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { SidebarAccountMenu } from "./SidebarAccountMenu";
+import { SidebarConnectApps } from "./SidebarConnectApps";
 import { useDialogActions } from "../context/DialogContext";
 import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
@@ -68,6 +69,7 @@ import {
 import { cn } from "../lib/utils";
 import { NotFoundPage } from "../pages/NotFound";
 import { PluginSlotMount, resolveRouteSidebarSlot, usePluginSlots } from "../plugins/slots";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 function getCompanyRouteSegment(pathname: string, companyPrefix: string | undefined): string | null {
   return getCompanyPathSegments(pathname, companyPrefix)[0]?.toLowerCase() ?? null;
@@ -566,7 +568,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           <SidebarShell
             open={sidebarOpen}
             resizable
-            storageKey={designSandbox ? "paperclip.design-proposals.sandbox.sidebar-width" : coordinatorWorkspaceEnabled ? "paperclip.coordinator.sidebar-width" : undefined}
+            storageKey={designSandbox ? DEVICE_STORAGE_KEYS.designSandboxSidebarWidth : coordinatorWorkspaceEnabled ? DEVICE_STORAGE_KEYS.coordinatorSidebarWidth : undefined}
           >
             {designSandbox ? <DesignSandboxSidebar /> : <>
               <div className="flex flex-1 min-h-0">
@@ -579,6 +581,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               {sidebarOpen ? (
                 <AnnouncementWell health={health} placement="sidebar" />
               ) : null}
+              <SidebarConnectApps paused={!sidebarOpen} />
               <SidebarAccountMenu
                 deploymentMode={health?.deploymentMode}
               />
@@ -752,6 +755,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               )}
             </div>
           </div>
+          <SidebarConnectApps paused={!sidebarOpen} />
           <SidebarAccountMenu
             deploymentMode={health?.deploymentMode}
           />

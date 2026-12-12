@@ -1,4 +1,4 @@
-import type { Issue } from "@paperclipai/shared";
+import { isReservedKvLabelKey, mergeLegacyLabelsIntoKvLabels, type Issue } from "@paperclipai/shared";
 import { issuePriorityOrder, issueStatusOrder } from "./issue-filters";
 import { workflowSort } from "./workflow-sort";
 
@@ -43,7 +43,14 @@ export function sortIssues(issues: readonly Issue[], sort: IssueSort, context: (
       case "assignee": return context(issue).assignee;
       case "project": return context(issue).project ?? issue.project?.name;
       case "parentTask": return context(issue).parentTask;
-      case "tags": return issue.labels?.map(label => label.name).sort().join(", ");
+      case "tags": {
+        const merged = mergeLegacyLabelsIntoKvLabels(issue.kvLabels, issue.labels ?? []);
+        return Object.entries(merged)
+          .filter(([k]) => !isReservedKvLabelKey(k))
+          .map(([k, v]) => (v === "" ? k : `${k}=${v}`))
+          .sort()
+          .join(", ");
+      }
       case "worktree": return issue.currentExecutionWorkspace?.branchName;
     }
   };

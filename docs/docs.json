@@ -39,7 +39,7 @@
         "tab": "Guides",
         "groups": [
           {
-            "group": "Board Operator",
+            "group": "User guides",
             "pages": [
               "guides/board-operator/dashboard",
               "guides/board-operator/creating-a-company",
@@ -105,6 +105,7 @@
               "adapters/overview",
               "adapters/claude-local",
               "adapters/codex-local",
+              "adapters/antigravity",
               "adapters/process",
               "adapters/http",
               "adapters/external-adapters",

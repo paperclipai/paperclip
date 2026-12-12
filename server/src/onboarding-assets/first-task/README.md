@@ -6,7 +6,7 @@ thread is visible. It creates no task or project; see
 These assets remain for existing onboarding tasks and explicit legacy fixtures.
 
 Everything the very first agent is told during onboarding lives here as plain
-markdown so the board can edit the wording without touching TypeScript. The
+markdown so users can edit the wording without touching TypeScript. The
 server loads these files (see `server/src/services/onboarding-first-task-assets.ts`
 and `server/src/services/onboarding-greeting.ts`) when it creates a new
 organization's first task and when it hires the first agent. The first agent
@@ -71,7 +71,7 @@ change an existing first task.
 
 The company skill service imports `skills/first-task/SKILL.md` with canonical
 key `paperclipai/paperclip/first-task` and runtime name `first-task`. The agent
-create and hire routes add it alongside the five core skills for board-created
+create and hire routes add it alongside the five core skills for user-created
 `onboardingFirstAgent` agents on skills-capable adapters, including Codex and
 Claude. Ordinary CEOs and other agents do not receive it automatically.
 

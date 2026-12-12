@@ -168,7 +168,10 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
         // A grant's keys may be user-owned (personal connections); read them the way other grant credentials are read.
         readRef: async (ref) => grant
           ? (await resolveOAuthGrantSecret(connection, grant, ref, actor, undefined)).value
-          : secrets.resolveSecretValue(connection.companyId, ref.secretId, ref.versionSelector ?? "latest"),
+          : secrets.resolveSecretValue(connection.companyId, ref.secretId, ref.versionSelector ?? "latest", {
+            accessContext: { consumerType: "tool_connection", consumerId: connection.id, configPath: ref.configPath,
+              actorType: actor?.actorType ?? "system", actorId: actor?.actorId ?? null },
+          }),
       });
     } catch (error) {
       if (!(error instanceof AwsMcpCredentialError)) throw error;

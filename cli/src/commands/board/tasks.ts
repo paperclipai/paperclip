@@ -181,7 +181,9 @@ function formatTaskListLine(task: HeadlessIssueView): string {
     : task.assigneeAgentId
       ? `agent:${task.assigneeAgentId.slice(0, 8)}`
       : "ready-pool";
-  const labelParts = Object.entries(task.kvLabels).map(([k, v]) => `${k}=${v}`);
+  const labelParts = Object.entries(task.kvLabels).map(([k, v]) =>
+    v === "" ? `#${k}` : `${k}=${v}`,
+  );
   const labelStr = labelParts.length > 0 ? pc.dim(` [${labelParts.join(" ")}]`) : "";
   return `  ${pc.cyan(task.identifier)}  [${task.status}]${pri}  ${task.title}  ${pc.dim(`(${ch}, ${owner})`)}${labelStr}`;
 }

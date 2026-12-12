@@ -186,11 +186,22 @@ function formatLabelsInline(
   tagLabels: string[] | undefined,
 ): string {
   const parts: string[] = [];
+  const seenTags = new Set<string>();
   for (const tag of tagLabels ?? []) {
-    parts.push(`#${tag}`);
+    if (!seenTags.has(tag)) {
+      seenTags.add(tag);
+      parts.push(`#${tag}`);
+    }
   }
   for (const [k, v] of Object.entries(kvLabels ?? {})) {
-    parts.push(`${k}=${v}`);
+    if (v === "") {
+      if (!seenTags.has(k)) {
+        seenTags.add(k);
+        parts.push(`#${k}`);
+      }
+    } else {
+      parts.push(`${k}=${v}`);
+    }
   }
   return parts.length > 0 ? pc.dim(` [${parts.join(" ")}]`) : "";
 }
@@ -563,7 +574,7 @@ export function registerBoardChannelCommands(program: Command): void {
   const channelsCmd = program.command("channels");
   configureChannelsSubtree(channelsCmd, { forceBoard: false });
 
-  const board = program.commands.find((c) => c.name() === "board") ?? program.command("board").description("Board operator operations");
+  const board = program.commands.find((c) => c.name() === "board") ?? program.command("board").description("User operations");
   const boardChannelsCmd = board.command("channels");
   configureChannelsSubtree(boardChannelsCmd, { forceBoard: true });
 
@@ -774,7 +785,7 @@ export function registerBoardChannelCommands(program: Command): void {
             return;
           }
           const labelSummary = Object.entries(result.kvLabels)
-            .map(([k, v]) => `${k}=${v}`)
+            .map(([k, v]) => (v === "" ? `#${k}` : `${k}=${v}`))
             .join(" ");
           console.log(`${pc.cyan(id)}  ${labelSummary || pc.dim("(no labels)")}  ${pc.dim(`(${result.cursor})`)}`);
         } catch (err) {
