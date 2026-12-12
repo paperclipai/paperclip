@@ -1,8 +1,23 @@
-import { and, eq } from "drizzle-orm";
-import { assets, heartbeatRuns, issues, issueAttachments, runnerApiResponseReservations, type Db } from "@paperclipai/db";
+import { and, eq, inArray } from "drizzle-orm";
+import {
+  assets,
+  heartbeatRuns,
+  issues,
+  issueAttachments,
+  recordAttachments,
+  recordDatabasePermissions,
+  recordDatabases,
+  runnerApiResponseReservations,
+  type Db,
+  type RecordDatabasePermissionRow,
+} from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { canActorReadHeartbeatRun } from "./heartbeat-run-privacy.js";
+import {
+  evaluateEffectivePermissions,
+  resolveRecordServiceActorFromAuthorizationActor,
+} from "./records/common.js";
 
 type Asset = Pick<typeof assets.$inferSelect, "id" | "companyId" | "objectKey" | "createdByAgentId" | "createdByUserId">;
 
@@ -56,5 +71,70 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
     } })).allowed) return false;
   }
   if (namespace(asset) === "cases") return false;
+
+  const recBindings = await db
+    .select({
+      database: recordDatabases,
+    })
+    .from(recordAttachments)
+    .innerJoin(recordDatabases, eq(recordDatabases.id, recordAttachments.databaseId))
+    .where(
+      and(
+        eq(recordAttachments.assetId, asset.id),
+        eq(recordAttachments.companyId, asset.companyId),
+      ),
+    );
+
+  if (recBindings.length > 0 || namespace(asset) === "records") {
+    if (recBindings.length === 0) {
+      return actor.type === "board"
+        ? actor.source === "local_implicit" ||
+            Boolean(actor.isInstanceAdmin) ||
+            Boolean(actor.userId && actor.userId === asset.createdByUserId)
+        : actor.type === "agent" &&
+            Boolean(actor.agentId && actor.agentId === asset.createdByAgentId);
+    }
+
+    const recordActor = await resolveRecordServiceActorFromAuthorizationActor(
+      db,
+      actor,
+      asset.companyId,
+    );
+    const restrictedDbIds = [
+      ...new Set(
+        recBindings
+          .filter((b) => b.database.accessMode === "restricted")
+          .map((b) => b.database.id),
+      ),
+    ];
+    const permsByDbId = new Map<string, RecordDatabasePermissionRow[]>();
+    if (restrictedDbIds.length > 0) {
+      const permRows = await db
+        .select()
+        .from(recordDatabasePermissions)
+        .where(
+          and(
+            eq(recordDatabasePermissions.companyId, asset.companyId),
+            inArray(recordDatabasePermissions.databaseId, restrictedDbIds),
+          ),
+        );
+      for (const p of permRows) {
+        const list = permsByDbId.get(p.databaseId) ?? [];
+        list.push(p);
+        permsByDbId.set(p.databaseId, list);
+      }
+    }
+
+    const canReadAtLeastOne = recBindings.some(
+      ({ database }) =>
+        evaluateEffectivePermissions(
+          recordActor,
+          database,
+          permsByDbId.get(database.id) ?? [],
+        ).read,
+    );
+    if (!canReadAtLeastOne) return false;
+  }
+
   return true;
 }

@@ -45,6 +45,7 @@ function words(text: string): string[] {
 }
 
 function dedicatedTools(method: string, path: string): string[] {
+  if (path.includes("/record-databases") || /\/records(\/|$)/.test(path)) return [];
   if (method === "POST" && path === "/api/agents/me/chat/messages") return ["send_chat_message"];
   if (/\/issues\/\{[^}]+\}\/title$/.test(path) && method === "PUT") return ["set_task_title"];
   if (/\/agents\/\{[^}]+\}\/instructions-bundle\/file$/.test(path)) return method === "GET" ? ["read_agent_instructions"] : method === "PUT" ? ["update_agent_instructions"] : [];
