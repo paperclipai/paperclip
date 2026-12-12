@@ -355,6 +355,27 @@ export function createPhotonExternalOwner(options: { store: PhotonExternalStore;
     });
     // Caller can now use ONLY the ordinary authenticated delivery ACK.
   }
+  const photonStatusResponseSchema = z.object({
+    binding: photonExternalBindingSchema,
+    handoffId: z.string().uuid(),
+    phase: z.enum(["staged", "active", "retiring", "retired"]),
+  }).strict();
+
+  async function retireCloudBindingAndConfirm(
+    target: Pick<PhotonExternalState, "identity" | "binding" | "handoffId">,
+    messages: { tupleChanged: string; pendingError: () => Error },
+  ): Promise<void> {
+    const request = { subject: target.identity.subject, companyId: target.identity.companyId };
+    await requireBroker().photonReceiverOperation({ ...request, operation: { kind: "retire", binding: target.binding } });
+    const response = photonStatusResponseSchema.parse(
+      await requireBroker().photonReceiverOperation({ ...request, operation: { kind: "status", binding: target.binding } }),
+    );
+    if (!isDeepStrictEqual(response.binding, target.binding) || response.handoffId !== target.handoffId) {
+      throw new Error(messages.tupleChanged);
+    }
+    if (response.phase !== "retired") throw messages.pendingError();
+  }
+
   /** Stop new Cloud intake before reconnect fences the unchanged App owner.
    * Existing authorized deliveries still use normal dispatch/receipt/ACK. A
    * pending or lost reply leaves this exact external owner dispatchable. */
@@ -364,14 +385,10 @@ export function createPhotonExternalOwner(options: { store: PhotonExternalStore;
     if (!current || current.phase !== "external" || current.handoffId !== retained.handoffId
       || !isDeepStrictEqual(current.identity, retained.identity) || !isDeepStrictEqual(current.binding, retained.binding))
       throw new Error("Photon current delivery authority changed before reconnect drain");
-    const request = { subject: current.identity.subject, companyId: current.identity.companyId };
-    await requireBroker().photonReceiverOperation({ ...request, operation: { kind: "retire", binding: current.binding } });
-    const response = z.object({ binding: photonExternalBindingSchema, handoffId: z.string().uuid(),
-      phase: z.enum(["staged", "active", "retiring", "retired"]) }).strict().parse(
-      await requireBroker().photonReceiverOperation({ ...request, operation: { kind: "status", binding: current.binding } }));
-    if (!isDeepStrictEqual(response.binding, current.binding) || response.handoffId !== current.handoffId)
-      throw new Error("Photon reconnect drain tuple changed");
-    if (response.phase !== "retired") throw conflict("Photon original physical close or queue drain remains outstanding", { code: "photon_retirement_pending" });
+    await retireCloudBindingAndConfirm(current, {
+      tupleChanged: "Photon reconnect drain tuple changed",
+      pendingError: () => conflict("Photon original physical close or queue drain remains outstanding", { code: "photon_retirement_pending" }),
+    });
     await cleanup.reauthorize();
     const latest = await options.store.inspect(current.identity);
     if (!latest || latest.phase !== "external" || latest.handoffId !== current.handoffId
@@ -387,7 +404,6 @@ export function createPhotonExternalOwner(options: { store: PhotonExternalStore;
       if (!sender.closed) throw new PhotonSenderResourceUnknown("Photon original sender process or resource closure remains unknown");
       const physical = await repair(retained); retained = physical.state;
       if (!physical.closed) throw new PhotonPhysicalResourceUnknown("Photon original local resource closure is unknown; physical retirement remains held");
-      const request = { subject: retained.identity.subject, companyId: retained.identity.companyId };
       if (retained.enrollmentCancellation === "requested") {
         await cleanup?.reauthorize();
         const cancellation = z.object({ binding: photonExternalBindingSchema, handoffId: z.string().uuid(),
@@ -404,11 +420,11 @@ export function createPhotonExternalOwner(options: { store: PhotonExternalStore;
           options.notify(retained.identity); return;
         }
         throw new Error("Photon original physical close or queue drain remains outstanding");
-      } else await requireBroker().photonReceiverOperation({ ...request, operation: { kind: "retire", binding: retained.binding } });
-      const response = z.object({ binding: photonExternalBindingSchema, handoffId: z.string().uuid(),
-        phase: z.enum(["staged", "active", "retiring", "retired"]) }).strict().parse(await requireBroker().photonReceiverOperation({ ...request, operation: { kind: "status", binding: retained.binding } }));
-      if (!isDeepStrictEqual(response.binding, retained.binding) || response.handoffId !== retained.handoffId) throw new Error("Photon retirement tuple changed");
-      if (response.phase !== "retired") throw new Error("Photon original physical close or queue drain remains outstanding");
+      }
+      await retireCloudBindingAndConfirm(retained, {
+        tupleChanged: "Photon retirement tuple changed",
+        pendingError: () => new Error("Photon original physical close or queue drain remains outstanding"),
+      });
       await options.store.retained(retained, value => ({ ...value, phase: "retired", failure: null }));
       options.notify(retained.identity);
     } catch (error) { return fail(retained, error instanceof PhotonSenderResourceUnknown ? "sender_close" : error instanceof PhotonExternalBrokerUnavailable ? "authority" : "retirement", error, !(error instanceof PhotonPhysicalResourceUnknown || error instanceof PhotonExternalBrokerUnavailable)); }

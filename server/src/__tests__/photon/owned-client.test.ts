@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -43,7 +43,7 @@ beforeEach(async () => {
   vi.resetModules();
   observed.roots = {}; observed.reads = []; observed.allocations = 0;
   originals = new Map(); artifactPaths = new Set();
-  directory = mkdtempSync(join(tmpdir(), "photon-installed-join-"));
+  directory = realpathSync(mkdtempSync(join(tmpdir(), "photon-installed-join-")));
   // Discover bytes from THIS checkout's genuine installed/patch-applied packages.
   // No fake hash, donor checkout or fabricated patched artifact is accepted.
   const { createRequire } = await vi.importActual<typeof import("node:module")>("node:module");

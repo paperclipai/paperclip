@@ -1033,7 +1033,23 @@ describe("iMessage Photon channel control plane", () => {
     () => onlinePhotonEnrollment(false, true), 30_000);
   it("fences late connector loss at the normal Photon SDK intake-placement callback and restores its original handoff",
     () => onlinePhotonEnrollment(false, false, true), 30_000);
-  async function resumeOriginalHandoff(phase: "enrolling" | "joining", observeIdleRenewal = false, otherAuthorizedOperator = false, retirementResume: "pending" | "revoked" | null = null, reconnectCheckpoint: "current" | "rotated" | "rollback" | "untagged" | "foreign" | null = null, handoffCommitReplyLost = false, queuedReconnect: "pending" | "lost-retire-reply" | "lost-enroll-reply" | null = null) {
+  async function resumeOriginalHandoff({
+    phase,
+    observeIdleRenewal = false,
+    otherAuthorizedOperator = false,
+    retirementResume = null,
+    reconnectCheckpoint = null,
+    handoffCommitReplyLost = false,
+    queuedReconnect = null,
+  }: {
+    phase: "enrolling" | "joining";
+    observeIdleRenewal?: boolean;
+    otherAuthorizedOperator?: boolean;
+    retirementResume?: "pending" | "revoked" | null;
+    reconnectCheckpoint?: "current" | "rotated" | "rollback" | "untagged" | "foreign" | null;
+    handoffCommitReplyLost?: boolean;
+    queuedReconnect?: "pending" | "lost-retire-reply" | "lost-enroll-reply" | null;
+  }) {
     const renew = vi.fn(async () => true);
     const signing = generateKeyPairSync("ed25519"), sealing = generateKeyPairSync("x25519");
     const connectorConfig = { baseUrl: "https://cloud.example", instanceId: "instance", environment: "test" as const,
@@ -1608,34 +1624,34 @@ describe("iMessage Photon channel control plane", () => {
     }
   }
   it("active reconnect drains a queued authorized Photon message before replacing its unchanged owner", async () => {
-    await resumeOriginalHandoff("joining", false, false, null, null, false, "pending");
+    await resumeOriginalHandoff({ phase: "joining", queuedReconnect: "pending" });
   }, 25_000);
   it("reconnect recovers the same lost Photon enrollment reply before draining its queued message", async () => {
-    await resumeOriginalHandoff("enrolling", false, false, null, null, false, "lost-enroll-reply");
+    await resumeOriginalHandoff({ phase: "enrolling", queuedReconnect: "lost-enroll-reply" });
   }, 25_000);
   it("a lost active-reconnect retirement reply preserves queued Photon admission and idempotent retry", async () => {
-    await resumeOriginalHandoff("joining", false, false, null, null, false, "lost-retire-reply");
+    await resumeOriginalHandoff({ phase: "joining", queuedReconnect: "lost-retire-reply" });
   }, 25_000);
   it("releases its exact original receiver after a committed handoff reply is lost and immediately admits useful Cloud delivery",
-    () => resumeOriginalHandoff("enrolling", false, false, null, null, true), 30_000);
+    () => resumeOriginalHandoff({ phase: "enrolling", handoffCommitReplyLost: true }), 30_000);
   it.each(["enrolling", "joining"] as const)("resumes normal Photon configuration with its original %s custody and the new admission cutoff",
-    phase => resumeOriginalHandoff(phase), 30_000);
+    phase => resumeOriginalHandoff({ phase }), 30_000);
   it("releases idle Cloud-resume ownership and reacquires it for normal authorized delivery",
-    () => resumeOriginalHandoff("enrolling", true), 30_000);
+    () => resumeOriginalHandoff({ phase: "enrolling", observeIdleRenewal: true }), 30_000);
   it.each(["enrolling", "joining"] as const)("preserves original Photon %s custody when another authorized operator pauses and resumes",
-    phase => resumeOriginalHandoff(phase, false, true), 30_000);
+    phase => resumeOriginalHandoff({ phase, otherAuthorizedOperator: true }), 30_000);
   it("keeps normal Photon resume paused until original retirement settles before replacement intake",
-    () => resumeOriginalHandoff("enrolling", false, false, "pending"), 30_000);
+    () => resumeOriginalHandoff({ phase: "enrolling", retirementResume: "pending" }), 30_000);
   it("reauthorizes normal Photon resume after awaited retirement without activating revoked configuration",
-    () => resumeOriginalHandoff("enrolling", false, false, "revoked"), 30_000);
+    () => resumeOriginalHandoff({ phase: "enrolling", retirementResume: "revoked" }), 30_000);
   it("carries the exact normal checkpoint through same-line same-secret reconnect and new Cloud handoff",
-    () => resumeOriginalHandoff("enrolling", false, false, null, "current"), 30_000);
+    () => resumeOriginalHandoff({ phase: "enrolling", reconnectCheckpoint: "current" }), 30_000);
   it("carries the exact normal checkpoint through genuine same-line changed-secret reconnect",
-    () => resumeOriginalHandoff("enrolling", false, false, null, "rotated"), 30_000);
+    () => resumeOriginalHandoff({ phase: "enrolling", reconnectCheckpoint: "rotated" }), 30_000);
   it("keeps normal reconnect checkpoint authority retriable after final generation transaction rollback",
-    () => resumeOriginalHandoff("enrolling", false, false, null, "rollback"), 30_000);
+    () => resumeOriginalHandoff({ phase: "enrolling", reconnectCheckpoint: "rollback" }), 30_000);
   it.each(["untagged", "foreign"] as const)("refuses normal reconnect checkpoint carry for %s old authority",
-    kind => resumeOriginalHandoff("enrolling", false, false, null, kind), 30_000);
+    kind => resumeOriginalHandoff({ phase: "enrolling", reconnectCheckpoint: kind }), 30_000);
   it("restores group membership queued during pause before admitting fresh messages after resume", async () => {
     const t = await setup();
     await t.start();
