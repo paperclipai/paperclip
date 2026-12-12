@@ -1,14 +1,12 @@
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index b925688a..ad688a5c 100644
+index ad688a5c..0a9cd80b 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
-@@ -1121,6 +1121,9 @@ importers:
-       tar-stream:
-         specifier: 3.2.0
-         version: 3.2.0
-+      tldts:
-+        specifier: 7.4.10
-+        version: 7.4.10
-       ws:
-         specifier: ^8.22.0
-         version: 8.22.0
+@@ -7292,6 +7292,7 @@ packages:
+   glob@13.0.6:
+     resolution: {integrity: sha512-Wjlyrolmm8uDpm/ogGyXZXb1Z+Ca2B8NbJwqBVg0axK9GbBeoS7yGV6vjXnYdGm6X53iehEuxxbyiKp8QmN4Vw==}
+     engines: {node: 18 || 20 || >=22}
++    deprecated: Old versions of glob are not supported, and contain widely publicized security vulnerabilities, which have been fixed in the current version. Please update. Support for old versions may be purchased (at exorbitant rates) by contacting i@izs.me
+ 
+   google-auth-library@11.1.0:
+     resolution: {integrity: sha512-YIBq5KNoHQrZ9PM4PeodDBqqBGlSTIxh1zibN8u3zNIO9UJg8gvKuCpdKV7fWXhsZ2zRkU6FhGrgKNgLJ2IRgw==}
