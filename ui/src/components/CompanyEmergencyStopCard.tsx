@@ -56,17 +56,17 @@ function VerificationRow({
       <span className="text-muted-foreground">{label}</span>
       <span className="inline-flex items-center gap-1.5 font-medium tabular-nums">
         {loading ? (
-          <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-(--status-task-todo)" />
         ) : warning ? (
-          <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
+          <AlertTriangle className="h-3.5 w-3.5 text-(--status-task-todo)" />
         ) : neutral ? (
           <Activity className="h-3.5 w-3.5 text-muted-foreground" />
         ) : ok ? (
-          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+          <CheckCircle2 className="h-3.5 w-3.5 text-(--status-task-done)" />
         ) : (
-          <AlertOctagon className="h-3.5 w-3.5 text-red-500" />
+          <AlertOctagon className="h-3.5 w-3.5 text-destructive" />
         )}
-        <span className={cn(warning && "text-amber-700 dark:text-amber-300")}>{value}</span>
+        <span className={cn(warning && "text-(--status-task-todo)")}>{value}</span>
       </span>
     </div>
   );
@@ -103,19 +103,19 @@ export function CompanyEmergencyStopCard({
           className={cn(
             "flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3",
             isVerified
-              ? "border-emerald-500/35 bg-emerald-500/10"
+              ? "border-(--status-task-done)/40 bg-(--status-task-done)/10"
               : hasUnconfirmedLeases
-                ? "border-amber-500/40 bg-amber-500/10"
-                : "border-red-500/35 bg-red-500/10",
+                ? "border-(--status-task-todo)/40 bg-(--status-task-todo)/10"
+                : "border-destructive/40 bg-destructive/10",
           )}
         >
           <div className="flex items-start gap-2.5">
             {isVerified ? (
-              <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-(--status-task-done)" />
             ) : isDraining ? (
-              <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-red-600 dark:text-red-400" />
+              <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-destructive" />
             ) : (
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-(--status-task-todo)" />
             )}
             <div>
               <div className="text-sm font-semibold">
@@ -123,7 +123,7 @@ export function CompanyEmergencyStopCard({
                   ? "Company stopped — verified zero active runs, leases, and sandboxes"
                   : isDraining
                     ? "Emergency STOP in progress — cancelling runs and terminating sandboxes..."
-                    : `Company stopped — ${status.liveProviderSandboxes} provider sandbox termination ${status.liveProviderSandboxes === 1 ? "receipt" : "receipts"} still unconfirmed`}
+                    : `Company stopped — ${status.unconfirmedLeases.length} provider sandbox termination ${status.unconfirmedLeases.length === 1 ? "receipt" : "receipts"} still unconfirmed`}
               </div>
               <div className="mt-0.5 text-xs text-muted-foreground">
                 Persisted across restarts{stoppedAtFormatted ? ` since ${stoppedAtFormatted}` : ""}
@@ -157,20 +157,24 @@ export function CompanyEmergencyStopCard({
                 <Badge
                   variant="outline"
                   className={cn(
-                    !isStopped
-                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                    !status.admissionBlocked
+                      ? "border-(--status-task-done)/40 bg-(--status-task-done)/10 text-(--status-task-done)"
                       : isVerified
                         ? "border-border bg-muted text-foreground"
-                        : "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300",
+                        : "border-destructive/40 bg-destructive/10 text-destructive",
                   )}
                 >
-                  {!isStopped
+                  {!status.admissionBlocked
                     ? "Active"
-                    : isDraining
-                      ? "Stopping..."
-                      : isVerified
-                        ? "Verified stopped"
-                        : `Stopped (${status.liveProviderSandboxes} unconfirmed)`}
+                    : isOtherNonActive
+                      ? status.companyStatus === "archived"
+                        ? "Archived"
+                        : `Paused (${status.pauseReason ?? "manual"})`
+                      : isDraining
+                        ? "Stopping..."
+                        : isVerified
+                          ? "Verified stopped"
+                          : `Stopped (${status.unconfirmedLeases.length} unconfirmed)`}
                 </Badge>
               </div>
               <CardTitle className="mt-1 text-base">{companyName}</CardTitle>
@@ -190,8 +194,8 @@ export function CompanyEmergencyStopCard({
 
         <CardContent className="space-y-4 px-5 pb-5">
           {confirming && onEmergencyStop && (
-            <div className="space-y-3 rounded-xl border border-red-500/35 bg-red-500/5 p-4">
-              <div className="flex items-center gap-2 text-sm font-semibold text-red-700 dark:text-red-300">
+            <div className="space-y-3 rounded-xl border border-destructive/40 bg-destructive/5 p-4">
+              <div className="flex items-center gap-2 text-sm font-semibold text-destructive">
                 <AlertOctagon className="h-4 w-4" />
                 Confirm immediate Emergency STOP
               </div>
@@ -246,9 +250,9 @@ export function CompanyEmergencyStopCard({
             <div className="divide-y divide-border/60 rounded-xl border border-border/70">
               <VerificationRow
                 label="Admission gate (manual, scheduled, webhook, retries)"
-                value={isStopped ? "Blocked · persisted in Postgres" : "Accepting work"}
-                ok={isStopped}
-                neutral={!isStopped}
+                value={status.admissionBlocked ? "Blocked · persisted in Postgres" : "Accepting work"}
+                ok={status.admissionBlocked}
+                neutral={!status.admissionBlocked}
               />
               <VerificationRow
                 label="Queued & scheduled-retry runs"
@@ -273,15 +277,15 @@ export function CompanyEmergencyStopCard({
               <VerificationRow
                 label="Provider sandboxes (Daytona environment_leases)"
                 value={
-                  status.liveProviderSandboxes === 0
+                  status.unconfirmedLeases.length === 0
                     ? `0 live · ${status.terminationReceipts} termination ${status.terminationReceipts === 1 ? "receipt" : "receipts"}`
                     : hasUnconfirmedLeases
-                      ? `${status.liveProviderSandboxes} unconfirmed · ${status.terminationReceipts} ${status.terminationReceipts === 1 ? "receipt" : "receipts"}`
+                      ? `${status.unconfirmedLeases.length} unconfirmed · ${status.terminationReceipts} ${status.terminationReceipts === 1 ? "receipt" : "receipts"}`
                       : `${status.liveProviderSandboxes} live`
                 }
-                ok={status.liveProviderSandboxes === 0}
+                ok={status.unconfirmedLeases.length === 0}
                 warning={hasUnconfirmedLeases}
-                loading={isDraining && status.liveProviderSandboxes > 0}
+                loading={isDraining && status.unconfirmedLeases.length > 0}
                 neutral={!isStopped}
               />
             </div>

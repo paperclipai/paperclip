@@ -591,7 +591,10 @@ export async function resolveExecutionRunAdapterConfig(input: {
     for (const key of input.trustedEnvSecretKeys ?? []) secretKeys.add(key);
   }
   if (!input.managedAiCredentials && input.db) {
-    await assertCompanyAiBillingPolicyAllowsRunEnv(input.db, input.companyId, parseObject(resolvedConfig.env));
+    await assertCompanyAiBillingPolicyAllowsRunEnv(input.db, input.companyId, parseObject(resolvedConfig.env), {
+      hostEnv: process.env,
+      adapterType: input.adapterType,
+    });
   }
   // Pre-dispatch credential gate for codex_local: a managed Codex home with no
   // usable auth.json and an empty OPENAI_API_KEY would dispatch a run that

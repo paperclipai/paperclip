@@ -110,6 +110,10 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
           eq(environmentLeases.companyId, companyId),
           or(
             inArray(environmentLeases.status, ["active", "pending_cleanup"]),
+            and(
+              eq(environmentLeases.status, "retained"),
+              or(isNotNull(environmentLeases.providerLeaseId), sql`coalesce(${environmentLeases.cleanupStatus}, '') <> 'success'`),
+            ),
             eq(environmentLeases.cleanupStatus, "failed"),
           ),
         ),
@@ -137,7 +141,11 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
   const activeBrowserSessions = Number(browserSessionRow.value ?? 0);
   const activeControllerLeases = Number(controllerLeaseRow.value ?? 0);
   const liveProviderSandboxes = activeLeaseRows.filter(
-    (lease) => lease.status === "active" || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed",
+    (lease) =>
+      lease.status === "active" ||
+      lease.status === "pending_cleanup" ||
+      lease.status === "retained" ||
+      lease.cleanupStatus === "failed",
   ).length;
   const terminationReceipts = Number(receiptRow.value ?? 0);
   const admissionBlocked = company.status !== "active";
@@ -274,24 +282,49 @@ export async function emergencyStopCompany(
         );
     }
 
-    // Stop active browser_use_sessions & non-terminal browser_use_runs.
-    const cancelledBrowserSessions = await tx
+    // Request provider shutdown for active browser_use_sessions via the browser
+    // worker (never overwrite provider-backed sessions to terminal without
+    // provider confirmation, and never clear leaseToken while a worker owns it).
+    const providerBrowserSessions = await tx
       .update(browserUseSessions)
       .set({
-        status: "stopped",
-        stopRequested: "company_emergency_stop",
+        status: "stopping",
+        stopRequested: "end",
         error: stopMessage,
-        leaseToken: null,
-        leaseUntil: null,
+        nextPollAt: now,
         updatedAt: now,
       })
       .where(
         and(
           eq(browserUseSessions.companyId, companyId),
+          isNotNull(browserUseSessions.providerSessionId),
           notInArray(browserUseSessions.status, [...TERMINAL_BROWSER_SESSION_STATUSES]),
         ),
       )
       .returning({ id: browserUseSessions.id });
+
+    if (providerBrowserSessions.length > 0) {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.browser);
+    }
+
+    const localOnlyBrowserSessions = await tx
+      .update(browserUseSessions)
+      .set({
+        status: "closed",
+        stopRequested: "end",
+        error: stopMessage,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(browserUseSessions.companyId, companyId),
+          isNull(browserUseSessions.providerSessionId),
+          notInArray(browserUseSessions.status, [...TERMINAL_BROWSER_SESSION_STATUSES]),
+        ),
+      )
+      .returning({ id: browserUseSessions.id });
+
+    const cancelledBrowserSessions = [...providerBrowserSessions, ...localOnlyBrowserSessions];
 
     await tx
       .update(browserUseRuns)
@@ -305,7 +338,7 @@ export async function emergencyStopCompany(
         ),
       );
 
-    // Collect active environment leases (Daytona sandboxes) to terminate post-commit.
+    // Collect active and retained environment leases (Daytona sandboxes) to terminate post-commit.
     const activeLeases = await tx
       .select({
         id: environmentLeases.id,
@@ -315,7 +348,13 @@ export async function emergencyStopCompany(
       .where(
         and(
           eq(environmentLeases.companyId, companyId),
-          eq(environmentLeases.status, "active"),
+          or(
+            eq(environmentLeases.status, "active"),
+            and(
+              eq(environmentLeases.status, "retained"),
+              or(isNotNull(environmentLeases.providerLeaseId), sql`coalesce(${environmentLeases.cleanupStatus}, '') <> 'success'`),
+            ),
+          ),
         ),
       );
 

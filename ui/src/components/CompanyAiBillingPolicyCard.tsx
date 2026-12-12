@@ -39,8 +39,8 @@ export function CompanyAiBillingPolicyCard({
                 variant="outline"
                 className={cn(
                   isLocked
-                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                    : "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-200",
+                    ? "border-(--status-task-done)/40 bg-(--status-task-done)/10 text-(--status-task-done)"
+                    : "border-(--status-task-todo)/40 bg-(--status-task-todo)/10 text-(--status-task-todo)",
                 )}
               >
                 {isLocked ? "Subscription-only · No paid fallback" : "Paid API keys & credits allowed"}
@@ -66,19 +66,19 @@ export function CompanyAiBillingPolicyCard({
             className={cn(
               "rounded-xl border p-4 text-left transition-colors disabled:opacity-60",
               isLocked
-                ? "border-emerald-500/40 bg-emerald-500/5"
+                ? "border-(--status-task-done)/40 bg-(--status-task-done)/5"
                 : "border-border hover:border-foreground/30",
             )}
           >
             <div className="flex items-center justify-between">
               <span className="inline-flex items-center gap-1.5 text-sm font-semibold">
-                <Lock className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                <Lock className="h-4 w-4 text-(--status-task-done)" />
                 Subscription only
               </span>
               {isLocked && <Badge variant="secondary">Active</Badge>}
             </div>
             <p className="mt-1.5 text-xs text-muted-foreground">
-              Agents may only run on connected ChatGPT / Claude subscriptions. Paid API keys and Cloud hosted / OpenRouter credits are blocked. If the subscription hits a limit, runs fail closed with zero overages.
+              Agents may only run on connected ChatGPT / Claude subscriptions. Paid API keys, paid Google credits, and Cloud hosted / OpenRouter credits are blocked. If the subscription hits a limit, runs fail closed with zero overages.
             </p>
           </button>
 
@@ -113,7 +113,7 @@ export function CompanyAiBillingPolicyCard({
         </div>
 
         {confirmRelax && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--status-task-todo)/40 bg-(--status-task-todo)/10 px-4 py-3 text-xs">
             <span>
               Allowing paid API keys and hosted credits enables metered spend on this company. Continue?
             </span>
@@ -139,31 +139,31 @@ export function CompanyAiBillingPolicyCard({
         <div className="divide-y divide-border/60 rounded-xl border border-border/70 text-xs">
           <div className="flex items-center justify-between px-4 py-2.5">
             <span className="inline-flex items-center gap-2 text-foreground">
-              <Sparkles className="h-3.5 w-3.5 text-emerald-500" />
+              <Sparkles className="h-3.5 w-3.5 text-(--status-task-done)" />
               {subscriptionSummary}
             </span>
-            <Badge variant="outline" className="border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">
+            <Badge variant="outline" className="border-(--status-task-done)/40 bg-(--status-task-done)/10 text-(--status-task-done)">
               Allowed
             </Badge>
           </div>
           <div className="flex items-center justify-between px-4 py-2.5">
-            <span className="text-muted-foreground">Metered API keys (OpenAI, Anthropic, Gemini, xAI)</span>
-            <Badge variant="outline" className={cn(isLocked && "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300")}>
+            <span className="text-muted-foreground">Metered API keys (OpenAI, Anthropic, Gemini, xAI, DeepSeek)</span>
+            <Badge variant="outline" className={cn(isLocked && "border-destructive/40 bg-destructive/10 text-destructive")}>
               {isLocked ? "Blocked by policy" : "Allowed"}
             </Badge>
           </div>
           <div className="flex items-center justify-between px-4 py-2.5">
-            <span className="text-muted-foreground">Cloud hosted / OpenRouter trial credits</span>
-            <Badge variant="outline" className={cn(isLocked && "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300")}>
+            <span className="text-muted-foreground">Cloud hosted / OpenRouter trial &amp; paid Google credits</span>
+            <Badge variant="outline" className={cn(isLocked && "border-destructive/40 bg-destructive/10 text-destructive")}>
               {isLocked ? "Blocked by policy" : "Allowed"}
             </Badge>
           </div>
         </div>
 
         {error && (
-          <div role="alert" className="flex items-start gap-2.5 rounded-xl border border-red-500/30 bg-red-500/5 px-4 py-3 text-xs">
-            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
-            <div className="text-red-700 dark:text-red-300">{error}</div>
+          <div role="alert" className="flex items-start gap-2.5 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs">
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
+            <div className="text-destructive">{error}</div>
           </div>
         )}
       </CardContent>

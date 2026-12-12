@@ -91,7 +91,12 @@ const liveCost = sql`case when ${heartbeatRuns.costAccountedAt} is null and ${he
 
 /** Batched ledger, held-operation and unfinished-run aggregates. Never scans
  * agents or receipt history; each policy retains its own scope and window. */
-async function readObservedSpends(db: Db, policies: SpendPolicy[], now: Date): Promise<ObservedSpend[]> {
+async function readObservedSpends(
+  db: Db,
+  policies: SpendPolicy[],
+  now: Date,
+  options: { excludeRunId?: string | null } = {},
+): Promise<ObservedSpend[]> {
   const windows = policies.map(policy => budgetWindow(policy.windowKind, now));
   const billable = policies.map((policy, index) => ({ policy, index })).filter(({ policy }) => policy.metric === "billed_cents");
   const runCapPolicies = policies.map((policy, index) => ({ policy, index })).filter(({ policy }) => policy.metric === "attempted_runs");
@@ -217,6 +222,9 @@ async function readObservedSpends(db: Db, policies: SpendPolicy[], now: Date): P
       const predicate = and(
         eq(budgetRunAttempts.companyId, policy.companyId),
         ne(budgetRunAttempts.outcome, "blocked"),
+        options.excludeRunId
+          ? sql`(${budgetRunAttempts.heartbeatRunId} is null or ${budgetRunAttempts.heartbeatRunId} <> ${options.excludeRunId}::uuid)`
+          : undefined,
         policy.scopeType === "agent" ? eq(budgetRunAttempts.agentId, policy.scopeId) : undefined,
         policy.scopeType === "project" ? eq(budgetRunAttempts.projectId, policy.scopeId) : undefined,
         hasTimeBounds
@@ -284,7 +292,13 @@ export async function computeObservedSpend(db: Db, policy: SpendPolicy, now = ne
   return (await computeObservedSpends(db, [policy], now))[0];
 }
 
-export function computeObservedSpends(db: Db, policies: SpendPolicy[], now = new Date(), maxPoliciesPerStatement = 128): Promise<ObservedSpend[]> {
+export function computeObservedSpends(
+  db: Db,
+  policies: SpendPolicy[],
+  now = new Date(),
+  maxPoliciesPerStatement = 128,
+  options: { excludeRunId?: string | null } = {},
+): Promise<ObservedSpend[]> {
   return withBudgetSpan("budget.exposure.evaluate", async () => {
     // Each policy contributes several aggregate columns. Bound statement width
     // below PostgreSQL's target-list limit. Multi-scope evaluators/reports own
@@ -292,7 +306,7 @@ export function computeObservedSpends(db: Db, policies: SpendPolicy[], now = new
     const batchSize = Math.min(128, Math.max(1, Math.floor(maxPoliciesPerStatement) || 1));
     const result: ObservedSpend[] = [];
     for (let offset = 0; offset < policies.length; offset += batchSize)
-      result.push(...await readObservedSpends(db, policies.slice(offset, offset + batchSize), now));
+      result.push(...await readObservedSpends(db, policies.slice(offset, offset + batchSize), now, options));
     return result;
   }, { "budget.policy_count": policies.length });
 }

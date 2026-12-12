@@ -867,7 +867,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
   async function evaluateAdmissionInTransaction(companyId: string, agentId: string | null,
     context?: AdmissionContext) {
     const { scopes, records, policies } = await readAdmissionScopes(db, companyId, agentId, context);
-    const observations = await computeObservedSpends(db, policies, now);
+    const observations = await computeObservedSpends(db, policies, now, 128, { excludeRunId: context?.runId ?? null });
     const reservationIndexes = policies.map((policy, i) => policy.isActive && policy.hardStopEnabled && policy.metric === "billed_cents" && policy.amount > 0 ? i : -1).filter(i => i >= 0);
     const admission = (block: Awaited<ReturnType<typeof reconcileScope>>) => ({ block,
       policies: reservationIndexes.map(i => policies[i]), observations: reservationIndexes.map(i => observations[i]) });
@@ -1096,10 +1096,30 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       (await evaluateAdmission(companyId, agentId, context)).block,
 
     recordRunAttempt: async (companyId: string, input: RunAttemptRecordInput) => {
+      const attemptTime = input.attemptedAt ?? now;
+      // Fast-path: skip advisory lock & attempt persistence when no active
+      // attempted_runs cap applies to this scope so companies without run caps
+      // incur zero serialization overhead or unbounded table growth.
+      const candidatePolicies = await db
+        .select({ id: budgetPolicies.id })
+        .from(budgetPolicies)
+        .where(
+          and(
+            eq(budgetPolicies.companyId, companyId),
+            eq(budgetPolicies.isActive, true),
+            eq(budgetPolicies.metric, "attempted_runs"),
+            sql`${budgetPolicies.amount} > 0`,
+            budgetPoliciesForRun(companyId, input.agentId, input.projectId ?? null),
+          ),
+        )
+        .limit(1);
+      if (candidatePolicies.length === 0) {
+        return { allowed: true as const, block: null };
+      }
+
       // Serialize concurrent admissions for this company so a burst across
       // multiple agents cannot observe the same pre-insert count and exceed cap.
       await db.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`budget_run_attempt:${companyId}`}, 0))`);
-      const attemptTime = input.attemptedAt ?? now;
       const runCapPolicies = await db
         .select()
         .from(budgetPolicies)

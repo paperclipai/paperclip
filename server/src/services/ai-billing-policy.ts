@@ -7,52 +7,43 @@ import {
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { aiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
-import { AI_AUTH_ENV_KEYS } from "./ai-connection-runtime.js";
 
-const NON_PAID_AI_AUTH_ENV_KEYS = new Set<string>([
-  "CLAUDE_CODE_OAUTH_TOKEN",
-  "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
-  "CODEX_HOME",
-  "GROK_HOME",
-  "GEMINI_HOME",
-  "HERMES_HOME",
-  "CLAUDE_CONFIG_DIR",
-  "OPENCODE_AUTH_JSON",
-  "OPENCODE_CONFIG_CONTENT",
-  "OPENCODE_CONFIG",
-  "OPENCODE_CONFIG_DIR",
-  "PAPERCLIP_CODEX_PROVIDERS",
-  "PAPERCLIP_OPENCODE_PROVIDERS",
-  "PAPERCLIP_PI_PROVIDERS",
-  "PAPERCLIP_AI_PROVIDER_URL",
-  "PAPERCLIP_OPENROUTER_PROXY_URL",
-  "GOOGLE_GEMINI_BASE_URL",
-  "ANTHROPIC_BEDROCK_BASE_URL",
-  "ANTHROPIC_BASE_URL",
-  "OPENAI_BASE_URL",
-  "XAI_BASE_URL",
-  "ANTHROPIC_MODEL",
-  "ANTHROPIC_DEFAULT_OPUS_MODEL",
-  "ANTHROPIC_DEFAULT_SONNET_MODEL",
-  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-  "CLAUDE_CODE_SUBAGENT_MODEL",
-]);
-
-const EXTRA_PAID_AI_ENV_KEYS = [
+/**
+ * Paid API key and metered cloud credential environment variables that must not
+ * be used when a company enforces `aiBillingPolicy = "subscription_only"`.
+ * Kept standalone (no import from `ai-connection-runtime.ts`) to avoid a module
+ * initialization cycle (`ai-connection-runtime` -> `ai-connections` -> here).
+ */
+export const PAID_AI_API_KEY_ENV_VARS = [
+  "OPENAI_API_KEY",
+  "CODEX_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "OPENROUTER_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_GENERATIVE_AI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "GOOGLE_CLOUD_ACCESS_TOKEN",
+  "XAI_API_KEY",
+  "GROK_API_KEY",
+  "GROQ_API_KEY",
+  "OPENCODE_API_KEY",
   "DEEPSEEK_API_KEY",
   "MISTRAL_API_KEY",
   "TOGETHER_API_KEY",
   "FIREWORKS_API_KEY",
   "PERPLEXITY_API_KEY",
   "COHERE_API_KEY",
+  "PAPERCLIP_AI_PROVIDER_KEY",
+  "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
 ] as const;
-
-export const PAID_AI_API_KEY_ENV_VARS: readonly string[] = Array.from(
-  new Set([
-    ...AI_AUTH_ENV_KEYS.filter((key) => !NON_PAID_AI_AUTH_ENV_KEYS.has(key)),
-    ...EXTRA_PAID_AI_ENV_KEYS,
-  ]),
-);
 
 export async function getCompanyAiBillingPolicy(db: Db, companyId: string): Promise<AiBillingPolicy> {
   const [row] = await db
@@ -105,17 +96,31 @@ export async function assertCompanyAiBillingPolicyAllowsRunEnv(
   db: Db,
   companyId: string,
   env: Record<string, unknown>,
+  options: { hostEnv?: Record<string, string | undefined>; adapterType?: string | null } = {},
 ): Promise<void> {
   const foundKey = PAID_AI_API_KEY_ENV_VARS.find((key) => {
     const value = env[key];
     return typeof value === "string" && value.trim().length > 0;
   });
-  if (!foundKey) return;
+  const hostFallbackKey =
+    !foundKey &&
+    options.hostEnv &&
+    (options.adapterType === "codex_local" || options.adapterType === "paperclip_runner")
+      ? (["OPENAI_API_KEY", "CODEX_API_KEY"] as const).find((key) => {
+          const explicit = env[key];
+          if (explicit === "") return false;
+          const hostVal = options.hostEnv?.[key];
+          return typeof hostVal === "string" && hostVal.trim().length > 0;
+        })
+      : undefined;
+
+  const blockedKey = foundKey ?? hostFallbackKey;
+  if (!blockedKey) return;
   const policy = await getCompanyAiBillingPolicy(db, companyId);
   if (policy !== "subscription_only") return;
 
   throw aiConnectionConfigurationFailure(
     AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE,
-    `Company AI billing policy is set to Subscription-only. Raw paid API key or cloud credential (${foundKey}) cannot be used for run execution.`,
+    `Company AI billing policy is set to Subscription-only. Raw paid API key or cloud credential (${blockedKey}) cannot be used for run execution.`,
   );
 }

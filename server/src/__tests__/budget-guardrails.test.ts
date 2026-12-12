@@ -202,12 +202,19 @@ describeEmbeddedPostgres("budget guardrails: attempted-run cap, emergency stop, 
       expect(a2.allowed).toBe(true);
 
       // Pre-lease failure counts toward cap and reaches 3/3 -> hard stop & pause
+      const run3Id = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: run3Id, companyId, agentId, status: "running" });
       const a3 = await budgets.recordRunAttempt(companyId, {
         agentId,
+        heartbeatRunId: run3Id,
         triggerKind: "pre_lease_failed",
         outcome: "pre_lease_failed",
       });
       expect(a3.allowed).toBe(true);
+
+      // The admitted attempt that filled the cap must NOT block itself during reserveRunBudget -> evaluateAdmission
+      const selfAdmission = await budgets.evaluateAdmission(companyId, agentId, { runId: run3Id });
+      expect(selfAdmission.block).toBeNull();
 
       // Simulate restart with fresh service instance
       const restartedBudgets = budgetService(db);
