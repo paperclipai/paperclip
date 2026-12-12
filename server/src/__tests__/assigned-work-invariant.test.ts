@@ -573,6 +573,47 @@ describePostgres("assigned-work invariant sweep", () => {
     for (const id of [approvalTask, questionTask, dependent, declared]) expect(suspects.map(row => row.id)).not.toContain(id);
   }, 60_000);
 
+  it("a run a person stopped still counts as their stop after the task moves to another agent", async () => {
+    const f = await seedCompany();
+    const nextAgentId = randomUUID();
+    await db.insert(agents).values({ id: nextAgentId, companyId: f.companyId, name: "Next owner", adapterType: "codex_local",
+      status: "idle", adapterConfig: {} });
+    const issueId = await f.issue({ status: "blocked", blockedTransitionAt: new Date(Date.now() - 2 * HOUR) });
+    await f.run(issueId, { status: "cancelled", errorCode: "cancelled", livenessState: null,
+      resultJson: { stopReason: "cancelled", cancelledByActorType: "user" } });
+    await db.update(issues).set({ assigneeAgentId: nextAgentId }).where(eq(issues.id, issueId));
+    const queue = wakeQueue();
+    const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+    expect(await recovery.assignedWork.checkIssue({ companyId: f.companyId, issueId }))
+      .toMatchObject({ outcome: "ok", verdict: { clause: "waiting", reason: "user_stop" } });
+    expect(queue.calls).toHaveLength(0);
+    expect(await db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId),
+      eq(activityLog.action, ASSIGNED_WORK_CONTINUED_ACTION)))).toHaveLength(0);
+  }, 60_000);
+
+  it.each([
+    { name: "an operator interrupt of the assignee's own run", handedOff: false, status: "failed", errorCode: "operator_interrupted", actor: null, userStop: true },
+    { name: "an operator interrupt of the previous assignee's run", handedOff: true, status: "failed", errorCode: "operator_interrupted", actor: null, userStop: false },
+    { name: "a board cancel of the previous assignee's run", handedOff: true, status: "cancelled", errorCode: "cancelled", actor: "board", userStop: true },
+    { name: "an agent cancel of the assignee's own run", handedOff: false, status: "cancelled", errorCode: "cancelled", actor: "agent", userStop: false },
+    { name: "a failed run that names a user canceller", handedOff: false, status: "failed", errorCode: "process_lost", actor: "user", userStop: false },
+  ])("the sweep reads $name as a person's stop: $userStop", async ({ handedOff, status, errorCode, actor, userStop }) => {
+    const f = await seedCompany();
+    const issueId = await f.issue();
+    await f.run(issueId, { status, errorCode, livenessState: "failed",
+      resultJson: actor ? { stopReason: status, cancelledByActorType: actor } : { stopReason: status } });
+    if (handedOff) {
+      const nextAgentId = randomUUID();
+      await db.insert(agents).values({ id: nextAgentId, companyId: f.companyId, name: "Next owner", adapterType: "codex_local",
+        status: "idle", adapterConfig: {} });
+      await db.update(issues).set({ assigneeAgentId: nextAgentId }).where(eq(issues.id, issueId));
+    }
+    const sweep = assignedWorkSweep(db, { enqueueWakeup: vi.fn(async () => null) });
+    const check = await sweep.checkIssue({ companyId: f.companyId, issueId });
+    expect(check?.verdict).toBeDefined();
+    expect((check?.verdict as { reason?: string }).reason === "user_stop").toBe(userStop);
+  }, 60_000);
+
   it("a refused or later-declined continuation stays a violation, says so, and is tried again under the cap", async () => {
     const f = await seedCompany();
     const issueId = await f.issue();
