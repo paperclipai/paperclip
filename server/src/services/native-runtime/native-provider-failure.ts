@@ -1,5 +1,5 @@
 import type { PrpEvent, PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
-import { antigravityModelRefusalMessage, readProviderFailure, type AntigravityAuthRoute, type ProviderFailure } from "@paperclipai/shared";
+import { antigravityModelRefusalMessage, providerRateLimitSnapshotFromNotice, readProviderFailure, type AntigravityAuthRoute, type ProviderFailure, type ProviderRateLimitSnapshot } from "@paperclipai/shared";
 
 /** The runner driver's provider code for a model Google refused for the connection. */
 const ANTIGRAVITY_MODEL_UNAVAILABLE_CODE = "antigravity_model_unavailable";
@@ -312,6 +312,50 @@ export function readNativeTurnFailureDiagnostic(value: unknown): NativeTurnFailu
 }
 
 const TRANSIENT_PROVIDER_REFUSALS: ReadonlySet<string> = new Set<ProviderFailure["category"]>(["overloaded", "rate_limit"]);
+const PROVIDER_LIMIT_FAILURE_CATEGORIES: ReadonlySet<string> = new Set(["rate_limit", "quota_exhausted"]);
+
+function providerRateLimitResetAt(snapshot: ProviderRateLimitSnapshot): number | null {
+  const observedAt = Date.parse(snapshot.observedAt);
+  const resets: number[] = [];
+  const push = (value: string | null) => {
+    const at = value ? Date.parse(value) : Number.NaN;
+    if (Number.isFinite(at) && at > observedAt) resets.push(at);
+  };
+  const reached = snapshot.limitReached;
+  if (reached) {
+    push(reached.resetsAt);
+    if (reached.resetsAt === null) {
+      push(snapshot.windows.find((window) => window.id === reached.windowId)?.resetsAt ?? null);
+    }
+  }
+  for (const window of snapshot.windows) {
+    if (window.status === "rejected" || (window.usedPercent ?? 0) >= 100) push(window.resetsAt);
+  }
+  return resets.length ? Math.max(...resets) : null;
+}
+
+export function createNativeRateLimitResetTracker() {
+  const bound = new Map<string, { resetAt: number | null; observedAt: number }>();
+  let unbound: { resetAt: number | null; observedAt: number } | null = null;
+  return {
+    observe(event: PrpEvent) {
+      const snapshot = providerRateLimitSnapshotFromNotice(event.eventType, record(event.payload));
+      const observedAt = snapshot ? Date.parse(snapshot.observedAt) : Number.NaN;
+      if (!snapshot || !Number.isFinite(observedAt)) return;
+      const entry = { resetAt: providerRateLimitResetAt(snapshot), observedAt };
+      if (event.turnId) {
+        const prior = bound.get(event.turnId);
+        if (!prior || observedAt >= prior.observedAt) bound.set(event.turnId, entry);
+      } else if (!unbound || observedAt >= unbound.observedAt) {
+        unbound = entry;
+      }
+    },
+    resetFor(turnId: string | null) {
+      const turnBound = turnId ? bound.get(turnId) : undefined;
+      return (turnBound && unbound && unbound.observedAt > turnBound.observedAt ? unbound : turnBound ?? unbound) ?? null;
+    },
+  };
+}
 
 /** An accepted done report outlives a later transient provider refusal in the same turn. */
 export function nativeAcceptedResultOutlivesProviderFailure(input: {
@@ -341,6 +385,7 @@ export function createNativeProviderFailureObservation(
   let overloadedTurnId: string | null = null;
   const failedTurns = new Map<string, NativeTurnFailureDiagnostic>();
   const providerFailures = new Map<string, ProviderFailure>();
+  const rateLimitResets = createNativeRateLimitResetTracker();
   /** A driver-classified, action-required model rejection; `forTerminal` classifies it, so it is not "unclassified". */
   const modelUnavailableTurn = (turnId: string) => {
     const failure = providerFailures.get(turnId);
@@ -358,6 +403,7 @@ export function createNativeProviderFailureObservation(
           overloadedTurnId = event.turnId;
         }
       }
+      if (event.eventType === "provider.notice.recorded") rateLimitResets.observe(event);
       if ((provider.kind !== "codex" && provider.kind !== "opencode") ||
           event.sourceKind !== "runner" || event.eventType !== "turn.failed" || !event.turnId) return;
       const payload = record(event.payload);
@@ -403,7 +449,11 @@ export function createNativeProviderFailureObservation(
     },
     providerFailureForTerminal(turnId: string | null | undefined, terminal: PrpTerminalState) {
       if (!turnId || terminal.turnTerminalState !== "failed" || terminal.runTerminalState !== "failed") return null;
-      return providerFailures.get(turnId) ?? null;
+      const failure = providerFailures.get(turnId);
+      if (!failure) return null;
+      if (failure.retryAt || !PROVIDER_LIMIT_FAILURE_CATEGORIES.has(failure.category)) return failure;
+      const evidence = rateLimitResets.resetFor(turnId);
+      return evidence?.resetAt != null ? { ...failure, retryAt: new Date(evidence.resetAt).toISOString() } : failure;
     },
     forTerminal(turnId: string | null | undefined, terminal: PrpTerminalState) {
       if (!turnId || terminal.turnTerminalState !== "failed" || terminal.runTerminalState !== "failed") return null;

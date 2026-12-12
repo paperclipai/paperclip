@@ -1,12 +1,52 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
-import { parseNativeExecutionInput, validatePrpEvent, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
+import { PROVIDER_RATE_LIMITS_NOTICE_CATEGORY } from "@paperclipai/shared";
+import { parseNativeExecutionInput, validatePrpEvent, type PrpEvent, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
-import { createNativeProviderFailureObservation, nativeProviderUsageLimitFromEvent } from "./native-provider-failure.js";
+import { createNativeProviderFailureObservation, createNativeRateLimitResetTracker, nativeProviderUsageLimitFromEvent } from "./native-provider-failure.js";
 
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown> : {};
+}
+
+async function persistedRateLimitNotices(
+  db: Pick<Db, "select">,
+  run: { id: string; companyId: string; nativeSessionId: string | null; runnerInstanceId: string | null },
+  turnId: string | null,
+): Promise<PrpEvent[]> {
+  if (!run.nativeSessionId || !run.runnerInstanceId) return [];
+  const notices = await db.select().from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    eq(heartbeatRunEvents.sourceInstanceId, run.runnerInstanceId), eq(heartbeatRunEvents.eventType, "provider.notice.recorded"),
+    sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'category' = ${PROVIDER_RATE_LIMITS_NOTICE_CATEGORY}`,
+    turnId
+      ? sql`(${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${turnId} or ${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' is null)`
+      : sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' is null`,
+  )).orderBy(desc(heartbeatRunEvents.seq)).limit(20);
+  const events: PrpEvent[] = [];
+  for (const notice of [...notices].reverse()) {
+    const noticeEvent = validatePrpEvent(record(notice.payload).prpEvent);
+    if (!noticeEvent.ok || noticeEvent.event.runId !== run.id || noticeEvent.event.normalizedSessionId !== run.nativeSessionId ||
+        noticeEvent.event.sourceKind !== "runner" || noticeEvent.event.sourceInstanceId !== run.runnerInstanceId ||
+        noticeEvent.event.sourceEventId !== notice.sourceEventId || noticeEvent.event.sourceSeq !== notice.sourceSeq ||
+        noticeEvent.event.eventType !== notice.eventType || notice.sourcePayloadSha256 !== nativeSha256(noticeEvent.event)) continue;
+    events.push(noticeEvent.event);
+  }
+  return events;
+}
+
+export async function readPersistedNativeRateLimitReset(
+  db: Pick<Db, "select">,
+  run: { id: string; companyId: string; nativeSessionId?: string | null; runnerInstanceId?: string | null },
+  turnId: string | null,
+) {
+  const tracker = createNativeRateLimitResetTracker();
+  for (const event of await persistedRateLimitNotices(db,
+    { id: run.id, companyId: run.companyId, nativeSessionId: run.nativeSessionId ?? null, runnerInstanceId: run.runnerInstanceId ?? null },
+    turnId)) tracker.observe(event);
+  const evidence = tracker.resetFor(turnId);
+  return evidence?.resetAt != null ? { resetAt: new Date(evidence.resetAt), observedAt: new Date(evidence.observedAt) } : null;
 }
 
 async function observePersistedNativeTurnFailure(
@@ -39,6 +79,7 @@ async function observePersistedNativeTurnFailure(
       row.sourcePayloadSha256 !== nativeSha256(parsed.event)) return null;
   const observed = createNativeProviderFailureObservation(execution.provider);
   observed.observe(parsed.event);
+  for (const event of await persistedRateLimitNotices(db, run, turnId)) observed.observe(event);
   return observed;
 }
 
