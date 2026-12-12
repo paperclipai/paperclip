@@ -4,7 +4,7 @@ import { notifyVoiceInbound } from "./voice-inbound-notifications.js";
 import { notifyVoiceChange } from "./voice-recovery-notifications.js";
 import { logger } from "../../middleware/logger.js";
 import { createHash, createHmac, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
-import { and, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { chatEndpointResources, chatConversations, chatActions, chatEndpoints, chatVoiceInboundCalls, chatVoicePhoneLines, chatVoiceReports, chatVoiceSessions, activityLog, type Db } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET, LOW_TRUST_REVIEW_PRESET_VERSION, LOW_TRUST_REVIEW_RAW_OUTPUT_DISPOSITION } from "@paperclipai/shared";
@@ -119,9 +119,6 @@ export function voiceInboundService(db: Db, options: {
       const capability = token(row, providerSessionId, context.generation, credentials.signingSecret);
       const fingerprint = createHash("sha256").update(JSON.stringify(event)).digest("hex");
       const existing = await db.transaction(async tx => {
-        // Serialize admission per endpoint with a transaction advisory lock so
-        // concurrent rings cannot bypass quotas without blocking FOR SHARE NOWAIT
-        // authority checks on chat_endpoints during active tool calls.
         await tx.execute(sql`set local lock_timeout = '500ms'`);
         await tx.execute(sql`set local statement_timeout = '2000ms'`);
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`voice-inbound-admission:${row.id}`}, 0))`);
@@ -144,19 +141,18 @@ export function voiceInboundService(db: Db, options: {
       }
       return { toolSecrets: {paperclip_session_token: capability}, firstMessage: `This is Paperclip. To continue, open this Speko connection in Paperclip and approve the live call with code ${existing.approvalCode.split("").join(" ")}.`, systemPrompt: `Before accepting any instructions, use get_updates to check approval. Until authorization is approved, do not submit work, answer task questions, infer identity from caller ID, or disclose any company information. Read the approval code ${existing.approvalCode} if asked. Keep checking get_updates while waiting. Once authorization is approved, ask the caller to repeat their request; instructions before approval were discarded. ${options.voicePrompt}`, idleRePrompts: {enabled: true, delayMs: 5000, maxPrompts: 10, messages: ["I'm waiting for you to approve this call in Paperclip."]} };
     }
-    const [session] = await db.select().from(chatVoiceSessions).where(and(eq(chatVoiceSessions.companyId, row.companyId), eq(chatVoiceSessions.endpointId, row.id), eq(chatVoiceSessions.providerSessionId, providerSessionId)));
+    const matchingSessions = await db.select().from(chatVoiceSessions).where(and(
+      eq(chatVoiceSessions.companyId, row.companyId),
+      eq(chatVoiceSessions.endpointId, row.id),
+      or(
+        eq(chatVoiceSessions.providerSessionId, providerSessionId),
+        and(isNull(chatVoiceSessions.providerSessionId), inArray(chatVoiceSessions.state, ["reserved", "creating"])),
+      ),
+    ));
+    const session = matchingSessions.find((candidate) => candidate.providerSessionId === providerSessionId);
     const [admission] = await db.select().from(chatVoiceInboundCalls).where(and(eq(chatVoiceInboundCalls.companyId, row.companyId), eq(chatVoiceInboundCalls.endpointId, row.id), eq(chatVoiceInboundCalls.providerSessionId, providerSessionId)));
     if (!session && !admission) {
-      // A signed lifecycle webhook for an outbound or browser call can race
-      // start() before providerSessionId is committed. Return 503 so Speko
-      // retries once creation settles instead of permanently dropping on 403.
-      const [initializing] = await db.select({ id: chatVoiceSessions.id }).from(chatVoiceSessions).where(and(
-        eq(chatVoiceSessions.companyId, row.companyId),
-        eq(chatVoiceSessions.endpointId, row.id),
-        isNull(chatVoiceSessions.providerSessionId),
-        inArray(chatVoiceSessions.state, ["reserved", "creating"]),
-      )).limit(1);
-      if (initializing) throw new HttpError(503, "Voice call is still initializing");
+      if (matchingSessions.length > 0) throw new HttpError(503, "Voice call is still initializing");
       throw forbidden("Unknown voice call");
     }
     // Store a digest for replay checks, never arbitrary provider payloads.

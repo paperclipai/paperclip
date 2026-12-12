@@ -1,20 +1,18 @@
 import express from "express";
 import request from "supertest";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   applyPendingMigrations,
   chatActions,
-  chatConversations,
   chatDeliveries,
   chatEndpoints,
   chatPublications,
   chatVoiceCallbacks,
   chatVoiceInboundCalls,
   chatVoicePhoneLines,
-  chatVoiceReplies,
   chatVoiceSessions,
   companies,
   companyMemberships,
@@ -40,7 +38,12 @@ function makeSigningSecret() {
   return `whsec_${randomBytes(32).toString("base64")}`;
 }
 
-function signWebhook(body: string, signingSecret: string, webhookId = `msg_${randomUUID()}`, timestamp = Math.floor(Date.now() / 1000)) {
+function signWebhook(
+  body: string,
+  signingSecret: string,
+  webhookId = `msg_${randomUUID()}`,
+  timestamp = Math.floor(Date.now() / 1000),
+) {
   const sig = createHmac("sha256", Buffer.from(signingSecret.slice(6), "base64"))
     .update(`${webhookId}.${timestamp}.${body}`)
     .digest("base64");
@@ -82,13 +85,14 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
     const signingSecret = makeSigningSecret();
     const providerAgentId = `agent_${randomUUID().slice(0, 8)}`;
     const providerAccountId = `org_${randomUUID().slice(0, 8)}`;
-    const providerNumberId = `pn_chaos_${seq + 1}_${randomUUID().slice(0, 6)}`;
-    const phoneNumber = `+1201555${String(1000 + seq).slice(-4)}`;
+    const currentSeq = ++seq;
+    const providerNumberId = `pn_chaos_${currentSeq}_${randomUUID().slice(0, 6)}`;
+    const phoneNumber = `+1201555${String(1000 + currentSeq).slice(-4)}`;
 
     await db.insert(companies).values({
       id: companyId,
       name: "Chaos Voice Co",
-      issuePrefix: `C${(++seq).toString(36).padStart(3, "0")}${companyId.slice(0, 6)}`.toUpperCase(),
+      issuePrefix: `C${currentSeq.toString(36).padStart(3, "0")}${companyId.slice(0, 6)}`.toUpperCase(),
     });
     await db.insert(companyMemberships).values([
       { companyId, principalType: "user", principalId: callerId, status: "active", membershipRole: "member" },
@@ -252,7 +256,6 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
       maxDurationSeconds: 600,
     });
 
-    // 1. Speko sends call.status = failed
     const failBody = JSON.stringify({
       type: "call.status",
       call_id: providerSessionId,
@@ -270,7 +273,6 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
     const [afterFail] = await db.select().from(chatVoiceSessions).where(eq(chatVoiceSessions.id, started.session.id));
     expect(afterFail.state).toBe("failed");
 
-    // 2. Speko subsequently sends call.report (which has no status field)
     const reportBody = JSON.stringify({
       type: "call.report",
       call_id: providerSessionId,
@@ -284,7 +286,6 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
       .send(reportBody);
     expect(reportRes.status).toBe(200);
 
-    // Terminal "failed" state must NOT be clobbered to "ended" by call.report!
     const [afterReport] = await db.select().from(chatVoiceSessions).where(eq(chatVoiceSessions.id, started.session.id));
     expect(afterReport.state).toBe("failed");
   });
@@ -329,8 +330,6 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
 
     await createStarted;
 
-    // While start() is in "creating" state (provider created call, DB not yet updated),
-    // Speko delivers an early call.status webhook.
     const statusBody = JSON.stringify({
       type: "call.status",
       call_id: providerSessionId,
@@ -348,8 +347,86 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
     resumeCreate();
     await startPromise;
 
-    // Must return a retryable 503 (not a permanent 403!) so Speko retries the webhook once providerSessionId is persisted.
     expect(earlyRes.status).toBe(503);
+  });
+
+  it("returns 503 when PostgreSQL raises 55P03 lock_not_available on /events and /tools webhooks", async () => {
+    const h = await createHarness();
+    const providerSessionId = `lock_fault_${randomUUID()}`;
+    let capturedToken = "";
+    vi.mocked(h.mockProvider.createBrowserSession).mockImplementationOnce(async (input) => {
+      capturedToken = input.toolToken;
+      return { sessionId: providerSessionId, transportToken: "tok_lock", transportUrl: "wss://speko-chaos.invalid" };
+    });
+
+    const started = await h.service.start({
+      companyId: h.companyId,
+      endpointId: h.endpointId,
+      issueId: h.issueId,
+      caller: { id: h.callerId, authority: "member" },
+      idempotencyKey: randomUUID(),
+      maxDurationSeconds: 600,
+    });
+
+    let eventsLockHeld!: () => void;
+    const eventsLockReady = new Promise<void>((r) => { eventsLockHeld = r; });
+    let releaseEventsLock!: () => void;
+    const eventsLockGate = new Promise<void>((r) => { releaseEventsLock = r; });
+
+    const eventsLockTx = db.transaction(async (tx) => {
+      await tx.select({ id: chatVoiceSessions.id }).from(chatVoiceSessions).where(eq(chatVoiceSessions.id, started.session.id)).for("update");
+      eventsLockHeld();
+      await eventsLockGate;
+    });
+    await eventsLockReady;
+
+    const statusBody = JSON.stringify({
+      type: "call.status",
+      call_id: providerSessionId,
+      session_id: providerSessionId,
+      organization_id: h.providerAccountId,
+      agent_id: h.providerAgentId,
+      status: "ended",
+    });
+    const eventsRes = await request(h.app)
+      .post(`/api/voice-webhooks/${h.publicId}/events`)
+      .set(signWebhook(statusBody, h.signingSecret))
+      .send(statusBody);
+
+    releaseEventsLock();
+    await eventsLockTx;
+    expect(eventsRes.status).toBe(503);
+
+    let toolsLockHeld!: () => void;
+    const toolsLockReady = new Promise<void>((r) => { toolsLockHeld = r; });
+    let releaseToolsLock!: () => void;
+    const toolsLockGate = new Promise<void>((r) => { releaseToolsLock = r; });
+
+    const toolsLockTx = db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`voice-inbound-admission:${h.endpointId}`}, 0))`);
+      await tx.select({ id: chatVoiceSessions.id }).from(chatVoiceSessions).where(eq(chatVoiceSessions.id, started.session.id)).for("update");
+      await tx.select({ id: chatEndpoints.id }).from(chatEndpoints).where(eq(chatEndpoints.id, h.endpointId)).for("update");
+      toolsLockHeld();
+      await toolsLockGate;
+    });
+    await toolsLockReady;
+
+    const toolCallId = `tc_lock_${randomUUID()}`;
+    const toolBody = JSON.stringify({
+      session_id: providerSessionId,
+      tool_call_id: toolCallId,
+      idempotency_key: `${providerSessionId}:${toolCallId}`,
+      tool: "get_updates",
+      args: { cursor: 0 },
+    });
+    const toolsRes = await request(h.app)
+      .post(`/api/voice-webhooks/${h.publicId}/tools`)
+      .set({ ...signWebhook(toolBody, h.signingSecret), authorization: `Bearer ${capturedToken}` })
+      .send(toolBody);
+
+    releaseToolsLock();
+    await toolsLockTx;
+    expect(toolsRes.status).toBe(503);
   });
 
   it("enforces incoming call ring storm quota (10 active) with zero 500s under 15 concurrent call.pre_call webhooks", async () => {
@@ -375,9 +452,7 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
     );
 
     const statuses = responses.map((r) => r.status);
-    // Zero unhandled 500s!
     expect(statuses.filter((s) => s >= 500)).toEqual([]);
-    // Exactly 10 accepted (200), 5 rejected by quota (409)
     expect(statuses.filter((s) => s === 200).length).toBe(10);
     expect(statuses.filter((s) => s === 409).length).toBe(5);
 
@@ -413,15 +488,12 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
     const [creating] = await db.select().from(chatVoiceSessions).where(eq(chatVoiceSessions.endpointId, h.endpointId));
     expect(creating.state).toBe("creating");
 
-    // Caller ends the call while provider creation is still in flight
     const endedRes = await h.service.end(h.companyId, creating.id, { id: h.callerId, authority: "member" });
     expect(endedRes.state).toBe("ending");
 
-    // Now provider finishes creating the session
     releaseProvider();
     await expect(startPromise).rejects.toThrow(/ended while Speko was connecting/i);
 
-    // Provider endSession MUST have been called to tear down the orphaned call
     expect(h.mockProvider.endSession).toHaveBeenCalledWith(providerSessionId);
     const [finalRow] = await db.select().from(chatVoiceSessions).where(eq(chatVoiceSessions.id, creating.id));
     expect(finalRow.state).toBe("ended");
@@ -456,7 +528,6 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
       args: { text: "Deploy the release notes" },
     });
 
-    // Fire 5 simultaneous identical retries
     const storm = await Promise.all(
       Array.from({ length: 5 }, (_, idx) =>
         request(h.app)
@@ -467,11 +538,9 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
     );
     expect(storm.every((r) => r.status === 200)).toBe(true);
 
-    // Only ONE chat delivery should be staged
     const deliveries = await db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, h.endpointId));
     expect(deliveries.length).toBe(1);
 
-    // Now reuse the exact same tool_call_id with mutated text -> must be rejected (409)
     const mutatedBody = JSON.stringify({
       session_id: providerSessionId,
       tool_call_id: toolCallId,
@@ -485,7 +554,6 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
       .send(mutatedBody);
     expect(mutatedRes.status).toBe(409);
 
-    // Confirm session is still active and unaffected
     const [row] = await db.select().from(chatVoiceSessions).where(eq(chatVoiceSessions.id, started.session.id));
     expect(row.state).toBe("active");
   });
@@ -500,7 +568,6 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
       args: { cursor: 0 },
     });
 
-    // 1. Oversized body (> 64 KiB)
     const hugeBody = JSON.stringify({ padding: "x".repeat(70_000) });
     const hugeRes = await request(h.app)
       .post(`/api/voice-webhooks/${h.publicId}/tools`)
@@ -508,28 +575,24 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
       .send(hugeBody);
     expect(hugeRes.status).toBe(413);
 
-    // 2. Stale timestamp (> 300s old)
     const staleRes = await request(h.app)
       .post(`/api/voice-webhooks/${h.publicId}/tools`)
       .set(signWebhook(validPayload, h.signingSecret, `msg_${randomUUID()}`, Math.floor(Date.now() / 1000) - 600))
       .send(validPayload);
     expect(staleRes.status).toBe(401);
 
-    // 3. Future timestamp (> 300s ahead)
     const futureRes = await request(h.app)
       .post(`/api/voice-webhooks/${h.publicId}/tools`)
       .set(signWebhook(validPayload, h.signingSecret, `msg_${randomUUID()}`, Math.floor(Date.now() / 1000) + 600))
       .send(validPayload);
     expect(futureRes.status).toBe(401);
 
-    // 4. Signed with wrong secret
     const wrongKeyRes = await request(h.app)
       .post(`/api/voice-webhooks/${h.publicId}/tools`)
       .set(signWebhook(validPayload, makeSigningSecret()))
       .send(validPayload);
     expect(wrongKeyRes.status).toBe(401);
 
-    // 5. Valid signature but missing Bearer token
     const noBearerRes = await request(h.app)
       .post(`/api/voice-webhooks/${h.publicId}/tools`)
       .set(signWebhook(validPayload, h.signingSecret))
@@ -575,17 +638,15 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
       payload: { text: "First update: 429 then 202" },
     }).returning();
 
-    // Step 1: 429 rate limit -> scheduled for retry
     vi.mocked(h.mockProvider.sendCallMessage).mockRejectedValueOnce(new SpekoProviderError("rate_limited", false, 429));
     await h.service.pushReplies(10, h.companyId, h.endpointId);
     const actionsAfter429 = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, h.endpointId), eq(chatActions.kind, "speko_voice_reply_push")));
     expect(actionsAfter429.length).toBe(1);
     expect(actionsAfter429[0].status).toBe("retry");
 
-    // Backdate retryAt so retry is due now
     await db.update(chatActions).set({
       result: { ...(actionsAfter429[0].result as Record<string, unknown>), retryAt: Date.now() - 1000 },
-    }).where(eq(chatActions[ "id" ], actionsAfter429[0].id));
+    }).where(eq(chatActions.id, actionsAfter429[0].id));
 
     vi.mocked(h.mockProvider.sendCallMessage).mockResolvedValueOnce({ messageId: "msg_after_429" });
     await h.service.pushReplies(10, h.companyId, h.endpointId);
@@ -593,7 +654,6 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
     expect(completedAction.status).toBe("completed");
     expect(pub1.id).toBeTruthy();
 
-    // Step 2: 500 outcomeUnknown -> quarantined, NEVER resent on subsequent pushReplies
     await db.insert(chatPublications).values({
       companyId: h.companyId,
       endpointId: h.endpointId,
@@ -637,7 +697,6 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
     const [admission] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.providerSessionId, callId));
     expect(admission.state).toBe("awaiting_approval");
 
-    // First attempt: transient provider 503 during inspectSession
     vi.mocked(h.mockProvider.inspectSession).mockRejectedValueOnce(new SpekoProviderError("provider_unavailable", false, 503));
     await expect(
       h.service.inbound.decide(h.companyId, h.endpointId, admission.id, { id: h.callerId, authority: "member" }, {
@@ -647,7 +706,6 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
       }),
     ).rejects.toThrow(/provider_unavailable/i);
 
-    // Second operator tries to hijack the in-progress approval -> forbidden (403)
     await expect(
       h.service.inbound.decide(h.companyId, h.endpointId, admission.id, { id: h.secondCallerId, authority: "member" }, {
         approve: true,
@@ -656,7 +714,6 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
       }),
     ).rejects.toThrow(/claimed by another user/i);
 
-    // Original operator retries cleanly once provider recovers -> succeeds!
     vi.mocked(h.mockProvider.inspectSession).mockResolvedValueOnce({ status: "active", endedAt: null });
     const approved = await h.service.inbound.decide(h.companyId, h.endpointId, admission.id, { id: h.callerId, authority: "member" }, {
       approve: true,
@@ -666,18 +723,15 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
     expect(approved.state).toBe("approved");
     expect(approved.sessionId).toBeTruthy();
 
-    // Exactly one session created
     const sessions = await db.select().from(chatVoiceSessions).where(eq(chatVoiceSessions.providerSessionId, callId));
     expect(sessions.length).toBe(1);
   });
 
   it("hardens createSpekoProvider against redirects, oversized responses, truncated JSON, and S2S voice fallback", async () => {
-    // 1. Oversized response (> 1 MiB)
     const hugeTransport = vi.fn(async () => new Response("a".repeat(1024 * 1024 + 10), { status: 200 }));
     const hugeClient = createSpekoProvider("sk_test", hugeTransport as unknown as typeof fetch);
     await expect(hugeClient.listPhoneNumbers()).rejects.toMatchObject({ code: "invalid_response", outcomeUnknown: false });
 
-    // 2. Truncated JSON on POST -> outcomeUnknown = true
     const truncTransport = vi.fn(async () => new Response('{"sessionId":"abc', { status: 200 }));
     const truncClient = createSpekoProvider("sk_test", truncTransport as unknown as typeof fetch);
     await expect(
@@ -690,7 +744,6 @@ function signWebhook(body: string, signingSecret: string, webhookId = `msg_${ran
       }),
     ).rejects.toMatchObject({ code: "invalid_response", outcomeUnknown: true });
 
-    // 3. S2S_VOICE_UNSUPPORTED fallback to marin
     const s2sTransport = vi.fn()
       .mockResolvedValueOnce(new Response(JSON.stringify({ code: "S2S_VOICE_UNSUPPORTED" }), { status: 400 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ id: "agent_1" }), { status: 200 }));

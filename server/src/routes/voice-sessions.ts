@@ -88,9 +88,13 @@ export function voiceSessionRoutes(db: Db, service: VoiceSessionService) {
 }
 
 function isTransientLockError(error: unknown): boolean {
-  const code = (error as { code?: unknown; cause?: { code?: unknown } } | null)?.code
-    ?? (error as { cause?: { code?: unknown } } | null)?.cause?.code;
-  return code === "55P03" || code === "57014";
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current && typeof current === "object"; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (code === "55P03" || code === "57014") return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
 }
 
 /** Original bytes + provider signature + per-session capability; no board bypass. */
