@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { and, eq, gt, inArray, ne, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
-import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
+import { retiredReusableLeasePredecessors, supersedeReusableSandboxLease, SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
-import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
+import { hasConfirmedSandboxStopAndRetain, readStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { LEGACY_WORKSPACE_RECOVERY_KEY, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
 import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
+import { hasNativeWorkspaceExportResume } from "./native-workspace-export-resume.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-workspace-finalization-state.js";
 
 /** Durable run events that prove a provider session did work in a run. */
@@ -58,74 +59,105 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
 }): Promise<boolean> {
   if (!input.manifest.sourceProviderLeaseId || input.manifest.normalizedSessionId !== input.normalizedSessionId
     || input.manifest.sourceProviderLeaseId === input.targetProviderLeaseId) return false;
-  const leases = await db.select().from(environmentLeases).where(and(
-    eq(environmentLeases.companyId, input.companyId),
-    eq(environmentLeases.providerLeaseId, input.manifest.sourceProviderLeaseId),
-  ));
-  const source = leases.filter(lease => lease.companyId === input.companyId
-    && lease.providerLeaseId === input.manifest.sourceProviderLeaseId);
-  const tips = source.filter(lease => !Object.hasOwn(lease.metadata ?? {}, "reusableLeaseSuccessor"));
-  if (tips.length !== 1) return false;
-  const lease = tips[0]!;
-  if (!retiredReusableLeasePredecessors(lease, source.filter(row => row.id !== lease.id))) return false;
-  const termination = lease.metadata?.remoteExecutionTermination as { state?: unknown } | undefined;
-  const destroyed = ["expired", "failed"].includes(lease.status) && hasRemoteTerminationReceipt(lease)
-    && termination?.state === "destroyed";
-  const stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId!);
-  if (!stamp || stamp.manifestSha256 !== input.manifestSha256
-    || stamp.normalizedSessionId !== input.normalizedSessionId
-    || stamp.runnerInstanceId !== input.manifest.runnerInstanceId) return false;
-  // A released lease can still be selected for resume; only a retired one is final.
-  const idleSource = !destroyed && !await settledRestoreHoldRetiresSource(db, lease);
-  if (idleSource && !await idleWarmSourceRetiresBackup(db, lease, input.currentRunId)) return false;
-  // Provider work recorded after the checkpoint means the destroyed sandbox
-  // held newer state than this backup. Restoring would silently rewind it.
-  const later = await db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)
-    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId))
-    .where(and(
-      eq(heartbeatRunEvents.companyId, input.companyId),
-      eq(heartbeatRuns.companyId, input.companyId),
-      eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
-      ne(heartbeatRuns.id, input.currentRunId),
-      inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_DURABLE_EVENT_TYPES]),
-      gt(heartbeatRunEvents.createdAt, new Date(stamp.completedAt)),
-    )).limit(1);
-  if (later.length) return false;
-  return !idleSource || await supersedeIdleWarmSource(db, lease, input);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const leases = await db.select().from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, input.companyId),
+      eq(environmentLeases.providerLeaseId, input.manifest.sourceProviderLeaseId),
+    ));
+    const source = leases.filter(lease => lease.companyId === input.companyId
+      && lease.providerLeaseId === input.manifest.sourceProviderLeaseId);
+    const tips = source.filter(lease => !Object.hasOwn(lease.metadata ?? {}, "reusableLeaseSuccessor"));
+    if (tips.length !== 1) return false;
+    const lease = tips[0]!;
+    if (!retiredReusableLeasePredecessors(lease, source.filter(row => row.id !== lease.id))) return false;
+    const termination = lease.metadata?.remoteExecutionTermination as { state?: unknown } | undefined;
+    const destroyed = ["expired", "failed"].includes(lease.status) && hasRemoteTerminationReceipt(lease)
+      && termination?.state === "destroyed";
+    const stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId!);
+    if (!stamp || stamp.manifestSha256 !== input.manifestSha256
+      || stamp.normalizedSessionId !== input.normalizedSessionId
+      || stamp.runnerInstanceId !== input.manifest.runnerInstanceId) return false;
+    // A released lease can still be selected for resume; only a retired one is final.
+    const idleSource = !destroyed && !await settledRestoreHoldRetiresSource(db, lease);
+    if (idleSource && !await idleWarmSourceRetiresBackup(db, lease, input)) return false;
+    // Provider work recorded after the checkpoint means the destroyed sandbox
+    // held newer state than this backup. Restoring would silently rewind it.
+    const later = await db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)
+      .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId))
+      .where(and(
+        eq(heartbeatRunEvents.companyId, input.companyId),
+        eq(heartbeatRuns.companyId, input.companyId),
+        eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
+        ne(heartbeatRuns.id, input.currentRunId),
+        inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_DURABLE_EVENT_TYPES]),
+        gt(heartbeatRunEvents.createdAt, new Date(stamp.completedAt)),
+      )).limit(1);
+    if (later.length) return false;
+    if (!idleSource) return true;
+    if (await supersedeIdleWarmSource(db, lease, input)) return true;
+    // Retry once only if a background stop-only settlement (pending_cleanup ->
+    // released) raced the CAS on the first read.
+    if (lease.status !== "pending_cleanup") return false;
+  }
+  return false;
 }
 
-export const SUPERSEDED_REUSABLE_SANDBOX_KEY = "reusableSandboxLeaseSuperseded";
+export { SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
 
 /**
  * Claims an idle warm source before its backup is restored elsewhere. The
  * source still holds the checkpointed session, and the restored lease will
- * move past it, so the source must never be resumed again. Removing its reuse
- * scope makes the next acquisition for this workspace treat it as obsolete and
- * clean it up through the existing obsolete-lease path. The write is a
- * compare-and-swap on the checked row: a run that resumed or changed the lease
- * in the meantime wins, and the restore does not happen.
+ * move past it, so the source must never be resumed again. A run that resumed
+ * or changed the lease in the meantime wins, and the restore does not happen.
  */
 async function supersedeIdleWarmSource(db: Db, lease: typeof environmentLeases.$inferSelect, input: {
   companyId: string; currentRunId: string; manifestSha256: string; targetProviderLeaseId?: string | null;
 }) {
-  const { reusableSandboxLease: scope, ...metadata } = lease.metadata ?? {};
-  const [claimed] = await db.update(environmentLeases).set({
-    metadata: { ...metadata, [SUPERSEDED_REUSABLE_SANDBOX_KEY]: {
-      schema: "paperclip.reusable-sandbox-lease-superseded.v1", reason: "harness_backup_restored_elsewhere",
-      supersededByRunId: input.currentRunId, supersededByProviderLeaseId: input.targetProviderLeaseId ?? null,
-      manifestSha256: input.manifestSha256, reusableSandboxLease: scope ?? null, supersededAt: new Date().toISOString(),
-    } },
-    updatedAt: new Date(),
-  }).where(and(
-    eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, lease.id),
-    eq(environmentLeases.status, lease.status), eq(environmentLeases.leasePolicy, "reuse_by_environment"),
-    eq(environmentLeases.heartbeatRunId, lease.heartbeatRunId!),
-    sql`${environmentLeases.metadata} = ${JSON.stringify(lease.metadata)}::jsonb`,
-  )).returning({ id: environmentLeases.id });
-  return Boolean(claimed);
+  if (lease.companyId !== input.companyId) return false;
+  return supersedeReusableSandboxLease(db, lease, { reason: "harness_backup_restored_elsewhere",
+    supersededByRunId: input.currentRunId, supersededByProviderLeaseId: input.targetProviderLeaseId ?? null,
+    manifestSha256: input.manifestSha256 });
 }
 
 const TERMINAL_SOURCE_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "interrupted"]);
+
+async function priorRestoreClaimStillHolds(
+  db: Db,
+  lease: typeof environmentLeases.$inferSelect,
+  input: { currentRunId: string; targetProviderLeaseId?: string | null },
+): Promise<boolean> {
+  const superseded = lease.metadata?.[SUPERSEDED_REUSABLE_SANDBOX_KEY] as
+    | { reason?: unknown; supersededByRunId?: unknown; supersededByProviderLeaseId?: unknown }
+    | undefined;
+  if (superseded?.reason !== "harness_backup_restored_elsewhere") return false;
+  if (
+    typeof superseded.supersededByRunId !== "string" ||
+    !superseded.supersededByRunId ||
+    typeof superseded.supersededByProviderLeaseId !== "string" ||
+    !superseded.supersededByProviderLeaseId
+  ) {
+    return true;
+  }
+  if (superseded.supersededByRunId === input.currentRunId) {
+    if (superseded.supersededByProviderLeaseId !== input.targetProviderLeaseId) return true;
+  } else {
+    const [claimRun] = await db
+      .select({ status: heartbeatRuns.status })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, superseded.supersededByRunId)))
+      .limit(1);
+    if (!claimRun || !TERMINAL_SOURCE_RUN_STATUSES.has(claimRun.status)) return true;
+  }
+  const targetLeases = await db
+    .select({ metadata: environmentLeases.metadata })
+    .from(environmentLeases)
+    .where(and(
+      eq(environmentLeases.companyId, lease.companyId),
+      eq(environmentLeases.providerLeaseId, superseded.supersededByProviderLeaseId),
+    ));
+  return targetLeases.some(row =>
+    readNativeHarnessBackupStamp(row.metadata?.nativeHarnessBackup, superseded.supersededByProviderLeaseId as string) !== null);
+}
 
 /**
  * A warm reusable lease whose run has ended and that no run holds. Its sandbox
@@ -133,17 +165,31 @@ const TERMINAL_SOURCE_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled"
  * caller's later-work check proves none did after the backup. A pending
  * workspace export or cleanup on the allocation keeps it ambiguous.
  */
-async function idleWarmSourceRetiresBackup(db: Db, lease: typeof environmentLeases.$inferSelect, currentRunId: string) {
-  if (lease.leasePolicy !== "reuse_by_environment" || !["released", "retained"].includes(lease.status)
-    || !lease.heartbeatRunId || lease.heartbeatRunId === currentRunId
-    || lease.metadata?.pendingCleanupInFlight === true
+async function idleWarmSourceRetiresBackup(
+  db: Db,
+  lease: typeof environmentLeases.$inferSelect,
+  input: { currentRunId: string; targetProviderLeaseId?: string | null },
+) {
+  if (await priorRestoreClaimStillHolds(db, lease, input)) return false;
+  const idleRetainedOrReleased = ["released", "retained"].includes(lease.status)
+    && lease.metadata?.pendingCleanupInFlight !== true;
+  const stopOnlyPending = lease.status === "pending_cleanup"
+    && !hasNativeWorkspaceExportResume(lease)
+    && readStopOnlyCleanup(lease) !== null;
+  const recoveryDestroyPending = lease.status === "pending_cleanup"
+    && !hasNativeWorkspaceExportResume(lease)
+    && lease.metadata?.pendingCleanupInFlight !== true
+    && Object.hasOwn(lease.metadata ?? {}, "workspaceRecoveryCleanup");
+  if (lease.leasePolicy !== "reuse_by_environment"
+    || (!idleRetainedOrReleased && !stopOnlyPending && !recoveryDestroyPending)
+    || !lease.heartbeatRunId || lease.heartbeatRunId === input.currentRunId
     // A restore hold or a pending shutdown settlement still protects the files; reuse skips these too.
     || Object.hasOwn(lease.metadata ?? {}, LEGACY_WORKSPACE_RECOVERY_KEY)
     || (lease.metadata?.legacyShutdownWorkspaceSettlement as { state?: unknown } | undefined)?.state === "pending") return false;
   const [run] = await db.select({ sourceRunStatus: heartbeatRuns.status }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, lease.heartbeatRunId))).limit(1);
   if (!run || !TERMINAL_SOURCE_RUN_STATUSES.has(run.sourceRunStatus)) return false;
-  return !await nativeWorkspaceExportPendingForResource(db, lease, currentRunId);
+  return !await nativeWorkspaceExportPendingForResource(db, lease, input.currentRunId);
 }
 
 /**

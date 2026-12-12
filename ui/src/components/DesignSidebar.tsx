@@ -2,8 +2,9 @@ import type { Issue } from "@paperclipai/shared";
 import { Boxes, CircleCheck, CirclePlus, FolderOpen, History, LayoutDashboard, MessageCircle, Package, Repeat, Search, Unplug, Users } from "lucide-react";
 import { useCompany } from "@/context/CompanyContext";
 import { SidebarAccountMenu } from "./SidebarAccountMenu";
+import { SidebarConnectApps } from "./SidebarConnectApps";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
-import { SidebarNavExpandedProvider, SidebarNavItem } from "./SidebarNavItem";
+import { SidebarNavItem } from "./SidebarNavItem";
 import { SidebarSection } from "./SidebarSection";
 import { RecentTaskNavItem, recentTaskPathRef } from "./RecentTaskNavItem";
 import { TruncatedTextMarqueeProvider } from "./TruncatedText";
@@ -15,13 +16,13 @@ import { useScrollbarWhileScrolling } from "./side-panel/use-scrollbar-while-scr
 export type DesignSidebarRecentTask = Pick<Issue, "id" | "companyId" | "identifier" | "title">;
 
 /** Shared staged sidebar. The caller supplies company-scoped recent tasks and actions. */
-export function DesignSidebar({ onNewTask, recentTasks = [] }: { onNewTask: () => void; recentTasks?: readonly DesignSidebarRecentTask[] }) {
+export function DesignSidebar({ onNewTask, recentTasks = [], open = true }: { onNewTask: () => void; recentTasks?: readonly DesignSidebarRecentTask[]; open?: boolean }) {
   const { selectedCompany } = useCompany();
   const root = `/${selectedCompany?.issuePrefix ?? "PAP"}`;
   const companyRecentTasks = recentTasks.filter(task => task.companyId === selectedCompany?.id);
   const handleRecentScroll = useScrollbarWhileScrolling();
   return (
-    <FlyoutAppearanceProvider><TruncatedTextMarqueeProvider><SidebarNavExpandedProvider>
+    <FlyoutAppearanceProvider><TruncatedTextMarqueeProvider>
       <div className="design-sidebar">
         <div className="design-sidebar-brand">
           <SidebarCompanyMenu showChevron={false} />
@@ -42,7 +43,7 @@ export function DesignSidebar({ onNewTask, recentTasks = [] }: { onNewTask: () =
           <SidebarSection label="Org">
             <SidebarNavItem className="design-sidebar-item" to={`${root}/agents`} label="Agents" icon={Users} />
             <SidebarNavItem className="design-sidebar-item" to={`${root}/skills`} label="Skills" icon={Boxes} />
-            <SidebarNavItem className="design-sidebar-item" to={`${root}/apps`} label="Connectors" icon={Unplug} />
+            <SidebarNavItem className="design-sidebar-item" to={`${root}/apps`} label="Plugins" icon={Unplug} />
             <SidebarNavItem className="design-sidebar-item" to={`${root}/activity`} label="Audit" icon={History} />
           </SidebarSection>
           {companyRecentTasks.length > 0 ? <div className="design-sidebar-recents">
@@ -53,8 +54,9 @@ export function DesignSidebar({ onNewTask, recentTasks = [] }: { onNewTask: () =
             </SidebarSection>
           </div> : null}
         </nav>
-        <div className="design-sidebar-account"><SidebarAccountMenu forceExpanded /></div>
+        <SidebarConnectApps paused={!open} />
+        <div className="design-sidebar-account"><SidebarAccountMenu /></div>
       </div>
-    </SidebarNavExpandedProvider></TruncatedTextMarqueeProvider></FlyoutAppearanceProvider>
+    </TruncatedTextMarqueeProvider></FlyoutAppearanceProvider>
   );
 }

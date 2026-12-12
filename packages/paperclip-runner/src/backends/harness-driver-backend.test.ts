@@ -419,6 +419,29 @@ describe("HarnessDriverBackend", () => {
     }, { signal: new AbortController().signal })).resolves.toEqual({
       recovered: false, reason: "Error: PRP command run.attach failed", failureClass: PROVIDER_STATE_INCOMPATIBLE,
     });
+
+    const mismatchError = Object.assign(
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+      {
+        data: { schema: "paperclip/environment-task-error-code/v1", errorCode: "runner_revision_mismatch" },
+        pluginTaskError: { operation: "prepare", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    const mismatchBackend = new HarnessDriverBackend({
+      ...driver,
+      recoverSession: async () => {
+        const result = { recovered: false, reason: String(mismatchError) };
+        Object.defineProperty(result, "cause", { value: mismatchError, enumerable: false });
+        return result;
+      },
+    });
+    const forwarded = await mismatchBackend.recoverSession({
+      backendKind: "runner", driverKind: "fake", sessionId: "driver-1", providerSessionId: "provider-1",
+      providerIdentity,
+      identity: { runId: "run-2", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" },
+    }, { signal: new AbortController().signal });
+    expect(forwarded).toEqual({ recovered: false, reason: String(mismatchError) });
+    expect(forwarded.cause).toBe(mismatchError);
   });
 
   it("builds a native snapshot from the driver's boundary snapshot only when asked for that sequence", async () => {
@@ -1264,6 +1287,41 @@ describe("HarnessDriverBackend", () => {
     await expect(iterator.next()).resolves.toMatchObject({ done: true });
     await expect(session.result()).resolves.toBeNull();
     await expect(session.snapshot()).resolves.toMatchObject({ terminal: { runTerminalState: "cancelled" } });
+  });
+
+  it.each([
+    { title: "a Stop", stop: true, terminal: { turnTerminalState: "cancelled", runTerminalState: "cancelled", reportedWorkDisposition: "yielded" } },
+    { title: "anything else", stop: false, terminal: null },
+  ])("records how a wait for the provider's own next turn ended when $title ends it", async ({ stop, terminal }) => {
+    let end!: () => void;
+    const ended = new Promise<void>(resolve => { end = resolve; });
+    class WaitingSession extends FakeHarnessSession {
+      override async *events() {
+        yield prpEvent(1, "turn.completed", { status: "completed", awaitingProviderTurn: true });
+        await ended;
+        yield prpEvent(2, "item.completed", { kind: "interrupt_acknowledgement", status: "provider_turn_wait_ended" });
+      }
+      async interrupt() { end(); }
+      override async snapshot(): Promise<PersistedHarnessSession> {
+        return { ...(await super.snapshot()), semanticResult: null, activeTurnId: null, awaitingProviderTurn: true };
+      }
+    }
+    const backend = new HarnessDriverBackend({ ...driver, async openSession() { return new WaitingSession(); } });
+    const session = await backend.openSession({
+      identity: { runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" },
+      workingDirectory: "/workspace",
+    });
+    const iterator = session.events()[Symbol.asyncIterator]();
+    await iterator.next();
+    await expect(session.snapshot()).resolves.toMatchObject({ terminal: null, awaitingProviderTurn: true });
+    if (stop) await cancelSession(session, { reason: "operator stop", signal: new AbortController().signal }).cleanup;
+    else end();
+    await expect(iterator.next()).resolves.toMatchObject({ value: { eventType: "item.completed", sourceSeq: 2 } });
+    const saved = await session.snapshot();
+    if (terminal) expect(saved.terminal).toMatchObject(terminal);
+    else expect(saved.terminal).toBeNull();
+    expect(saved.awaitingProviderTurn).toBe(stop ? undefined : true);
+    await expect(session.result()).resolves.toBeNull();
   });
 
   it("does not synthesize a fallback after explicit run cancellation", async () => {

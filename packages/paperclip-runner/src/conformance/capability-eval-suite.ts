@@ -149,7 +149,7 @@ async function readInventory(): Promise<CapabilityEvalInventory> {
 
 function assertInventory(inventory: CapabilityEvalInventory): void {
   const groups = new Set(inventory.rows.map((row) => row.group));
-  if (inventory.schemaVersion !== 2 || inventory.rows.length !== 106 || groups.size !== 16) {
+  if (inventory.schemaVersion !== 2 || inventory.rows.length !== 103 || groups.size !== 16) {
     throw new Error(`Capability eval inventory mismatch: rows=${inventory.rows.length}, groups=${groups.size}, schema=${inventory.schemaVersion}`);
   }
   const ids = new Set(inventory.rows.map((row) => row.id));

@@ -1,3 +1,4 @@
+import type { NativeTaskSessionPublicationContext } from "../native-runtime/native-task-session-publication.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
 import { readContextCompactionRequest } from "../context-compaction.js";
 import { remoteWorkspaceFailureCause } from "../remote-workspace-transport.js";
@@ -14,6 +15,7 @@ import { readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-wor
 import { environmentService } from "../environments.js";
 import { writeExecutionControl } from "../execution-control-notifications.js";
 import { inspectPluginWorkspaceForFinalization } from "../native-runtime/native-plugin-workspace-finalization.js";
+import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { drainRunPreparationPhases, measureRunPhase } from "../execution-preparation-timing.js";
 import { parseNativeSessionGoalControl } from "./scheduling.js";
@@ -60,6 +62,7 @@ import { heartbeatRuns, nativeRunFinalizations, workspaceOperations } from "@pap
 import { conflict } from "../../errors.js";
 import { getStartupTraceContext } from "../../instrumentation.js";
 import { logger } from "../../middleware/logger.js";
+import { reserveLiveNativeFinalization } from "../native-runtime/live-native-finalization.js";
 import {
   buildNativeProviderEnvironment,
   executePaperclipNativeSession,
@@ -111,6 +114,31 @@ import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { resolvePluginWorkspaceFinalization } from "../plugin-workspaces.js";
 import type { RealizedExecutionWorkspace } from "../workspace-runtime.js";
 import type { reserveWarmNativeInstructionDirectory } from "../native-runtime/index.js";
+
+const MANAGED_AI_HOME_ENV_KEYS = ["CODEX_HOME", "GROK_HOME", "GEMINI_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME"] as const;
+
+export function resolveManagedAiCredentialHome(
+  managedAiRuntime: Pick<NonNullable<HeartbeatRuntimeExecutionInput["config"]["managedAiRuntime"]>, "config"> & { home?: unknown } | undefined,
+  provider?: NativeExecutionInput["provider"],
+): string | undefined {
+  if (!managedAiRuntime) return undefined;
+  const env = parseObject(managedAiRuntime.config?.env);
+  const preferredKey = provider?.kind === "acpx" && provider.agent === "grok"
+    ? "GROK_HOME"
+    : provider?.kind === "acpx" && provider.agent === "antigravity"
+      ? "GEMINI_HOME"
+      : "CODEX_HOME";
+  const preferred = env[preferredKey];
+  if (typeof preferred === "string" && preferred.trim()) return preferred;
+  if (typeof managedAiRuntime.home === "string" && managedAiRuntime.home.trim()) {
+    return path.join(managedAiRuntime.home, "provider");
+  }
+  for (const key of MANAGED_AI_HOME_ENV_KEYS) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  return undefined;
+}
 
 type Selection = HeartbeatRuntimeSelectionInput;
 type Selected = Extract<HeartbeatRuntimeSelectionResult, { selected: true }>;
@@ -208,6 +236,7 @@ export interface HeartbeatRuntimeExecutionInput {
   effects: {
     onUsageCaptureReady: (persistFailure: () => Promise<void>) => void;
     onNativeDispatchStarted: () => void;
+    onTaskSessionPublicationReady: (context: NativeTaskSessionPublicationContext | undefined) => void;
     onLegacyAdapterEntered: () => void;
     onWorkspaceRestoreFailure: (evidence: Record<string, unknown>) => void;
     onProviderResourceDisposition: (disposition: ProviderResourceDisposition) => void;
@@ -547,6 +576,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   const runGoalControlRequestId = readNonEmptyString(
     context.goalControlRequestId,
   );
+  // The runner posts its accepted result before it returns. Keep the recovery
+  // workers off this run until this heartbeat has finished it.
+  const releaseLiveNativeFinalization = nativeRuntimeResolution.kind === "native"
+    ? reserveLiveNativeFinalization(db, { companyId: run.companyId, runId: run.id, issueId: issueRef?.id })
+    : undefined;
   try {
     if (nativeRuntimeResolution.kind === "native") {
       if (!nativeExecution || !nativeRunnerInstanceId)
@@ -612,6 +646,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             ),
           }
         : undefined;
+      input.effects.onTaskSessionPublicationReady(taskSessionPublication);
       const nativeDispatchAtMs = Date.now();
       const runCreatedAtMs = run.createdAt.getTime();
       const runStartedAtMs = (run.startedAt ?? run.createdAt).getTime();
@@ -653,7 +688,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         await dispatchWithTiming(
           (markDispatchStarted) => {
             return executePaperclipNativeSession({
-              casesEnabled: context.paperclipCasesEnabled === true,
+              responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
               db,
               execution: nativeExecution,
               observability,
@@ -719,8 +754,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               billingIdentity: managedAiRuntime ? { provider: managedAiRuntime.attribution.provider, biller: managedAiRuntime.attribution.provider === "openai" ? resolveManagedOpenAiBilling(managedAiRuntime.config.managedAiRouting)?.biller ?? managedAiRuntime.attribution.provider : managedAiRuntime.attribution.provider, billingType: managedAiRuntime.attribution.method === "subscription" ? "subscription_included" : "metered_api" } : undefined,
               managedAiCredentialIdentity: managedAiRuntime?.identity,
               managedAiAccountIdentity: managedAiRuntime?.sessionIdentity,
+              ...(managedAiRuntime && "accountEmail" in managedAiRuntime && typeof managedAiRuntime.accountEmail === "string"
+                ? { managedAiAccountEmail: managedAiRuntime.accountEmail } : {}),
               managedAiCredentialWriteback: managedAiRuntime?.credentialWriteback,
-              managedAiCredentialHome: managedAiRuntime ? String((managedAiRuntime.config.env as Record<string, unknown>).CODEX_HOME) : undefined,
+              managedAiCredentialHome: resolveManagedAiCredentialHome(managedAiRuntime, nativeExecution.provider),
               outputSecrets: [...identityRedactor.secretSources, ...observabilitySecretValues(observability)],
               dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && resolvedConfig.dotWorkspaceAccess === true ? executionWorkspace.cwd : undefined,
               runnerEnvironment: {
@@ -1090,7 +1127,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     };
     if (nativeWorkspaceSync || remoteWorkspaceAuthority) {
       const owned = await measureRunPhase("execution.workspace_ownership", () => withNativeWorkspaceFinalizationOwnership({
-        db, companyId: run.companyId, runId: run.id,
+        db, companyId: run.companyId, runId: run.id, liveHeartbeat: true,
+        ...(remoteWorkspaceAuthority && nativeRuntimeResolution.kind !== "native" && persistedExecutionWorkspace
+          ? { remoteWorkspaceId: persistedExecutionWorkspace.id } : {}),
       }, completeWorkspace));
       if (!owned.acquired) throw new NativeWorkspaceFinalizationBusyError();
     } else {
@@ -1188,10 +1227,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 rows[0]?.resultId === null,
             )
         : false;
+    const failedAttachment = describeFailedAttachment(adapterErr instanceof Error ? adapterErr.message : null);
+    if (failedAttachment) await Promise.resolve(onLog("stderr", `[paperclip] ${failedAttachment}\n`)).catch(() => undefined);
     if (nativeResumeScheduled) {
       input.effects.onNativeSessionResumeScheduled();
-      const failedAttachment = describeFailedAttachment(adapterErr instanceof Error ? adapterErr.message : null);
-      if (failedAttachment) await Promise.resolve(onLog("stderr", `[paperclip] ${failedAttachment}\n`)).catch(() => undefined);
       throw new NativeSessionResumeScheduledError(adapterErr);
     }
     // Adapter (or its restore finally) threw — or the finalize record
@@ -1250,16 +1289,45 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     // failed branch or plugin workspace check keeps the failure path.
     if (adapterFinalizeOutcome !== "succeeded") { settleAcceptedResult = false; acceptedResult = null; }
     if (nativeRuntimeResolution.kind === "native") {
+      if (settleAcceptedResult && acceptedResult) {
+        await onLog("stderr", "[paperclip] runner settlement was incomplete after the result was accepted; finalizing the accepted result\n")
+          .catch(() => undefined);
+        try {
+          await measureRunPhase("execution.native_finalize", () => finalizeNativeRun({
+            db, runId: run.id, workspaceFinalizeStatus: "succeeded",
+          }));
+          await dispatchPendingNativeStatusWakeups({ companyId: run.companyId });
+        } catch (finalizeErr) {
+          logger.warn(
+            { err: finalizeErr, runId: run.id },
+            "native result persisted but finalization did not apply; the reconciliation loop will retry",
+          );
+        }
+        return { dispatched: true, adapterResult: acceptedResult };
+      }
       const proposedResult = await db
         .select({ resultId: nativeRunFinalizations.resultId })
         .from(nativeRunFinalizations)
         .where(eq(nativeRunFinalizations.runId, run.id))
         .limit(1)
         .then((rows) => rows[0]?.resultId ?? null);
-      if (proposedResult && (nativeWorkspaceSync || remoteWorkspaceAuthority || pluginWorkspacePlacementFailed ||
-          (pluginWorkspaceFinalizationPlan?.kind === "finalize" && pluginWorkspaceFinalizationPlan.taskLease))) {
+      const runnerTaskWorkspaceOwner = persistedExecutionWorkspace?.metadata?.runnerTaskWorkspaceOwner;
+      const usesPluginWorkspaceFinalization =
+        persistedExecutionWorkspace?.providerType === "plugin" ||
+        pluginWorkspacePlacementFailed ||
+        pluginWorkspaceFinalizationPlan !== undefined ||
+        (persistedExecutionWorkspace?.providerType === "adapter_managed" &&
+          Boolean(
+            runnerTaskWorkspaceOwner &&
+              typeof runnerTaskWorkspaceOwner === "object" &&
+              !Array.isArray(runnerTaskWorkspaceOwner),
+          ));
+      if (proposedResult && (nativeWorkspaceSync || remoteWorkspaceAuthority || usesPluginWorkspaceFinalization)) {
         const workspaceFailureMessage =
           adapterErr instanceof Error ? adapterErr.message : "";
+        const pluginRepair =
+          workspaceFailureMessage === "plugin_workspace_branch_mismatch" ||
+          workspaceFailureMessage === "plugin_workspace_owner_mismatch";
         const unrecoverable =
           workspaceFailureMessage ===
             "workspace_sync_out_unrecoverable" ||
@@ -1268,9 +1336,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           db,
           runId: run.id,
           error: new Error(
-            unrecoverable
-              ? "native_workspace_sync_out_unrecoverable"
-              : "native_workspace_sync_out_failed",
+            pluginRepair
+              ? `native_${workspaceFailureMessage}`
+              : unrecoverable
+                ? "native_workspace_sync_out_unrecoverable"
+                : "native_workspace_sync_out_failed",
           ),
           projectRunStatus: true,
           failureScope: "workspace",
@@ -1288,42 +1358,28 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             : "workspace_sync_out_failed",
         );
       }
-      if (settleAcceptedResult && acceptedResult) {
-        // Finalize exactly as a returned result would, then let the ordinary
-        // completion path settle the run, session, accounting and agent.
-        await onLog("stderr", "[paperclip] runner settlement was incomplete after the result was accepted; finalizing the accepted result\n")
-          .catch(() => undefined);
+      if (proposedResult) {
         try {
           await measureRunPhase("execution.native_finalize", () => finalizeNativeRun({
-            db, runId: run.id, workspaceFinalizeStatus: "succeeded",
+            db,
+            runId: run.id,
+            workspaceFinalizeStatus: "failed",
           }));
-          await dispatchPendingNativeStatusWakeups({ companyId: run.companyId });
+          await dispatchPendingNativeStatusWakeups({
+            companyId: run.companyId,
+          });
         } catch (finalizeErr) {
           logger.warn(
             { err: finalizeErr, runId: run.id },
-            "native result persisted but finalization did not apply; the reconciliation loop will retry",
+            "native result could not be marked workspace_failed; the reconciliation loop will retry persisted results",
           );
         }
-        return { dispatched: true, adapterResult: acceptedResult };
-      }
-      try {
-        await measureRunPhase("execution.native_finalize", () => finalizeNativeRun({
-          db,
-          runId: run.id,
-          workspaceFinalizeStatus: "failed",
-        }));
-        await dispatchPendingNativeStatusWakeups({
-          companyId: run.companyId,
-        });
-      } catch (finalizeErr) {
-        logger.warn(
-          { err: finalizeErr, runId: run.id },
-          "native result could not be marked workspace_failed; the reconciliation loop will retry persisted results",
-        );
       }
     }
     throw adapterErr;
   } finally {
+    // Never throws, so a failed cleanup below cannot keep the workers waiting.
+    await releaseLiveNativeFinalization?.();
     try {
       if (!preserveRunGatewayTokens) await revokeHeartbeatRunGatewayTokens({
         db,

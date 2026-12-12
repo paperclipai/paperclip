@@ -22,13 +22,14 @@ import { clearPrimaryAgent } from "./primary-agent.js";
 import { deleteAgentDependencies } from "./agent-deletion.js";
 import { lockAgentConfigurationInteractions, prepareAgentConfiguration, completeAgentConfiguration } from "./agent-configuration.js";
 import { prepareAgentHire, initializeAgentHire, prepareAgentHireApproval, completeAgentHireApproval } from "./agent-hiring.js";
+import { initializeDurableAgentFiles } from "./agent-file-durability.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { fenceActiveCompanyAgentStopsInTransaction as fenceActiveCompanyStops } from "../modules/agent-lifecycle/index.js";
 import { applyAgentPolicyHoldsInTransaction } from "../modules/agent-lifecycle/index.js";
 import { trackIdleWork } from "./task-admission.js";
 import { environmentService } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
-import { pluginEnvironmentRequiresAgent, pluginForAgentEnvironment } from "./plugin-environment-driver.js";
+import { environmentChangeRequiresAgentSetup, pluginEnvironmentRequiresAgent } from "./plugin-environment-driver.js";
 import { isProviderApiSetupDraft } from "./native-runtime/provider-api-placement.js";
 
 export { scheduleAgentLifecycle, processAgentLifecycle } from "../modules/agent-lifecycle/index.js";
@@ -47,11 +48,13 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
       if (bound.length && !bound.includes(companyId)) throw new lifecycle.AgentLifecycleConflict("The environment belongs to another company");
       return true;
     },
-    async environmentRequiresNewPlugin(db, environmentId, selectedPluginIds) {
-      const id = environmentId ?? (await instanceSettingsService(db).get()).defaultEnvironmentId;
-      const environment = id ? await environmentService(db).getById(id) : null;
-      const plugin = environment ? await pluginForAgentEnvironment(db, environment) : null;
-      return plugin !== null && !selectedPluginIds?.includes(plugin.id);
+    async environmentChangeRequiresSetup(db, beforeEnvironmentId, afterEnvironmentId, selectedPluginIds) {
+      const instanceDefault = async () => (await instanceSettingsService(db).get()).defaultEnvironmentId;
+      const resolve = async (id: string | null | undefined) => {
+        const resolved = id ?? await instanceDefault();
+        return resolved ? await environmentService(db).getById(resolved) : null;
+      };
+      return environmentChangeRequiresAgentSetup(db, await resolve(beforeEnvironmentId), await resolve(afterEnvironmentId), selectedPluginIds);
     },
     notifyWork: tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle),
     leaseHolder: () => currentControllerProcessStamp(),
@@ -72,6 +75,11 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
         await notifyChatInboundWakeNotices(tx, { companyId });
         await notifyBudgetResumeAgentReady(tx, agentId);
         await readmitAgentContinuations(tx, { companyId, agentId });
+        await notifyDeliveryWork(
+          tx,
+          DELIVERY_QUEUES.managedChannelPools,
+          JSON.stringify({ companyId, agentId }),
+        );
       }
     },
     reportFailure(context, error) {
@@ -93,6 +101,7 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
     completeConfiguration: completeAgentConfiguration,
     prepareHire: prepareAgentHire,
     initializeHire: initializeAgentHire,
+    initializeHeadless: initializeDurableAgentFiles,
     prepareHireApproval: prepareAgentHireApproval,
     completeHireApproval: completeAgentHireApproval,
   };
@@ -110,6 +119,13 @@ export function initializeImportedAgentConfigurationInTransaction(tx: Db, public
 export function requestAgentHireInTransaction(tx: Db, publications: ActivityPublication[],
   ...args: Parameters<ReturnType<typeof createAgentLifecycle>["requestHire"]>) {
   return lifecycle.requestAgentHireInTransaction(tx, createAgentLifecycleEffects(), publications, ...args);
+}
+
+export function createHeadlessAgentInTransaction(
+  tx: Db,
+  input: Parameters<typeof lifecycle.createHeadlessAgentInTransaction>[2],
+) {
+  return lifecycle.createHeadlessAgentInTransaction(tx, createAgentLifecycleEffects(), input);
 }
 
 function trackedDriver(driver: lifecycle.LifecycleDriver): lifecycle.LifecycleDriver {

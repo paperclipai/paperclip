@@ -1,6 +1,7 @@
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
 
 const mockRegistry = vi.hoisted(() => ({
   getById: vi.fn(),
@@ -51,6 +52,7 @@ async function createApp(
     jobDeps?: unknown;
     toolDeps?: unknown;
     bridgeDeps?: unknown;
+    toolGatewayDeps?: unknown;
     captureJsonContext?: (context: unknown, body: unknown) => void;
   } = {},
 ) {
@@ -87,6 +89,7 @@ async function createApp(
     undefined,
     routeOverrides.toolDeps as never,
     routeOverrides.bridgeDeps as never,
+    routeOverrides.toolGatewayDeps as never,
   ));
   app.use(errorHandler);
 
@@ -258,7 +261,7 @@ describe("plugin install and upgrade authz", () => {
     ["enable", "post", "/api/plugins/11111111-1111-4111-8111-111111111111/enable", {}],
     ["disable", "post", "/api/plugins/11111111-1111-4111-8111-111111111111/disable", {}],
     ["config", "post", "/api/plugins/11111111-1111-4111-8111-111111111111/config", { configJson: {} }],
-  ] as const)("rejects plugin %s for non-admin board users", async (_name, method, path, body) => {
+  ] as const)("rejects plugin %s for non-admin users", async (_name, method, path, body) => {
     const { app } = await createApp({
       type: "board",
       userId: "user-1",
@@ -761,6 +764,70 @@ describe("plugin tool and bridge authz", () => {
     expect(executeTool).not.toHaveBeenCalled();
   });
 
+  it("propagates ToolGatewayHttpError 403 reasonCode for agent plugin tool execution", async () => {
+    const { ToolGatewayHttpError } = await import("../services/tool-gateway.js");
+    const executePluginTool = vi.fn().mockRejectedValue(
+      new ToolGatewayHttpError(403, "Project context does not match issue context", "run_context_mismatch"),
+    );
+    const { app } = await createApp(agentActor(), {}, {
+      db: createSelectQueueDb([
+        [{ companyId: companyA }],
+        [{ companyId: companyA, agentId: agentA }],
+        [{ companyId: companyA }],
+      ]),
+      toolDeps: {
+        toolDispatcher: { listToolsForAgent: vi.fn(), getTool: vi.fn(), executeTool: vi.fn() },
+      },
+      toolGatewayDeps: {
+        toolGateway: { executePluginTool },
+      },
+    });
+
+    const res = await request(app)
+      .post("/api/plugins/tools/execute")
+      .send({
+        tool: "paperclip.example:search",
+        parameters: {},
+        runContext: { agentId: agentA, runId: runA, companyId: companyA, projectId: projectA },
+      });
+
+    expect(res.status).toBe(403);
+    expect(res.body).toMatchObject({
+      error: "Project context does not match issue context",
+      reasonCode: "run_context_mismatch",
+    });
+  });
+
+  it("normalizes omitted projectId to empty string for agent plugin tool execution via toolGatewayDeps", async () => {
+    const executePluginTool = vi.fn().mockResolvedValue({ pluginId: "paperclip.example", toolName: "search", result: { content: "ok" } });
+    const { app } = await createApp(agentActor(), {}, {
+      db: createSelectQueueDb([
+        [{ companyId: companyA }],
+        [{ companyId: companyA, agentId: agentA }],
+      ]),
+      toolDeps: {
+        toolDispatcher: { listToolsForAgent: vi.fn(), getTool: vi.fn(), executeTool: vi.fn() },
+      },
+      toolGatewayDeps: {
+        toolGateway: { executePluginTool },
+      },
+    });
+
+    const res = await request(app)
+      .post("/api/plugins/tools/execute")
+      .send({
+        tool: "paperclip.example:search",
+        parameters: {},
+        runContext: { agentId: agentA, runId: runA, companyId: companyA },
+      });
+
+    expect(res.status).toBe(200);
+    expect(executePluginTool).toHaveBeenCalledWith(expect.objectContaining({
+      tool: "paperclip.example:search",
+      runContext: { agentId: agentA, runId: runA, companyId: companyA, projectId: "" },
+    }));
+  });
+
   it.each([
     ["legacy data", "post", `/api/plugins/${pluginId}/bridge/data`, { key: "health" }],
     ["legacy action", "post", `/api/plugins/${pluginId}/bridge/action`, { key: "sync" }],
@@ -1012,6 +1079,26 @@ describe("plugin tool and bridge authz", () => {
         bridgeCode: "UNKNOWN",
       },
     });
+  });
+
+  it("reports WORKER_UNAVAILABLE when no worker is registered for the plugin", async () => {
+    readyPlugin();
+    const message = `No worker registered for plugin "${pluginId}"`;
+    const call = vi.fn().mockRejectedValue(
+      new PluginWorkerUnavailableError({ pluginId, workerStatus: null, message }),
+    );
+    const { app } = await createApp(boardActor(), {}, {
+      bridgeDeps: {
+        workerManager: { call },
+      },
+    });
+
+    const res = await request(app)
+      .post(`/api/plugins/${pluginId}/data/source-objects`)
+      .send({ companyId: companyA });
+
+    expect(res.status).toBe(502);
+    expect(res.body).toMatchObject({ code: "WORKER_UNAVAILABLE", message });
   });
 
   it("rejects manual job triggers for non-admin board users", async () => {

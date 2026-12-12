@@ -70,9 +70,10 @@ describe("ACPX runtime sandbox", () => {
     const config = join(providerHome, agent === "claude" ? "settings.json" : "config.toml");
     const contents = agent === "claude" ? '{"permissions":{"ask":["Bash"]}}' : 'approval_policy = "never"';
     await writeFile(config, contents);
-    const environment = { HOME: home, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured", PATH: "/usr/bin:/bin" };
+    const environment = { HOME: home, XDG_CACHE_HOME: join(home, "custom-cache"), PAPERCLIP_RUNNER_HOME_MODE: "preconfigured", PATH: "/usr/bin:/bin" };
     for (let attempt = 0; attempt < 2; attempt++) {
       const sandbox = await prepareAcpxRuntimeSandbox({ binding: fixture.binding, agent, environment });
+      expect(sandbox.launchEnvironment.XDG_CACHE_HOME).toBe(environment.XDG_CACHE_HOME);
       expect(sandbox.homeDirectory).toBe(await realpath(home));
       expect(sandbox.agentHomeDirectory).toBe(await realpath(providerHome));
       expect(sandbox.launchEnvironment.PAPERCLIP_ACPX_ISOLATED_CONTEXT).toBeUndefined();
@@ -180,6 +181,59 @@ describe("ACPX runtime sandbox", () => {
     expect(JSON.parse(await readFile(settings, "utf8"))).toEqual({ auth: { type: "gemini-api-key" } });
     expect((await stat(settings)).mode & 0o777).toBe(0o600);
     expect(JSON.stringify(sandbox.persistedEnvironment)).not.toContain("bound-key");
+  });
+
+  it("writes useG1Credits=true by default and useG1Credits=false when disabled for Antigravity Google sign-in", async () => {
+    const fixture = await sandboxFixture("antigravity");
+    const defaultSandbox = await prepareAcpxRuntimeSandbox({
+      binding: fixture.binding,
+      agent: "antigravity",
+      environment: {
+        PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: JSON.stringify({ refresh_token: "fixture-token" }),
+      },
+    });
+    await defaultSandbox.initializeOwnedConfiguration?.();
+    const defaultCliSettings = join(defaultSandbox.agentHomeDirectory, "antigravity-cli/settings.json");
+    expect(JSON.parse(await readFile(defaultCliSettings, "utf8"))).toEqual({ useG1Credits: true });
+    expect((await stat(defaultCliSettings)).mode & 0o777).toBe(0o600);
+    const defaultConfig = join(defaultSandbox.agentHomeDirectory, "config/config.json");
+    expect(JSON.parse(await readFile(defaultConfig, "utf8"))).toEqual({ userSettings: { useAiCredits: true } });
+    expect((await stat(defaultConfig)).mode & 0o777).toBe(0o600);
+
+    // Seed unrelated top-level and userSettings keys and verify they survive when toggling useAiCredits off.
+    await writeFile(
+      defaultConfig,
+      `${JSON.stringify({ theme: "dark", userSettings: { telemetry: false, useAiCredits: true } })}\n`,
+    );
+
+    const disabledSandbox = await prepareAcpxRuntimeSandbox({
+      binding: fixture.binding,
+      agent: "antigravity",
+      environment: {
+        PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: JSON.stringify({
+          refresh_token: "fixture-token",
+          paperclip: { usePaidCredits: false },
+        }),
+      },
+    });
+    await disabledSandbox.initializeOwnedConfiguration?.();
+    const disabledCliSettings = join(disabledSandbox.agentHomeDirectory, "antigravity-cli/settings.json");
+    expect(JSON.parse(await readFile(disabledCliSettings, "utf8"))).toEqual({ useG1Credits: false });
+    const disabledConfig = join(disabledSandbox.agentHomeDirectory, "config/config.json");
+    expect(JSON.parse(await readFile(disabledConfig, "utf8"))).toEqual({
+      theme: "dark",
+      userSettings: { telemetry: false, useAiCredits: false },
+    });
+
+    // Replace config.json with a symlink and verify initialization does not follow or mutate its target.
+    const unrelatedTarget = join(fixture.root, "unrelated-config.json");
+    await writeFile(unrelatedTarget, JSON.stringify({ secret: "do-not-import" }));
+    await rm(disabledConfig);
+    await symlink(unrelatedTarget, disabledConfig);
+    await defaultSandbox.initializeOwnedConfiguration?.();
+    expect((await lstat(disabledConfig)).isSymbolicLink()).toBe(false);
+    expect(JSON.parse(await readFile(unrelatedTarget, "utf8"))).toEqual({ secret: "do-not-import" });
+    expect(JSON.parse(await readFile(disabledConfig, "utf8"))).toEqual({ userSettings: { useAiCredits: true } });
   });
 
   it.each(["claude-sonnet-5", "sonnet", "custom-deployment-id"])(

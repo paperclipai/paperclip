@@ -289,7 +289,10 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
 
   it.each(["local_file", "s3_segments"])("returns 404 for private %s run content and metadata-only list stubs", async (logStore) => {
     const fixture = await seedFixture();
-    await db.update(heartbeatRuns).set({ logStore }).where(eq(heartbeatRuns.id, fixture.privateRunId));
+    await db.update(heartbeatRuns).set({
+      logStore,
+      contextSnapshot: { issueId: fixture.issueId, title: "Confidential email triage", source: "routine.dispatch" },
+    }).where(eq(heartbeatRuns.id, fixture.privateRunId));
     const app = createApp(fixture.companyId, fixture.otherAgentId);
 
     for (const path of [
@@ -325,6 +328,12 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const summarizedStub = summarizedHistory.body.find((run: { id: string }) => run.id === fixture.privateRunId);
     expect(summarizedStub).toMatchObject({ redacted: true, durationMs: 60_000, costUsd: 0.42 });
     expect(summarizedStub.usageJson).toMatchObject({ inputTokens: 11, outputTokens: 7 });
+    expect(summarizedStub).not.toHaveProperty("triggeredByRoutine");
+
+    const readableHistory = await request(createApp(fixture.companyId, fixture.grantedAgentId))
+      .get(`/api/companies/${fixture.companyId}/heartbeat-runs?summary=true`).expect(200);
+    const readableRun = readableHistory.body.find((run: { id: string }) => run.id === fixture.privateRunId);
+    expect(readableRun).toMatchObject({ issueId: fixture.issueId, triggeredByRoutine: true });
 
     const live = await request(app).get(`/api/companies/${fixture.companyId}/live-runs`);
     expect(live.status).toBe(200);
@@ -365,6 +374,26 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
       .where(eq(heartbeatRuns.id, f.maintenanceRunId));
     const recovered = await request(app).get(path).expect(200);
     expect(recovered.body.map((run: { id: string }) => run.id)).toEqual([timeoutId]);
+  });
+
+  it("resolves a long submitted request through paginated run events only for authorized readers", async () => {
+    const fixture = await seedFixture();
+    const text = JSON.stringify({ schema: "paperclip.native-model-envelope.v3", task: { prompt: `${"earlier context ".repeat(1500)}current request after 8 KiB` } });
+    await db.insert(heartbeatRunEvents).values({
+      companyId: fixture.companyId, runId: fixture.privateRunId, agentId: fixture.ownerAgentId,
+      seq: 2, eventType: "turn.submitted", stream: "system",
+      payload: { prpEvent: { turnId: "turn-reference", eventType: "turn.submitted", payload: { text } } },
+    });
+    const reference = `/api/heartbeat-runs/${fixture.privateRunId}/events`;
+    for (const agentId of [fixture.ownerAgentId, fixture.grantedAgentId]) {
+      const app = createApp(fixture.companyId, agentId);
+      const first = await request(app).get(`${reference}?limit=1`).expect(200);
+      expect(first.body).toHaveLength(1);
+      const next = await request(app).get(`${reference}?afterSeq=${first.body[0].seq}&limit=1`).expect(200);
+      expect(next.body[0].payload.prpEvent).toMatchObject({ turnId: "turn-reference", payload: { text } });
+    }
+    await request(createApp(fixture.companyId, fixture.otherAgentId)).get(reference).expect(404);
+    await request(createApp(randomUUID(), fixture.otherAgentId)).get(reference).expect(404);
   });
 
   it("returns full private-run content to the owner and an explicitly granted agent", async () => {

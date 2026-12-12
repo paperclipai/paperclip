@@ -45,9 +45,21 @@ function words(text: string): string[] {
 }
 
 function dedicatedTools(method: string, path: string): string[] {
+  if (/\/companies\/\{[^}]+\}\/record-databases$/.test(path)) return method === "GET" ? ["list_record_databases"] : method === "POST" ? ["create_record_database"] : [];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/folders\/rename$/.test(path) && method === "POST") return ["update_record_database"];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}$/.test(path)) return method === "GET" ? ["get_record_database"] : method === "PATCH" ? ["update_record_database"] : [];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/(columns|views|permissions)(\/\{[^}]+\})?$/.test(path)) {
+    return method === "GET" ? ["get_record_database"] : ["update_record_database"];
+  }
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/records$/.test(path)) return method === "GET" ? ["query_records"] : [];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/records\/query$/.test(path)) return ["query_records"];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/records\/upsert$/.test(path)) return ["upsert_record"];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/records\/\{[^}]+\}$/.test(path) && method === "GET") return ["get_record"];
+  if (/\/companies\/\{[^}]+\}\/records\/\{[^}]+\}$/.test(path)) return method === "GET" ? ["get_record"] : ["update_record"];
+  if (/\/companies\/\{[^}]+\}\/records\/\{[^}]+\}\/(document|relations|issues)(\/\{[^}]+\})?$/.test(path)) return ["update_record"];
+  if (/\/companies\/\{[^}]+\}\/records\/\{[^}]+\}\/attachments(\/\{[^}]+\})?$/.test(path)) return method === "POST" ? ["attach_record_file"] : ["update_record"];
+  if (/\/issues\/\{[^}]+\}\/records$/.test(path) && method === "GET") return ["query_records"];
   if (method === "POST" && path === "/api/agents/me/chat/messages") return ["send_chat_message"];
-  if (/\/companies\/\{[^}]+\}\/workflows$/.test(path)) return method === "GET" ? ["list_workflows"] : method === "POST" ? ["create_workflow"] : [];
-  if (/\/workflows\/\{[^}]+\}$/.test(path)) return method === "GET" ? ["read_workflow"] : method === "PATCH" ? ["update_workflow"] : [];
   if (/\/issues\/\{[^}]+\}\/title$/.test(path) && method === "PUT") return ["set_task_title"];
   if (/\/agents\/\{[^}]+\}\/instructions-bundle\/file$/.test(path)) return method === "GET" ? ["read_agent_instructions"] : method === "PUT" ? ["update_agent_instructions"] : [];
   if (/\/agents\/\{[^}]+\}\/instructions-bundle\/history$/.test(path) && method === "GET") return ["get_agent_instruction_history"];
@@ -55,13 +67,25 @@ function dedicatedTools(method: string, path: string): string[] {
   if (/\/agents\/\{[^}]+\}\/instructions-bundle\/restore$/.test(path) && method === "POST") return ["restore_agent_instructions"];
   if (/\/companies\/\{[^}]+\}\/skills$/.test(path) && method === "POST") return ["create_skill"];
   if (/\/companies\/\{[^}]+\}\/skills\/\{[^}]+\}\/files$/.test(path) && method === "PATCH") return ["update_skill"];
+  if (/\/companies\/\{[^}]+\}\/skills\/\{[^}]+\}$/.test(path) && method === "PATCH") return ["update_skill_details"];
   if (/\/companies\/\{[^}]+\}\/agent-hires$/.test(path) && method === "POST") return ["hire_agent"];
   if (/\/projects$/.test(path)) return method === "GET" ? ["list_projects"] : method === "POST" ? ["create_project"] : [];
   if (/\/project-repositories$/.test(path) && method === "GET") return ["list_project_repositories"];
+  if (/\/companies\/\{[^}]+\}\/routines$/.test(path) && method === "GET") return ["list_routines"];
+  if (/\/routines\/\{[^}]+\}$/.test(path) && method === "PATCH") return ["update_routine"];
+  if (/\/routines\/\{[^}]+\}\/triggers$/.test(path) && method === "POST") return ["update_routine"];
+  if (/\/routine-triggers\/\{[^}]+\}$/.test(path) && method === "PATCH") return ["update_routine"];
+  if (/\/companies\/\{[^}]+\}\/responsibilities$/.test(path)) return method === "GET" ? ["list_responsibilities"] : method === "POST" ? ["create_responsibility"] : [];
+  if (/\/companies\/\{[^}]+\}\/responsibility-areas$/.test(path)) return method === "GET" ? ["list_responsibilities"] : method === "POST" ? ["create_area"] : [];
+  if (/\/responsibility-areas\/\{[^}]+\}$/.test(path)) return method === "PATCH" ? ["update_area"] : method === "DELETE" ? ["delete_area"] : [];
+  if (/\/responsibilities\/\{[^}]+\}$/.test(path)) {
+    return method === "GET" ? ["get_responsibility"] : method === "PATCH" ? ["update_responsibility"] : method === "DELETE" ? ["delete_responsibility"] : [];
+  }
+  if (/\/responsibilities\/\{[^}]+\}\/(file|links)$/.test(path) && method === "POST") return ["file_under_responsibility"];
+  if (/\/responsibilities\/\{[^}]+\}\/(unfile|links\/\{[^}]+\})$/.test(path)) return method === "POST" || method === "DELETE" ? ["remove_from_responsibility"] : [];
+  if (/\/responsibility-links\/lookup$/.test(path) && method === "GET") return ["find_responsibilities_for"];
   if (/\/issues\/\{[^}]+\}\/comments$/.test(path)) return method === "GET" ? ["get_task_history"] : ["report_progress"];
   if (/\/issues\/\{[^}]+\}\/documents/.test(path)) return method === "DELETE" ? [] : method === "GET" ? ["list_documents", "read_document", "list_document_revisions"] : ["write_document"];
-  if (/\/case-handoffs$/.test(path) && method === "POST") return ["handoff_case", "create_case"];
-  if (/\/cases\/\{[^}]+\}$/.test(path)) return method === "GET" ? ["read_case"] : method === "PATCH" ? ["update_case"] : [];
   if (/\/issues$/.test(path)) return method === "GET" ? ["search_tasks"] : ["create_task"];
   if (/\/issues\/\{[^}]+\}$/.test(path)) return method === "GET" ? ["get_task_context"] : ["reassign_task", "set_dependencies", "finish_task", "block_task", "request_review"];
   if (/\/agents$/.test(path) && method === "GET") return ["list_agents"];
@@ -121,7 +145,7 @@ export function buildRunnerApiCatalog(document: Json = buildOpenApiDocument()): 
         dedicatedToolGuidance: dedicatedTools(method, path).includes("hire_agent")
           ? "Prefer hire_agent for native teammate identity and persona fields. It fixes the reportsTo and source task context and inherits the caller's native runtime. Additional API fields use the route's existing agent permissions."
           : "Prefer an available dedicated tool for its supported fields. call_api supports the route's other operations and fields under the same agent permissions.",
-        allowedModes: operation["x-paperclip-connection-management"] ? (method === "GET" ? ["standard", "ask", "planning"] : ["standard"]) : method !== "GET" && (path.endsWith("/case-handoffs") || /\/handoffs\//.test(path)) ? ["standard"]
+        allowedModes: operation["x-paperclip-connection-management"] ? (method === "GET" ? ["standard", "ask", "planning"] : ["standard"])
           : method === "GET" || method === "HEAD" || taskTitleUpdate || readOnlyPreview ? ["standard", "ask", "planning", "skill_test"]
           : conversationalConfirmation ? ["standard", "planning", "skill_test"] : ["standard", "skill_test"],
         ...(skillReference ? { skillReference } : {}),

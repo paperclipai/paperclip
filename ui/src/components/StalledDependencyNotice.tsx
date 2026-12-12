@@ -8,6 +8,7 @@ import { queryKeys } from "../lib/queryKeys";
 import { createIssueDetailPath } from "../lib/issueDetailBreadcrumb";
 import { useTaskRetry } from "../hooks/useTaskRetry";
 import { describeError } from "../api/errors";
+import { ProviderLimitMessage } from "./ProviderLimitMessage";
 
 /**
  * Children and blockers of this task that stopped on a recovery action that
@@ -43,7 +44,7 @@ function StalledDependencyList({ entries }: { entries: IssueBlockerStalledWakeCo
     >
       <div className="flex items-center gap-1.5 font-medium">
         <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden />
-        {rows.length === 1 ? "A dependency needs the board" : `${rows.length} dependencies need the board`}
+        {rows.length === 1 ? "A dependency needs user input" : `${rows.length} dependencies need user input`}
       </div>
       <ul className="mt-1.5 space-y-1.5">
         {rows.map(({ entry, child }) => <StalledDependencyRow key={entry.recoveryAction.id} entry={entry}
@@ -73,7 +74,7 @@ function StalledDependencyRow({ entry, child, readError, isFetching, refetch }: 
       </Link>
       <span className="min-w-0 flex-1 truncate">{entry.stalledIssueTitle}</span>
       {entry.recoveryAction.nextAction ? (
-        <span className="basis-full text-xs text-amber-800 dark:text-amber-200">{entry.recoveryAction.nextAction}</span>
+        <span className="basis-full text-xs text-amber-800 dark:text-amber-200"><ProviderLimitMessage>{entry.recoveryAction.nextAction}</ProviderLimitMessage></span>
       ) : null}
       {readError && !child ? (
         <span role="alert" className="flex basis-full items-center gap-2 text-xs text-destructive">

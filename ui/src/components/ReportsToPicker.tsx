@@ -10,6 +10,15 @@ import { FlyoutAppearanceProvider, FlyoutHeader, FlyoutOptions } from "./ui/flyo
 import { Check, User } from "lucide-react";
 import { cn } from "../lib/utils";
 
+const managerNameCollator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
+
+export function reportsToPickerRows(agents: Agent[], excludeAgentIds: string[] = []): Agent[] {
+  const exclude = new Set(excludeAgentIds);
+  return agents
+    .filter((a) => a.status !== "terminated" && !exclude.has(a.id))
+    .sort((left, right) => managerNameCollator.compare(left.name, right.name));
+}
+
 export function ReportsToPicker({
   agents,
   value,
@@ -32,10 +41,8 @@ export function ReportsToPicker({
   disabledAgentIds?: string[];
 }) {
   const [open, setOpen] = useState(false);
-  const exclude = new Set(excludeAgentIds);
-  const rows = agents.filter(
-    (a) => a.status !== "terminated" && !exclude.has(a.id),
-  );
+  const rows = reportsToPickerRows(agents, excludeAgentIds);
+  const disabledIds = new Set(disabledAgentIds);
   const current = value ? agents.find((a) => a.id === value) : null;
   const terminatedManager = current?.status === "terminated";
   const unknownManager = Boolean(value && !current);
@@ -116,8 +123,8 @@ export function ReportsToPicker({
             type="button"
             key={a.id}
             aria-pressed={a.id === value}
-            disabled={disabledAgentIds.includes(a.id)}
-            title={disabledAgentIds.includes(a.id) ? "Would create a reporting loop" : undefined}
+            disabled={disabledIds.has(a.id)}
+            title={disabledIds.has(a.id) ? "Would create a reporting loop" : undefined}
             className={cn(
               "flex items-center gap-2 w-full min-w-0 px-2 py-1.5 text-xs rounded hover:bg-accent/50 overflow-hidden disabled:opacity-50 disabled:cursor-not-allowed",
               a.id === value && "bg-accent",

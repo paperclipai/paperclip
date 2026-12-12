@@ -75,24 +75,6 @@ inaccessible issue, another company, and company-wide audit.
 Gaps: Audit export and raw activity creation have extra restrictions; do not
 equate them with issue activity reading. Live sandbox access remains unverified.
 
-Working-tree case history update (2026-10-20): the all-actors Audit endpoint
-accepts case resource/action/date filters for ordinary company readers who can
-read those cases. Agent, responsible-person and run attribution filters still
-require `audit:view_agent_actions`; the basic tier still strips those fields and
-details. `case_events` mutations lacking an activity-log counterpart are merged
-with logged case events before the retained-source permission predicate and
-cursor limit. Case snippets are enriched only after that filter. Missing,
-inaccessible and other-company cases return no rows; exact identifiers are
-case-insensitive. The raw company activity API remains its existing stored-log
-view.
-
-Local verification: real temporary-Postgres
-[audit route regressions](../../server/src/__tests__/agent-action-audit-routes.test.ts)
-cover historical creation/fields, UUID/identifier filters, one-row cursor
-pagination, hidden private sources, and duplicate handoff suppression. This is
-local transport/database evidence, not a deployed agent run or a sandbox bridge
-qualification.
-
 ## `runs`
 
 Capability ID: `activity/runs`.
@@ -131,10 +113,10 @@ Run-only selection lists at most 20 actions; action selection observes current
 recorded-source identity with an eight-lease ceiling. This path does not run
 read revalidation, mutate recovery/Retry state, call providers or inspect files.
 Only closed reason/policy values supplement the existing recorded failure;
-the observation is neither historical cause nor permission to execute. Local
-[HTTP/database regressions](../../server/src/services/workspace-recovery-source.test.ts)
-cover exact selection, foreign action denial, reused allocations, redaction,
-bounded lookup and unchanged persisted state. Deployed agent use is unverified.
+the observation is neither historical cause nor permission to execute. Canonical
+workspace recovery coverage lives in
+[workspace recovery admission](../../server/src/services/workspace-recovery-admission.test.ts)
+and [remote workspace integration](../../server/src/services/remote-workspaces.integration.test.ts). Deployed agent use is unverified.
 
 Evidence: `source-only` — scoped review of `f10210990a3c9cad1a4359318388f237de3169dd`:
 [run routes](../../server/src/routes/agents.ts),

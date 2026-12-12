@@ -206,6 +206,27 @@ function verifyGeneration() {
     process.exit(46);
   }
 }
+function awaitExitingProcess() {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  const until = Date.now() + 1000;
+  while (Date.now() < until) {
+    let state;
+    try {
+      const stat = fs.readFileSync("/proc/" + pid + "/stat", "utf8");
+      state = stat.slice(stat.lastIndexOf(") ") + 2).trim().split(/\s+/)[0];
+    } catch (error) {
+      if (error.code === "ENOENT") process.exit(45);
+      return;
+    }
+    if (state === "Z" || state === "X" || state === "x") process.exit(45);
+    try { process.kill(Number(pid), 0); }
+    catch (error) {
+      if (error.code === "ESRCH") process.exit(45);
+      return;
+    }
+    Atomics.wait(pause, 0, 0, 50);
+  }
+}
 requireLiveProcess();
 const commandPath = "/proc/" + pid + "/cmdline";
 if (process.platform !== "linux" && !expectedGeneration && !fs.existsSync(commandPath)) process.exit(0);
@@ -219,6 +240,7 @@ catch (error) {
 if (expectedGeneration) verifyGeneration();
 if (!args.includes("--runner-id") || !args.includes(runnerId)) {
   requireLiveProcess();
+  if (expectedGeneration && args.join("") === "") awaitExitingProcess();
   process.exit(48);
 }
 ' "$pid" "$expected_runner_id"` + ' "${5:-}"',
@@ -241,4 +263,58 @@ export function remoteRecoveryProbeReason(stage: RemoteRunnerRecoveryDiagnostic[
     if (exitCode === 48) return "process_runner_id_missing";
   }
   return "probe_failed";
+}
+
+export type SettledRemoteRunnerExitPolicy =
+  | "suspended"
+  | "fresh_start"
+  | "fresh_bootstrap"
+  | "warm_settled";
+
+export function runnerStateAllowsFreshStart(state: Record<string, unknown>): boolean {
+  return ["ready", "suspended", "connecting"].includes(String(state.lifecycle))
+    && state.pendingTerminalDelivery == null && state.pendingProviderCleanup == null && state.warmTransition == null;
+}
+
+export function diagnosticMatchesSettledRunnerExit(
+  diagnostic: RemoteRunnerRecoveryDiagnostic,
+  policy: SettledRemoteRunnerExitPolicy,
+): boolean {
+  if (diagnostic.stage !== "process_verification" || diagnostic.reason !== "process_not_running") {
+    return false;
+  }
+  switch (policy) {
+    case "fresh_bootstrap":
+      return exitedRunnerRequestedFreshBootstrap(diagnostic);
+    case "fresh_start":
+      return true;
+    case "suspended":
+      return diagnostic.runnerLifecycle === "suspended" && diagnostic.runnerSettled === true;
+    case "warm_settled":
+      return diagnostic.runnerSettled === true && (
+        diagnostic.runnerLifecycle === "ready"
+        || diagnostic.runnerLifecycle === "suspended"
+        || exitedRunnerRequestedFreshBootstrap(diagnostic)
+      );
+  }
+}
+
+export function runnerStateMatchesSettledExitPolicy(
+  state: Record<string, unknown>,
+  policy: SettledRemoteRunnerExitPolicy,
+): boolean {
+  switch (policy) {
+    case "fresh_bootstrap":
+      return runnerStateRequestsFreshBootstrap(state);
+    case "fresh_start":
+      return runnerStateAllowsFreshStart(state);
+    case "suspended":
+      return state.lifecycle === "suspended" && describeExitedRemoteRunner(state).runnerSettled === true;
+    case "warm_settled":
+      return describeExitedRemoteRunner(state).runnerSettled === true && (
+        state.lifecycle === "ready"
+        || state.lifecycle === "suspended"
+        || runnerStateRequestsFreshBootstrap(state)
+      );
+  }
 }

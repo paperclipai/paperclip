@@ -4,6 +4,8 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { approvalsApi } from "../api/approvals";
+import { accessApi } from "../api/access";
+import { buildCompanyUserProfileMap } from "../lib/company-members";
 import { agentsApi } from "../api/agents";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -17,6 +19,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { CheckCircle2, ChevronRight, Sparkles } from "lucide-react";
 import type { ApprovalComment } from "@paperclipai/shared";
 import { MarkdownBody } from "../components/MarkdownBody";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 export function ApprovalDetail() {
   const { approvalId } = useParams<{ approvalId: string }>();
@@ -41,6 +45,13 @@ export function ApprovalDetail() {
     queryFn: () => approvalsApi.listComments(approvalId!),
     enabled: !!approvalId,
   });
+
+  const { data: directory } = useQuery({
+    queryKey: queryKeys.access.companyUserDirectory(approval?.companyId ?? ""),
+    queryFn: () => accessApi.listUserDirectory(approval!.companyId),
+    enabled: !!approval?.companyId && !!comments?.some((comment) => comment.authorUserId),
+  });
+  const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
 
   const { data: linkedIssues } = useQuery({
     queryKey: queryKeys.approvals.issues(approvalId!),
@@ -231,7 +242,7 @@ export function ApprovalDetail() {
             See full request
           </button>
           {showRawPayload && (
-            <pre className="text-xs bg-muted/40 rounded-md p-3 overflow-x-auto">
+            <pre className={cn("text-xs bg-muted/40 rounded-md p-3 overflow-x-auto", ANALYTICS_MASK_CLASS)}>
               {JSON.stringify(payload, null, 2)}
             </pre>
           )}
@@ -339,7 +350,7 @@ export function ApprovalDetail() {
                     />
                   </Link>
                 ) : (
-                  <Identity name="Board" size="sm" />
+                  <Identity name={users.get(comment.authorUserId ?? "")?.label ?? "User"} avatarUrl={users.get(comment.authorUserId ?? "")?.image} size="sm" />
                 )}
                 <span className="text-xs text-muted-foreground">
                   {new Date(comment.createdAt).toLocaleString()}

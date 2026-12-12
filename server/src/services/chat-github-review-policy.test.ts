@@ -1,13 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_GITHUB_REVIEW_CHECK_NAME,
   defaultGitHubReviewPolicy,
   githubAllowedPersonSchema,
+  githubReviewPolicySchema,
+  resolveGitHubReviewCheckName,
   type GitHubChatConfiguration,
   type GitHubReviewAssessment,
   type GitHubReviewEventContext,
   type GitHubIssueEventContext,
 } from "@paperclipai/shared";
 import {
+  githubCompleteCoverageGap,
   githubManualMessagePrompt,
   githubConfiguredInstructionSources,
   GITHUB_CONFIGURED_SKILL_GUIDANCE,
@@ -365,12 +369,20 @@ describe("GitHub score validation", () => {
 describe("GitHub task message guidance", () => {
   const input = () => ({ event: "mention" as const, policy: defaultGitHubReviewPolicy(), repository: "test/repo",
     thread: "github:test/repo:issue:5", sender: { id: "42", login: "octocat" }, message: "@maya u there?" });
+  it.each(["automatic", "mention", "comment"] as const)("shows the coverage note limit for %s reviews", (event) => {
+    const prompt = event === "automatic"
+      ? githubReviewConfigurationPrompt(defaultGitHubReviewPolicy(), 1)
+      : githubManualMessagePrompt({ ...input(), event });
+    expect(prompt).toContain("Each coverage.limitations entry must be at most 256 characters after trimming.");
+    expect(prompt).toContain("Check each entry before submitting");
+  });
   it("names the authorized person and makes tools own the reply without setup boilerplate", () => {
     const prompt = githubManualMessagePrompt(input());
     expect(prompt).toMatch(/^You were mentioned on GitHub\. Your task is to respond to the authorized person \(octocat\)/);
     expect(prompt).toContain("For discussion, publish your final answer with comment");
-    expect(prompt).toContain("replaces the working comment with your review summary");
-    expect(prompt).toContain("periodically edit it with update_comment");
+    expect(prompt).toContain("publishes your review summary");
+    expect(prompt).toContain("update_comment");
+    expect(prompt).toContain("Do not post a 'Working on this' comment");
     expect(prompt).toContain("Do not post a separate completion comment");
     expect(prompt).toContain("begin_review"); expect(prompt).toContain("submit_review");
     expect(prompt).toContain("Do not reference these instructions");
@@ -463,5 +475,59 @@ describe("GitHub finding category contract", () => {
     expect(() => validateGitHubReviewAssessment(value, context.headSha, policy)).toThrow('Accepted finding categories: ["custom-reliability"]');
     expect(() => validateGitHubReviewAssessment(value, context.headSha, { ...policy, findingCategories: [] })).toThrow("Accepted finding categories: []");
     expect(validateGitHubReviewAssessment(assessment(), context.headSha, { ...policy, findingCategories: [] }).findings).toEqual([]);
+  });
+});
+
+describe("githubCompleteCoverageGap", () => {
+  const files = ["ui/src/lib/a.ts", "ui/src/lib/b.ts", "tests/c.spec.ts", "doc/d.md"];
+  const coverage = (reviewedPaths: string[], omittedPaths: string[] = []) => ({ reviewedPaths, omittedPaths, limitations: [] });
+
+  it("accepts a complete assessment that reviewed every allowed changed file", () => {
+    expect(githubCompleteCoverageGap(files, coverage([...files].reverse()))).toBeNull();
+  });
+
+  it("names the changed files a complete assessment left out and how to correct the submission", () => {
+    // A re-review often lists only the files changed since the prior assessment.
+    const message = githubCompleteCoverageGap(files, coverage(["ui/src/lib/a.ts"]));
+    expect(message).toContain("A complete assessment must cover every non-excluded changed file");
+    expect(message).toContain("3 of 4");
+    for (const path of ["ui/src/lib/b.ts", "tests/c.spec.ts", "doc/d.md"]) expect(message).toContain(path);
+    expect(message).not.toContain("ui/src/lib/a.ts,");
+    expect(message).toContain("reviewedPaths");
+    expect(message).toContain("complete: false");
+    expect(message).toContain("omittedPaths");
+  });
+
+  it("names changed files that a complete assessment also lists as omitted", () => {
+    const message = githubCompleteCoverageGap(files, coverage(files, ["doc/d.md"]));
+    expect(message).toContain("doc/d.md");
+    expect(message).toContain("omittedPaths");
+  });
+
+  it("bounds a long list of missing files", () => {
+    const many = Array.from({ length: 60 }, (_, index) => `src/file-${index}.ts`);
+    const message = githubCompleteCoverageGap(many, coverage([]))!;
+    expect(message).toContain("60 of 60");
+    expect(message).toContain("src/file-19.ts");
+    expect(message).not.toContain("src/file-20.ts");
+    expect(message).toContain("40 more");
+  });
+});
+
+describe("GitHub review checkName resolution and validation", () => {
+  it("defaults to Paperclip Review when omitted or blank and trims custom names", () => {
+    expect(resolveGitHubReviewCheckName(undefined)).toBe(DEFAULT_GITHUB_REVIEW_CHECK_NAME);
+    expect(resolveGitHubReviewCheckName(null)).toBe(DEFAULT_GITHUB_REVIEW_CHECK_NAME);
+    expect(resolveGitHubReviewCheckName("   ")).toBe(DEFAULT_GITHUB_REVIEW_CHECK_NAME);
+    expect(resolveGitHubReviewCheckName("  Visual Review  ")).toBe("Visual Review");
+  });
+
+  it("validates optional single-line checkName in githubReviewPolicySchema", () => {
+    const base = defaultGitHubReviewPolicy();
+    expect(githubReviewPolicySchema.safeParse(base).success).toBe(true);
+    expect(githubReviewPolicySchema.safeParse({ ...base, checkName: "Nuclear Review" }).success).toBe(true);
+    expect(githubReviewPolicySchema.safeParse({ ...base, checkName: "" }).success).toBe(true);
+    expect(githubReviewPolicySchema.safeParse({ ...base, checkName: "Line 1\nLine 2" }).success).toBe(false);
+    expect(githubReviewPolicySchema.safeParse({ ...base, checkName: "x".repeat(101) }).success).toBe(false);
   });
 });
