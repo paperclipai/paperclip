@@ -12,6 +12,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { TaskSidePanel } from "./TaskSidePanel";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+vi.mock("@/components/IssueProperties", () => ({ IssueProperties: () => <div>Task properties</div> }));
 vi.mock("@/lib/router", () => ({ useLocation: () => ({ pathname: "/task", search: "", hash: "", state: null }), useNavigate: () => vi.fn() }));
 vi.mock("@/plugins/slots", () => ({ PluginSlotMount: ({ slot }: { slot: ResolvedPluginSlot }) => <div data-testid="plugin-view">{slot.displayName}</div> }));
 vi.mock("@/hooks/useAgentChatEnabled", () => ({ useAgentChatEnabled: () => ({ enabled: false }) }));
@@ -33,9 +34,12 @@ let root: Root, container: HTMLDivElement, client: QueryClient, post: MockInstan
 function seed(panels: TaskPluginPanel[], activeTabId: string) {
   writeTaskSidePanelState("account", issue.companyId, issue.id, { state: { tabs: panels.map(taskPanelPluginTab), activeTabId }, launcherOpen: false, userInteracted: true, autoPlanHandled: true, updatedAt: Date.now() });
 }
-async function render(pluginPanels: TaskPluginPanel[]) {
+async function render(pluginPanels: TaskPluginPanel[], taskCount?: number) {
   await act(async () => root.render(<QueryClientProvider client={client}><TooltipProvider>
-    <TaskSidePanel issue={issue} accountScope="account" pluginPanels={pluginPanels} fileTabsEnabled={false} streamlinedTabs onUpdate={() => undefined} />
+    <TaskSidePanel issue={issue} accountScope="account" pluginPanels={pluginPanels} fileTabsEnabled={false}
+      showSubtasksTab={taskCount !== undefined}
+      tasksTab={taskCount === undefined ? undefined : { count: taskCount, content: <div>Child task content</div> }}
+      streamlinedTabs onUpdate={() => undefined} />
   </TooltipProvider></QueryClientProvider>));
 }
 function button(label: string) {
@@ -118,4 +122,36 @@ it("omits the run for an idle task and closes the tab even when the request fail
   expect(post).toHaveBeenCalledExactlyOnceWith("/plugins/live-view/api/agents/agent/view/close?issueId=task", {});
   expect(container.querySelector("[data-testid=plugin-view]")).toBeNull();
   expect(warn).toHaveBeenCalledTimes(1);
+});
+
+it("does not reopen a dismissed panel when the same run arrives after remount", async () => {
+  const automatic = { ...live, autoOpen: true };
+  await render([automatic]);
+  await click("Close Live view");
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  await render([]);
+  await render([automatic]);
+  expect(container.querySelector("[data-testid=plugin-view]")).toBeNull();
+  await render([{ ...automatic, runId: "new-run" }]);
+  expect(container.querySelector("[data-testid=plugin-view]")?.textContent).toBe("Live view");
+  expect(post).toHaveBeenCalledTimes(1);
+});
+
+it("keeps Tasks dismissed across an empty remount until reopened from the launcher", async () => {
+  await render([], 1);
+  await click("Close Tasks");
+  expect(container.querySelector('button[aria-label="Close Tasks"]')).toBeNull();
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  await render([], 0);
+  await render([], 1);
+  expect(container.querySelector('button[aria-label="Close Tasks"]')).toBeNull();
+  await click("Open a new tab");
+  const option = Array.from(document.querySelectorAll<HTMLElement>('[role="option"]'))
+    .find(item => item.textContent?.includes("Tasks"));
+  expect(option).toBeDefined();
+  await act(async () => option!.click());
+  expect(button("Close Tasks")).toBeDefined();
+  expect(container.textContent).toContain("Child task content");
 });
