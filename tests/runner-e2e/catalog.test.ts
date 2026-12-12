@@ -118,31 +118,6 @@ describe("runner E2E catalog", () => {
     expect(suiteDefinitionHash(suite)).not.toBe(suiteDefinitionHash({ ...suite, environmentOverrides: undefined }));
   });
 
-  it.each([
-    ["runner-codex-subscription", "CODEX_AUTH_JSON"], ["runner-codex", "OPENAI_API_KEY"],
-  ])("keeps %s receipt smoke separately selectable with exactly four bounded native turns", (profile, credential) => {
-    const id = `case-handoffs.${profile}.local.receipt-smoke`;
-    const cell = runnerMatrix.find(entry => entry.id === id)!;
-    expect(cell.suite.manualOnly).toBe(true);
-    expect(cell.requiredCredentials).toEqual([credential]);
-    expect(cell.task).toMatchObject({ flow: "case_handoff", expectedRunCount: 4, minimumExpectedRunCount: 4,
-      turnTimeoutMs: 90_000, attemptTimeoutMs: { local: 300_000 }, automaticRetryPolicy: "single_attempt" });
-    expect(cell.suite.definitionMetadata).toMatchObject({ version: 4, scheduling: "explicit-only",
-      credentialModes: ["isolated-company-subscription-login", "company-encrypted-api-secret-reference"],
-      cases: { "receipt-smoke": { budgetMonthlyCents: 100, maximumProviderTurns: 4, minimumProviderTurns: 4,
-        runTimeoutMs: 90_000, reasoningEffort: "low", agentDailyRunCaps: { triage: 1, builder: 2, verifier: 1 } },
-      "same-task-roundtrip": { budgetMonthlyCents: 1_000, maximumProviderTurns: 6 } } });
-    expect(selectRunnerExecutions(parseRunnerSelectors(["--id", id])).map(entry => entry.id)).toEqual([id]);
-    for (const args of [["--all"], ["--environment", "local"]]) {
-      expect(selectRunnerExecutions(parseRunnerSelectors(args)).some(entry => entry.id === id)).toBe(false);
-    }
-    if (profile === "runner-codex-subscription") {
-      expect(() => selectRunnerExecutions(parseRunnerSelectors(["--profile", cell.profile.id]))).toThrow("zero executions");
-    }
-    expect(suiteDefinitionHash({ ...cell.suite, tasks: cell.suite.tasks.map(task => task.id === cell.task.id
-      ? { ...task, expectedRunCount: 5 } : task) })).not.toBe(cell.suiteDefinitionHash);
-  });
-
   it("exports deployment journeys separately from the model matrix and default selection", () => {
     expect(productJourneys.map(journey => journey.id)).toEqual([
       "saved-skill-use",
@@ -330,20 +305,20 @@ describe("runner E2E catalog", () => {
     expect(localIntegrityTasks).toHaveLength(2);
     expect(openRouterBreadthTasks).toHaveLength(3);
     expect(runnerSuites.map((suite) => suite.expectedMatrixSize)).toEqual([
-      1, 10, 2, 10, 2, 4, 1, 1, 3, 2, 2, 4, 4, 4, 4, 4, 4, 8, 10, 6, 63, 12, 6, 4, 2, 4, 2, 30, 3, 16, 16, 20, 24, 11, 14, 2, 2, 1, 6, 8, 46, 2, 23, 15, 68, 6, 8, 20, 26, 2, 56, 1, 491, 28, 18, 2, 6, 6, 13, 10, 4, 48, 16, 10, 2, 1, 1, 4, 116, 2, 1, 5, 2,
+      1, 10, 2, 10, 2, 4, 1, 1, 3, 2, 2, 4, 4, 4, 4, 4, 4, 8, 10, 6, 63, 12, 6, 4, 2, 4, 2, 30, 3, 16, 16, 20, 24, 11, 14, 2, 2, 1, 6, 8, 46, 2, 23, 15, 68, 6, 8, 20, 26, 2, 56, 1, 475, 28, 18, 2, 6, 6, 13, 10, 4, 48, 16, 10, 2, 1, 1, 116, 2, 1, 5, 2,
     ]);
-    expect(validateRunnerCatalog()).toHaveLength(1391);
+    expect(validateRunnerCatalog()).toHaveLength(1371);
     const frozenDirectory = new URL("./chat-scenarios/", import.meta.url);
     const frozenIds = readdirSync(frozenDirectory).filter(name => name.endsWith(".yaml") && name !== "defaults.yaml")
       .flatMap(name => parseDocument(readFileSync(new URL(name, frozenDirectory), "utf8")).toJS().scenarios.map((scenario: { id: string }) => scenario.id));
-    expect(frozenIds).toHaveLength(244);
+    expect(frozenIds).toHaveLength(236);
     const chat = selectRunnerExecutions(parseRunnerSelectors(["--suite", "chat-features", "--profile", "runner-opencode"]));
     // These two historical execution aliases retain their exact frozen YAML identity.
     const legacyScenarioIds: Record<string, string> = { "create-backlog": "tasks.create-backlog", "delegate-announcement": "tasks.delegate-announcement" };
     expect(chat.map(cell => legacyScenarioIds[cell.task.id] ?? cell.task.id).sort()).toEqual(frozenIds.sort());
     for (const cell of chat) expect(selectRunnerExecutions(parseRunnerSelectors(["--id", cell.id]))).toEqual([cell]);
     expect(selectRunnerExecutions(parseRunnerSelectors(["--all"])).some(cell => ["chat-features", "chat-setup-health"].includes(cell.suite.id))).toBe(false);
-    expect(new Set(runnerMatrix.map((entry) => entry.id)).size).toBe(1391);
+    expect(new Set(runnerMatrix.map((entry) => entry.id)).size).toBe(1371);
     expect(
       runnerMatrix.filter((entry) => entry.suite.id === "core-compatibility"),
     ).toHaveLength(48);

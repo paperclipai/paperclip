@@ -240,7 +240,7 @@ function getRevisionActor(
     const profile = maps.userProfileMap?.get(revision.createdByUserId);
     return {
       kind: "user",
-      name: profile?.label ?? (revision.createdByUserId === "local-board" ? "Board" : revision.createdByUserId.slice(0, 8)),
+      name: profile?.label ?? (revision.createdByUserId === "local-board" ? "Local user" : revision.createdByUserId.slice(0, 8)),
       imageUrl: profile?.image ?? null,
     };
   }
@@ -389,7 +389,6 @@ function AccountIssueDocumentsSection({
     if (!configured) return undefined;
     if (typeof configured === "function") return configured(documentKey);
     if (configured.kind === "issue") return { ...configured, documentKey };
-    if (configured.kind === "case") return { ...configured, documentKey };
     return configured;
   }, [documentSubject]);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);

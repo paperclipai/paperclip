@@ -298,24 +298,81 @@ export interface AntigravityRefusal {
   kind: "quota_exhausted" | "rate_limit" | "authentication";
   httpStatus?: number;
   status?: string;
+  retryAfterSeconds?: number;
   message: string;
+}
+
+const MAX_REFUSAL_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60;
+const MAX_WARNING_LINE_CHARS = 1_000;
+const RESET_IN_DURATION_RE = /\b(?:resets?|retry)\s+in\s+((?:\d+(?:\.\d+)?\s*(?:ms|d|h|m|s)\s*)+)/i;
+const DURATION_PART_RE = /(\d+(?:\.\d+)?)\s*(ms|d|h|m|s)/gi;
+
+function parseAntigravityResetInSeconds(text: string): { seconds: number; display: string } | null {
+  const match = RESET_IN_DURATION_RE.exec(text);
+  if (!match) return null;
+  const display = match[1]!.trim();
+  const units: Record<string, number> = { ms: 0.001, s: 1, m: 60, h: 3_600, d: 86_400 };
+  let total = 0;
+  for (const part of display.matchAll(DURATION_PART_RE)) {
+    const amount = Number.parseFloat(part[1] ?? "");
+    const unit = (part[2] ?? "").toLowerCase();
+    if (!Number.isFinite(amount) || !(unit in units)) return null;
+    total += amount * units[unit]!;
+  }
+  if (!(total > 0)) return null;
+  return {
+    seconds: Math.min(Math.ceil(total), MAX_REFUSAL_RETRY_AFTER_SECONDS),
+    display,
+  };
+}
+
+function trailingAntigravityWarning(text: string): string | null {
+  const trimmed = text.trimEnd();
+  if (!trimmed) return null;
+  const lastLine = trimmed.slice(trimmed.lastIndexOf("\n") + 1).trim();
+  if (!lastLine.startsWith("⚠") || lastLine.length > MAX_WARNING_LINE_CHARS) return null;
+  return lastLine;
 }
 
 /**
  * The CLI reports some provider refusals as assistant text and then ends the
- * turn normally (seen live with 402 credits and 429 quota). These are failures.
+ * turn normally (seen live with 402 credits, 429 quota, and individual quota
+ * reached warnings). These are failures.
  */
 export function classifyAntigravityRefusalText(text: string): AntigravityRefusal | null {
-  const sample = text.slice(0, 4_000);
-  if (/prepayment credits are depleted|\bError 402\b|\bcode 402\b/i.test(sample)) {
-    return { kind: "quota_exhausted", httpStatus: 402, status: "RESOURCE_EXHAUSTED",
-      message: "Google refused the swarm: this account has no credits left." };
+  const warning = trailingAntigravityWarning(text);
+  if (!warning) return null;
+  const reset = parseAntigravityResetInSeconds(warning);
+  if (/prepayment credits are depleted|\bError 402\b|\bcode 402\b/i.test(warning)) {
+    return {
+      kind: "quota_exhausted",
+      httpStatus: 402,
+      status: "RESOURCE_EXHAUSTED",
+      ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
+      message: "Google refused the swarm: this account has no credits left.",
+    };
   }
-  if (/⚠\s*RESOURCE_EXHAUSTED|\bcode 429\b|\bError 429\b/i.test(sample)) {
-    return { kind: "rate_limit", httpStatus: 429, status: "RESOURCE_EXHAUSTED",
-      message: "Google refused the swarm: this account is out of quota for now. Try again later." };
+  if (/⚠\s*RESOURCE_EXHAUSTED|\bcode 429\b|\bError 429\b/i.test(warning)) {
+    return {
+      kind: "rate_limit",
+      httpStatus: 429,
+      status: "RESOURCE_EXHAUSTED",
+      ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
+      message: reset
+        ? `Google Antigravity is out of quota for now. Resets in ${reset.display}.`
+        : "Google refused the swarm: this account is out of quota for now. Try again later.",
+    };
   }
-  if (/⚠.*Authentication required/i.test(sample)) {
+  if (/(?:individual\s+)?quota\s+(?:reached|exceeded|exhausted)/i.test(warning)) {
+    return {
+      kind: "quota_exhausted",
+      ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
+      message: reset
+        ? `Google Antigravity reached its quota limit. Resets in ${reset.display}.`
+        : "Google Antigravity reached its quota limit.",
+    };
+  }
+  if (/⚠.*Authentication required/i.test(warning)) {
     return { kind: "authentication", message: "The Antigravity CLI on this computer is not signed in to Google." };
   }
   return null;

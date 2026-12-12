@@ -1,5 +1,34 @@
 import type { IssuePriority, IssueStatus } from "../constants.js";
 import type {
+  CompanyRecordDetail,
+  CreateCompanyRecordDto,
+  CreateRecordColumnDto,
+  CreateRecordDatabaseDto,
+  CreateRecordViewDto,
+  IssueLinkedRecordSummary,
+  LinkRecordIssueDto,
+  ListCompanyRecordsQueryDto,
+  ListRecordDatabasesResponse,
+  ModifyRecordRelationsDto,
+  PutRecordDatabasePermissionsDto,
+  PutRecordDocumentBodyDto,
+  PutRecordDocumentBodyResponse,
+  QueryCompanyRecordsDto,
+  QueryCompanyRecordsResponse,
+  RecordColumn,
+  RecordDatabaseDetail,
+  RecordDatabasePermissionsResponse,
+  RecordView,
+  RenameRecordDatabaseFolderDto,
+  RenameRecordDatabaseFolderResponse,
+  UpdateCompanyRecordDto,
+  UpdateRecordColumnDto,
+  UpdateRecordDatabaseDto,
+  UpdateRecordViewDto,
+  UpsertCompanyRecordDto,
+  UpsertCompanyRecordResponse,
+} from "../types/records.js";
+import type {
   BoardEventType,
   BoardEventView,
   BatchCreateIssuesResult,
@@ -201,9 +230,143 @@ export interface ClaimedTask {
   ): Promise<InteractionView>;
 }
 
+export interface ListRecordDatabasesSdkOptions {
+  prefix?: string;
+  includeArchived?: boolean;
+}
+
+export interface AddRecordColumnResponse {
+  column: RecordColumn;
+  pairedColumn: RecordColumn | null;
+  database: RecordDatabaseDetail;
+}
+
+export interface UpdateRecordColumnResponse {
+  column: RecordColumn;
+  database: RecordDatabaseDetail;
+}
+
+export interface PaperclipRecordDatabasesHandle {
+  list(
+    prefixOrOpts?: string | ListRecordDatabasesSdkOptions,
+  ): Promise<ListRecordDatabasesResponse>;
+  create(input: CreateRecordDatabaseDto): Promise<RecordDatabaseDetail>;
+  get(
+    dbRef: string,
+    opts?: { includeArchivedColumns?: boolean },
+  ): Promise<RecordDatabaseDetail>;
+  update(
+    dbRef: string,
+    input: UpdateRecordDatabaseDto,
+  ): Promise<RecordDatabaseDetail>;
+  renameFolder(
+    fromPrefixOrInput: string | RenameRecordDatabaseFolderDto,
+    toPrefix?: string,
+  ): Promise<RenameRecordDatabaseFolderResponse>;
+  addColumn(
+    dbRef: string,
+    input: CreateRecordColumnDto,
+  ): Promise<AddRecordColumnResponse>;
+  updateColumn(
+    dbRef: string,
+    colRef: string,
+    input: UpdateRecordColumnDto,
+  ): Promise<UpdateRecordColumnResponse>;
+  listViews(dbRef: string): Promise<RecordView[]>;
+  createView(
+    dbRef: string,
+    input: CreateRecordViewDto,
+  ): Promise<RecordView>;
+  updateView(
+    dbRef: string,
+    viewId: string,
+    input: UpdateRecordViewDto,
+  ): Promise<RecordView>;
+  deleteView(
+    dbRef: string,
+    viewId: string,
+  ): Promise<{ deleted: boolean; id: string }>;
+  getPermissions(dbRef: string): Promise<RecordDatabasePermissionsResponse>;
+  setPermissions(
+    dbRef: string,
+    input: PutRecordDatabasePermissionsDto,
+  ): Promise<RecordDatabasePermissionsResponse>;
+}
+
+export interface PaperclipRecordsHandle {
+  databases: PaperclipRecordDatabasesHandle;
+  list(
+    dbRef: string,
+    query?: ListCompanyRecordsQueryDto,
+  ): Promise<QueryCompanyRecordsResponse>;
+  query(
+    dbRef: string,
+    input?: QueryCompanyRecordsDto,
+  ): Promise<QueryCompanyRecordsResponse>;
+  get(
+    dbOrRecordId: string,
+    recordRefOrOptions?: string | { includeArchived?: boolean },
+    options?: { includeArchived?: boolean },
+  ): Promise<CompanyRecordDetail>;
+  create(
+    dbRef: string,
+    input: CreateCompanyRecordDto,
+  ): Promise<CompanyRecordDetail>;
+  upsert(
+    dbRef: string,
+    input: UpsertCompanyRecordDto,
+  ): Promise<UpsertCompanyRecordResponse>;
+  update(
+    recordId: string,
+    input: UpdateCompanyRecordDto,
+  ): Promise<CompanyRecordDetail>;
+  setBody(
+    recordId: string,
+    bodyOrInput: string | PutRecordDocumentBodyDto,
+    opts?: Omit<PutRecordDocumentBodyDto, "body">,
+  ): Promise<PutRecordDocumentBodyResponse>;
+  linkRelations(
+    recordId: string,
+    input: ModifyRecordRelationsDto,
+  ): Promise<CompanyRecordDetail>;
+  unlinkRelations(
+    recordId: string,
+    input: ModifyRecordRelationsDto,
+  ): Promise<CompanyRecordDetail>;
+  linkTask(
+    recordId: string,
+    issueOrInput: string | LinkRecordIssueDto,
+    opts?: Omit<LinkRecordIssueDto, "issueId">,
+  ): Promise<CompanyRecordDetail>;
+  unlinkTask(
+    recordId: string,
+    issueId: string,
+  ): Promise<CompanyRecordDetail>;
+  uploadAttachment(
+    recordId: string,
+    file: Blob | Uint8Array | ArrayBuffer,
+    opts?: {
+      filename?: string;
+      contentType?: string;
+      column?: string;
+      expectedGeneration?: number;
+    },
+  ): Promise<import("../types/records.js").UploadRecordAttachmentResponse>;
+  removeAttachment(
+    recordId: string,
+    assetId: string,
+    opts?: {
+      column?: string;
+      expectedGeneration?: number;
+    },
+  ): Promise<CompanyRecordDetail>;
+  listForTask(issueId: string): Promise<IssueLinkedRecordSummary[]>;
+}
+
 export interface PaperclipHandle {
   as(profile: string | null, opts?: { scopes?: ClientScopes }): PaperclipHandle;
   whoami(): Promise<WhoAmIView>;
+  records: PaperclipRecordsHandle;
   channels: {
     list(prefix?: string): Promise<ChannelView[]>;
     create(

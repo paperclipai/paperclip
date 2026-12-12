@@ -145,6 +145,84 @@ describeEmbeddedPostgres("chat channels: slack ingress and threads", () => {
     }
   });
 
+  it("updates Slack native progress across repeated tool phase transitions and delivers the first public note immediately", async () => {
+    await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
+    const fixture = await seedCompany();
+    const { callbacks, endpoint, runtime, service } = await configuredSlackEndpoint(fixture);
+    await db.update(chatEndpoints).set({ status: "active" }).where(eq(chatEndpoints.id, endpoint.id));
+    const channel = makeThread({ channelId: "CPROG", id: "slack:CPROG:9100.1", name: "progress phases" });
+    await deliverMessage({ callbacks, endpointId: endpoint.id, thread: channel.thread,
+      message: makeMessage({ id: "9100.1", text: "@maya inspect and patch", mentioned: true }), trigger: "mention" });
+    const [conversation] = await service.listConversations(endpoint.id);
+    const runId = randomUUID();
+    const t0 = Date.now();
+    const now = vi.spyOn(Date, "now").mockReturnValue(t0);
+    onTestFinished(() => now.mockRestore());
+
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId: fixture.companyId, agentId: fixture.assignedAgentId,
+      runtimeMode: "native", status: "running",
+      contextSnapshot: await chatWakeContext({ endpointId: endpoint.id, issueId: conversation.issueId, provider: "slack", providerMessageId: "9100.1" }),
+    });
+    await db.insert(chatPublications).values({
+      companyId: fixture.companyId, endpointId: endpoint.id, conversationId: conversation.id, issueId: conversation.issueId,
+      idempotencyKey: `run:${runId}:working:${endpoint.id}`,
+      payload: { text: "Maya is working…", progressState: "working" }, state: "pending", createdAt: new Date(t0),
+    });
+    await service.processPendingPublications();
+    const slack = runtime.endpoints.get(endpoint.id)!;
+    expect(slack.posts).toHaveLength(1);
+
+    // 1. Read tool phase publishes after the 5s grace period.
+    await db.insert(heartbeatRunEvents).values({
+      companyId: fixture.companyId, agentId: fixture.assignedAgentId, runId, seq: 1,
+      eventType: "tool.execution.started",
+      payload: { schema: "paperclip.tool.execution.v1", transport: "builtin", operation: "read", target: "secret/path.ts" },
+      createdAt: new Date(t0 + 1_000),
+    });
+    now.mockReturnValue(t0 + 5_500);
+    expect(await enqueueSafeNativeChatProgress(db, { scope: { companyId: fixture.companyId, issueId: conversation.issueId } })).toBe(1);
+    await service.processPendingPublications();
+    expect(slack.edits.at(-1)?.text).toBe("Maya is reading files…");
+
+    // 2. Edit tool phase publishes after 15s cadence.
+    await db.insert(heartbeatRunEvents).values({
+      companyId: fixture.companyId, agentId: fixture.assignedAgentId, runId, seq: 2,
+      eventType: "tool.execution.started",
+      payload: { schema: "paperclip.tool.execution.v1", transport: "builtin", operation: "edit", target: "secret/path.ts" },
+      createdAt: new Date(t0 + 10_000),
+    });
+    now.mockReturnValue(t0 + 21_000);
+    expect(await enqueueSafeNativeChatProgress(db, { scope: { companyId: fixture.companyId, issueId: conversation.issueId } })).toBe(1);
+    await service.processPendingPublications();
+    expect(slack.edits.at(-1)?.text).toBe("Maya is editing files…");
+
+    // 3. Returning to read phase still updates (latest-only deduplication).
+    await db.insert(heartbeatRunEvents).values({
+      companyId: fixture.companyId, agentId: fixture.assignedAgentId, runId, seq: 3,
+      eventType: "tool.execution.started",
+      payload: { schema: "paperclip.tool.execution.v1", transport: "builtin", operation: "read" },
+      createdAt: new Date(t0 + 25_000),
+    });
+    now.mockReturnValue(t0 + 37_000);
+    expect(await enqueueSafeNativeChatProgress(db, { scope: { companyId: fixture.companyId, issueId: conversation.issueId } })).toBe(1);
+    await service.processPendingPublications();
+    expect(slack.edits.at(-1)?.text).toBe("Maya is reading files…");
+
+    // 4. First public progress note publishes immediately without waiting 15s.
+    await db.insert(heartbeatRunEvents).values({
+      companyId: fixture.companyId, agentId: fixture.assignedAgentId, runId, seq: 4,
+      eventType: "item.completed",
+      payload: { prpEvent: { schema: "paperclip.prp.event.v1", eventType: "item.completed", runId,
+        payload: { kind: "agentMessage", channel: "progress", providerPhase: "commentary", text: "I've cloned the repo and found the root cause." } } },
+      createdAt: new Date(t0 + 38_000),
+    });
+    now.mockReturnValue(t0 + 38_500);
+    expect(await enqueueSafeNativeChatProgress(db, { scope: { companyId: fixture.companyId, issueId: conversation.issueId } })).toBe(1);
+    await service.processPendingPublications();
+    expect(slack.edits.at(-1)?.text).toContain("I've cloned the repo and found the root cause.");
+  });
+
   it("mirrors Paperclip messages with user attribution and returns only the selected Slack reply", async () => {
     await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
     const fixture = await seedCompany();

@@ -245,6 +245,9 @@ describeEmbeddedPostgres("connectionIntentService", () => {
         expect.objectContaining({ service: "github-code-review-bot" }),
         expect.objectContaining({ service: "github" }),
       ]));
+      expect((await service.search(claims, "speko")).results).toEqual(expect.arrayContaining([
+        expect.objectContaining({ service: "speko", state: "available" }),
+      ]));
       expect((await service.search(claims, "slack")).results.some(item =>
         item.methods.some(method => method.purpose === "channel"))).toBe(false);
     } finally {

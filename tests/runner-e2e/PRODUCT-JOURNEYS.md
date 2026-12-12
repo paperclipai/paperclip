@@ -417,8 +417,16 @@ The shared Plan story additionally retains draft and revised task screenshots pr
 retained only after tenant setup; authentication pages are excluded. Browser state, login codes, raw
 errors, credentials, request headers, and auth screenshots are excluded. All
 Cloud evidence is private; the public history publisher rejects these bundles.
+After the product region appears, element capture has up to five seconds within
+the campaign deadline. A capture timeout is reported as `product_screenshot_timeout`.
 The private provider uses conditional S3 identity/stack leases and intent/receipt
 ownership manifests. An expired lease permits cleanup recovery, not reuse.
+
+The question/resume journey binds durable native questions to their creation
+receipts. The board shows the review form, which can add an Other option to a
+choice. The grader accepts the saved form or the exact server projection and
+still verifies that the board user's answer and the question remain unchanged
+across the continuation.
 
 If the question/resume journey finds a failed agent run before a stable question
 checkpoint, it saves `private-stories/question-answer-resume/clarification-run-failure.json`.
@@ -550,6 +558,9 @@ Labels use `Journey QA label ${campaignId}`, retaining the complete campaign
 identity within the production 48-character limit for ordinary generated
 campaigns. The production schema rejects an overlong name before any browser
 mutation or ownership intent; names are never truncated or hashed.
+The journey enters the name in the unified picker and selects Apply tag.
+The picker saves the tag on the task and creates its catalog entry with
+the default color.
 The target must journal `label` resources by campaign name before browser label
 creation and by exact ID after its 201 response. Before title editing, the owned
 issue receipt retains its original name and ID and declares
@@ -583,8 +594,12 @@ outlives the original campaign deadline fails without making a decision.
 
 The hire-delegate-reuse observer applies the same exact-session retry wait to
 lead and hired-agent runs. Its idle check still requires every run to succeed.
+The first turn saves the fresh-chat and hire intents after the editor contains
+the request and Send is ready. Both writes must finish before the click. Chat
+navigation uses the campaign deadline and reports `hire_chat_navigation_failed`
+if the browser cannot open the chat.
 For each delegated task, the journey saves its creation intent after the exact
-mention chips are ready and before it clicks Send. Navigation or editor failures
+mention chips are ready and Send is actionable. Navigation or editor failures
 before that boundary do not leave an intent for an unsubmitted request. A failed
 intent save stops the send. Once submission can occur, the intent remains subject
 to the existing creation-receipt and uncertain-outcome cleanup checks.

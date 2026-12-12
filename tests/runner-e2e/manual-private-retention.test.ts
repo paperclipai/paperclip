@@ -48,7 +48,7 @@ it("keeps the full-eight report inline session policy within STS's 2048-characte
  expect(JSON.stringify(policy).length).toBeLessThanOrEqual(2048);
 });
 
-it("all244 exact read/write cell scopes fit STS and never broaden to other cells or wildcards",()=>{
+it("all236 exact read/write cell scopes fit STS and never broaden to other cells or wildcards",()=>{
  for(const id of MANUAL_PRIVATE_EXECUTIONS)for(const mode of ["cell-read","cell-write"]as const){
   const p=manualPrivateSessionPolicy({bucket:"b".repeat(63),runId:"12345678901234567890",executionIds:[id],mode});
   expect(JSON.stringify(p).length).toBeLessThanOrEqual(2048);expect(JSON.stringify(p)).not.toContain("*");
@@ -63,8 +63,8 @@ function approvedSelection(ids: string[]) {
  return { version: 1, approvals: [{ ...approval().approvals[0]!, executionIds: ids }] };
 }
 it("the full frozen registry preserves exact run authority while a private run remains bounded to eight", () => {
- expect(MANUAL_PRIVATE_EXECUTIONS).toHaveLength(244);
- expect(new Set(MANUAL_PRIVATE_EXECUTIONS).size).toBe(244);
+ expect(MANUAL_PRIVATE_EXECUTIONS).toHaveLength(236);
+ expect(new Set(MANUAL_PRIVATE_EXECUTIONS).size).toBe(236);
  expect(MAX_MANUAL_PRIVATE_CELLS).toBe(8);
  for (const ids of [...enrolled.map(id => [id]), MANUAL_PRIVATE_EXECUTIONS.slice(0, 8)]) {
   expect(authorizeManualPrivateEvidence({ ...identity, executionIds: ids }, JSON.stringify(approvedSelection(ids))).executionIds).toEqual([...ids].sort());

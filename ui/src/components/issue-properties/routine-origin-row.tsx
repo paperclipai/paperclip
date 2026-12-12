@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Repeat } from "lucide-react";
 import { Link } from "@/lib/router";
 import { badgeVariants } from "@/components/ui/badge";
+import { routinePath } from "@/components/routine-page/routine-routes";
 import { routinesApi } from "../../api/routines";
 import { queryKeys } from "../../lib/queryKeys";
 import { cn } from "../../lib/utils";
@@ -19,7 +20,7 @@ export function RoutineOriginRow({ routineId }: { routineId: string }) {
   return (
     <PropertyRow label="Routine">
       <Link
-        to={`/routines/${routineId}`}
+        to={routinePath(routineId)}
         className={cn(
           badgeVariants({ variant: "outline" }),
           "min-w-0 max-w-full shrink font-normal no-underline hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-(length:--rad-3) focus-visible:ring-ring",

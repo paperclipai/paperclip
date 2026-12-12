@@ -407,6 +407,16 @@ is_npm_tlog_duplicate_error() {
     grep -q "equivalent entry already exists in the transparency log" <<< "$output"
 }
 
+is_npm_tlog_transient_error() {
+  local output="$1"
+
+  grep -q "TLOG_CREATE_ENTRY_ERROR" <<< "$output" || return 1
+  if is_npm_tlog_duplicate_error "$output"; then
+    return 1
+  fi
+  grep -Eq 'error creating tlog entry - \(5[0-9]{2}\)|rekor\.sigstore\.dev/.*failed with 5[0-9]{2}|(ETIMEDOUT|ECONNRESET|EAI_AGAIN|socket hang up|fetch failed)' <<< "$output"
+}
+
 package_publish_tool() {
   node -e '
     const pkg = require(process.cwd() + "/package.json");
@@ -452,21 +462,53 @@ publish_package_to_npm() {
   local package_name="$2"
   local package_version="$3"
   local publish_tool="${4:-pnpm}"
+  local tlog_retry_attempts="${NPM_PUBLISH_TLOG_RETRY_ATTEMPTS:-3}"
+  local tlog_retry_delay_seconds="${NPM_PUBLISH_TLOG_RETRY_DELAY_SECONDS:-15}"
   local publish_log
+  local publish_output=""
+  local attempt=0
+  local sleep_seconds=0
+  local fallback_reason=""
 
   publish_log="$(mktemp "${TMPDIR:-/tmp}/paperclip-npm-publish.XXXXXX")"
 
-  if (set -o pipefail; run_package_publish "$publish_tool" "$dist_tag" false 2>&1 | tee "$publish_log"); then
-    rm -f "$publish_log"
-    return 0
-  fi
+  while true; do
+    : > "$publish_log"
+    if (set -o pipefail; run_package_publish "$publish_tool" "$dist_tag" false 2>&1 | tee "$publish_log"); then
+      rm -f "$publish_log"
+      return 0
+    fi
 
-  if ! is_npm_tlog_duplicate_error "$(cat "$publish_log")"; then
+    publish_output="$(cat "$publish_log")"
+
+    if is_npm_tlog_duplicate_error "$publish_output"; then
+      fallback_reason="duplicate"
+      break
+    fi
+
+    if is_npm_tlog_transient_error "$publish_output"; then
+      if [ "$attempt" -lt "$tlog_retry_attempts" ]; then
+        attempt=$((attempt + 1))
+        sleep_seconds=$((tlog_retry_delay_seconds * attempt))
+        release_warn "npm publish hit a transient Sigstore transparency-log error for ${package_name}@${package_version}; retrying with provenance (${attempt}/${tlog_retry_attempts}) after ${sleep_seconds}s."
+        if [ "$sleep_seconds" -gt 0 ]; then
+          sleep "$sleep_seconds"
+        fi
+        continue
+      fi
+      fallback_reason="transient"
+      break
+    fi
+
     rm -f "$publish_log"
     return 1
-  fi
+  done
 
-  release_warn "npm publish hit a duplicate Sigstore transparency-log entry for ${package_name}@${package_version}."
+  if [ "$fallback_reason" = "duplicate" ]; then
+    release_warn "npm publish hit a duplicate Sigstore transparency-log entry for ${package_name}@${package_version}."
+  else
+    release_warn "npm publish hit repeated transient Sigstore transparency-log errors for ${package_name}@${package_version}."
+  fi
 
   if npm_package_version_exists "$package_name" "$package_version"; then
     release_warn "npm already exposes ${package_name}@${package_version}; continuing to registry verification."

@@ -6,7 +6,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { canonicalIssueActivityLogFilter } from "./issue-participation-candidates.js";
-import { parseSqlTimestamp } from "./issue-comment-stats.js";
+import { parseSqlTimestamp, toArray } from "./issue-comment-stats.js";
 
 export type IssueUpdatedCandidate = {
   id: string;
@@ -42,10 +42,6 @@ function compareDescCandidate(a: RankedCandidateRow, b: RankedCandidateRow): num
   if (a.canonicalAtUs !== b.canonicalAtUs) return a.canonicalAtUs > b.canonicalAtUs ? -1 : 1;
   if (a.updatedAtUs !== b.updatedAtUs) return a.updatedAtUs > b.updatedAtUs ? -1 : 1;
   return a.id > b.id ? -1 : a.id < b.id ? 1 : 0;
-}
-
-function toArray<T>(rows: unknown): T[] {
-  return (Array.isArray(rows) ? rows : Array.from(rows as Iterable<unknown>)) as T[];
 }
 
 /**

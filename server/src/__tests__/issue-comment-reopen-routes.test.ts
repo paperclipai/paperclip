@@ -498,9 +498,6 @@ describe("issue comment reopen routes", () => {
         };
         return query;
       } };
-      if (name === "case_handoffs") return { where: vi.fn(() => ({
-        orderBy: vi.fn(() => ({ limit: vi.fn(async () => []) })),
-      })) };
       if (name === "heartbeat_runs") return { where: vi.fn(() => {
         const query = mockDbSelectWhere();
         return { ...query, limit: vi.fn((count: number) => Promise.resolve(query).then(rows => rows.slice(0, count))) };
@@ -1136,7 +1133,7 @@ describe("issue comment reopen routes", () => {
       // Plan §6: name the boundary, who can act, and the sanctioned path.
       expect(res.body.error).toContain("Issue visibility");
       expect(res.body.error).toContain("Who can act:");
-      expect(res.body.details.sanctionedPath).toContain("Ask the board to widen visibility");
+      expect(res.body.details.sanctionedPath).toContain("Ask a user to widen visibility");
       expect(mockAccessService.decide).toHaveBeenCalledWith(
         expect.objectContaining({ action: "issue:comment" }),
       );
@@ -3138,7 +3135,7 @@ describe("issue comment reopen routes", () => {
     expect(mockHeartbeatService.getRun).toHaveBeenCalledWith("run-1");
     expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
       "run-1",
-      "Interrupted by board comment",
+      "Interrupted by a user comment",
       expect.objectContaining({
         errorCode: "operator_interrupted",
         resultJson: expect.objectContaining({
@@ -3146,7 +3143,7 @@ describe("issue comment reopen routes", () => {
           interruptionSource: "issue_comment_interrupt",
           interruptedIssueId: "11111111-1111-4111-8111-111111111111",
         }),
-        eventMessage: "run interrupted by board comment",
+        eventMessage: "run interrupted by a user comment",
         eventPayload: expect.objectContaining({
           issueId: "11111111-1111-4111-8111-111111111111",
           source: "issue_comment_interrupt",

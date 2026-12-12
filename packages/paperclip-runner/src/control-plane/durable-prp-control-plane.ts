@@ -755,7 +755,7 @@ export type RunnerProcessConnection =
   | { mode: "connect"; connectUrl: string; caBundlePath?: string }
   | {
       mode: "listen";
-      listenAddress: "0.0.0.0";
+      listenAddress: "0.0.0.0" | "127.0.0.1";
       listenPort: number;
       listenPath: string;
     };
