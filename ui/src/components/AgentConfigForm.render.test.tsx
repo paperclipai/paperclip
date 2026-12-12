@@ -520,6 +520,25 @@ describe("AgentConfigForm session replay masking", () => {
     }
   });
 
+  it("can expose the prompt template field for non-local adapters", async () => {
+    const agent = makeAgent({ adapterType: "hermes_gateway", adapterConfig: {} });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(() => root.render(
+      <QueryClientProvider client={client}><ToastProvider><TooltipProvider>
+        <AgentConfigForm mode="edit" agent={agent} onSave={vi.fn()} />
+      </TooltipProvider></ToastProvider></QueryClientProvider>,
+    ));
+    await flushReact();
+
+    expect(container.textContent).toContain("Prompt Template");
+    expect(container.textContent).toContain("The prompt template controls the run framing sent to the adapter");
+  });
+
   it("displays an existing Antigravity paperclip_runner agent as Google Antigravity without exposing internal runner harness pickers", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
