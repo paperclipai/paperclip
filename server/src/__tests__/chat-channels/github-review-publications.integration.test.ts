@@ -587,8 +587,8 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       const writePhases: string[][] = [];
       const originalGetTracer = trace.getTracer.bind(trace);
       vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318");
-      const tracer = vi.spyOn(trace, "getTracer").mockImplementation((name, version, options) => {
-        const original = originalGetTracer(name, version, options);
+      const tracer = vi.spyOn(trace, "getTracer").mockImplementation((name, version) => {
+        const original = originalGetTracer(name, version);
         if (name !== "paperclip.github-publication") return original;
         return {
           ...original,
@@ -614,11 +614,18 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       });
       const result = await f.service.execute(f.session, "submit_review", f.assessment, "timed-check-write");
       expect(result).toMatchObject({ status: "processed", receipt: { checkUrl: expect.any(String), summaryUrl: expect.any(String) } });
+      if (!("receipt" in result)) throw new Error("Expected a review publication receipt");
       expect((await f.action()).result).toEqual(result.receipt);
       expect(writePhases).toEqual(Array.from({ length: 2 }, () => [
         "github.publication.attempt", "github.publication.provider.write",
       ]));
-      expect(completed).toContain("github.publication.preflight");
+      expect(completed).toEqual(expect.arrayContaining([
+        "github.publication.preflight.scope",
+        "github.publication.preflight.token",
+        "github.publication.preflight.pull",
+        "github.publication.preflight.review",
+        "github.publication.preflight.files",
+      ]));
       expect(completed).toContain("github.publication.stage");
       expect(completed).toContain("github.publication.lease.claim");
       expect(completed).toContain("github.publication.provider.read");

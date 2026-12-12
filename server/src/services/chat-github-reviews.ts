@@ -71,7 +71,12 @@ import { deferredChatWakeDeclineForError, findIndependentInboundChatWake, record
 import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { logger } from "../middleware/logger.js";
-import { traceGitHubPublication, traceGitHubPublicationFetch } from "./chat-github-publication-tracing.js";
+import {
+  traceGitHubProviderRetryWait,
+  traceGitHubPublication,
+  traceGitHubPublicationFetch,
+  type GitHubPublicationPreflight,
+} from "./chat-github-publication-tracing.js";
 
 type Session = {
   companyId: string;
@@ -327,6 +332,7 @@ export function githubChatReviewService(
   async function client(
     source: Awaited<ReturnType<typeof scope>>,
     requestFetch = fetchImpl,
+    traceRetryWait?: typeof traceGitHubProviderRetryWait,
   ) {
     const github = await githubBotRepositoryClient(
       db,
@@ -334,6 +340,7 @@ export function githubChatReviewService(
       source.endpoint.id,
       source.repositoryId,
       requestFetch,
+      traceRetryWait,
     );
     const prefix = `/repos/${source.repository.split("/").map(encodeURIComponent).join("/")}`;
     return {
@@ -674,9 +681,9 @@ export function githubChatReviewService(
     invocationId?: string,
   ) {
     const deadline = Date.now() + GITHUB_INLINE_RETRY_WINDOW_MS;
-    const tracePreflight = <T>(work: () => Promise<T>) =>
-      name === "submit_review" ? traceGitHubPublication("preflight", work) : work();
-    const source = await tracePreflight(() => scope(session));
+    const tracePreflight = <T>(phase: GitHubPublicationPreflight, work: () => Promise<T>) =>
+      name === "submit_review" ? traceGitHubPublication(`preflight.${phase}`, work) : work();
+    const source = await tracePreflight("scope", () => scope(session));
     if (invocationId && ["comment", "update_comment", "submit_review"].includes(name)) {
       const [existing] = await db.select().from(chatActions).where(and(
         eq(chatActions.companyId, session.companyId), eq(chatActions.endpointId, source.endpoint.id),
@@ -699,8 +706,9 @@ export function githubChatReviewService(
         return { reviewId: review.id, ...result, score: review.assessment.score, conclusion: review.conclusion };
       }
     }
-    const api = await tracePreflight(() => client(source,
-      name === "submit_review" ? traceGitHubPublicationFetch(fetchImpl) : fetchImpl));
+    const api = await tracePreflight("token", () => name === "submit_review"
+      ? client(source, traceGitHubPublicationFetch(fetchImpl), traceGitHubProviderRetryWait)
+      : client(source));
     if (name === "comment" || name === "update_comment") {
       const parsed = commentSchema.parse(input);
       const actionId = await stage(
@@ -719,7 +727,7 @@ export function githubChatReviewService(
         "This task is bound to a GitHub issue. Pull request review tools require a PR conversation.",
         { reasonCode: "github_review_requires_pull_request" },
       );
-    const pull = await tracePreflight(() => api.request<Pull>(`/pulls/${source.number}`));
+    const pull = await tracePreflight("pull", () => api.request<Pull>(`/pulls/${source.number}`));
     const automatic = source.delivery.normalizedEvent.githubAutomatic as
       { context: GitHubReviewEventContext } | undefined;
     if (automatic && (automatic.context.headSha !== pull.head.sha || pull.state === "closed"))
@@ -874,7 +882,7 @@ export function githubChatReviewService(
       };
     }
     if (name === "submit_review") {
-      const review = await tracePreflight(() => reviewForHead(source, pull));
+      const review = await tracePreflight("review", () => reviewForHead(source, pull));
       const assessment = validateGitHubReviewAssessment(input, pull.head.sha, {
         ...review.policySnapshot,
         ignoredPaths: [
@@ -884,7 +892,7 @@ export function githubChatReviewService(
       });
       const files: File[] = [];
       for (let page = 1; page <= 30; page++) {
-        const batch = await tracePreflight(() => api.request<File[]>(
+        const batch = await tracePreflight("files", () => api.request<File[]>(
           `/pulls/${source.number}/files?per_page=100&page=${page}`,
         ));
         files.push(...batch);
@@ -1196,7 +1204,7 @@ export function githubChatReviewService(
           )
             throw forbidden("GitHub publication context changed");
           await assertPublicationAuthority(source, action);
-          const providerApi = await client(source, lease.fetch);
+          const providerApi = await client(source, lease.fetch, traceGitHubProviderRetryWait);
           const api: typeof providerApi = { ...providerApi, request: async (path, options) => {
             if (options?.method && ["POST", "PATCH"].includes(options.method) && /\/(?:comments|reviews)(?:\/|$)/.test(path)) {
               // Persist uncertainty before transport. A stale head or lost
