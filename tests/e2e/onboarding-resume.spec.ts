@@ -365,7 +365,7 @@ test.describe("Onboarding wizard", () => {
     await page.locator("label").filter({ has: page.locator('input[name="new-agent-adapter"][value="copilot_runtime"]') }).click();
     await page.getByRole("button", { name: "Configure agent", exact: true }).click();
     await expect(page).toHaveURL(/\/agents\/[^/]+\/runtime$/);
-    await expect(page.getByRole("button", { name: "Finish setup", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Finish setup", exact: true }).first()).toBeVisible();
     const saved = await (await page.request.get(`/api/agents/${duplicate!.id}?companyId=${company.id}`)).json();
     expect(saved).toMatchObject({ id: duplicate!.id, name: "Echo 2", pauseReason: "setup", adapterConfig: { provider: "acpx", acpxAgent: "copilot" } });
     expect(saved.runtimeConfig.aiConnection).toBeUndefined();
