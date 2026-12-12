@@ -1,10 +1,15 @@
 import { DEFAULT_JSON_BODY_LIMIT } from "../http/body-limits.js";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { entityKind } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+import {
+  getResolvedCloudTrialInferenceEnabled,
+  resetResolvedCloudTrialInferenceEnabledForTests,
+} from "../services/cloud-posthog-cohort.js";
 
 const mockAssertAgentsReadyForEnvironmentChange = vi.hoisted(() => vi.fn(async () => {}));
 const mockInstanceSettingsService = vi.hoisted(() => ({
@@ -16,6 +21,7 @@ const mockInstanceSettingsService = vi.hoisted(() => ({
   updateExperimental: vi.fn(),
   listCompanyIds: vi.fn(),
 }));
+const mockInstanceSettingsServiceFactory = vi.hoisted(() => vi.fn((_db?: unknown) => mockInstanceSettingsService));
 const mockHeartbeatService = vi.hoisted(() => ({
   computeTaskDrain: vi.fn(),
   applyTaskDrain: vi.fn(),
@@ -43,7 +49,7 @@ function registerModuleMocks() {
   vi.doMock("../services/index.js", () => ({
     companyService: () => mockCompanyService,
     heartbeatService: () => mockHeartbeatService,
-    instanceSettingsService: () => mockInstanceSettingsService,
+    instanceSettingsService: mockInstanceSettingsServiceFactory,
     logActivity: mockLogActivity,
     publishActivity: mockPublishActivity,
   }));
@@ -123,6 +129,10 @@ describe("instance settings routes", () => {
     // next one.
     mockDb.transaction.mockReset();
     mockDb.transaction.mockImplementation(defaultTransactionImplementation);
+    mockDb.select.mockReset();
+    mockDb.select.mockImplementation(() => ({ from: () => Promise.resolve(mockCompanyRows) }));
+    mockInstanceSettingsServiceFactory.mockReset();
+    mockInstanceSettingsServiceFactory.mockReturnValue(mockInstanceSettingsService);
     mockInstanceSettingsService.get.mockReset();
     mockInstanceSettingsService.getGeneral.mockReset();
     mockInstanceSettingsService.getExperimental.mockReset();
@@ -293,6 +303,185 @@ describe("instance settings routes", () => {
     });
     expect(mockLogActivity).toHaveBeenCalledTimes(2);
   }, 10_000);
+
+  it("writes experimental settings and every company's audit record in one transaction, publishing after commit", async () => {
+    const app = await createApp(localAdminActor());
+
+    const patchRes = await request(app)
+      .patch("/api/instance/settings/experimental")
+      .send({ enableIsolatedWorkspaces: true });
+
+    expect(patchRes.status).toBe(200);
+    expect(mockDb.transaction).toHaveBeenCalledTimes(1);
+    expect(mockInstanceSettingsServiceFactory).toHaveBeenCalledWith(TX_SENTINEL);
+    expect(mockLogActivity).toHaveBeenCalledTimes(2);
+    for (const call of mockLogActivity.mock.calls) {
+      expect(call[0]).toBe(TX_SENTINEL);
+      expect(call[1]).toMatchObject({
+        action: "instance.settings.experimental_updated",
+      });
+      expect(Array.isArray(call[2])).toBe(true);
+    }
+    expect(mockPublishActivity).toHaveBeenCalledTimes(2);
+  });
+
+  it("commits no experimental settings or audit publications when a company's audit write fails", async () => {
+    resetResolvedCloudTrialInferenceEnabledForTests();
+    const { instanceSettingsService } = await vi.importActual<typeof import("../services/instance-settings.js")>(
+      "../services/instance-settings.js",
+    );
+    let committedExperimental: { enableStatusCards: boolean; enableCloudTrialInference?: boolean } = { enableStatusCards: false };
+    let committedAuditCompanies: string[] = [];
+    const buildRunner = (
+      state: () => { experimental: { enableStatusCards: boolean; enableCloudTrialInference?: boolean }; auditCompanies: string[] },
+      writeState: (next: { experimental: { enableStatusCards: boolean; enableCloudTrialInference?: boolean } }) => void,
+      asTransaction = false,
+    ) => {
+      const runner = {
+        select: () => ({
+          from: (table: unknown) => {
+            const isCompanies = table && typeof table === "object" && "issuePrefix" in table;
+            if (isCompanies) {
+              return Promise.resolve([{ id: "company-1" }, { id: "company-2" }]);
+            }
+            return {
+              where: async () => [{ id: "instance-settings-1", experimental: state().experimental }],
+            };
+          },
+        }),
+        update: () => ({
+          set: (values: { experimental: { enableStatusCards: boolean; enableCloudTrialInference?: boolean } }) => ({
+            where: () => ({
+              returning: async () => {
+                writeState({ experimental: { ...values.experimental } });
+                return [{
+                  id: "instance-settings-1",
+                  defaultEnvironmentId: null,
+                  general: {},
+                  experimental: { ...values.experimental },
+                  createdAt: new Date("2026-06-20T00:00:00.000Z"),
+                  updatedAt: new Date("2026-06-20T01:00:00.000Z"),
+                }];
+              },
+            }),
+          }),
+        }),
+        insert: () => ({
+          values: () => ({
+            onConflictDoUpdate: () => ({
+              returning: async () => [],
+            }),
+          }),
+        }),
+        transaction: async (fn: (innerTx: unknown) => Promise<unknown>) => fn(buildRunner(state, writeState, true)),
+      };
+      if (asTransaction) {
+        class FakePgTransaction {
+          static [entityKind] = "PgTransaction";
+        }
+        Object.setPrototypeOf(runner, FakePgTransaction.prototype);
+      }
+      return runner;
+    };
+    const rootRunner = buildRunner(
+      () => ({ experimental: committedExperimental, auditCompanies: committedAuditCompanies }),
+      (next) => {
+        committedExperimental = { ...next.experimental };
+      },
+    );
+    mockDb.select.mockImplementation(rootRunner.select as unknown as typeof mockDb.select);
+    (mockDb as Record<string, unknown>).update = rootRunner.update;
+    (mockDb as Record<string, unknown>).insert = rootRunner.insert;
+    let currentTx: unknown = null;
+    let activeStaging: { experimental: { enableStatusCards: boolean; enableCloudTrialInference?: boolean }; auditCompanies: string[] } | null = null;
+    mockDb.transaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => {
+      const staging = {
+        experimental: { ...committedExperimental },
+        auditCompanies: [...committedAuditCompanies],
+      };
+      activeStaging = staging;
+      const txRunner = buildRunner(
+        () => staging,
+        (next) => {
+          staging.experimental = { ...next.experimental };
+        },
+        true,
+      );
+      currentTx = txRunner;
+      try {
+        const result = await fn(txRunner);
+        committedExperimental = { ...staging.experimental };
+        committedAuditCompanies = [...staging.auditCompanies];
+        return result;
+      } finally {
+        activeStaging = null;
+      }
+    });
+    mockInstanceSettingsServiceFactory.mockImplementation((dbArg?: unknown) =>
+      instanceSettingsService(
+        dbArg as Parameters<typeof instanceSettingsService>[0],
+      ) as unknown as typeof mockInstanceSettingsService);
+    mockLogActivity.mockImplementation((_db: unknown, input: { companyId: string }) => {
+      if (input.companyId === "company-2") {
+        return Promise.reject(new Error("activity insert failed"));
+      }
+      if (_db === mockDb) {
+        committedAuditCompanies.push(input.companyId);
+      } else if (_db === currentTx && activeStaging) {
+        activeStaging.auditCompanies.push(input.companyId);
+      }
+      return Promise.resolve({ id: `activity-${input.companyId}` });
+    });
+
+    try {
+      const app = await createApp(localAdminActor());
+      const res = await request(app)
+        .patch("/api/instance/settings/experimental")
+        .send({ enableStatusCards: true, enableCloudTrialInference: true });
+
+      expect(res.status).toBeGreaterThanOrEqual(500);
+      expect(mockDb.transaction).toHaveBeenCalledTimes(1);
+      expect(currentTx).not.toBeNull();
+      expect(committedExperimental.enableStatusCards).toBe(false);
+      expect(committedAuditCompanies).toEqual([]);
+      expect(getResolvedCloudTrialInferenceEnabled()).toBeNull();
+      expect(mockPublishActivity).not.toHaveBeenCalled();
+    } finally {
+      delete (mockDb as Record<string, unknown>).update;
+      delete (mockDb as Record<string, unknown>).insert;
+    }
+  });
+
+  it("rolls back experimental settings when reading company ids fails", async () => {
+    mockInstanceSettingsService.listCompanyIds.mockRejectedValue(new Error("db unavailable"));
+    const app = await createApp(localAdminActor());
+
+    const res = await request(app)
+      .patch("/api/instance/settings/experimental")
+      .send({ enableStatusCards: true });
+
+    expect(res.status).toBeGreaterThanOrEqual(500);
+    expect(mockDb.transaction).toHaveBeenCalledTimes(1);
+    expect(mockInstanceSettingsServiceFactory).toHaveBeenCalledWith(TX_SENTINEL);
+    expect(mockLogActivity).not.toHaveBeenCalled();
+    expect(mockPublishActivity).not.toHaveBeenCalled();
+  });
+
+  it("still returns the updated experimental settings when publishing committed audit records fails", async () => {
+    mockPublishActivity.mockImplementation(() => {
+      throw new Error("live event bus unavailable");
+    });
+    const app = await createApp(localAdminActor());
+
+    const res = await request(app)
+      .patch("/api/instance/settings/experimental")
+      .send({ enableIsolatedWorkspaces: true });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ enableIsolatedWorkspaces: true });
+    expect(mockDb.transaction).toHaveBeenCalledTimes(1);
+    expect(mockPublishActivity).toHaveBeenCalledTimes(2);
+  });
 
   it("does not expose the retired liveness auto-recovery endpoints", async () => {
     const app = await createApp(localAdminActor());
@@ -524,11 +713,15 @@ describe("instance settings routes", () => {
       await request(app).patch("/api/instance/settings/experimental")
         .send({ enableFastResponses: true }).expect(200);
       expect(mockInstanceSettingsService.updateExperimental).toHaveBeenCalledWith({ enableFastResponses: true });
-      expect(mockLogActivity).toHaveBeenCalledWith(mockDb, expect.objectContaining({
-        actorId: "stack-admin-1",
-        action: "instance.settings.experimental_updated",
-        details: expect.objectContaining({ changedKeys: ["enableFastResponses"] }),
-      }));
+      expect(mockLogActivity).toHaveBeenCalledWith(
+        TX_SENTINEL,
+        expect.objectContaining({
+          actorId: "stack-admin-1",
+          action: "instance.settings.experimental_updated",
+          details: expect.objectContaining({ changedKeys: ["enableFastResponses"] }),
+        }),
+        expect.any(Array),
+      );
     });
 
     it.each([
