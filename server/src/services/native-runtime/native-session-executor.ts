@@ -244,6 +244,7 @@ import {
   executeNativeSession,
   applyNativeSessionGoalControl,
   inspectStagedRunAttachment,
+  inspectReconcilableSuspendReceiptState,
   inspectDurablePrpCheckpointHeader,
   inspectDurablePrpCheckpointRunner,
   revertUnattachedRelaunchRotation,
@@ -8266,81 +8267,30 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   // A running warm source keeps the existing live-adoption identity, idle,
   // controller-fencing and physical-process checks. Only suspension is cached.
   if (!movedAllocation && input.execution.session.lifecyclePolicy.mode === "warm" && state.lifecycle !== "suspended") return;
-  if (state.lifecycle !== "suspended" || !Array.isArray(state.outbox) || state.outbox.length !== 0
-    || state.warmTransition != null
-    || ((state.pendingTerminalDelivery != null || state.pendingProviderCleanup != null)
-      && !readsControlPlaneSuspendSettlement(state, root))) {
+  if (!readsControlPlaneSuspendSettlement(state, root)) {
     throw new Error("native_controller_recovery_missing_evidence:runner_not_settled");
   }
   savePluginRunnerCheckpoint(root, state, prior);
 }
 
 /**
- * A controller restart or staged recovery interruption can leave a suspended
- * Runner holding either an undelivered `runner.suspend` terminal receipt or
- * its post-reconciliation `pendingProviderCleanup` fence for that exact suspend,
- * optionally followed by unexecuted pre-turn recovery maintenance probes left
- * behind when the next attempt's Runner exited during fence reconciliation.
- * Any other fence, non-empty outbox, warm transition, or executed/non-probe
- * trailing command still fails closed.
+ * Only staged follow-ups (which persist `stagedRunAttachment`) carry the client
+ * cleanup step that clears `pendingProviderCleanup` and drops unexecuted probes.
+ * Non-staged checkpoint restores still admit only an exact undelivered
+ * `runner.suspend` terminal receipt with no trailing commands.
  */
-function isReconcilableSuspendReceiptState(
-  state: Record<string, unknown>,
-  control: Record<string, unknown>,
-): boolean {
-  if (
-    state.lifecycle !== "suspended" ||
-    !Array.isArray(state.outbox) ||
-    state.outbox.length !== 0 ||
-    state.warmTransition != null
-  ) {
-    return false;
-  }
-  const hasTerminal = state.pendingTerminalDelivery != null;
-  const hasCleanup = state.pendingProviderCleanup != null;
-  if (!hasTerminal && !hasCleanup) return true;
-  if (hasTerminal && hasCleanup) return false;
-  const pending = record(hasTerminal ? state.pendingTerminalDelivery : state.pendingProviderCleanup);
-  if (
-    pending.commandType !== "runner.suspend" ||
-    pending.lifecycle !== "suspended" ||
-    typeof pending.commandId !== "string" ||
-    !pending.commandId ||
-    !Number.isSafeInteger(pending.controllerSeq) ||
-    Number(pending.controllerSeq) <= 0 ||
-    pending.controllerSeq !== state.lastControllerCommandSeq
-  ) {
-    return false;
-  }
-  const commands = Array.isArray(control.commands) ? control.commands.map(record) : [];
-  const matching = commands.filter(command => command.commandId === pending.commandId);
-  if (
-    matching.length !== 1 ||
-    matching[0]!.type !== "runner.suspend" ||
-    matching[0]!.controllerSeq !== pending.controllerSeq ||
-    (hasCleanup && matching[0]!.status === "pending")
-  ) {
-    return false;
-  }
-  const processed = record(state.processedCommands);
-  return commands.every(command => {
-    const seq = Number(command.controllerSeq);
-    if (!(seq > Number(pending.controllerSeq))) return true;
-    const commandId = typeof command.commandId === "string" ? command.commandId : "";
-    return (
-      command.status === "pending" &&
-      command.result == null &&
-      (command.type === "session.open" || command.type === "runner.drain" || command.type === "turn.stop") &&
-      (!commandId || !Object.prototype.hasOwnProperty.call(processed, commandId))
-    );
-  });
-}
-
 function readsControlPlaneSuspendSettlement(state: Record<string, unknown>, root: string): boolean {
   try {
     const control = record(JSON.parse(readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
       NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8")));
-    return isReconcilableSuspendReceiptState(state, control);
+    const staged = Boolean(control.stagedRunAttachment && typeof control.stagedRunAttachment === "object");
+    return inspectReconcilableSuspendReceiptState({
+      runnerState: state,
+      controlPlaneState: control,
+      allowPendingProviderCleanup: staged,
+      allowReadyCleanupWindow: staged,
+      allowTrailingRecoveryProbes: staged,
+    }).ok;
   } catch {
     return false;
   }
@@ -16751,9 +16701,17 @@ async function verifyStagedRemoteRunner(input: {
       return undefined;
     }
   }
-  if (state.lifecycle !== "suspended") return verify();
+  const readyCleanup = state.lifecycle === "ready" && state.pendingProviderCleanup != null;
+  if (state.lifecycle !== "suspended" && !readyCleanup) return verify();
   const settled = (value: Record<string, unknown>) =>
-    sameIdentity(value) && isReconcilableSuspendReceiptState(value, control);
+    sameIdentity(value) && inspectReconcilableSuspendReceiptState({
+      runnerState: value,
+      controlPlaneState: control,
+      expectedIdentity: identity,
+      allowPendingProviderCleanup: true,
+      allowReadyCleanupWindow: true,
+      allowTrailingRecoveryProbes: true,
+    }).ok;
   if (!settled(state)) throw new Error("native_runner_staged_attachment_source_unsettled");
   try {
     const retiring = await verify();
@@ -18618,7 +18576,20 @@ async function createRunnerdBackendWithinSessionClaim(
     ) {
       throw new Error("runner_harness_state_mismatch: runner_identity");
     }
-    if (runnerState.lifecycle !== "suspended") {
+    const stagedReadyCleanup =
+      stagedRecovery !== null &&
+      runnerState.lifecycle === "ready" &&
+      runnerState.pendingProviderCleanup != null &&
+      inspectReconcilableSuspendReceiptState({
+        runnerState,
+        controlPlaneState: record(JSON.parse(readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
+          NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8"))),
+        expectedIdentity: stagedRecovery.protocolIdentity,
+        allowPendingProviderCleanup: true,
+        allowReadyCleanupWindow: true,
+        allowTrailingRecoveryProbes: true,
+      }).ok;
+    if (runnerState.lifecycle !== "suspended" && !stagedReadyCleanup) {
       const notSuspendedRunId = typeof runnerState.runId === "string" ? runnerState.runId : null;
       if (source === "host_preparation" && notSuspendedRunId === input.execution.binding.runId) {
         await inspectOwnUnpreparedBootstrap();

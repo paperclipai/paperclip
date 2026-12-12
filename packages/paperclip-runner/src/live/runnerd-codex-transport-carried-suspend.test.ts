@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -291,6 +292,189 @@ it("recovers a staged follow-up after carried-suspend reconciliation leaves pend
   } finally {
     await Promise.allSettled([first.transport.close(), attempt1?.transport.close(), attempt2?.transport.close()]);
     for (const bundle of [first, attempt1, attempt2]) {
+      const evidence = bundle?.evidence();
+      kill(evidence?.runnerPid);
+      kill(evidence?.providerPid);
+    }
+    await vi.waitFor(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+}, 45_000);
+
+it("recovers across a crash after cleanup turn.stop begins before pendingProviderCleanup clears", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runnerd-staged-stop-crash-"));
+  const callsPath = join(root, "calls.log");
+  const sourceIdentity = {
+    runnerInstanceId: "staged-stop-crash-runner",
+    environmentLeaseId: "staged-stop-crash-lease",
+    runId: "staged-stop-crash-source-run",
+    normalizedSessionId: "staged-stop-crash-session",
+    turnId: "staged-stop-crash-source-turn",
+    itemId: "staged-stop-crash-source-item",
+  };
+  const targetIdentity = {
+    ...sourceIdentity,
+    runId: "staged-stop-crash-target-run",
+    turnId: "staged-stop-crash-target-turn",
+    itemId: "staged-stop-crash-target-item",
+  };
+  const options = {
+    runnerBinary: defaultCapabilityRunnerdBinary(),
+    codexCommand: fakeCodex,
+    codexArgs: fakeCodexArgs(root, "--call-log", callsPath),
+    stateDirectory: root,
+    lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 },
+  };
+  const kill = (pid: number | null | undefined) => {
+    if (!pid) return;
+    try { process.kill(pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+  };
+  const first = createCapabilityRunnerdCodexTransport({ ...options, prpIdentity: sourceIdentity });
+  let attempt1: ReturnType<typeof createCapabilityRunnerdCodexTransport> | undefined;
+  let attempt3: ReturnType<typeof createCapabilityRunnerdCodexTransport> | undefined;
+  try {
+    const opened = await first.transport.request("thread/start", { cwd: tmpdir(), dynamicTools: [] });
+    const openedThread = opened.thread as { id: string; sessionId: string };
+    const thread = { id: openedThread.id, sessionId: openedThread.sessionId };
+    await first.transport.close();
+
+    const controlPath = join(root, "control-plane", "control-plane-state.json");
+    const control = JSON.parse(await readFile(controlPath, "utf8"));
+    const suspend = control.commands.findLast((command: { type: string }) => command.type === "runner.suspend");
+    expect(suspend).toMatchObject({ status: "completed" });
+    Object.assign(suspend, {
+      status: "failed",
+      result: {
+        commandId: suspend.commandId,
+        controllerSeq: suspend.controllerSeq,
+        commandType: "runner.suspend",
+        status: "failed",
+        result: { code: "execution_indeterminate", message: "controller lost ack before suspend completed" },
+      },
+    });
+    await writeFile(controlPath, JSON.stringify(control));
+
+    const runnerPath = join(root, "runner", "runner-state.json");
+    const runner = JSON.parse(await readFile(runnerPath, "utf8"));
+    runner.processedCommands[suspend.commandId] = {
+      ...runner.processedCommands[suspend.commandId],
+      status: "indeterminate",
+      result: { code: "execution_indeterminate", message: "controller lost ack before suspend completed" },
+    };
+    runner.lifecycle = "suspended";
+    runner.pendingTerminalDelivery = {
+      commandId: suspend.commandId,
+      controllerSeq: suspend.controllerSeq,
+      commandType: "runner.suspend",
+      lifecycle: "suspended",
+    };
+    await writeFile(runnerPath, JSON.stringify(runner));
+
+    const readRunnerState = async () => JSON.parse(await readFile(runnerPath, "utf8"));
+    const stagedOptions = {
+      ...options,
+      prpIdentity: targetIdentity,
+      resumeProviderSession: { driverSessionId: thread.id, providerSessionId: thread.sessionId },
+      prepareExternalRunnerState: async () => undefined,
+      readRunnerState,
+      onStagedRunAttachment: async () => undefined,
+    };
+
+    // Attempt 1 reconciles pendingTerminalDelivery into pendingProviderCleanup and exits 0.
+    attempt1 = createCapabilityRunnerdCodexTransport(stagedOptions);
+    await expect(attempt1.transport.request("thread/read", {})).rejects.toThrow(/runnerd exited/);
+    await attempt1.transport.close().catch(() => undefined);
+
+    // Simulate Attempt 2 dying after runnerd saved lifecycle="ready" and
+    // journaled the cleanup turn.stop (begin_command) before clearing pendingProviderCleanup.
+    const crashedControl = JSON.parse(await readFile(controlPath, "utf8"));
+    const stopSeq = Number(suspend.controllerSeq) + 1;
+    const stopCommandId = "cmd_cleanup_stop_crashed";
+    crashedControl.commands = crashedControl.commands.filter(
+      (command: { controllerSeq: number }) => command.controllerSeq <= Number(suspend.controllerSeq),
+    );
+    crashedControl.commands.push(
+      {
+        schema: "paperclip.prp.command.v3",
+        commandId: stopCommandId,
+        controllerSeq: stopSeq,
+        type: "turn.stop",
+        payload: {},
+        status: "pending",
+        issuedAt: "2026-12-11T16:26:01.000Z",
+        result: null,
+      },
+      {
+        schema: "paperclip.prp.command.v3",
+        commandId: "command_resume_probe_crashed",
+        controllerSeq: stopSeq + 1,
+        type: "session.open",
+        payload: {},
+        status: "pending",
+        issuedAt: "2026-12-11T16:26:01.000Z",
+        result: null,
+      },
+    );
+    await writeFile(controlPath, JSON.stringify(crashedControl));
+
+    const crashedRunner = await readRunnerState();
+    crashedRunner.lifecycle = "ready";
+    crashedRunner.lastControllerCommandSeq = stopSeq;
+    crashedRunner.processedCommands[stopCommandId] = {
+      commandId: stopCommandId,
+      controllerSeq: stopSeq,
+      commandType: "turn.stop",
+      status: "pending",
+      result: { code: "execution_indeterminate", message: "command was journaled before its effect" },
+    };
+    crashedRunner.processedCommandFingerprints[stopCommandId] = createHash("sha256")
+      .update(
+        JSON.stringify({
+          commandId: stopCommandId,
+          controllerSeq: stopSeq,
+          deadlineAt: null,
+          issuedAt: "2026-12-11T16:26:01.000Z",
+          payload: {},
+          precondition: null,
+          schema: "paperclip.prp.command.v3",
+          type: "turn.stop",
+        }),
+      )
+      .digest("hex");
+    await writeFile(runnerPath, JSON.stringify(crashedRunner));
+
+    // Attempt 3 recovers across the interrupted cleanup stop, clears pendingProviderCleanup
+    // with a fresh turn.stop at stopSeq + 1, opens the session, and runs the target turn.
+    attempt3 = createCapabilityRunnerdCodexTransport(stagedOptions);
+    const read = await attempt3.transport.request("thread/read", {});
+    expect(read.thread).toMatchObject(thread);
+
+    const turnDone = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timed out waiting for turn/completed")), 10_000);
+      void (async () => {
+        for await (const event of attempt3!.transport.notifications()) {
+          if (event.method === "turn/completed") {
+            clearTimeout(timer);
+            resolve();
+            return;
+          }
+        }
+      })().catch(error => {
+        clearTimeout(timer);
+        reject(error);
+      });
+    });
+    await attempt3.transport.request("turn/start", {
+      input: [{ type: "text", text: "Continue after crashed cleanup stop" }],
+    });
+    await turnDone;
+
+    const finalRunner = await readRunnerState();
+    expect(finalRunner.pendingProviderCleanup ?? null).toBeNull();
+    expect(finalRunner.runId).toBe(targetIdentity.runId);
+  } finally {
+    await Promise.allSettled([first.transport.close(), attempt1?.transport.close(), attempt3?.transport.close()]);
+    for (const bundle of [first, attempt1, attempt3]) {
       const evidence = bundle?.evidence();
       kill(evidence?.runnerPid);
       kill(evidence?.providerPid);

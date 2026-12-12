@@ -78,6 +78,7 @@ import type {
 import { NativeRunnerResumeStateUnavailableError, NativeRunnerSourceReconciliationRequiredError, runAttachRecoveryClass } from "../contracts/harness-driver.js";
 import {
   DurablePrpControlPlane,
+  inspectReconcilableSuspendReceiptState,
   inspectStagedRunAttachment,
   SemanticToolHandedOffError,
   SemanticToolNotDispatchedError,
@@ -234,6 +235,31 @@ function assertSuspendedRunnerState(
     state.schema !== "paperclip.runner.durable.state.v1" ||
     !recoveryIdentityMatches(state, expected) ||
     state.lifecycle !== "suspended"
+  ) {
+    throw new Error("native_runner_authority_rotation_requires_settled_state");
+  }
+}
+
+function assertStagedSourceSuspendState(
+  runnerState: Record<string, unknown>,
+  controlPlaneState: Record<string, unknown>,
+  expected: DurableRecoveryIdentity,
+): void {
+  if (runnerState.lifecycle === "suspended") {
+    assertSuspendedRunnerState(runnerState, expected);
+    return;
+  }
+  if (
+    runnerState.lifecycle !== "ready" ||
+    runnerState.pendingProviderCleanup == null ||
+    !inspectReconcilableSuspendReceiptState({
+      runnerState,
+      controlPlaneState,
+      expectedIdentity: expected,
+      allowPendingProviderCleanup: true,
+      allowReadyCleanupWindow: true,
+      allowTrailingRecoveryProbes: true,
+    }).ok
   ) {
     throw new Error("native_runner_authority_rotation_requires_settled_state");
   }
@@ -7134,13 +7160,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (!this.options.adoptExistingRunner) {
         if (localStateOwner) {
           if (!candidateRunnerState) throw new Error("native_runner_authority_rotation_state_unavailable");
-          assertSuspendedRunnerState(candidateRunnerState, identity);
+          assertStagedSourceSuspendState(candidateRunnerState, controlPlaneState, identity);
         } else {
           if (!this.options.readRunnerState || !this.options.prepareExternalRunnerState) throw new Error("native_runner_prp_run_rotation_unavailable");
           await this.options.prepareExternalRunnerState();
           candidateRunnerState = await this.options.readRunnerState();
-          assertSuspendedRunnerState(candidateRunnerState, identity);
+          assertStagedSourceSuspendState(candidateRunnerState, controlPlaneState, identity);
         }
+      } else if (candidateRunnerState === null && this.options.readRunnerState) {
+        candidateRunnerState = await this.options.readRunnerState();
       }
       sourceAttachmentTarget = queuedSourceAttachment ? null : desiredIdentity;
       desiredIdentity = identity;

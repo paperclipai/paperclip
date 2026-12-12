@@ -1311,6 +1311,192 @@ export function inspectStagedRunAttachment(state: unknown, expectedTarget?: Dura
   } catch { return null; }
 }
 
+export type ReconcilableSuspendReceipt =
+  | { ok: true; kind: "settled" }
+  | {
+      ok: true;
+      kind: "fence";
+      fenceSource: "pendingTerminalDelivery" | "pendingProviderCleanup";
+      fenceCommandId: string;
+      fenceControllerSeq: number;
+      cursorSeq: number;
+      trailingCommands: DurableRecoveryCoreCommand[];
+    }
+  | { ok: false; reason: string };
+
+/**
+ * Validate whether a Runner durable state and its controller journal hold
+ * either a fully settled suspension or an exact reconcilable `runner.suspend`
+ * fence (`pendingTerminalDelivery` or `pendingProviderCleanup`), including
+ * interrupted cleanup `turn.stop` attempts saved after `lifecycle = "ready"`
+ * and unexecuted trailing pre-turn recovery maintenance probes.
+ */
+export function inspectReconcilableSuspendReceiptState(input: {
+  runnerState: unknown;
+  controlPlaneState: unknown;
+  expectedIdentity?: DurableRecoveryIdentity;
+  allowPendingProviderCleanup?: boolean;
+  allowReadyCleanupWindow?: boolean;
+  allowTrailingRecoveryProbes?: boolean;
+}): ReconcilableSuspendReceipt {
+  const {
+    runnerState,
+    controlPlaneState,
+    expectedIdentity,
+    allowPendingProviderCleanup = false,
+    allowReadyCleanupWindow = false,
+    allowTrailingRecoveryProbes = false,
+  } = input;
+  if (!isRecord(runnerState) || !isRecord(controlPlaneState)) {
+    return { ok: false, reason: "invalid_state_record" };
+  }
+  if (expectedIdentity !== undefined) {
+    const runnerIdentity = {
+      runnerInstanceId: runnerState.runnerInstanceId,
+      environmentLeaseId: runnerState.environmentLeaseId,
+      runId: runnerState.runId,
+      normalizedSessionId: runnerState.normalizedSessionId,
+      turnId: runnerState.turnId,
+      itemId: runnerState.itemId,
+    };
+    if (
+      runnerState.schema !== "paperclip.runner.durable.state.v1" ||
+      !exactIdentity(runnerIdentity) ||
+      canonicalJson(runnerIdentity) !== canonicalJson(expectedIdentity)
+    ) {
+      return { ok: false, reason: "identity_mismatch" };
+    }
+  }
+  if (
+    !Array.isArray(runnerState.outbox) ||
+    runnerState.outbox.length !== 0 ||
+    runnerState.warmTransition != null ||
+    controlPlaneState.warmTransition != null
+  ) {
+    return { ok: false, reason: "runner_unsettled" };
+  }
+  const hasTerminal = runnerState.pendingTerminalDelivery != null;
+  const hasCleanup = runnerState.pendingProviderCleanup != null;
+  if (!hasTerminal && !hasCleanup) {
+    return runnerState.lifecycle === "suspended"
+      ? { ok: true, kind: "settled" }
+      : { ok: false, reason: "lifecycle_not_suspended" };
+  }
+  if (hasTerminal && hasCleanup) {
+    return { ok: false, reason: "conflicting_suspend_fences" };
+  }
+  if (hasCleanup && !allowPendingProviderCleanup) {
+    return { ok: false, reason: "provider_cleanup_not_allowed" };
+  }
+  const readyCleanup = hasCleanup && allowReadyCleanupWindow && runnerState.lifecycle === "ready";
+  if (runnerState.lifecycle !== "suspended" && !readyCleanup) {
+    return { ok: false, reason: "lifecycle_unsettled" };
+  }
+  const pending = hasTerminal ? runnerState.pendingTerminalDelivery : runnerState.pendingProviderCleanup;
+  if (
+    !isRecord(pending) ||
+    pending.commandType !== "runner.suspend" ||
+    pending.lifecycle !== "suspended" ||
+    typeof pending.commandId !== "string" ||
+    !pending.commandId ||
+    !Number.isSafeInteger(pending.controllerSeq) ||
+    Number(pending.controllerSeq) <= 0
+  ) {
+    return { ok: false, reason: "fence_invalid" };
+  }
+  const fenceSeq = Number(pending.controllerSeq);
+  const cursorSeqRaw = runnerState.lastControllerCommandSeq;
+  if (!Number.isSafeInteger(cursorSeqRaw)) {
+    return { ok: false, reason: "cursor_invalid" };
+  }
+  const cursorSeq = Number(cursorSeqRaw);
+  if (readyCleanup ? cursorSeq < fenceSeq : cursorSeq !== fenceSeq) {
+    return { ok: false, reason: "cursor_mismatch" };
+  }
+  if (!Array.isArray(controlPlaneState.commands)) {
+    return { ok: false, reason: "commands_missing" };
+  }
+  const commands = controlPlaneState.commands.filter(isRecord);
+  if (commands.length !== controlPlaneState.commands.length) {
+    return { ok: false, reason: "commands_invalid" };
+  }
+  const suspendMatches = commands.filter(command => command.commandId === pending.commandId);
+  if (
+    suspendMatches.length !== 1 ||
+    suspendMatches[0]!.type !== "runner.suspend" ||
+    suspendMatches[0]!.controllerSeq !== fenceSeq ||
+    (hasCleanup && suspendMatches[0]!.status === "pending")
+  ) {
+    return { ok: false, reason: "fence_mismatch" };
+  }
+  const processed = isRecord(runnerState.processedCommands) ? runnerState.processedCommands : {};
+  for (const [commandId, entry] of Object.entries(processed)) {
+    if (!isRecord(entry) || !Number.isSafeInteger(entry.controllerSeq)) continue;
+    const seq = Number(entry.controllerSeq);
+    if (seq <= fenceSeq) continue;
+    if (
+      !readyCleanup ||
+      seq > cursorSeq ||
+      entry.commandType !== "turn.stop" ||
+      !commands.some(
+        command =>
+          command.commandId === commandId &&
+          command.type === "turn.stop" &&
+          command.controllerSeq === seq,
+      )
+    ) {
+      return { ok: false, reason: "interrupted_command_unsafe" };
+    }
+  }
+  const trailingCommands: DurableRecoveryCoreCommand[] = [];
+  for (const command of commands) {
+    if (!Number.isSafeInteger(command.controllerSeq) || typeof command.commandId !== "string" || !command.commandId) {
+      return { ok: false, reason: "command_entry_invalid" };
+    }
+    const seq = Number(command.controllerSeq);
+    if (seq <= fenceSeq) continue;
+    if (seq <= cursorSeq) {
+      if (!readyCleanup || command.type !== "turn.stop") {
+        return { ok: false, reason: "interrupted_command_unsafe" };
+      }
+      const receipt = processed[command.commandId];
+      if (
+        !isRecord(receipt) ||
+        receipt.commandType !== "turn.stop" ||
+        receipt.controllerSeq !== seq ||
+        (receipt.status !== "pending" &&
+          receipt.status !== "indeterminate" &&
+          receipt.status !== "failed" &&
+          !(receipt.status === "completed" && (!isRecord(receipt.result) || receipt.result.providerExitConfirmed !== true)))
+      ) {
+        return { ok: false, reason: "interrupted_stop_unverified" };
+      }
+      continue;
+    }
+    if (!allowTrailingRecoveryProbes) {
+      return { ok: false, reason: "trailing_commands_disallowed" };
+    }
+    if (
+      command.status !== "pending" ||
+      command.result != null ||
+      (command.type !== "session.open" && command.type !== "runner.drain" && command.type !== "turn.stop") ||
+      Object.prototype.hasOwnProperty.call(processed, command.commandId)
+    ) {
+      return { ok: false, reason: "trailing_command_unsafe" };
+    }
+    trailingCommands.push(command as unknown as DurableRecoveryCoreCommand);
+  }
+  return {
+    ok: true,
+    kind: "fence",
+    fenceSource: hasTerminal ? "pendingTerminalDelivery" : "pendingProviderCleanup",
+    fenceCommandId: pending.commandId,
+    fenceControllerSeq: fenceSeq,
+    cursorSeq,
+    trailingCommands,
+  };
+}
+
 /** Recover admitted instructions without opening the retired controller's assets.
  * Inspection is evidence only; the caller still authorizes the runner and lease. */
 export function inspectRetainedRunInstructions(state: unknown, expected: {
@@ -3213,84 +3399,35 @@ export class DurablePrpControlPlane {
 
   /**
    * Drop any unexecuted pre-turn recovery probes queued past a settled
-   * `runner.suspend` cleanup fence, then reuse or queue the exact `turn.stop`
-   * required by `runnerd` before accepting further commands.
+   * `runner.suspend` cleanup fence (or an interrupted cleanup `turn.stop`),
+   * then reuse or queue the exact `turn.stop` required by `runnerd` before
+   * accepting further commands.
    */
   prepareTurnStopForProviderCleanup(runnerState: Record<string, unknown>): string {
     this.#store.assertWritable();
     if (this.#connections.size > 0) {
       throw new Error("native_runner_provider_cleanup_active_connection");
     }
-    const runnerIdentity = {
-      runnerInstanceId: runnerState.runnerInstanceId,
-      environmentLeaseId: runnerState.environmentLeaseId,
-      runId: runnerState.runId,
-      normalizedSessionId: runnerState.normalizedSessionId,
-      turnId: runnerState.turnId,
-      itemId: runnerState.itemId,
-    };
-    if (
-      runnerState.schema !== "paperclip.runner.durable.state.v1" ||
-      !exactIdentity(runnerIdentity) ||
-      canonicalJson(runnerIdentity) !== canonicalJson(this.#identity)
-    ) {
-      throw new Error("native_runner_provider_cleanup_identity_mismatch");
+    const inspection = inspectReconcilableSuspendReceiptState({
+      runnerState,
+      controlPlaneState: this.#store.state,
+      expectedIdentity: this.#identity,
+      allowPendingProviderCleanup: true,
+      allowReadyCleanupWindow: true,
+      allowTrailingRecoveryProbes: true,
+    });
+    if (!inspection.ok) {
+      throw new Error(`native_runner_provider_cleanup_${inspection.reason}`);
     }
-    if (
-      runnerState.lifecycle !== "suspended" ||
-      !Array.isArray(runnerState.outbox) ||
-      runnerState.outbox.length !== 0 ||
-      runnerState.pendingTerminalDelivery != null ||
-      runnerState.warmTransition != null ||
-      this.#store.state.warmTransition != null
-    ) {
-      throw new Error("native_runner_provider_cleanup_runner_unsettled");
-    }
-    const fence = isRecord(runnerState.pendingProviderCleanup) ? runnerState.pendingProviderCleanup : null;
-    if (
-      !fence ||
-      fence.commandType !== "runner.suspend" ||
-      fence.lifecycle !== "suspended" ||
-      typeof fence.commandId !== "string" ||
-      !fence.commandId ||
-      !Number.isSafeInteger(fence.controllerSeq) ||
-      Number(fence.controllerSeq) <= 0 ||
-      fence.controllerSeq !== runnerState.lastControllerCommandSeq
-    ) {
+    if (inspection.kind !== "fence" || inspection.fenceSource !== "pendingProviderCleanup") {
       throw new Error("native_runner_provider_cleanup_fence_invalid");
     }
-    const fenceSeq = Number(fence.controllerSeq);
-    const suspendMatches = this.#store.state.commands.filter(
-      command => command.commandId === fence.commandId,
-    );
-    if (
-      suspendMatches.length !== 1 ||
-      suspendMatches[0]!.type !== "runner.suspend" ||
-      suspendMatches[0]!.controllerSeq !== fenceSeq ||
-      suspendMatches[0]!.status === "pending"
-    ) {
-      throw new Error("native_runner_provider_cleanup_fence_mismatch");
-    }
-    const processed = isRecord(runnerState.processedCommands) ? runnerState.processedCommands : {};
-    const trailing = this.#store.state.commands.filter(
-      command => command.controllerSeq > fenceSeq,
-    );
-    for (const command of trailing) {
-      if (
-        command.status !== "pending" ||
-        command.result !== null ||
-        (command.type !== "session.open" && command.type !== "runner.drain" && command.type !== "turn.stop") ||
-        Object.prototype.hasOwnProperty.call(processed, command.commandId)
-      ) {
-        throw new Error("native_runner_provider_cleanup_trailing_command_unsafe");
-      }
-    }
+    const trailing = inspection.trailingCommands;
     const existingStop =
-      trailing[0]?.type === "turn.stop" && trailing[0].controllerSeq === fenceSeq + 1
+      trailing[0]?.type === "turn.stop" && trailing[0].controllerSeq === inspection.cursorSeq + 1
         ? trailing[0]
         : null;
-    const dropFromIndex = existingStop ? 1 : 0;
-    const toDrop = trailing.slice(dropFromIndex);
+    const toDrop = trailing.slice(existingStop ? 1 : 0);
     if (toDrop.length > 0) {
       const dropIds = new Set(toDrop.map(command => command.commandId));
       const candidate = structuredClone(this.#store.state);

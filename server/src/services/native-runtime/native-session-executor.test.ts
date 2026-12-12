@@ -550,6 +550,7 @@ import {
   shouldRestoreNativeHarnessBackupIntoSandbox,
   remoteProviderStateNeverOpened,
   providerSessionReplaceableAfterStateLoss,
+  restoreRemoteSuspendedRunnerCheckpoint,
 } from "./native-session-executor.js";
 import { onNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 
@@ -21369,7 +21370,7 @@ describe("runnerd provider runtime wiring", () => {
     expect(launchedRunnerId).not.toBe("mismatched-caller-runner-id");
   });
 
-  it.each(["pendingProviderCleanup", "pendingTerminalDelivery"] as const)(
+  it.each(["pendingProviderCleanup", "pendingTerminalDelivery", "ready_interrupted_cleanup_stop"] as const)(
     "admits staged remote reattachment when a suspended source left an undelivered %s suspend fence with unexecuted probes",
     async mode => {
       const current = scopedNativeExecution(`staged-suspend-fence-${mode}`);
@@ -21419,10 +21420,22 @@ describe("runnerd provider runtime wiring", () => {
           issuedAt: "2026-12-11T16:20:00.000Z",
           result: { commandId: suspendCommandId, controllerSeq: 1, commandType: "runner.suspend", status: "completed", result: {} },
         },
+        ...(mode === "ready_interrupted_cleanup_stop"
+          ? [{
+              schema: "paperclip.prp.command.v3",
+              commandId: "cmd_cleanup_stop_1",
+              controllerSeq: 2,
+              type: "turn.stop",
+              payload: {},
+              status: "pending",
+              issuedAt: "2026-12-11T16:26:00.000Z",
+              result: null,
+            }]
+          : []),
         {
           schema: "paperclip.prp.command.v3",
           commandId: "command_resume_probe_attempt1",
-          controllerSeq: 2,
+          controllerSeq: mode === "ready_interrupted_cleanup_stop" ? 3 : 2,
           type: "session.open",
           payload: {},
           status: "pending",
@@ -21457,8 +21470,8 @@ describe("runnerd provider runtime wiring", () => {
         lifecycle: "suspended",
       };
       const sourceRunnerState = {
-        ...durableRunnerState(sourceIdentity, "suspended"),
-        lastControllerCommandSeq: 1,
+        ...durableRunnerState(sourceIdentity, mode === "ready_interrupted_cleanup_stop" ? "ready" : "suspended"),
+        lastControllerCommandSeq: mode === "ready_interrupted_cleanup_stop" ? 2 : 1,
         outbox: [],
         processedCommands: {
           [suspendCommandId]: {
@@ -21467,9 +21480,19 @@ describe("runnerd provider runtime wiring", () => {
             commandType: "runner.suspend",
             status: "completed",
           },
+          ...(mode === "ready_interrupted_cleanup_stop"
+            ? {
+                cmd_cleanup_stop_1: {
+                  commandId: "cmd_cleanup_stop_1",
+                  controllerSeq: 2,
+                  commandType: "turn.stop",
+                  status: "pending",
+                },
+              }
+            : {}),
         },
         pendingTerminalDelivery: mode === "pendingTerminalDelivery" ? fence : null,
-        pendingProviderCleanup: mode === "pendingProviderCleanup" ? fence : null,
+        pendingProviderCleanup: mode !== "pendingTerminalDelivery" ? fence : null,
       };
       const providerState = {
         schema: "paperclip.runner.codex-provider-state.v1",
@@ -21578,7 +21601,7 @@ describe("runnerd provider runtime wiring", () => {
     },
   );
 
-  it.each(["non_suspend_fence", "executed_trailing_probe", "non_probe_trailing_command", "outbox_nonempty", "warm_transition_present"] as const)(
+  it.each(["non_suspend_fence", "executed_trailing_probe", "non_probe_trailing_command", "outbox_nonempty", "warm_transition_present", "ready_non_stop_interrupted"] as const)(
     "still rejects staged remote reattachment when suspend fence invariants fail: %s",
     async badCase => {
       const current = scopedNativeExecution(`staged-suspend-fence-bad-${badCase}`);
@@ -21650,6 +21673,17 @@ describe("runnerd provider runtime wiring", () => {
                 issuedAt: "2026-12-11T16:26:00.000Z",
                 result: null,
               }]
+          : badCase === "ready_non_stop_interrupted"
+            ? [{
+                schema: "paperclip.prp.command.v3",
+                commandId: "cmd_interrupted_open",
+                controllerSeq: 2,
+                type: "session.open",
+                payload: {},
+                status: "pending",
+                issuedAt: "2026-12-11T16:26:00.000Z",
+                result: null,
+              }]
             : []),
       ];
       await writeFile(controlPath, JSON.stringify(savedControl));
@@ -21673,9 +21707,15 @@ describe("runnerd provider runtime wiring", () => {
       });
 
       const sourceRunnerState = {
-        ...durableRunnerState(sourceIdentity, "suspended"),
-        lastControllerCommandSeq: 1,
+        ...durableRunnerState(sourceIdentity, badCase === "ready_non_stop_interrupted" ? "ready" : "suspended"),
+        lastControllerCommandSeq: badCase === "ready_non_stop_interrupted" ? 2 : 1,
         outbox: badCase === "outbox_nonempty" ? [{ id: 1 }] : [],
+        processedCommands: badCase === "ready_non_stop_interrupted"
+          ? {
+              [suspendCommandId]: { commandId: suspendCommandId, controllerSeq: 1, commandType: "runner.suspend", status: "completed" },
+              cmd_interrupted_open: { commandId: "cmd_interrupted_open", controllerSeq: 2, commandType: "session.open", status: "pending" },
+            }
+          : undefined,
         pendingTerminalDelivery: null,
         pendingProviderCleanup: {
           commandId: suspendCommandId,
@@ -21740,6 +21780,91 @@ describe("runnerd provider runtime wiring", () => {
           ? "native_runner_staged_attachment_recovery_unproven"
           : "native_runner_staged_attachment_source_unsettled",
       );
+    },
+  );
+
+  it.each([false, true] as const)(
+    "keeps restoreRemoteSuspendedRunnerCheckpoint fail-closed on pendingProviderCleanup unless staged (staged=%s)",
+    async staged => {
+      const current = scopedNativeExecution(`restore-checkpoint-cleanup-scope-${staged}`);
+      const priorIdentity = {
+        runId: `prior-run-scope-${staged}`,
+        normalizedSessionId: current.session.normalizedSessionId!,
+        runnerInstanceId: "scope-runner-id",
+        environmentLeaseId: "scope-lease",
+        turnId: `turn_prior_${randomUUID()}`,
+        itemId: `item_prior_${randomUUID()}`,
+      };
+      const targetIdentity = {
+        ...priorIdentity,
+        runId: current.binding.runId,
+        turnId: `turn_target_${randomUUID()}`,
+        itemId: `item_target_${randomUUID()}`,
+      };
+      const root = await initializeScopedRunnerRoot(current, priorIdentity.runnerInstanceId);
+      const controller = new DurablePrpControlPlane({
+        stateDirectory: join(root, "control-plane"),
+        identity: priorIdentity,
+        expectedRunnerVersion: "admitted-version",
+        expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+      });
+      if (staged) {
+        controller.stageRunAttachment(targetIdentity, {
+          provider: { kind: "codex", instructions: "prepared attachment grant" },
+        });
+      }
+      await controller.stop();
+
+      const controlPath = join(root, "control-plane", "control-plane-state.json");
+      const savedControl = JSON.parse(await readFile(controlPath, "utf8")) as Record<string, unknown>;
+      const suspendCommandId = "cmd_suspend_scope_1";
+      savedControl.commands = [
+        {
+          schema: "paperclip.prp.command.v3",
+          commandId: suspendCommandId,
+          controllerSeq: 1,
+          type: "runner.suspend",
+          payload: {},
+          status: "completed",
+          issuedAt: "2026-12-11T16:20:00.000Z",
+          result: { commandId: suspendCommandId, controllerSeq: 1, commandType: "runner.suspend", status: "completed", result: {} },
+        },
+      ];
+      await writeFile(controlPath, JSON.stringify(savedControl));
+
+      const suspendedRunnerState = {
+        ...durableRunnerState(priorIdentity, "suspended"),
+        lastControllerCommandSeq: 1,
+        outbox: [],
+        pendingTerminalDelivery: null,
+        pendingProviderCleanup: {
+          commandId: suspendCommandId,
+          controllerSeq: 1,
+          commandType: "runner.suspend",
+          lifecycle: "suspended",
+        },
+      };
+      const invocation = {
+        db: leaseDb(current),
+        execution: { ...current, session: { ...current.session, lifecyclePolicy: { mode: "per_turn" as const, idleTimeoutMs: null } } },
+        runnerExecutionTarget: {
+          kind: "remote" as const,
+          transport: "sandbox" as const,
+          remoteCwd: "/workspace",
+          environmentId: "environment",
+          leaseId: priorIdentity.environmentLeaseId,
+          providerKey: "daytona",
+          sandboxLeaseAcquisition: { outcome: "resumed" as const, providerLeaseId: "sandbox" },
+          runnerTask: vi.fn(async () => ({ taskId: "task-1", kind: "state" as const, state: suspendedRunnerState })),
+        } as never,
+      };
+
+      if (staged) {
+        await expect(restoreRemoteSuspendedRunnerCheckpoint(invocation, root)).resolves.toBeUndefined();
+      } else {
+        await expect(restoreRemoteSuspendedRunnerCheckpoint(invocation, root))
+          .rejects.toThrow("native_controller_recovery_missing_evidence:runner_not_settled");
+      }
     },
   );
 
