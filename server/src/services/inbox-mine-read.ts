@@ -1,9 +1,15 @@
 import type { InboxSourceError } from "@paperclipai/shared";
 
-type IssueRow = { id: string; parentId?: string | null };
+type IssueRow = { id: string; parentId?: string | null; interruption?: unknown };
 type RunRow = { id: string; issueId?: unknown; contextSnapshot?: unknown };
 type ContextResult<I> = { issues: I[]; error?: InboxSourceError };
 const CONTEXT_BATCH_SIZE = 100;
+
+function isResolvedInterruption(issue: IssueRow): boolean {
+  const interruption = issue.interruption;
+  if (!interruption || typeof interruption !== "object" || Array.isArray(interruption)) return false;
+  return (interruption as { state?: unknown }).state === "resolved";
+}
 
 export function inboxFailureIssueId(run: RunRow): string | null {
   if (typeof run.issueId === "string" && run.issueId) return run.issueId;
@@ -82,10 +88,21 @@ export async function readInboxMine<I extends IssueRow, R extends RunRow>(deps: 
   // A task that serves both roles keeps its canonical rich failure state.
   const context = new Map(parents.issues.map((issue) => [issue.id, issue]));
   for (const issue of failureContext.issues) context.set(issue.id, issue);
+  const resolvedFailureIssueIds = new Set<string>();
+  for (const issue of issues) {
+    if (isResolvedInterruption(issue)) resolvedFailureIssueIds.add(issue.id);
+  }
+  for (const issue of context.values()) {
+    if (isResolvedInterruption(issue)) resolvedFailureIssueIds.add(issue.id);
+  }
+  const failureRuns = failures.runs.filter((run) => {
+    const issueId = inboxFailureIssueId(run);
+    return !issueId || !resolvedFailureIssueIds.has(issueId);
+  });
   return {
     issues,
     contextIssues: [...context.values()],
-    failureRuns: failures.runs,
+    failureRuns,
     failureIssueIds: failureContext.error ? [] : failureContext.ids,
     ...(failures.error ? { failureError: failures.error } : {}),
     ...(parents.error || failureContext.error ? { contextError: parents.error ?? failureContext.error } : {}),
