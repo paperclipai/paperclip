@@ -15479,6 +15479,8 @@ export function assertRemoteRunnerBuildMetadata(
   }
 }
 
+const REMOTE_RUNNER_STAGE_TIMEOUT_MS = 300_000;
+
 export async function stageRemoteRunnerFile(input: {
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
   runner: CommandManagedRuntimeRunner;
@@ -15518,6 +15520,7 @@ export async function stageRemoteRunnerFile(input: {
     command: "sh",
     args: ["-c", script],
     stdin: bytes.toString("base64"),
+    timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
     bypassSession: true,
   });
   if (result.exitCode !== 0 || result.timedOut) {
@@ -15638,6 +15641,7 @@ export async function stageRemoteRunnerDirectory(input: {
     command: "sh",
     args: ["-c", script],
     stdin: archive.toString("base64"),
+    timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
     bypassSession: true,
   });
   if (result.exitCode !== 0 || result.timedOut) {

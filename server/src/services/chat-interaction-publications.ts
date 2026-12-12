@@ -301,7 +301,7 @@ export async function enqueueIssueInteractionChatPublications(
     if (interaction.kind === "propose_automation") continue;
     // Dashboard changes are applied in Paperclip only, by someone who may edit that person's responsibilities.
     if (interaction.kind === "propose_dashboard_changes") continue;
-    if (endpoint.provider !== "slack" && endpoint.provider !== "telegram" && interaction.kind !== "ask_user_questions" && interaction.kind !== "request_confirmation") continue;
+    if (endpoint.provider !== "slack" && endpoint.provider !== "telegram" && endpoint.provider !== "imessage-photon" && interaction.kind !== "ask_user_questions" && interaction.kind !== "request_confirmation") continue;
     const isRichActionProvider = endpoint.provider === "slack" || endpoint.provider === "telegram";
     let connectionDecline = isRichActionProvider && endpoint.capabilities.actions && interaction.kind === "connection_intent" ? interaction : null;
     let suggestions = isRichActionProvider && endpoint.capabilities.actions ? nativeChatSuggestions(interaction) : null;

@@ -40,7 +40,7 @@
       },
       "guidanceMd": "Sign in to Customer.io and authorize access to your workspace. All discovered tools start Allowed and can be narrowed anytime on Permissions.",
       "warnings": [
-        "A Customer.io account (Free Flex or paid). Write tools can modify profiles, segments, and campaign configurations."
+        "A Customer.io account (Free Flex or paid). Write tools can modify profiles, segments, and campaign configurations, and trigger live customer broadcasts to real recipients."
       ],
       "consoleLinks": {
         "docs": "https://customer.io/docs/api/"

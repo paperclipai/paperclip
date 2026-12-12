@@ -802,6 +802,12 @@
       "darkAsset": "/brands/apps/buffer-dark.svg"
     },
     {
+      "slug": "trello",
+      "provider": "Trello",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/trello.svg"
+    },
+    {
       "slug": "customer-io",
       "provider": "Customer.io",
       "catalogVisible": true,
