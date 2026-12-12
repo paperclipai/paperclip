@@ -2282,6 +2282,100 @@ describe("agent permission routes", () => {
     expect(res.body.access.taskAssignSource).toBe("agent_creator");
   });
 
+  it("lets an instance admin grant and remove plugin installation as an explicit grant", async () => {
+    mockAgentService.updatePermissions.mockResolvedValue(baseAgent);
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+
+    for (const enabled of [true, false]) {
+      mockAccessService.setPrincipalPermission.mockClear();
+      mockAgentService.updatePermissions.mockClear();
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}/permissions`)
+        .send({ canCreateAgents: false, canAssignTasks: true, canInstallPlugins: enabled }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAccessService.setPrincipalPermission).toHaveBeenCalledWith(
+        companyId,
+        "agent",
+        agentId,
+        "plugins:install",
+        enabled,
+        "board-user",
+      );
+      expect(mockAgentService.updatePermissions).toHaveBeenCalledWith(agentId, {
+        canCreateAgents: false,
+        canAssignTasks: true,
+      }, { actorAgentId: null });
+    }
+  });
+
+  it("reports plugin installation access from the explicit grant", async () => {
+    mockAccessService.listPrincipalGrants.mockResolvedValue([
+      {
+        id: "grant-plugins",
+        companyId,
+        principalType: "agent",
+        principalId: agentId,
+        permissionKey: "plugins:install",
+        scope: null,
+        grantedByUserId: "board-user",
+        createdAt: new Date("2026-12-08T00:00:00.000Z"),
+        updatedAt: new Date("2026-12-08T00:00:00.000Z"),
+      },
+    ]);
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "local_implicit",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+
+    const res = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/agents/${agentId}`));
+
+    expect(res.status).toBe(200);
+    expect(res.body.access.canInstallPlugins).toBe(true);
+  }, 15_000);
+
+  it("does not let a board user who is not an instance admin grant plugin installation", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    });
+
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .patch(`/api/agents/${agentId}/permissions`)
+      .send({ canCreateAgents: false, canAssignTasks: true, canInstallPlugins: true }));
+
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(mockAgentService.updatePermissions).not.toHaveBeenCalled();
+    expect(mockAccessService.setPrincipalPermission).not.toHaveBeenCalled();
+  });
+
+  it("does not let any agent, including the CEO, grant plugin installation", async () => {
+    const ceo = { ...baseAgent, id: "ceo-agent", role: "ceo" };
+    mockAgentService.getById.mockImplementation(async (id: string) => (id === ceo.id ? ceo : baseAgent));
+    const app = createApp({ type: "agent", agentId: ceo.id, companyId, runId: "run-1", source: "agent_jwt" });
+
+    for (const target of [ceo.id, agentId]) {
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${target}/permissions`)
+        .send({ canCreateAgents: false, canAssignTasks: true, canInstallPlugins: true }));
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+    }
+    expect(mockAgentService.updatePermissions).not.toHaveBeenCalled();
+    expect(mockAccessService.setPrincipalPermission).not.toHaveBeenCalled();
+  });
+
   it("preserves disabled skill creation when unrelated permission updates omit that field", async () => {
     mockAgentService.updatePermissions.mockResolvedValue({
       ...baseAgent,

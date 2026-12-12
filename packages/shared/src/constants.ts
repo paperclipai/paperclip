@@ -1227,6 +1227,7 @@ export const PERMISSION_KEYS = [
   "tasks:manage_active_checkouts",
   "tasks:retry",
   "joins:approve",
+  "plugins:install",
 ] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];
 
