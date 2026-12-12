@@ -69,7 +69,7 @@ const ALLOWED: ReadonlyArray<readonly [file: string, line: string, reason: strin
   ["services/native-runtime/native-run-finalizer.ts", "if (![\"succeeded\", \"failed\", \"cancelled\"].includes(String(terminal.runTerminalState))) {", "checks the terminal is well formed, not which outcome it settles"],
   ["services/native-runtime/native-run-finalizer.ts", "const terminalState = applyNativeAcceptedOutcome(acceptedOutcome, terminal).runTerminalState;", "reads the effective outcome (accepted outcome applied)"],
   ["services/native-runtime/native-provider-failure-evidence.ts", "terminal.turnTerminalState !== \"failed\" || terminal.runTerminalState !== \"failed\") return null;", "reads the committed turn failure itself, which decides the accepted outcome"],
-  ["services/heartbeat/run-completion.ts", "adapterResult.nativeFinalization.terminal.runTerminalState;", "adapter result terminal, already effective (the executor applies the accepted outcome)"],
+  ["services/heartbeat/adapter-result-outcome.ts", "const nativeTerminal = adapterResult.nativeFinalization.terminal.runTerminalState;", "adapter result terminal, already effective (the executor applies the accepted outcome)"],
 ];
 
 function sourceFiles(dir: string): string[] {
