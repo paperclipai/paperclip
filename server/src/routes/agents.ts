@@ -4,6 +4,7 @@ import { checkAgentProtectedEnvironmentKeys } from "../services/protected-enviro
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
 import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
+import { hireInstructionsDigest } from "../services/hire-instructions-digest.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
 import { latestFailedRunsByAgent } from "@paperclipai/shared";
 import { agentConfigurationSpec } from "@paperclipai/shared";
@@ -2569,6 +2570,7 @@ export function agentRoutes(
   }>(
     agent: T,
     input?: { files: Record<string, string>; entryFile?: string },
+    onMaterialized?: (bundle: { files: Record<string, string>; entryFile: string }) => void,
   ): Promise<T> {
     if (!adapterSupportsInstructionsBundle(agent.adapterType)) {
       return agent;
@@ -2603,6 +2605,7 @@ export function agentRoutes(
       files,
       { entryFile: input?.entryFile ?? "AGENTS.md", replaceExisting: false },
     );
+    onMaterialized?.({ files, entryFile: input?.entryFile ?? "AGENTS.md" });
     const nextAdapterConfig = { ...materialized.adapterConfig };
     delete nextAdapterConfig.promptTemplate;
     delete nextAdapterConfig.bootstrapPromptTemplate;
@@ -4899,9 +4902,11 @@ export function agentRoutes(
         agentName: createdAgent.name,
         organizationName: company.name ?? null,
       });
+      let materializedInstructions: { files: Record<string, string>; entryFile: string } | null = null;
       const agent = await materializeDefaultInstructionsBundleForNewAgent(
         createdAgent,
         onboardingFirstAgentBundle ?? instructionsBundle,
+        (bundle) => { materializedInstructions = bundle; },
       );
 
       let approval: Awaited<ReturnType<typeof approvalsSvc.getById>> | null = null;
@@ -4951,6 +4956,8 @@ export function agentRoutes(
               runtimeConfig: requestedRuntimeConfig,
               desiredSkills: desiredSkillAssignment.desiredSkills,
             },
+            instructionsDigest: hireInstructionsDigest(materializedInstructions),
+            requestedRunner: hireRunner ?? null,
           },
           decisionNote: null,
           decidedByUserId: null,
