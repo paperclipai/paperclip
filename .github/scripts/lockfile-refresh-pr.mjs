@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { isRefreshPrAuthor, LOCKFILES, REFRESH_BRANCH, REPORT_LOCK_FILES } from './lockfile-trust.mjs';
+import { isRefreshPrAuthor, LOCKFILES, REFRESH_BRANCH, REFRESH_PR_AUTHOR, REPORT_LOCK_FILES } from './lockfile-trust.mjs';
 
 export const REFRESH_FILES = [...LOCKFILES, ...REPORT_LOCK_FILES, 'tests/runner-e2e/source-sdk-public-inputs.json'];
 
@@ -23,6 +23,7 @@ export function publishRefresh({ repository, headSha, bodyFile, gh = ghCommand, 
   if (owned.length > 1) throw new Error('More than one refresh pull request is open');
   const pr = owned[0];
   if (pr && !isRefreshPrAuthor(pr.author?.login)) throw new Error('The refresh pull request has an unexpected author');
+  const migrating = pr?.author.login === REFRESH_PR_AUTHOR;
   if (pr?.autoMergeRequest) gh(['pr', 'merge', pr.url, '--repo', repository, '--disable-auto']);
   if (!headSha) return { prUrl: '', headSha: '', reused: false };
   if (git(['rev-parse', 'HEAD']) !== headSha) throw new Error('The prepared commit changed before publication');
@@ -43,20 +44,22 @@ export function publishRefresh({ repository, headSha, bodyFile, gh = ghCommand, 
     git(['fetch', '--no-tags', '--depth=1', 'origin', remoteHead]);
     try {
       git(['diff', '--quiet', remoteHead, headSha, '--', ...REFRESH_FILES]);
-      reused = true;
+      reused = !migrating;
     } catch (error) {
       if (error.status !== 1) throw error;
     }
   }
 
+  if (migrating) gh(['pr', 'close', pr.url, '--repo', repository]);
   if (reused) {
     headSha = remoteHead;
   } else {
     git(['push', `--force-with-lease=${branchRef}:${remoteHead}`, 'origin', `${headSha}:${branchRef}`]);
   }
-  const prUrl = pr?.url ?? gh(['pr', 'create', '--repo', repository, '--base', 'master', '--head', REFRESH_BRANCH,
+  const currentPr = migrating ? undefined : pr;
+  const prUrl = currentPr?.url ?? gh(['pr', 'create', '--repo', repository, '--base', 'master', '--head', REFRESH_BRANCH,
     '--title', 'chore(lockfile): refresh pnpm lockfiles', '--body-file', bodyFile]);
-  if (pr) gh(['pr', 'edit', prUrl, '--repo', repository, '--body-file', bodyFile]);
+  if (currentPr) gh(['pr', 'edit', prUrl, '--repo', repository, '--body-file', bodyFile]);
   return { prUrl, headSha, reused };
 }
 

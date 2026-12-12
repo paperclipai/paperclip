@@ -20,13 +20,13 @@ const apiPull = (pr) => ({ html_url: pr.url, user: pr.author, auto_merge: pr.aut
 
 function fixture({ prs = [], remoteHead = prs[0]?.headRefOid ?? '', changed = false,
   files = [{ path: 'pnpm-lock.yaml' }], changedFiles = files.length, snapshotHead = remoteHead,
-  diffStatus = 1, pushError } = {}) {
+  diffStatus = 1, pushError, createdUrl = url } = {}) {
   const calls = [];
   const gh = (args) => {
     calls.push(['gh', ...args]);
     if (args[0] === 'api') return JSON.stringify([prs.map(apiPull)]);
     if (args[1] === 'view') return JSON.stringify({ headRefOid: snapshotHead, files, changedFiles });
-    if (args[1] === 'create') return url;
+    if (args[1] === 'create') return createdUrl;
     return '';
   };
   const git = (args) => {
@@ -79,9 +79,25 @@ test('a fork with the same branch name is not reused or modified', () => {
   assert.equal(f.calls.some((args) => args.includes('--disable-auto')), false);
 });
 
-test('continues an existing github-actions refresh during the app transition', () => {
-  const f = fixture({ prs: [pull({ author: { login: 'github-actions[bot]' }, autoMergeRequest: null })] });
-  assert.equal(f.run().reused, true);
+test('replaces an identical legacy PR once so App-authenticated creation starts CI', () => {
+  const createdUrl = 'https://github.com/paperclipai/paperclip/pull/124';
+  for (const headRefOid of [previous, prepared]) {
+    const f = fixture({ prs: [pull({ author: { login: 'github-actions[bot]' }, autoMergeRequest: null, headRefOid })], createdUrl });
+    assert.deepEqual(f.run(), { prUrl: createdUrl, headSha: prepared, reused: false });
+    const close = f.calls.findIndex((args) => args[0] === 'gh' && args[2] === 'close');
+    const push = f.calls.findIndex((args) => args[0] === 'git' && args[1] === 'push');
+    const create = f.calls.findIndex((args) => args[0] === 'gh' && args[2] === 'create');
+    assert.ok(close >= 0 && close < push && push < create);
+    assert.equal(f.calls[close][3], url);
+    assert.equal(f.calls.some((args) => args[0] === 'gh' && args[2] === 'edit'), false);
+  }
+});
+
+test('a legacy PR with no remaining refresh has its auto-merge disabled without replacement', () => {
+  const f = fixture({ prs: [pull({ author: { login: 'github-actions[bot]' } })] });
+  assert.equal(f.run({ headSha: '' }).prUrl, '');
+  assert.ok(f.calls.some((args) => args.includes('--disable-auto')));
+  assert.equal(f.calls.some((args) => args[0] === 'gh' && ['close', 'create'].includes(args[2])), false);
 });
 
 test('does not take over another author or ambiguous refresh pull requests', () => {
@@ -93,10 +109,12 @@ test('does not take over another author or ambiguous refresh pull requests', () 
 });
 
 test('rejects extra or incomplete file evidence rather than reusing an altered refresh', () => {
-  for (const extra of [{ files: [{ path: 'server/src/index.ts' }] }, { changedFiles: 101 }]) {
-    const f = fixture({ prs: [pull()], ...extra });
-    assert.throws(() => f.run(), /unexpected files/);
-    assert.equal(f.calls.some((args) => args[1] === 'push'), false);
+  for (const author of ['paperclip-lockfile-bot[bot]', 'github-actions[bot]']) {
+    for (const extra of [{ files: [{ path: 'server/src/index.ts' }] }, { changedFiles: 101 }]) {
+      const f = fixture({ prs: [pull({ author: { login: author } })], ...extra });
+      assert.throws(() => f.run(), /unexpected files/);
+      assert.equal(f.calls.some((args) => args[1] === 'push' || args[2] === 'close'), false);
+    }
   }
 });
 
