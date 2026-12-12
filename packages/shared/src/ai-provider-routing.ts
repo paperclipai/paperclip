@@ -15,7 +15,6 @@ function isLoopbackHost(hostname: string): boolean {
   return ipv4 !== null && ipv4[0] === 127;
 }
 
-/** Loopback, RFC 1918 LAN, RFC 6598 Tailscale/CGNAT, IPv6 ULA, or mDNS `.local` hosts. Excludes link-local/IMDS (`169.254.0.0/16`, `fe80::/10`). */
 function isPrivateNetworkHost(hostname: string): boolean {
   const normalized = hostname.toLowerCase();
   if (isLoopbackHost(normalized)) return true;
@@ -25,13 +24,10 @@ function isPrivateNetworkHost(hostname: string): boolean {
     if (a === 10) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
     return false;
   }
-  if (/^\[f[cd][0-9a-f]{2}:[0-9a-f:]*[0-9a-f]\]$/.test(normalized)) return true;
-  return /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.local$/.test(
-    normalized,
-  );
+  if (normalized === "[fd00:ec2::254]") return false;
+  return /^\[f[cd][0-9a-f]{2}:[0-9a-f:]+\]$/.test(normalized);
 }
 
 /** Value-free routing stored on the connection, never supplied by an agent binding. */

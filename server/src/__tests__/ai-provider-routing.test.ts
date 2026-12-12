@@ -86,9 +86,8 @@ describe("provider routing", () => {
     "http://172.31.255.254:8080/v1",
     "http://192.168.1.50:8080/v1",
     "https://192.168.1.50:8080/v1",
-    "http://100.64.0.10:8080/v1",
     "http://[fd00::1]:8080/v1",
-    "http://model-server.local:8080/v1",
+    "http://[fd12:3456:789a::]:8080/v1",
   ])("allows private-network local endpoint %s", (baseUrl) => {
     expect(
       aiProviderRoutingSchema.safeParse({
@@ -104,13 +103,15 @@ describe("provider routing", () => {
     "https://example.com/v1",
     "http://169.254.169.254/latest/meta-data/",
     "https://169.254.169.254/",
+    "http://100.100.100.200/latest/meta-data/",
+    "http://100.64.0.10:8080/v1",
+    "http://[fd00:ec2::254]/latest/meta-data/",
     "http://[fe80::1]:8080/v1",
     "http://[::ffff:169.254.169.254]/v1",
+    "http://model-server.local:8080/v1",
     "http://0.0.0.0:8080/v1",
     "http://172.15.0.1:8000/v1",
     "http://172.32.0.1:8000/v1",
-    "http://100.63.255.255:8080/v1",
-    "http://100.128.0.1:8080/v1",
     "http://192.168.1.50:8080/v1?token=secret",
     "http://user:pass@192.168.1.50:8080/v1",
     "file:///tmp/secret",
