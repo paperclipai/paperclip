@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { aiBindingForAuthRecovery, isAiAuthenticationBlocked, isAiAuthenticationRepairable } from "../services/ai-auth-failure.js";
+import {
+  aiBindingForAuthRecovery,
+  isAiAuthenticationActionRequired,
+  isAiAuthenticationBlocked,
+  isAiAuthenticationRepairable,
+  isProviderAccessActionRequired,
+} from "../services/ai-auth-failure.js";
 import { classifyContinuationFailure } from "../services/recovery/service.js";
 import { classifyRunLiveness } from "../services/run-liveness.js";
 
@@ -36,10 +42,20 @@ describe("personal AI credential preflight recovery", () => {
   });
 
   it("does not offer model sign-in for sandbox authentication", () => {
-    expect(isAiAuthenticationRepairable({ resultJson: { providerFailure: {
-      schema: "paperclip.provider-failure.v1", provider: "sandbox", phase: "startup",
-      category: "authentication", message: "Sandbox credentials rejected", retryability: "requires_action",
-    } } })).toBe(false);
+    const sandboxFailure = {
+      schema: "paperclip.provider-failure.v1",
+      provider: "sandbox",
+      phase: "startup",
+      category: "authentication",
+      message: "Sandbox credentials rejected",
+      retryability: "requires_action",
+    };
+    for (const errorCode of [undefined, "authentication_required", "adapter_auth_missing", "provider_invalid_credentials"]) {
+      const run = { errorCode, resultJson: { providerFailure: sandboxFailure } };
+      expect(isAiAuthenticationRepairable(run)).toBe(false);
+      expect(isAiAuthenticationActionRequired(run)).toBe(false);
+      expect(isProviderAccessActionRequired(run)).toBe(true);
+    }
   });
 
   it.each(["user_secret_missing", "secret_inactive"])("offers Claude setup for %s without adopting another provider", errorCode => {

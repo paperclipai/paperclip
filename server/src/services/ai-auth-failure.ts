@@ -53,6 +53,8 @@ function authenticationProvider(run: AuthenticationFailure): AiProvider | undefi
 }
 
 export function isAiAuthenticationRepairable(run: AuthenticationFailure, provider?: AiProvider): boolean {
+  const failure = readProviderFailure(record(run.resultJson)?.providerFailure);
+  if (failure?.provider === "sandbox") return false;
   const failedProvider = authenticationProvider(run);
   if (provider && failedProvider && provider !== failedProvider) return false;
   return Boolean(failedProvider) || isAiAuthenticationFailure(run.errorCode) || isAiConnectionConfigurationFailure(run);
@@ -76,9 +78,9 @@ export const PROVIDER_ACCESS_FAILURE_CATEGORIES = ["authentication", "permission
 /** Whether a failed run requires an AI account sign-in or reconnect (excludes sandbox and permission denials). */
 export function isAiAuthenticationActionRequired(run: AuthenticationFailure | null | undefined): boolean {
   if (!run) return false;
-  if (isAiAuthenticationRepairable(run)) return true;
   const failure = readProviderFailure(record(run.resultJson)?.providerFailure);
-  return failure?.category === "authentication" && failure.provider !== "sandbox";
+  if (failure?.provider === "sandbox") return false;
+  return isAiAuthenticationRepairable(run) || failure?.category === "authentication";
 }
 
 /** Any provider authentication or permission refusal requires user action before retrying. */
