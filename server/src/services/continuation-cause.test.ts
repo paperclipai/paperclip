@@ -5,6 +5,7 @@ import {
   continuesAutomatically,
   isSystemOwnedFailureCode,
 } from "./continuation-cause.js";
+import { STRANDED_KIND, strandedHoldContinuesAutomatically, strandedRunCauseIsTemporary } from "./recovery/stranded-hold-continuation.js";
 import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_WAIT_RETRY_REASON } from "./runner-revision-mismatch.js";
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } from "./workspace-provider-failure.js";
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
@@ -90,6 +91,22 @@ describe("continuation-cause dedicated wait-retry classification", () => {
       expect(continuationCauseIsSystemOwned(failedRun)).toBe(false);
       expect(canContinueRecoveryRunAutomatically(failedRun)).toBe(false);
       expect(continuesAutomatically(failedRun)).toBe(false);
+      const now = new Date("2026-12-12T18:00:00Z");
+      const strandedRun = {
+        agentId: "agent-1",
+        status: failedRun.status,
+        errorCode: failedRun.errorCode,
+        error: failedRun.error,
+        finishedAt: new Date(now.getTime() - 60_000),
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        providerFailure,
+        retryOfRunId: failedRun.retryOfRunId,
+        scheduledRetryReason: failedRun.scheduledRetryReason,
+        contextSnapshot: failedRun.contextSnapshot,
+        runnerProfileJson: failedRun.runnerProfileJson,
+      };
+      expect(strandedRunCauseIsTemporary(strandedRun)).toBe(false);
+      expect(strandedHoldContinuesAutomatically({ kind: STRANDED_KIND, ownerType: "board" }, strandedRun, "agent-1", now)).toBe(false);
     }
   });
 });
