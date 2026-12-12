@@ -102,7 +102,7 @@ You can run Google Antigravity agents in the same company as Claude Code, Codex,
 
 | Dimension | Self-hosted Paperclip | Paperclip Cloud |
 | --- | --- | --- |
-| **Availability** | Available now after running `paperclipai runtime setup antigravity`. | Qualified in Core (`antigravity_runtime`, rev 2) and live on `paperclip.staging`; production Cloud availability follows the fleet `PAPERCLIP_AVAILABLE_HARNESSES` enablement campaign. |
+| **Availability** | Available now after running `paperclipai runtime setup antigravity`. | Live in production Paperclip Cloud (`antigravity_runtime`, rev 2) with no local runtime setup required. |
 | **Supported host platforms** | **`darwin-arm64`** (Apple Silicon macOS) and **`linux-x64`** are supported and verified. `darwin-x64` (Intel Mac) is not supported. `linux-arm64` is statically verified only and not live-qualified. | Managed `linux-x64` Cloud environments (Paperclip Computer, Daytona, Unikraft, and platform-managed sandboxes). |
 | **Google sign-in flow** | Local OAuth loopback in your browser (with manual redirect URL paste available when accessing remotely). | Hosted redirect-URL paste flow in `/apps/connect?source=antigravity` (paste the `127.0.0.1` redirect URL and click **Submit redirect URL**; single-use, POST-body only, never logged). |
 | **Gemini API key** | Supported via `GEMINI_API_KEY` connection. | Supported via `GEMINI_API_KEY` connection. |
