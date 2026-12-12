@@ -1891,4 +1891,57 @@ suite("fresh-continuation fallback", () => {
     });
     expect(Buffer.byteLength(JSON.stringify(compacted.recoveryOutcomes), "utf8")).toBeLessThanOrEqual(32 * 1024);
   }, 60_000);
+
+  it.each([
+    { errorCode: "runner_revision_mismatch", retryReason: "runner_revision_wait" },
+    { errorCode: "workspace_runtime_updating", retryReason: "runtime_update_wait" },
+    { errorCode: "storage_unavailable", retryReason: "storage_unavailable_wait" },
+  ])("does not override exhausted $errorCode bounded wait retries with fresh continuation", async ({ errorCode, retryReason }) => {
+    const f = await unfinishedRun({
+      runtime: "native",
+      errorCode,
+      error: "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying",
+      hold: "settled_blocked",
+    });
+    const priorRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: priorRunId,
+      companyId,
+      agentId,
+      invocationSource: "automation",
+      issueId: f.issueId,
+      nativeIssueId: f.issueId,
+      runtimeMode: "native",
+      status: "failed",
+      errorCode,
+      error: "previous attempt",
+      startedAt: new Date(Date.now() - 15 * 60_000),
+      finishedAt: new Date(Date.now() - 14 * 60_000),
+      createdAt: new Date(Date.now() - 16 * 60_000),
+      responsibleUserId: userId,
+      contextSnapshot: { issueId: f.issueId, wakeReason: "runner_revision_retry" },
+      nativePhase: "terminal_failure",
+    });
+    await db.update(heartbeatRuns).set({
+      retryOfRunId: priorRunId,
+      scheduledRetryReason: retryReason,
+      scheduledRetryAttempt: 10,
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    }).where(eq(heartbeatRuns.id, f.runId));
+
+    const now = new Date();
+    const candidates = await heldExecutionsAwaitingFreshContinuation(db, now, 10);
+    expect(candidates.filter(candidate => candidate.runId === f.runId)).toEqual([]);
+
+    const pass = await continueHeldExecutions(db, now);
+    expect(pass).toEqual({ checked: 0, continued: 0 });
+
+    const direct = await ensureFreshContinuation(db, {
+      companyId,
+      runId: f.runId,
+      trigger: "held_recovery",
+      now,
+    });
+    expect(direct).toEqual({ kind: "person_owned", reason: errorCode });
+  }, 60_000);
 });
