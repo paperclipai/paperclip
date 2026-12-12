@@ -1936,7 +1936,7 @@ describe("sandbox callback bridge", () => {
         return {
           exitCode: 0, signal: null, timedOut: false, stderr: "", pid: null,
           startedAt: new Date().toISOString(),
-          stdout: JSON.stringify({ port: 3101, pid: 4242 }),
+          stdout: JSON.stringify({ port: 3101, pid: 4242, startedAt: "2026-12-12T03:00:00.000Z" }),
         };
       }),
     };
@@ -1948,7 +1948,32 @@ describe("sandbox callback bridge", () => {
     const stopScript = scripts.at(-1)!;
     expect(stopScript).toContain("ps -p '4242' -o args=");
     expect(stopScript).toContain("grep -F -e 'paperclip-bridge-server.mjs'");
+    expect(stopScript).toContain("-o etimes=");
+    expect(stopScript).toContain('"$drift" -le 30');
     expect(stopScript).toContain("pid='4242'");
+    expect(stopScript).toContain('kill "$pid"');
+  });
+
+  it("skips the readiness-pid fallback when readiness reports no start time", async () => {
+    const scripts: string[] = [];
+    const runner = {
+      execute: vi.fn(async (input: { args?: string[] }) => {
+        scripts.push(input.args?.[1] ?? "");
+        return {
+          exitCode: 0, signal: null, timedOut: false, stderr: "", pid: null,
+          startedAt: new Date().toISOString(),
+          stdout: JSON.stringify({ port: 3101, pid: 4242 }),
+        };
+      }),
+    };
+    const bridge = await startSandboxCallbackBridgeServer({
+      runner, remoteCwd: "/workspace", assetRemoteDir: "/workspace/assets",
+      queueDir: "/workspace/queue", bridgeToken: "private-bridge-token", timeoutMs: 30_000,
+    });
+    await bridge.stop();
+    const stopScript = scripts.at(-1)!;
+    expect(stopScript).not.toContain("-o etimes=");
+    expect(stopScript).not.toContain("pid='4242'");
     expect(stopScript).toContain('kill "$pid"');
   });
 
