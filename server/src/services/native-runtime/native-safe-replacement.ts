@@ -33,6 +33,8 @@ import { completedWorkspaceRecoveryCondition } from "../workspace-recovery-recei
 import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { verifiedWorkspaceSnapshotReuse } from "../remote-workspace-snapshot-reuse-receipt.js";
 import { RECOVERY_CONTINUATION_MAX_HOLD_MS } from "../recovery-continuation-pacing.js";
+import { NATIVE_PRE_CLAIM_FAILURE_CODE, nativePreClaimZeroProviderWork } from "./native-pre-claim-release.js";
+export { NATIVE_PRE_CLAIM_FAILURE_CODE } from "./native-pre-claim-release.js";
 
 export const NATIVE_SAFE_REPLACEMENT_REASON = "native_safe_replacement";
 const record = (v: unknown): Record<string, unknown> =>
@@ -120,26 +122,12 @@ async function historicalListenerGuardEvidence(db: ReplacementDb, run: typeof he
  * Stop, or recorded provider work keeps today's reconciliation. One automatic
  * continuation per chain: a continuation that itself fails is not continued.
  */
-export const NATIVE_PRE_CLAIM_FAILURE_CODE = "native_continuation_requires_reconciliation";
 function preClaimFailurePending() {
-  const providerEvents = sql.join([...NATIVE_PROVIDER_DURABLE_EVENT_TYPES].map(value => sql`${value}`), sql`, `);
   return and(
-    eq(nativeRunFinalizations.failureCode, NATIVE_PRE_CLAIM_FAILURE_CODE),
-    eq(heartbeatRuns.runtimeMode, "native"),
-    eq(nativeRunFinalizations.attempt, 0), eq(nativeRunFinalizations.controllerGeneration, 0),
-    isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.leaseExpiresAt),
-    isNull(nativeRunFinalizations.assessmentId), isNull(nativeRunFinalizations.decisionId),
-    isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId),
-    isNull(heartbeatRuns.processStartedAt), isNull(heartbeatRuns.sessionIdAfter),
-    sql`${heartbeatRuns.nativeIssueId} = ${nativeRunFinalizations.issueId}`,
+    nativePreClaimZeroProviderWork(),
     sql`coalesce(${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}', 'false'::jsonb) = 'false'::jsonb`,
     sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ?| array['cancellation', 'nativeCancellation', 'executionCancellation'])`,
     sql`coalesce(${heartbeatRuns.contextSnapshot}->>'nativePreClaimContinuationOf', '') = ''`,
-    sql`not exists (select 1 from ${heartbeatRunEvents} event where event.company_id = ${heartbeatRuns.companyId}
-      and event.run_id = ${heartbeatRuns.id} and (event.source_event_id is not null
-        or event.event_type in (${providerEvents}) or event.event_type ~ '^(turn|item|tool|semantic_tool|run[.]result)[.]'))`,
-    sql`not exists (select 1 from ${toolInvocations} invocation where invocation.company_id = ${heartbeatRuns.companyId}
-      and invocation.run_id = ${heartbeatRuns.id})`,
     // Saved files come first. A no-replay hold settles only with its completed recovery.
     sql`not exists (select 1 from ${issueRecoveryActions}
       where ${issueRecoveryActions.companyId} = ${heartbeatRuns.companyId}
