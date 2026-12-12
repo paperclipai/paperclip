@@ -800,7 +800,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     const versionsOf = () => db.select().from(companySkillVersions)
       .where(eq(companySkillVersions.companySkillId, bundled.id));
     const staleInventory = [
-      { path: "SKILL.md", kind: "skill", content: "---\nname: paperclip\ndescription: other\n---\n# Other\n" },
+      { path: "SKILL.md", kind: "skill" as const, content: "---\nname: paperclip\ndescription: other\n---\n# Other\n" },
     ];
     const shipped = await db.select().from(companySkillVersions)
       .where(eq(companySkillVersions.id, bundled.currentVersionId)).then(rows => rows[0]);
