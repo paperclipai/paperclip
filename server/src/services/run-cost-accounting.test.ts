@@ -12,7 +12,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { agents, applyPendingMigrations, closeRegisteredClients, environmentLeases, budgetReservations, budgetEvaluationWork, budgetPolicies, companies, costEvents, costAdjustments, createDb, heartbeatRuns, projects, promptInjectionInvocations, runUsageReceipts, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../__tests__/helpers/external-test-database.js";
-import { accountRunCost, createCostAccountingReconciler, readCostAccountingWork } from "./run-cost-accounting.js";
+import { ACCOUNTING_CLOSURE_TIMEOUT_MS, accountRunCost, createCostAccountingReconciler, readCostAccountingWork } from "./run-cost-accounting.js";
 import { createRunUsageRecorder, persistUsageReceipt, type UsageReceiptEnvelope } from "./usage-receipts.js";
 import * as usageReceipts from "./usage-receipts.js";
 import * as budgetTracing from "./budget-tracing.js";
@@ -85,7 +85,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("normal legacy accounting joins the host-owned process receipt before settling unknown crash usage", async () => {
     const owner = await stoppedLegacy();
     expect(await accountRunCost(db, owner.runId)).toBe(false);
-    expect(await readCostAccountingWork(db, Date.now(), directory)).toEqual({ pending: false, nextRunAt: null });
+    expect(await readCostAccountingWork(db, Date.now(), directory))
+      .toEqual({ pending: false, nextRunAt: owner.run.finishedAt!.getTime() + ACCOUNTING_CLOSURE_TIMEOUT_MS + 1 });
     const wake = vi.fn(), unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.accounting, wake);
     try {
       expect(await recordLegacyProcessSettlement(db, owner.run, () => true)).toBe(true);
@@ -351,6 +352,25 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(events[0].costCents).toBe(1);
     expect(cancelWorkForScope).not.toHaveBeenCalled();
     expect(await readCostAccountingWork(db, Date.now(), directory)).toEqual({ pending: false, nextRunAt: null });
+  });
+
+  it("settles a legacy run past the closure bound when its final usage receipt never arrived", async () => {
+    const owner = await seed({ runtimeMode: "legacy", status: "cancelled",
+      finishedAt: new Date(Date.now() - ACCOUNTING_CLOSURE_TIMEOUT_MS - 60_000),
+      usageJson: { accountingReceiptReady: false, provider: "openai", model: "test", billingType: "metered_api", costStatus: "unpriced" } });
+    expect((await readCostAccountingWork(db, Date.now(), directory)).pending).toBe(true);
+    await createCostAccountingReconciler(db)();
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, owner.runId));
+    expect(run?.costAccountingPending).toBe(false);
+    expect(run?.usageJson?.accountingClosureTimedOut).toBe(true);
+  });
+
+  it("schedules the closure bound for a legacy run still waiting on its final receipt", async () => {
+    const finishedAt = new Date();
+    await seed({ runtimeMode: "legacy", status: "cancelled", finishedAt,
+      usageJson: { accountingReceiptReady: false, provider: "openai", model: "test", billingType: "metered_api", costStatus: "unpriced" } });
+    expect(await readCostAccountingWork(db, Date.now(), directory))
+      .toEqual({ pending: false, nextRunAt: finishedAt.getTime() + ACCOUNTING_CLOSURE_TIMEOUT_MS + 1 });
   });
 
   it("settles while company and agent accounting rows are held by unrelated writers", async () => {
@@ -786,9 +806,11 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await db.select().from(costEvents)).toHaveLength(0);
   });
 
-  it("waits for a missing final receipt without scheduling unchanged debt", async () => {
+  it("waits for a missing final receipt until its closure bound", async () => {
     const { runId } = await seed({ usageJson: { accountingReceiptReady: false, inputTokens: 5 } });
-    expect(await readCostAccountingWork(db, Date.now(), directory)).toEqual({ pending: false, nextRunAt: null });
+    const [waiting] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(await readCostAccountingWork(db, Date.now(), directory))
+      .toEqual({ pending: false, nextRunAt: waiting.finishedAt!.getTime() + ACCOUNTING_CLOSURE_TIMEOUT_MS + 1 });
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     expect(run.costAccountingPending).toBe(true);
     await db.update(heartbeatRuns).set({ usageJson: { accountingReceiptReady: true, costUsd: 0.01 } }).where(eq(heartbeatRuns.id, runId));
