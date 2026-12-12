@@ -10,6 +10,11 @@ import {
 import type { ManagedInstanceConfig } from "../services/managed-config.js";
 
 describe("instance settings service", () => {
+  it("defaults reply suggestions off and saves the explicit opt-in", () => {
+    expect(normalizeExperimentalSettings({}).enableReplySuggestions).toBe(false);
+    expect(normalizeExperimentalSettings(applyExperimentalSettingsPatch({}, { enableReplySuggestions: true })).enableReplySuggestions).toBe(true);
+  });
+
   it("retains the legacy composer preference through saved and unrelated settings updates", () => {
     expect(normalizeExperimentalSettings({}).enableLegacyComposerSubmit).toBe(false);
     const enabled = applyExperimentalSettingsPatch({}, { enableLegacyComposerSubmit: true });
@@ -150,6 +155,7 @@ describe("instance settings service", () => {
       enableConferenceRoomChat: false,
       enableClassicTaskInterface: false,
       enableLegacyComposerSubmit: false,
+      enableReplySuggestions: false,
       enableExternalObjects: false,
       enableSmokeLab: false,
       enableCloudTrialInference: false,

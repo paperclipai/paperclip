@@ -35,6 +35,7 @@ import type { HeartbeatRun } from "@paperclipai/shared";
 import { waitForStoppedRuns } from "@/lib/wait-for-stopped-runs";
 import { ApiError } from "@/api/api-error";
 import * as runAnswerVisibility from "@/lib/run-answer-visibility";
+import { queryKeys } from "@/lib/queryKeys";
 
 const transcriptState = vi.hoisted(() => ({
   transcriptByRun: new Map(),
@@ -685,6 +686,45 @@ it.each((["task", "legacy"] as const).flatMap(surface =>
       nextRetryAt: new Date(Date.now() + 30_000).toISOString(), canRetry: true, userAction: null,
       sourceRunIds: [], observedRunId: null }} />);
     expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("shows the classic touch reply suggestion again once a cleared draft is saved", async () => {
+  const ref = "issue";
+  const reads = {
+    companyId: "company", issueId: ref, interactionIssueRef: ref, detailKey: queryKeys.issues.detail(ref),
+    commentKey: [...queryKeys.issues.comments(ref), "recent"],
+    runsKey: [...queryKeys.issues.runs(ref), "recent-window"],
+    liveKey: queryKeys.issues.liveRuns(ref),
+  };
+  const markTime = (seconds: number) => new Date(seconds * 1000).toISOString();
+  queryClient.setDefaultOptions({ queries: { retry: false, staleTime: Infinity } });
+  queryClient.setQueryData(queryKeys.auth.session, { user: { id: "reader" } });
+  queryClient.setQueryData(queryKeys.instance.experimentalSettings, { enableReplySuggestions: true });
+  queryClient.setQueryData(reads.detailKey, { id: ref, companyId: "company", status: "done" });
+  queryClient.setQueryData(reads.liveKey, []);
+  queryClient.setQueryData(queryKeys.issues.interactions(ref), []);
+  queryClient.setQueryData(queryKeys.issues.queuedComments(ref), { entries: [] });
+  queryClient.setQueryData(reads.runsKey, { recentRuns: [{ runId: "run", status: "succeeded", agentId: "agent",
+    contextIssueId: ref, createdAt: markTime(1), startedAt: markTime(2), finishedAt: markTime(4) }] });
+  queryClient.setQueryData(reads.commentKey, { hasMore: false, comments: [{ id: "reply", issueId: ref, companyId: "company",
+    authorType: "agent", authorAgentId: "agent", createdByRunId: "run", body: "paperclip-reply-v1: Confirm the result.",
+    createdAt: markTime(3) }] });
+  const suggestion = () => container.querySelector('[data-testid="touch-reply-suggestions"]');
+  vi.useFakeTimers();
+  try {
+    render(<IssueChatThread comments={[]} issueId={ref} issueStatus="done" draftKey="issue-comment-draft:issue"
+      classicReplySuggestionReads={reads} onAdd={async () => {}} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(suggestion()?.textContent).toContain("Confirm the result.");
+    await act(async () => { editorCallbacks.change("Draft text"); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(suggestion()).toBeNull();
+    await act(async () => { editorCallbacks.change(""); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(suggestion()?.textContent).toContain("Confirm the result.");
   } finally {
     vi.useRealTimers();
   }

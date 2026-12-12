@@ -131,6 +131,7 @@ import {
   TaskChatThreadView,
   taskChatContentKey,
 } from "@/components/task-chat/TaskChatThreadView";
+import type { InputSuggestionReads } from "@/components/task-chat/input-suggestion-source";
 import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
 import { TaskChatComposerDock } from "@/components/task-chat/TaskChatComposerDock";
 import {
@@ -431,6 +432,7 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   onExpandHistory?: () => void;
   initialHistoryPending?: boolean;
   initialHistoryError?: boolean;
+  replySuggestionReads?: InputSuggestionReads;
   onRetryInitialHistory?: () => void;
   onOpenSkill?: (skillId: string, name: string) => void;
   onDismissInteraction?: (interaction: IssueThreadInteraction) => Promise<void>;
@@ -2711,6 +2713,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // tailStreaming: true while live, false through the settle gap — so the tail
   // renders identically either side of the run finishing.
   const {
+    pending: runnerSubmissionPending,
     preparing: runnerPreparing,
     attemptId: submissionAttemptId,
     agentId: submissionAgentId,
@@ -3778,6 +3781,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       ) : null}
                       <div className="relative z-10">
                         <TaskChatComposer
+                          replySuggestionReads={historyRevealed && !savedHistoryPending && !initialHistoryError &&
+                            !pendingComposerInputs.length && !runnerSubmissionPending && !optimisticRunnerStartup &&
+                            !activeRun && !liveRun && !composerPause && !queuedMessageQueue ? props.replySuggestionReads : undefined}
                           onAdd={handleThreadAdd}
                           confirmedSubmissionIds={new Set(comments.filter((comment) =>
                             comment.authorUserId === currentUserId && comment.clientRequestId &&
