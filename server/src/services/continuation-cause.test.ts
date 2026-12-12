@@ -66,4 +66,30 @@ describe("continuation-cause dedicated wait-retry classification", () => {
       resultJson: null,
     })).toBe(true);
   });
+
+  it.each(["authentication", "permission"] as const)("never auto-continues %s provider failures even under restart or recovery error codes", category => {
+    const providerFailure = {
+      schema: "paperclip.provider-failure.v1",
+      provider: "anthropic",
+      phase: "turn",
+      category,
+      message: "Not logged in · Please run /login",
+      retryability: "requires_action",
+    };
+    for (const errorCode of ["adapter_failed", "native_session_interrupted", "native_provider_terminal_failed"]) {
+      const failedRun = {
+        status: "failed",
+        errorCode,
+        error: providerFailure.message,
+        retryOfRunId: "11111111-1111-4111-8111-111111111111",
+        scheduledRetryReason: "transient_failure",
+        contextSnapshot: { wakeReason: "issue_continuation_needed" },
+        runnerProfileJson: { nativeExecutionInput: { provider: { kind: "acpx" } } },
+        resultJson: { providerFailure },
+      };
+      expect(continuationCauseIsSystemOwned(failedRun)).toBe(false);
+      expect(canContinueRecoveryRunAutomatically(failedRun)).toBe(false);
+      expect(continuesAutomatically(failedRun)).toBe(false);
+    }
+  });
 });

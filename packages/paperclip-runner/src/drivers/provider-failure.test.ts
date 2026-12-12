@@ -63,12 +63,12 @@ describe("provider failure boundary", () => {
       acpxTerminalResult(failed, "claude", { ANTHROPIC_API_KEY: "fixture-secret" }, { category, title, details: "private stack fixture-secret" });
     expect(terminal("You've hit your session limit · resets 2am (UTC)")).toMatchObject({ status: "failed", error: { providerFailure: {
       provider: "anthropic", phase: "turn", category: "quota_exhausted", retryability: "requires_action",
-      message: `${generic}\nYou've hit your session limit · resets 2am (UTC)` } } });
+      message: "You've hit your session limit · resets 2am (UTC)" } } });
     expect(terminal("The Claude account has no available quota.")).toMatchObject({ error: { providerFailure: { category: "quota_exhausted" } } });
     expect(terminal("Claude is temporarily rate limited.")).toMatchObject({ error: { providerFailure: { category: "rate_limit" } } });
     // Context, turn and configured budget limits are not an account allowance.
     for (const title of ["This Claude turn reached its configured limit.", "This Claude session reached its configured budget.", "Context window limit exceeded"]) {
-      expect(terminal(title)).toMatchObject({ error: { providerFailure: { category: "unknown", message: `${generic}\n${title}` } } });
+      expect(terminal(title)).toMatchObject({ error: { providerFailure: { category: "unknown", message: title } } });
     }
     expect(terminal("You've hit your session limit", "request")).toMatchObject({ error: { providerFailure: { category: "unknown" } } });
     expect(JSON.stringify(terminal("You've hit your session limit"))).not.toMatch(/fixture-secret|private stack/);
@@ -76,7 +76,50 @@ describe("provider failure boundary", () => {
     expect(acpxTerminalResult(failed, "claude")).toMatchObject({ error: { providerFailure: { category: "unknown", message: generic } } });
     // The thrown form of the same terminal is classified the same way.
     expect(acpxProviderFailure(new Error(generic), "claude", "turn", {}, false, { category: "limit", title: "Claude is temporarily rate limited." }))
-      .toMatchObject({ category: "rate_limit", message: `${generic}\nClaude is temporarily rate limited.` });
+      .toMatchObject({ category: "rate_limit", message: "Claude is temporarily rate limited." });
+  });
+
+  it("classifies typed ACP access session failures into authentication or permission and strips generic ACPX wrappers", () => {
+    const generic = "ACP agent reported a terminal access failure.";
+    const failed = { status: "failed", error: { code: "RUNTIME", message: generic } };
+    const loginTitle = "Not logged in · Please run /login";
+    expect(acpxTerminalResult(failed, "claude", {}, { category: "access", title: loginTitle, details: "private diagnostic" }))
+      .toMatchObject({
+        status: "failed",
+        error: {
+          providerFailure: {
+            provider: "anthropic",
+            phase: "turn",
+            category: "authentication",
+            retryability: "requires_action",
+            message: loginTitle,
+          },
+        },
+      });
+    expect(acpxProviderFailure(new Error(generic), "claude", "turn", {}, false, { category: "access", title: loginTitle }))
+      .toMatchObject({ category: "authentication", retryability: "requires_action", message: loginTitle });
+    expect(acpxProviderFailure(new Error("ACPX agent reported a terminal access failure"), "codex", "turn", {}, false,
+      { category: "access", title: "Please sign in to continue." }))
+      .toMatchObject({ provider: "openai", category: "authentication", retryability: "requires_action", message: "Please sign in to continue." });
+    expect(acpxTerminalResult(failed, "claude", {}, { category: "access", title: "Organization does not allow OAuth (oauth_org_not_allowed)" }))
+      .toMatchObject({ error: { providerFailure: { category: "authentication", retryability: "requires_action" } } });
+    expect(acpxTerminalResult(failed, "claude", {}, { category: "access", title: "Invalid API key · Please run /login" }))
+      .toMatchObject({ error: { providerFailure: { category: "authentication", retryability: "requires_action" } } });
+    expect(acpxTerminalResult(failed, "claude", {}, { category: "access", title: "Access check failed." }))
+      .toMatchObject({ error: { providerFailure: { category: "authentication", retryability: "requires_action", message: "Access check failed." } } });
+    for (const title of [
+      "403 Forbidden: You do not have access to this resource.",
+      "Permission denied for this workspace.",
+      "Your organization does not allow access to this project.",
+      "Not authorized for the requested resource.",
+    ]) {
+      expect(acpxTerminalResult(failed, "claude", {}, { category: "access", title }))
+        .toMatchObject({ error: { providerFailure: { category: "permission", retryability: "requires_action", message: title } } });
+    }
+    // Fallback when ownMessage is true and the CLI directly emits missing-login text without AIR metadata.
+    expect(acpxProviderFailure(new Error(loginTitle), "claude", "turn", {}, true))
+      .toMatchObject({ provider: "anthropic", category: "authentication", retryability: "requires_action", message: loginTitle });
+    expect(acpxProviderFailure(new Error(loginTitle), "claude", "turn", {}, false)).toBeNull();
   });
 
   it("classifies Claude's rejection of the selected model as an unavailable model", () => {
@@ -85,7 +128,7 @@ describe("provider failure boundary", () => {
     // The AIR sessionFailure claude-agent-acp 0.73.0 returns for an unknown model (live probe, 2026-11-10).
     const title = "There's an issue with the selected model (chaos-missing-model-abc12345). It may not exist or you may not have access to it. Run --model to pick a different model.";
     expect(acpxTerminalResult(failed, "claude", {}, { category: "request", title })).toMatchObject({ status: "failed", error: { providerFailure: {
-      provider: "anthropic", phase: "turn", category: "model_unavailable", retryability: "requires_action", message: `${generic}\n${title}` } } });
+      provider: "anthropic", phase: "turn", category: "model_unavailable", retryability: "requires_action", message: title } } });
     // The thrown form of the same terminal is classified the same way.
     expect(acpxProviderFailure(new Error(generic), "claude", "turn", {}, false, { category: "request", title }))
       .toMatchObject({ category: "model_unavailable", retryability: "requires_action" });

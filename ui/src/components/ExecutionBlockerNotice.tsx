@@ -64,12 +64,18 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
   if (!optimistic && !presentation?.retryWait && presentation?.providerFailure && ["failed", "retry_scheduled", "waiting_for_user"].includes(presentation.state)) {
     // Saved-work recovery is what the task waits for, so name it over the
     // generic automatic-retry line while keeping the provider explanation.
+    const needsAiSignIn = (
+      presentation.providerFailure.category === "authentication" ||
+      (presentation.userAction === "reconnect" && presentation.providerFailure.category !== "permission")
+    ) && presentation.providerFailure.provider !== "sandbox";
     return <ProviderFailureNotice failure={presentation.providerFailure} className={className}
       actions={<>
+        {needsAiSignIn && <Button variant="outline" size="sm" asChild><Link to="/apps">Sign in to AI account</Link></Button>}
         {presentation.userAction === "provider_billing" && <Button variant="outline" size="sm" asChild><Link to="/apps">Review AI account</Link></Button>}
         {canRetry && presentation.canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </>}>
-      {presentation.state === "retry_scheduled" && <p>{step ? `${step}. ${retryIn}` : "Paperclip will retry automatically."}</p>}
+      {presentation.state === "retry_scheduled" && !needsAiSignIn && <p>{step ? `${step}. ${retryIn}` : "Paperclip will retry automatically."}</p>}
+      {needsAiSignIn && <p>{presentation.canRetry ? "Sign in or connect an AI account for this agent, then retry." : "Sign in or connect an AI account for this agent to continue."}</p>}
       {presentation.userAction === "provider_billing" && <p>Check your provider account’s billing and usage allowance, then retry.</p>}
       {isBudgetWait(presentation) && <p data-testid="task-execution-waiting">It is waiting for the budget to allow new work. Raise the budget in Costs.</p>}
     </ProviderFailureNotice>;
@@ -114,6 +120,21 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
   // Other person-owned decisions have their own card on the task (approval,
   // project access, ...). A budget hold has none, so name it here and keep the
   // failure visible. The saved attempt starts by itself once the budget allows.
+  if (!optimistic && presentation?.state === "waiting_for_user" && presentation.userAction === "reconnect" && presentation.canRetry) return (
+    <div className={cn("pt-4", className)}>
+      <div role="status" aria-label="Task status"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground">
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
+          <span className="min-w-0 flex-1">Sign-in required. Sign in or connect an AI account for this agent, then retry.</span>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <Button variant="outline" size="sm" asChild><Link to="/apps">Sign in to AI account</Link></Button>
+          {canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
+        </div>
+      </div>
+    </div>
+  );
   if (!optimistic && presentation && isBudgetWait(presentation)) return (
     <div className={cn("pt-4", className)}>
       <div role="status" aria-label="Task status" data-testid="task-execution-waiting"

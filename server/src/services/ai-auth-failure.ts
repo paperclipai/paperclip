@@ -70,6 +70,14 @@ export function isAiAuthenticationBlocked(run: (AuthenticationFailure & { livene
   return run?.livenessState === "blocked" && isAiAuthenticationRepairable(run);
 }
 
+/** Any provider authentication or permission refusal requires user action before retrying. */
+export function isProviderAccessActionRequired(run: AuthenticationFailure | null | undefined): boolean {
+  if (!run) return false;
+  const failure = readProviderFailure(record(run.resultJson)?.providerFailure);
+  if (failure?.category === "authentication" || failure?.category === "permission") return true;
+  return isAiAuthenticationRepairable(run);
+}
+
 export function aiBindingForAuthRecovery(
   adapterType: string,
   config: Record<string, unknown>,

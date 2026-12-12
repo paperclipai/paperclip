@@ -11,7 +11,7 @@ import { agents, agentWakeupRequests, approvals, chatActions, companies, environ
 import { unionAll } from "drizzle-orm/pg-core";
 import { HEARTBEAT_RUN_STATUSES, readProviderFailure, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { captureTaskInterruptionFailure } from "../sentry.js";
-import { isAiAuthenticationBlocked } from "./ai-auth-failure.js";
+import { isAiAuthenticationBlocked, isProviderAccessActionRequired } from "./ai-auth-failure.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
 import { describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
@@ -453,22 +453,19 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   }
   if (run.status === "failed" && isProviderQuotaActionRequired(run, new Date(now)))
     return { ...base, responsibility: "user", state: "waiting_for_user", userAction: "provider_billing", canRetry: true };
+  if (run.status === "failed" && isProviderAccessActionRequired(run))
+    return { ...base, responsibility: "user", state: "waiting_for_user", userAction: "reconnect", canRetry: true };
   // A /swarm the swarm route refused for a reason the person must change (the
   // model, a planning run, extra tool servers): Retry would meet the same
   // refusal, so the plain message says what to do and no Retry is offered.
   if (run.status === "failed" && run.errorCode === ANTIGRAVITY_SWARM_UNAVAILABLE
       && providerFailure?.provider === "antigravity" && providerFailure.retryability === "requires_action")
     return { ...base, state: "failed", canRetry: false };
-  if (
-    run.status === "failed" &&
-    run.agentId === issue.assigneeAgentId &&
-    (run.errorCode === "missing_low_trust_boundary_scope" ||
-      (run.errorCode === "setup_failed" && run.error === MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL))
-  ) {
+  if (run.status === "failed" && run.agentId === issue.assigneeAgentId
+      && (run.errorCode === "missing_low_trust_boundary_scope"
+        || (run.errorCode === "setup_failed" && run.error === MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL))) {
     return {
-      ...base,
-      state: "failed",
-      canRetry: true,
+      ...base, state: "failed", canRetry: true,
       retryWait: {
         reason: "missing_low_trust_boundary_scope",
         message: "This agent uses low-trust review without a project or task boundary. Set a boundary or switch it to Standard in agent settings, then retry.",

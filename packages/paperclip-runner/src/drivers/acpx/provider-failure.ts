@@ -106,6 +106,24 @@ export function acpxTypedTerminalSessionFailure(meta: unknown): AcpxTerminalSess
   };
 }
 
+const ACPX_GENERIC_TERMINAL_FAILURE = /^(?:ACP|ACPX) agent reported a terminal [a-z_ -]+ failure\.?$/i;
+
+function sessionAccessCategory(failure: AcpxTerminalSessionFailure | undefined): ProviderFailure["category"] | undefined {
+  if (failure?.category !== "access") return undefined;
+  const text = [failure.title, failure.details].filter(value => typeof value === "string").join("\n");
+  if (/\b401\b|oauth_org_not_allowed|not logged in|(?:^|[\s"'`])\/login\b|sign[- ]?in|log[- ]?in|invalid api[- ]?key|authentication|unauthenticated|unauthorized/i.test(text)) {
+    return "authentication";
+  }
+  if (/\b403\b|forbidden|permission denied|not authorized for|organization does not allow/i.test(text)) {
+    return "permission";
+  }
+  return "authentication";
+}
+
+function ownMissingLoginCategory(ownMessage: boolean, message: string): ProviderFailure["category"] | undefined {
+  return ownMessage && /\bnot logged in\b|\bplease run \/login\b/i.test(message) ? "authentication" : undefined;
+}
+
 /**
  * AIR's `limit` category also covers context, turn and configured budget
  * limits. Only an exhausted account allowance is a provider limit; the
@@ -149,7 +167,9 @@ export function acpxProviderFailure(error: unknown, agent: string, phase: Provid
     : typeof data.details === "string" ? data.details
       : typeof acp?.message === "string" ? acp.message : fallback.message;
   const title = typeof sessionFailure?.title === "string" ? sessionFailure.title.trim() : "";
-  const message = typeof ownText === "string" && title && !ownText.includes(title) ? `${ownText}\n${title}`
+  const genericTerminal = typeof ownText === "string" && ACPX_GENERIC_TERMINAL_FAILURE.test(ownText.trim());
+  const message = typeof ownText === "string" && title
+    ? (genericTerminal || ownText.trim() === title ? title : ownText.includes(title) ? ownText : `${ownText}\n${title}`)
     : typeof ownText === "string" ? ownText : title || undefined;
   if (typeof message !== "string" || !message) return null;
   const status = data.status ?? data.statusCode ?? detail.status
@@ -170,8 +190,10 @@ export function acpxProviderFailure(error: unknown, agent: string, phase: Provid
   const code = detail.type ?? detail.code ?? data.errorType ?? data.errorKind;
   const category = (typeof code === "string" ? CATEGORIES.get(code) : undefined)
     ?? (acp?.code === ACP_AUTH_REQUIRED ? "authentication" : undefined)
+    ?? sessionAccessCategory(sessionFailure)
     ?? sessionLimitCategory(sessionFailure)
-    ?? sessionModelCategory(agent, sessionFailure);
+    ?? sessionModelCategory(agent, sessionFailure)
+    ?? ownMissingLoginCategory(ownMessage, message);
   return createProviderFailure({ provider: agent === "claude" ? "anthropic" : agent === "codex" ? "openai" : agent,
     phase, message, httpStatus: status, providerCode: code, requestId: data.request_id, category, environment });
 }
