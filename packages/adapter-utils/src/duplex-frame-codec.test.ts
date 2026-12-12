@@ -215,6 +215,22 @@ describe("size-checked encode", () => {
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.line).toBe(encodeDuplexFrame(frame));
   });
+
+  it("measures the encoded frame in UTF-8 bytes, not UTF-16 length", () => {
+    // Each "é" is one UTF-16 code unit but two UTF-8 bytes, so a guard that
+    // used json.length would accept a frame over the byte bound.
+    const frame: DuplexFrame = {
+      version: DUPLEX_FRAME_VERSION,
+      type: "ready",
+      nonce: "é".repeat(10),
+    };
+    const json = JSON.stringify(frame);
+    const utf8Bytes = Buffer.byteLength(json, "utf8");
+    expect(utf8Bytes).toBeGreaterThan(json.length);
+    const result = encodeDuplexFrameChecked(frame, utf8Bytes - 1);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe("frame_too_large");
+  });
 });
 
 describe("size-checked decode", () => {
@@ -241,6 +257,17 @@ describe("size-checked decode", () => {
     const line = JSON.stringify(paddedReady(DEFAULT_MAX_DUPLEX_FRAME_BYTES - baseBytes + 1));
     expect(Buffer.byteLength(line, "utf8")).toBe(DEFAULT_MAX_DUPLEX_FRAME_BYTES + 1);
     const result = decodeDuplexLine(line);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe("frame_too_large");
+  });
+
+  it("measures the line in UTF-8 bytes, not UTF-16 length", () => {
+    // Each "é" is one UTF-16 code unit but two UTF-8 bytes, so a guard that
+    // used line.length would let this line through and parse it.
+    const line = JSON.stringify({ ...paddedReady(0), nonce: "é".repeat(10) });
+    const utf8Bytes = Buffer.byteLength(line, "utf8");
+    expect(utf8Bytes).toBeGreaterThan(line.length);
+    const result = decodeDuplexLine(line, utf8Bytes - 1);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error.code).toBe("frame_too_large");
   });
