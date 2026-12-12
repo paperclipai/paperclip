@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import {
   authSessionSchema,
   currentUserProfileSchema,
@@ -84,7 +85,7 @@ function extractAuthError(payload: AuthErrorBody, status: number) {
 // HTTP response, so they are indistinguishable from a bad password in the UI
 // unless we log the resolved request URL + origin here. See PAP-13466.
 function resolveAuthUrl(path: string) {
-  const relative = `/api/auth${path}`;
+  const relative = appPath(`/api/auth${path}`);
   try {
     return new URL(relative, window.location.origin).href;
   } catch {
@@ -126,7 +127,7 @@ function logAuthHttpError(method: string, path: string, status: number, statusTe
 async function authPost(path: string, body: Record<string, unknown>): Promise<unknown> {
   let res: Response;
   try {
-    res = await fetch(`/api/auth${path}`, {
+    res = await fetch(appPath(`/api/auth${path}`), {
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json" },
@@ -147,7 +148,7 @@ async function authPost(path: string, body: Record<string, unknown>): Promise<un
 }
 
 async function authPatch<T>(path: string, body: Record<string, unknown>, parse: (value: unknown) => T): Promise<T> {
-  const res = await fetch(`/api/auth${path}`, {
+  const res = await fetch(appPath(`/api/auth${path}`), {
     method: "PATCH",
     credentials: "include",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -191,7 +192,7 @@ export const authApi = {
   },
 
   getProfile: async (): Promise<CurrentUserProfile> => {
-    const res = await fetch("/api/auth/profile", {
+    const res = await fetch(appPath("/api/auth/profile"), {
       credentials: "include",
       headers: { Accept: "application/json" },
     });

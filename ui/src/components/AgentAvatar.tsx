@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { agentAvatarUrl } from "@/lib/agent-avatar-url";
 import { useState } from "react";
 import { resolveAgentAppearance, type AgentAppearance, type AgentAvatarSize, type AgentAvatarView, type CharacterState } from "@paperclipai/shared";
@@ -25,8 +26,8 @@ export interface AgentAvatarProps {
 }
 export function AgentAvatar({ agent, appearance, size = 24, name, label, pose = "rest", view = "front", muted = false, className }: AgentAvatarProps) {
   const identity = resolveAgentAppearance(appearance ?? agent?.appearance, agent?.id);
-  const src = agentAvatarUrl(identity, size, 1, pose, muted, "transparent", view);
-  const srcSet = identity.customAvatarAssetId ? undefined : `${src} 1x, ${agentAvatarUrl(identity, size, 2, pose, muted, "transparent", view)} 2x`;
+  const src = appPath(agentAvatarUrl(identity, size, 1, pose, muted, "transparent", view));
+  const srcSet = identity.customAvatarAssetId ? undefined : `${src} 1x, ${appPath(agentAvatarUrl(identity, size, 2, pose, muted, "transparent", view))} 2x`;
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const initials = useAvatarInitials(deriveInitials(name ?? agent?.name ?? "Agent"));
   return (

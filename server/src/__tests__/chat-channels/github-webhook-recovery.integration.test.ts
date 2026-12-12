@@ -686,6 +686,12 @@ describeEmbeddedPostgres("chat channels: github webhook recovery", () => {
       }
       const windows = () => db.select({ companyId: chatSdkState.companyId }).from(chatSdkState).where(and(
         inArray(chatSdkState.endpointId, ids), eq(chatSdkState.stateKey, "paperclip:github-webhook-recovery:v1")));
+      // Recovery reconstruction is global across active GitHub endpoints. A
+      // reused external test database can retain active fixtures from an
+      // interrupted run, so isolate this pagination check to its own clones.
+      await db.update(chatEndpoints).set({ status: "paused" }).where(and(
+        eq(chatEndpoints.provider, "github"), eq(chatEndpoints.status, "active")));
+      await db.update(chatEndpoints).set({ status: "active" }).where(inArray(chatEndpoints.id, ids));
       const errors: unknown[] = [];
       const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });

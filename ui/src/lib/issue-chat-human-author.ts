@@ -1,8 +1,9 @@
+import { appPath } from "@/lib/deployment-base-path";
 import type { CompanyUserProfile } from "./company-members";
 
 /** Task messages load uploaded Paperclip avatars automatically, never remote URLs. */
 export function paperclipHumanAvatarUrl(value: string | null | undefined): string | null {
-  return value && /^\/api\/assets\/[^/?#]+\/content$/.test(value) ? value : null;
+  return value && /^\/api\/assets\/[^/?#]+\/content$/.test(value) ? appPath(value) : null;
 }
 
 export function resolveIssueChatHumanAuthor(args: {

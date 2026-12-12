@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Download } from "lucide-react";
@@ -65,7 +66,7 @@ export function TaskAttachmentPanel({ issueId, attachmentId }: { issueId: string
   const content = useQuery({
     queryKey: ["task-text-attachment", issueId, attachmentId],
     queryFn: async ({ signal }) => readTextPreview(await fetch(
-      `/api/attachments/${encodeURIComponent(attachmentId)}/content`,
+      appPath(`/api/attachments/${encodeURIComponent(attachmentId)}/content`),
       { signal, credentials: "same-origin" },
     )),
     enabled: Boolean(eligible),

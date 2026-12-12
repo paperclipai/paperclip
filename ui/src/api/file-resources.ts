@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import type {
   ResolvedWorkspaceResource,
   WorkspaceFileAvailabilityResponse,
@@ -46,7 +47,7 @@ function buildQuery(query: FileResourceQuery | FileResourceListQuery): string {
 export function buildFileResourceDownloadUrl(issueId: string, query: FileResourceQuery): string {
   const params = new URLSearchParams(buildQuery(query));
   params.set("download", "1");
-  return `/api/issues/${encodeURIComponent(issueId)}/file-resources/content?${params.toString()}`;
+  return appPath(`/api/issues/${encodeURIComponent(issueId)}/file-resources/content?${params.toString()}`);
 }
 
 export const fileResourcesApi = {

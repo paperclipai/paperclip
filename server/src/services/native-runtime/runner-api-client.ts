@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { normalizeDeploymentBasePath, withDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 import { badRequest, forbidden, unprocessable } from "../../errors.js";
 import { runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
 import { runnerApiOperation, type RunnerApiOperation } from "./runner-api-catalog.js";
@@ -214,8 +215,10 @@ export function runnerApiUrl(operation: RunnerApiOperation, input: RunnerApiCall
     if (!value || value === "." || value === ".." || /[\\/\x00-\x1f]/.test(value) || /%[0-9a-f]{2}/i.test(value)) throw badRequest(`Invalid or missing path parameter: ${name}`);
     return encodeURIComponent(value);
   });
-  const url = new URL(path, origin.origin);
-  if (url.origin !== origin.origin || !url.pathname.startsWith("/api/")) throw badRequest("Invalid API path");
+  if (!path.startsWith("/api/")) throw badRequest("Invalid API path");
+  const deploymentPrefix = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH);
+  const url = new URL(withDeploymentBasePath(path, deploymentPrefix), origin.origin);
+  if (url.origin !== origin.origin) throw badRequest("Invalid API path");
   for (const [key, value] of Object.entries(input.query ?? {})) {
     if (value === undefined || value === null) continue;
     const parameter = operation.parameters.find((entry) => entry.in === "query" && entry.name === key);

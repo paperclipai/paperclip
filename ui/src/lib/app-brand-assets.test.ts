@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 type BrandProvider = {
   slug: string;
@@ -70,4 +70,23 @@ describe("brand lookup", () => {
     expect(resolveLocalAppBrandAssets({ schemaVersion: 1, providers: [{ slug: "custom", provider: "Custom", localAsset: "https://remote.example/logo.svg" }] }, "custom")).toBeNull();
     expect(resolveLocalAppBrandAssets(registry, "Alice's Google People")).toBeNull();
   });
+});
+
+it("loads the brand manifest from the configured deployment path", async () => {
+  vi.resetModules();
+  vi.stubEnv("BASE_URL", "/tools/paperclip/");
+  const fetchManifest = vi.fn().mockResolvedValue(Response.json(manifest));
+  vi.stubGlobal("fetch", fetchManifest);
+  try {
+    const { loadAppBrandManifest } = await import("./app-brand-assets");
+    await expect(loadAppBrandManifest()).resolves.toEqual(manifest);
+    expect(fetchManifest).toHaveBeenCalledExactlyOnceWith(
+      "/tools/paperclip/brands/apps/manifest.json",
+      { credentials: "same-origin" },
+    );
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  }
 });

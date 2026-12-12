@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { NavLink } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
@@ -191,7 +192,7 @@ function BrandMark({
       return (
         <>
           <img
-            src={lightSrc}
+            src={appPath(lightSrc)}
             alt=""
             aria-hidden="true"
             width={12}
@@ -202,7 +203,7 @@ function BrandMark({
             onError={() => onImageError(lightSrc)}
           />
           <img
-            src={darkSrc}
+            src={appPath(darkSrc)}
             alt=""
             aria-hidden="true"
             width={12}
@@ -220,7 +221,7 @@ function BrandMark({
       // Dark variant failed to load; reuse the working light asset across themes.
       return (
         <img
-          src={lightSrc}
+          src={appPath(lightSrc)}
           alt=""
           aria-hidden="true"
           width={12}
@@ -238,7 +239,7 @@ function BrandMark({
         <>
           <FallbackGlyph label={item.label} className="dark:hidden" />
           <img
-            src={darkSrc}
+            src={appPath(darkSrc)}
             alt=""
             aria-hidden="true"
             width={12}
@@ -258,7 +259,7 @@ function BrandMark({
   if (lightSrc) {
     return (
       <img
-        src={lightSrc}
+        src={appPath(lightSrc)}
         alt=""
         aria-hidden="true"
         width={12}

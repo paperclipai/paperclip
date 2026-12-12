@@ -4,10 +4,13 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 // fake API clients instead of a real cluster. h.clients is swapped per test.
 const h = vi.hoisted(() => ({ clients: {} as Record<string, unknown> }));
 
-vi.mock("../../src/kube-client.js", () => ({
+vi.mock("../../src/kube-client.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../src/kube-client.js")>()),
   createKubeConfig: vi.fn(() => ({})),
   makeKubeClients: vi.fn(() => h.clients),
 }));
+
+vi.mock("../../src/tenant-orchestrator.js", () => ({ ensureTenant: vi.fn() }));
 
 import plugin from "../../src/plugin.js";
 
@@ -41,6 +44,30 @@ function readySandboxCr(podName: string): Record<string, unknown> {
 
 beforeEach(() => {
   h.clients = {};
+});
+
+it("probes the plugin default unless the environment explicitly selects a version", async () => {
+  const getConfig = vi.fn().mockResolvedValue({ sandboxApiVersion: "v1alpha1" });
+  await plugin.definition.setup!({
+    config: { get: getConfig },
+    logger: { info: vi.fn() },
+  } as never);
+  const discovery = vi.fn().mockResolvedValue({ resources: [{ name: "sandboxes", namespaced: true }] });
+  h.clients = { custom: { getAPIResources: discovery }, core: { listNamespacedPod: vi.fn().mockResolvedValue({}) } };
+  const params = { driverKey: "kubernetes", companyId: "acme", environmentId: "env-1", config: CONFIG };
+
+  const inherited = await plugin.definition.onEnvironmentProbe!(params);
+  expect(inherited).toMatchObject({ ok: true, metadata: { sandboxApiVersion: "v1alpha1" } });
+  expect(getConfig).toHaveBeenCalledWith("acme");
+  expect(discovery).toHaveBeenLastCalledWith({ group: "agents.x-k8s.io", version: "v1alpha1" });
+
+  discovery.mockResolvedValueOnce({ resources: [] });
+  const explicit = await plugin.definition.onEnvironmentProbe!({
+    ...params, config: { ...CONFIG, sandboxApiVersion: "v1beta1" },
+  });
+  expect(explicit).toMatchObject({ ok: false, metadata: { error: expect.stringContaining("agents.x-k8s.io/v1beta1") } });
+  expect(discovery).toHaveBeenLastCalledWith({ group: "agents.x-k8s.io", version: "v1beta1" });
+  expect(getConfig).toHaveBeenCalledTimes(1);
 });
 
 describe("onEnvironmentResumeLease", () => {
@@ -85,6 +112,28 @@ describe("onEnvironmentResumeLease", () => {
         nativeFileSyncUnsupported: false,
       }),
     );
+  });
+
+  it("uses the recorded alpha version after the environment switches to beta", async () => {
+    const get = vi.fn().mockResolvedValue(readySandboxCr("pc-abc-pod"));
+    const remove = vi.fn().mockResolvedValue({});
+    h.clients = {
+      custom: { getNamespacedCustomObject: get, deleteNamespacedCustomObject: remove },
+      core: { readNamespacedPod: vi.fn().mockResolvedValue({ status: { phase: "Running" } }) },
+    };
+    const params = {
+      driverKey: "kubernetes",
+      companyId: "acme",
+      environmentId: "env-1",
+      config: { ...CONFIG, sandboxApiVersion: "v1beta1" },
+      providerLeaseId: "pc-abc",
+      leaseMetadata: leaseMetadata({ sandboxApiVersion: "v1alpha1" }),
+    };
+    const lease = await plugin.definition.onEnvironmentResumeLease!(params);
+    expect(lease.metadata?.sandboxApiVersion).toBe("v1alpha1");
+    expect(get).toHaveBeenCalledWith(expect.objectContaining({ version: "v1alpha1" }));
+    await plugin.definition.onEnvironmentReleaseLease!(params);
+    expect(remove).toHaveBeenCalledWith(expect.objectContaining({ version: "v1alpha1" }));
   });
 
   it("flags a resumed job-backend lease as native-sync-unsupported so the server keeps the base64 fallback", async () => {
@@ -262,4 +311,40 @@ describe("onEnvironmentDestroyLease", () => {
     );
     expect(deleteCr).not.toHaveBeenCalled();
   });
+});
+
+it.each([
+  { environmentVersion: undefined, expectedVersion: "v1alpha1" },
+  { environmentVersion: "v1beta1", expectedVersion: "v1beta1" },
+])("acquires a Sandbox using $expectedVersion", async ({ environmentVersion, expectedVersion }) => {
+  await plugin.definition.setup!({
+    config: { get: vi.fn().mockResolvedValue({ sandboxApiVersion: "v1alpha1" }) },
+    logger: { info: vi.fn() },
+  } as never);
+  const createSandbox = vi.fn().mockResolvedValue({ metadata: { uid: "uid-1" } });
+  const readSandbox = vi.fn().mockResolvedValue(readySandboxCr("test-pod"));
+  const createSecret = vi.fn().mockResolvedValue({});
+  h.clients = {
+    custom: { createNamespacedCustomObject: createSandbox, getNamespacedCustomObject: readSandbox },
+    core: { createNamespacedSecret: createSecret },
+  };
+
+  const lease = await plugin.definition.onEnvironmentAcquireLease!({
+    driverKey: "kubernetes",
+    companyId: "acme",
+    environmentId: "env-1",
+    runId: "run-1",
+    config: { ...CONFIG, sandboxApiVersion: environmentVersion },
+  });
+  const apiVersion = `agents.x-k8s.io/${expectedVersion}`;
+  expect(createSandbox).toHaveBeenCalledWith(expect.objectContaining({
+    version: expectedVersion, body: expect.objectContaining({ apiVersion }),
+  }));
+  expect(readSandbox).toHaveBeenCalledWith(expect.objectContaining({ version: expectedVersion }));
+  expect(createSecret).toHaveBeenCalledWith(expect.objectContaining({
+    body: expect.objectContaining({
+      metadata: expect.objectContaining({ ownerReferences: [expect.objectContaining({ apiVersion, uid: "uid-1" })] }),
+    }),
+  }));
+  expect(lease.metadata).toMatchObject({ sandboxApiVersion: expectedVersion, podName: "test-pod" });
 });

@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { useQuery } from "@tanstack/react-query";
 import { CheckCircle2, Copy } from "lucide-react";
 import { useQueryView } from "@/components/QueryView";
@@ -114,7 +115,7 @@ export function GitHubConnectionComplete({
           </section>
           <GitHubAppBranding
             endpoint={endpoint}
-            avatarUrl={agentAvatarUrl(resolveAgentAppearance(avatar.appearance, endpoint.assignedAgentId), 512, 1, "rest")}
+            avatarUrl={appPath(agentAvatarUrl(resolveAgentAppearance(avatar.appearance, endpoint.assignedAgentId), 512, 1, "rest"))}
           />
           <DialogFooter>
             <Button onClick={onClose}>Done</Button>

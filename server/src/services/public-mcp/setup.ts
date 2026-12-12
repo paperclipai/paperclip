@@ -4,7 +4,7 @@ const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (c) => ({ "&": "&a
 
 /** No organization lookup: a public hint must not disclose private company data. */
 export function renderMcpSetup(serverUrl: string, companyId?: string) {
-  const markdownUrl = new URL("/mcp/setup.md", serverUrl);
+  const markdownUrl = new URL("./setup.md", serverUrl);
   if (companyId) markdownUrl.searchParams.set("company", companyId);
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect your assistant to Paperclip</title></head><body><main>
 <h1>Connect your assistant to Paperclip</h1>

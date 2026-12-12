@@ -8,6 +8,7 @@ import type { PassThrough } from "node:stream";
 // accumulation cap without a real cluster.
 type StatusCb = (status: {
   status: string;
+  message?: string;
   details?: { causes?: { reason?: string; message?: string }[] };
 }) => void;
 
@@ -43,6 +44,21 @@ vi.mock("@kubernetes/client-node", () => {
 const { execInPod, execInPodStreaming } = await import("../../src/pod-exec.js");
 
 const KC = {} as never;
+
+it("returns the Kubernetes status message when exec omits a valid exit code", async () => {
+  scriptedExec = (stdout, stderr, statusCb) => {
+    stdout.end();
+    stderr.end();
+    statusCb({
+      status: "Failure",
+      message: "Container is not running",
+      details: { causes: [{ reason: "ExitCode", message: "unknown" }] },
+    });
+  };
+  await expect(execInPod(KC, "ns", "pod", "agent", ["true"]))
+    .resolves.toMatchObject({ exitCode: 1, stderr: "Container is not running" });
+});
+
 
 describe("execInPod stdout cap", () => {
   it("fails closed when pod stdout exceeds the cap", async () => {

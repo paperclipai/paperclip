@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 /**
  * Registers `/sw.js` and keeps the installed worker fresh on a long-lived tab.
  *
@@ -93,7 +94,7 @@ export function startServiceWorkerUpdates(
   const intervalId = setInterval(checkForUpdates, updateIntervalMs);
 
   void container
-    .register("/sw.js")
+    .register(appPath("/sw.js"))
     .then((reg) => {
       registration = reg;
     })

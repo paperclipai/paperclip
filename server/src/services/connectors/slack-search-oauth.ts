@@ -1,3 +1,4 @@
+import { normalizeDeploymentBasePath, withDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 import { slackSearchConfigSchema } from "@paperclipai/shared";
 import { SLACK_NATIVE_SEARCH_LIMITATION } from "./slack-native-search.js";
 import { syncConnectionCredentialBindings } from "../connection-credential-bindings.js";
@@ -74,7 +75,7 @@ export function slackSearchOAuthService(
     const url = new URL(publicBaseUrl);
     if (url.protocol !== "https:" || url.username || url.password)
       throw badRequest("Slack search requires a public HTTPS URL");
-    return new URL("/api/slack/search/callback", url.origin).toString();
+    return new URL(withDeploymentBasePath("/api/slack/search/callback", normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH)), url.origin).toString();
   };
   async function endpoint(companyId: string, endpointId: string) {
     const [row] = await db

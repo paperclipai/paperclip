@@ -13,6 +13,7 @@ import {
 
 import { logger } from "../middleware/logger.js";
 import { registerLocalRuntimeApiServer, resolveLocalRuntimeApiUrl, runtimeApiInternals } from "../runtime-api.js";
+import { normalizeDeploymentBasePath, withDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 
 const CONNECT_PATH_PREFIX = "/api/runner/v1/connect/";
 const UUID_PATTERN =
@@ -111,6 +112,7 @@ export async function registerRunnerPrpAuthority(input: {
   const apiUrl = new URL(resolveLocalRuntimeApiUrl());
   apiUrl.protocol = "ws:";
   const loopbackOrigin = apiUrl.origin;
+  const deploymentPrefix = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH);
   if (!UUID_PATTERN.test(input.runId) || input.companyId.length === 0) {
     throw new Error("runner_prp_authority_binding_invalid");
   }
@@ -141,7 +143,10 @@ export async function registerRunnerPrpAuthority(input: {
     });
   }
   return {
-    connectUrl: `${loopbackOrigin}${CONNECT_PATH_PREFIX}${input.runId}`,
+    // The local listener strips the deployment prefix before dispatch. Internal
+    // Runner connections must include it too, or a prefix such as /api would
+    // strip the route's own /api segment.
+    connectUrl: `${loopbackOrigin}${withDeploymentBasePath(`${CONNECT_PATH_PREFIX}${input.runId}`, deploymentPrefix)}`,
     release: async () => {
       if (registrations.get(input.runId)?.generation === generation) {
         registrations.delete(input.runId);

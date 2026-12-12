@@ -40,7 +40,7 @@ function requestHost(req: Request): string | undefined {
   return host;
 }
 
-function trustedOriginsForRequest(req: Request) {
+function trustedOriginsForRequest(req: Request, authPublicBaseUrl?: string) {
   const origins = new Set(DEFAULT_DEV_ORIGINS.map((value) => value.toLowerCase()));
   const host = requestHost(req);
   if (host) {
@@ -53,6 +53,8 @@ function trustedOriginsForRequest(req: Request) {
   // explicitly-configured PAPERCLIP_PUBLIC_URL when it's set.
   const publicUrl = parseOrigin(process.env.PAPERCLIP_PUBLIC_URL?.trim());
   if (publicUrl) origins.add(publicUrl);
+  const authOrigin = parseOrigin(authPublicBaseUrl);
+  if (authOrigin) origins.add(authOrigin);
   return origins;
 }
 
@@ -62,8 +64,8 @@ function trustedOriginsForRequest(req: Request) {
  * evidence, but must still apply any protocol-specific constraints (for
  * example OAuth requiring HTTPS outside loopback).
  */
-export function trustedBoardMutationOrigin(req: Request): string | null {
-  const allowedOrigins = trustedOriginsForRequest(req);
+export function trustedBoardMutationOrigin(req: Request, authPublicBaseUrl?: string): string | null {
+  const allowedOrigins = trustedOriginsForRequest(req, authPublicBaseUrl);
   const origin = parseOrigin(req.header("origin"));
   if (origin && allowedOrigins.has(origin)) return origin;
 
@@ -73,7 +75,7 @@ export function trustedBoardMutationOrigin(req: Request): string | null {
   return null;
 }
 
-export function boardMutationGuard(): RequestHandler {
+export function boardMutationGuard(authPublicBaseUrl?: string): RequestHandler {
   return (req, res, next) => {
     if (SAFE_METHODS.has(req.method.toUpperCase())) {
       next();
@@ -99,7 +101,7 @@ export function boardMutationGuard(): RequestHandler {
       return;
     }
 
-    if (!trustedBoardMutationOrigin(req)) {
+    if (!trustedBoardMutationOrigin(req, authPublicBaseUrl)) {
       res.status(403).json({ error: "Board mutation requires trusted browser origin" });
       return;
     }
