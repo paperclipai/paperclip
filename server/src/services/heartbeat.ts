@@ -552,6 +552,7 @@ import {
 } from "../modules/run-dispatch/index.js";
 import {
   createWakeQueue,
+  isPersonRecoveryWakeup,
   type IssueSnapshot as WakeQueueIssueSnapshot,
   type PostCommitEffect as WakeQueuePostCommitEffect,
   type ReleaseRecoveryBlockedNoticeKind,
@@ -562,6 +563,7 @@ import { taskWatchdogService } from "./task-watchdogs.js";
 
 import {
   evaluateAgentInvokabilityFromDb,
+  evaluateErroredAgentRecoveryInvokabilityFromDb,
   AUTOMATIC_RUN_NON_INVOKABLE_STATUSES,
   DIRECT_NON_INVOKABLE_STATUSES,
 } from "./agent-invokability.js";
@@ -3512,21 +3514,34 @@ export function heartbeatService(
 
         // Pause Durability: flip to "running" ONLY if the agent is still invokable.
         // Atomic conditional UPDATE is the sole gate (no read-then-write); 0 rows => abort.
-        // An errored agent blocks the start unless this run is the person's own
-        // wake — that wake is how the error clears. Any other run admitted
-        // before the error projection landed stops here, so automatic work
+        // An errored agent blocks the start unless this run is a
+        // person-requested recovery wake — retry and connection repair are how
+        // the error clears. Any other run admitted before the error projection
+        // landed stops here, so automatic work and merely user-authored wakes
         // cannot slip the advisory check and start on an errored agent.
         const personRequestedRecovery = run.wakeupRequestId
-          ? (await db
-              .select({ actor: agentWakeupRequests.requestedByActorType })
+          ? isPersonRecoveryWakeup(await db
+              .select({
+                requestedByActorType: agentWakeupRequests.requestedByActorType,
+                reason: agentWakeupRequests.reason,
+                payload: agentWakeupRequests.payload,
+              })
               .from(agentWakeupRequests)
               .where(eq(agentWakeupRequests.id, run.wakeupRequestId))
-              .then((rows) => (rows[0]?.actor ?? null) === "user"))
+              .then((rows) => rows[0] ?? {}))
           : false;
+        // The claim gate proved the reporting chain for a person-requested
+        // recovery; prove it again at this last gate. The chain carries
+        // current execution authority and can break while the run waits, and
+        // this waiver is the only thing that would still promote an errored
+        // agent.
+        const recoveryInvokable = personRequestedRecovery
+          ? (await evaluateErroredAgentRecoveryInvokabilityFromDb(db, agent)).invokable
+          : true;
         const executionStartBlockedStatuses = personRequestedRecovery
           ? [...DIRECT_NON_INVOKABLE_STATUSES]
           : [...AUTOMATIC_RUN_NON_INVOKABLE_STATUSES];
-        const runningAgent = await timePreparation("execution_start", () => db
+        const runningAgent = !recoveryInvokable ? null : await timePreparation("execution_start", () => db
           .update(agents)
           .set({ status: "running", updatedAt: new Date() })
           .where(

@@ -223,7 +223,7 @@ import type { budgetService } from "../budgets.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import type { createRunDispatch } from "../../modules/run-dispatch/index.js";
-import { hasRetainedExternalChatRetry, type IssueAttributionSnapshot, type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
+import { hasRetainedExternalChatRetry, isPersonRecoveryWakeup, type IssueAttributionSnapshot, type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 
@@ -1136,16 +1136,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       ? evaluateAgentInvokability(toAgentOrgRow(agent), companyAgents)
       : await getAgentInvokability(agent);
     if (!invokability.invokable) {
-      // A person's own wake still runs on an errored agent: retry and
-      // connection recovery are how the error clears. Automatic starts stay
-      // refused, which is what stops a stuck agent looping on new runs. The
-      // waiver lifts only the agent's own error status; a reporting chain
-      // that went invalid while the run sat queued still stops dispatch.
-      const personRequested = invokability.reason === "error" && run.wakeupRequestId
-        ? (await db.select({ actor: agentWakeupRequests.requestedByActorType }).from(agentWakeupRequests)
-          .where(eq(agentWakeupRequests.id, run.wakeupRequestId)).then(rows => rows[0]?.actor ?? null)) === "user"
-        : false;
-      const runInvokability = personRequested
+      // A person-requested recovery wake still runs on an errored agent:
+      // retry and connection recovery are how the error clears. Automatic
+      // starts and merely user-authored wakes stay refused, which is what
+      // stops a stuck agent looping on new runs. The waiver lifts only the
+      // agent's own error status; a reporting chain that went invalid while
+      // the run sat queued still stops dispatch.
+      const recoveryWake = invokability.reason === "error" && run.wakeupRequestId
+        ? (await db.select({ actor: agentWakeupRequests.requestedByActorType, reason: agentWakeupRequests.reason,
+            payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+          .where(eq(agentWakeupRequests.id, run.wakeupRequestId)).then(rows => rows[0] ?? null))
+        : null;
+      const personRequestedRecovery = recoveryWake ? isPersonRecoveryWakeup({
+        requestedByActorType: recoveryWake.actor,
+        reason: recoveryWake.reason,
+        payload: recoveryWake.payload,
+      }) : false;
+      const runInvokability = personRequestedRecovery
         ? (companyAgents
           ? evaluateErroredAgentRecoveryInvokability(toAgentOrgRow(agent), companyAgents)
           : await evaluateErroredAgentRecoveryInvokabilityFromDb(db, agent))
@@ -2586,10 +2593,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const agent = await getAgent(agentId);
       if (!agent) return [];
       const invokability = await getAgentInvokability(agent);
-      // An errored agent still claims the runs a person asked for (retry and
-      // connection recovery); automatic queued work stays parked. The waiver
-      // lifts only the agent's own error status, so a reporting chain that
-      // went invalid while runs sat queued keeps every run parked.
+      // An errored agent still claims the runs a person asked for as
+      // recovery (retry, connection repair, resume); automatic queued work
+      // and merely user-authored wakes stay parked. The waiver lifts only
+      // the agent's own error status, so a reporting chain that went invalid
+      // while runs sat queued keeps every run parked.
       const personRecoveryClaimsOnly = !invokability.invokable && invokability.reason === "error"
         && (await evaluateErroredAgentRecoveryInvokabilityFromDb(db, agent)).invokable;
       if (!invokability.invokable && !personRecoveryClaimsOnly) {
@@ -2608,9 +2616,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (personRecoveryClaimsOnly) {
         const requestIds = [...new Set(queuedRuns.flatMap(run => run.wakeupRequestId ? [run.wakeupRequestId] : []))];
         const personRequestIds = requestIds.length
-          ? new Set((await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-            eq(agentWakeupRequests.companyId, agent.companyId), inArray(agentWakeupRequests.id, requestIds),
-            eq(agentWakeupRequests.requestedByActorType, "user")))).map(row => row.id))
+          ? new Set((await db.select({ id: agentWakeupRequests.id,
+              requestedByActorType: agentWakeupRequests.requestedByActorType,
+              reason: agentWakeupRequests.reason, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, agent.companyId), inArray(agentWakeupRequests.id, requestIds),
+              eq(agentWakeupRequests.requestedByActorType, "user"))))
+            .filter(row => isPersonRecoveryWakeup(row)).map(row => row.id))
           : new Set<string>();
         queuedRuns = queuedRuns.filter(run => Boolean(run.wakeupRequestId && personRequestIds.has(run.wakeupRequestId)));
       }
@@ -3392,14 +3403,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         : conflict(budgetBlock.reason, details);
     }
 
+    // Keep the wake context embedded in the request payload in step with the
+    // enriched snapshot so the stored request row carries the same recovery
+    // markers the claim and execution-start gates classify from later.
+    payload = { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: { ...enrichedContextSnapshot } };
     // Setup delays execution, but must not discard work accepted by a caller.
     const invokability = await getAgentInvokability(isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent);
-    // A person's own wake still reaches an errored agent: retry and
-    // connection recovery are how the error clears. Automatic wakes stay
-    // refused, which is what stops a stuck agent looping on new runs. The
-    // waiver lifts only the agent's own error status; an invalid reporting
-    // chain still refuses the wake.
-    if (!invokability.invokable && !(invokability.reason === "error" && opts.requestedByActorType === "user"
+    // A person-requested recovery wake still reaches an errored agent: retry
+    // and connection recovery are how the error clears. A wake that is merely
+    // user-authored (a comment, annotation reaction, assignment) carries no
+    // recovery marker and stays refused like automatic work, which is what
+    // stops a stuck agent looping on new runs. The waiver lifts only the
+    // agent's own error status; an invalid reporting chain still refuses it.
+    if (!invokability.invokable && !(invokability.reason === "error"
+      && isPersonRecoveryWakeup({ requestedByActorType: opts.requestedByActorType, reason, payload })
       && (await evaluateErroredAgentRecoveryInvokabilityFromDb(db, agent)).invokable)) {
       // Only a pause defers through the release drain (wake-queue policy); a
       // pending approval still fails a promoted wake, so it is not saved here.
@@ -3407,7 +3424,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         throw await saveDeferredMessage("agent.not_invokable", invokability.message,
           { status: agent.status, reason: invokability.reason });
       let waitSaved = false;
-      if (opts.requestedByActorType !== "user" || executionWaitRequestId) {
+      // A refused user wake also records the skip: the person's content is
+      // already persisted, and the receipt marks that no run was started for
+      // it while the agent's error stood.
+      if (opts.requestedByActorType !== "user" || executionWaitRequestId || invokability.reason === "error") {
         const wait = await writeSkippedRequest("agent.not_invokable", {
           error: invokability.message,
         }, { status: agent.status, reason: invokability.reason });
