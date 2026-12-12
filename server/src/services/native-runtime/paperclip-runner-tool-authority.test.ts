@@ -173,6 +173,37 @@ describe("PaperclipRunnerToolAuthority", () => {
       .rejects.toThrow("This connector is no longer assigned or authorized");
   });
 
+  it("blocks attach_record_file for firstPartyOnly Grok sessions while keeping metadata record tools available", async () => {
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId,
+      agentId,
+      issueId,
+      runId,
+      firstPartyOnly: true,
+    });
+    const names = authority.definitions().map((tool) => tool.name);
+    expect(names).toContain("list_record_databases");
+    expect(names).toContain("query_records");
+    expect(names).toContain("upsert_record");
+    expect(names).not.toContain("attach_record_file");
+
+    await expect(
+      authority.execute({
+        tool: "attach_record_file",
+        callId: randomUUID(),
+        arguments: { record: randomUUID(), path: "workspace-secret.txt" },
+      }),
+    ).rejects.toThrow("Paperclip workspace access is unavailable to this Grok Bot session.");
+
+    await expect(
+      authority.execute({
+        tool: "attach_record_file",
+        callId: randomUUID(),
+        arguments: { record: randomUUID(), artifactId: randomUUID() },
+      }),
+    ).rejects.toThrow("Paperclip workspace access is unavailable to this Grok Bot session.");
+  });
+
   it("names a missing agent id and its closest real agent instead of a bare code (restart chaos t06)", async () => {
     const claudeId = "0cb62ac2-742d-442c-abb4-edfcc60defe4";
     await db.insert(agents).values({ id: claudeId, companyId, name: "Chaos claude", adapterType: "paperclip_runner",

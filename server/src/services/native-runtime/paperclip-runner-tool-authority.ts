@@ -165,7 +165,7 @@ import { logger } from "../../middleware/logger.js";
 // Artifacts are at most RUNNER_API_MAX_BYTES; a healthy read takes seconds.
 // Stay well inside the provider MCP client's five-minute request cutoff.
 const ARTIFACT_STORAGE_READ_TIMEOUT_MS = 60_000;
-const EXTERNAL_WORKSPACE_OPERATIONS = new Set(["get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "register_deliverable"]);
+const EXTERNAL_WORKSPACE_OPERATIONS = new Set(["get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "register_deliverable", "attach_record_file"]);
 const IMPLEMENTED_OPERATIONS = new Set<string>([
   "send_chat_message",
   "submit_complaint", "submit_suggestion",
@@ -1882,8 +1882,8 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #readApiFile(file: RunnerApiFile): Promise<{ bytes: Buffer; filename: string; contentType: string }> {
+    await this.#assertDotApiFileAccess("", { files: [file] });
     if (this.binding.dotRuntime) {
-      await this.#assertDotApiFileAccess("", { files: [file] });
       if (file.path) {
         const bytes = await readWorkspaceUploadFile(this.binding.workspaceRoot!, file.path);
         await this.#assertDotApiFileAccess("", { files: [file] });
