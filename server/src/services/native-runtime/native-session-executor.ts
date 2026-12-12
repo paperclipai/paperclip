@@ -272,7 +272,7 @@ import { discoverRemoteExecutable, parseRemoteExecutableCandidate } from "./code
 export { parseRemoteExecutableCandidate } from "./codex-model-fallback.js";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { readRemoteUserHome } from "./remote-user-home.js";
-import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, resolveRemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
+import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, resolveRemoteRunnerTransportMode, type RemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
 import type { Db } from "@paperclipai/db";
 import {
   and,
@@ -15426,7 +15426,7 @@ function* providerPackIdentityChecks(
 
 export function assertRemoteRunnerBuildMetadata(
   value: unknown,
-  requiredMode: "dial_wss" | "listen_ws",
+  requiredMode: RemoteRunnerTransportMode,
   requiredExternalProvider?: "openai_dot_mcp" | "grok_bot_mcp" | "muse_external_v1",
 ): void {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -17340,7 +17340,7 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
   const remoteBinary = posix.join(remoteRoot, "bin", "paperclip-runnerd");
   const runnerStateDirectory = posix.join(remoteRoot, "sessions",
     createHash("sha256").update(identity.normalizedSessionId).digest("hex"), "runner");
-  const requiredMode = resolveRemoteRunnerTransportMode({ target, runnerIngressAuthorized: input.runnerIngressAuthorized === true });
+  const requiredMode = resolveRemoteRunnerTransportMode({ target, runnerIngressAuthorized: input.runnerIngressAuthorized === true, runnerPublicUrl: input.runnerPublicUrl });
   const artifact = input.controllerPersistence?.runnerArtifact ?? readRunnerdArtifactBinding(runnerBinary);
   const prepare = async () => {
     if (input.restartRecovery?.kind === "reattach_remote_runner" && input.controllerPersistence?.runnerArtifact) return;
@@ -17422,7 +17422,12 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
       await stageRemoteRunnerFile({ target, runner, sourcePath, targetPath, mode: 0o600 });
       return targetPath;
     },
-    process: { runnerStateDirectory, runnerProcessLauncher, adoptExistingRunner },
+    process: {
+      runnerStateDirectory,
+      readRunnerState: () => readRemoteRunnerState({ runner, stateDirectory: runnerStateDirectory }),
+      runnerProcessLauncher,
+      adoptExistingRunner,
+    },
     onLog: input.onLog,
     trace: input.trace,
   });
@@ -18193,7 +18198,7 @@ async function createRunnerdBackendWithinSessionClaim(
   // into its epoch archive. Later host preparation validates that snapshot
   // instead of requiring, or re-staging, the retired live state.
   let archivedRotationRunnerStatePath: string | null = null;
-  let selectedRemoteMode: "dial_wss" | "listen_ws" | null = null;
+  let selectedRemoteMode: RemoteRunnerTransportMode | null = null;
   let remoteCaBundleMapping: { sourcePath: string; targetPath: string } | null =
     null;
   let resolveRemoteRunnerProcessSpawned: (() => void) | null = null;
@@ -18227,7 +18232,7 @@ async function createRunnerdBackendWithinSessionClaim(
           ? [stagedRemoteProviderPackRoot, "/opt/paperclip-runner/provider-pack"] : undefined,
       })
     : null;
-  const verifyRemoteRunner = async (mode: "dial_wss" | "listen_ws", executable?: string | null) => {
+  const verifyRemoteRunner = async (mode: RemoteRunnerTransportMode, executable?: string | null) => {
     if (remoteNativeArtifacts) await remoteNativeArtifacts.verifyRemoteRunner(mode, executable ?? undefined);
   };
   const verifyRemoteCodex = async () => { await remoteNativeArtifacts?.verifyRemoteCodex(); };
@@ -18323,7 +18328,7 @@ async function createRunnerdBackendWithinSessionClaim(
   };
 
   const prepareRemoteRunnerAssets = async (
-    requiredMode: "dial_wss" | "listen_ws",
+    requiredMode: RemoteRunnerTransportMode,
   ) => {
     if (
       !remoteTarget ||
@@ -18404,7 +18409,7 @@ async function createRunnerdBackendWithinSessionClaim(
     remotePrepared = true;
   };
 
-  const prepareRemoteRunner = async (mode: "dial_wss" | "listen_ws") => {
+  const prepareRemoteRunner = async (mode: RemoteRunnerTransportMode) => {
     await prepareRemoteRunnerAssets(mode);
     // A settled Runner relaunched from its durable state replays the run's
     // first launch, whose OpenCode command lives under the admitted artifact
@@ -19369,6 +19374,7 @@ async function createRunnerdBackendWithinSessionClaim(
           selectedRemoteMode ??= resolveRemoteRunnerTransportMode({
             target: remoteTarget,
             runnerIngressAuthorized: input.runnerIngressAuthorized === true,
+            runnerPublicUrl: input.runnerPublicUrl,
           });
           await ensureRemoteRunner("none");
         }
@@ -20245,7 +20251,7 @@ export function createRemoteNativeArtifactPreparation(input: {
   if (explicitRemoteCodex && remoteCodexNpmSpec) throw new Error("runner_remote_codex_source_conflict");
   let providerPackInventory: ProviderPackInstallation[] = [];
   const verifyRemoteRunner = async (
-    requiredMode: "dial_wss" | "listen_ws",
+    requiredMode: RemoteRunnerTransportMode,
     executable = remoteBinary,
     inspectProviderPacks = false,
   ) => {
@@ -20339,7 +20345,7 @@ export function createRemoteNativeArtifactPreparation(input: {
     }
   };
 
-  const prepare = async (requiredMode: "dial_wss" | "listen_ws") => {
+  const prepare = async (requiredMode: RemoteRunnerTransportMode) => {
     const matchesControllerRunnerArtifact = async (executable: string): Promise<boolean> => {
       // Streamed once per boot and reused while the binary is unchanged; a
       // synchronous 31 MB read here blocked the event loop on every run.
