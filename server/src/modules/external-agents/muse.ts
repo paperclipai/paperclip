@@ -32,6 +32,7 @@ import type { LiveOrigin } from "../../services/live-origin.js";
 
 type Heartbeat = Pick<ReturnType<typeof heartbeatService>,"wakeup"|"cancelRun">;
 type Execution = {binding:{companyId:string;agentId:string;runId:string};provider:{binding:MuseBindingSnapshot}};
+const MUSE_RECEIVER_CONTACT_MAX_AGE_MS=120_000;
 const iso=(value:Date|null)=>value?.toISOString()??null;
 const instances=new WeakMap<Db,ReturnType<typeof createMuseBroker>>();
 const heartbeatContexts=new WeakMap<Db,Heartbeat>();
@@ -214,6 +215,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       if(!await identity.enabled())throw forbidden("Muse is disabled for new work.");
       const [b]=await db.select().from(bindings).where(and(eq(bindings.id,bindingId),eq(bindings.companyId,companyId),eq(bindings.agentId,agentId),isNull(bindings.revokedAt)));
       if(!b||b.status!=="ready"||!b.receiverContactAt||!b.verifiedReplyAt)throw conflict("Pair Muse, detect its receiver, and verify an independent background reply first.");
+      if(Date.now()-b.receiverContactAt.getTime()>=MUSE_RECEIVER_CONTACT_MAX_AGE_MS)throw conflict("Muse receiver hasn't checked in recently. Check the paired Muse conversation, then retry after the receiver checks in.");
       if(b.qualificationExpiresAt&&b.qualificationExpiresAt<=new Date()){await broker.endQualification({companyId,agentId,bindingId,qualificationId:b.qualificationId!,operatorId:b.operatorId});throw conflict("Qualification deadline elapsed.");}
       await assertMuseCurrentAuthority(db,b);
       if((await inspectMuseConnectionCredential(db,b,b.grantId?connectionResource():undefined)).state!=="active")throw forbidden("Muse credentials expired or were revoked. Reconnect Muse before dispatching work.");
