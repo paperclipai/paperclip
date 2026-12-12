@@ -82,6 +82,53 @@ describe("saved harness verification", () => {
     expect(() => assertHarnessTestPassed(unrelated)).toThrow("The harness test failed");
   });
 
+  const httpResult = (
+    status: AdapterEnvironmentTestResult["status"],
+    checks: AdapterEnvironmentTestResult["checks"],
+  ): AdapterEnvironmentTestResult => ({
+    adapterType: "http",
+    status,
+    testedAt: new Date().toISOString(),
+    checks,
+  });
+
+  it("accepts an http adapter warning from an unauthenticated endpoint probe", () => {
+    expect(() => assertHarnessTestPassed(httpResult("warn", [
+      { code: "http_url_valid", level: "info", message: "Configured endpoint" },
+      { code: "http_endpoint_probe_unexpected_status", level: "warn", message: "Endpoint probe returned HTTP 404." },
+    ]))).not.toThrow();
+    expect(() => assertHarnessTestPassed(httpResult("warn", [
+      { code: "http_endpoint_probe_failed", level: "warn", message: "The operation was aborted" },
+    ]))).not.toThrow();
+  });
+
+  it("rejects a failed http adapter harness test", () => {
+    expect(() => assertHarnessTestPassed(httpResult("fail", [
+      { code: "http_url_missing", level: "error", message: "HTTP adapter requires a URL." },
+    ]))).toThrow(expect.objectContaining({ code: "harness_test_failed" }));
+  });
+
+  it("rejects an http adapter authentication failure", () => {
+    expect(() => assertHarnessTestPassed(httpResult("warn", [
+      { code: ADAPTER_AUTH_MISSING_CHECK_CODE, level: "error", message: "Authentication required" },
+    ]))).toThrow(expect.objectContaining({ code: "harness_auth_failed" }));
+  });
+
+  it("still rejects a non-http adapter warning that did not verify the harness", () => {
+    expect(() => assertHarnessTestPassed({
+      adapterType: "process",
+      status: "warn",
+      testedAt: new Date().toISOString(),
+      checks: [{ code: "cli_version_probe_mismatch", level: "warn", message: "Version mismatch" }],
+    })).toThrow(expect.objectContaining({ code: "harness_test_failed" }));
+  });
+
+  it("still rejects an http adapter hello probe that did not pass", () => {
+    expect(() => assertHarnessTestPassed(httpResult("warn", [
+      { code: "http_hello_probe_skipped", level: "warn", message: "Hello probe skipped" },
+    ]))).toThrow(expect.objectContaining({ code: "harness_test_failed" }));
+  });
+
   it.each(["fail", "warn"] as const)("keeps a %s authentication failure blocked despite a Cloud account receipt", status => {
     const failed = cloudAccountResult();
     failed.status = status;

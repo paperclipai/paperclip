@@ -66,7 +66,11 @@ export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
       || (result.adapterType === "paperclip_runner" && check.code === "cursor_cloud_account_ready")));
   const authenticationFailed = result.checks.some(check =>
     check.code === ADAPTER_AUTH_MISSING_CHECK_CODE || check.code === "COPILOT_AUTH_REQUIRED" || /_hello_probe_auth_required$/.test(check.code));
-  const incomplete = !verified && (result.status === "warn" || result.checks.some(check => check.code.includes("hello_probe")));
+  // The http adapter's unauthenticated HEAD probe warns on POST-only webhooks
+  // (unexpected status or timeout). That warning is not an incomplete hello
+  // probe. Failures, missing auth, and hello-probe checks still block.
+  const warnIsIncomplete = result.status === "warn" && result.adapterType !== "http";
+  const incomplete = !verified && (warnIsIncomplete || result.checks.some(check => check.code.includes("hello_probe")));
   if (result.status === "fail" || authenticationFailed || incomplete) {
     const has = (suffix: string) => result.checks.some(check => check.code.endsWith(suffix));
     const code = result.checks.some(check => check.code === PLUGIN_RUNNER_AI_CONNECTION_REQUIRED) ? PLUGIN_RUNNER_AI_CONNECTION_REQUIRED
