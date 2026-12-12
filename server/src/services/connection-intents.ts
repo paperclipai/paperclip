@@ -427,7 +427,7 @@ export function connectionIntentService(db: Db) {
       });
       return usable(matching.find((connection) => connection.id === selection.grant?.connectionId));
     }
-    const installed = matching.filter((connection) => installedIds.has(connection.id));
+    const installed = matching.filter((connection) => installedIds.has(connection.id) && !connection.firstSignInPending);
     const grantsByConnection = await Promise.all(installed.map(async (connection) => ({
       connection,
       grants: input.discovery ? input.discovery.grantsByConnection.get(connection.id) ?? []
@@ -608,7 +608,7 @@ export function connectionIntentService(db: Db) {
     const yieldingServices = new Set<string>();
     const discoveryMethods = (app: (typeof APP_STORE_DEFINITIONS)[number]) => getAvailableConnectionMethods(app)
       .filter(method => method.purpose !== "channel" || app.slug === "agentmail"
-        || method.provider === "github" || settings.enableChatConnectors);
+        || method.provider === "github" || method.provider === "speko" || settings.enableChatConnectors);
     const connectionsByService = new Map<string, ToolConnection[]>();
     for (const connection of inventory.connections) {
       if (connection.status === "archived") continue;

@@ -1,9 +1,6 @@
 import { getTaskHistoryAction } from "../protocol-actions/get-task-history.js";
 import { taskDocumentKeySchema } from "../protocol-actions/task-document-key-schema.js";
 import { getWorkspaceAction } from "../protocol-actions/get-workspace.js";
-import { handoffCaseAction } from "../protocol-actions/handoff-case.js";
-import { createCaseAction, readCaseAction, updateCaseAction } from "../protocol-actions/case-data.js";
-import { createWorkflowAction, listWorkflowsAction, readWorkflowAction, updateWorkflowAction } from "../protocol-actions/workflows.js";
 import { listWorkspacesAction } from "../protocol-actions/list-workspaces.js";
 import { selectWorkspaceAction } from "../protocol-actions/select-workspace.js";
 import { prepareRepositoryAction } from "../protocol-actions/prepare-repository.js";
@@ -29,6 +26,7 @@ import type {
 import { createSkillAction } from "../protocol-actions/create-skill.js";
 import { searchApiAction } from "../protocol-actions/search-api.js";
 import { callApiAction } from "../protocol-actions/call-api.js";
+import { getTaskContextAction } from "../protocol-actions/get-task-context.js";
 import { projectIconSchema, projectRepositoryUrlSchema } from "../protocol-actions/create-project.js";
 import {
   REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH,
@@ -150,8 +148,8 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
   descriptor({
     operationId: "get_task_context",
     title: "Get active task context",
-    description:
-      "Read the active task, actor, wake context, ancestors, and budget summary.",
+    description: getTaskContextAction.live.descriptor.description,
+    inputSchema: getTaskContextAction.live.descriptor.inputSchema,
   }),
   descriptor({
     operationId: "get_task_history",
@@ -545,12 +543,6 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
     ),
     outputSchema: operationReceipt,
   }),
-  descriptor({ ...handoffCaseAction.live.descriptor, placement: "optional", effect: "write" }),
-  ...[createCaseAction, readCaseAction, updateCaseAction, createWorkflowAction, listWorkflowsAction, readWorkflowAction, updateWorkflowAction].map(action => descriptor({
-    ...action.live.descriptor,
-    placement: "optional",
-    effect: action.canonical.sideEffectClass === "read" ? "read" : "write",
-  })),
   descriptor({ ...getWorkspaceAction.live.descriptor, placement: "optional" }),
   descriptor({ ...listWorkspacesAction.live.descriptor, placement: "optional" }),
   descriptor({ ...selectWorkspaceAction.live.descriptor, placement: "optional" }),

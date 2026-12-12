@@ -33,7 +33,7 @@ export function SlackIdentityStep({ endpointId, command, testStartedAt, onConnec
   const identitiesView = useQueryView(identities);
   const local = health.data?.deploymentMode === "local_trusted";
   const userId = local ? "local-board" : session.data?.user.id;
-  const userLabel = local ? "Local Board" : session.data?.user.name || session.data?.user.email;
+  const userLabel = local ? "Local user" : session.data?.user.name || session.data?.user.email;
   const candidates = (identities.data ?? []).filter((identity) => identity.lastConnectAt &&
     (!testStartedAt || Date.parse(identity.lastConnectAt) >= Date.parse(testStartedAt)));
   const linkedToMe = candidates.some((identity) => identity.status === "linked" && identity.paperclipUserId === userId);

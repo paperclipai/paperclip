@@ -274,8 +274,9 @@ test("source proof requires every source check and does not wait on image public
   const readiness = readWorkflow("cloud-readiness.yml");
   const proof = readiness.split("  source_verified:\n")[1];
   assert.match(proof, /name: Cloud source verified v1/);
-  assert.match(proof, /needs: \[verify\]/);
+  assert.match(proof, /needs: \[admission, verify\]/);
   assert.match(proof, /node --test scripts\/cloud-source-verification.test.mjs/);
+  assert.match(proof, /packages\/paperclip-runner\/scripts\/render-runner-workflow-evalbook\.test\.mjs/);
   assert.match(proof, /SOURCE_SHA: \$\{\{ github\.sha \}\}/);
   assert.doesNotMatch(proof, /always\(\)|continue-on-error|needs:.*(?:image|artifacts)/);
   assert.doesNotMatch(readiness, /^  (?:image|artifacts|ready):/m);
@@ -379,7 +380,7 @@ test("published canaries are confirmed, tagged and onboarding-smoked outside the
   assert.match(smoke, /name: Smoke exact published canary through onboarding\n\s+env:\n\s+PAPERCLIP_CANARY_SMOKE_SERVER_LOG: \$\{\{ runner\.temp \}\}\/canary-onboarding-server\.log/);
   assert.match(smoke, /uses: actions\/upload-artifact@[0-9a-f]{40} # v7/);
   assert.match(smoke, /tests\/canary-onboarding\/playwright-report/);
-  assert.match(finalize, /NPM_PUBLISH_VERIFY_ATTEMPTS: "180"\n  NPM_PUBLISH_VERIFY_DELAY_SECONDS: "10"/);
+  assert.match(finalize, /NPM_PUBLISH_VERIFY_ATTEMPTS: "450"\n  NPM_PUBLISH_VERIFY_DELAY_SECONDS: "10"/);
 });
 
 test("canary smoke consumes its publisher's source-bound lockfile before frozen installation", () => {
@@ -609,7 +610,7 @@ test("release verification builds native test binaries in a required Rust-cached
   // await that result without an override that can certify a failed native lane.
   const cloud = readWorkflow("cloud-readiness.yml");
   assert.match(cloud, /verify:[\s\S]*?uses: \.\/\.github\/workflows\/release-verify\.yml/);
-  assert.match(cloud, /source_verified:[\s\S]*?needs: \[verify\]/);
+  assert.match(cloud, /source_verified:[\s\S]*?needs: \[admission, verify\]/);
   assert.doesNotMatch(cloud, /continue-on-error|always\(\)/);
 });
 

@@ -66,7 +66,6 @@ export async function markRunnerApiCaptureEvictions(tx: Db, companyId: string, n
         join heartbeat_runs run on run.id = capture.run_id
         where capture.asset_id = ${assets.id} and run.status not in (${terminalRunStatusList()}))`,
       sql`not exists (select 1 from issue_attachments link where link.asset_id = ${assets.id})`,
-      sql`not exists (select 1 from case_attachments link where link.asset_id = ${assets.id})`,
       sql`not exists (select 1 from company_logos link where link.asset_id = ${assets.id})`,
     )).orderBy(asc(assets.createdAt), asc(assets.id)).limit(EVICTION_PAGE_SIZE);
     const chosen: typeof candidates = [];

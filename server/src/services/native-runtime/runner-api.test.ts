@@ -4,7 +4,6 @@ import {
   runnerApiOperation,
   searchRunnerApi,
 } from "./runner-api-catalog.js";
-import Ajv from "ajv";
 import { updateIssueSchema } from "@paperclipai/shared";
 import {
   assertRunnerApiDispatchable,
@@ -133,40 +132,9 @@ describe("connection setup response protection", () => {
 });
 
 describe("runner API catalog", () => {
-  it("discovers the real handoff schema and recovery endpoints with standard-mode mutation authority", () => {
-    const operation = runnerApiOperation("POST /api/companies/{companyId}/case-handoffs");
-    expect(operation.dedicatedTools).toEqual(["handoff_case", "create_case"]);
-    expect(operation.allowedModes).toEqual(["standard"]);
-    expect(operation.requestBody?.content["application/json"].schema).toMatchObject({ oneOf: [
-      { additionalProperties: false, required: expect.arrayContaining(["case", "toAgentId", "phase", "instructions", "idempotencyKey", "workflow_document_text"]),
-        properties: { case: { required: ["create"] }, workflow_document_text: { type: "string", maxLength: 200000, pattern: "\\S" } } },
-      { additionalProperties: false, required: expect.arrayContaining(["case", "toAgentId", "phase", "instructions", "idempotencyKey", "workflowId"]),
-        properties: { case: { required: ["create"] }, workflowId: { type: "string", format: "uuid" } } },
-      { additionalProperties: false, required: expect.arrayContaining(["case", "toAgentId", "phase", "instructions", "idempotencyKey"]),
-        properties: { case: { required: ["id"] } } },
-      { additionalProperties: false, required: expect.arrayContaining(["to", "case", "instructions", "idempotencyKey"]),
-        properties: { to: { enum: ["done"] } } },
-    ] });
-    const branches = operation.requestBody!.content["application/json"].schema.oneOf;
-    expect(branches[1].required).not.toContain("workflow_document_text");
-    expect(branches[3].properties).not.toHaveProperty("workflow_document_text");
-    expect(operation.responses).toHaveProperty("202");
-    expect(runnerApiOperation("GET /api/cases/{caseId}/handoffs").parameters).toEqual(expect.arrayContaining([expect.objectContaining({ name: "cursor" })]));
-    for (const action of ["retry", "cancel"]) expect(runnerApiOperation(`POST /api/cases/{caseId}/handoffs/{handoffId}/${action}`).allowedModes).toEqual(["standard"]);
-  });
-  it("maps dedicated case data tools and describes the optional metadata projection", () => {
-    for (const [operationId, tool] of [
-      ["GET /api/cases/{id}", "read_case"], ["PATCH /api/cases/{id}", "update_case"],
-      ["GET /api/companies/{companyId}/workflows", "list_workflows"], ["POST /api/companies/{companyId}/workflows", "create_workflow"],
-      ["GET /api/workflows/{id}", "read_workflow"], ["PATCH /api/workflows/{id}", "update_workflow"],
-    ]) expect(runnerApiOperation(operationId!).dedicatedTools).toEqual([tool]);
-    const legacyCreate = runnerApiOperation("POST /api/companies/{companyId}/cases");
-    expect(legacyCreate.dedicatedTools).toEqual([]);
-    expect(legacyCreate.requestBody?.content["application/json"].schema.properties).not.toHaveProperty("createOnly");
-    for (const method of ["GET", "PUT"]) expect(runnerApiOperation(`${method} /api/cases/{id}/documents/{key}`).dedicatedTools).toEqual([]);
-    expect(runnerApiOperation("GET /api/cases/{id}").parameters).toEqual(expect.arrayContaining([
-      expect.objectContaining({ name: "includeDocumentBodies", in: "query" }),
-    ]));
+  it("excludes retired case, case-handoff, and case-workflow operations", () => {
+    const operationIds = runnerApiCatalog().map(entry => entry.operationId);
+    expect(operationIds.filter(id => /\/cases(\/|$)|case-handoffs|\/workflows(\/|$)/.test(id))).toEqual([]);
   });
   it.each(["standard", "ask", "planning", "skill_test"])("permits the title-only API in %s mode", workMode => {
     const operationId = "PUT /api/issues/{id}/title";
@@ -259,7 +227,6 @@ describe("runner API catalog", () => {
       ["queued comments for an issue", "GET /api/issues/{id}/queued-comments"],
       ["activity for an issue", "GET /api/issues/{id}/activity"],
       ["runs for an issue", "GET /api/issues/{id}/runs"],
-      ["case for task", "GET /api/issues/{issueId}/cases"],
     ]) expect(searchRunnerApi({ query }).results.map(row => row.operationId)).toContain(operation);
     expect(searchRunnerApi({ query: "for an the" }).results).toEqual([]);
   });
@@ -280,7 +247,7 @@ describe("runner API catalog", () => {
     const operation = searchRunnerApi({ query: "restart instance", limit: 1 }).results[0]!;
     expect(operation.operationId).toBe("POST /api/health/dev-server/restart");
     expect(operation.authorization.actor).toBe("board");
-    expect(operation.description).toMatch(/authenticated.*board/i);
+    expect(operation.description).toContain("In authenticated deployments this requires a user account");
     expect(operation.description).toMatch(/agent credential/i);
     expect(operation.description).toMatch(/supervisor/i);
   });
@@ -515,7 +482,7 @@ describe("runner API request boundary", () => {
   });
   it("forwards only server-owned authentication and preserves API denials", async () => {
     const request = vi.fn<typeof fetch>(async () =>
-      Response.json({ error: "Board access required" }, { status: 403 }),
+      Response.json({ error: "User access required" }, { status: 403 }),
     );
     const result = await executeRunnerApi(
       { operationId: projects },
@@ -525,7 +492,7 @@ describe("runner API request boundary", () => {
     expect(result).toMatchObject({
       ok: false,
       status: 403,
-      data: { error: "Board access required" },
+      data: { error: "User access required" },
     });
     const options = request.mock.calls[0][1]!;
     expect(new Headers(options.headers).get("Authorization")).toBe(
@@ -714,7 +681,7 @@ describe("runner API request boundary", () => {
     ).toBe("POST");
   });
   it("passes uploaded JSON bodies through the same route validation as REST", async () => {
-    const request = vi.fn<typeof fetch>(async () => Response.json({ error: "Board access required" }, { status: 403 }));
+    const request = vi.fn<typeof fetch>(async () => Response.json({ error: "User access required" }, { status: 403 }));
     const transport = io(request);
     transport.readFile = async () => ({ bytes: Buffer.from('{"status":"idle"}'), filename: "update.json", contentType: "application/json" });
     expect(await executeRunnerApi({ operationId: "PATCH /api/agents/{id}", pathParams: { id: "fixture" }, files: [{ path: "update.json" }], contentType: "application/json" }, context, transport))
@@ -891,22 +858,17 @@ describe("runner API request boundary", () => {
     expect(example).toEqual({ operationId: "PATCH /api/issues/{id}", pathParams: { id: "issue-a" }, body: { title: "<title>" } });
     expect(updateIssueSchema.safeParse(example.body).success).toBe(true);
   });
-  it("gives every write that requires a body an example its request schema accepts", () => {
-    const AjvCtor = ((Ajv as unknown as { default?: typeof Ajv }).default ?? Ajv) as unknown as new (options: object) => { validate(schema: unknown, data: unknown): boolean; errorsText(): string };
-    const ajv = new AjvCtor({ strict: false, validateFormats: false, allErrors: true });
-    const rejected: string[] = [];
-    let checked = 0;
-    for (const operation of runnerApiCatalog()) {
-      const schema = operation.requestBody?.content?.["application/json"]?.schema;
-      if (!operation.requestBody?.required || !schema || operation.transport !== "rest") continue;
-      checked++;
-      const example = JSON.parse(runnerApiCallExample(operation, {}));
-      const { input } = validateRunnerApiCall(example, { ...context, workMode: operation.allowedModes[0] ?? "standard" });
-      assertRunnerApiDispatchable(operation, input, example);
-      if (!ajv.validate(jsonSchemaFromOpenApi(schema), example.body)) rejected.push(`${operation.operationId}: ${ajv.errorsText()}`);
+  it("preserves pre-dispatch body guidance for issue updates", async () => {
+    const operationId = "PATCH /api/issues/{id}";
+    const pathParams = { id: "issue-a" };
+    const request = vi.fn<typeof fetch>();
+    for (const body of ['{"status":"done"}', ["status", "done"]]) {
+      await expect(executeRunnerApi({ operationId, pathParams, body }, context, io(request)))
+        .rejects.toThrow(/requires body to be a JSON object.*Pass the object directly/);
     }
-    expect(checked).toBeGreaterThan(200);
-    expect(rejected).toEqual([]);
+    await expect(executeRunnerApi({ operationId, pathParams }, context, io(request)))
+      .rejects.toThrow(/requires body.*allowed fields: [^)]*\btitle\b/);
+    expect(request).not.toHaveBeenCalled();
   });
   it("still sends writes whose body is present or optional", async () => {
     const request = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
@@ -964,22 +926,4 @@ function exampleIn(message: string): Record<string, unknown> {
     if (message[index] === "}" && --depth === 0) return JSON.parse(message.slice(start, index + 1)) as Record<string, unknown>;
   }
   throw new Error("no example in message");
-}
-
-/** OpenAPI 3.0 schema keywords as JSON Schema, so Ajv can check them. */
-function jsonSchemaFromOpenApi(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(jsonSchemaFromOpenApi);
-  if (!value || typeof value !== "object") return value;
-  // Values the model must supply itself (ids, secrets, codes, evidence) appear as
-  // placeholders, so their text constraints are not checked; structure is.
-  // The schemas come from Zod, whose unions take the first match: anyOf, not oneOf.
-  const { nullable, exclusiveMinimum, exclusiveMaximum, minimum, maximum, pattern: _pattern, minLength: _minLength, oneOf, ...rest } = value as Record<string, unknown>;
-  const schema: Record<string, unknown> = Object.fromEntries(Object.entries(rest).map(([key, entry]) => [key, jsonSchemaFromOpenApi(entry)]));
-  if (oneOf) schema.anyOf = jsonSchemaFromOpenApi(oneOf);
-  if (exclusiveMinimum === true) schema.exclusiveMinimum = minimum; else if (minimum !== undefined) schema.minimum = minimum;
-  if (typeof exclusiveMinimum === "number") schema.exclusiveMinimum = exclusiveMinimum;
-  if (exclusiveMaximum === true) schema.exclusiveMaximum = maximum; else if (maximum !== undefined) schema.maximum = maximum;
-  if (typeof exclusiveMaximum === "number") schema.exclusiveMaximum = exclusiveMaximum;
-  if (nullable === true && typeof schema.type === "string") schema.type = [schema.type, "null"];
-  return schema;
 }

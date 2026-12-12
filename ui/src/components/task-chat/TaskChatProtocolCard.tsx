@@ -49,6 +49,7 @@ import type {
   TaskChatWorkspaceChangeItem,
   TaskChatWorkspaceFileItem,
 } from "./task-chat-model";
+import { questionDraftKey, retireQuestionDraft } from "@/lib/question-draft";
 import { QuestionForm, QuestionResponseSummary } from "./QuestionForm";
 import { TaskChatComposerTakeoverHeader, TaskChatRequestHistoryContext } from "./TaskChatComposerTakeoverContext";
 import { RichWorkProductCard } from "./RichWorkProductCard";
@@ -57,7 +58,7 @@ import { TaskChatDiffCounts, TaskChatDiffView } from "./TaskChatDiffView";
 import { parseUnifiedDiffLines } from "./diff-lines";
 import { useArtifactsV1Enabled } from "@/hooks/useArtifactsV1Enabled";
 import { ArtifactFileRow, ArtifactRow, fileRowSourceFromAttachment, fileRowSourceFromWorkProduct, subjectFromAttachment, subjectFromDocumentSummary, subjectFromWorkProduct, workProductStateBadge } from "@/components/artifacts/v1";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 
 export interface TaskChatProtocolCardProps {
   item: TaskChatProtocolItem;
@@ -285,7 +286,7 @@ function PlanProposalCard({ item }: { item: TaskChatProviderActivityItem }) {
       </summary>
       {item.output ? (
         <div className="mt-1 rounded-md border border-border bg-muted/25 px-4 py-3 text-sm" data-testid="task-chat-plan-proposal-body">
-          <MarkdownBody mediaMode="reference">{item.output}</MarkdownBody>
+          <MarkdownBody mediaMode="reference" replayContent={chatReplayContent({ partial: item.outputTruncated })}>{item.output}</MarkdownBody>
         </div>
       ) : null}
     </details>
@@ -613,7 +614,7 @@ function WorkspaceFileCard({ item }: { item: TaskChatWorkspaceFileItem }) {
             </p>
           ) : item.presentation === "document" ? (
             <div className="max-h-(--sz-70vh) overflow-auto rounded-sm bg-muted/30 p-3">
-              <MarkdownBody>{item.preview}</MarkdownBody>
+              <MarkdownBody replayContent={chatReplayContent({ partial: item.previewTruncated })}>{item.preview}</MarkdownBody>
             </div>
           ) : item.presentation === "image" &&
             item.mediaType?.startsWith("image/") &&
@@ -624,7 +625,7 @@ function WorkspaceFileCard({ item }: { item: TaskChatWorkspaceFileItem }) {
               src={item.preview}
             />
           ) : (
-            <pre className={cn("max-h-(--sz-70vh) overflow-auto whitespace-pre-wrap rounded-sm bg-muted/50 p-3 font-mono text-xs", ANALYTICS_MASK_CLASS)}>
+            <pre className={cn("max-h-(--sz-70vh) overflow-auto whitespace-pre-wrap rounded-sm bg-muted/50 p-3 font-mono text-xs", item.previewTruncated ? ANALYTICS_MASK_CLASS : ANALYTICS_WORK_CONTENT_CLASS)}>
               {item.preview}
             </pre>
           )}
@@ -746,10 +747,14 @@ function RuntimeRequestCard({
   imageUploadHandler?: (file: File) => Promise<string>;
   mentions?: MentionOption[];
 }) {
-  const historyIssueId = useContext(TaskChatRequestHistoryContext);
-  const draftKey = requestedDraftKey ?? (historyIssueId
-    ? `paperclip:task-input:${historyIssueId}:runtime:${item.runId}:${item.requestId}`
-    : undefined);
+  const history = useContext(TaskChatRequestHistoryContext);
+  const runtimeId = `runtime:${item.runId}:${item.requestId}`;
+  const draftKey = item.questionSet && history
+    ? questionDraftKey(history.companyId, history.userId, runtimeId)
+    : requestedDraftKey ?? (history ? `paperclip:task-input:${history.issueId}:${runtimeId}` : undefined);
+  useEffect(() => {
+    if (item.questionSet && item.status !== "pending") retireQuestionDraft(draftKey);
+  }, [draftKey, item.questionSet, item.status]);
   const title =
     item.questionSet?.title ??
     (item.requestType === "permission"
@@ -771,8 +776,8 @@ function RuntimeRequestCard({
     setError(null);
   }, [draftKey, item.requestId, item.status]);
   useEffect(() => {
-    if (draftKey) saveStructuredDraft(draftKey, values);
-  }, [draftKey, values]);
+    if (draftKey && !item.questionSet) saveStructuredDraft(draftKey, values);
+  }, [draftKey, item.questionSet, values]);
 
   if (
     presentation === "timeline" &&
@@ -792,11 +797,13 @@ function RuntimeRequestCard({
       if (draftKey) clearDraft(draftKey);
     } catch (cause) {
       setSubmitting(false);
+      if ("response" in decision && decision.response) throw cause;
       setError(
         cause instanceof Error
           ? cause.message
           : "The runtime request could not be resolved.",
       );
+      if (item.questionSet) throw cause;
     }
   };
   const canSubmitInput = fields.some(
@@ -813,6 +820,7 @@ function RuntimeRequestCard({
       <QuestionForm
         id={item.id}
         questionSet={item.questionSet}
+        draftView="task"
         draftKey={draftKey}
         disabled={!onDecision || submitting}
         imageUploadHandler={imageUploadHandler}
@@ -837,6 +845,7 @@ function RuntimeRequestCard({
         <QuestionForm
           id={item.id}
           questionSet={item.questionSet}
+          draftView="task"
           draftKey={draftKey}
           disabled={!onDecision || submitting}
           imageUploadHandler={imageUploadHandler}
@@ -965,10 +974,10 @@ function RuntimeRequestCard({
     </CardShell>
   );
 
-  if (historyIssueId && presentation === "timeline" && item.status === "pending") {
+  if (history && presentation === "timeline" && item.status === "pending") {
     return (
       <details open={expanded} onToggle={event => {
-        if (event.currentTarget.open && draftKey) setValues(loadStructuredDraft(draftKey, {}));
+        if (event.currentTarget.open && draftKey && !item.questionSet) setValues(loadStructuredDraft(draftKey, {}));
         setExpanded(event.currentTarget.open);
       }} className="group w-full" data-testid="task-chat-pending-runtime-request">
         <summary className="flex cursor-pointer list-none items-center gap-2 rounded-sm px-1 py-1.5 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
