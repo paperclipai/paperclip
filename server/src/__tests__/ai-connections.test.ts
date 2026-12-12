@@ -3927,6 +3927,159 @@ describe("AI connection recovery delivery", () => {
     },
     30000,
   );
+
+  it(
+    "keeps an unanswered question waiting for the user when an accepted AI connection card clears an old resolved restore hold",
+    async () => {
+      const userId = `runtime-auth-question-${randomUUID()}`;
+      const runtimeAgentId = randomUUID();
+      const issueId = randomUUID();
+      const priorRunId = randomUUID();
+      const failedRunId = randomUUID();
+      const runStartedAt = new Date(Date.now() - 2_000);
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: userId,
+        status: "active",
+        membershipRole: "member",
+      });
+      await db.insert(agents).values({
+        id: runtimeAgentId,
+        companyId,
+        name: "Native Claude Question Agent",
+        status: "active",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" },
+        runtimeConfig: { aiConnection: { provider: "anthropic", method: "subscription", mode: "responsible_user" } },
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Preserve unanswered question after AI sign-in",
+        status: "in_progress",
+        statusVersion: 2,
+        assigneeAgentId: runtimeAgentId,
+        responsibleUserId: userId,
+      });
+      await db.insert(issueRecoveryActions).values({
+        companyId,
+        sourceIssueId: issueId,
+        kind: "active_run_watchdog",
+        status: "resolved",
+        outcome: "handed_back",
+        resolvedAt: new Date(runStartedAt.getTime() - 1_000),
+        ownerType: "board",
+        returnOwnerAgentId: runtimeAgentId,
+        cause: "workspace_restore_failed",
+        fingerprint: `resolved-restore-hold:${priorRunId}`,
+        nextAction: "Workspace files were already recovered.",
+        evidence: {
+          runId: priorRunId,
+          workspaceRestoreRecovery: {
+            schema: "paperclip.workspace-restore-recovery.v1",
+            status: "recovered",
+            recoveredAt: new Date(runStartedAt.getTime() - 1_000).toISOString(),
+          },
+        },
+      });
+      await db.insert(heartbeatRuns).values({
+        id: failedRunId,
+        companyId,
+        agentId: runtimeAgentId,
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        nativePhase: "terminal_failure",
+        status: "failed",
+        createdAt: runStartedAt,
+        startedAt: runStartedAt,
+        finishedAt: new Date(runStartedAt.getTime() + 500),
+        livenessState: "blocked",
+        errorCode: "native_provider_terminal_failed",
+        error: "Not logged in · Please run /login",
+        responsibleUserId: userId,
+        contextSnapshot: {},
+        resultJson: {
+          providerFailure: {
+            schema: "paperclip.provider-failure.v1",
+            provider: "anthropic",
+            phase: "turn",
+            category: "authentication",
+            retryability: "requires_action",
+            message: "Not logged in",
+          },
+        },
+      });
+      const [questionRow] = await db
+        .insert(issueThreadInteractions)
+        .values({
+          companyId,
+          issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          continuationPolicy: "wake_assignee",
+          payload: {
+            version: 1,
+            supersedeOnUserComment: false,
+            questions: [
+              {
+                id: "scope",
+                prompt: "Choose the scope",
+                selectionMode: "single",
+                required: true,
+                options: [
+                  { id: "small", label: "Small" },
+                  { id: "full", label: "Full" },
+                ],
+              },
+            ],
+          },
+        })
+        .returning();
+
+      const intents = connectionIntentService(db);
+      const card = await intents.requestForRunAuthFailure(failedRunId);
+      expect(card?.interactionId).toBeTruthy();
+      const account = await service.save(
+        companyId,
+        userId,
+        {
+          provider: "anthropic",
+          method: "subscription",
+          ownership: "personal",
+          name: "Claude subscription question gate",
+          apiKey: "fixture-oauth-token",
+          agentIds: [runtimeAgentId],
+          allAgents: false,
+        },
+        "fixture-token-question",
+      );
+      await intents.complete(card!.interactionId!, account.connectionId, userId);
+
+      const [currentIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const withPendingQuestion = await taskInterruptionPresentation(db, currentIssue!);
+      expect(withPendingQuestion).toMatchObject({
+        responsibility: "user",
+        state: "waiting_for_user",
+        userAction: "question",
+      });
+      expect(withPendingQuestion?.providerFailure).toBeUndefined();
+
+      await db
+        .update(issueThreadInteractions)
+        .set({ status: "accepted" })
+        .where(eq(issueThreadInteractions.id, questionRow!.id));
+      const afterQuestionAnswered = await taskInterruptionPresentation(db, currentIssue!);
+      expect(afterQuestionAnswered).toMatchObject({
+        responsibility: "system",
+        state: "resolved",
+        canRetry: false,
+        userAction: null,
+      });
+      expect(afterQuestionAnswered?.providerFailure).toBeUndefined();
+    },
+    30000,
+  );
 });
 
 function deferredSignal() {

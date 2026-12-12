@@ -894,12 +894,13 @@ export async function taskInterruptionPresentations(
   const claudeVersionBlocks = await claudeCodeRetryBlocks(db, companyId,
     runs.map(run => ({ issueId: run.issueId, run })));
   const now = Date.now();
+  const projectionInputs = new Map<string, ProjectionState>();
   for (const issue of selected) {
     const required = requirements.get(issue.id);
     const denied = required?.projectIds.filter(projectId => currentAccess.get(`${issue.assigneeAgentId}:${projectId}`) !== true);
     const facts = { run: runMap.get(issue.id), action: actionMap.get(issue.id), wait: waitMap.get(issue.id),
       retryWait: retryWaitMap.get(issue.id) };
-    const presentation = projectTaskInterruption(issue, { ...facts,
+    const projectionInput: ProjectionState = { ...facts,
       claudeCodeRetryBlock: claudeVersionBlocks.get(issue.id),
       freshContinuation: freshContinuationFor(issue.id, facts.run?.id),
       automaticDispositionAt: automaticDispositionAt.get(issue.id),
@@ -928,8 +929,9 @@ export async function taskInterruptionPresentations(
           issue.unblockDescriptor
           || (facts.run && repairedAiAuth.settledDeliveredRunKeys.has(`${issue.id}:${facts.run.id}`)),
         ),
-    }, now);
-    result.set(issue.id, presentation);
+    };
+    projectionInputs.set(issue.id, projectionInput);
+    result.set(issue.id, projectTaskInterruption(issue, projectionInput, now));
   }
   const issueById = new Map(selected.map((entry) => [entry.id, entry]));
   const offered = [...result].flatMap(([issueId, presentation]) =>
@@ -945,28 +947,14 @@ export async function taskInterruptionPresentations(
         for (const [issueId, blocker] of blockers) {
           const presentation = result.get(issueId);
           if (!presentation) continue;
-          const observedRun = runMap.get(issueId);
           const targetIssue = issueById.get(issueId);
           if (!blocker) {
-            if (
-              observedRun
-              && repairedAiAuth.repairedRunKeys.has(`${issueId}:${observedRun.id}`)
-              && !hasUnfinishedRepairedAiRecovery({
-                runResultJson: observedRun.resultJson,
-                systemState: readSystemRecovery(actionMap.get(issueId)?.evidence)?.state,
-                hasUnreconciledExecutionHold: unreconciledHoldRunKeys.has(`${issueId}:${observedRun.id}`),
-                settledDeliveryLeftTaskBlocked:
-                  targetIssue?.status === "blocked"
-                  && Boolean(
-                    targetIssue.unblockDescriptor
-                    || repairedAiAuth.settledDeliveredRunKeys.has(`${issueId}:${observedRun.id}`),
-                  ),
-                actionEvidence: actionMap.get(issueId)?.evidence,
-              })
-            ) {
-              presentation.state = "resolved";
-              presentation.canRetry = false;
-              delete presentation.retryAction;
+            const projectionInput = projectionInputs.get(issueId);
+            if (targetIssue && projectionInput?.restoreHoldCandidate) {
+              result.set(
+                issueId,
+                projectTaskInterruption(targetIssue, { ...projectionInput, restoreHoldCandidate: false }, now),
+              );
             }
             continue;
           }
