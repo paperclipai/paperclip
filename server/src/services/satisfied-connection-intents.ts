@@ -4,7 +4,7 @@ import { enqueueTerminalIssueInteractionChatPublications } from "./chat-interact
 import { connectionManagementService } from "./connection-management.js";
 import { chatCredentialEntryGenerations } from "./chat-channels/credentials.js";
 import { and, asc, desc, eq, gt, gte, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
-import { activityLog, approvals, chatConversations, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, toolConnections, toolInvocations, companyMemberships, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { activityLog, approvals, chatConversations, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, toolConnections, toolInvocations, companyMemberships, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { connectionIntentPayloadSchema, isRetiredSatisfiedConnectionIntent } from "@paperclipai/shared";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { chatCredentialRotationId, connectionIntentService } from "./connection-intents.js";
@@ -15,7 +15,15 @@ import { createToolGatewayService } from "./tool-gateway.js";
 import { isAiAuthenticationBlocked, isAiAuthenticationFailure, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { attributeBlock, blockedStatusDetailsSql } from "./interruption-block-release.js";
+import {
+  hasNativeLocalProcessStop,
+  PROCESS_IDENTITY_RECORDED,
+  PROCESS_START_REQUESTED,
+  recordedLocalExecutionStopped,
+  recordUnidentifiedLocalRunnerStop,
+} from "./native-local-process-stop.js";
 import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
+import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 
 type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "projectId" | "status" | "assigneeAgentId" | "assigneeUserId" | "responsibleUserId">;
@@ -54,12 +62,71 @@ function hasWorkspaceRecoveryObligation(evidence: Record<string, unknown> | null
   );
 }
 
+function localProcessStopped(pid: number | null): boolean {
+  if (pid === null) return true;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+async function hasUnconfirmedRunProcessStop(
+  db: Db,
+  companyId: string,
+  run: typeof heartbeatRuns.$inferSelect,
+): Promise<boolean> {
+  const leases = await db.select().from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, companyId),
+    eq(environmentLeases.heartbeatRunId, run.id),
+  ));
+  if (leases.some((lease) => lease.provider !== "local")) {
+    return !leases.every((lease) => hasRemoteTerminationReceipt(lease) || hasRecoveredCleanupStopReceipt(lease));
+  }
+  if (leases.some((lease) => !lease.releasedAt || lease.cleanupStatus === "failed")) {
+    return true;
+  }
+  if (run.processPid !== null || run.processGroupId !== null) {
+    if (run.runtimeMode === "native") {
+      const stopped =
+        await recordedLocalExecutionStopped(db, run)
+        || await hasNativeLocalProcessStop(db, companyId, run.id);
+      return !stopped;
+    }
+    return !localProcessStopped(run.processPid) || !localProcessStopped(run.processGroupId ? -run.processGroupId : null);
+  }
+  if (run.runtimeMode === "native") {
+    const [latestProcessEvent] = await db.select({ eventType: heartbeatRunEvents.eventType })
+      .from(heartbeatRunEvents)
+      .where(and(
+        eq(heartbeatRunEvents.companyId, companyId),
+        eq(heartbeatRunEvents.runId, run.id),
+        isNull(heartbeatRunEvents.sourceEventId),
+        inArray(heartbeatRunEvents.eventType, [
+          PROCESS_START_REQUESTED,
+          PROCESS_IDENTITY_RECORDED,
+          "native.local_process_stopped",
+        ]),
+      ))
+      .orderBy(desc(heartbeatRunEvents.seq))
+      .limit(1);
+    if (
+      latestProcessEvent?.eventType === PROCESS_START_REQUESTED
+      && !await recordUnidentifiedLocalRunnerStop(db, run, { record: false })
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function hasUnconfirmedRunActionOutcome(
   db: Db,
   companyId: string,
   run: typeof heartbeatRuns.$inferSelect,
 ): Promise<boolean> {
-  if (run.processPid !== null || run.processGroupId !== null) return true;
+  if (await hasUnconfirmedRunProcessStop(db, companyId, run)) return true;
   const apiReceipts = recordOf(recordOf(run.resultJson).apiToolReceipts);
   for (const receipt of Object.values(apiReceipts)) {
     const entry = recordOf(receipt);

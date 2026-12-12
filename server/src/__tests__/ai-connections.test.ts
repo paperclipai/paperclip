@@ -23,6 +23,9 @@ import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { createDb, type Db, activityLog, companies, agents, agentTaskSessions, heartbeatRuns, nativeRunFinalizations, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, toolInvocations, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
+import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
+import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
+import { PROCESS_IDENTITY_RECORDED } from "../services/native-local-process-stop.js";
 import { issueService } from "../services/issues.js";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
@@ -3523,7 +3526,9 @@ describe("AI connection recovery delivery", () => {
     "automatic",
     "escalated_hold",
     "encrypted_receipt",
+    "saved_stopped_pid",
     "liveness_only",
+    "live_process_pid",
     "manual_block",
     "assignee_block",
     "different_blocker",
@@ -3572,6 +3577,13 @@ describe("AI connection recovery delivery", () => {
               value: JSON.stringify({ ok: true, status: 201, outcome: "applied" }),
             })).material
           : undefined;
+      const deadPid = 2_000_000_001;
+      const recordedPid =
+        mode === "saved_stopped_pid"
+          ? deadPid
+          : mode === "live_process_pid"
+            ? process.pid
+            : null;
       await db.insert(heartbeatRuns).values({
         id: failedRunId,
         companyId,
@@ -3583,6 +3595,10 @@ describe("AI connection recovery delivery", () => {
         createdAt: runStartedAt,
         startedAt: runStartedAt,
         finishedAt: new Date(runStartedAt.getTime() + 500),
+        processPid: recordedPid,
+        processGroupId: recordedPid,
+        processStartedAt: recordedPid ? runStartedAt : null,
+        processHostHash: recordedPid ? currentProcessSpaceHash() : null,
         livenessState: "blocked",
         errorCode: "native_provider_terminal_failed",
         error: "Not logged in · Please run /login",
@@ -3651,6 +3667,21 @@ describe("AI connection recovery delivery", () => {
                 _previous: { status: "in_progress" },
               },
       });
+      if (recordedPid) {
+        await appendHeartbeatRunEvent(db, {
+          companyId,
+          runId: failedRunId,
+          agentId: runtimeAgentId,
+          eventType: PROCESS_IDENTITY_RECORDED,
+          payload: {
+            targetKind: "local",
+            hostname: os.hostname(),
+            processPid: recordedPid,
+            processGroupId: recordedPid,
+            processStartedAt: runStartedAt.toISOString(),
+          },
+        });
+      }
       if (mode === "unconfirmed_tool") {
         await db.insert(toolInvocations).values({
           companyId,
@@ -3841,6 +3872,7 @@ describe("AI connection recovery delivery", () => {
         || mode === "automatic"
         || mode === "escalated_hold"
         || mode === "encrypted_receipt"
+        || mode === "saved_stopped_pid"
         || mode === "liveness_only"
       ) {
         expect(afterIssue!.status).toBe("in_progress");
