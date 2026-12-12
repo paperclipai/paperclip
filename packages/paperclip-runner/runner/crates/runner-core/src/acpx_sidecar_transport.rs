@@ -395,11 +395,13 @@ impl AcpxSidecarTransport {
                 "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME",
                 "XDG_CACHE_HOME",
+                "USER",
+                "LOGNAME",
             ]);
         }
         if agent == "claude" && std::env::var_os("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME").is_some()
         {
-            keys.push("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME");
+            keys.extend_from_slice(&["PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME", "USER", "LOGNAME"]);
         }
         if std::env::var_os(ACPX_AUTH_JSON_FILE_ENV).is_some_and(|value| !value.is_empty()) {
             let conflicting: &[&str] = match agent {

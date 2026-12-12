@@ -5,7 +5,7 @@ import { AGENT_OBSERVABILITY_ENV_KEYS, codexObservabilityToml } from "../agent-o
 import { piProviderConfiguration } from "./pi-provider-config.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironmentKeys } from "../../configured-environment.js";
 import { COPILOT_SYSTEM_INSTRUCTIONS_FILE } from "./copilot-profile.js";
-import { preparedHarnessHome, preconfiguredHomeEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
+import { preparedHarnessHome, preconfiguredHomeEnvironment, preconfiguredIdentityEnvironment, preconfiguredLaunchEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
 import { randomBytes } from "node:crypto";
 import {
   constants,
@@ -382,32 +382,32 @@ export async function prepareAcpxRuntimeSandbox(input: {
   );
   if (usesPreconfiguredHome(input.environment)) {
     if (input.agent !== "claude" && input.agent !== "codex") throw new Error("preconfigured_home_unsupported_provider");
-    const homes = preconfiguredHomeEnvironment(input.environment);
+    const preconfiguredEnv = preconfiguredLaunchEnvironment(input.environment, { acpxAgent: input.agent });
     const workspaceRecordPath = join(root, "workspace");
     await writePrivateFile(workspaceRecordPath, `${input.binding.workspacePath}\n`);
     const launchEnvironment = {
       ...createSanitizedAcpxSpawnInput(input.environment, input.agent).env,
-      ...homes,
+      ...preconfiguredEnv,
       PAPERCLIP_ACPX_PROFILE: input.agent,
-      PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
-      ...(input.agent === "claude" ? { ACPX_CLAUDE_INCLUDE_USER_SETTINGS: "1" } : {}),
     };
+    const { ACPX_CLAUDE_INCLUDE_USER_SETTINGS: _includeUserSettings, ...persistedPreconfigured } = preconfiguredEnv;
     return {
       root, stateDirectory, workspaceRecordPath,
-      homeDirectory: homes.HOME,
-      configDirectory: homes.XDG_CONFIG_HOME ?? join(homes.HOME, ".config"),
-      dataDirectory: homes.XDG_DATA_HOME ?? join(homes.HOME, ".local/share"),
-      cacheDirectory: homes.XDG_CACHE_HOME ?? join(homes.HOME, ".cache"),
+      homeDirectory: preconfiguredEnv.HOME,
+      configDirectory: preconfiguredEnv.XDG_CONFIG_HOME ?? join(preconfiguredEnv.HOME, ".config"),
+      dataDirectory: preconfiguredEnv.XDG_DATA_HOME ?? join(preconfiguredEnv.HOME, ".local/share"),
+      cacheDirectory: preconfiguredEnv.XDG_CACHE_HOME ?? join(preconfiguredEnv.HOME, ".cache"),
       agentHomeDirectory: input.agent === "claude"
-        ? homes.CLAUDE_CONFIG_DIR ?? join(homes.HOME, ".claude")
-        : homes.CODEX_HOME ?? join(homes.HOME, ".codex"),
+        ? preconfiguredEnv.CLAUDE_CONFIG_DIR ?? join(preconfiguredEnv.HOME, ".claude")
+        : preconfiguredEnv.CODEX_HOME ?? join(preconfiguredEnv.HOME, ".codex"),
       protectedPaths: Object.freeze([...runtimeProtectedPaths, ...policy.protectedPaths]),
       ...(harnessState ? { harnessStateRoot: harnessState.root } : {}),
       launchEnvironment: Object.freeze(launchEnvironment),
-      persistedEnvironment: Object.freeze({ ...homes, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" }),
+      persistedEnvironment: Object.freeze(persistedPreconfigured),
     };
   }
   const preparedHome = preparedHarnessHome(input.environment, input.agent);
+  const preparedIdentity = preparedHome ? preconfiguredIdentityEnvironment(input.environment) : undefined;
   const homeDirectory = preparedHome ? preconfiguredHomeEnvironment(input.environment).HOME
     : await ensurePrivateDirectory(join(root, "home"), root);
   const configDirectory = await ensurePrivateDirectory(
@@ -541,6 +541,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
     ...sanitizedSpawnInput.env,
   };
   Object.assign(launchEnvironment, {
+    ...(preparedIdentity ?? {}),
     HOME: homeDirectory,
     XDG_CONFIG_HOME: configDirectory,
     XDG_DATA_HOME: dataDirectory,
@@ -792,7 +793,7 @@ function isPersistableEnvironmentName(name: string): boolean {
     /^(?:PATH|LANG|LANGUAGE|TZ|TMPDIR|TEMP|TMP|LC_[A-Z0-9_]{1,32})$/.test(
       name,
     ) ||
-    /^(?:HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME)$/.test(name) ||
+    /^(?:HOME|USER|LOGNAME|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME)$/.test(name) ||
     /^(?:PAPERCLIP_ACPX_PROFILE|PAPERCLIP_ACPX_ISOLATED_CONTEXT)$/.test(name) ||
     /^(?:PI_CODING_AGENT_DIR|PI_SKIP_VERSION_CHECK|PI_TELEMETRY)$/.test(name) ||
     /^(?:CURSOR_CONFIG_DIR|CURSOR_DATA_DIR|AGENT_CLI_CREDENTIAL_STORE|NO_OPEN_BROWSER|NODE_DISABLE_COMPILE_CACHE)$/.test(name) ||
