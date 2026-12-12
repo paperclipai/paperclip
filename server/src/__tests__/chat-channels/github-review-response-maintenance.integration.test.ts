@@ -82,7 +82,7 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
         eq(chatActions.kind, "github_response_comment"), sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
       expect(open).toHaveLength(statusCase === "paused" ? 0 : 1);
     });
-    it("settles an older request's status without replacing a newer main GitHub PR placeholder", async () => {
+    it("settles an older request's status without posting when a newer main GitHub PR request is active", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418");
       // The first request's run stopped before the next request arrived.
       await db.update(heartbeatRuns).set({ status: "failed", updatedAt: new Date(Date.now() - 60_000) })
@@ -93,17 +93,14 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
       const responses = githubResponseCommentService(db, f.providerFetch);
       await responses.processPending();
       await responses.processPending();
-      expect(f.responseComments.size).toBe(1);
-      const body = [...f.responseComments.values()][0].body;
-      expect(body).not.toContain("stopped before completing");
+      expect(f.responseComments.size).toBe(0);
       const [first] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
         eq(chatActions.kind, "github_response_comment"))).orderBy(asc(chatActions.createdAt)).limit(1);
       expect(first).toMatchObject({ status: "processed", result: { final: true, code: "status_superseded" } });
     });
-    it("settles a GitHub working comment whose run finished just before another request's run started", async () => {
+    it("settles a deferred GitHub response whose run finished just before another request's run started", async () => {
       const f = await toolReplyFixture();
-      const [firstId] = [...f.responseComments.keys()];
-      expect(f.responseComments.get(firstId)?.body).toContain("Working on this");
+      expect(f.responseComments.size).toBe(0);
       const committed = { status: "succeeded" as const, nativePhase: "committed", resultJson: {
         presentationDecision: { schema: "paperclip.run_presentation_decision.v1", chosenSource: "none", commentAction: "none" } } };
       // The first request's run ends without a reply, and the next request's run
@@ -118,11 +115,11 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
         }) }).returning();
       const responses = githubResponseCommentService(db, f.providerFetch);
       await responses.processPending();
-      // Work is still running on the task, so the first request waits.
-      expect(f.responseComments.get(firstId)?.body).toContain("Working on this");
+      // Work is still running on the task, so the first request waits without posting a placeholder.
+      expect(f.responseComments.size).toBe(0);
       await db.update(heartbeatRuns).set(committed).where(eq(heartbeatRuns.id, next.id));
       await responses.processPending();
-      expect(f.responseComments.get(firstId)?.body).toContain("ended without publishing a final response");
+      expect([...f.responseComments.values()].some(comment => comment.body.includes("ended without publishing a final response"))).toBe(true);
       const open = await db.select({ id: chatActions.id }).from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
         eq(chatActions.kind, "github_response_comment"), sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
       expect(open).toEqual([]);
@@ -133,7 +130,6 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
     it.each([["recent", 0, "See the [latest response]"], ["too old", 31 * 60_000, "stopped before completing"]] as const)(
       "waits for the automatic continuation of a failed GitHub request run: %s", async (_label, failedAgoMs, settled) => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418:rc:4100");
-      const [firstId] = [...f.responseComments.keys()];
       await db.update(heartbeatRuns).set({ status: "failed", runtimeMode: "native",
         errorCode: "native_continuation_requires_reconciliation", updatedAt: new Date(Date.now() - failedAgoMs) })
         .where(eq(heartbeatRuns.id, f.run.id));
@@ -143,7 +139,7 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
       if (failedAgoMs === 0) {
         await expect(responses.failRun(stopped)).rejects.toMatchObject({ status: 409 });
         await responses.processPending();
-        expect(f.responseComments.get(firstId)?.body).toContain("Working on this");
+        expect(f.responseComments.size).toBe(0);
         await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId, status: "succeeded",
           runtimeMode: "native", nativePhase: "committed", retryOfRunId: f.run.id,
           contextSnapshot: { issueId: f.conversation.issueId }, resultJson: { presentationDecision: {
@@ -160,11 +156,10 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
       } else {
         await responses.failRun(stopped);
       }
-      expect(f.responseComments.get(firstId)?.body).toContain(settled);
+      expect([...f.responseComments.values()][0]?.body).toContain(settled);
     });
     it("keeps waiting while the automatic continuations of a failed GitHub request run also fail", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418:rc:4100");
-      const [firstId] = [...f.responseComments.keys()];
       const failed = (ago: number) => ({ status: "failed", runtimeMode: "native" as const,
         errorCode: "native_continuation_requires_reconciliation", updatedAt: new Date(Date.now() - ago) });
       await db.update(heartbeatRuns).set(failed(50 * 60_000)).where(eq(heartbeatRuns.id, f.run.id));
@@ -174,14 +169,13 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
         ...failed(60_000), contextSnapshot: { issueId: f.conversation.issueId, previousRunId: first.id } }).returning();
       const responses = githubResponseCommentService(db, f.providerFetch);
       await responses.processPending();
-      expect(f.responseComments.get(firstId)?.body).toContain("Working on this");
+      expect(f.responseComments.size).toBe(0);
       await db.update(heartbeatRuns).set({ updatedAt: new Date(Date.now() - 31 * 60_000) }).where(eq(heartbeatRuns.id, second.id));
       await responses.processPending();
-      expect(f.responseComments.get(firstId)?.body).toContain("stopped before completing");
+      expect([...f.responseComments.values()][0]?.body).toContain("stopped before completing");
     });
     it("links a request awaiting a continuation to a later response without waiting for the deadline", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418:rc:4100");
-      const [firstId] = [...f.responseComments.keys()];
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
       const errors: unknown[] = [];
       const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
@@ -198,7 +192,7 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
             runId: randomUUID(), agentId: f.assignedAgentId } },
           result: { summaryUrl: "https://github.com/paperclipai/paperclip/pull/418#issuecomment-5" } });
         await githubResponseCommentService(db, f.providerFetch).registerTerminalResponseWork(coordinator, () => true).ready;
-        await vi.waitFor(() => expect(f.responseComments.get(firstId)?.body).toContain("See the [latest response]"),
+        await vi.waitFor(() => expect([...f.responseComments.values()][0]?.body).toContain("See the [latest response]"),
           { timeout: 10_000 });
         expect(errors).toEqual([]);
       } finally {
@@ -208,7 +202,6 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
     });
     it("settles a request still waiting for a continuation once the wait expires, through the registered worker", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418:rc:4100");
-      const [firstId] = [...f.responseComments.keys()];
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
       const errors: unknown[] = [];
       const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
@@ -218,9 +211,9 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
           .where(eq(heartbeatRuns.id, f.run.id));
         await githubResponseCommentService(db, f.providerFetch).registerTerminalResponseWork(coordinator, () => true).ready;
         await vi.advanceTimersByTimeAsync(5_000);
-        expect(f.responseComments.get(firstId)?.body).toContain("Working on this");
+        expect(f.responseComments.size).toBe(0);
         await vi.advanceTimersByTimeAsync(2 * 60_000);
-        await vi.waitFor(() => expect(f.responseComments.get(firstId)?.body).toContain("stopped before completing"),
+        await vi.waitFor(() => expect([...f.responseComments.values()][0]?.body).toContain("stopped before completing"),
           { timeout: 10_000 });
         expect(errors).toEqual([]);
       } finally {
@@ -232,7 +225,6 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
       async issueStatus => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418:rc:4100");
       await db.update(issues).set({ status: issueStatus }).where(eq(issues.id, f.conversation.issueId!));
-      const [firstId] = [...f.responseComments.keys()];
       const [main] = await db.insert(chatConversations).values({ companyId: f.companyId, endpointId: f.endpoint.id,
         issueId: f.conversation.issueId, externalConversationId: "github:paperclipai/paperclip",
         externalLabel: "paperclipai/paperclip", externalThreadId: "github:paperclipai/paperclip:418" }).returning();
@@ -248,17 +240,16 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
       await githubResponseCommentService(db, f.providerFetch).failRun({ companyId: f.companyId, endpointId: f.endpoint.id,
         issueId: f.conversation.issueId!, runId: f.run.id,
         body: "This turn ended without publishing a final response. See the Paperclip task for details." });
-      expect(f.responseComments.get(firstId)?.body).toContain("See the [latest response](https://github.com/paperclipai/paperclip/pull/418)");
-      expect(f.responseComments.get(firstId)?.body).not.toContain("ended without publishing");
+      expect([...f.responseComments.values()][0]?.body).toContain("See the [latest response](https://github.com/paperclipai/paperclip/pull/418)");
+      expect([...f.responseComments.values()][0]?.body).not.toContain("ended without publishing");
     });
     it("links a GitHub thread whose run waited to the response a later run published", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418:rc:4100");
-      const [firstId] = [...f.responseComments.keys()];
       await db.update(heartbeatRuns).set(passiveWait("first-wait")).where(eq(heartbeatRuns.id, f.run.id));
       const responses = githubResponseCommentService(db, f.providerFetch);
       await responses.processPending();
       // The run waits on purpose and the task is still open, so the thread waits too.
-      expect(f.responseComments.get(firstId)?.body).toContain("Working on this");
+      expect(f.responseComments.size).toBe(0);
       // A response on another pull request bound to the same task is not linked.
       const [other] = await db.insert(chatConversations).values({ companyId: f.companyId, endpointId: f.endpoint.id,
         issueId: f.conversation.issueId, externalConversationId: "github:paperclipai/paperclip",
@@ -269,7 +260,7 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
         result: { id: "77", url: "https://github.com/paperclipai/paperclip/pull/4180#issuecomment-77" } });
       await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.conversation.issueId!));
       await responses.processPending();
-      expect(f.responseComments.get(firstId)?.body).toContain("Working on this");
+      expect(f.responseComments.size).toBe(0);
       const thread = makeThread({ channelId: "paperclipai/paperclip", id: f.conversation.externalThreadId }).thread;
       await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
         trigger: "mention", message: makeMessage({ id: "41802", text: "Fixed this one too", userId: "42", userName: "octocat", mentioned: true }) });
@@ -281,15 +272,14 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
         { body: "Re-reviewed both threads", idempotencyKey: "later-response" });
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, next.id));
       await responses.processPending();
-      expect(f.responseComments.get(firstId)?.body).toMatch(/See the \[latest response\]\(https:\/\/github\.com\//);
+      expect([...f.responseComments.values()].some(comment => /See the \[latest response\]\(https:\/\/github\.com\//.test(comment.body))).toBe(true);
     });
     it("links a waiting GitHub thread to a later review published only as inline findings", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418:rc:4100");
-      const [firstId] = [...f.responseComments.keys()];
       await db.update(heartbeatRuns).set(passiveWait("inline-only-wait")).where(eq(heartbeatRuns.id, f.run.id));
       const responses = githubResponseCommentService(db, f.providerFetch);
       await responses.processPending();
-      expect(f.responseComments.get(firstId)?.body).toContain("Working on this");
+      expect(f.responseComments.size).toBe(0);
       const reviewId = randomUUID();
       await db.insert(chatGitHubReviews).values({ id: reviewId, companyId: f.companyId, endpointId: f.endpoint.id,
         issueId: f.conversation.issueId!, repositoryId: "42", repository: "paperclipai/paperclip", pullNumber: 418,
@@ -303,23 +293,21 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
       await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.conversation.issueId!));
       await responses.processPending();
       // The outgoing-text projection drops URL fragments, so the link names the pull request.
-      expect(f.responseComments.get(firstId)?.body).toContain("See the [latest response](https://github.com/paperclipai/paperclip/pull/418)");
-      expect(f.responseComments.get(firstId)?.body).not.toContain("ended without publishing");
+      expect([...f.responseComments.values()][0]?.body).toContain("See the [latest response](https://github.com/paperclipai/paperclip/pull/418)");
+      expect([...f.responseComments.values()][0]?.body).not.toContain("ended without publishing");
     });
     it("settles a waiting GitHub thread once the task finishes without a later response", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418:rc:4100");
-      const [firstId] = [...f.responseComments.keys()];
       await db.update(heartbeatRuns).set(passiveWait("only-wait")).where(eq(heartbeatRuns.id, f.run.id));
       const responses = githubResponseCommentService(db, f.providerFetch);
       await responses.processPending();
-      expect(f.responseComments.get(firstId)?.body).toContain("Working on this");
+      expect(f.responseComments.size).toBe(0);
       await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.conversation.issueId!));
       await responses.processPending();
-      expect(f.responseComments.get(firstId)?.body).toContain("ended without publishing a final response");
+      expect([...f.responseComments.values()][0]?.body).toContain("ended without publishing a final response");
     });
     it("settles a GitHub thread whose run's final reply could not be published", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418:rc:4100");
-      const [firstId] = [...f.responseComments.keys()];
       await db.update(heartbeatRuns).set({ status: "succeeded", runtimeMode: "native", nativePhase: "committed", resultJson: {
         finalizationPhase: "committed", finalizationReasonCode: "governed_gate_pending",
         responsePublication: { schema: "paperclip.native_response_publication.v1", state: "failed", attempts: 6,
@@ -328,13 +316,12 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
       await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.conversation.issueId!));
       const responses = githubResponseCommentService(db, f.providerFetch);
       for (let pass = 0; pass < 2; pass++) await responses.processPending();
-      expect(f.responseComments.get(firstId)?.body).toContain("reply could not be published");
+      expect([...f.responseComments.values()][0]?.body).toContain("reply could not be published");
     });
     it.each(["github:paperclipai/paperclip:418:rc:4100", "github:paperclipai/paperclip:issue:418"])(
       "settles a GitHub request whose run failed and whose automatic retry finished the task: %s", async threadId => {
       const f = await toolReplyFixture(threadId);
-      const [firstId] = [...f.responseComments.keys()];
-      expect(f.responseComments.get(firstId)?.body).toContain("Working on this");
+      expect(f.responseComments.size).toBe(0);
       await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.run.id));
       // The retry carries the task, not the request's wake comment.
       await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
@@ -344,7 +331,7 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
       await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.conversation.issueId!));
       const responses = githubResponseCommentService(db, f.providerFetch);
       for (let pass = 0; pass < 3; pass++) await responses.processPending();
-      expect(f.responseComments.get(firstId)?.body).not.toContain("Working on this");
+      expect([...f.responseComments.values()][0]?.body).toContain("stopped before completing");
     });
     it.each([[502, true], [422, false]] as const)(
       "keeps retrying a GitHub request after 8 attempts only for a temporary error: %s", async (status, retryable) => {
@@ -356,7 +343,7 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
       const before = await readResponse();
       await db.update(chatActions).set({ status: "failed", result: { ...before.result, attempts: 7, retryable: true,
         retryAt: new Date(0).toISOString(), code: "acknowledgement_unconfirmed" } }).where(eq(chatActions.id, before.id));
-      f.setSupplementalProviderFetch(async (_input, init) => init?.method === "PATCH"
+      f.setSupplementalProviderFetch(async (_input, init) => (init?.method === "POST" || init?.method === "PATCH")
         ? Response.json({ message: "GitHub error" }, { status }) : undefined);
       const startedAt = Date.now();
       await githubResponseCommentService(db, f.providerFetch).processPending();
@@ -378,6 +365,10 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
         .from(chatMessageLinks).where(and(eq(chatMessageLinks.conversationId, f.conversation.id), eq(chatMessageLinks.direction, "inbound")))
         .orderBy(asc(chatMessageLinks.createdAt));
       expect(inbound).toHaveLength(2);
+      const [siblingRun] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+        status: "running", contextSnapshot: { issueId: f.conversation.issueId, wakeCommentId: inbound[1]!.commentId } }).returning();
+      await githubChatReviewService(db, f.providerFetch).execute({ ...f.session, runId: siblingRun.id }, "update_comment",
+        { body: "Working on follow-up", idempotencyKey: "sibling-progress" });
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
       await db.update(heartbeatRuns).set({ contextSnapshot: { ...run.contextSnapshot,
         wakeCommentIds: inbound.map(link => link.commentId) } }).where(eq(heartbeatRuns.id, f.run.id));
@@ -393,8 +384,10 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
     });
     it("settles a GitHub request whose posted comment was deleted instead of retrying it", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418:rc:4100");
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment",
+        { body: "Investigating this thread", idempotencyKey: "progress-before-delete" });
       const [firstId] = [...f.responseComments.keys()];
-      await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.run.id));
+      await db.update(heartbeatRuns).set({ status: "failed", updatedAt: new Date(Date.now() + 1_000) }).where(eq(heartbeatRuns.id, f.run.id));
       await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.conversation.issueId!));
       const responses = githubResponseCommentService(db, f.providerFetch);
       const readResponse = async () => (await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
@@ -417,8 +410,10 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
     });
     it("settles a GitHub thread whose acknowledgement retries ran out, after the recovery migration", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418:rc:4100");
+      await githubChatReviewService(db, f.providerFetch).execute(f.session, "update_comment",
+        { body: "Working on this thread", idempotencyKey: "progress-before-exhaustion" });
       const [firstId] = [...f.responseComments.keys()];
-      await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.run.id));
+      await db.update(heartbeatRuns).set({ status: "failed", updatedAt: new Date(Date.now() + 1_000) }).where(eq(heartbeatRuns.id, f.run.id));
       await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.conversation.issueId!));
       // Before the settle fixes, a request could spend all its acknowledgement
       // retries and stay failed, which no recovery path reads again.
@@ -428,7 +423,7 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
         attempts: 8, retryable: false, code: "acknowledgement_unconfirmed" } }).where(eq(chatActions.id, response.id));
       const responses = githubResponseCommentService(db, f.providerFetch);
       await responses.processPending();
-      expect(f.responseComments.get(firstId)?.body).toContain("Working on this");
+      expect(f.responseComments.get(firstId)?.body).toContain("Working on this thread");
       const migration = await readFile(path.resolve(path.dirname(fileURLToPath(import.meta.url)),
         "../../../../packages/db/src/migrations/0509_recover_exhausted_github_responses.sql"), "utf8");
       // Rows the recovery must leave alone: final, still retryable, no posted comment, or no delivery.
@@ -450,7 +445,7 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
       f.setSupplementalProviderFetch(async (input, init) => init?.method === "PATCH" && failures++ === 0
         ? Response.json({ message: "Server Error" }, { status: 502 }) : undefined);
       await responses.processPending();
-      expect(f.responseComments.get(firstId)?.body).toContain("Working on this");
+      expect(f.responseComments.get(firstId)?.body).toContain("Working on this thread");
       const [retrying] = await readChatActionsById(response.id);
       expect(retrying).toMatchObject({ status: "failed", result: { retryable: true } });
       await db.update(chatActions).set({ result: { ...retrying.result, retryAt: new Date(0).toISOString() } })

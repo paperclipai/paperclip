@@ -14,7 +14,10 @@ import {
   chatGitHubReviews,
   type Db,
 } from "@paperclipai/db";
-import type { GitHubReviewEventContext } from "@paperclipai/shared";
+import {
+  resolveGitHubReviewCheckName,
+  type GitHubReviewEventContext,
+} from "@paperclipai/shared";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import {
   githubBotRepositoryClient,
@@ -122,6 +125,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             ...source.configuration.repositories[event.repositoryId],
           };
           const conclusion = policy.ratingThreshold === null ? "neutral" : "action_required";
+          const checkName = resolveGitHubReviewCheckName(policy.checkName);
           const title =
             state === "manual_required"
               ? "Authorized manual review required"
@@ -131,7 +135,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   ? "Review execution did not complete"
                   : state === "running"
                     ? "Agent is reviewing this commit"
-                    : "Waiting for the assigned agent";
+                    : "Queued for agent";
           const github = await githubBotRepositoryClient(
             db,
             action.companyId,
@@ -190,7 +194,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 app?: { id?: number };
               }>;
             }>(
-              `/commits/${event.headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
+              `/commits/${event.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
             );
             const check = checks.check_runs.find(
               (check) =>
@@ -208,7 +212,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               {
                 method: updateCheck ? "PATCH" : "POST",
                 body: {
-                  name: "Paperclip Review",
+                  name: checkName,
                   head_sha: event.headSha,
                   external_id: externalId,
                   ...(detailsUrl ? { details_url: detailsUrl } : {}),

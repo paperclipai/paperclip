@@ -38,6 +38,7 @@ import {
 } from "@paperclipai/db";
 import {
   githubCommitSchema,
+  resolveGitHubReviewCheckName,
   type GitHubAutomaticEventContext,
   type GitHubReviewEventContext,
   type GitHubReviewPolicy,
@@ -1510,6 +1511,9 @@ export function githubChatReviewService(
               }, source, firstInlineReceipt, api, lease, async () => { await currentHead(review.headSha); });
             }
             await currentHead(review.headSha);
+            const checkName = resolveGitHubReviewCheckName(
+              review.policySnapshot.checkName,
+            );
             const checks = await api.request<{
               check_runs: Array<{
                 id: number;
@@ -1517,7 +1521,7 @@ export function githubChatReviewService(
                 app?: { id?: number };
               }>;
             }>(
-              `/commits/${review.headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
+              `/commits/${review.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
             );
             const check = checks.check_runs.find(
               (item) =>
@@ -1532,7 +1536,7 @@ export function githubChatReviewService(
             }>(check ? `/check-runs/${check.id}` : "/check-runs", {
               method: check ? "PATCH" : "POST",
               body: {
-                name: "Paperclip Review",
+                name: checkName,
                 head_sha: review.headSha,
                 external_id: `${source.endpoint.id}:${source.number}:${review.headSha}`,
                 ...(board ? { details_url: `${board}/issues/${source.issue.id}` } : {}),
