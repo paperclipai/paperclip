@@ -12,7 +12,7 @@ import { PhotonAnswerValidationError, nativePhotonInteraction, photonResponseCom
 import { validateNativeQuestionResponseInput } from "../../native-runtime/native-question-bridge.js";
 import type { AskUserQuestionsAnswer, AskUserQuestionsInteraction, IssueThreadInteraction } from "@paperclipai/shared";
 import { PhotonError, photonFailure } from "../../photon/cloud.js";
-import { PhotonChatAdapter, photonThreadId } from "../../photon/adapter.js";
+import { PhotonChatAdapter, fromPhotonReaction, photonThreadId } from "../../photon/adapter.js";
 
 import type { LiveEvent as PhotonEvent } from "@photon-ai/advanced-imessage";
 
@@ -43,6 +43,7 @@ import {
 } from "../../../errors.js";
 
 import {
+  type ChatSdkCallbackEvent,
   type ChatSdkMessageCallbackEvent,
 } from "../../chat-sdk-runtime.js";
 
@@ -57,6 +58,7 @@ import {
 
 import type {
   Author,
+  ReactionEvent,
 } from "chat";
 
 import type { EndpointRecord } from "../runtime-types.js";
@@ -75,10 +77,11 @@ type PhotonEventsOptions = {
   redactError: (error: unknown) => string;
   renewDiscordGatewayOwnershipForMessageAdmission: (tx: DbTransaction, endpointId: string, context: RuntimeContext) => Promise<{ kind: "owned" | "lost" }>;
   handleSdkMessage: (event: ChatSdkMessageCallbackEvent, runtimeContext?: RuntimeContext, messageOptions?: { receiptReactionSupported?: boolean; slackSlashControl?: boolean }) => Promise<void>;
+  handleReaction?: (event: ChatSdkCallbackEvent<ReactionEvent>, runtimeContext: RuntimeContext) => Promise<void>;
 };
 
 export function createPhotonEvents(db: Db, options: PhotonEventsOptions) {
-  const { runtimeCallbackRecord, runtimeCallbackEndpoint, invalidateRuntime, ensurePrincipal, requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, scheduleMessageProcessing, processPendingPublications, questionResponses, redactError, renewDiscordGatewayOwnershipForMessageAdmission, handleSdkMessage } = options;
+  const { runtimeCallbackRecord, runtimeCallbackEndpoint, invalidateRuntime, ensurePrincipal, requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, scheduleMessageProcessing, processPendingPublications, questionResponses, redactError, renewDiscordGatewayOwnershipForMessageAdmission, handleSdkMessage, handleReaction } = options;
 
 
   /** The durable operator ingress fence accepts only cleanup of this exact local owner.
@@ -912,6 +915,42 @@ export function createPhotonEvents(db: Db, options: PhotonEventsOptions) {
           thread: context.endpointRuntime!.thread(threadId),
           message: adapter.normalize(event.message, chat),
           trigger: chat.isGroup ? "unaddressed_message" : "direct_message",
+        },
+        context,
+      );
+      return;
+    }
+    if (
+      (event.type === "message.reactionAdded" ||
+        event.type === "message.reactionRemoved") &&
+      !event.isFromMe &&
+      handleReaction
+    ) {
+      const mapped = fromPhotonReaction(event.reaction);
+      const address = event.actor?.address ?? "";
+      const service = event.actor?.service;
+      if (!mapped || !address || service !== "iMessage") return;
+      await handleReaction(
+        {
+          provider: "imessage-photon",
+          endpointId,
+          event: {
+            adapter,
+            thread: context.endpointRuntime!.thread(threadId),
+            threadId,
+            messageId: event.messageGuid,
+            emoji: { name: mapped.name } as ReactionEvent["emoji"],
+            rawEmoji: mapped.rawEmoji,
+            added: event.type === "message.reactionAdded",
+            user: {
+              userId: `${service}:${address}`,
+              userName: address,
+              fullName: address,
+              isBot: false,
+              isMe: false,
+            },
+            raw: event,
+          },
         },
         context,
       );
