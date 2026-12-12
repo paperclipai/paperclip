@@ -135,6 +135,7 @@ import {
   unprocessable,
 } from "../errors.js";
 import { isUniqueViolation } from "../db-errors.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 
 import { forgetMcpHttpSessions } from "./mcp-http.js";
 import { type RemoteHttpEndpointLookup } from "./remote-http-endpoint-guard.js";
@@ -4906,7 +4907,7 @@ export function toolAccessService(
     listConnections: async (
       companyId: string,
       viewerUserId?: string,
-    ): Promise<ToolConnection[]> => {
+    ): Promise<ToolConnection[]> => retryIdempotentDatabaseOperation(async () => {
       const allRows = await db
         .select()
         .from(toolConnections)
@@ -4961,7 +4962,7 @@ export function toolAccessService(
       await annotateSavedOAuthClientSecret(connections, viewerUserId);
       await firstSignInDrafts.annotateFirstSignInPending(companyId, rows, connections);
       return connections;
-    },
+    }),
 
     /**
      * Every tool connection row of the company, including the rows
@@ -5084,7 +5085,7 @@ export function toolAccessService(
       connectionId: string,
       companyId?: string,
       viewerUserId?: string,
-    ): Promise<ToolConnection> => {
+    ): Promise<ToolConnection> => retryIdempotentDatabaseOperation(async () => {
       const row = await getConnectionRow(connectionId, companyId);
       const connection = toConnection(row);
       connection.installs = await listConnectionInstalls(
@@ -5100,7 +5101,7 @@ export function toolAccessService(
       await annotateGitHubAuthorization([connection], viewerUserId);
       await annotateSavedOAuthClientSecret([connection], viewerUserId);
       return connection;
-    },
+    }),
     ...connectionGrantsService,
     ...toolActivity,
 
