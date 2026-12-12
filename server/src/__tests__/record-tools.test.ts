@@ -238,6 +238,9 @@ describe("record tools", () => {
         status: 201,
         body: { column: { id: COL_SLUG_ID, key: "slug", kind: "text" }, database: dbWithSlug },
       },
+      [`PATCH /companies/${COMPANY}/record-databases/${DB_ID}/columns/slug`]: {
+        body: { column: { id: COL_SLUG_ID, key: "slug", kind: "text", required: true }, database: dbWithSlug },
+      },
       [`PATCH /companies/${COMPANY}/record-databases/${DB_ID}`]: {
         body: { ...dbAfterViewDelete, archivedAt: "2026-12-02T00:00:00.000Z" },
       },
@@ -273,7 +276,10 @@ describe("record tools", () => {
         name: "update_record_database",
         arguments: {
           database: "marketing/campaigns",
-          columns: [{ key: "slug", name: "Slug", kind: "text" }],
+          columns: [
+            { key: "slug", name: "Slug", kind: "text" },
+            { column: "slug", required: true },
+          ],
           naturalKeyColumns: ["slug"],
           deleteViewIds: [VIEW_BOARD_ID],
           views: [
@@ -297,6 +303,7 @@ describe("record tools", () => {
     expect(methodsAndPaths).toEqual([
       `GET /companies/${COMPANY}/record-databases/marketing%2Fcampaigns?includeArchivedColumns=true`,
       `POST /companies/${COMPANY}/record-databases/${DB_ID}/columns`,
+      `PATCH /companies/${COMPANY}/record-databases/${DB_ID}/columns/slug`,
       `PATCH /companies/${COMPANY}/record-databases/${DB_ID}`,
       `DELETE /companies/${COMPANY}/record-databases/${DB_ID}/views/${VIEW_BOARD_ID}`,
       `GET /companies/${COMPANY}/record-databases/${DB_ID}`,
@@ -305,14 +312,14 @@ describe("record tools", () => {
       `PUT /companies/${COMPANY}/record-databases/${DB_ID}/permissions`,
       `PATCH /companies/${COMPANY}/record-databases/${DB_ID}`,
     ]);
-    expect(api.calls[2]?.body).toEqual({ naturalKeyColumns: ["slug"] });
-    expect(api.calls[5]?.body).toMatchObject({
+    expect(api.calls[3]?.body).toEqual({ naturalKeyColumns: ["slug"] });
+    expect(api.calls[6]?.body).toMatchObject({
       name: "Campaign Board",
       layout: "board",
       groupByColumnId: COL_STATUS_ID,
       visibleColumnIds: [COL_KIND_ID, COL_SLUG_ID],
     });
-    expect(api.calls[8]?.body).toEqual({ archived: true });
+    expect(api.calls[9]?.body).toEqual({ archived: true });
     expect(updated.views).toEqual([{ id: VIEW_TABLE_ID, name: "All Records", layout: "table", isDefault: true }]);
 
     // Rejects create-only column fields when updating an existing column before sending any HTTP mutation
@@ -331,6 +338,27 @@ describe("record tools", () => {
       ),
     ).rejects.toThrow(/create-only field\(s\): kind/);
     expect(strictCheckApi.calls).toHaveLength(0);
+
+    // Rejects projected column-key collisions (via shared slugifyRecordColumnKey) before sending any mutation
+    const collisionApi = fakeApi({
+      [`GET /companies/${COMPANY}/record-databases/marketing%2Fcampaigns?includeArchivedColumns=true`]: {
+        body: dbDetail(),
+      },
+    });
+    await expect(
+      callRecordTool(
+        {
+          ...base,
+          name: "update_record_database",
+          arguments: {
+            database: "marketing/campaigns",
+            columns: [{ name: "Status", kind: "text" }],
+          },
+        },
+        collisionApi.fetcher,
+      ),
+    ).rejects.toThrow(/Column key "status" already exists/);
+    expect(collisionApi.calls).toHaveLength(1);
 
     const renamed = (await callRecordTool(
       { ...base, name: "update_record_database", arguments: { renameFolder: { fromPrefix: "aeo", toPrefix: "growth" } } },

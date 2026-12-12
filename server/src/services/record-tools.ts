@@ -1,456 +1,63 @@
 import { extname } from "node:path";
-import type {
-  CompanyRecordDetail,
-  CreateRecordColumnInput,
-  IssueLinkedRecordSummary,
-  ListRecordDatabasesResponse,
-  QueryCompanyRecordsResponse,
-  RecordColumn,
-  RecordDatabaseDetail,
-  RecordDatabasePermissionsResponse,
-  RecordView,
-  RenameRecordDatabaseFolderResponse,
-  UpdateRecordColumnInput,
-  UploadRecordAttachmentResponse,
-  UpsertCompanyRecordResponse,
-} from "@paperclipai/shared";
 import {
-  createRecordColumnSchema,
-  RECORD_DATABASE_ACCESS_MODES,
-  RECORD_ISSUE_LINK_RELATIONSHIPS,
-  RECORD_VIEW_LAYOUTS,
-  recordExternalRefSchema,
-  recordFilterClauseSchema,
-  recordSortClauseSchema,
-  recordViewSettingsSchema,
-  renameRecordDatabaseFolderSchema,
-  updateRecordColumnSchema,
+  slugifyRecordColumnKey,
+  type CompanyRecordDetail,
+  type IssueLinkedRecordSummary,
+  type ListRecordDatabasesResponse,
+  type QueryCompanyRecordsResponse,
+  type RecordColumn,
+  type RecordDatabaseDetail,
+  type RecordDatabasePermissionsResponse,
+  type RecordView,
+  type RenameRecordDatabaseFolderResponse,
+  type UploadRecordAttachmentResponse,
+  type UpsertCompanyRecordResponse,
 } from "@paperclipai/shared";
-import { z } from "zod";
+import type { z } from "zod";
 import { badRequest, HttpError } from "../errors.js";
 import { fetchPaperclipApi, fetchPaperclipApiMultipart } from "./paperclip-api-loopback.js";
+import {
+  attachRecordFileToolInput,
+  createDatabaseToolInput,
+  databaseHref,
+  databaseViewMutationSchema,
+  ensureCallerAgentSetupGrant,
+  getDatabaseToolInput,
+  getRecordToolInput,
+  humanizePathLeaf,
+  isRecordTool,
+  issueRecordsApiPath,
+  listDatabasesToolInput,
+  normalizePermissionGrant,
+  queryRecordsToolInput,
+  RECORD_TOOL_MIME_BY_EXT,
+  RECORD_TOOL_NAMES,
+  RECORD_TOOL_UUID_RE,
+  recordApiPath,
+  recordDatabasePath,
+  recordDatabasesBasePath,
+  recordHref,
+  recordsIndexHref,
+  updateDatabaseToolInput,
+  updateRecordToolInput,
+  upsertRecordToolInput,
+  type RecordToolName,
+} from "./record-tools-schemas.js";
 
-/**
- * Dedicated Native Runner semantic tools for company Record Databases and
- * Records. Every operation routes through the authenticated Paperclip HTTP API
- * using the run's token (and X-Paperclip-Run-Id header), so company isolation,
- * per-database accessMode / grant checks, Zod validators, and activity-log
- * attribution apply identically to direct REST calls.
- */
-export const RECORD_TOOL_NAMES = [
-  "list_record_databases",
-  "get_record_database",
-  "create_record_database",
-  "update_record_database",
-  "query_records",
-  "get_record",
-  "upsert_record",
-  "update_record",
-  "attach_record_file",
-] as const;
-
-export type RecordToolName = (typeof RECORD_TOOL_NAMES)[number];
-
-export function isRecordTool(name: string): name is RecordToolName {
-  return (RECORD_TOOL_NAMES as readonly string[]).includes(name);
-}
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const MIME_BY_EXT: Readonly<Record<string, string>> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-  ".svg": "image/svg+xml",
-  ".mp4": "video/mp4",
-  ".webm": "video/webm",
-  ".mov": "video/quicktime",
-  ".m4v": "video/x-m4v",
-  ".mp3": "audio/mpeg",
-  ".wav": "audio/wav",
-  ".ogg": "audio/ogg",
-  ".pdf": "application/pdf",
-  ".txt": "text/plain",
-  ".md": "text/markdown",
-  ".csv": "text/csv",
-  ".json": "application/json",
-  ".zip": "application/zip",
+export {
+  attachRecordFileToolInput,
+  createDatabaseToolInput,
+  getDatabaseToolInput,
+  getRecordToolInput,
+  isRecordTool,
+  listDatabasesToolInput,
+  queryRecordsToolInput,
+  RECORD_TOOL_NAMES,
+  updateDatabaseToolInput,
+  updateRecordToolInput,
+  upsertRecordToolInput,
+  type RecordToolName,
 };
-
-// ---------------------------------------------------------------------------
-// Path & Web UI href builders
-// ---------------------------------------------------------------------------
-
-function recordDatabasesBasePath(companyId: string, qs = ""): string {
-  return `/companies/${encodeURIComponent(companyId)}/record-databases${qs ? `?${qs}` : ""}`;
-}
-
-function recordDatabasePath(companyId: string, dbRef: string, subPath = ""): string {
-  return `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}${subPath}`;
-}
-
-function recordApiPath(companyId: string, recordId: string, subPath = ""): string {
-  return `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}${subPath}`;
-}
-
-function issueRecordsApiPath(issueRef: string): string {
-  return `/issues/${encodeURIComponent(issueRef)}/records`;
-}
-
-function recordsIndexHref(prefix: string | null | undefined): string | null {
-  return prefix ? `/${encodeURIComponent(prefix)}/records` : null;
-}
-
-function databaseHref(prefix: string | null | undefined, dbPath: string | null | undefined): string | null {
-  if (!prefix || !dbPath) return null;
-  const encodedSegments = dbPath
-    .split("/")
-    .filter(Boolean)
-    .map((segment) => encodeURIComponent(segment))
-    .join("/");
-  return `/${encodeURIComponent(prefix)}/records/${encodedSegments}`;
-}
-
-function recordHref(prefix: string | null | undefined, recordId: string): string | null {
-  return prefix ? `/${encodeURIComponent(prefix)}/records/item/${encodeURIComponent(recordId)}` : null;
-}
-
-function humanizePathLeaf(rawPath: string): string {
-  const leaf = rawPath.trim().split("/").pop() ?? rawPath.trim();
-  const words = leaf
-    .split(/[_-\s]+/)
-    .map((word) => word.trim())
-    .filter(Boolean);
-  if (words.length === 0) return "Untitled";
-  return words.map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
-}
-
-function deriveProjectedColumnKey(name: string): string {
-  const raw = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-  if (!raw) return "column";
-  return (/^[a-z]/.test(raw) ? raw : `col_${raw}`).slice(0, 64);
-}
-
-// ---------------------------------------------------------------------------
-// Tool input schemas (reusing @paperclipai/shared validators)
-// ---------------------------------------------------------------------------
-
-const permissionGrantInputSchema = z
-  .object({
-    principalType: z.enum(["user", "agent", "role"]),
-    principalId: z.string().trim().min(1).max(255),
-    canRead: z.boolean().optional(),
-    canCreate: z.boolean().optional(),
-    canUpdate: z.boolean().optional(),
-    canDelete: z.boolean().optional(),
-    canManageSchema: z.boolean().optional(),
-  })
-  .strict();
-
-type NormalizedPermissionGrant = {
-  principalType: "user" | "agent" | "role";
-  principalId: string;
-  canRead: boolean;
-  canCreate: boolean;
-  canUpdate: boolean;
-  canDelete: boolean;
-  canManageSchema: boolean;
-};
-
-function normalizePermissionGrant(
-  grant: z.infer<typeof permissionGrantInputSchema>,
-): NormalizedPermissionGrant {
-  const canManageSchema = grant.canManageSchema ?? false;
-  const canCreate = grant.canCreate ?? canManageSchema;
-  const canUpdate = grant.canUpdate ?? canManageSchema;
-  const canDelete = grant.canDelete ?? canManageSchema;
-  const canRead = grant.canRead ?? true;
-  return {
-    principalType: grant.principalType,
-    principalId: grant.principalId,
-    canRead,
-    canCreate,
-    canUpdate,
-    canDelete,
-    canManageSchema,
-  };
-}
-
-function ensureCallerAgentSetupGrant(
-  grants: readonly NormalizedPermissionGrant[],
-  callerAgentId: string | null | undefined,
-): NormalizedPermissionGrant[] {
-  const trimmedAgentId = callerAgentId?.trim();
-  if (!trimmedAgentId) return [...grants];
-  const alreadyListed = grants.some(
-    (grant) => grant.principalType === "agent" && grant.principalId.trim() === trimmedAgentId,
-  );
-  if (alreadyListed) return [...grants];
-  return [
-    ...grants,
-    {
-      principalType: "agent",
-      principalId: trimmedAgentId,
-      canRead: true,
-      canCreate: true,
-      canUpdate: true,
-      canDelete: true,
-      canManageSchema: true,
-    },
-  ];
-}
-
-const CREATE_ONLY_COLUMN_FIELDS = [
-  "kind",
-  "relationTargetDatabase",
-  "relationTargetDatabaseId",
-  "reverseColumnName",
-  "reverseColumnKey",
-  "reverseCardinality",
-] as const;
-
-type DatabaseColumnMutation =
-  | { mode: "create"; payload: CreateRecordColumnInput }
-  | { mode: "update"; column: string; payload: UpdateRecordColumnInput };
-
-const databaseColumnMutationSchema = z
-  .unknown()
-  .superRefine((raw, ctx) => {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      ctx.addIssue({ code: "custom", message: "Column entry must be an object" });
-      return;
-    }
-    const obj = raw as Record<string, unknown>;
-    const hasSelector = typeof obj.column === "string" && obj.column.trim().length > 0;
-    if (obj.column !== undefined && !hasSelector) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["column"],
-        message: "column must be a non-empty existing column key or UUID",
-      });
-      return;
-    }
-    const { column: _selector, ...rest } = obj;
-    if (hasSelector) {
-      const forbidden = CREATE_ONLY_COLUMN_FIELDS.filter((field) => obj[field] !== undefined);
-      if (forbidden.length > 0) {
-        ctx.addIssue({
-          code: "custom",
-          path: [forbidden[0]!],
-          message: `Column update cannot specify create-only field(s): ${forbidden.join(", ")}. Omit them when column is set.`,
-        });
-        return;
-      }
-      const parsed = updateRecordColumnSchema.safeParse(rest);
-      if (!parsed.success) {
-        for (const issue of parsed.error.issues) {
-          ctx.addIssue({ code: "custom", path: issue.path, message: issue.message });
-        }
-      }
-      return;
-    }
-    const parsed = createRecordColumnSchema.safeParse(rest);
-    if (!parsed.success) {
-      for (const issue of parsed.error.issues) {
-        ctx.addIssue({ code: "custom", path: issue.path, message: issue.message });
-      }
-    }
-  })
-  .transform((raw): DatabaseColumnMutation => {
-    const obj = raw as Record<string, unknown>;
-    const selector = typeof obj.column === "string" ? obj.column.trim() : "";
-    const { column: _selector, ...rest } = obj;
-    if (selector.length > 0) {
-      return { mode: "update", column: selector, payload: updateRecordColumnSchema.parse(rest) };
-    }
-    return { mode: "create", payload: createRecordColumnSchema.parse(rest) };
-  });
-
-const databaseViewMutationSchema = z
-  .object({
-    viewId: z.string().trim().min(1).max(120).optional(),
-    name: z.string().trim().min(1).max(120).optional(),
-    layout: z.enum(RECORD_VIEW_LAYOUTS).optional(),
-    groupByColumn: z.string().trim().min(1).max(120).nullable().optional(),
-    groupByColumnId: z.string().trim().min(1).max(120).nullable().optional(),
-    filters: z.array(recordFilterClauseSchema).max(50).optional(),
-    sorts: z.array(recordSortClauseSchema).max(20).optional(),
-    visibleColumnIds: z.array(z.string().trim().min(1).max(120)).max(200).nullable().optional(),
-    settings: recordViewSettingsSchema.optional(),
-    position: z.number().int().min(0).optional(),
-    isDefault: z.boolean().optional(),
-  })
-  .strict()
-  .superRefine((view, ctx) => {
-    if (!view.viewId && !view.name) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["name"],
-        message: "View name is required when creating a new view (omit viewId)",
-      });
-    }
-    if (view.viewId) {
-      const { viewId: _id, ...rest } = view;
-      if (Object.keys(rest).length === 0) {
-        ctx.addIssue({
-          code: "custom",
-          message: "At least one view update field is required when viewId is set",
-        });
-      }
-    }
-  });
-
-const taskLinkInputSchema = z
-  .object({
-    issueId: z.string().trim().min(1).max(120),
-    relationship: z.enum(RECORD_ISSUE_LINK_RELATIONSHIPS).optional(),
-    note: z.string().max(2000).nullable().optional(),
-    unlink: z.boolean().optional(),
-  })
-  .strict();
-
-export const listDatabasesToolInput = z
-  .object({
-    prefix: z.string().trim().min(1).max(200).optional(),
-    search: z.string().trim().min(1).max(200).optional(),
-    includeArchived: z.boolean().optional(),
-  })
-  .strict();
-
-export const getDatabaseToolInput = z
-  .object({
-    database: z.string().trim().min(1).max(200),
-    includeArchivedColumns: z.boolean().optional(),
-    includeJsonSchema: z.boolean().optional(),
-  })
-  .strict();
-
-export const createDatabaseToolInput = z
-  .object({
-    path: z.string().trim().min(1).max(200),
-    name: z.string().trim().min(1).max(200).optional(),
-    singularName: z.string().trim().min(1).max(120).optional(),
-    description: z.string().max(4000).nullable().optional(),
-    instructions: z.string().max(20_000).nullable().optional(),
-    icon: z.string().trim().max(80).nullable().optional(),
-    columns: z.array(createRecordColumnSchema).max(200).optional(),
-    naturalKeyColumns: z.array(z.string().trim().min(1).max(120)).max(16).optional(),
-    useTitleInNaturalKey: z.boolean().optional(),
-    accessMode: z.enum(RECORD_DATABASE_ACCESS_MODES).optional(),
-    permissions: z.array(permissionGrantInputSchema).max(100).optional(),
-  })
-  .strict();
-
-export const updateDatabaseToolInput = z
-  .object({
-    database: z.string().trim().min(1).max(200).optional(),
-    path: z.string().trim().min(1).max(200).optional(),
-    name: z.string().trim().min(1).max(200).optional(),
-    singularName: z.string().trim().max(120).nullable().optional(),
-    description: z.string().max(4000).nullable().optional(),
-    instructions: z.string().max(20_000).nullable().optional(),
-    icon: z.string().trim().max(80).nullable().optional(),
-    naturalKeyColumns: z.array(z.string().trim().min(1).max(120)).max(16).optional(),
-    useTitleInNaturalKey: z.boolean().optional(),
-    accessMode: z.enum(RECORD_DATABASE_ACCESS_MODES).optional(),
-    archived: z.boolean().optional(),
-    columns: z.array(databaseColumnMutationSchema).max(40).optional(),
-    views: z.array(databaseViewMutationSchema).max(20).optional(),
-    deleteViewIds: z.array(z.string().trim().min(1).max(120)).max(20).optional(),
-    permissions: z.array(permissionGrantInputSchema).max(100).optional(),
-    renameFolder: renameRecordDatabaseFolderSchema.optional(),
-  })
-  .strict();
-
-export const queryRecordsToolInput = z
-  .object({
-    database: z.string().trim().min(1).max(200).optional(),
-    taskId: z.string().trim().min(1).max(120).optional(),
-    search: z.string().trim().min(1).max(500).optional(),
-    filters: z.array(recordFilterClauseSchema).max(50).optional(),
-    sorts: z.array(recordSortClauseSchema).max(20).optional(),
-    includeBody: z.boolean().optional(),
-    includeArchived: z.boolean().optional(),
-    limit: z.number().int().min(1).max(200).optional(),
-    cursor: z.string().trim().min(1).max(500).optional(),
-  })
-  .strict();
-
-export const getRecordToolInput = z
-  .object({
-    record: z.string().trim().min(1).max(200),
-    database: z.string().trim().min(1).max(200).optional(),
-    includeArchived: z.boolean().optional(),
-  })
-  .strict();
-
-export const upsertRecordToolInput = z
-  .object({
-    database: z.string().trim().min(1).max(200),
-    id: z.string().trim().min(1).max(64).optional(),
-    recordKey: z.string().trim().min(1).max(255).optional(),
-    title: z.string().trim().min(1).max(500),
-    properties: z.record(z.string(), z.unknown()).optional(),
-    body: z.string().max(200_000).nullable().optional(),
-    externalRef: recordExternalRefSchema.optional(),
-    tasks: z.array(taskLinkInputSchema.omit({ unlink: true })).max(50).optional(),
-    expectedGeneration: z.number().int().min(1).optional(),
-  })
-  .strict();
-
-const relationDeltaSchema = z
-  .object({
-    column: z.string().trim().min(1).max(120),
-    add: z.array(z.string().trim().min(1).max(255)).max(200).optional(),
-    remove: z.array(z.string().trim().min(1).max(255)).max(200).optional(),
-  })
-  .strict();
-
-const removeAttachmentSchema = z
-  .object({
-    assetId: z.string().trim().min(1).max(64),
-    column: z.string().trim().min(1).max(120).optional(),
-  })
-  .strict();
-
-export const updateRecordToolInput = z
-  .object({
-    record: z.string().trim().min(1).max(200),
-    database: z.string().trim().min(1).max(200).optional(),
-    title: z.string().trim().min(1).max(500).optional(),
-    recordKey: z.string().trim().max(255).nullable().optional(),
-    properties: z.record(z.string(), z.unknown()).optional(),
-    body: z.string().max(200_000).nullable().optional(),
-    externalRef: recordExternalRefSchema.nullable().optional(),
-    archived: z.boolean().optional(),
-    relations: z.array(relationDeltaSchema).max(40).optional(),
-    tasks: z.array(taskLinkInputSchema).max(50).optional(),
-    removeAttachments: z.array(removeAttachmentSchema).max(40).optional(),
-    expectedGeneration: z.number().int().min(1).optional(),
-  })
-  .strict();
-
-export const attachRecordFileToolInput = z
-  .object({
-    record: z.string().trim().min(1).max(200),
-    database: z.string().trim().min(1).max(200).optional(),
-    path: z.string().trim().min(1).max(1000).optional(),
-    artifactId: z.string().trim().min(1).max(64).optional(),
-    column: z.string().trim().min(1).max(120).optional(),
-    contentType: z.string().trim().min(1).max(120).optional(),
-    expectedGeneration: z.number().int().min(1).optional(),
-  })
-  .strict();
-
-// ---------------------------------------------------------------------------
-// Loopback callers & shared formatting/resolution helpers
-// ---------------------------------------------------------------------------
 
 type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 type ApiCall = <T = unknown>(method: HttpMethod, path: string, body?: unknown) => Promise<T>;
@@ -571,7 +178,7 @@ async function fetchRecordByRef(
       recordDatabasePath(companyId, databaseRef, `/records/${encodeURIComponent(recordRef)}${qs}`),
     );
   }
-  if (!UUID_RE.test(recordRef)) {
+  if (!RECORD_TOOL_UUID_RE.test(recordRef)) {
     throw badRequest(
       `Pass database alongside record "${recordRef}" when addressing a record by recordKey, or pass a record UUID.`,
     );
@@ -586,7 +193,7 @@ async function resolveRecordId(
   databaseRef?: string,
   includeArchived = false,
 ): Promise<string> {
-  if (!databaseRef && UUID_RE.test(recordRef)) {
+  if (!databaseRef && RECORD_TOOL_UUID_RE.test(recordRef)) {
     return recordRef;
   }
   const detail = await fetchRecordByRef(call, companyId, recordRef, databaseRef, includeArchived);
@@ -675,47 +282,93 @@ async function createRecordDatabase(ctx: RecordToolContext) {
 function prevalidateDatabaseUpdates(
   initialDb: RecordDatabaseDetail,
   parsed: z.infer<typeof updateDatabaseToolInput>,
+  callerAgentId?: string | null,
 ): void {
-  const allExistingCols = [...initialDb.columns, ...(initialDb.archivedColumns ?? [])];
-  const activeTokens = new Set<string>();
-  for (const col of initialDb.columns) {
-    activeTokens.add(col.id.toLowerCase());
-    activeTokens.add(col.key.toLowerCase());
+  if (
+    parsed.archived === true &&
+    parsed.permissions !== undefined &&
+    initialDb.accessMode === "restricted" &&
+    (parsed.accessMode ?? "restricted") === "restricted" &&
+    callerAgentId?.trim()
+  ) {
+    const trimmedAgent = callerAgentId.trim();
+    const retainsManageSchema = parsed.permissions.some(
+      (grant) =>
+        grant.principalType === "agent" &&
+        grant.principalId.trim() === trimmedAgent &&
+        Boolean(grant.canManageSchema),
+    );
+    if (!retainsManageSchema) {
+      throw badRequest(
+        "Cannot archive a restricted database and revoke the calling agent's manage_schema permission in the same call.",
+      );
+    }
   }
+  const projectedCols: Array<{ id: string; key: string; archived: boolean }> = [
+    ...initialDb.columns.map((col) => ({
+      id: col.id.toLowerCase(),
+      key: col.key.toLowerCase(),
+      archived: false,
+    })),
+    ...(initialDb.archivedColumns ?? []).map((col) => ({
+      id: col.id.toLowerCase(),
+      key: col.key.toLowerCase(),
+      archived: true,
+    })),
+  ];
 
+  let projectedCounter = 0;
   for (const colMut of parsed.columns ?? []) {
     if (colMut.mode === "update") {
       const selector = colMut.column.toLowerCase();
-      const matched = allExistingCols.find(
-        (col) => col.id.toLowerCase() === selector || col.key.toLowerCase() === selector,
-      );
+      const matched =
+        projectedCols.find((col) => !col.archived && (col.id === selector || col.key === selector)) ??
+        projectedCols.find((col) => col.id === selector || col.key === selector);
       if (!matched) {
         throw badRequest(`Unknown column "${colMut.column}" on record database "${initialDb.path}".`);
       }
-      if (colMut.payload.archived === true) {
-        activeTokens.delete(matched.id.toLowerCase());
-        activeTokens.delete(matched.key.toLowerCase());
-      } else {
-        if (colMut.payload.archived === false) {
-          activeTokens.add(matched.id.toLowerCase());
-          activeTokens.add(matched.key.toLowerCase());
+      if (colMut.payload.key) {
+        const nextKey = colMut.payload.key.toLowerCase();
+        const collides = projectedCols.some(
+          (col) => col !== matched && !col.archived && col.key === nextKey,
+        );
+        if (collides) {
+          throw badRequest(
+            `Column key "${nextKey}" already exists on record database "${initialDb.path}"; specify a distinct key.`,
+          );
         }
-        if (colMut.payload.key) {
-          activeTokens.delete(matched.key.toLowerCase());
-          activeTokens.add(colMut.payload.key.toLowerCase());
-        }
+        matched.key = nextKey;
+      }
+      if (colMut.payload.archived !== undefined) {
+        matched.archived = colMut.payload.archived;
       }
     } else {
-      const projectedKey = (colMut.payload.key ?? deriveProjectedColumnKey(colMut.payload.name)).toLowerCase();
-      activeTokens.add(projectedKey);
+      projectedCounter += 1;
+      const projectedKey = (colMut.payload.key ?? slugifyRecordColumnKey(colMut.payload.name)).toLowerCase();
+      if (projectedCols.some((col) => !col.archived && col.key === projectedKey)) {
+        throw badRequest(
+          `Column key "${projectedKey}" already exists on record database "${initialDb.path}"; specify a distinct explicit key.`,
+        );
+      }
+      projectedCols.push({
+        id: `__projected_${projectedCounter}__`,
+        key: projectedKey,
+        archived: false,
+      });
+    }
+  }
+
+  const activeTokens = new Set<string>();
+  for (const col of projectedCols) {
+    if (!col.archived) {
+      activeTokens.add(col.id);
+      activeTokens.add(col.key);
     }
   }
 
   for (const nk of parsed.naturalKeyColumns ?? []) {
     if (!activeTokens.has(nk.trim().toLowerCase())) {
-      throw badRequest(
-        `Unknown natural key column "${nk}" on record database "${initialDb.path}".`,
-      );
+      throw badRequest(`Unknown natural key column "${nk}" on record database "${initialDb.path}".`);
     }
   }
 
@@ -784,7 +437,7 @@ async function updateRecordDatabase(ctx: RecordToolContext) {
   const needsUpfrontValidation =
     parsed.archived !== false &&
     Boolean(
-      parsed.columns?.some((c) => c.mode === "update") ||
+      hasColumnMutations ||
         parsed.naturalKeyColumns !== undefined ||
         parsed.deleteViewIds?.length ||
         parsed.views?.length ||
@@ -797,7 +450,7 @@ async function updateRecordDatabase(ctx: RecordToolContext) {
       recordDatabasePath(ctx.companyId, dbRef, "?includeArchivedColumns=true"),
     );
     dbRef = latestDb.id;
-    prevalidateDatabaseUpdates(latestDb, parsed);
+    prevalidateDatabaseUpdates(latestDb, parsed, ctx.agentId);
   }
 
   // 1. Unarchive and/or move path before column mutations (so restored DBs and new paths are active).
@@ -990,7 +643,7 @@ async function queryRecords(ctx: RecordToolContext) {
     },
   );
   const dbPath =
-    res.records[0]?.databasePath ?? (!UUID_RE.test(parsed.database) ? parsed.database : null);
+    res.records[0]?.databasePath ?? (!RECORD_TOOL_UUID_RE.test(parsed.database) ? parsed.database : null);
   return {
     databaseHref: databaseHref(ctx.companyPrefix, dbPath),
     nextCursor: res.nextCursor,
@@ -1144,7 +797,7 @@ async function attachRecordFile(ctx: RecordToolContext) {
   const contentType =
     parsed.contentType ||
     (loaded.contentType && loaded.contentType !== "application/octet-stream" ? loaded.contentType : undefined) ||
-    MIME_BY_EXT[ext] ||
+    RECORD_TOOL_MIME_BY_EXT[ext] ||
     "application/octet-stream";
 
   const form = new FormData();
@@ -1178,10 +831,6 @@ async function attachRecordFile(ctx: RecordToolContext) {
     record: formatRecordDetail(result.record, ctx.companyPrefix),
   };
 }
-
-// ---------------------------------------------------------------------------
-// Thin operation dispatcher
-// ---------------------------------------------------------------------------
 
 export async function callRecordTool(
   input: RecordToolInput,
