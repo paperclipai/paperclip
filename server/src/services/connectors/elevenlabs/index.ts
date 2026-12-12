@@ -12,6 +12,7 @@ export {
   isCurrentElevenLabsCatalogEntry,
   isElevenLabsRestConnection,
   resolveElevenLabsApiBaseUrl,
+  resolveElevenLabsConnectionResidency,
 } from "./catalog.js";
 
 export type ElevenLabsRequest = GovernedRestRequest;
@@ -157,9 +158,15 @@ export function elevenLabsClient(
       },
       httpError: (responseStatus) => {
         const status = [400, 401, 402, 403, 404, 422, 429].includes(responseStatus) ? responseStatus : 502;
+        const code =
+          status === 401 || status === 403
+            ? "elevenlabs_credential_invalid"
+            : status === 402
+              ? "elevenlabs_quota_exceeded"
+              : "elevenlabs_request_failed";
         return failure(
           status,
-          "elevenlabs_request_failed",
+          code,
           status === 401 || status === 403
             ? "ElevenLabs denied access. Check that your API key has the required permissions (Text-to-Speech, Voices, Models, User) and has not hit its configured character limit."
             : status === 402
@@ -265,7 +272,26 @@ export function elevenLabsClient(
           responseType: "buffer",
         });
         const buffer = Buffer.isBuffer(rawAudio) ? rawAudio : Buffer.alloc(0);
-        const contentType = responseHeaders.get("content-type") ?? "audio/mpeg";
+        const rawContentType = responseHeaders.get("content-type");
+        const normalizedContentType = rawContentType?.split(";")[0]?.trim().toLowerCase() ?? "";
+        if (
+          !normalizedContentType.startsWith("audio/")
+          && normalizedContentType !== "application/octet-stream"
+        ) {
+          throw failure(
+            502,
+            "elevenlabs_invalid_response",
+            "ElevenLabs returned a non-audio response during speech synthesis. Credits may have been consumed; check credit usage before retrying.",
+          );
+        }
+        if (buffer.byteLength === 0) {
+          throw failure(
+            502,
+            "elevenlabs_invalid_response",
+            "ElevenLabs returned an empty audio response during speech synthesis. Credits may have been consumed; check credit usage before retrying.",
+          );
+        }
+        const contentType = rawContentType ?? "audio/mpeg";
         const requestId = responseHeaders.get("request-id") ?? responseHeaders.get("x-request-id");
         result = {
           voiceId,

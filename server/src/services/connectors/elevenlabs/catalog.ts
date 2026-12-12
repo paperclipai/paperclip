@@ -1,13 +1,19 @@
 import { z } from "zod";
+import { HttpError } from "../../../errors.js";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
 
 export const ELEVENLABS_API_URL = "https://api.elevenlabs.io/v1";
 export const ELEVENLABS_EU_API_URL = "https://api.eu.residency.elevenlabs.io/v1";
 export const ELEVENLABS_REST_METHOD = "rest-tts-api-key";
 
-export const elevenLabsResidencySchema = z
-  .enum(["global", "eu", "api.elevenlabs.io", "api.eu.residency.elevenlabs.io"])
-  .default("api.elevenlabs.io");
+export const elevenLabsResidencyValueSchema = z.enum([
+  "global",
+  "eu",
+  "api.elevenlabs.io",
+  "api.eu.residency.elevenlabs.io",
+]);
+
+export const elevenLabsResidencySchema = elevenLabsResidencyValueSchema.default("api.elevenlabs.io");
 
 export const ELEVENLABS_OUTPUT_FORMATS = [
   "mp3_44100_128",
@@ -86,7 +92,12 @@ export const elevenLabsOperations = [
     z
       .object({
         voiceId: voiceIdSchema.describe("ElevenLabs voice ID from elevenlabs_list_voices."),
-        text: z.string().min(1).max(5_000).describe("Text to synthesize (1–5,000 characters)."),
+        text: z
+          .string()
+          .min(1)
+          .max(5_000)
+          .regex(/\S/, "Text must contain at least one non-whitespace character.")
+          .describe("Text to synthesize (1–5,000 characters, must contain non-whitespace text)."),
         modelId: modelIdSchema.optional().describe("TTS model ID (defaults to eleven_multilingual_v2)."),
         outputFormat: z.enum(ELEVENLABS_OUTPUT_FORMATS).optional().describe("Audio output format (defaults to mp3_44100_64)."),
         languageCode: z.string().regex(/^[a-z]{2}(?:-[A-Z]{2})?$/).optional().describe("Optional ISO-639-1 language code (e.g., pl, en)."),
@@ -146,6 +157,33 @@ export function resolveElevenLabsApiBaseUrl(residency: unknown): string {
   return ELEVENLABS_API_URL;
 }
 
+export function resolveElevenLabsConnectionResidency(connection: {
+  config?: Record<string, unknown>;
+}): "api.elevenlabs.io" | "api.eu.residency.elevenlabs.io" {
+  const methodConfig =
+    connection.config?.methodConfig
+    && typeof connection.config.methodConfig === "object"
+    && !Array.isArray(connection.config.methodConfig)
+      ? (connection.config.methodConfig as Record<string, unknown>)
+      : null;
+  if (methodConfig && methodConfig.residency !== undefined) {
+    const parsed = elevenLabsResidencyValueSchema.safeParse(methodConfig.residency);
+    if (!parsed.success) {
+      throw new HttpError(422, "Invalid ElevenLabs data residency configuration.", {
+        code: "elevenlabs_invalid_residency",
+      });
+    }
+    return parsed.data === "eu" || parsed.data === "api.eu.residency.elevenlabs.io"
+      ? "api.eu.residency.elevenlabs.io"
+      : "api.elevenlabs.io";
+  }
+  const url = connection.config?.url;
+  if (url === ELEVENLABS_EU_API_URL || url === `${ELEVENLABS_EU_API_URL}/`) {
+    return "api.eu.residency.elevenlabs.io";
+  }
+  return "api.elevenlabs.io";
+}
+
 export function isElevenLabsRestConnection(connection: {
   transport: string;
   config?: Record<string, unknown>;
@@ -163,7 +201,9 @@ export function isElevenLabsRestConnection(connection: {
       ? (connection.config.methodConfig as Record<string, unknown>)
       : null;
   if (methodConfig && methodConfig.residency !== undefined) {
-    const expectedUrl = resolveElevenLabsApiBaseUrl(methodConfig.residency);
+    const parsedResidency = elevenLabsResidencyValueSchema.safeParse(methodConfig.residency);
+    if (!parsedResidency.success) return false;
+    const expectedUrl = resolveElevenLabsApiBaseUrl(parsedResidency.data);
     if (url !== expectedUrl && url !== `${expectedUrl}/`) return false;
   }
   return (

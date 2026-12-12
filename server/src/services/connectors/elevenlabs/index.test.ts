@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
+import { restConnectorFor } from "../rest-registry.js";
 import {
   ELEVENLABS_API_URL,
   ELEVENLABS_EU_API_URL,
@@ -9,6 +10,7 @@ import {
   elevenLabsRisk,
   isCurrentElevenLabsCatalogEntry,
   isElevenLabsRestConnection,
+  resolveElevenLabsConnectionResidency,
   type ElevenLabsRequest,
 } from "./index.js";
 
@@ -385,5 +387,105 @@ describe("ElevenLabs TTS REST connector", () => {
     });
     expect(cancelWriteOversized).toHaveBeenCalledTimes(1);
     expect(writeOversizedRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it("derives EU residency from connection URL when methodConfig.residency is omitted and rejects invalid residency", async () => {
+    const euConnectionWithoutMethodConfig = {
+      transport: "rest_api",
+      config: {
+        sourceTemplateKey: "elevenlabs",
+        connectionMethodKey: ELEVENLABS_REST_METHOD,
+        url: ELEVENLABS_EU_API_URL,
+      },
+    };
+    expect(isElevenLabsRestConnection(euConnectionWithoutMethodConfig)).toBe(true);
+    expect(resolveElevenLabsConnectionResidency(euConnectionWithoutMethodConfig)).toBe(
+      "api.eu.residency.elevenlabs.io",
+    );
+
+    const request = vi.fn<ElevenLabsRequest>(async () =>
+      Response.json({ tier: "creator", character_count: 0, character_limit: 10000, status: "active" }),
+    );
+    const connector = restConnectorFor(euConnectionWithoutMethodConfig);
+    expect(connector?.sourceTemplateKey).toBe("elevenlabs");
+    const probed = await connector!
+      .client(euConnectionWithoutMethodConfig, { "xi-api-key": "sk_eu_key" }, request)
+      .probe();
+    expect(probed).toMatchObject({ connected: true, residency: "eu" });
+    expect(request.mock.calls[0]?.[0]).toBe(`${ELEVENLABS_EU_API_URL}/user/subscription`);
+
+    const invalidResidencyConnection = {
+      transport: "rest_api",
+      config: {
+        sourceTemplateKey: "elevenlabs",
+        connectionMethodKey: ELEVENLABS_REST_METHOD,
+        url: ELEVENLABS_API_URL,
+        methodConfig: { residency: "evil.attacker.com" },
+      },
+    };
+    expect(isElevenLabsRestConnection(invalidResidencyConnection)).toBe(false);
+    expect(() => resolveElevenLabsConnectionResidency(invalidResidencyConnection)).toThrow(
+      "Invalid ElevenLabs data residency configuration.",
+    );
+  });
+
+  it("rejects empty 200 OK TTS bodies, non-audio 200 OK responses, and whitespace-only TTS text", async () => {
+    // 1. Whitespace-only text is rejected before dispatching any HTTP request
+    const neverCalled = vi.fn<ElevenLabsRequest>(async () => new Response("unexpected", { status: 200 }));
+    const clientNoCall = elevenLabsClient({ "xi-api-key": "sk_test_elevenlabs_key" }, neverCalled);
+    await expect(
+      clientNoCall.invoke("elevenlabs_text_to_speech", {
+        voiceId: "JBFqnCBsd6RMkjVDRZzb",
+        text: "   \n\t  ",
+      }),
+    ).rejects.toMatchObject({ status: 422, details: { code: "elevenlabs_arguments_invalid" } });
+    expect(neverCalled).not.toHaveBeenCalled();
+
+    // 2. 200 OK with empty 0-byte body fails with 502 instead of silent success
+    const emptyAudioClient = elevenLabsClient(
+      { "xi-api-key": "sk_test_elevenlabs_key" },
+      async () => new Response(new Uint8Array(0), { status: 200, headers: { "content-type": "audio/mpeg" } }),
+    );
+    await expect(
+      emptyAudioClient.invoke("elevenlabs_text_to_speech", {
+        voiceId: "JBFqnCBsd6RMkjVDRZzb",
+        text: "Hello",
+      }),
+    ).rejects.toMatchObject({ status: 502, details: { code: "elevenlabs_invalid_response" } });
+
+    // 3. 200 OK with HTML or JSON content-type fails with 502 instead of masquerading as audio
+    for (const contentType of ["text/html; charset=utf-8", "application/json"]) {
+      const nonAudioClient = elevenLabsClient(
+        { "xi-api-key": "sk_test_elevenlabs_key" },
+        async () => new Response("<html>challenge</html>", { status: 200, headers: { "content-type": contentType } }),
+      );
+      await expect(
+        nonAudioClient.invoke("elevenlabs_text_to_speech", {
+          voiceId: "JBFqnCBsd6RMkjVDRZzb",
+          text: "Hello",
+        }),
+      ).rejects.toMatchObject({ status: 502, details: { code: "elevenlabs_invalid_response" } });
+    }
+  });
+
+  it("emits elevenlabs_credential_invalid on 401/403 and elevenlabs_quota_exceeded on 402", async () => {
+    for (const status of [401, 403]) {
+      const client = elevenLabsClient(
+        { "xi-api-key": "sk_bad" },
+        async () => new Response("denied", { status }),
+      );
+      await expect(client.probe()).rejects.toMatchObject({
+        status,
+        details: { code: "elevenlabs_credential_invalid" },
+      });
+    }
+    const quotaClient = elevenLabsClient(
+      { "xi-api-key": "sk_empty" },
+      async () => new Response("quota", { status: 402 }),
+    );
+    await expect(quotaClient.probe()).rejects.toMatchObject({
+      status: 402,
+      details: { code: "elevenlabs_quota_exceeded" },
+    });
   });
 });

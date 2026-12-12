@@ -37,6 +37,7 @@ import {
   Bot,
   Building2,
   Check,
+  ChevronDown,
   ChevronRight,
   Cloud,
   Copy,
@@ -1912,7 +1913,16 @@ function StandardConnectionSetupFlow({
         if (result.auth.manualClientRequired) {
           oauthPopupRef.current?.close();
           oauthPopupRef.current = null;
-          if (!entry && linkUrl && result.connection.status === "draft") {
+          const guidance = genericConnectGuidance("oauth_manual_client_required", null);
+          const reason = result.auth.manualClientReason || guidance.body;
+          if (entry) {
+            trackFirstSignInDraft(result.connection);
+            setOAuthPhase("error");
+            setOAuthError(reason);
+            onPhaseChange?.("needs_retry");
+            return;
+          }
+          if (linkUrl && result.connection.status === "draft") {
             genericDraftResume.remember(result.connectionId, {
               linkUrl,
               companyId: selectedCompanyId,
@@ -1920,7 +1930,6 @@ function StandardConnectionSetupFlow({
               subjectAgentId: configuredAgentIdentity(result.connection) ?? effectiveSubjectAgentId,
             });
           }
-          const guidance = genericConnectGuidance("oauth_manual_client_required", null);
           applyGenericConnectGuidance(
             result.auth.manualClientReason ? { ...guidance, body: result.auth.manualClientReason } : guidance,
           );
@@ -2961,9 +2970,11 @@ function StandardConnectionSetupFlow({
         onOpenAuthorization={openAuthorizationTab}
         cancelling={cancellingSignIn}
         onRetry={beginDirectOAuth}
-        onBack={() => {
+        onBack={async () => {
+          if (cancellingSignIn) return;
           oauthHandoffAbortRef.current?.abort();
           clearManualOAuthContext();
+          if (oauthPhase === "error" && !await cancelFirstSignInDraft()) return;
           setOAuthPhase("entry");
           setOAuthError(null);
           backToGallery();
@@ -4334,6 +4345,22 @@ function KeyStep({
             {method.capabilityProfile.label}: {method.capabilityProfile.description}
           </p>
         )}
+        {!usingVercel && method && !customerOAuthClientRequired && (
+          (method.auth === "oauth" && method.guidanceMd) || (method.warnings && method.warnings.length > 0)
+        ) ? (
+          <InlineBanner tone="info">
+            <div className="space-y-1.5">
+              {method.auth === "oauth" && method.guidanceMd ? <p>{method.guidanceMd}</p> : null}
+              {method.warnings && method.warnings.length > 0 ? (
+                <ul className="list-disc space-y-1 pl-4">
+                  {method.warnings.map((warning) => (
+                    <li key={warning}>{warning}</li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          </InlineBanner>
+        ) : null}
         {usingVercel && vercelReview && vercelConnectAvailability ? (
           <div className="space-y-4 rounded-lg border border-border p-4">
             <div>
@@ -4367,21 +4394,6 @@ function KeyStep({
                 Paperclip validates the connector and stores only its reference and redacted verification metadata.
               </p>
             </div>
-          </div>
-        ) : null}
-
-        {error ? (
-          <div role="alert" className="space-y-2">
-            <InlineBanner tone="danger">{error}</InlineBanner>
-            {authorizationUrl ? (
-              <div>
-                <Button type="button" variant="outline" size="sm" asChild>
-                  <a href={authorizationUrl} target="_blank" rel="noopener noreferrer" onClick={onOpenAuthorization}>
-                    Open sign-in in a new tab
-                  </a>
-                </Button>
-              </div>
-            ) : null}
           </div>
         ) : null}
 
@@ -4456,6 +4468,21 @@ function KeyStep({
       </div>
 
       {defaults}
+
+      {error ? (
+        <div role="alert" className="mt-6 space-y-2">
+          <InlineBanner tone="danger">{error}</InlineBanner>
+          {authorizationUrl ? (
+            <div>
+              <Button type="button" variant="outline" size="sm" asChild>
+                <a href={authorizationUrl} target="_blank" rel="noopener noreferrer" onClick={onOpenAuthorization}>
+                  Open sign-in in a new tab
+                </a>
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="mt-8 flex items-center justify-between">
         <Button variant="ghost" onClick={onBack} disabled={submitting}>
@@ -4626,14 +4653,21 @@ function MethodConfigField({
           className="mt-2 min-h-24"
         />
       ) : field.type === "select" ? (
-        <select
-          value={typeof value === "string" ? value : ""}
-          onChange={(event) => onChange(event.target.value)}
-          className="mt-2 h-11 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/30"
-        >
-          <option value="" disabled>Select an option</option>
-          {(field.options ?? []).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-        </select>
+        <div className="relative mt-2">
+          <select
+            value={typeof value === "string" ? value : ""}
+            onChange={(event) => onChange(event.target.value)}
+            aria-label={field.label}
+            className="h-11 w-full appearance-none rounded-md border border-input bg-background bg-none pl-3 pr-9 text-sm text-foreground outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/30"
+          >
+            <option value="" disabled>Select an option</option>
+            {(field.options ?? []).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+          </select>
+          <ChevronDown
+            aria-hidden="true"
+            className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+          />
+        </div>
       ) : (
         <Input
           value={typeof value === "string" ? value : ""}

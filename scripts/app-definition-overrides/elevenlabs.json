@@ -81,7 +81,7 @@
           "user_read"
         ]
       },
-      "guidanceMd": "Sign in to connect your EU-residency ElevenLabs workspace via `https://api.eu.residency.elevenlabs.io/v1/mcp` using TTS-only OAuth scopes (`text_to_speech` and `user_read`). Use the scoped TTS API key method with EU residency selected if you need a hard ElevenLabs-enforced character limit.",
+      "guidanceMd": "Sign in to connect your EU-residency ElevenLabs workspace via `https://api.eu.residency.elevenlabs.io/v1/mcp` using TTS-only OAuth scopes (`text_to_speech` and `user_read`). Hosted MCP debits the workspace balance directly and does not support per-OAuth-token credit caps; use the scoped TTS API key method with EU residency selected if you need a hard ElevenLabs-enforced character limit. Requires a public HTTPS Paperclip instance for OAuth CIMD.",
       "consoleLinks": {
         "docs": "https://elevenlabs.io/docs"
       },

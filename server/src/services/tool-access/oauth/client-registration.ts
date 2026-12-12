@@ -586,6 +586,12 @@ function canRegisterOAuthClientDynamically(
       }
       // 4. Dynamic client registration.
       if (!input.endpoints.registrationUrl) {
+        if (input.endpoints.clientIdMetadataDocumentSupported && !metadataDocumentUrl) {
+          throw manualOAuthClientRequiredError(
+            input.endpoints.provider,
+            "This provider uses OAuth Client ID Metadata Documents (CIMD), which requires a public HTTPS Paperclip URL. Use a public HTTPS instance or connect with an API key instead.",
+          );
+        }
         throw manualOAuthClientRequiredError(
           input.endpoints.provider,
           "This server needs sign-in details you create yourself. Register Paperclip with the provider, then add the client ID and secret it gives you.",
