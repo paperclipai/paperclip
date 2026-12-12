@@ -36,7 +36,8 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
         const pauseReason = options?.setupOnly ? "setup" : data.pauseReason;
         const [company] = await tx.select({ status: companies.status }).from(companies).where(eq(companies.id, companyId));
         const companyHolds = company?.status === "paused" ? ["company_paused"] : company?.status === "archived" ? ["company_archived"] : [];
-        const holds = [...(status === "paused" ? [pauseReason ?? "manual"] : []), ...companyHolds];
+        const isExplicitlyPaused = status === "paused" && pauseReason !== "setup";
+        const holds = [...(isExplicitlyPaused ? [pauseReason ?? "manual"] : []), ...companyHolds];
         const prepareSetup = options?.setupOnly && !companyHolds.length && await effects.setupRequiresPreparation(txDb, companyId, prepared.defaultEnvironmentId, prepared);
         const keepsPreparation = setup !== undefined && status !== "pending_approval" && status !== "terminated" && !holds.length
           && (setup.lifecycleState === "preparing" || setup.lifecycleState === "verifying")
@@ -44,13 +45,17 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
             prepared.defaultEnvironmentId === undefined ? setup.defaultEnvironmentId : prepared.defaultEnvironmentId, setup.lifecycleRequiredPluginIds);
         const joinsPreparation = keepsPreparation && setup.lifecycleState === "preparing" && setup.lifecycleOperation !== null;
         const lifecycleState = status === "pending_approval" ? "pending_approval" : status === "terminated" ? "terminated"
-          : prepareSetup ? "preparing" : status === "paused" ? "paused" : companyHolds.length ? "pausing"
-            : keepsPreparation && setup.lifecycleState === "verifying" ? "verifying" : "preparing";
+          : isExplicitlyPaused ? "paused" : companyHolds.length ? "pausing" : prepareSetup ? "preparing"
+            : keepsPreparation && setup.lifecycleState === "verifying" ? "verifying" : "ready";
         if (lifecycleState === "preparing" || lifecycleState === "verifying" || lifecycleState === "pausing") await effects.notifyWork(tx);
-        const createdStatus=status === "pending_approval" ? "pending_approval" : status === "terminated" ? "terminated" : "paused";
+        const createdStatus = status === "pending_approval" ? "pending_approval" : status === "terminated" ? "terminated"
+          : isExplicitlyPaused ? "paused" : "idle";
+        const meta = prepared.metadata && typeof prepared.metadata === "object" ? { ...(prepared.metadata as Record<string, unknown>) } : {};
+        delete meta.setupAdapterPending;
         const responsibleUserId = options?.responsibleUserId ?? options?.createdByUserId;
         const values: typeof agents.$inferInsert = {
           ...prepared,
+          metadata: meta,
           ...(setup ? { permissions: preserveAgentInteractionPermissions(setup.permissions, prepared.permissions) } : {}),
           createdByUserId: setup?.createdByUserId ?? options?.createdByUserId ?? null,
           lifecycleState,
@@ -59,7 +64,7 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
           lifecycleError: null,
           pauseReason: holds[0] ?? null,
           pausedAt: holds.length ? new Date() : null,
-          lifecycleOperation: joinsPreparation
+          lifecycleOperation: lifecycleState === "ready" ? null : joinsPreparation
             ? { ...setup.lifecycleOperation!, retryAt: undefined, responsibleUserId }
             : { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 0, resumeState: "preparing" as const, responsibleUserId },
           status: createdStatus,

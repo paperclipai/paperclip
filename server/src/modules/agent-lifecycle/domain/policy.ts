@@ -38,7 +38,7 @@ export function transition(state: AgentLifecycleState, command: LifecycleCommand
     if (state === "paused") return "resuming";
   } else if (command === "complete") {
     switch (state) {
-      case "preparing": return "verifying";
+      case "preparing": return "ready";
       case "verifying": return "ready";
       case "pausing": return "paused";
       case "resuming": return resumeState;
@@ -50,7 +50,7 @@ export function transition(state: AgentLifecycleState, command: LifecycleCommand
 }
 
 export function compatibilityStatus(state: AgentLifecycleState, executionStatus = "idle"): string {
-  if (state === "ready") return ["active", "idle", "running", "error"].includes(executionStatus) ? executionStatus : "idle";
+  if (state === "ready" || state === "preparing" || state === "verifying") return ["active", "idle", "running", "error"].includes(executionStatus) ? executionStatus : "idle";
   if (state === "pending_approval") return "pending_approval";
   if (["terminating", "cleaning_up", "terminated", "rejected"].includes(state)) return "terminated";
   return "paused";
