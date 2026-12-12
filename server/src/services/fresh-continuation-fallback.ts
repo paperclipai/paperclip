@@ -4,7 +4,7 @@ import {
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, toolInvocations, type Db,
 } from "@paperclipai/db";
 import {
-  EXECUTION_RECONCILIATION_CAUSES, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type ExecutionReconciliation,
+  EXECUTION_RECONCILIATION_CAUSES, isUuidLike, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type ExecutionReconciliation,
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
@@ -489,7 +489,18 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       and ${heartbeatRuns.errorCode} = 'execution_reconciliation_required', false)`,
     or(inArray(heartbeatRuns.status, LIVE_RUN_STATUSES),
       sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`))).limit(1);
-  if (newer || typeof object(coordinator?.failureDetail).successorRunId === "string"
+  // A successor the run recorded (e.g. a refused resume's fresh session) only
+  // follows it while that successor can still run: one the execution gate
+  // cancelled before it started never continued the task.
+  const recordedSuccessorId = object(coordinator?.failureDetail).successorRunId;
+  const [recordedSuccessor] = typeof recordedSuccessorId === "string" && isUuidLike(recordedSuccessorId)
+    ? await tx.select({ status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt, errorCode: heartbeatRuns.errorCode })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, recordedSuccessorId))).limit(1)
+    : [];
+  const recordedSuccessorFollows = typeof recordedSuccessorId === "string" && !(recordedSuccessor
+    && recordedSuccessor.status === "cancelled" && !recordedSuccessor.startedAt
+    && recordedSuccessor.errorCode === "execution_reconciliation_required");
+  if (newer || recordedSuccessorFollows
     || holds.some(hold => hold.evidence.executionReconciliation && ["pending", "delivered", "delegated"]
       .includes(String(hold.evidence.continuationDelivery)))) return { kind: "successor_exists" };
 

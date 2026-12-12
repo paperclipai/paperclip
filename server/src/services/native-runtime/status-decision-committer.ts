@@ -9,6 +9,7 @@ import { notifyExternalAgentSettlement } from "../../modules/external-agents/ind
 import { lockCurrentNativeWorkAssessmentEvidence } from "./work-assessments.js";
 import { nativeBlockerUserId } from "./native-blocker-owner.js";
 import { hasNativeWorkspaceFinalizationOwner } from "./native-workspace-finalization-recovery-state.js";
+import { isNativeWorkspaceFinalizationDeferral } from "./native-workspace-finalization-state.js";
 import { tryLockNativeWorkspaceFinalization } from "./native-workspace-finalization-ownership.js";
 import { lockCurrentNativeCompletionContract } from "./completion-contracts.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
@@ -60,6 +61,7 @@ import {
   type NativeStatusDecision,
   type NativeStatusEffect,
 } from "./status-arbiter.js";
+import { RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
 import { nativeSha256 } from "./canonical.js";
 import { getNativeReviewAssignment, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import {
@@ -1773,7 +1775,7 @@ export async function commitNativeStatusDecision(input: {
   if ((reasonCode.startsWith("native_provider_overloaded") || reasonCode === "native_run_failed_continuation_exhausted"
       || reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE || reasonCode === NATIVE_ENVIRONMENT_BLOCKER_CODE
       || reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE || reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
-      || reasonCode === NATIVE_AGENT_BLOCKER_HANDOFF_CODE) && !input.requireProviderFailureOwner) {
+      || reasonCode === NATIVE_AGENT_BLOCKER_HANDOFF_CODE || reasonCode === RETIRED_CASE_HANDOFF_CONTINUATION_CODE) && !input.requireProviderFailureOwner) {
     throw new Error("native_provider_failure_owner_required");
   }
   let verifiedMergedPullRequests: ReadonlySet<string> | undefined;
@@ -1834,7 +1836,23 @@ export async function commitNativeStatusDecision(input: {
     if (input.requireReassessmentSource) {
       const expected = input.requireReassessmentSource;
       const now = Date.now();
+      const pendingDecision = coordinator.phase !== "committed" && coordinator.decisionId
+        ? await tx.select({ reasonCode: statusDecisions.reasonCode })
+            .from(statusDecisions)
+            .where(and(
+              eq(statusDecisions.id, coordinator.decisionId),
+              eq(statusDecisions.companyId, input.companyId),
+              eq(statusDecisions.issueId, input.issueId),
+            ))
+            .limit(1)
+            .then((rows) => rows[0] ?? null)
+        : null;
       if (coordinator.phase === "terminal_failure" || coordinator.phase !== expected.phase ||
+          isNativeWorkspaceFinalizationDeferral({
+            coordinatorPhase: coordinator.phase,
+            failureCode: coordinator.failureCode,
+            decisionReasonCode: pendingDecision?.reasonCode,
+          }) ||
           coordinator.resultId !== expected.resultId || coordinator.assessmentId !== expected.assessmentId ||
           coordinator.decisionId !== expected.decisionId ||
           (coordinator.nextAttemptAt !== null && coordinator.nextAttemptAt.getTime() > now) ||

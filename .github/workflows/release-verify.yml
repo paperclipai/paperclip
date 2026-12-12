@@ -17,6 +17,11 @@ on:
         required: false
         default: true
         type: boolean
+      vitest_retry:
+        description: Number of Vitest retries for transient contention flakes (0 for release tags, 1 for Cloud readiness)
+        required: false
+        default: "0"
+        type: string
     outputs:
       runner_artifact_prefix:
         value: ${{ jobs.runner_binaries.outputs.artifact_prefix }}
@@ -26,7 +31,7 @@ on:
         value: ${{ jobs.runner_binary_targets.outputs.native_consumers }}
 
 env:
-  PAPERCLIP_VITEST_RETRY: "0"
+  PAPERCLIP_VITEST_RETRY: ${{ inputs.vitest_retry }}
   PAPERCLIP_CI_FULL: "1"
 
 # Caller-provided refs may name unmerged PR code. AWS is eligible only when
@@ -97,9 +102,6 @@ jobs:
           echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
 
       - name: Cache typecheck Rust dependencies
-        # Restore and save only within trusted master-push verification. GitHub
-        # isolates branch/PR caches from master; other callers compile afresh.
-        if: ${{ github.repository == 'paperclipai/paperclip' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha }}
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: ${{ steps.runner_rust_workspace.outputs.path }} -> target
@@ -108,8 +110,6 @@ jobs:
           # dependencies; never restore installed executables from cargo/bin.
           cache-workspace-crates: false
           cache-bin: false
-          # The step guard also restricts restores. Save only after a successful
-          # master-push verification of that push's exact commit.
           save-if: ${{ github.repository == 'paperclipai/paperclip' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha }}
 
       - name: Validate release package manifest
@@ -523,9 +523,6 @@ jobs:
           rustup toolchain list
 
       - name: Cache Runner Rust dependencies
-        # Restore and save only within trusted master-push verification. GitHub
-        # isolates branch/PR caches from master; other callers compile afresh.
-        if: ${{ github.repository == 'paperclipai/paperclip' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha }}
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: ${{ steps.runner_rust_workspace.outputs.path }} -> target
@@ -534,8 +531,6 @@ jobs:
           # dependencies; never restore installed executables from cargo/bin.
           cache-workspace-crates: false
           cache-bin: false
-          # All lanes restore the existing dependency cache. Only the Rust
-          # lane saves it, after warming both release and debug dependencies.
           save-if: ${{ matrix.lane == 'rust' && github.repository == 'paperclipai/paperclip' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha }}
 
       - name: Install dependencies

@@ -20,7 +20,12 @@ import { issues } from "./issues.js";
 import { labels } from "./labels.js";
 import { projects } from "./projects.js";
 import { workflows } from "./workflows.js";
-import type { CaseWorkflowTransition } from "@paperclipai/shared";
+
+export interface CaseWorkflowTransition {
+  from: { workflowId: string | null; name: string | null; phase: string | null };
+  to: { workflowId: string | null; name: string | null; phase: string };
+  documentRevisionId: string | null;
+}
 
 export const cases = pgTable(
   "cases",
@@ -97,7 +102,6 @@ export const caseEvents = pgTable(
     actorUserId: text("actor_user_id"),
     actorAgentId: uuid("actor_agent_id").references(() => agents.id, { onDelete: "set null" }),
     runId: uuid("run_id"),
-    apiKeyId: uuid("api_key_id"),
     payload: jsonb("payload").$type<Record<string, unknown>>().notNull().default({}),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),

@@ -20,7 +20,6 @@ import { loadAutomationConversationGuidance } from "../automation-conversation-g
 import { loadDashboardConversationGuidance } from "../responsibility-dashboard-guidance.js";
 import { loadStatusRefreshReminder, loadStatusUpdateGuidance } from "../responsibility-status-guidance.js";
 import { loadStandingCheckGuidance } from "../routine-standing-checks.js";
-import { caseExecutionMarkdown, getCaseExecutionContext } from "../case-context.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js";
 import { buildPaperclipWakePayload, ConfigurationIncompleteFailure, readHeartbeatWakeComments, PAPERCLIP_WAKE_PAYLOAD_KEY, type createHeartbeatRunPreparation } from "./run-preparation.js";
@@ -45,7 +44,7 @@ export interface HeartbeatTaskContextInput {
   policy: {
     recovering?: boolean;
     trustPreset: Pick<TrustPresetResolution, "kind">;
-    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableCases?: boolean; enableConferenceRoomChat?: boolean; enableStatusCards?: boolean; enableResponsibilities?: boolean };
+    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableStatusCards?: boolean; enableResponsibilities?: boolean };
   };
   services: {
     issuesSvc: Pick<ReturnType<typeof issueService>, "getAncestors">;
@@ -275,7 +274,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     personTimeZone,
     conferenceRoomEnabled: experimentalInstanceSettings.enableConferenceRoomChat === true,
     statusCardsEnabled: experimentalInstanceSettings.enableStatusCards === true,
-    casesEnabled: experimentalInstanceSettings.enableCases === true,
     responsibilitiesEnabled: experimentalInstanceSettings.enableResponsibilities === true,
     // Work a routine created, the onboarding task, bar and automation conversations and status update requests are never offered as routines.
     routineSuggestionsEnabled: experimentalInstanceSettings.enableResponsibilities === true
@@ -429,14 +427,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // Unlike the frozen initial communication preferences, live-call context
   // must also reach resumed turns. Rebuild it from server records each wake.
   const liveVoiceTaskPrefix = liveVoiceGuidance ? `${liveVoiceGuidance}\n\n` : "";
-  context.paperclipCasesEnabled = experimentalInstanceSettings.enableCases === true;
   context.paperclipResponsibilitiesEnabled = experimentalInstanceSettings.enableResponsibilities === true;
-  const workflowCase = issueRef && experimentalInstanceSettings.enableCases
-    ? await getCaseExecutionContext(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id, exposeLowTrustRaw })
-    : null;
-  if (workflowCase) context.paperclipCase = workflowCase;
-  else delete context.paperclipCase;
-  const assignmentPrefix = liveVoiceTaskPrefix + caseExecutionMarkdown(workflowCase);
+  const assignmentPrefix = liveVoiceTaskPrefix;
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.
   const standingChecks = !issueRef && experimentalInstanceSettings.enableResponsibilities === true
@@ -495,7 +487,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       db,
     ).redactForIssue(agent.companyId, issueRef.id, {
       paperclipIssue: context.paperclipIssue,
-      paperclipCase: context.paperclipCase,
       paperclipWakeComment: context.paperclipWakeComment,
       paperclipTaskCommunicationGuidance: context.paperclipTaskCommunicationGuidance,
       paperclipTaskMarkdown: context.paperclipTaskMarkdown,
@@ -504,7 +495,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       paperclipTaskMarkdownAssignmentCompact: context.paperclipTaskMarkdownAssignmentCompact,
     });
     context.paperclipIssue = redactedWakeContext.paperclipIssue;
-    if (redactedWakeContext.paperclipCase) context.paperclipCase = redactedWakeContext.paperclipCase;
     context.paperclipTaskCommunicationGuidance = redactedWakeContext.paperclipTaskCommunicationGuidance;
     if (redactedWakeContext.paperclipWakeComment) {
       context.paperclipWakeComment =

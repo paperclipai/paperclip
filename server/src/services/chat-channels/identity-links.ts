@@ -1,6 +1,7 @@
 import { notifyChatCompanyAuthorityChange } from "../chat-run-milestone-notifications.js";
 import { githubIdentityFields } from "./github/identity-links.js";
 import { createSlackIdentityLinks, type SlackIdentityEffectStager } from "./slack/identity-links.js";
+import { createTelegramIdentityLinks } from "./telegram/identity-links.js";
 import { createHash, randomBytes } from "node:crypto";
 import { and, asc, eq, gt, inArray, ne, sql } from "drizzle-orm";
 
@@ -24,6 +25,7 @@ type ChatIdentityLinkOptions = {
 export function createChatIdentityLinks(db: Db, options: ChatIdentityLinkOptions) {
   const { endpointRecord, getPublicBaseUrl, confirmationRuntimeFor, stageProviderEffect, scheduleProviderEffect } = options;
   const slackIdentityLinks = createSlackIdentityLinks(db, { previewIdentityLink, stageProviderEffect });
+  const telegramIdentityLinks = createTelegramIdentityLinks(db, { stageProviderEffect });
 
   async function listPrincipals(endpointId: string) {
     const record = await endpointRecord(endpointId);
@@ -46,7 +48,12 @@ export function createChatIdentityLinks(db: Db, options: ChatIdentityLinkOptions
       .select()
       .from(chatIdentityLinks)
       .where(eq(chatIdentityLinks.endpointId, endpointId));
-    const connects = record.endpoint.provider === "slack" ? await slackIdentityLinks.listConnects(record.endpoint) : [];
+    const connects =
+      record.endpoint.provider === "slack"
+        ? await slackIdentityLinks.listConnects(record.endpoint)
+        : record.endpoint.provider === "telegram"
+          ? await telegramIdentityLinks.listConnects(record.endpoint)
+          : [];
     const connectByPrincipal = new Map(connects.map((row) => [row.principalId, new Date(row.lastConnectAt).toISOString()]));
     const userIds = links.flatMap((link) =>
       link.paperclipUserId ? [link.paperclipUserId] : [],
@@ -205,7 +212,10 @@ export function createChatIdentityLinks(db: Db, options: ChatIdentityLinkOptions
       throw unprocessable("This identity-link request is invalid or expired");
     }
     if (!["active", "verifying"].includes(row.endpoint.status)) throw unprocessable("This connection is not available");
-    const selfService = await slackIdentityLinks.isSelfService(row.link, tokenHash);
+    const selfService =
+      row.endpoint.provider === "telegram"
+        ? await telegramIdentityLinks.isSelfService(row.link, tokenHash)
+        : await slackIdentityLinks.isSelfService(row.link, tokenHash);
     const membership = userId ? await db.select({ status: companyMemberships.status }).from(companyMemberships).where(and(
       eq(companyMemberships.companyId, row.link.companyId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userId),
     )).then((rows) => rows[0]) : null;
@@ -219,6 +229,7 @@ export function createChatIdentityLinks(db: Db, options: ChatIdentityLinkOptions
       provider: row.endpoint.provider,
       providerAccountLabel: row.endpoint.providerAccountLabel,
       botLabel: row.endpoint.botDisplayName,
+      botUsername: row.endpoint.botUsername ?? null,
       externalLabel:
         row.principal.displayName ??
         row.principal.handle ??
@@ -246,7 +257,12 @@ export function createChatIdentityLinks(db: Db, options: ChatIdentityLinkOptions
       throw unprocessable("This identity-link request is invalid or expired");
     const endpointRecordForLink = await endpointRecord(link.endpointId);
     if (!endpointRecordForLink || !["active", "verifying"].includes(endpointRecordForLink.endpoint.status)) throw unprocessable("This connection is not available");
-    const connectReceipt = endpointRecordForLink.endpoint.provider === "slack" ? await slackIdentityLinks.latestConnect(link) : null;
+    const connectReceipt =
+      endpointRecordForLink.endpoint.provider === "slack"
+        ? await slackIdentityLinks.latestConnect(link)
+        : endpointRecordForLink.endpoint.provider === "telegram"
+          ? await telegramIdentityLinks.latestConnect(link)
+          : null;
     const confirmationRuntime = connectReceipt ? await confirmationRuntimeFor(endpointRecordForLink.endpoint) : null;
     let confirmationEffectId: string | null = null;
     const confirmed = await db.transaction(async (tx) => {
@@ -340,13 +356,33 @@ export function createChatIdentityLinks(db: Db, options: ChatIdentityLinkOptions
         )
         .returning({ endpointId: chatIdentityLinks.endpointId })
         .then((rows) => rows[0] ?? null);
-      if (confirmedLink && connectReceipt && confirmationRuntime &&
-          typeof connectReceipt.payload.channelId === "string" && typeof connectReceipt.payload.userId === "string") {
-        confirmationEffectId = await slackIdentityLinks.stageConfirmation(tx, {
-          endpoint: endpointRecordForLink.endpoint, link, tokenHash,
-          channelId: connectReceipt.payload.channelId, userId: connectReceipt.payload.userId,
-          confirmationRuntime,
-        });
+      if (
+        confirmedLink &&
+        connectReceipt &&
+        confirmationRuntime &&
+        typeof connectReceipt.payload.userId === "string"
+      ) {
+        if (
+          endpointRecordForLink.endpoint.provider === "slack" &&
+          typeof connectReceipt.payload.channelId === "string"
+        ) {
+          confirmationEffectId = await slackIdentityLinks.stageConfirmation(tx, {
+            endpoint: endpointRecordForLink.endpoint,
+            link,
+            tokenHash,
+            channelId: connectReceipt.payload.channelId,
+            userId: connectReceipt.payload.userId,
+            confirmationRuntime,
+          });
+        } else if (endpointRecordForLink.endpoint.provider === "telegram") {
+          confirmationEffectId = await telegramIdentityLinks.stageConfirmation(tx, {
+            endpoint: endpointRecordForLink.endpoint,
+            link,
+            tokenHash,
+            userId: connectReceipt.payload.userId,
+            confirmationRuntime,
+          });
+        }
       }
       return confirmedLink;
     });

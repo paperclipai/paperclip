@@ -33,7 +33,7 @@ Each entry includes:
 | `details` | Specifics of the change |
 | `createdAt` | When the action occurred |
 
-`apiKeyId` is the key's ID, never key material. It is `null` for session-authenticated requests, for system-initiated actions, and for entries recorded before the field existed (there is no backfill). Case events carry the same field and appear with it in the agent action audit.
+`apiKeyId` is the key's ID, never key material. It is `null` for session-authenticated requests, for system-initiated actions, and for entries recorded before the field existed (there is no backfill).
 
 ## Agent Action Audit
 

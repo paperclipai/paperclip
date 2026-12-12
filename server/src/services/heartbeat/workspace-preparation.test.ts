@@ -3152,7 +3152,12 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(acquire).not.toHaveBeenCalled();
   });
 
-  it("detaches a removed archived plugin workspace during heartbeat environment selection and prepares a replacement with the selected agent and environment", async () => {
+  it.each([
+    { closedBy: "the terminal reaper", status: "archived", cleanupReason: "issue_terminal" },
+    // A reaper cleanup that failed once, then removed the storage on a later sweep.
+    { closedBy: "a retried terminal reaper cleanup", status: "cleanup_failed",
+      cleanupReason: "issue_terminal | Workspace storage operation is incomplete; retry the same workspace" },
+  ] as const)("detaches a plugin workspace removed by $closedBy during heartbeat environment selection and prepares a replacement with the selected agent and environment", async ({ status, cleanupReason }) => {
     const plugin = await createPluginWorkspaceFixture(db);
     const [pluginRow] = await db.select().from(plugins).where(eq(plugins.id, plugin.pluginId));
     await db.update(plugins).set({
@@ -3166,12 +3171,14 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     const prepared = await preparePluginWorkspace(db, plugin.workers, plugin.input);
     expect(prepared).toBeTruthy();
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, plugin.runId));
-    await db.update(executionWorkspaces).set({
-      status: "archived",
+    const [closed] = await db.update(executionWorkspaces).set({
+      status,
       closedAt: new Date(),
-      cleanupReason: "issue_terminal",
-    }).where(eq(executionWorkspaces.id, prepared!.id));
-    await removePluginWorkspace(db, plugin.workers, prepared!, "a".repeat(40));
+      cleanupReason,
+    }).where(eq(executionWorkspaces.id, prepared!.id)).returning();
+    await removePluginWorkspace(db, plugin.workers, closed!, "a".repeat(40));
+    const [removed] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, prepared!.id));
+    expect(removed).toMatchObject({ status: "archived", metadata: { workspaceProviderRemoved: true } });
 
     const env = await environmentService(db).create({
       name: `Plugin task env ${plugin.issueId}`,

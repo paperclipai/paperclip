@@ -4,10 +4,18 @@ import { act as reactAct, type ComponentProps, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { useQuery } from "@tanstack/react-query";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { Agent } from "@paperclipai/shared";
+import type { Agent, ConnectionIntentInteraction, Issue } from "@paperclipai/shared";
+import { agentsApi } from "@/api/agents";
+import { queryKeys } from "@/lib/queryKeys";
+import { ExecutionBlockerNotice } from "./ExecutionBlockerNotice";
 import { ApiError } from "../api/client";
 import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
+import { AttentionInteractionResolver } from "./AttentionInteractionResolver";
+import { TaskChatCompactInteractionCard } from "./task-chat/TaskChatCompactInteractionCard";
+import { interactionQuestionDraftKey } from "@/lib/question-draft";
+import { questionSetForInteraction } from "./task-chat/InteractionQuestionForm";
 import { ThemeProvider } from "../context/ThemeContext";
 import { TooltipProvider } from "./ui/tooltip";
 import {
@@ -124,6 +132,16 @@ vi.mock("./task-chat/TaskChatRichInput", () => ({
 function renderCard(
   props: Partial<ComponentProps<typeof IssueThreadInteractionCard>> = {},
 ) {
+  return renderInteraction(
+    <IssueThreadInteractionCard
+      currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
+      interaction={pendingAskUserQuestionsInteraction}
+      {...props}
+    />,
+  );
+}
+
+function renderInteraction(card: ReactNode) {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -136,10 +154,7 @@ function renderCard(
       <QueryClientProvider client={queryClient}>
         <TooltipProvider>
           <ThemeProvider>
-            <IssueThreadInteractionCard
-              interaction={pendingAskUserQuestionsInteraction}
-              {...props}
-            />
+            {card}
           </ThemeProvider>
         </TooltipProvider>
       </QueryClientProvider>,
@@ -203,6 +218,113 @@ describe("IssueThreadInteractionCard", () => {
       textarea.dispatchEvent(new Event("input", { bubbles: true }));
     });
   }
+
+  it("skips optional questions using edits saved by another tab before its storage event arrives", async () => {
+    const base = pendingAskUserQuestionsInteraction;
+    const questionSet = questionSetForInteraction(base);
+    const interaction = { ...base, payload: { ...base.payload, questionSet: {
+      ...questionSet,
+      questions: [...questionSet.questions, { id: "extra", prompt: "Any final note?", answerMode: "text" as const }]
+        .map(question => ({ ...question, required: false })),
+    } } };
+    const key = interactionQuestionDraftKey(interaction, issueThreadInteractionFixtureMeta.currentUserId)!;
+    const saved = {
+      page: 1,
+      answers: { "collapse-depth": { selectedOptionIds: ["visible-root"] }, "post-submit-summary": { customText: "Skip me" }, extra: { text: "Skip me too" } },
+      customActive: { "collapse-depth": false, "post-submit-summary": true },
+    };
+    localStorage.setItem(key, JSON.stringify(saved));
+    const submit = vi.fn();
+    const host = renderCard({ interaction, onSubmitInteractionAnswers: submit });
+    const skip = () => act(() => [...host.querySelectorAll("button")].find(button => button.textContent === "Skip")!.click());
+
+    const remote = { selectedOptionIds: [], customText: "First edit from the task" };
+    localStorage.setItem(key, JSON.stringify({ ...saved, answers: { ...saved.answers, "collapse-depth": remote },
+      customActive: { ...saved.customActive, "collapse-depth": true } }));
+    await skip();
+    const afterSkip = JSON.parse(localStorage.getItem(key)!);
+    expect(afterSkip.page).toBe(2);
+    expect(afterSkip.answers).toEqual({ "collapse-depth": remote, extra: saved.answers.extra });
+    expect(submit).not.toHaveBeenCalled();
+
+    const preset = { selectedOptionIds: ["collapse-all"], customText: remote.customText };
+    localStorage.setItem(key, JSON.stringify({ ...afterSkip, answers: { ...afterSkip.answers, "collapse-depth": preset },
+      customActive: { ...afterSkip.customActive, "collapse-depth": false } }));
+    await skip();
+    expect(submit).toHaveBeenCalledExactlyOnceWith(interaction, [
+      { questionId: "collapse-depth", optionIds: ["collapse-all"] },
+      { questionId: "post-submit-summary", optionIds: [] },
+      { questionId: "extra", optionIds: [] },
+    ]);
+  });
+
+  it.each(["current", "older"])("restores the %s question card from inbox to task and back, sending only active answers", async (format) => {
+    const base = pendingAskUserQuestionsInteraction;
+    const interaction = format === "older" ? base : {
+      ...base, payload: { ...base.payload, questionSet: questionSetForInteraction(base) },
+    };
+    const viewer = issueThreadInteractionFixtureMeta.currentUserId;
+    const submit = vi.fn();
+    const open = async (view: "inbox" | "task") => {
+      if (root) await act(() => root!.unmount());
+      container?.remove();
+      return renderInteraction(view === "inbox"
+        ? <AttentionInteractionResolver companyId={interaction.companyId} issueId={interaction.issueId}
+            interactionId={interaction.id} initialInteraction={interaction} currentUserId={viewer}
+            presentation="coordinator-decision" />
+        : <TaskChatCompactInteractionCard interaction={interaction} currentUserId={viewer}
+            presentation="takeover" onSubmitInteractionAnswers={submit} />);
+    };
+    let host = await open("inbox");
+    const option = (role: "radio" | "checkbox", label: string) => {
+      const match = [...host.querySelectorAll<HTMLButtonElement>(`[role="${role}"]`)]
+        .find(button => button.textContent?.trim().startsWith(label));
+      expect(match, label).toBeDefined();
+      return match!;
+    };
+    const click = (button: HTMLButtonElement) => act(() => button.click());
+    const page = (direction: "Next" | "Previous") =>
+      click(host.querySelector<HTMLButtonElement>(`button[aria-label="${direction} question"]`)!);
+    const written = () => host.querySelector<HTMLTextAreaElement>("textarea")?.value;
+    await click(option("radio", "Other"));
+    await editCanonical(host, "  Hold for Thursday  ");
+    await click(option("radio", "Only collapse"));
+    if (format === "current") await page("Next");
+    await click(option("checkbox", "Other"));
+    await editCanonical(host, "Unfinished summary");
+
+    host = await open("task");
+    expect(host.textContent).toContain("2 of 2");
+    expect(option("checkbox", "Other").getAttribute("aria-checked")).toBe("true");
+    expect(written()).toBe("Unfinished summary");
+    await click(option("checkbox", "Other"));
+    await click(option("checkbox", "Inline answer pills"));
+    await page("Previous");
+    expect(option("radio", "Only collapse").getAttribute("aria-checked")).toBe("true");
+    await click(option("radio", "Other"));
+    expect(written()).toBe("  Hold for Thursday  ");
+    await editCanonical(host, "Task edit still in progress");
+
+    host = await open("inbox");
+    if (format === "current") expect(host.textContent).toContain("1 of 2");
+    expect(option("radio", "Other").getAttribute("aria-checked")).toBe("true");
+    expect(written()).toBe("Task edit still in progress");
+    await click(option("radio", "Only collapse"));
+    if (format === "current") await page("Next");
+    expect(option("checkbox", "Inline answer pills").getAttribute("aria-checked")).toBe("true");
+    expect(option("checkbox", "Other").getAttribute("aria-checked")).toBe("false");
+    await click(option("checkbox", "Other"));
+    expect(written()).toBe("Unfinished summary");
+    await click(option("checkbox", "Other"));
+
+    host = await open("task");
+    expect(host.textContent).toContain("2 of 2");
+    await click([...host.querySelectorAll("button")].find(button => button.textContent === "Send answers")!);
+    expect(submit).toHaveBeenCalledExactlyOnceWith(interaction, [
+      { questionId: "collapse-depth", optionIds: ["visible-root"] },
+      { questionId: "post-submit-summary", optionIds: ["answers-inline"] },
+    ]);
+  });
 
   it("presents canonical drafts and submits only explicitly edited exact text", async () => {
     const submit = vi.fn();
@@ -1983,6 +2105,223 @@ describe("IssueThreadInteractionCard connection-intent card", () => {
       .toContain("Notion connected");
     expect(connected.textContent).not.toContain("Approve");
   });
+
+  it.each(["adopt", "complete"] as const)(
+    "immediately dismisses the top AI sign-in warning banner and invalidates task/run queries on %s",
+    async (mode) => {
+      const issueRef = "DEMO-4";
+      const sourceRunId = "00000000-0000-4000-8000-000000000401";
+      const connectionId = "00000000-0000-4000-8000-000000000901";
+      const pendingAiCard: ConnectionIntentInteraction = {
+        ...pendingConnectionIntentInteraction,
+        sourceRunId,
+        payload: {
+          ...pendingConnectionIntentInteraction.payload,
+          purpose: "ai",
+          serviceSlug: "anthropic",
+          serviceName: "Claude",
+        },
+      };
+      const acceptedAiCard: ConnectionIntentInteraction = {
+        ...pendingAiCard,
+        status: "accepted",
+        resolvedAt: new Date("2026-12-12T18:40:00.000Z"),
+        resolvedByUserId: issueThreadInteractionFixtureMeta.currentUserId,
+        result: {
+          version: 1,
+          outcome: "connected",
+          connectionId,
+        },
+      };
+      const blockedIssue = {
+        id: pendingAiCard.issueId,
+        identifier: issueRef,
+        companyId: pendingAiCard.companyId,
+        title: "Test task",
+        description: null,
+        status: "blocked",
+        workMode: "standard",
+        priority: "medium",
+        projectId: null,
+        parentId: null,
+        assigneeAgentId: pendingAiCard.payload.requestingAgentId,
+        assigneeUserId: null,
+        executionRunId: null,
+        issueNumber: 4,
+        requestDepth: 0,
+        createdAt: new Date("2026-12-12T18:00:00.000Z"),
+        updatedAt: new Date("2026-12-12T18:35:00.000Z"),
+        interruption: {
+          intentId: null,
+          responsibility: "user",
+          state: "waiting_for_user",
+          userAction: "reconnect",
+          canRetry: false,
+          nextRetryAt: null,
+          sourceRunIds: [sourceRunId],
+          observedRunId: sourceRunId,
+          observedRunStatus: "failed",
+          providerFailure: {
+            schema: "paperclip.provider-failure.v1",
+            provider: "anthropic",
+            phase: "turn",
+            category: "authentication",
+            retryability: "requires_action",
+            message: "Not logged in · Please run /login",
+          },
+        },
+      } as unknown as Issue;
+
+      connectionIntentsApiMocks.setupOptions.mockResolvedValue({
+        version: 1,
+        interaction: pendingAiCard,
+        requestedAgentId: pendingAiCard.payload.requestingAgentId,
+        service: {
+          service: "claude",
+          name: "Claude",
+          description: null,
+          logoUrl: null,
+          methods: [],
+          state: "needs_user_action",
+          connectionId: null,
+        },
+        existingConnections: [
+          {
+            id: connectionId,
+            applicationId: "app-claude",
+            name: "Claude Subscription",
+            status: "active",
+            enabled: true,
+          },
+        ],
+        aiConnection: { provider: "anthropic", method: "subscription", mode: "responsible_user" },
+        aiConnectionRequiresAdoption: mode === "adopt" ? true : undefined,
+        aiRepair: {
+          canReconnect: true,
+          connection: {
+            id: connectionId,
+            grantId: "grant-claude",
+            provider: "anthropic",
+            method: "subscription",
+            ownership: "personal",
+            ownerUserId: issueThreadInteractionFixtureMeta.currentUserId,
+            name: "Claude Subscription",
+            isDefault: true,
+            status: "active",
+          },
+        },
+      });
+      connectionIntentsApiMocks.complete.mockResolvedValue(acceptedAiCard);
+      const adoptSpy = vi.spyOn(agentsApi, "adoptAiConnection").mockResolvedValue(acceptedAiCard);
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: 60_000 }, mutations: { retry: false } },
+      });
+      let resolveRefetch!: (issue: Issue) => void;
+      const refetchIssue = vi.fn(
+        () => new Promise<Issue>((resolve) => { resolveRefetch = resolve; }),
+      );
+      queryClient.setQueryData(queryKeys.issues.detail(issueRef), blockedIssue);
+      queryClient.setQueryData(queryKeys.issues.interactions(issueRef), [pendingAiCard]);
+      queryClient.setQueryData(queryKeys.issues.liveRuns(issueRef), []);
+      queryClient.setQueryData(queryKeys.issues.activeRun(issueRef), null);
+      queryClient.setQueryData(queryKeys.issues.runs(issueRef), []);
+      const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+      function TaskHarness() {
+        const detail = useQuery({
+          queryKey: queryKeys.issues.detail(issueRef),
+          queryFn: refetchIssue,
+        });
+        const interactions = useQuery({
+          queryKey: queryKeys.issues.interactions(issueRef),
+          queryFn: async () => queryClient.getQueryData<ConnectionIntentInteraction[]>(queryKeys.issues.interactions(issueRef)) ?? [],
+        });
+        return (
+          <div>
+            <ExecutionBlockerNotice
+              presentation={detail.data?.interruption}
+              canRetry={false}
+              onRetry={() => {}}
+            />
+            <IssueThreadInteractionCard
+              currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
+              interaction={interactions.data?.[0] ?? pendingAiCard}
+            />
+          </div>
+        );
+      }
+
+      try {
+        container = document.createElement("div");
+        document.body.appendChild(container);
+        root = createRoot(container);
+        await act(async () => {
+          root?.render(
+            <QueryClientProvider client={queryClient}>
+              <TooltipProvider>
+                <ThemeProvider>
+                  <TaskHarness />
+                </ThemeProvider>
+              </TooltipProvider>
+            </QueryClientProvider>,
+          );
+        });
+
+        expect(container.textContent).toContain("Not logged in");
+
+        await vi.waitFor(async () => {
+          await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+          const openBtn = [...container!.querySelectorAll("button")].find((btn) =>
+            /Continue setup|Connect Claude|Fix connection/.test(btn.textContent ?? ""),
+          );
+          expect(openBtn).toBeTruthy();
+        });
+        const openButton = [...container.querySelectorAll("button")].find((btn) =>
+          /Continue setup|Connect Claude|Fix connection/.test(btn.textContent ?? ""),
+        )!;
+        await act(async () => { openButton.click(); });
+
+        const actionLabel = mode === "adopt" ? "Use connection and continue" : "Continue task";
+        await vi.waitFor(async () => {
+          await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+          expect([...container!.querySelectorAll("button")].some((btn) => btn.textContent === actionLabel)).toBe(true);
+        });
+        const confirmButton = [...container.querySelectorAll("button")].find((btn) => btn.textContent === actionLabel)!;
+        await act(async () => { confirmButton.click(); });
+
+        await vi.waitFor(async () => {
+          await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+          expect(container!.querySelector('[data-testid="connection-intent-terminal"]')?.textContent)
+            .toContain("Claude connected");
+        });
+
+        expect(container.textContent).not.toContain("Not logged in");
+        expect(invalidateSpy).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["issues", "detail"] }));
+        expect(invalidateSpy).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["issues", "interactions"] }));
+        expect(invalidateSpy).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["issues", "live-runs"] }));
+        expect(invalidateSpy).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["issues", "active-run"] }));
+        expect(invalidateSpy).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["issues", "runs"] }));
+        resolveRefetch({
+          ...blockedIssue,
+          status: "in_progress",
+          interruption: {
+            intentId: null,
+            responsibility: "system",
+            state: "resolved",
+            userAction: null,
+            canRetry: false,
+            nextRetryAt: null,
+            sourceRunIds: [sourceRunId],
+            observedRunId: sourceRunId,
+            observedRunStatus: "failed",
+          },
+        });
+      } finally {
+        adoptSpy.mockRestore();
+      }
+    },
+  );
 });
 
 describe("IssueThreadInteractionCard resolver audience", () => {

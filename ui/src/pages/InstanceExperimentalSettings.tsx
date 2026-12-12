@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, FlaskConical, Lock, Play } from "lucide-react";
+import { AlertTriangle, ArrowUpRight, FlaskConical, Lock, Play } from "lucide-react";
+import { Link } from "@/lib/router";
 import type {
   InstanceExperimentalSettings,
   InstanceExperimentalSettingsWithManaged,
@@ -75,6 +76,7 @@ function ExperimentalToggleCard({
   title,
   description,
   footnote,
+  action,
   checked,
   onCheckedChange,
   disabled,
@@ -85,6 +87,7 @@ function ExperimentalToggleCard({
   title: string;
   description: string;
   footnote?: ReactNode;
+  action?: ReactNode;
   checked: boolean;
   onCheckedChange: (checked: boolean) => void;
   disabled: boolean;
@@ -106,6 +109,7 @@ function ExperimentalToggleCard({
           </div>
           <p className="max-w-2xl text-sm text-muted-foreground">{description}</p>
           {footnote ? <p className="max-w-2xl text-xs text-muted-foreground">{footnote}</p> : null}
+          {action ? <div className="pt-1">{action}</div> : null}
         </div>
         <ToggleSwitch
           checked={checked}
@@ -234,6 +238,7 @@ export function InstanceExperimentalSettings() {
   const enableBetaSkills = experimentalQuery.data?.enableBetaSkills === true;
   const enableSummaries = experimentalQuery.data?.enableSummaries === true;
   const enableStatusCards = experimentalQuery.data?.enableStatusCards === true;
+  const enableRecords = experimentalQuery.data?.enableRecords === true;
   const summariesManaged = managedKeys.enableSummaries?.managed === true;
   const statusCardsManaged = managedKeys.enableStatusCards?.managed === true;
   const statusCardsBlockedByManagedSummaries = summariesManaged && !enableSummaries;
@@ -241,7 +246,6 @@ export function InstanceExperimentalSettings() {
   const enableDecisions = experimentalQuery.data?.enableDecisions === true;
   const enableResponsibilities = experimentalQuery.data?.enableResponsibilities === true;
   const enableGoalsSidebarLink = experimentalQuery.data?.enableGoalsSidebarLink === true;
-  const enableCases = experimentalQuery.data?.enableCases === true;
   const enableServerInfoDebugView = experimentalQuery.data?.enableServerInfoDebugView === true;
   const enablePaperclipDeveloperMode =
     experimentalQuery.data?.enablePaperclipDeveloperMode === true;
@@ -342,18 +346,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableBuiltInAgents"
           managed={managedKeys.enableBuiltInAgents}
           ariaLabel="Toggle built-in agents experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Cases"
-          description="Durable work products (blog posts, tweet storms…) that tasks create and iterate on. Adds the Cases tab and the agent case API."
-          footnote="Turning Cases off hides the tab and blocks the case API; existing case data is kept."
-          checked={enableCases}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableCases: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableCases"
-          managed={managedKeys.enableCases}
-          ariaLabel="Toggle cases experimental setting"
         />
 
         <ExperimentalToggleCard
@@ -594,6 +586,28 @@ export function InstanceExperimentalSettings() {
           settingKey="enableNativeRunner"
           managed={managedKeys.enableNativeRunner}
           ariaLabel="Toggle Paperclip Runner experimental setting"
+        />
+
+        <ExperimentalToggleCard
+          title="Record Databases"
+          description="Browse and edit structured company records in typed databases with lazy slash-path folders, Table and Board views, two-way relations, files & media, linked tasks, and Markdown document bodies."
+          footnote="Turning this off hides the Databases web UI routes; agent APIs, CLI commands, and existing database and record data remain active."
+          action={
+            enableRecords ? (
+              <Button asChild variant="outline" size="sm">
+                <Link to="/records">
+                  Open Databases
+                  <ArrowUpRight className="size-3.5" />
+                </Link>
+              </Button>
+            ) : null
+          }
+          checked={enableRecords}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableRecords: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableRecords"
+          managed={managedKeys.enableRecords}
+          ariaLabel="Toggle Record Databases experimental setting"
         />
 
         <ExperimentalToggleCard

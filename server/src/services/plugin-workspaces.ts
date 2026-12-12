@@ -66,6 +66,13 @@ export async function pluginWorkspaceSupportsMergeAncestry(db: Db, workers: Work
   return selected.manifestJson.workspaceProvider?.supportsMergeAncestry !== false;
 }
 
+function disambiguatePluginWorkspaceBranchName(base: string, workspaceId: string): string {
+  const suffix = `-${workspaceId.slice(0, 8)}`;
+  const maxBaseLength = Math.max(1, 120 - suffix.length);
+  const trimmed = base.slice(0, maxBaseLength).replace(/[-/.]+$/, "") || "paperclip-work";
+  return `${trimmed}${suffix}`;
+}
+
 export async function preparePluginWorkspace(
   db: Db,
   workers: WorkspaceWorkers | undefined,
@@ -304,6 +311,24 @@ export async function preparePluginWorkspace(
       if (!task || (input.fresh ? task.executionWorkspaceId !== input.fresh.previousWorkspaceId || task.workspaceBindingRevision !== input.expectedBindingRevision : Boolean(task.executionWorkspaceId)))
         throw conflict("Task workspace binding changed; retry preparation");
       const id = randomUUID();
+      const branchMode = input.fresh ? "create" : input.branchMode ?? "create";
+      let resolvedBranchName = branchName;
+      if (!input.fresh && strategy === "git_worktree" && branchMode === "create" && resolvedBranchName) {
+        const [colliding] = await tx
+          .select({ id: executionWorkspaces.id })
+          .from(executionWorkspaces)
+          .where(
+            and(
+              eq(executionWorkspaces.companyId, input.companyId),
+              eq(executionWorkspaces.projectId, project.id),
+              eq(executionWorkspaces.branchName, resolvedBranchName),
+            ),
+          )
+          .limit(1);
+        if (colliding) {
+          resolvedBranchName = disambiguatePluginWorkspaceBranchName(resolvedBranchName, id);
+        }
+      }
       await notifyTerminalWorkspaceWork(tx, `workspace:${id}`);
       const [row] = await tx
         .insert(executionWorkspaces)
@@ -315,11 +340,11 @@ export async function preparePluginWorkspace(
           sourceIssueId: input.issueId,
           mode,
           strategyType: strategy,
-          name: branchName ?? source.name,
+          name: resolvedBranchName ?? source.name,
           providerType: "plugin",
           providerRef: null,
           cwd: null,
-          branchName,
+          branchName: resolvedBranchName,
           repoUrl: source.repoUrl,
           baseRef: input.baseRef ?? source.repoRef,
           status: "idle",
@@ -327,7 +352,7 @@ export async function preparePluginWorkspace(
             workspaceProviderOwner: pluginId,
             workspaceProviderReservationRunId: input.runId,
             workspaceProviderSource: sourceInput,
-            workspaceProviderBranchMode: input.fresh ? "create" : input.branchMode ?? "create",
+            workspaceProviderBranchMode: branchMode,
             ...(input.fresh ? { workspaceProviderFresh: input.fresh } : {}),
           },
         })
@@ -900,8 +925,10 @@ async function finishPendingRemoval(
     return tx
       .update(executionWorkspaces)
       .set({
+        // Drop the failure detail but keep a terminal-reaper origin: reopening
+        // the task restores only workspaces whose reason says the reaper closed them.
         ...(workspace.status === "cleanup_failed"
-          ? { status: "archived", cleanupReason: null }
+          ? { status: "archived", cleanupReason: workspace.cleanupReason?.startsWith("issue_terminal") ? "issue_terminal" : null }
           : {}),
         metadata: {
           ...workspace.metadata,

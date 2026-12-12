@@ -35,6 +35,7 @@ function createApp(options: {
   runtimeEnv?: Record<string, string | undefined>;
   fetchImpl: typeof fetch;
   now?: () => number;
+  firstAttemptTimeoutMs?: number;
 }) {
   const app = express();
   app.use((req, _res, next) => {
@@ -45,6 +46,7 @@ function createApp(options: {
     runtimeEnv: options.runtimeEnv ?? cloudEnv,
     fetchImpl: options.fetchImpl,
     now: options.now,
+    firstAttemptTimeoutMs: options.firstAttemptTimeoutMs,
   }));
   app.use(errorHandler);
   return app;
@@ -52,6 +54,13 @@ function createApp(options: {
 
 function fetchReset(code: string) {
   return new TypeError("private fetch message", { cause: Object.assign(new Error("private cause"), { code }) });
+}
+
+function abortableStall(_input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+  return new Promise((_resolve, reject) => {
+    if (init?.signal?.aborted) return reject(init.signal.reason);
+    init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+  });
 }
 
 function jsonResponse(payload: unknown, status = 200) {
@@ -126,7 +135,7 @@ describe("GET /api/cloud/stacks", () => {
     expect(response.body).toEqual({ stacks: [] });
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect(timeout).toHaveBeenCalledTimes(1);
-    expect(fetchImpl.mock.calls[1]![1]?.signal).toBe(fetchImpl.mock.calls[0]![1]?.signal);
+    expect(fetchImpl.mock.calls[1]![1]?.signal).toBe(timeout.mock.results[0]!.value);
     expect(fetchImpl.mock.calls[1]![1]?.headers).toEqual(fetchImpl.mock.calls[0]![1]?.headers);
     expect(capture).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith(
@@ -180,6 +189,127 @@ describe("GET /api/cloud/stacks", () => {
     expect(response.status).toBe(502);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect((capture.mock.calls[0]![0] as CloudPortfolioError).diagnostics).toMatchObject({ phase: "fetch", networkCode: "DEADLINE_EXCEEDED" });
+  });
+
+  it("retries once when the first attempt stalls before a response", async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockImplementationOnce(abortableStall)
+      .mockResolvedValueOnce(jsonResponse({ stacks: [] }));
+    const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const response = await request(createApp({ fetchImpl, firstAttemptTimeoutMs: 20 })).get("/api/cloud/stacks");
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ stacks: [] });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(timeout).toHaveBeenCalledTimes(1);
+    expect(timeout).toHaveBeenCalledWith(10_000);
+    const deadline = timeout.mock.results[0]!.value as AbortSignal;
+    expect(fetchImpl.mock.calls[0]![1]?.signal?.aborted).toBe(true);
+    expect(deadline.aborted).toBe(false);
+    expect(fetchImpl.mock.calls[1]![1]?.signal).toBe(deadline);
+    expect(fetchImpl.mock.calls[1]![1]?.headers).toEqual(fetchImpl.mock.calls[0]![1]?.headers);
+    expect(capture).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(
+      { cloudPortfolio: expect.objectContaining({ phase: "fetch", upstreamStatus: null, networkCode: "DEADLINE_EXCEEDED" }) },
+      "Paperclip Cloud portfolio request stalled; retrying once",
+    );
+  });
+
+  it("reports the shared deadline once when the retry after a stall also stalls", async () => {
+    const controller = new AbortController();
+    vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockImplementationOnce(abortableStall)
+      .mockImplementationOnce((input, init) => {
+        setTimeout(() => controller.abort(new DOMException("private timeout", "TimeoutError")), 5);
+        return abortableStall(input, init);
+      })
+      .mockResolvedValueOnce(jsonResponse({ stacks: [] }));
+    const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const app = createApp({ fetchImpl, firstAttemptTimeoutMs: 20 });
+    const failure = await request(app).get("/api/cloud/stacks");
+    expect(failure.status).toBe(502);
+    expect(failure.body).toEqual({ error: "Paperclip Cloud portfolio request failed", code: "cloud_portfolio_upstream_error", details: { code: "cloud_portfolio_upstream_error" } });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(capture).toHaveBeenCalledTimes(1);
+    const error = capture.mock.calls[0]![0] as CloudPortfolioError;
+    expect(error.diagnostics).toMatchObject({ phase: "fetch", upstreamStatus: null, networkCode: "DEADLINE_EXCEEDED" });
+    expect(warn).toHaveBeenLastCalledWith({ cloudPortfolio: error.diagnostics }, "Paperclip Cloud portfolio request failed");
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("private");
+  });
+
+  it("does not retry a reset after a stalled first attempt", async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockImplementationOnce(abortableStall)
+      .mockRejectedValueOnce(fetchReset("ECONNRESET"));
+    const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+    vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const response = await request(createApp({ fetchImpl, firstAttemptTimeoutMs: 20 })).get("/api/cloud/stacks");
+    expect(response.status).toBe(502);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect((capture.mock.calls[0]![0] as CloudPortfolioError).diagnostics).toMatchObject({ phase: "fetch", networkCode: "ECONNRESET" });
+  });
+
+  it("does not start a stall retry once the shared deadline has expired", async () => {
+    const signal = AbortSignal.abort(new DOMException("private timeout", "TimeoutError"));
+    vi.spyOn(AbortSignal, "timeout").mockReturnValue(signal);
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(abortableStall);
+    const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+    vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const response = await request(createApp({ fetchImpl, firstAttemptTimeoutMs: 20 })).get("/api/cloud/stacks");
+    expect(response.status).toBe(502);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect((capture.mock.calls[0]![0] as CloudPortfolioError).diagnostics).toMatchObject({ phase: "fetch", networkCode: "DEADLINE_EXCEEDED" });
+  });
+
+  it("keeps the first-attempt timer off a response that arrives in time", async () => {
+    const upstream = jsonResponse({ stacks: [] });
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(upstream);
+    vi.spyOn(upstream, "json").mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      return { stacks: [] };
+    });
+    const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+    const response = await request(createApp({ fetchImpl, firstAttemptTimeoutMs: 20 })).get("/api/cloud/stacks");
+    expect(response.status).toBe(200);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl.mock.calls[0]![1]?.signal?.aborted).toBe(false);
+    expect(capture).not.toHaveBeenCalled();
+  });
+
+  it("recovers from a real stalled request on the native fetch path", async () => {
+    let requests = 0;
+    const server = createServer((req, res) => {
+      requests++;
+      if (requests === 1) return;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ stacks: [{ slug: "current" }] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+      const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+      const app = createApp({
+        fetchImpl: fetch,
+        firstAttemptTimeoutMs: 100,
+        runtimeEnv: { ...cloudEnv, PAPERCLIP_CLOUD_API_ORIGIN: `http://127.0.0.1:${port}` },
+      });
+      const response = await request(app).get("/api/cloud/stacks");
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual({ stacks: [{ slug: "current" }] });
+      expect(requests).toBe(2);
+      expect(capture).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith(
+        { cloudPortfolio: expect.objectContaining({ phase: "fetch", networkCode: "DEADLINE_EXCEEDED" }) },
+        "Paperclip Cloud portfolio request stalled; retrying once",
+      );
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 
   it.each([
@@ -252,7 +382,8 @@ describe("GET /api/cloud/stacks", () => {
     const response = await request(createApp({ fetchImpl })).get("/api/cloud/stacks");
     expect(response.body).toEqual({ error: "Paperclip Cloud portfolio request failed", code: "cloud_portfolio_upstream_error", details: { code: "cloud_portfolio_upstream_error" } });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
-    expect(fetchImpl.mock.calls[0]![1]?.signal).toBe(signal);
+    expect(fetchImpl.mock.calls[0]![1]?.signal?.aborted).toBe(true);
+    expect(fetchImpl.mock.calls[0]![1]?.signal?.reason).toBe(signal.reason);
     expect(timeout).toHaveBeenCalledWith(10_000);
     expect((capture.mock.calls[0]![0] as CloudPortfolioError).diagnostics).toMatchObject({ phase: "fetch", networkCode: "DEADLINE_EXCEEDED" });
   });

@@ -3,6 +3,7 @@ import {
   slackMessageMentionedBot,
 } from "../slack/messages.js";
 import { createTeamsDestinationAdmission } from "../microsoft-teams/destination-admission.js";
+import { isLeasedChatEndpoint } from "../runtime/receiver-policy.js";
 import { createTelegramDestinationAdmission } from "../telegram/destination-admission.js";
 import { createPhotonDestinationAdmission } from "../imessage-photon/destination-admission.js";
 
@@ -71,7 +72,7 @@ type InboundAdmissionOptions = {
   DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS: number;
 };
 export function createInboundAdmission(db: Db, options: InboundAdmissionOptions) {
-  const { runtimeGeneration, credentialFingerprint, leasedChatProvider, renewDiscordGatewayOwnershipForMessageAdmission, ensureResource, DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS } = options;
+  const { runtimeGeneration, credentialFingerprint, renewDiscordGatewayOwnershipForMessageAdmission, ensureResource, DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS } = options;
   const { admitTeamsDestination } = createTeamsDestinationAdmission({ ensureResource });
   const { admitTelegramDestination } = createTelegramDestinationAdmission({ ensureResource });
   const { admitPhotonDestination } = createPhotonDestinationAdmission({ ensureResource });
@@ -121,7 +122,10 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         !staleActivation;
       if (
         endpointAccepting &&
-        leasedChatProvider(endpoint.provider) &&
+        isLeasedChatEndpoint({
+          provider: endpoint.provider,
+          setup: currentEndpoint.setup,
+        }) &&
         runtimeContext &&
         !admittedDeliveryId
       ) {

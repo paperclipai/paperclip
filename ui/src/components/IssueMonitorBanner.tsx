@@ -118,6 +118,30 @@ export function buildMonitorSurfaceCopy(
     };
   }
 
+  if (derived.source === "scheduled-retry" && scheduledRetryReason === "runtime_update_wait") {
+    return {
+      bannerTitle: "Waiting for computer update",
+      stripTitle: "Waiting for computer update",
+      bannerMeta: ["The agent computer is applying an update. Work starts automatically when it finishes."],
+      stripMeta: ["Work starts automatically when the computer update finishes."],
+      stripHint: "You can keep sending instructions while the agent waits.",
+      tone: "info",
+      workspaceWait: true,
+    };
+  }
+
+  if (derived.source === "scheduled-retry" && scheduledRetryReason === "runner_revision_wait") {
+    return {
+      bannerTitle: "Waiting for Runner update",
+      stripTitle: "Waiting for Runner update",
+      bannerMeta: ["The remote Runner is updating to match this Paperclip version. Work starts automatically when it finishes."],
+      stripMeta: ["Work starts automatically when the Runner update finishes."],
+      stripHint: "You can keep sending instructions while the agent waits.",
+      tone: "info",
+      workspaceWait: true,
+    };
+  }
+
   if (derived.source === "scheduled-retry" && scheduledRetryReason === "workspace_busy") {
     return {
       bannerTitle: "Waiting for workspace",
@@ -142,6 +166,16 @@ export function buildMonitorSurfaceCopy(
       stripHint: "Review on GitHub, then check status to have the agent verify the result.",
       tone: derived.state === "overdue" ? "warning" : "info",
       pullRequestReview: true,
+    };
+  }
+  if (derived.source === "scheduled-retry" && scheduledRetryReason === "provider_limit_wait") {
+    return {
+      bannerTitle: "Provider usage limit",
+      stripTitle: "Provider usage limit",
+      bannerMeta: [`Usage recheck ${eta} · ${absolute} (your time)`, "Work resumes when provider usage resets or the agent uses a different account."],
+      stripMeta: [`Usage recheck ${eta} · ${absolute}`],
+      stripHint: "Sending a reply checks usage again now. The agent starts as soon as usage is available.",
+      tone: "info",
     };
   }
   if (derived.source === "scheduled-retry" && scheduledRetryReason === "ai_connection_pool_wait") {
