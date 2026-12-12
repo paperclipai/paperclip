@@ -82,8 +82,8 @@ It appears on:
 
 The server sets the marker on a run's cost events from the usage it saved for that run. The usage must have `usageSource: "per_run"`, `accountingReceiptReady: true` and numeric token counts, and one of:
 
-- a server accounting receipt (runs that report usage through accounting receipts, such as native runs). Such usage is judged on the receipt alone; the adapter fields that run completion adds do not change it;
-- for usage reported at run completion without a receipt, an adapter on the server's verified per-run list. That list is empty for now, so such usage stays `false`.
+- a receipt owned by the native producer (`accountingReceiptOwner: "native_producer"`), which tracks usage independently of the completion adapter;
+- a complete report from an adapter on the server's verified per-run list. This also applies to adapter receipts and older receipts without a recorded owner. The list is currently empty, so these reports stay `false`.
 
 A receipt whose usage is only a lower bound, because a provider turn was lost on restore and never reported its usage, counts as `false`. A receipt the adapter marks incomplete, such as session-delta usage whose baseline is missing, whose counter was reset, or whose value is a default 0, is not ready, so its events count as `false`. So does session-cumulative usage.
 

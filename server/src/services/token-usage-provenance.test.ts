@@ -17,7 +17,7 @@ describe("token usage provenance", () => {
   });
 
   it("marks a ready per-run receipt that the server saved for a native run", () => {
-    const receipt = { usageSource: "per_run", accountingReceiptReady: true, accountingReceiptId: "receipt-1",
+    const receipt = { usageSource: "per_run", accountingReceiptOwner: "native_producer", accountingReceiptReady: true, accountingReceiptId: "receipt-1",
       inputTokens: 120, cachedInputTokens: 40, outputTokens: 12 };
     expect(tokenAccountingProvenance(receipt)).toEqual({ version: "per-run/v1", completeness: "complete" });
     for (const change of [
@@ -35,8 +35,19 @@ describe("token usage provenance", () => {
       inputTokens: 1, cachedInputTokens: 0, outputTokens: 1 })).toBeUndefined();
   });
 
-  it("judges receipt-backed usage on the receipt, not on the completion adapter fields", () => {
+  it("requires adapter certification for receipts without a native producer", () => {
     const receipt = { usageSource: "per_run", accountingReceiptReady: true, accountingReceiptId: "receipt-1",
+      inputTokens: 120, cachedInputTokens: 40, outputTokens: 12 };
+    expect(tokenAccountingProvenance(receipt)).toBeUndefined();
+    expect(tokenAccountingProvenance({ ...receipt, ...adapterTokenAccounting("pi_local", "per_run", true) })).toBeUndefined();
+    expect(tokenAccountingProvenance({ ...receipt, accountingReceiptOwner: "other" })).toBeUndefined();
+    expect(tokenAccountingProvenance({ ...complete, accountingReceiptId: "receipt-1" })).toEqual({
+      version: "per-run/v1", completeness: "complete",
+    });
+  });
+
+  it("uses the native producer receipt even when the completion adapter is unverified", () => {
+    const receipt = { usageSource: "per_run", accountingReceiptOwner: "native_producer", accountingReceiptReady: true, accountingReceiptId: "receipt-1",
       inputTokens: 120, cachedInputTokens: 40, outputTokens: 12 };
     expect(tokenAccountingProvenance({ ...receipt, accountingVersion: "adapter-reported/v1", usageCompleteness: "unverified" }))
       .toEqual({ version: "per-run/v1", completeness: "complete" });

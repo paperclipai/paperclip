@@ -525,10 +525,11 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
       requireBoardApprovalForNewAgents: false,
     });
-    const verified = { usageSource: "per_run", accountingReceiptReady: true, accountingReceiptId: "receipt-1",
+    const verified = { usageSource: "per_run", accountingReceiptOwner: "native_producer", accountingReceiptReady: true, accountingReceiptId: "receipt-1",
       inputTokens: 120, cachedInputTokens: 40, outputTokens: 12, provider: "acpx", costStatus: "reported", costUsd: 0.05 };
     const cases = [
       { name: "verified", usage: verified, known: true },
+      { name: "legacy receipt", usage: { ...verified, accountingReceiptOwner: undefined }, known: false },
       { name: "receipt not ready", usage: { ...verified, accountingReceiptReady: false }, known: false },
       { name: "no receipt", usage: { inputTokens: 120, cachedInputTokens: 40, outputTokens: 12, accountingReceiptReady: true, usageSource: "per_run" }, known: false },
       { name: "session cumulative", usage: { ...verified, usageSource: "session_cumulative", accountingReceiptReady: false }, known: false },

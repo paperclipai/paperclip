@@ -10,7 +10,11 @@ export function tokenAccountingProvenance(usage: unknown): typeof PER_RUN_MARKER
   if (row.usageSource !== "per_run" || row.accountingReceiptReady !== true || row.accountingCaptureFailed === true) return undefined;
   if (![row.inputTokens, row.cachedInputTokens, row.outputTokens]
     .every(value => typeof value === "number" && Number.isFinite(value) && value >= 0)) return undefined;
-  if (typeof row.accountingReceiptId === "string") return receiptUsageLost(row) ? undefined : PER_RUN_MARKER;
+  if (typeof row.accountingReceiptId === "string") {
+    if (receiptUsageLost(row)) return undefined;
+    // Adapter receipts persist reported counts without verifying request coverage.
+    if (row.accountingReceiptOwner === "native_producer") return PER_RUN_MARKER;
+  }
   return row.accountingVersion === "per-run/v1" && row.usageCompleteness === "complete" ? PER_RUN_MARKER : undefined;
 }
 

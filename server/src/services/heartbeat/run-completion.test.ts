@@ -21,6 +21,7 @@ import { activityLog, agents, agentWakeupRequests, approvals, issueApprovals, bu
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { costService } from "../costs.js";
 import * as usageReceipts from "../usage-receipts.js";
 import { tokenAccountingProvenance } from "../token-usage-provenance.js";
 import { NATIVE_LOST_TURN_USAGE_EVIDENCE } from "../native-runtime/native-usage-accounting.js";
@@ -449,6 +450,29 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: execution } }).where(eq(heartbeatRuns.id, f.run.id));
     return { issue, native, binding, execution };
   }
+
+  it("keeps an unverified pi_local receipt unknown through completion and reporting", async () => {
+    const f = await fixture();
+    f.agent.adapterType = "pi_local";
+    await db.update(agents).set({ adapterType: f.agent.adapterType }).where(eq(agents.id, f.agent.id));
+    f.input.sessionCodec = getAdapterSessionCodec(f.agent.adapterType);
+    const directory = await mkdtemp(join(tmpdir(), "adapter-receipt-"));
+    onTestFinished(() => rm(directory, { recursive: true, force: true }));
+    const recorder = await usageReceipts.createRunUsageRecorder(db, {
+      companyId: f.run.companyId, runId: f.run.id, adapterType: f.agent.adapterType,
+    }, directory);
+    const captured = await recorder.complete(f.input.adapterResult);
+    f.input.adapterResult = { ...f.input.adapterResult, ...captured, usageComplete: captured.complete };
+    await f.completion.completeRun(f.input);
+
+    expect((await read(f.run.id)).usageJson).toMatchObject({
+      accountingReceiptId: expect.any(String), accountingReceiptReady: true,
+      usageSource: "per_run", usageCompleteness: "unverified",
+    });
+    expect(await costService(db).byAgent(f.run.companyId)).toMatchObject([
+      { agentId: f.agent.id, inputTokens: 20, cachedInputTokens: 5, outputTokens: 8, usageKnown: false },
+    ]);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it.each([
     ["a complete receipt", undefined, true],
