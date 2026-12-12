@@ -30,7 +30,7 @@ describe("GitHub publication tracing", () => {
         end: () => events.push(`end:${name}`),
         setAttribute: (key: string, value: number) => statuses.push([key, value]),
         setStatus: ({ code }: { code: number }) => statuses.push([name, code]),
-      } as Span);
+      } as unknown as Span);
     });
     const provider = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(new Response(null, { status: 429, headers: { "retry-after": "2" } }))
