@@ -17,7 +17,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { PrpEvent } from "../protocol/replay-contract.js";
 import { PRP_PROTOCOL_VERSION } from "../protocol/replay-contract.js";
 import { redactCapabilityEvidenceData } from "./evidence-redaction.js";
@@ -1431,6 +1431,7 @@ it("installs required accounting acceptance before the Runner acknowledgement ca
     callbacks = options;
     return new OriginalCore(options);
   });
+  onTestFinished(() => spy.mockRestore());
   let release!: () => void;
   const accepted = new Promise<void>(resolve => { release = resolve; });
   const onAccountingEvent = vi.fn(async () => accepted);
@@ -1469,6 +1470,7 @@ it.each([false, true])("uses the same API result envelope and fences handler pub
     callbacks = options;
     return core = new OriginalCore(options);
   });
+  onTestFinished(() => coreSpy.mockRestore());
   let outcome: { result: unknown; isError?: boolean } | null = {
     result: { ok: true, apiOperationId: "POST /api/example", data: { saved: true } }, isError: false,
   };
