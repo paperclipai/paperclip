@@ -17,6 +17,18 @@ function parseDollarInput(value: string) {
   return Math.round(parsed * 100);
 }
 
+function parseRunCapInput(value: string) {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 0) return null;
+  return parsed;
+}
+
+function formatRunCount(value: number) {
+  return `${Math.round(value)} ${Math.round(value) === 1 ? "run" : "runs"}`;
+}
+
 function incidentStateLabel(incident: BudgetIncident) {
   if (incident.status === "resolved") return "Resolved";
   if (incident.status === "dismissed") return "Dismissed";
@@ -41,9 +53,11 @@ export function BudgetIncidentCard({
   isMutating?: boolean;
 }) {
   const isWarning = incident.thresholdType === "soft";
+  const isRunCap = incident.metric === "attempted_runs";
   const effectiveObserved = policy ? policy.observedAmount : incident.amountObserved;
   const effectiveLimit = policy ? policy.amount : incident.amountLimit;
   const isIncompleteAccountingHardStop =
+    !isRunCap &&
     incident.thresholdType === "hard" &&
     (policy
       ? (policy.unpricedUsageBlocked ??
@@ -51,12 +65,15 @@ export function BudgetIncidentCard({
           (policy.unpricedEventCount > 0 || (policy.status === "hard_stop" && policy.observedAmount < policy.amount))))
       : incident.amountObserved < incident.amountLimit);
   const [draftAmount, setDraftAmount] = useState(
-    centsInputValue(isWarning
-      ? Math.max(effectiveObserved, effectiveLimit) + 1000
-      : Math.max(effectiveObserved + 1000, effectiveLimit)),
+    isRunCap
+      ? String(Math.max(Math.round(effectiveObserved), Math.round(effectiveLimit)) + 6)
+      : centsInputValue(isWarning
+        ? Math.max(effectiveObserved, effectiveLimit) + 1000
+        : Math.max(effectiveObserved + 1000, effectiveLimit)),
   );
-  const parsed = parseDollarInput(draftAmount);
+  const parsed = isRunCap ? parseRunCapInput(draftAmount) : parseDollarInput(draftAmount);
   const stateLabel = incidentStateLabel(incident);
+  const formatAmount = (value: number) => (isRunCap ? formatRunCount(value) : formatCents(value));
 
   return (
     <Card className={isWarning ? "overflow-hidden border-amber-500/30 bg-amber-500/5" : "overflow-hidden border-red-500/20 bg-(image:--gradient-extract-4)"}>
@@ -77,9 +94,13 @@ export function BudgetIncidentCard({
             <CardDescription className={isWarning ? "mt-1" : "mt-1 text-red-900/75 dark:text-red-100/70"}>
               {isIncompleteAccountingHardStop
                 ? `${formatCents(effectiveObserved)} of ${formatCents(effectiveLimit)} spent · paused on unpriced or pending usage.`
-                : isWarning
-                  ? `${formatCents(effectiveObserved)} of ${formatCents(effectiveLimit)} spent · work continues.`
-                  : `${formatCents(effectiveObserved)} of ${formatCents(effectiveLimit)} spent · paused.`}
+                : isRunCap
+                  ? isWarning
+                    ? `${formatAmount(effectiveObserved)} of ${formatAmount(effectiveLimit)} attempted · work continues.`
+                    : `${formatAmount(effectiveObserved)} of ${formatAmount(effectiveLimit)} attempted · paused pre-lease.`
+                  : isWarning
+                    ? `${formatCents(effectiveObserved)} of ${formatCents(effectiveLimit)} spent · work continues.`
+                    : `${formatCents(effectiveObserved)} of ${formatCents(effectiveLimit)} spent · paused.`}
             </CardDescription>
           </div>
           {isWarning ? (
@@ -97,14 +118,14 @@ export function BudgetIncidentCard({
         {isIncompleteAccountingHardStop ? null : (
           <div className="rounded-xl border border-border/60 bg-background/60 p-3">
             <label className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
-              New budget (USD)
+              {isRunCap ? "New run cap (attempted runs)" : "New budget (USD)"}
             </label>
             <div className="mt-2 flex flex-col gap-3 sm:flex-row">
               <Input
                 value={draftAmount}
                 onChange={(event) => setDraftAmount(event.target.value)}
-                inputMode="decimal"
-                placeholder="0.00"
+                inputMode={isRunCap ? "numeric" : "decimal"}
+                placeholder={isRunCap ? "0" : "0.00"}
               />
               <Button
                 className="gap-2"
@@ -114,7 +135,15 @@ export function BudgetIncidentCard({
                 }}
               >
                 <ArrowUpRight className="h-4 w-4" />
-                {isMutating ? "Applying..." : isWarning ? "Raise budget" : "Raise budget & resume"}
+                {isMutating
+                  ? "Applying..."
+                  : isRunCap
+                    ? isWarning
+                      ? "Raise run cap"
+                      : "Raise cap & resume"
+                    : isWarning
+                      ? "Raise budget"
+                      : "Raise budget & resume"}
               </Button>
             </div>
             {parsed !== null && parsed <= effectiveObserved ? (

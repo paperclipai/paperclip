@@ -43,6 +43,7 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { aiConnectionConfigurationFailure, aiConnectionCredentialNotSharedFailure } from "./ai-connection-configuration-failure.js";
+import { assertCompanyAiBillingPolicyAllowsConnection, getCompanyAiBillingPolicy } from "./ai-billing-policy.js";
 import { quotaCredentialRecovery, quotaCredentialHash } from "./quota-credential-recovery.js";
 import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravity-runner-credentials.js";
 import { logger } from "../middleware/logger.js";
@@ -342,6 +343,17 @@ export function aiConnectionService(db: Db) {
       !isAiConnectionCompatible(metadata.data, input.adapterType, input.model, input.runnerProvider, input.acpxAgent)
     )
       throw aiConnectionConfigurationFailure("ai_connection_incompatible", "The selected AI connection is incompatible");
+    await assertCompanyAiBillingPolicyAllowsConnection(
+      db,
+      companyId,
+      {
+        method: metadata.data.method,
+        provider: metadata.data.provider,
+        routing: metadata.data.routing,
+        usePaidCredits: metadata.data.usePaidCredits,
+      },
+      { forRunAdmission: true },
+    );
     if (aiSubscriptionNeedsIsolatedLogin(connection.config))
       throw aiConnectionConfigurationFailure("ai_connection_unavailable", "Reconnect this subscription with a separate sign-in to protect your existing terminal login.", { connectionId: connection.id });
     if (
@@ -440,6 +452,11 @@ export function aiConnectionService(db: Db) {
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
     const provider = metadata.success ? decisionProviderForConnection(metadata.data) : null;
     if (!provider) throw unprocessable("Connection does not support decisions", { code: "incompatible_connection" });
+    await assertCompanyAiBillingPolicyAllowsConnection(db, input.companyId, {
+      method: metadata.data!.method,
+      provider: metadata.data!.provider,
+      routing: metadata.data!.routing,
+    }, { forRunAdmission: true });
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" || row.connection.healthStatus !== "ok")
       throw unprocessable("Reconnect or enable this connection", { code: "connection_unavailable" });
     // Only the decision service may sponsor background use; ordinary AI selection never bypasses an audience.
@@ -479,6 +496,11 @@ export function aiConnectionService(db: Db) {
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
     if (!metadata.success || metadata.data.provider !== "openai" || metadata.data.method !== "api_key" || metadata.data.routing)
       throw unprocessable("Image generation needs an OpenAI API-key connection", { code: "incompatible_connection" });
+    await assertCompanyAiBillingPolicyAllowsConnection(db, input.companyId, {
+      method: metadata.data.method,
+      provider: metadata.data.provider,
+      routing: metadata.data.routing,
+    }, { forRunAdmission: true });
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" || row.connection.healthStatus !== "ok")
       throw unprocessable("Reconnect or enable this connection", { code: "connection_unavailable" });
     if (!input.userId || !(await membership(input.companyId, input.userId))) throw forbidden("Active responsible user required");
@@ -510,6 +532,11 @@ export function aiConnectionService(db: Db) {
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
     const provider = metadata.success && metadata.data.method === "api_key" ? metadata.data.provider : null;
     if (!provider) throw unprocessable("Connection does not support fast responses", { code: "incompatible_connection" });
+    await assertCompanyAiBillingPolicyAllowsConnection(db, input.companyId, {
+      method: metadata.data!.method,
+      provider: metadata.data!.provider,
+      routing: metadata.data!.routing,
+    }, { forRunAdmission: true });
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" || row.connection.healthStatus !== "ok")
       throw unprocessable("Reconnect or enable this connection", { code: "connection_unavailable" });
     // Only internal fast responses may sponsor background use; ordinary AI selection never bypasses an audience.
@@ -543,6 +570,11 @@ export function aiConnectionService(db: Db) {
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
     const provider = metadata.success && decisionProviderForConnection(metadata.data) === "openrouter" ? "openrouter" as const : null;
     if (!provider) throw unprocessable("Connection does not support prompt injection checks", { code: "incompatible_connection" });
+    await assertCompanyAiBillingPolicyAllowsConnection(db, input.companyId, {
+      method: metadata.data!.method,
+      provider: metadata.data!.provider,
+      routing: metadata.data!.routing,
+    }, { forRunAdmission: true });
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" || row.connection.healthStatus !== "ok")
       throw unprocessable("Reconnect or enable this connection", { code: "connection_unavailable" });
     // Only internal prompt injection checks may sponsor background use; ordinary AI selection never bypasses an audience.
@@ -651,6 +683,24 @@ export function aiConnectionService(db: Db) {
           (r) => r.connection.id === input.connectionId,
         )
       : undefined;
+    const isGoogleSubscription =
+      input.provider === "google" && input.method === "subscription" && !routing;
+    const existingUsePaidCredits = reconnect
+      ? (reconnect.connection.config.ai as AiConnectionMetadata).usePaidCredits
+      : undefined;
+    const effectiveUsePaidCredits = isGoogleSubscription
+      ? (await getCompanyAiBillingPolicy(db, companyId)) === "subscription_only"
+        ? false
+        : existingUsePaidCredits
+      : "usePaidCredits" in input
+        ? (input as { usePaidCredits?: boolean }).usePaidCredits
+        : undefined;
+    await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
+      method: input.method,
+      provider: input.provider,
+      routing,
+      usePaidCredits: effectiveUsePaidCredits,
+    });
     if (input.connectionId && !reconnect)
       throw notFound("AI connection not found");
     if (
@@ -845,7 +895,18 @@ export function aiConnectionService(db: Db) {
             status: "active",
             healthStatus: "ok",
             healthMessage: null,
-            config: { ...reconnect.connection.config, aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic" },
+            config: {
+              ...reconnect.connection.config,
+              ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
+                ? {
+                    ai: {
+                      ...(reconnect.connection.config.ai as AiConnectionMetadata),
+                      usePaidCredits: effectiveUsePaidCredits,
+                    },
+                  }
+                : {}),
+              aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic",
+            },
             updatedAt: new Date(),
           })
           .where(eq(toolConnections.id, id));
@@ -868,7 +929,14 @@ export function aiConnectionService(db: Db) {
             healthStatus: "ok",
             config: {
               sourceTemplateKey: source,
-              ai: { provider: input.provider, method: input.method, ...(routing ? { routing } : {}) },
+              ai: {
+                provider: input.provider,
+                method: input.method,
+                ...(routing ? { routing } : {}),
+                ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
+                  ? { usePaidCredits: effectiveUsePaidCredits }
+                  : {}),
+              },
               aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic",
             },
             createdByUserId: userId,
@@ -1314,6 +1382,14 @@ export function aiConnectionService(db: Db) {
       metadata.data.routing
     ) {
       throw unprocessable("Paid credit settings are only available for Google Antigravity sign-in connections");
+    }
+    if (input.usePaidCredits) {
+      await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
+        method: metadata.data.method,
+        provider: metadata.data.provider,
+        routing: metadata.data.routing,
+        usePaidCredits: input.usePaidCredits,
+      });
     }
     const grants = await db
       .select({ id: connectionGrants.id, kind: connectionGrants.kind, subjectUserId: connectionGrants.subjectUserId, status: connectionGrants.status })
