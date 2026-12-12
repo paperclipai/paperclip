@@ -467,10 +467,14 @@ assigned snapshot instead of failing the fresh-destination guard.
 The retry waits for its own `run.prepare` and `session.open` command IDs rather
 than the first commands of those types. Its prepare command sets
 `reconcileRejectedSessionOpen` to mark the proven rejection for reconciliation.
-Runner retires that startup fence only
-for a pre-open `thread_open` rejection with no provider identity or work and a
-retired provider process. Opened or resumed sessions, no-reply timeouts and all
-other startup outcomes keep the existing fence.
+A well-formed provider error response records the optional `definitelyRejected`
+startup fact; timeouts, disconnected or malformed responses, and ambiguous exits
+do not. State saved before this field existed reads it as false and stays fenced,
+while an older runner rejects state that carries it and also fails closed. Runner
+retires that startup fence only for a definitely rejected pre-open `thread_open`
+with no provider identity or work and a retired provider process. Opened or
+resumed sessions, no-reply timeouts and all other startup outcomes keep the
+existing fence.
 
 The optional controller persistence callback stores recovery control state, not
 an output transcript. Text deltas do not trigger callbacks; usage updates are

@@ -112,6 +112,8 @@ exec ${JSON.stringify(provider)} "$@"
     expect(state.bootstrapHistory.credentialsIssued).toBeGreaterThan(0);
     expect(state.commands.find((command: { type: string }) => command.type === "session.open"))
       .toMatchObject({ status: "failed" });
+    const rejectedProvider = JSON.parse(await readFile(join(root, "runner", "codex-provider-state.json"), "utf8"));
+    expect(rejectedProvider.startupAttempt).toMatchObject({ definitelyRejected: true });
     const second = await attempt();
     const retryControl = JSON.parse(await readFile(join(root, "control-plane", "control-plane-state.json"), "utf8"));
     const retryState = retryControl.state ?? retryControl;

@@ -170,6 +170,8 @@ struct ProviderStartupAttempt {
     /// runner that predates it rejects a fact that carries it (fails closed).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     no_reply: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    definitely_rejected: bool,
 }
 
 impl ProviderStartupAttempt {
@@ -232,6 +234,17 @@ impl ProviderStartupAttempt {
                             | ProviderStartupStage::ThreadRead
                     )
                 ));
+        let definitely_rejected_valid = !self.definitely_rejected
+            || (!self.no_reply
+                && self.phase == ProviderStartupPhase::InitializationFailed
+                && matches!(
+                    self.failed_stage,
+                    Some(
+                        ProviderStartupStage::Initialize
+                            | ProviderStartupStage::ThreadOpen
+                            | ProviderStartupStage::ThreadRead
+                    )
+                ));
         // Only an intent, or a launch whose checks failed before the spawn,
         // can still be before the spawn.
         let before_spawn_valid = !self.before_spawn
@@ -241,6 +254,7 @@ impl ProviderStartupAttempt {
         if self.schema != "paperclip.provider_startup.v1"
             || !before_spawn_valid
             || !no_reply_valid
+            || !definitely_rejected_valid
             || uuid::Uuid::parse_str(&self.launch_id).is_err()
             || self.attempted_process_generation == 0
             || self.authenticated_thread_id.is_some()
@@ -2304,6 +2318,7 @@ impl CodexCommandExecutor {
             process_tree_retired: false,
             before_spawn: true,
             no_reply: false,
+            definitely_rejected: false,
         });
         self.save_startup_fact()
     }
@@ -2340,10 +2355,12 @@ impl CodexCommandExecutor {
                 stage,
                 child_exit,
                 no_reply,
+                definitely_rejected,
             } => {
                 attempt.phase = ProviderStartupPhase::InitializationFailed;
                 attempt.failed_stage = Some(stage);
                 attempt.no_reply = no_reply;
+                attempt.definitely_rejected = definitely_rejected;
                 attempt.direct_child_exit_observed = child_exit.is_some();
                 attempt.exit_code = child_exit.as_ref().and_then(|fact| fact.exit_code);
                 attempt.signal = child_exit.as_ref().and_then(|fact| fact.signal);
@@ -2442,6 +2459,7 @@ impl CodexCommandExecutor {
             stage: ProviderStartupStage::Admission,
             child_exit,
             no_reply: false,
+            definitely_rejected: false,
         });
     }
 
@@ -2595,7 +2613,7 @@ impl CodexCommandExecutor {
             && state.tool_bridge.pending_calls().next().is_none()
             && attempt.phase == ProviderStartupPhase::InitializationFailed
             && attempt.failed_stage == Some(ProviderStartupStage::ThreadOpen)
-            && !attempt.no_reply
+            && attempt.definitely_rejected
             && attempt.direct_child_exit_observed
             && attempt.requested_thread_id.is_none()
             && attempt
@@ -6531,12 +6549,16 @@ mod tests {
             process_tree_retired: false,
             before_spawn: false,
             no_reply: false,
+            definitely_rejected: false,
         };
         attempt.validate().unwrap();
         // `noReply` belongs only to an initialization that failed silently.
         attempt.no_reply = true;
         assert!(attempt.validate().is_err());
         attempt.no_reply = false;
+        attempt.definitely_rejected = true;
+        assert!(attempt.validate().is_err());
+        attempt.definitely_rejected = false;
         attempt.before_spawn = true;
         attempt.validate().unwrap();
         attempt.before_spawn = false;
@@ -6790,6 +6812,7 @@ mod tests {
                                 stage,
                                 child_exit: None,
                                 no_reply: false,
+                                definitely_rejected: false,
                             })
                             .unwrap();
                     });
@@ -6811,6 +6834,7 @@ mod tests {
                         stage,
                         child_exit: None,
                         no_reply,
+                        definitely_rejected: false,
                     })
                     .unwrap();
             }
@@ -6870,6 +6894,7 @@ mod tests {
             )
             .unwrap();
             assert!(saved["startupAttempt"].get("noReply").is_none());
+            assert!(saved["startupAttempt"].get("definitelyRejected").is_none());
             assert!(reload_and_retire(&directory)
                 .assert_startup_admitted()
                 .is_err());
@@ -6887,6 +6912,57 @@ mod tests {
             let mut restarted = reload_and_retire(&directory);
             assert!(restarted.reconcile_rejected_session_open().is_err());
             assert!(restarted.assert_startup_admitted().is_err());
+            fs::remove_dir_all(directory).unwrap();
+        }
+
+        fn failed_open_fixture(prefix: &str, definitely_rejected: bool) -> PathBuf {
+            let pid = exited_process_group();
+            orphaned_startup_fixture(prefix, "prepared", |executor| {
+                let state = executor.state.as_mut().unwrap();
+                state.thread_id = None;
+                state.provider_process_generation = 0;
+                let attempt = state.startup_attempt.as_mut().unwrap();
+                attempt.requested_thread_id = None;
+                attempt.command = Some(ProviderStartupCommand {
+                    command_id: "command-open".to_owned(),
+                    controller_seq: 12,
+                    command_type: "session.open".to_owned(),
+                });
+                spawned(pid)(executor);
+                executor
+                    .observe_startup(ProviderStartupObservation::Failed {
+                        stage: ProviderStartupStage::ThreadOpen,
+                        child_exit: Some(crate::process_supervisor::ProcessExitFact {
+                            exit_code: Some(1),
+                            success: false,
+                            signal: None,
+                        }),
+                        no_reply: false,
+                        definitely_rejected,
+                    })
+                    .unwrap();
+            })
+        }
+
+        #[test]
+        fn explicit_reconciliation_keeps_an_ambiguous_open_fenced() {
+            let directory = failed_open_fixture("ambiguous-open", false);
+            let mut restarted = reload_and_retire(&directory);
+            assert!(restarted.reconcile_rejected_session_open().is_err());
+            assert!(restarted.assert_startup_admitted().is_err());
+            fs::remove_dir_all(directory).unwrap();
+        }
+
+        #[test]
+        fn explicit_reconciliation_retires_a_definitely_rejected_open() {
+            let directory = failed_open_fixture("definitely-rejected-open", true);
+            let mut restarted = reload_and_retire(&directory);
+            restarted.reconcile_rejected_session_open().unwrap();
+            assert!(restarted.assert_startup_admitted().is_ok());
+            assert!(restarted.retained_events().unwrap().iter().any(|event| {
+                event.payload["code"] == "provider_startup_retired"
+                    && event.payload["startup"]["definitelyRejected"] == true
+            }));
             fs::remove_dir_all(directory).unwrap();
         }
 
