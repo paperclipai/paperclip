@@ -675,6 +675,59 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     } finally { wake.mockRestore(); }
   });
 
+  it.each(["paperclip_create_agent_hire", "paperclip_pause_agent"])("fences %s authority and durable retry identity", async name => {
+    const argsFor = (companyId: string) => ({ companyId, requestId: randomUUID(), ...(name === "paperclip_create_agent_hire" ? { definition: { name: "Writer", role: "engineer" } } : { agentId: randomUUID() }) });
+    const dispatch = vi.fn().mockResolvedValue(name === "paperclip_create_agent_hire" ? { agent: { id: randomUUID() }, approval: null } : { id: randomUUID(), status: "paused" });
+    const execute = createPublicMcpExecutor(db, oauth, dispatch);
+    for (const write of [false, true]) {
+      const denied = await fixture("member", write, false);
+      await expect(execute(denied.tokens.access_token, name, argsFor(denied.company.id))).rejects.toThrow("paperclip:configure");
+    }
+    const f = await fixture("owner", true, true);
+    await expect(execute(f.tokens.access_token, name, argsFor(randomUUID()))).rejects.toThrow("Company");
+    await expect(execute(f.tokens.access_token, "paperclip_delete_agent", argsFor(f.company.id))).rejects.toThrow("Unknown");
+    expect(dispatch).not.toHaveBeenCalled();
+    const args = argsFor(f.company.id);
+    const first = await execute(f.tokens.access_token, name, args);
+    expect(await execute(f.tokens.access_token, "paperclip_call_api", { companyId: f.company.id, operationId: name, arguments: args })).toEqual(first);
+    const changed = name === "paperclip_create_agent_hire" ? { definition: { name: "Other", role: "engineer" } } : { agentId: randomUUID() };
+    await expect(execute(f.tokens.access_token, name, { ...args, ...changed })).rejects.toThrow("different arguments");
+    expect(dispatch).toHaveBeenCalledTimes(1);
+
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    dispatch.mockImplementationOnce(async () => { entered(); await gate; return { agent: { id: randomUUID() }, approval: null }; });
+    const concurrent = argsFor(f.company.id);
+    const running = execute(f.tokens.access_token, name, concurrent);
+    await started;
+    try {
+      expect(await execute(f.tokens.access_token, name, concurrent)).toMatchObject({ outcome: "unknown" });
+      expect(dispatch).toHaveBeenCalledTimes(2);
+    } finally { release(); }
+    await running;
+    dispatch.mockRejectedValueOnce(new Error("lost response"));
+    const uncertain = argsFor(f.company.id);
+    expect(await execute(f.tokens.access_token, name, uncertain)).toMatchObject({ outcome: "unknown" });
+    expect(await execute(f.tokens.access_token, name, uncertain)).toMatchObject({ outcome: "unknown" });
+    expect(dispatch).toHaveBeenCalledTimes(3);
+    await db.update(companyMemberships).set({ membershipRole: "viewer" }).where(eq(companyMemberships.id, f.membership.id));
+    await expect(execute(f.tokens.access_token, name, args)).rejects.toThrow("permission");
+  });
+
+  it("rejects unsafe hire definition fields before dispatch", async () => {
+    const f = await fixture("owner", true, true);
+    const dispatch = vi.fn();
+    const execute = createPublicMcpExecutor(db, oauth, dispatch);
+    const definition = { name: "Writer", role: "engineer", adapterType: "process" };
+    for (const extra of [{ setupId: randomUUID() }, { setupAgentId: randomUUID() }, { permissions: {} }, { credentials: {} }, { runtimeConfig: {} }, { adapterConfig: { command: "evil" } }, { adapterConfig: { env: {} } }, { adapterConfig: { provider: "codex" } }, { name: " " }, { budgetMonthlyCents: -1 }, { adapterType: "arbitrary" }]) {
+      await expect(execute(f.tokens.access_token, "paperclip_create_agent_hire", { companyId: f.company.id, requestId: randomUUID(), definition: { ...definition, ...extra } })).rejects.toThrow();
+    }
+    await expect(execute(f.tokens.access_token, "paperclip_pause_agent", { companyId: f.company.id, requestId: randomUUID(), agentId: randomUUID(), delete: true })).rejects.toThrow();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
   it("requires fresh explicit configuration consent and never upscopes old grants", async () => {
     const old = await fixture();
     const f = await fixture("member", true, true);
@@ -844,6 +897,53 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       expect(await f.call("paperclip_write_document", { ...a, requestId: randomUUID() })).toMatchObject({ outcome: "rejected", status: 409 });
       expect(await f.call("paperclip_read_document", { taskId: f.issue.id, key: "report" })).toHaveProperty("document.body", "Second revision");
       expect(await f.call("paperclip_list_document_revisions", { taskId: f.issue.id, key: "report" })).toHaveProperty("revisions");
+    } finally { await f.cleanup(); }
+  });
+
+  it("normalizes hire reasoning settings through the native adapter boundary", async () => {
+    const f = await expandedFixture(true);
+    try {
+      await db.insert(principalPermissionGrants).values({ companyId: f.company.id, principalType: "user", principalId: f.actor.userId!, permissionKey: "agents:create" });
+      const definition = { name: "Reasoning hire", role: "engineer", adapterType: "codex_local", adapterConfig: { model: "gpt-5.4", reasoningEffort: "low" } };
+      const result = await f.call("paperclip_create_agent_hire", { requestId: randomUUID(), definition });
+      expect(result, JSON.stringify(result)).toHaveProperty("agent.adapterConfig.reasoningEffort", "low");
+      const id = (result.agent as { id: string }).id;
+      const stored = (await db.select().from(agents).where(eq(agents.id, id)))[0]!;
+      expect(stored.adapterConfig.modelReasoningEffort).toBe("low");
+      expect(stored.adapterConfig.reasoningEffort).toBeUndefined();
+      expect(await f.call("paperclip_create_agent_hire", { requestId: randomUUID(), definition: { ...definition, adapterConfig: { ...definition.adapterConfig, reasoningEffort: "ultra" } } })).toMatchObject({ outcome: "rejected", status: 422 });
+    } finally { await f.cleanup(); }
+  });
+
+  it.each([true, false])("hires through native policy (approval=%s), pauses, and rejects stale previews", async requiresApproval => {
+    const f = await expandedFixture(true);
+    try {
+      const args = { requestId: randomUUID(), definition: { name: "Narrow hire", role: "engineer", adapterType: "process" } };
+      expect(await f.call("paperclip_create_agent_hire", args)).toMatchObject({ outcome: "rejected", status: 403 });
+      await db.insert(principalPermissionGrants).values({ companyId: f.company.id, principalType: "user", principalId: f.actor.userId!, permissionKey: "agents:create" });
+      await db.update(companies).set({ requireBoardApprovalForNewAgents: requiresApproval }).where(eq(companies.id, f.company.id));
+      args.requestId = randomUUID();
+      const created = await f.call("paperclip_create_agent_hire", args);
+      expect(created, JSON.stringify(created)).toMatchObject({ agent: { name: "Narrow hire", status: requiresApproval ? "pending_approval" : "paused" } });
+      expect(created.approval).toEqual(requiresApproval ? expect.objectContaining({ type: "hire_agent", status: "pending" }) : null);
+      expect(await f.call("paperclip_create_agent_hire", args)).toEqual(created);
+      const id = (created.agent as { id: string }).id;
+      expect(await db.select().from(agents).where(eq(agents.companyId, f.company.id))).toHaveLength(1);
+      if (!requiresApproval) {
+        const read = await f.call("paperclip_get_agent", { agentId: id });
+        const revision = (read.agent as { configurationRevision: string }).configurationRevision;
+        expect(revision).toMatch(/^[a-f0-9]{64}$/);
+        expect(await f.call("paperclip_update_agent", { agentId: id, requestId: randomUUID(), changes: { title: "First", expectedConfigurationRevision: revision } })).toHaveProperty("agent.title", "First");
+        expect(await f.call("paperclip_update_agent", { agentId: id, requestId: randomUUID(), changes: { title: "Stale", expectedConfigurationRevision: revision } })).toMatchObject({ outcome: "rejected", status: 409 });
+        const [run] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: id, status: "queued" }).returning();
+        expect(await f.call("paperclip_pause_agent", { agentId: id, requestId: randomUUID() })).toHaveProperty("agent.status", "paused");
+        expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id)))[0]?.status).toBe("cancelled");
+        expect((await db.select().from(agents).where(eq(agents.id, id)))[0]?.status).toBe("paused");
+      }
+      const outsider = await expandedFixture(true);
+      try {
+        expect(await outsider.call("paperclip_pause_agent", { agentId: id, requestId: randomUUID() })).toMatchObject({ outcome: "rejected", status: 404 });
+      } finally { await outsider.cleanup(); }
     } finally { await f.cleanup(); }
   });
 

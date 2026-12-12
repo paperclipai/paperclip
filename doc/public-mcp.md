@@ -502,7 +502,7 @@ Existing direct requests and grants are unchanged.
 
 ## Expanded direct assistant tools
 
-Direct instance connections expose 37 explicitly registered operations. The central
+Direct instance connections expose explicitly registered operations. The central
 public directory broker retains its original ten tools and rejects expanded calls.
 Sharing a setup link conveys no authority. Consent has one **Write all of your Paperclip data** checkbox,
 checked by default for eligible roles. It approves the requested work and
@@ -515,13 +515,37 @@ Normal Paperclip permissions are required in addition to the connection scope.
 - Work (`paperclip:write`): update, finish or block tasks; write Markdown documents;
   register or update deliverables; upload attachments. Assignment and status changes
   can schedule agents. Pending execution reviews must be decided in Paperclip.
-- Configuration (`paperclip:configure`): edit existing agents, model/budget and
-  existing connection bindings; edit instructions; create/update projects and choose
-  accessible repositories; create/update organization skills and their files.
-  Credentials, execution commands, policies and agent creation are excluded.
+- Configuration (`paperclip:configure`): hire and pause agents; edit existing agents,
+  model/budget and existing connection bindings; edit instructions; create/update
+  projects and choose accessible repositories; create/update organization skills
+  and their files. Credentials, execution commands, permission policies and agent
+  deletion are excluded.
 - Reads (`paperclip:read`): task/document history, agent instructions, skill files,
   accessible repository choices and attachment downloads. Native domain read
   permissions still apply. Revision IDs from reads are required for content edits.
+
+`paperclip_create_agent_hire` takes `companyId`, `requestId` and a strict
+`definition`: required nonempty `name` and built-in `role`; optional nullable
+`title`, `capabilities`, `reportsTo` (UUID); built-in `adapterType` (default
+`process`); optional `adapterConfig` containing only `model` and `reasoningEffort`;
+and optional nonnegative integer `budgetMonthlyCents` (default zero). It dispatches
+the native hire route, including the person's `agents:create` permission. Company
+policy determines whether a pending hire approval is created. No approval policy
+is bypassed, and creation does not guarantee a runnable agent: a default process
+agent without execution configuration can remain paused for setup. Deployment
+plugins own their desired adapter/model defaults.
+
+`paperclip_pause_agent` takes `companyId`, `agentId` and `requestId` (UUIDs). It
+uses the native pause route, cancels active work and creates no approval request.
+Both operations reuse durable mutation receipts and normal company/user checks.
+They do not independently establish human confirmation; the calling host owns its
+preview and confirmation UX. Unknown outcomes must not be retried under a new ID.
+
+For stale-preview protection, `paperclip_get_agent` returns `configurationRevision`.
+Pass that value as optional `changes.expectedConfigurationRevision` in
+`paperclip_update_agent` (64 lowercase hexadecimal characters). The native update
+route rejects a stale revision with HTTP 409; clients that omit it retain existing
+update semantics.
 
 `paperclip_search_api` describes the same allowlisted named operations and their
 schemas. `paperclip_call_api` takes an operation identifier and validated arguments.
