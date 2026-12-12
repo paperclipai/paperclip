@@ -52,6 +52,31 @@ describe("shared assigned tool catalogs", () => {
     return runInNewContext("gc") as () => void;
   }
 
+  it("keeps plugin tools out of read-only shared catalogs with otherwise identical descriptors", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const company = `company-${randomUUID()}`;
+      const connected = descriptor("shared:read");
+      const plugin = { ...connected, providerType: "paperclip_plugin" as const };
+      const connectedSession = await session(() => [connected], company, "ask");
+      const pluginSession = await session(() => [plugin], company, "ask");
+      try {
+        expect(connectedSession.definitions()).toHaveLength(1);
+        expect(pluginSession.definitions()).toEqual([]);
+        expect(await pluginSession.execute({ tool: searchName, arguments: { query: "" } }))
+          .toEqual({ tools: [], nextOffset: null });
+        await expect(pluginSession.execute({ tool: connectedSession.definitions()[0]!.name as string, arguments: {} }))
+          .rejects.toThrow("paperclip_runner_tool_mode_denied");
+      } finally {
+        connectedSession.close();
+        pluginSession.close();
+        vi.advanceTimersByTime(ASSIGNED_CATALOG_RETAIN_TTL_MS + 1);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("expires warm retained catalogs via the scheduled timer and bypasses retention when tools change", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     try {

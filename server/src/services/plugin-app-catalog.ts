@@ -32,7 +32,6 @@ import {
   type AppDefinition,
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
-import { inferToolRisk } from "./tool-risk-inference.js";
 
 export interface PluginAppCatalog {
   /** Catalog entries for every app of every ready plugin, namespaced. */
@@ -48,7 +47,7 @@ type PluginManifestFields = {
   description?: string;
   capabilities?: readonly string[];
   apps?: readonly unknown[];
-  tools?: ReadonlyArray<{ name: string; displayName: string; description: string; parametersSchema?: Record<string, unknown> }>;
+  tools?: ReadonlyArray<{ name: string; displayName: string; description: string; parametersSchema?: Record<string, unknown>; risk?: "read" | "write" | "destructive" }>;
 };
 
 const ALL_AVAILABLE: PluginAppCatalog = { definitions: [], isAvailable: () => true };
@@ -94,7 +93,7 @@ export function legacyToolsAppDefinition(row: {
           name: tool.name,
           displayName: tool.displayName,
           description: tool.description,
-          risk: inferToolRisk(tool.name),
+          risk: tool.risk ?? "destructive",
           parametersSchema: tool.parametersSchema ?? { type: "object" },
         })),
       },

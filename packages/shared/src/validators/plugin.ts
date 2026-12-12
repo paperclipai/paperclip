@@ -102,6 +102,7 @@ export type PluginWebhookDeclarationInput = z.infer<typeof pluginWebhookDeclarat
  * @see PLUGIN_SPEC.md §11 — Agent Tools
  */
 export const pluginToolDeclarationSchema = z.object({
+  risk: z.enum(["read", "write", "destructive"]).optional(),
   name: z.string().min(1),
   displayName: z.string().min(1),
   description: z.string().min(1),

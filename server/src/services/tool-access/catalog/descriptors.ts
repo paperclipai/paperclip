@@ -45,14 +45,6 @@ export function normalizeToolDescriptor(tool: unknown): McpToolDescriptor | null
   };
 }
 
-// Match a verb anywhere it forms a name segment, not just at the leading edge.
-// Real MCP servers namespace and style tool names many ways:
-//   "github:create_issue", "notion:update_page", "slack:postMessage", "set_value".
-// A leading-anchor regex (/^(create|...)/) misses every namespaced/camelCase
-// form and silently classifies writes as read-only. We normalise camelCase to
-// snake_case first so "postMessage" -> "post_message", then match the verb when
-// it is delimiter- or word-bounded. This mirrors the gateway classifier in
-// tool-gateway.ts (inferToolRisk) so the two stay consistent.
 function verbMatches(toolName: string, verbs: string): boolean {
   const normalized = toolName
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")

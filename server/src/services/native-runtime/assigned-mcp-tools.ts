@@ -3,6 +3,9 @@ import type { Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { admitToolInputSchema, canonicalToolInputSchema, TOOL_INPUT_SCHEMA_MAX_BYTES } from "../../vendor/paperclip-runner/index.js";
 import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
+import { getRegisteredToolGateway } from "../tool-gateway-registry.js";
+
+export { registerToolGateway as registerAssignedMcpGateway } from "../tool-gateway-registry.js";
 
 type WorkMode = "standard" | "planning" | "ask" | "skill_test";
 type ToolDefinition = Record<string, unknown>;
@@ -51,27 +54,21 @@ function object(value: unknown): Record<string, unknown> {
 // Execution must use the app's configured gateway, including deployment
 // restrictions, OAuth refresh, and approval delivery. Never fall back to an
 // isolated gateway whose defaults differ from the running instance.
-const assignedMcpGateways = new WeakMap<Db, ToolGatewayService>();
-
-export function registerAssignedMcpGateway(db: Db, gateway: ToolGatewayService): void {
-  assignedMcpGateways.set(db, gateway);
-}
-
 export function getAssignedMcpGateway(db: Db): ToolGatewayService {
-  const gateway = assignedMcpGateways.get(db);
+  const gateway = getRegisteredToolGateway(db);
   if (!gateway) throw new Error("assigned_mcp_gateway_unavailable");
   return gateway;
 }
 
 /** No configured gateway means no authorized connection tools or instructions. */
 export async function resolveAssignedConnectionInstructionsForRun(db: Db, binding: { companyId: string; agentId: string; runId: string }) {
-  const gateway = assignedMcpGateways.get(db);
+  const gateway = getRegisteredToolGateway(db);
   return gateway ? gateway.resolveConnectionInstructionsForRun(binding) : null;
 }
 
 /** MCP Skills: approved skills of the agent's usable connections; none without a configured gateway. */
 export async function resolveMcpConnectionSkillsForRun(db: Db, binding: { companyId: string; agentId: string; runId: string }) {
-  const gateway = assignedMcpGateways.get(db);
+  const gateway = getRegisteredToolGateway(db);
   return gateway ? gateway.resolveConnectionSkillsForRun(binding) : null;
 }
 
@@ -141,7 +138,7 @@ async function admitAssignedToolSchema(key: string, schema: Record<string, unkno
   return outcome.ok ? { ok: true, schema: canonicalToolInputSchema(schema)!.schema } : outcome;
 }
 
-type AssignedTool = Readonly<{ name: string; displayName: string; description: string; risk: ToolGatewayDescriptor["risk"] }>;
+type AssignedTool = Readonly<{ name: string; displayName: string; description: string; risk: ToolGatewayDescriptor["risk"]; providerType: ToolGatewayDescriptor["providerType"] }>;
 type AssignedCatalogTool = Readonly<{ tool: AssignedTool; schema: Readonly<Record<string, unknown>>; definition: Readonly<ToolDefinition> }>;
 type AssignedCatalog = Readonly<{
   identity: string;
@@ -336,7 +333,7 @@ async function buildAssignedCatalog(identity: string, listing: readonly Assigned
   return Object.freeze({
     identity, bytes, tools,
     definitions: Object.freeze(entries.map(entry => entry.definition)),
-    readDefinitions: Object.freeze(entries.filter(entry => entry.tool.risk === "read").map(entry => entry.definition)),
+    readDefinitions: Object.freeze(entries.filter(entry => entry.tool.risk === "read" && entry.tool.providerType !== "paperclip_plugin").map(entry => entry.definition)),
     unavailable: deepFreeze(unavailable),
     unchecked: Object.freeze(unchecked),
   });
@@ -389,7 +386,7 @@ function createSessionRelease(key: string, holder: SharedCatalogEntry) {
 
 async function resolveAssignedCatalog(companyId: string | undefined, listing: readonly AssignedListingEntry[]) {
   const identity = JSON.stringify([companyId ?? null, listing.map(entry =>
-    [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.digest])]);
+    [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.tool.providerType, entry.digest])]);
   if (!companyId) {
     return {
       catalog: await buildAssignedCatalog(identity, listing),
@@ -459,7 +456,7 @@ export async function createAssignedMcpTools(input: {
     const serialized = JSON.stringify(raw);
     listing.push({
       name, raw, bytes: Buffer.byteLength(serialized, "utf8"), digest: sha256(serialized),
-      tool: Object.freeze({ name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk }),
+      tool: Object.freeze({ name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk, providerType: descriptor.providerType }),
     });
   }
   const { catalog, key: catalogKey, release, drop } = await resolveAssignedCatalog(input.companyId, listing);
@@ -474,7 +471,8 @@ export async function createAssignedMcpTools(input: {
         "assigned MCP tools whose input schema is over the compile budget are offered only through assigned-tool search");
     }
   }
-  const permits = (tool: Pick<ToolGatewayDescriptor, "risk">, mode: WorkMode = input.workMode ?? "standard") => mode === "standard" || tool.risk === "read";
+  const permits = (tool: Pick<ToolGatewayDescriptor, "risk" | "providerType">, mode: WorkMode = input.workMode ?? "standard") =>
+    mode === "standard" || (tool.risk === "read" && tool.providerType !== "paperclip_plugin");
   const overlong = [...tools.values()]
     .filter(entry => permits(entry.tool) && Buffer.byteLength(String(entry.definition.description ?? ""), "utf8") > RUNNER_TOOL_DESCRIPTION_MAX_BYTES)
     .map(entry => entry.tool.name);

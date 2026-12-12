@@ -99,7 +99,6 @@ import { getAppDefinitionForApplicationKey, isConnectorFeatureEnabled } from "@p
 import { connectionSourceSlug, pluginAppSlug } from "@paperclipai/shared";
 import { pluginAppCatalogFor } from "./plugin-app-catalog.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
-import { inferToolRisk } from "./tool-risk-inference.js";
 import { executePluginConnectionTool as executePluginConnectionWorkerTool, pluginCatalogEntryCurrent, pluginConnectionIdentity, pluginConnectionToolTimeoutMs, PLUGIN_CONNECTOR_UNAVAILABLE_CODE } from "./plugin-connector-runtime.js";
 import { requestConfirmationPayloadSchema } from "@paperclipai/shared";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -1874,7 +1873,7 @@ export function createToolGatewayService(
     return (pluginToolDispatcher?.listToolsForAgent() ?? []).map((tool) => ({
       ...tool,
       providerType: "paperclip_plugin" as const,
-      risk: inferToolRisk(tool.name),
+      risk: tool.risk ?? "destructive",
     }));
   }
 
@@ -12319,6 +12318,7 @@ export function createToolGatewayService(
     async listPluginToolsForAgent(input: {
       companyId: string;
       agentId: string;
+      runId?: string | null;
     }): Promise<AgentToolDescriptor[]> {
       await assertAgentInCompany(input.companyId, input.agentId);
       const allowed = await legacyPluginToolKeys(input.companyId, input.agentId);
@@ -12327,6 +12327,7 @@ export function createToolGatewayService(
           companyId: input.companyId,
           agentId: input.agentId,
           tool,
+          heartbeatRunId: input.runId,
         }),
       );
       const visibleTools = decisions
@@ -14062,6 +14063,23 @@ export function createToolGatewayService(
             toolName: storedInvocation.toolName,
           });
         }
+        const pluginDecisionInput = tool.providerType === "paperclip_plugin"
+          ? policyInputForTool({ session, tool, parameters: storedParameters })
+          : null;
+        const rejectPluginDenial = async (decisionInput: ToolAccessDecisionInput, accessDecision: ToolAccessDecision) => {
+          if (accessDecision.allowed || accessDecision.decision === "require_approval") return;
+          await policyService.writeAudit(decisionInput, accessDecision);
+          throw new ToolGatewayHttpError(
+            policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode,
+            { invocationId: storedInvocation.id, actionRequestId: actionRequest.id, tool: tool.name },
+          );
+        };
+        if (pluginDecisionInput) {
+          await rejectPluginDenial(
+            pluginDecisionInput,
+            await policyService.decide(pluginDecisionInput, { admittedInvocationId: storedInvocation.id }),
+          );
+        }
         const claimedAt = new Date();
         const [claimed] = await writeToolReviewChange(db, actionRequest.companyId, tx => tx
           .update(toolActionRequests)
@@ -14083,6 +14101,21 @@ export function createToolGatewayService(
             "Tool action request was already consumed",
             "action_already_consumed",
           );
+        }
+        if (pluginDecisionInput) {
+          const claim: ToolApprovalClaim = {
+            actionRequestId: claimed.id, invocationId: storedInvocation.id, claimedAt: claimed.updatedAt,
+          };
+          try {
+            if (tool.risk !== "read") await bindVerifiedApprovalArguments(storedInvocation, claim, storedParameters);
+            await rejectPluginDenial(
+              pluginDecisionInput,
+              await policyService.admitInvocation(pluginDecisionInput, storedInvocation.id, claim),
+            );
+          } catch (error) {
+            await releaseToolApproval(db, claim);
+            throw error;
+          }
         }
         await reflectToolActionInteractionLifecycle({
           actionRequestId: claimed.id,
