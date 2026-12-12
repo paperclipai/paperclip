@@ -1124,7 +1124,14 @@ async function waitForSettlingReusableLease(db: Db, input: {
           : and(sql`${environmentLeases.executionWorkspaceId} is null`, eq(environmentLeases.issueId, input.issueId!)),
         sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId}`,
         inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out"]),
-        sql`${heartbeatRuns.finishedAt} > now() - make_interval(secs => ${SETTLING_REUSABLE_LEASE_RECENT_MS / 1000})`,
+        or(
+          sql`${heartbeatRuns.finishedAt} > now() - make_interval(secs => ${SETTLING_REUSABLE_LEASE_RECENT_MS / 1000})`,
+          and(
+            eq(environmentLeases.status, "pending_cleanup"),
+            sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${SANDBOX_STOP_AND_RETAIN_KEY}`,
+            sql`${environmentLeases.metadata}->>'pendingCleanupInFlight' = 'true'`,
+          ),
+        ),
       )).limit(1);
     if (!settling || Date.now() >= deadline) return;
     await new Promise(resolve => setTimeout(resolve, 250));

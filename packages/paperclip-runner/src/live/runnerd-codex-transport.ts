@@ -5279,6 +5279,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       ? await this.#registerControlPlane(core, desired)
       : null;
     const previousRelease = this.#controlPlaneRelease;
+    const previousCheckpoint = this.#controlPlaneCheckpoint;
     let previousReleased = false;
     let activationStarted = false;
     try {
@@ -5426,6 +5427,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (!previousReleased) await previousRelease?.();
       previousReleased = true;
       this.#controlPlaneRelease = registration?.release ?? null;
+      this.#controlPlaneCheckpoint = registration?.checkpoint ?? null;
       this.#releaseEpisode = null;
       if (retainingSource) {
         core.enableSemanticInputDispatch(desired);
@@ -5436,7 +5438,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // The future route is ours from registration onward, including failures
       // in template construction, capability admission, and result waiting.
       // Keep the prior release owned by close until its handoff is confirmed.
-      if (!this.#closed) this.#controlPlaneRelease = previousReleased ? null : previousRelease;
+      if (!this.#closed) {
+        this.#controlPlaneRelease = previousReleased ? null : previousRelease;
+        this.#controlPlaneCheckpoint = previousReleased ? null : previousCheckpoint;
+      }
       await Promise.resolve()
         .then(() => registration?.release())
         .catch(() => undefined);
@@ -5444,6 +5449,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // Once the completed handoff is exposed, an activation failure makes
         // both routes unavailable; neither remains an ordinary-work owner.
         this.#controlPlaneRelease = null;
+        this.#controlPlaneCheckpoint = null;
         if (!previousReleased) {
           await Promise.resolve()
             .then(() => previousRelease?.())

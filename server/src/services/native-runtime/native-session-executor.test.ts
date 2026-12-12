@@ -26198,6 +26198,129 @@ describe("runnerd provider runtime wiring", () => {
       leaseOwner: "provider-owner", bootId: "backup-boot", generation: 1 }));
   });
 
+  it("binds an attached warm run's checkpoint callback to the newly attached run's lease and execution context", async () => {
+    const sharedSessionId = randomUUID();
+    const first: NativeExecutionInputV1 = { ...execution,
+      binding: { ...execution.binding, runId: randomUUID(), issueId: randomUUID(), executionWorkspaceId: randomUUID() },
+      session: { ...execution.session, normalizedSessionId: sharedSessionId, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } },
+    };
+    const second: NativeExecutionInputV1 = { ...first,
+      binding: { ...first.binding, runId: randomUUID() },
+    };
+    const checkpointRegistration = vi.spyOn(runnerCheckpoint, "nativeRunnerCheckpointRegistration")
+      .mockReturnValue(async () => undefined);
+    onTestFinished(() => { checkpointRegistration.mockRestore(); });
+    const buildMetadataStdout = JSON.stringify({
+      schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd",
+      packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
+      durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
+    });
+    let inspectingCheckpoint = false;
+    const makeRemoteExecute = (onInspect: () => never) => vi.fn(async (command: { args?: string[] }) => {
+      if (inspectingCheckpoint && command.args?.[1]?.includes("base64 <")) onInspect();
+      if (command.args?.[1]?.includes("runner-state.json")) {
+        const runnerState = {
+          runnerInstanceId: "warm-attach-runner",
+          runId: first.binding.runId,
+          normalizedSessionId: sharedSessionId,
+          lifecycle: "ready",
+          outbox: [],
+          pendingTerminalDelivery: null,
+          pendingProviderCleanup: null,
+          warmTransition: null,
+        };
+        return { exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify(runnerState)).toString("base64") };
+      }
+      return { exitCode: command.args?.[1]?.includes("base64") ? 1 : 0, timedOut: false, stderr: "", stdout:
+        command.args?.[0] === "--build-metadata" ? buildMetadataStdout
+          : command.args?.[0] === "--version" ? "codex-cli 0.170.0" : "" };
+    });
+    const firstOnLog = vi.fn(async () => undefined);
+    const secondOnLog = vi.fn(async () => undefined);
+    const firstExecute = makeRemoteExecute(() => { throw new Error("inspected-first-run-closure"); });
+    const secondExecute = makeRemoteExecute(() => { throw new Error("inspected-second-run-closure"); });
+    const controllerArtifact = join(isolatedStateDirectory, "warm-attach-checkpoint-runnerd");
+    await writeFile(controllerArtifact, "fixture bootstrap artifact");
+    await createRunnerdBackend({
+      db: leaseDb(first), execution: first, runnerInstanceId: "warm-attach-runner", onLog: firstOnLog,
+      runnerRemoteBinaryPath: controllerArtifact, runnerRemoteCodexPath: controllerArtifact,
+      controllerPersistence: { bootId: "warm-attach-boot" }, runnerIngressAuthorized: true,
+      runnerExecutionTarget: {
+        kind: "remote", transport: "sandbox", remoteCwd: "/workspace", environmentId: "environment",
+        leaseId: "lease-first", providerKey: "daytona", reusableLeaseConfigured: true,
+        sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "sandbox-warm" },
+        effectiveCapabilities: { runnerWebSocketIngress: true },
+        runner: { execute: firstExecute, syncIn: vi.fn(async () => undefined) },
+        getRunnerIngressEndpoint: async () => ({ kind: "authenticated_websocket", websocketUrl: "wss://sandbox.invalid/runner",
+          secretHeaders: [{ name: "Authorization", value: "fixture-ingress" }], generation: "1",
+          refresh: vi.fn(), close: vi.fn(async () => undefined) }),
+      } as never,
+    });
+    state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+    const options = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & {
+      controlPlaneRegistration: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["controlPlaneRegistration"]>;
+    };
+    const controller1 = new DurablePrpControlPlane({
+      stateDirectory: join(options.stateDirectory!, "control-plane"),
+      identity: options.prpIdentity! as ConstructorParameters<typeof DurablePrpControlPlane>[0]["identity"],
+      expectedRunnerVersion: "backup-fixture", expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    controller1.queueCommand("run.prepare", {});
+    controller1.queueCommand("session.open", { reuse: "same_session" });
+    const registration1 = await options.controlPlaneRegistration(controller1);
+    onTestFinished(async () => { await registration1.release(); await controller1.stop(); });
+    await mkdir(join(options.stateDirectory!, "runner"), { recursive: true });
+    await writeFile(join(options.stateDirectory!, "runner", "runner-state.json"), JSON.stringify(
+      durableRunnerState(options.prpIdentity as Record<string, unknown>, "suspended"),
+    ));
+    const db2 = leaseDb(first, { phase: "committed", resultId: "prior-ok" }, {}, [], { nativeExecutionInput: first }, "succeeded");
+    const ordinarySelect2 = db2.select.bind(db2);
+    db2.select = ((fields?: Record<string, unknown>) => ({ from: (table: unknown) => {
+      if (table === environmentLeases) {
+        const rows = [{ metadata: { remoteCwd: "/workspace" }, status: "released", providerLeaseId: "sandbox-warm",
+          companyId: second.binding.companyId, heartbeatRunId: first.binding.runId }];
+        const query = { then: Promise.resolve(rows).then.bind(Promise.resolve(rows)), where: () => query, limit: () => query };
+        return query;
+      }
+      return ordinarySelect2(fields as never).from(table as never);
+    } })) as unknown as Db["select"];
+    await createRunnerdBackend({
+      db: db2, execution: second, runnerInstanceId: "warm-attach-runner", onLog: secondOnLog,
+      runnerRemoteBinaryPath: controllerArtifact, runnerRemoteCodexPath: controllerArtifact,
+      controllerPersistence: { bootId: "warm-attach-boot" }, runnerIngressAuthorized: true,
+      runnerExecutionTarget: {
+        kind: "remote", transport: "sandbox", remoteCwd: "/workspace", environmentId: "environment",
+        leaseId: "lease-second", providerKey: "daytona", reusableLeaseConfigured: true,
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox-warm" },
+        effectiveCapabilities: { runnerWebSocketIngress: true },
+        runner: { execute: secondExecute, syncIn: vi.fn(async () => undefined) },
+        getRunnerIngressEndpoint: async () => ({ kind: "authenticated_websocket", websocketUrl: "wss://sandbox.invalid/runner",
+          secretHeaders: [{ name: "Authorization", value: "fixture-ingress" }], generation: "1",
+          refresh: vi.fn(), close: vi.fn(async () => undefined) }),
+      } as never,
+    });
+    const controller2 = new DurablePrpControlPlane({
+      stateDirectory: join(options.stateDirectory!, "control-plane-second"),
+      identity: options.prpIdentity! as ConstructorParameters<typeof DurablePrpControlPlane>[0]["identity"],
+      expectedRunnerVersion: "backup-fixture", expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    const attachedIdentity = {
+      ...(options.prpIdentity as NonNullable<Parameters<typeof options.controlPlaneRegistration>[1]>),
+      runId: second.binding.runId,
+    };
+    let registration2: Awaited<ReturnType<typeof options.controlPlaneRegistration>> | undefined;
+    onTestFinished(async () => { await registration2?.release(); await controller2.stop(); });
+    registration2 = await options.controlPlaneRegistration(controller2, attachedIdentity);
+    inspectingCheckpoint = true;
+    await expect(registration2.checkpoint!("settled")).rejects.toThrow("inspected-second-run-closure");
+    expect(secondExecute).toHaveBeenCalled();
+    expect(firstExecute).not.toHaveBeenCalledWith(expect.objectContaining({
+      args: expect.arrayContaining([expect.stringContaining("base64 <")]),
+    }));
+    expect(secondOnLog).toHaveBeenCalledWith("stderr", expect.stringContaining("transport mode=provider_ingress state=connecting"));
+    expect(firstOnLog).not.toHaveBeenCalledWith("stderr", expect.stringContaining("inspected-second-run-closure"));
+  });
+
   it.each([true, false])("restores a migrated warm backup into a created lease only for its exact session (matching: %s)", async matching => {
     const remoteCwd = join(isolatedStateDirectory, "remote");
     const current: NativeExecutionInputV1 = { ...execution,
@@ -26315,12 +26438,17 @@ describe("runnerd provider runtime wiring", () => {
     ["an idle warm source had provider work after the backup", "none", "matching", true, false, "idle_warm"],
     ["an idle warm source stamp names another backup", "none", "foreign", false, false, "idle_warm"],
     ["another run claimed the idle warm source first", "none", "matching", false, false, "idle_warm_claim_lost"],
+    // Regression: warm-window expiry moved the reusable lease to pending_cleanup
+    // with sandboxStopAndRetain (e.g. sitting in retry backoff), so the next run
+    // got a created lease and failed backup_without_reusable_lease.
+    ["a warm-window-expired source is in pending_cleanup with sandboxStopAndRetain", "none", "matching", false, true, "warm_window_expired"],
     // Old-saved/new-resumed: the next run resumes the created lease that the failed
     // run left without any harness state. It takes the backup under the same proof.
     ["a resumed lease never held the session and the warm source is idle", "none", "matching", false, true, "resumed_idle_warm"],
     ["a resumed lease lost the state the backup came from", "none", "matching", false, false, "resumed_own_source"],
-  ] as const)("restores a warm backup into a created lease only when %s", async (_label, terminationState, stampKind, laterProviderWork, restores, hold?: "settled_hold" | "unconfirmed_hold" | "idle_warm" | "idle_warm_export_pending" | "idle_warm_run_active" | "idle_warm_claim_lost" | "resumed_idle_warm" | "resumed_own_source") => {
+  ] as const)("restores a warm backup into a created lease only when %s", async (_label, terminationState, stampKind, laterProviderWork, restores, hold?: "settled_hold" | "unconfirmed_hold" | "idle_warm" | "idle_warm_export_pending" | "idle_warm_run_active" | "idle_warm_claim_lost" | "warm_window_expired" | "resumed_idle_warm" | "resumed_own_source") => {
     const restoreHold = hold === "settled_hold" || hold === "unconfirmed_hold";
+    const warmWindowExpired = hold === "warm_window_expired";
     const idleWarm = !!hold && !restoreHold;
     const resumed = hold === "resumed_idle_warm" || hold === "resumed_own_source";
     const targetProviderLeaseId = hold === "resumed_own_source" ? "prior-sandbox" : "sandbox-created";
@@ -26338,9 +26466,9 @@ describe("runnerd provider runtime wiring", () => {
     const confirmedAt = new Date().toISOString();
     const sourceLease = (manifestSha256: string) => ({
       id: "source-lease", companyId: current.binding.companyId, heartbeatRunId: "source-run", provider: "daytona",
-      providerLeaseId: "prior-sandbox", status: idleWarm ? "retained" : restoreHold ? "released" : "expired", cleanupStatus: "success",
+      providerLeaseId: "prior-sandbox", status: warmWindowExpired ? "pending_cleanup" : idleWarm ? "retained" : restoreHold ? "released" : "expired", cleanupStatus: warmWindowExpired ? "failed" : "success",
       leasePolicy: restoreHold ? "retain_on_failure" : "reuse_by_environment",
-      acquiredAt: new Date(Date.now() - 60_000), releasedAt: idleWarm ? null : new Date(Date.now() + 1_000), expiresAt: null,
+      acquiredAt: new Date(Date.now() - 60_000), releasedAt: idleWarm && !warmWindowExpired ? null : new Date(Date.now() + 1_000), expiresAt: null,
       metadata: {
         nativeHarnessBackup: { schema: "paperclip.native-harness-backup-stamp.v2", normalizedSessionId: current.session.normalizedSessionId,
           runnerInstanceId, sessionScopeSha256: "a".repeat(64), sourceProviderLeaseId: "prior-sandbox",
@@ -26351,6 +26479,15 @@ describe("runnerd provider runtime wiring", () => {
           remoteExecutionTermination: { schema: "paperclip.remote-termination.v1", companyId: current.binding.companyId,
             runId: "source-run", leaseId: "source-lease", provider: "daytona", providerLeaseId: "prior-sandbox",
             state: terminationState, confirmedAt } }),
+        ...(warmWindowExpired ? {
+          sandboxStopAndRetain: {
+            schema: "paperclip.sandbox-stop-and-retain.v1", requestId: "warm-stop-req",
+            companyId: current.binding.companyId, runId: "source-run", leaseId: "source-lease",
+            provider: "daytona", providerLeaseId: "prior-sandbox", pluginId: "daytona-plugin",
+            warmWindowExpired: true,
+          },
+          pendingCleanupInFlight: false,
+        } : {}),
         // The exact row the hold left: marker, stop-and-retain receipt, no reuse.
         ...(restoreHold ? { pluginId: "daytona-plugin",
           workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", runId: "source-run" } } : {}),

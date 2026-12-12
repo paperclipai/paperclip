@@ -7077,4 +7077,155 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect(rows.find((row) => row.id === healthyLease.id)?.status).toBe("released");
     expect(rows.find((row) => row.id === failingLease.id)?.status).toBe("active");
   });
+
+  it("waits for an in-flight warm-window-expired stop-and-retain cleanup even after 2 minutes since finishedAt and resumes it", async () => {
+    const seeded = await seedReusablePluginSandboxLease("paperclip_runner");
+    await environmentService(db).releaseLease(seeded.reusableLease.id, "expired");
+    const call = vi.fn(async (_pluginId: string, method: string) => {
+      if (method === "environmentAcquireLease") {
+        return {
+          providerLeaseId: "warm-window-lease",
+          metadata: {
+            provider: "fake-plugin",
+            image: "fake:test",
+            timeoutMs: 1234,
+            reuseLease: true,
+            remoteCwd: "/workspace",
+          },
+        };
+      }
+      if (method === "environmentResumeLease") {
+        return {
+          providerLeaseId: "warm-window-lease",
+          metadata: {
+            provider: "fake-plugin",
+            image: "fake:test",
+            timeoutMs: 1234,
+            reuseLease: true,
+            remoteCwd: "/workspace",
+            resumedLease: true,
+          },
+        };
+      }
+      throw new Error(`Unexpected plugin method: ${method}`);
+    });
+    const runtimeWithPlugin = environmentRuntimeService(db, {
+      pluginWorkerManager: {
+        isRunning: () => true,
+        call,
+        getWorker: () => ({
+          supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease"],
+        }),
+      } as unknown as PluginWorkerManager,
+    });
+    const acquireInput = {
+      companyId: seeded.companyId,
+      environment: seeded.environment,
+      issueId: null,
+      agentId: seeded.agentId,
+      adapterType: "paperclip_runner",
+      persistedExecutionWorkspace: {
+        id: seeded.executionWorkspaceId,
+        mode: "shared_workspace" as const,
+      },
+    };
+    const initial = await runtimeWithPlugin.acquireRunLease({
+      ...acquireInput,
+      heartbeatRunId: seeded.runId,
+    });
+    const lease = initial.lease;
+    // Mark prior run as finished 8 minutes ago (outside the 2-minute recent window).
+    await db.update(heartbeatRuns).set({
+      status: "succeeded",
+      finishedAt: new Date(Date.now() - 8 * 60_000),
+    }).where(eq(heartbeatRuns.id, seeded.runId));
+
+    const attemptId = randomUUID();
+    const requestId = randomUUID();
+    await db.update(environmentLeases).set({
+      status: "pending_cleanup",
+      cleanupStatus: "failed",
+      failureReason: "sandbox_stop_pending",
+      metadata: {
+        ...lease.metadata,
+        sandboxStopAndRetain: {
+          schema: "paperclip.sandbox-stop-and-retain.v1",
+          requestId,
+          companyId: seeded.companyId,
+          runId: seeded.runId,
+          leaseId: lease.id,
+          provider: lease.provider,
+          providerLeaseId: lease.providerLeaseId,
+          pluginId: seeded.pluginId,
+          warmWindowExpired: true,
+        },
+        pendingCleanupAttemptId: attemptId,
+        pendingCleanupInFlight: true,
+        pendingCleanupLeaseExpiresAtMs: Date.now() + 60_000,
+      },
+    }).where(eq(environmentLeases.id, lease.id));
+
+    const nextRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: nextRunId,
+      companyId: seeded.companyId,
+      agentId: seeded.agentId,
+      issueId: null,
+      invocationSource: "automation",
+      status: "running",
+      nextEventSeq: 1,
+    });
+
+    // Settle the in-flight stop-and-retain cleanup shortly after acquireRunLease begins.
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
+    let settlePromise: Promise<void> | undefined;
+    settleTimer = setTimeout(() => {
+      settlePromise = (async () => {
+        const [current] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
+        if (!current) return;
+        const { sandboxStopAndRetain: _stopIntent, pendingCleanupAttemptId: _attempt, ...restMetadata } =
+          (current.metadata ?? {}) as Record<string, unknown>;
+        await db.update(environmentLeases).set({
+          status: "released",
+          cleanupStatus: "success",
+          failureReason: null,
+          metadata: {
+            ...restMetadata,
+            pendingCleanupInFlight: false,
+            remoteExecutionTermination: {
+              schema: "paperclip.remote-termination.v1",
+              companyId: seeded.companyId,
+              runId: seeded.runId,
+              leaseId: lease.id,
+              provider: lease.provider,
+              providerLeaseId: lease.providerLeaseId,
+              state: "stopped",
+              confirmedAt: new Date().toISOString(),
+            },
+          },
+        }).where(eq(environmentLeases.id, lease.id));
+      })().catch(() => {});
+    }, 300);
+
+    let acquired: Awaited<ReturnType<typeof runtimeWithPlugin.acquireRunLease>>;
+    try {
+      acquired = await runtimeWithPlugin.acquireRunLease({
+        ...acquireInput,
+        heartbeatRunId: nextRunId,
+      });
+    } finally {
+      if (settleTimer) clearTimeout(settleTimer);
+      await settlePromise;
+    }
+
+    expect(acquired.lease.providerLeaseId).toBe(lease.providerLeaseId);
+    expect(acquired.lease.metadata?.sandboxLeaseAcquisition).toEqual({ outcome: "resumed" });
+    expect(call.mock.calls.filter(([, method]) => method === "environmentAcquireLease")).toHaveLength(1);
+    expect(call).toHaveBeenCalledWith(
+      seeded.pluginId,
+      "environmentResumeLease",
+      expect.objectContaining({ providerLeaseId: lease.providerLeaseId }),
+      expect.any(Number),
+    );
+  });
 });
