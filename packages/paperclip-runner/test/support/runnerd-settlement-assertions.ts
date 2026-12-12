@@ -240,6 +240,7 @@ export async function verifyMissingHomeFailure(ctx: {
         "authenticatedThreadId", "processId", "processGroupId", "failedStage",
         "directChildExitObserved", "exitCode", "signal", "processTreeRetired",
         ...(fact === intent ? ["beforeSpawn"] : []),
+        ...(fact === initializationFailed ? ["definitelyRejected"] : []),
       ].sort());
       expect(fact).toMatchObject({
         schema: "paperclip.provider_startup.v1",
@@ -276,7 +277,7 @@ export async function verifyMissingHomeFailure(ctx: {
     expect(initializationFailed).toMatchObject({
       phase: "initialization_failed", failedStage: "thread_open",
       processId: spawned!.processId, processGroupId: spawned!.processId,
-      directChildExitObserved: true,
+      directChildExitObserved: true, definitelyRejected: true,
     });
     expect(dead(Number(spawned!.processId))).toBe(true);
     expect(appendEvent.mock.calls.filter(([event]) =>
