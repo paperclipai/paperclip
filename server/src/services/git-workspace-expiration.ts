@@ -10,6 +10,8 @@ import { createIssueGitRemoteAuthProvider } from "./git-credentials.js";
 import type { StorageService } from "../storage/types.js";
 import { TASK_DIRECTORY_RETENTION_KEY } from "./isolated-task-directory-snapshot.js";
 import { currentRestorePointSnapshot, RestorePointSkip, type RestorePointLimits } from "./git-restore-point.js";
+import { findRegenerableWorkspaceDirs } from "./workspace-compaction.js";
+import { PROJECT_REPOSITORIES_DIR } from "@paperclipai/adapter-utils/git-workspace-sync";
 import { abandonGitRestorePoint, abandonGitRestorePointsByKey, activateGitRestorePoints, restorePointHistoryUnchanged, restorePointSnapshotMatches, storeGitRestorePoint } from "./git-restore-point-storage.js";
 import { withIsolatedRepositorySourceLock, verifiedRecordedIsolatedRemoteSource } from "./isolated-remote-workspace-source.js";
 import { retainCurrentWorkspaceSource } from "./workspace-source-lock.js";
@@ -86,6 +88,65 @@ const RESTORE_POINT_RELAXABLE = new Set(["dirty_or_untracked_files", "unique_ign
   "unique_reflog_commits", "upstream_commit_unverified", "unpushed_managed_checkout"]);
 const CHECKOUT_RESTORE_POINT_RELAXABLE = new Set(["dirty_or_untracked_files", "unpushed_managed_checkout", "unique_ignored_files",
   "unique_original_head", "unique_reflog_commits"]);
+
+export const UNRESOLVABLE_GIT_EXPIRATION_SKIP_REASONS = new Set([
+  "missing_source_issue", "not_linked_worktree", "custom_git_metadata", "isolated_remote",
+  "unproven_source_ownership", "unproven_workspace_ownership", "unproven_worktree_admin",
+  "unproven_managed_checkout", "unowned_nested_worktree_branch",
+  "uncommitted_git_message", "unsupported_commit_message", "unsupported_base_refs",
+  "unsupported_filesystem_entry", "unsupported_git_storage", "unsupported_index_flags",
+  "unsupported_local_git_config", "unsupported_local_git_state", "unsupported_managed_checkout_refs",
+  "unsupported_submodules", "unsupported_worktree_fetch_head",
+  "unknown_base_git_files", "unknown_base_trash", "unknown_git_storage_file", "unknown_managed_checkout",
+  "unknown_worktree_git_files", "unknown_worktree_git_logs", "unknown_worktree_trash",
+  "unsafe_base_trash", "unsafe_worktree_path",
+  "unreachable_base_objects", "unreachable_managed_checkout_objects",
+]);
+
+const GIT_IN_PROGRESS_STATE_FILES = ["shallow", "shallow.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+  "BISECT_LOG", "rebase-apply", "rebase-merge", "sequencer"];
+
+export async function gitWorkspaceHasProtectedLocalContent(cwd: string, signal?: AbortSignal): Promise<boolean> {
+  try {
+    if ((await gitCacheCommand(cwd, ["status", "--porcelain=v1", "--untracked-files=all", "-z"], signal)).length) return true;
+    if ((await gitCacheCommand(cwd, ["ls-files", "-v"], signal)).split("\n").some(line => /^[a-zS] /.test(line))) return true;
+    if (/^160000 /m.test(await gitCacheCommand(cwd, ["ls-tree", "-r", "HEAD"], signal))) return true;
+    const ignored = (await gitCacheCommand(cwd, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], signal))
+      .split("\0").filter(Boolean);
+    if (ignored.length) {
+      const regenerable = await findRegenerableWorkspaceDirs(cwd, { signal });
+      for (const file of ignored) {
+        if (file === ".claude/settings.local.json") continue;
+        if (file.startsWith(`${PROJECT_REPOSITORIES_DIR}/`)) return true;
+        if (!regenerable.some(dir => file.startsWith(`${dir}/`))) return true;
+      }
+    }
+    const original = await gitCacheCommand(cwd, ["rev-parse", "--verify", "ORIG_HEAD"], signal).catch(() => "");
+    if (original.trim() && await gitCacheCommand(cwd, ["merge-base", "--is-ancestor", original.trim(), "HEAD"], signal)
+      .then(() => false, () => true)) return true;
+    if ((await gitCacheCommand(cwd, ["for-each-ref", "--format=%(refname)", "refs/stash", "refs/replace"], signal)).trim()) return true;
+    const reflog = await gitCacheCommand(cwd, ["reflog", "show", "--format=%H", "HEAD"], signal).catch(() => "");
+    for (const commit of new Set(reflog.split("\n").filter(Boolean))) {
+      const ancestor = await gitCacheCommand(cwd, ["merge-base", "--is-ancestor", commit, "HEAD"], signal)
+        .then(() => true, () => false);
+      if (!ancestor) return true;
+    }
+    const gitDir = (await gitCacheCommand(cwd, ["rev-parse", "--absolute-git-dir"], signal)).trim();
+    const common = (await gitCacheCommand(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal)).trim();
+    for (const root of new Set([gitDir, common])) {
+      for (const name of GIT_IN_PROGRESS_STATE_FILES) {
+        const present = await fs.lstat(path.join(root, name)).then(() => true, (error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return false;
+          throw error;
+        });
+        if (present) return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
 
 type CheckoutRestorePointNeed = { headOnRemote: boolean; path: string; repoUrl: string };
 
