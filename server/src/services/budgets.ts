@@ -754,7 +754,10 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       const observed = observations[index];
       if (hardStopReached(policy, observed)) {
         await createIncidentIfNeeded(policy, "hard", observed);
-        await pauseAndCancelScopeForBudget(policy, !scope.budgetHeld);
+        await pauseAndCancelScopeForBudget(
+          policy,
+          policy.metric === "attempted_runs" ? false : !scope.budgetHeld,
+        );
         if (unpricedUsageBlocks(policy, observed)) {
           return { scopeType, scopeId, scopeName: scope.name, cause, reason: `${title} cannot start work because recorded usage has no reliable price.` };
         }
@@ -853,7 +856,13 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
     const observations = prepared ? policies.map(policy => prepared.observations[prepared.policies.findIndex(row => row.id === policy.id)])
       : await computeObservedSpends(db, policies, now);
     for (const [index, policy] of policies.entries()) {
-      await applyThresholdTransitions(policy, observations[index], true);
+      if (policy.metric === "attempted_runs") {
+        // Attempted-run caps gate new starts in recordRunAttempt and must not
+        // pause or cancel an already-admitted in-flight run during background evaluation.
+        await applyThresholdTransitions(policy, observations[index], false, false);
+      } else {
+        await applyThresholdTransitions(policy, observations[index], true);
+      }
     }
     // A final receipt or price correction can reduce a partial observation.
     // Release only this scope's budget-owned hold after all its policies agree.
@@ -1223,6 +1232,23 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           .returning({ id: budgetRunAttempts.id });
         if (updated.length > 0) return;
       }
+      // Fast-path companies without an active attempted-run cap so pre-lease
+      // failures do not accumulate unbounded rows in budget_run_attempts.
+      const candidatePolicies = await db
+        .select({ id: budgetPolicies.id })
+        .from(budgetPolicies)
+        .where(
+          and(
+            eq(budgetPolicies.companyId, companyId),
+            eq(budgetPolicies.isActive, true),
+            eq(budgetPolicies.metric, "attempted_runs"),
+            sql`${budgetPolicies.amount} > 0`,
+            budgetPoliciesForRun(companyId, input.agentId, input.projectId ?? null),
+          ),
+        )
+        .limit(1);
+      if (candidatePolicies.length === 0) return;
+
       await db.insert(budgetRunAttempts).values({
         companyId,
         agentId: input.agentId,
@@ -1559,8 +1585,7 @@ export async function nextBudgetReconciliationAt(db: Db): Promise<Date | null> {
       eq(budgetPolicies.metric, "attempted_runs"),
       inArray(budgetPolicies.windowKind, [...ROLLING_WINDOW_KINDS]),
       or(budgetOwnedScope, openIncidentScope),
-    ))
-    .limit(50);
+    ));
   if (rollingHeld.length > 0) {
     const now = new Date();
     const observations = await computeObservedSpends(db, rollingHeld, now);

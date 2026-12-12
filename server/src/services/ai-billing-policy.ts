@@ -47,7 +47,15 @@ export const PAID_AI_API_KEY_ENV_VARS = [
 const PAID_CLOUD_ROUTING_FLAG_ENV_VARS = [
   "CLAUDE_CODE_USE_BEDROCK",
   "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+  "GOOGLE_GENAI_USE_VERTEXAI",
 ] as const;
+
+const HOST_FALLBACK_KEYS_BY_ADAPTER: Record<string, readonly string[]> = {
+  codex_local: ["OPENAI_API_KEY", "CODEX_API_KEY"],
+  claude_local: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+  paperclip_runner: ["OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+};
 
 function isTruthyEnvFlag(value: unknown): boolean {
   if (typeof value !== "string") return false;
@@ -115,14 +123,17 @@ export async function assertCompanyAiBillingPolicyAllowsRunEnv(
   const foundRoutingFlag = !foundKey
     ? PAID_CLOUD_ROUTING_FLAG_ENV_VARS.find((key) => isTruthyEnvFlag(env[key]))
     : undefined;
-  // Only apply Codex host fallback check for codex_local runs so unrelated host
-  // OpenAI keys do not block Claude/Gemini paperclip_runner subscriptions.
+  // Check adapter-specific host env keys when not explicitly blanked (managed
+  // subscription connections blank AI_AUTH_ENV_KEYS in prepareManagedAiRuntime).
+  const adapterHostKeys = options.adapterType
+    ? HOST_FALLBACK_KEYS_BY_ADAPTER[options.adapterType]
+    : undefined;
   const hostFallbackKey =
     !foundKey &&
     !foundRoutingFlag &&
     options.hostEnv &&
-    options.adapterType === "codex_local"
-      ? (["OPENAI_API_KEY", "CODEX_API_KEY"] as const).find((key) => {
+    adapterHostKeys
+      ? adapterHostKeys.find((key) => {
           const explicit = env[key];
           if (explicit === "") return false;
           const hostVal = options.hostEnv?.[key];

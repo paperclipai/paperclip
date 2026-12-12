@@ -323,6 +323,15 @@ describeEmbeddedPostgres("budget guardrails: attempted-run cap, emergency stop, 
       const reservation = await reserveRunBudget(db, companyId, run1Id, null);
       expect(reservation.runId).toBe(run1Id);
 
+      // Reconciling the scope after attempt #1 fills the cap must NOT cancel
+      // the already-admitted in-flight run.
+      await budgets.reconcileScope(companyId, "agent", agentId);
+      const [run1AfterEval] = await db
+        .select({ status: heartbeatRuns.status })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, run1Id));
+      expect(run1AfterEval?.status).toBe("running");
+
       // Attempt #2 is blocked pre-lease
       const run2Id = randomUUID();
       await db.insert(heartbeatRuns).values({ id: run2Id, companyId, agentId, status: "queued" });
@@ -332,6 +341,33 @@ describeEmbeddedPostgres("budget guardrails: attempted-run cap, emergency stop, 
         triggerKind: "manual",
       });
       expect(attempt2.allowed).toBe(false);
+
+      // Rolling windows are rejected on non-attempted_runs metrics
+      await expect(
+        budgets.upsertPolicy(
+          companyId,
+          {
+            scopeType: "company",
+            scopeId: companyId,
+            metric: "billed_cents",
+            windowKind: "rolling_24h",
+            amount: 1000,
+          },
+          "user-1",
+        ),
+      ).rejects.toMatchObject({ status: 422 });
+
+      // Companies without any attempted_runs policy do not accumulate pre-lease rows
+      const capless = await seedCompanyAndAgent();
+      await budgets.markRunAttemptPreLeaseFailed(capless.companyId, {
+        agentId: capless.agentId,
+        triggerKind: "manual",
+      });
+      const caplessRows = await db
+        .select({ id: budgetRunAttempts.id })
+        .from(budgetRunAttempts)
+        .where(eq(budgetRunAttempts.companyId, capless.companyId));
+      expect(caplessRows).toHaveLength(0);
     });
   });
 
@@ -711,6 +747,43 @@ describeEmbeddedPostgres("budget guardrails: attempted-run cap, emergency stop, 
         status: 422,
         details: { code: AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE },
       });
+
+      // Truthy cloud routing flags block; explicit falsy "0" does not block
+      await expect(
+        assertCompanyAiBillingPolicyAllowsRunEnv(db, companyId, { CLAUDE_CODE_USE_BEDROCK: "0" }),
+      ).resolves.toBeUndefined();
+      await expect(
+        assertCompanyAiBillingPolicyAllowsRunEnv(db, companyId, { CLAUDE_CODE_USE_BEDROCK: "1" }),
+      ).rejects.toMatchObject({
+        status: 422,
+        details: { code: AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE },
+      });
+      await expect(
+        assertCompanyAiBillingPolicyAllowsRunEnv(db, companyId, { CLAUDE_CODE_USE_FOUNDRY: "true" }),
+      ).rejects.toMatchObject({
+        status: 422,
+        details: { code: AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE },
+      });
+      // Host ANTHROPIC_API_KEY blocks claude_local unless explicitly blanked
+      await expect(
+        assertCompanyAiBillingPolicyAllowsRunEnv(
+          db,
+          companyId,
+          {},
+          { hostEnv: { ANTHROPIC_API_KEY: "sk-ant-host" }, adapterType: "claude_local" },
+        ),
+      ).rejects.toMatchObject({
+        status: 422,
+        details: { code: AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE },
+      });
+      await expect(
+        assertCompanyAiBillingPolicyAllowsRunEnv(
+          db,
+          companyId,
+          { ANTHROPIC_API_KEY: "" },
+          { hostEnv: { ANTHROPIC_API_KEY: "sk-ant-host" }, adapterType: "claude_local" },
+        ),
+      ).resolves.toBeUndefined();
 
       // 5. Updating policy to allow_paid via PATCH /api/companies/:companyId persists and allows paid billing
       const patchRes = await request(app)
