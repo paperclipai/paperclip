@@ -13,6 +13,7 @@ import {
   companyMemberships,
   createDb,
   inboxDismissals,
+  issueApprovals,
   issueThreadInteractions,
   issues,
 } from "@paperclipai/db";
@@ -24,6 +25,7 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { attentionRoutes } from "../routes/attention.js";
 import { attentionService } from "../services/attention.js";
+import { resolveAttentionCardAudience } from "../services/attention-receipts.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ATTENTION_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalUrl ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
@@ -218,6 +220,48 @@ describeEmbeddedPostgres("attention audience service (PAP-749 task 1a)", () => {
     // No user-visible change in `all`: Scott still sees Dotta's instigated card (it has no addressee),
     // exactly as before PAP-749. Only an interaction addressed to another user stays hidden.
     expect(audienceOf(items, dottaInstigated)).toEqual({ kind: "user", userId: DOTTA, reason: "instigator" });
+  });
+
+  it("routes an otherwise unassigned agent approval to the sole active company user who can act", async () => {
+    const { companyId, workerId } = await seedCompany("APP");
+    const approvalId = randomUUID();
+    const issueId = await insertIssue({ companyId, createdByAgentId: workerId, assigneeAgentId: workerId });
+    const memberships = [
+      { companyId, principalType: "user", principalId: SCOTT, status: "active", membershipRole: "owner" },
+      { companyId, principalType: "user", principalId: DOTTA, status: "inactive", membershipRole: "operator" },
+      { companyId, principalType: "agent", principalId: workerId, status: "active" },
+    ];
+    await db.insert(companyMemberships).values(memberships);
+    await db.insert(approvals).values({
+      id: approvalId, companyId, type: "request_board_approval", status: "pending",
+      requestedByAgentId: workerId, payload: { title: "Ship it" },
+    });
+    await db.insert(issueApprovals).values({ companyId, approvalId, issueId });
+    const source = { sourceKind: "approval" as const, sourceId: approvalId };
+    const ownerAudience = { kind: "user", userId: SCOTT, reason: "escalation_owner" };
+
+    const mine = await list(companyId, SCOTT, "mine");
+    expect(audienceOf(mine.items, approvalId)).toEqual(ownerAudience);
+    expect(audienceOf((await list(companyId, SCOTT, "unassigned")).items, approvalId)).toBeNull();
+    expect((await attentionService(db).summary(companyId, { userId: SCOTT })).deskBadgeCount).toBe(1);
+    expect(await resolveAttentionCardAudience(db, companyId, source)).toMatchObject({ audience: ownerAudience });
+
+    await db.update(companyMemberships).set({ status: "active" })
+      .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, DOTTA)));
+    expect(audienceOf((await list(companyId, SCOTT, "unassigned")).items, approvalId))
+      .toEqual({ kind: "pool", userId: null, reason: "none" });
+    expect((await attentionService(db).summary(companyId, { userId: SCOTT })).deskBadgeCount).toBe(0);
+
+    await db.update(companyMemberships).set({ membershipRole: "viewer" })
+      .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, DOTTA)));
+    expect(audienceOf((await list(companyId, SCOTT, "mine")).items, approvalId)).toEqual(ownerAudience);
+    expect((await attentionService(db).summary(companyId, { userId: SCOTT })).deskBadgeCount).toBe(1);
+    expect(await resolveAttentionCardAudience(db, companyId, source)).toMatchObject({ audience: ownerAudience });
+
+    await db.update(companyMemberships).set({ status: "inactive" })
+      .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, SCOTT)));
+    expect(audienceOf((await list(companyId, DOTTA, "unassigned")).items, approvalId))
+      .toEqual({ kind: "pool", userId: null, reason: "none" });
   });
 
   it("keeps an interaction addressed to another user hidden in every view (pre-PAP-749 behaviour)", async () => {
