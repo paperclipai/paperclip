@@ -591,8 +591,11 @@ export async function resolveExecutionRunAdapterConfig(input: {
     for (const key of input.trustedEnvSecretKeys ?? []) secretKeys.add(key);
   }
   if (!input.managedAiCredentials && input.db) {
+    // Only local-host execution targets inherit the server's process.env;
+    // remote targets (sandbox, ssh, plugin drivers) receive only configured env.
+    const inheritsHostEnv = !input.environmentDriver || input.environmentDriver === "local";
     await assertCompanyAiBillingPolicyAllowsRunEnv(input.db, input.companyId, parseObject(resolvedConfig.env), {
-      hostEnv: process.env,
+      hostEnv: inheritsHostEnv ? process.env : undefined,
       adapterType: input.adapterType,
     });
   }

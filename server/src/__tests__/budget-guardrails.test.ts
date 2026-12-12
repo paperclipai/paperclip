@@ -784,6 +784,39 @@ describeEmbeddedPostgres("budget guardrails: attempted-run cap, emergency stop, 
           { hostEnv: { ANTHROPIC_API_KEY: "sk-ant-host" }, adapterType: "claude_local" },
         ),
       ).resolves.toBeUndefined();
+      // Remote execution targets (sandbox / ssh) do not inherit the server's hostEnv
+      const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
+      process.env.ANTHROPIC_API_KEY = "sk-ant-server-host";
+      try {
+        await expect(
+          resolveExecutionRunAdapterConfig({
+            db,
+            companyId,
+            agentId,
+            adapterType: "claude_local",
+            environmentDriver: "sandbox",
+            executionRunConfig: { env: {} },
+            projectEnv: null,
+            secretsSvc: {
+              collectMissingRuntimeBindings: vi.fn(async () => []),
+              collectMissingAdapterConfigRuntimeBindings: vi.fn(async () => []),
+              resolveAdapterConfigForRuntime: vi.fn(async (_companyId, config) => ({
+                config: { ...config, env: {} },
+                secretKeys: new Set<string>(),
+                manifest: [],
+              })),
+              resolveEnvBindings: vi.fn(async () => ({
+                env: {},
+                secretKeys: new Set<string>(),
+                manifest: [],
+              })),
+            },
+          }),
+        ).resolves.toBeDefined();
+      } finally {
+        if (prevAnthropicKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+        else process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
+      }
 
       // 5. Updating policy to allow_paid via PATCH /api/companies/:companyId persists and allows paid billing
       const patchRes = await request(app)
