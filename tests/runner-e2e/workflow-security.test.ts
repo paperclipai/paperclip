@@ -150,9 +150,12 @@ describe("public repository paid workflow security", () => {
         expect(nodeBootstrapStep, name).toContain("uses: actions/setup-node@");
         expect(nodeBootstrapStep, name).not.toContain("cache: pnpm");
 
-        const nodeVersionMatch = nodeBootstrapStep.match(
-          /^\s*node-version:\s*["']?(\d+)(?:\.(\d+))?/mu,
-        );
+        const nodeVersionFile = nodeBootstrapStep.match(/^\s*node-version-file:\s*["']?([^\s"']+)/mu)?.[1];
+        if (nodeVersionFile) expect(nodeVersionFile, name).toBe(".nvmrc");
+        const nodeVersion = nodeVersionFile
+          ? (await readFile(path.join(repositoryRoot, nodeVersionFile), "utf8")).trim()
+          : nodeBootstrapStep.match(/^\s*node-version:\s*["']?([^\s"']+)/mu)?.[1] ?? "";
+        const nodeVersionMatch = nodeVersion.match(/^(\d+)(?:\.(\d+))?/u);
         expect(nodeVersionMatch, name).not.toBeNull();
         const nodeMajor = Number(nodeVersionMatch![1]);
         const nodeMinor = Number(nodeVersionMatch![2] ?? 0);

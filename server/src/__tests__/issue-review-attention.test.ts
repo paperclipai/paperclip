@@ -260,8 +260,11 @@ describeEmbeddedPostgres("issue review attention", () => {
     expect(byId.get(interactionIssueId)?.paths).toEqual(expect.arrayContaining([
       expect.objectContaining({ kind: "interaction", responder: "Review Agent" }),
     ]));
+    expect(byId.get(approvalIssueId)?.paths).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "approval", responder: "Eligible approver" }),
+    ]));
     expect(byId.get(humanOnlyInteractionIssueId)?.paths).toEqual(expect.arrayContaining([
-      expect.objectContaining({ kind: "interaction", responder: "Board" }),
+      expect.objectContaining({ kind: "interaction", responder: "Eligible responder" }),
     ]));
   });
 

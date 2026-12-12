@@ -100,10 +100,10 @@ function pluginControlPage(path: string): [string, string] | null {
 // Every plugin management route is board-only, so a denial on any one of them
 // (often the list an agent reads first) also answers the plugin's other management steps.
 const PLUGIN_ROUTE = /^\/plugins(?:\/|$)/;
-const PLUGIN_ADMINISTRATION_SCOPE = "Plugin management is board-only throughout: listing, installing, configuring (including choosing a secret for a plugin setting), enabling, disabling, upgrading and removing plugins have no agent route either.";
+const PLUGIN_ADMINISTRATION_SCOPE = "Plugin management is user-only throughout: listing, installing, configuring (including choosing a secret for a plugin setting), enabling, disabling, upgrading and removing plugins have no agent route either.";
 
 const ENVIRONMENT_ROUTE = /^\/(?:companies\/[^/]+\/)?environments(?:\/|$)|^\/environment-(?:leases|custom-image-setup-sessions)(?:\/|$)/;
-const ENVIRONMENT_ADMINISTRATION_SCOPE = "Execution environments are board-only throughout: listing computers, reading which coding harnesses they support, testing (probing) them and changing them have no agent route either.";
+const ENVIRONMENT_ADMINISTRATION_SCOPE = "Execution environments are user-only throughout: listing computers, reading which coding harnesses they support, testing (probing) them and changing them have no agent route either.";
 function environmentControlPage(path: string): [string, string] | null {
   if (!ENVIRONMENT_ROUTE.test(path) || getHiddenSettings().has("instance.environments")) return null;
   return ["environment settings", "/<prefix>/company/settings/instance/environments"];
@@ -131,7 +131,7 @@ function boardControlPage(req: Request) {
  * action to the person instead of searching other routes for one that does not exist.
  */
 export function boardAccessRequired(req: Request, controlPage?: BoardControlPage) {
-  if (req.actor.type !== "agent") return forbidden("Board access required");
+  if (req.actor.type !== "agent") return forbidden("User access required");
   const page = controlPage ?? boardControlPage(req);
   const deniedPath = deniedApiPath(req);
   const scope = PLUGIN_ROUTE.test(deniedPath) ? `${PLUGIN_ADMINISTRATION_SCOPE} `
@@ -139,9 +139,9 @@ export function boardAccessRequired(req: Request, controlPage?: BoardControlPage
   const where = page
     ? `They can do it in the Paperclip web app: link [Open ${page[0]}](${page[1]}), with this conversation's company prefix as <prefix>.`
     : "They can do it in the Paperclip web app or with their own board credentials. Link a page only if you already know its route; do not search for one.";
-  return forbidden("Board access required", {
+  return forbidden("User access required", {
     code: BOARD_ACCESS_REQUIRED_CODE,
-    remediation: `This action is board-only by design and this denial is final: no agent credential, tool or other API route can do it, so do not search for one. Stop working on this step and reply now: tell the person that a board user must do it. ${scope}${where}`,
+    remediation: `This action is user-only by design and this denial is final: no agent credential, tool or other API route can do it, so do not search for one. Stop working on this step and reply now: tell the person that a user must do it. ${scope}${where}`,
   });
 }
 
@@ -198,7 +198,7 @@ export function assertBoardOrAgent(req: Request) {
     assertBoardOrgAccess(req);
     return;
   }
-  throw forbidden("Board or agent access required");
+  throw forbidden("User or agent access required");
 }
 
 export function assertInstanceAdmin(req: Request) {

@@ -205,6 +205,16 @@ path. Dot stop holds remain unsupported because that owner has no completed
 worker-stop receipt. Grok Bot shares Dot tables but has independent routine and
 dispatch/recovery obligations; even revoked Grok bindings retain their blocker.
 
+A tenant with OpenAI Dot enabled can pass the MCP front door check once Cloud
+acknowledges the current `hosted-dot-v1` client and device mirror and the tenant
+records the cutover for the same stack, instance, and origin. The existing
+transaction-triggered mirror worker publishes and retires this profile. A missing
+or stale acknowledgement, pending legacy device authorization, or unsupported
+Grok Bot transport still blocks sleep. The cutover keeps new Dot device mints
+under Cloud admission and allows pre-cutover requests already in progress to
+finish through their original owner. Bound grants, event delivery, active
+assignments, and pending retries still pass their existing sleep checks.
+
 Action/provider variants without an established receipt proof remain blocked.
 This includes Photon notice lineage and unqualified legacy action results,
 adapter-managed runtime resources, and active persistent transports. These

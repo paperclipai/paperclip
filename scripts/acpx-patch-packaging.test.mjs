@@ -208,7 +208,7 @@ test("published Claude bridge pins its qualified SDK and provider dependency clo
   assert.deepEqual(installManifest.overrides["@agentclientprotocol/claude-agent-acp@0.73.0"], {
     "@anthropic-ai/claude-agent-sdk": "0.3.328",
     "@agentclientprotocol/sdk": "1.4.0",
-    zod: "4.4.3",
+    zod: "4.6.7",
   });
 });
 

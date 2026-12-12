@@ -7,6 +7,10 @@ import test from "node:test";
 
 const repoRoot = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 const releaseWorkflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+const canaryFinalizeWorkflow = readFileSync(
+  new URL("../.github/workflows/canary-finalize.yml", import.meta.url),
+  "utf8",
+);
 
 function workflowVerifyBudget() {
   return {
@@ -70,6 +74,94 @@ case "$PNPM_MODE" in
   tlog-always-fails)
     echo "npm error code TLOG_CREATE_ENTRY_ERROR"
     echo "npm error error creating tlog entry - (409) an equivalent entry already exists in the transparency log with UUID abc"
+    exit 1
+    ;;
+  tlog-500-then-success)
+    attempts=0
+    if [ -f "$FAKE_STATE_DIR/pnpm-attempts" ]; then
+      read -r attempts < "$FAKE_STATE_DIR/pnpm-attempts"
+    fi
+    attempts=$((attempts + 1))
+    echo "$attempts" > "$FAKE_STATE_DIR/pnpm-attempts"
+    if [ "$attempts" -le 2 ]; then
+      echo "npm error code TLOG_CREATE_ENTRY_ERROR"
+      echo "npm error error creating tlog entry - (500) unexpected result from transparency log"
+      exit 1
+    fi
+    echo "published after transient rekor recovery"
+    exit 0
+    ;;
+  tlog-502-until-no-provenance)
+    case " $* " in
+      *" --provenance=false "*)
+        echo "published without provenance after rekor outage"
+        exit 0
+        ;;
+      *)
+        echo "npm error code TLOG_CREATE_ENTRY_ERROR"
+        echo "npm error error creating tlog entry - (502) Bad Gateway"
+        exit 1
+        ;;
+    esac
+    ;;
+  tlog-500-then-duplicate)
+    case " $* " in
+      *" --provenance=false "*)
+        echo "published without provenance after duplicate"
+        exit 0
+        ;;
+    esac
+    if [ ! -f "$FAKE_STATE_DIR/pnpm-500" ]; then
+      touch "$FAKE_STATE_DIR/pnpm-500"
+      echo "npm error code TLOG_CREATE_ENTRY_ERROR"
+      echo "npm error error creating tlog entry - (500) unexpected result from transparency log"
+      exit 1
+    fi
+    echo "npm error code TLOG_CREATE_ENTRY_ERROR"
+    echo "npm error error creating tlog entry - (409) an equivalent entry already exists in the transparency log with UUID abc"
+    exit 1
+    ;;
+  tlog-400-failure)
+    echo "npm error code TLOG_CREATE_ENTRY_ERROR"
+    echo "npm error error creating tlog entry - (400) Bad Request"
+    exit 1
+    ;;
+  tlog-network-then-success)
+    attempts=0
+    if [ -f "$FAKE_STATE_DIR/pnpm-net-attempts" ]; then
+      read -r attempts < "$FAKE_STATE_DIR/pnpm-net-attempts"
+    fi
+    attempts=$((attempts + 1))
+    echo "$attempts" > "$FAKE_STATE_DIR/pnpm-net-attempts"
+    if [ "$attempts" -eq 1 ]; then
+      echo "npm error code TLOG_CREATE_ENTRY_ERROR"
+      echo "npm error error creating tlog entry - ETIMEDOUT"
+      exit 1
+    fi
+    if [ "$attempts" -eq 2 ]; then
+      echo "npm error code TLOG_CREATE_ENTRY_ERROR"
+      echo "npm error error creating tlog entry - socket hang up"
+      exit 1
+    fi
+    echo "published after transient tlog network recovery"
+    exit 0
+    ;;
+  tlog-network-until-no-provenance)
+    case " $* " in
+      *" --provenance=false "*)
+        echo "published without provenance after tlog network outage"
+        exit 0
+        ;;
+      *)
+        echo "npm error code TLOG_CREATE_ENTRY_ERROR"
+        echo "npm error error creating tlog entry - fetch failed"
+        exit 1
+        ;;
+    esac
+    ;;
+  network-without-tlog-code)
+    echo "npm error code ETIMEDOUT"
+    echo "npm error request to https://registry.npmjs.org/ failed, reason: socket hang up"
     exit 1
     ;;
   non-tlog-failure)
@@ -143,6 +235,34 @@ if [ "$1" = "publish" ]; then
       echo "npm error code TLOG_CREATE_ENTRY_ERROR"
       echo "npm error error creating tlog entry - (409) an equivalent entry already exists in the transparency log with UUID abc"
       exit 1
+      ;;
+    tlog-500-then-success)
+      attempts=0
+      if [ -f "$FAKE_STATE_DIR/npm-attempts" ]; then
+        read -r attempts < "$FAKE_STATE_DIR/npm-attempts"
+      fi
+      attempts=$((attempts + 1))
+      echo "$attempts" > "$FAKE_STATE_DIR/npm-attempts"
+      if [ "$attempts" -le 2 ]; then
+        echo "npm error code TLOG_CREATE_ENTRY_ERROR"
+        echo "npm error error creating tlog entry - (500) unexpected result from transparency log"
+        exit 1
+      fi
+      echo "published after transient rekor recovery"
+      exit 0
+      ;;
+    tlog-502-until-no-provenance)
+      case " $* " in
+        *" --provenance=false "*)
+          echo "published without provenance after rekor outage"
+          exit 0
+          ;;
+        *)
+          echo "npm error code TLOG_CREATE_ENTRY_ERROR"
+          echo "npm error error creating tlog entry - (502) Bad Gateway"
+          exit 1
+          ;;
+      esac
       ;;
     non-tlog-failure)
       echo "npm error code E500"
@@ -308,6 +428,135 @@ test("publish_package_to_npm does not retry stable publishes without provenance"
   assert.doesNotMatch(result.calls, /--provenance=false/);
 });
 
+test("publish_package_to_npm retries transient 5xx tlog failures with provenance and backoff", () => {
+  for (const distTag of ["nightly", "latest"]) {
+    const result = runPublishHelper({ pnpmMode: "tlog-500-then-success", distTag });
+
+    assert.equal(result.status, 0, result.output);
+    assert.equal(
+      result.calls.match(new RegExp(`^pnpm publish --no-git-checks --tag ${distTag} --access public$`, "gm"))?.length,
+      3,
+    );
+    assert.deepEqual(
+      result.calls.split("\n").filter((call) => call.startsWith("sleep ")),
+      ["sleep 15", "sleep 30"],
+    );
+    assert.doesNotMatch(result.calls, /--provenance=false/);
+    assert.doesNotMatch(result.calls, /npm view/);
+  }
+});
+
+test("publish_package_to_npm falls back without provenance on nightly/canary after repeated transient tlog 5xx", () => {
+  for (const [distTag, publishTool] of [
+    ["nightly", "pnpm"],
+    ["canary", "npm"],
+  ]) {
+    const result = runPublishHelper({ pnpmMode: "tlog-502-until-no-provenance", distTag, publishTool });
+
+    assert.equal(result.status, 0, result.output);
+    assert.deepEqual(
+      result.calls.split("\n").filter((call) => call.startsWith("sleep ")),
+      ["sleep 15", "sleep 30", "sleep 45"],
+    );
+    assert.match(result.calls, /^npm view @paperclipai\/example@1\.2\.3 version$/m);
+    assert.match(result.calls, /--provenance=false/);
+  }
+});
+
+test("publish_package_to_npm fails closed on beta/latest when transient tlog 5xx persists", () => {
+  for (const distTag of ["beta", "latest"]) {
+    const result = runPublishHelper({ pnpmMode: "tlog-502-until-no-provenance", distTag });
+
+    assert.notEqual(result.status, 0);
+    assert.equal(
+      result.calls.match(new RegExp(`^pnpm publish --no-git-checks --tag ${distTag} --access public$`, "gm"))?.length,
+      4,
+    );
+    assert.deepEqual(
+      result.calls.split("\n").filter((call) => call.startsWith("sleep ")),
+      ["sleep 15", "sleep 30", "sleep 45"],
+    );
+    assert.match(result.calls, /^npm view @paperclipai\/example@1\.2\.3 version$/m);
+    assert.doesNotMatch(result.calls, /--provenance=false/);
+  }
+});
+
+test("publish_package_to_npm hands off to duplicate tlog handling if a transient retry hits 409", () => {
+  const result = runPublishHelper({ pnpmMode: "tlog-500-then-duplicate", distTag: "nightly" });
+
+  assert.equal(result.status, 0, result.output);
+  assert.deepEqual(
+    result.calls.split("\n").filter((call) => call.startsWith("sleep ")),
+    ["sleep 15"],
+  );
+  assert.match(result.calls, /^npm view @paperclipai\/example@1\.2\.3 version$/m);
+  assert.match(
+    result.calls,
+    /^pnpm publish --no-git-checks --tag nightly --access public --provenance=false$/m,
+  );
+});
+
+test("publish_package_to_npm does not retry non-5xx tlog client errors", () => {
+  const result = runPublishHelper({ pnpmMode: "tlog-400-failure", distTag: "nightly" });
+
+  assert.notEqual(result.status, 0);
+  assert.equal(result.calls.match(/^pnpm publish /gm)?.length, 1);
+  assert.doesNotMatch(result.calls, /^sleep /m);
+  assert.doesNotMatch(result.calls, /--provenance=false/);
+});
+
+test("publish_package_to_npm retries transient tlog network errors with provenance and backoff", () => {
+  const result = runPublishHelper({ pnpmMode: "tlog-network-then-success", distTag: "nightly" });
+
+  assert.equal(result.status, 0, result.output);
+  assert.equal(
+    result.calls.match(/^pnpm publish --no-git-checks --tag nightly --access public$/gm)?.length,
+    3,
+  );
+  assert.deepEqual(
+    result.calls.split("\n").filter((call) => call.startsWith("sleep ")),
+    ["sleep 15", "sleep 30"],
+  );
+  assert.doesNotMatch(result.calls, /--provenance=false/);
+  assert.doesNotMatch(result.calls, /npm view/);
+});
+
+test("publish_package_to_npm applies bounded provenance fallback to persistent tlog network errors", () => {
+  for (const distTag of ["canary", "nightly"]) {
+    const result = runPublishHelper({ pnpmMode: "tlog-network-until-no-provenance", distTag });
+
+    assert.equal(result.status, 0, result.output);
+    assert.equal(
+      result.calls.match(new RegExp(`^pnpm publish --no-git-checks --tag ${distTag} --access public$`, "gm"))?.length,
+      4,
+    );
+    assert.deepEqual(
+      result.calls.split("\n").filter((call) => call.startsWith("sleep ")),
+      ["sleep 15", "sleep 30", "sleep 45"],
+    );
+    assert.match(result.calls, /^npm view @paperclipai\/example@1\.2\.3 version$/m);
+    assert.match(result.calls, /--provenance=false/);
+  }
+
+  const stable = runPublishHelper({ pnpmMode: "tlog-network-until-no-provenance", distTag: "latest" });
+  assert.notEqual(stable.status, 0);
+  assert.equal(
+    stable.calls.match(/^pnpm publish --no-git-checks --tag latest --access public$/gm)?.length,
+    4,
+  );
+  assert.doesNotMatch(stable.calls, /--provenance=false/);
+});
+
+test("publish_package_to_npm rejects network errors without TLOG_CREATE_ENTRY_ERROR", () => {
+  const result = runPublishHelper({ pnpmMode: "network-without-tlog-code", distTag: "nightly" });
+
+  assert.notEqual(result.status, 0);
+  assert.equal(result.calls.match(/^pnpm publish /gm)?.length, 1);
+  assert.doesNotMatch(result.calls, /^sleep /m);
+  assert.doesNotMatch(result.calls, /npm view/);
+  assert.doesNotMatch(result.calls, /--provenance=false/);
+});
+
 test("wait_for_npm_package_versions confirms registry visibility after a publish", () => {
   const result = runPublishHelper({
     pnpmMode: "success",
@@ -345,10 +594,10 @@ test("wait_for_npm_package_versions polls every package concurrently", () => {
   assert.match(result.output, /@paperclipai\/beta@1\.2\.3 is registry-visible/);
 });
 
-test("the workflow budget tolerates the observed 15-minute 20-second registry delay", () => {
+test("the workflow budget tolerates the observed 56-minute 5-second registry delay", () => {
   const budget = workflowVerifyBudget();
   assert.ok(budget.verifyDelaySeconds > 0);
-  const delayedCheck = Math.ceil((15 * 60 + 20) / budget.verifyDelaySeconds) + 1;
+  const delayedCheck = Math.ceil((56 * 60 + 5) / budget.verifyDelaySeconds) + 1;
   const result = runPublishHelper({
     pnpmMode: "success",
     waitForRegistry: true,
@@ -395,7 +644,7 @@ test("the workflow budget fails closed after the last registry check", () => {
   assert.equal(result.calls.match(/^sleep /gm)?.length, budget.verifyAttempts - 1);
 });
 
-test("every publish job budgets for build time, four delayed packages and the install deadline", () => {
+test("every publish job budgets for build time, concurrent visibility polling and the install deadline", () => {
   const { verifyAttempts, verifyDelaySeconds } = workflowVerifyBudget();
   const pollingSeconds = (verifyAttempts - 1) * verifyDelaySeconds;
   const releaseScript = readFileSync(new URL("./release.sh", import.meta.url), "utf8");
@@ -403,15 +652,22 @@ test("every publish job budgets for build time, four delayed packages and the in
   assert.ok(installDeadlineSeconds > 0);
 
   for (const [job, requiredSeconds] of [
-    ["publish_canary", 30 * 60 + 4 * pollingSeconds],
-    ["publish_nightly", 30 * 60 + 4 * pollingSeconds + installDeadlineSeconds],
-    ["publish_beta", 30 * 60 + 4 * pollingSeconds + installDeadlineSeconds],
-    ["publish_stable", 30 * 60 + 4 * pollingSeconds + installDeadlineSeconds],
+    ["publish_canary", 30 * 60 + pollingSeconds],
+    ["publish_nightly", 30 * 60 + pollingSeconds + installDeadlineSeconds],
+    ["publish_beta", 30 * 60 + pollingSeconds + installDeadlineSeconds],
+    ["publish_stable", 30 * 60 + pollingSeconds + installDeadlineSeconds],
   ]) {
     const body = releaseWorkflow.split(`\n  ${job}:\n`)[1]?.split(/\n  [a-z_]+:\n/)[0] ?? "";
     const timeoutMinutes = Number(body.match(/^    timeout-minutes: (\d+)$/m)?.[1]);
     assert.ok(timeoutMinutes * 60 > requiredSeconds, `${job} must leave time beyond build, polling and the install deadline`);
   }
+
+  const confirmBody = canaryFinalizeWorkflow.split("\n  confirm_canary:\n")[1]?.split(/\n  [a-z_]+:\n/)[0] ?? "";
+  const confirmTimeoutMinutes = Number(confirmBody.match(/^    timeout-minutes: (\d+)$/m)?.[1]);
+  assert.ok(
+    confirmTimeoutMinutes * 60 > pollingSeconds + installDeadlineSeconds,
+    "confirm_canary must leave time beyond concurrent polling and the install deadline",
+  );
 });
 
 function canaryNumberFixture({ commits, publishedVersions, shallow = false }) {

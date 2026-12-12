@@ -5,11 +5,11 @@ import { chatCatalogCases } from "./chat-catalog-registry.js";
 import { chatCatalogScenarios } from "./chat-catalog-inventory.js";
 import { validChatCatalogHumanCounts, chatCatalogHumanHistoryMatches } from "./chat-catalog-contract.js";
 
-it("loads all 242 actual lazy declarations through the admission loaders without executing fixtures", async () => {
-  expect(chatCatalogCases).toHaveLength(242);
+it("loads all 234 actual lazy declarations through the admission loaders without executing fixtures", async () => {
+  expect(chatCatalogCases).toHaveLength(234);
   expect([...chatCatalogCases.map(row => row.scenarioId), "tasks.create-backlog", "tasks.delegate-announcement"].sort())
     .toEqual(chatCatalogScenarios.map(row => row.id).sort());
-  expect(await validateChatCatalogConsistency()).toEqual({ descriptorCount: 242, fixtureCallbacksInvoked: 0 });
+  expect(await validateChatCatalogConsistency()).toEqual({ descriptorCount: 234, fixtureCallbacksInvoked: 0 });
 });
 it("rejects actual declaration drift before any fixture callback executes", async () => {
   const descriptor = chatCatalogCases.find(row => row.scenarioId === "agents.hire-denied")!;

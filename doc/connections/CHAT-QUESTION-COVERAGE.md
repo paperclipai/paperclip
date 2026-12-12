@@ -20,7 +20,7 @@ its existing implementation is broken.
 | GitHub | Not yet indexed | Audit all applicable question paths, including comment replies and authenticated handoffs; no qualification claim here. |
 | Discord | Not yet indexed | Audit all applicable question paths; no qualification claim here. |
 | Microsoft Teams | Not yet indexed | Audit all applicable question paths; no qualification claim here. |
-| Telegram | Not yet indexed | Audit all applicable question paths; no qualification claim here. |
+| Telegram | [December 10, 2026 baseline](#telegram-december-10-2026) | All eleven core experiences (Q01–Q11), 5-step setup wizard, `/connect` self-service linking, long-polling transport, server restart recovery, and removal cleanup observed live in Telegram Desktop against a local candidate; limited scope below. |
 | Speko | Not yet indexed | Establish applicable conversational paths and equivalents for controls; no qualification claim here. |
 | AgentMail | Not yet indexed | Include email reply and authenticated handoff behavior; no qualification claim here. |
 | iMessage Photon | Not yet indexed | Audit all applicable question paths; no qualification claim here. |
@@ -114,6 +114,64 @@ record and must not be hidden by this core-case scorecard.
 **Cleanup:** restored the QA app's original callbacks, closed temporary callback
 and read-only preview tunnels, and removed temporary local credential copies.
 The read-only preview exercised navigation, not a connection permission grant.
+
+## Telegram: December 10, 2026
+
+Reference implementation and review:
+[PR #24217](https://github.com/paperclipai/paperclip/pull/24217) (issue `PAP-8003`).
+Captures were collected live in **Telegram Desktop (Linux x86_64)** on `:99`
+against a local Paperclip candidate running in `long_polling` mode (embedded
+PostgreSQL, no public HTTPS tunnel, `PAPERCLIP_PUBLIC_URL=http://127.0.0.1:3142`)
+with an isolated disposable `@BotFather` bot (`@paperclip_qa_pap8003_bot`) and a
+deterministic local `process` agent fixture (`Maya`).
+
+**Scope:** real Telegram Desktop DM with `@paperclip_qa_pap8003_bot`, live 5-step
+Chromium setup wizard (`?resume=` persistence, client/server token validation,
+512×512 bot avatar step, `/connect` live account detection + one-click link + DM
+confirmation, live first-DM detection, Settings `"Allowed Chats & Groups"`, and
+Access `"Invite people"` modal), `/status` / `/new` / `/close` commands, server
+restart polling-offset recovery, pause/resume/remove lifecycle (`deleteMyCommands`
+confirmed empty via live Telegram API), secret leakage audit across logs/API, and
+all eleven Q01–Q11 interaction cases. Every Q01–Q11 case was visually inspected
+across unanswered, answering/toggled/validation-error, and settled states and
+correlated with persisted Paperclip DB records.
+
+| ID | Path exercised in Telegram Desktop | Observed functional result | Good / best feasible | Scope notes |
+| --- | --- | --- | --- | --- |
+| Q01 | Prompt card + bound direct reply (`reply_to_message`) | Pass | ✓ / ✓ | Prompt, description, help text, and starting text shown; direct reply saved exact text and settled card in place. Also verified supersession settlement (`Expired: replaced by a newer request`). |
+| Q02 | Direct inline choice buttons (3 options) | Pass | ✓ / ✓ | Descriptions and `(recommended)` visible; one-tap selection saved `optionIds` and triggered a single continuation wake; settled label retained. |
+| Q03 | Paginated inline keyboard (10 options, 6/page) | Pass | ✓ / ✓ | Page 1 (`Next (2/2) →`) updated keyboard in place to Page 2 (`← Previous (1/2)`); selected option 9 (`reg_9`); settled label retained. |
+| Q04 | Stateful `☐`/`☑` toggle buttons + explicit **Submit answer** | Pass | ✓ / ✓ | Empty submit rejected cleanly (remained `pending`); toggled two options in place (`☑ Web`, `☑ iOS`); saved both labels and settled in place. |
+| Q05 | Choice buttons + **Other…** bound reply prompt | Pass | ✓ / ✓ | Clicking **Other…** posted a direct-reply prompt; replying `"CockroachDB"` saved `otherText` and settled the original card in place. |
+| Q06 | Bound direct reply with regex validation (`^v\d+\.\d+\.\d+$`) | Pass | ✓ / ✓ | Invalid reply `"not-semver"` returned an inline validation error and kept the question open; corrected reply `"v2.5.0"` saved and settled in place. |
+| Q07 | Native inline **Accept** / **Reject** buttons | Pass | ✓ / ✓ | Ordinary confirmation accepted in 1 tap; settled in place to `Accepted`. Governed and reason-required handoff paths verified in Postgres integration tests. |
+| Q08 | Stateful `☐`/`☑` checklist toggles + **Save checks** / **Reject** | Pass | ✓ / ✓ | Pre-checked default (`☑ Staging`) and `Select 1–2` bounds visible; toggled `Canary` and saved exact `["staging", "canary"]`; settled to `Saved checks: Staging; Canary`. |
+| Q09 | Published item-verdicts card + Paperclip resolution + in-place settlement | Pass | ✓ / ✓ | Both items and descriptions rendered in Telegram; resolving via Paperclip API settled the Telegram card in place with each item's verdict (`Webhook + long-polling: approve`, `Dedicated setup wizard: approve`). |
+| Q10 | Multi-proposal `☐`/`☑` toggles + **Create selected** / **Dismiss** | Pass | ✓ / ✓ | Toggled first task (`☑ Publish Telegram operator guide`), clicked **Create selected**, created child issue `TEL-4`, skipped unselected task, and settled card in place to `Created: TEL-4 — Publish Telegram operator guide`. |
+| Q11 | Connection request card + native **Not now** decline | Pass | ✓ / ✓ | Explained requesting agent (`Maya`) and service (`Notion`); clicking **Not now** settled to `Declined: Notion. No access was granted.` with `status: "rejected"` and zero connection grant. |
+
+**Remaining scope:**
+- **Localhost URL buttons:** Because the local candidate ran on
+  `http://127.0.0.1:3142` and Telegram rejects non-public/localhost inline URL
+  buttons, Paperclip safely omitted external `Open in Paperclip` / `Review` URL
+  buttons in the localhost run. HTTPS inline URL buttons for Q01, Q03, Q05, Q06,
+  Q07 (governed), Q09, Q10, and Q11 are covered by automated Postgres integration
+  tests (`server/src/__tests__/chat-channels/telegram-parity-and-questions.integration.test.ts`),
+  and should be re-checked on a public HTTPS Cloud/staging deployment.
+- **Groups, forum topics, webhooks & live models:** Live Desktop testing focused
+  on DM long-polling with a deterministic agent fixture; group `/task@<bot>`,
+  forum supergroup topics, supergroup chat-ID migration, webhook secret-token
+  delivery, and concurrent multi-click CAS/retry edge cases are covered by the
+  five Telegram Postgres integration suites (`telegram-*.integration.test.ts`).
+- **Live QA finding fixed during E2E:** Discovered and fixed a Playwright/ARIA
+  label collision on the wizard token help button (`aria-label` matched
+  `getByLabel("Bot token")`), renaming it to `"BotFather API token instructions"`.
+
+**Cleanup:** archived the local QA endpoint via `POST /api/chat-endpoints/:id/setup`
+(`{ action: "remove" }`), confirmed `getMyCommands` returned `[]` and
+`getWebhookInfo.url` was `""`, confirmed zero bot-token leaks across server logs
+and API responses, stopped the isolated dev server, and deleted temporary local
+credentials and embedded DB files.
 
 ### Lessons behind the quality bar
 

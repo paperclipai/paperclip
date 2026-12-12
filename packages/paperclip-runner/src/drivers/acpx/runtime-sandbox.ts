@@ -33,6 +33,8 @@ import {
 } from "node:path";
 
 import { createSanitizedAcpxSpawnInput } from "./environment.js";
+import { ANTIGRAVITY_CLI_TOKEN_DIR } from "./antigravity-auth.js";
+import { antigravityUsePaidCredits } from "./antigravity-swarm-route.js";
 import { cursorInstructionBinding } from "./cursor-instructions.js";
 import { CLAUDE_SELF_SCHEDULING_TOOLS, claudePaperclipPermissionRules } from "./permission-policy.js";
 import type { QualifiedAcpxAgent } from "./qualified-profiles.js";
@@ -456,6 +458,10 @@ export async function prepareAcpxRuntimeSandbox(input: {
     const profile = await ensurePrivateDirectory(join(agentHomeDirectory, "antigravity-acp"), agentHomeDirectory);
     const method = input.environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET ? "oauth-personal" : "gemini-api-key";
     await writePrivateFile(join(profile, "settings.json"), `${JSON.stringify({ auth: { type: method } })}\n`);
+    if (method === "oauth-personal") {
+      const cliProfile = await ensurePrivateDirectory(join(agentHomeDirectory, ANTIGRAVITY_CLI_TOKEN_DIR), agentHomeDirectory);
+      await writePrivateFile(join(cliProfile, "settings.json"), `${JSON.stringify({ useG1Credits: antigravityUsePaidCredits(input.environment) })}\n`);
+    }
   } : undefined;
   if (input.agent === "grok") {
     // Native project rules merge with global rules. Ask rules win over project

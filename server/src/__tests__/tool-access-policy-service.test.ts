@@ -829,7 +829,7 @@ describeEmbeddedPostgres("tool access policy service", () => {
       name: "Review writes",
       policyType: "require_approval",
       selectors: { toolName: "send_email" },
-      description: "Writes require board review.",
+      description: "Writes require review.",
     }).returning().then((rows) => rows[0]!);
     const input = {
       companyId: company.id,

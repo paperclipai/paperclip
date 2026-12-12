@@ -8,14 +8,19 @@ import {
   companies,
   createDb,
   applyPendingMigrations,
+  executionWorkspaces,
+  executionWorkspaceSnapshots,
   heartbeatRuns,
   issueApprovals,
+  issueComments,
   issueRecoveryActions,
   issues,
+  workspaceOperations,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
 } from "@paperclipai/db";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "../services/native-runtime/native-agent-blocker.js";
 import { taskInterruptionPresentations } from "../services/task-interruption-presentation.js";
+import { REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION } from "../services/remote-workspace-snapshot-archive.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
@@ -393,6 +398,238 @@ describe.skipIf(!support.supported)("task interruption query plans and sub-phase
       });
       expect(continuedPhases).toContain("fresh_continuation");
       expect(continued.get(failedWithApproval!.id)).toMatchObject({ state: "working", canRetry: false });
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("batches restore_holds in O(1) queries with indexed generic plans and zero seq scans across workspace_operations, environment_leases, and heartbeat_run_events", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const otherAgentId = randomUUID();
+    const now = Date.now();
+    await db.insert(companies).values({ id: companyId, name: "Restore holds plan proof", issuePrefix: `RH${companyId.slice(0, 5)}` });
+    await db.insert(agents).values([
+      { id: agentId, companyId, name: "Agent A", adapterType: "paperclip_runner" },
+      { id: otherAgentId, companyId, name: "Agent B", adapterType: "paperclip_runner" },
+    ]);
+
+    // 1. Active blocked saved-work hold -> restore_holds clears canRetry and sets workspace_repair_required
+    const [blockedHold] = await db.insert(issues).values({ companyId, title: "Blocked restore hold", status: "in_progress", assigneeAgentId: agentId }).returning();
+    const blockedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: blockedRunId, companyId, agentId, nativeIssueId: blockedHold!.id, issueId: blockedHold!.id,
+      scopeKind: "issue", runtimeMode: "native", status: "failed", errorCode: "adapter_failed",
+      createdAt: new Date(now - 60_000), finishedAt: new Date(now - 50_000), contextSnapshot: { issueId: blockedHold!.id },
+      runnerProfileJson: { nativeWorkspaceSync: { state: "prepared" } },
+    });
+    await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: blockedHold!.id, kind: "active_run_watchdog", status: "resolved", outcome: "blocked",
+      cause: "legacy_execution_requires_reconciliation", fingerprint: `blocked-${blockedRunId}`, nextAction: "Repair workspace.",
+      evidence: {
+        runId: blockedRunId, automaticRecovery: { replay: "blocked" }, workspaceRestoreFailure: "restore_failed",
+        workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [] },
+        workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId: blockedRunId, stage: "verifying_stop", status: "blocked", attempt: 1, requestIds: [] },
+      },
+    });
+    const [savedComment] = await db.insert(issueComments).values({ companyId, issueId: blockedHold!.id, authorUserId: "board-user", authorType: "user", body: "Continue after repair" }).returning();
+    await db.insert(agentWakeupRequests).values({
+      companyId, agentId, source: "on_demand", reason: "issue_commented", status: "deferred_issue_execution",
+      requestedByActorType: "user", requestedAt: new Date(now - 20_000), payload: { issueId: blockedHold!.id, commentId: savedComment!.id },
+    });
+
+    // 2. Recovered unchanged remote workspace hold -> verified repair + recovered status keeps canRetry: true
+    const [recoveredHold] = await db.insert(issues).values({ companyId, title: "Recovered restore hold", status: "in_progress", assigneeAgentId: agentId }).returning();
+    const recWsId = randomUUID(), recEarlierId = randomUUID(), recRunId = randomUUID(), recActionId = randomUUID(), recLeaseId = randomUUID(), recSnapId = randomUUID();
+    const recSha = "c".repeat(64), recCwd = "/home/daytona/rec";
+    await db.insert(executionWorkspaces).values({
+      id: recWsId, companyId, sourceIssueId: recoveredHold!.id, mode: "isolated_workspace", strategyType: "git_worktree", name: "RecWS", providerType: "cloud_sandbox",
+      metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 2, dirty: false, source: { kind: "empty" }, location: { leaseId: recLeaseId, providerLeaseId: "sbx-rec", remoteCwd: recCwd, environmentId: randomUUID() }, snapshotId: recSnapId, writerRunId: null } },
+    });
+    await db.insert(heartbeatRuns).values({ id: recEarlierId, companyId, agentId, issueId: recoveredHold!.id, scopeKind: "issue", runtimeMode: "native", status: "succeeded", createdAt: new Date(now - 300_000), finishedAt: new Date(now - 250_000) });
+    const [recEarlierOp] = await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId: recWsId, heartbeatRunId: recEarlierId, issueId: recoveredHold!.id, phase: "remote_workspace_snapshot", status: "succeeded", metadata: { boundary: "final", epoch: 2, snapshotId: recSnapId } }).returning();
+    await db.insert(executionWorkspaceSnapshots).values({ id: recSnapId, companyId, executionWorkspaceId: recWsId, sourceOperationId: recEarlierOp!.id, sourceRunId: recEarlierId, generation: 2, epoch: 2, status: "committed", objectKey: `${companyId}/workspace-snapshots/${recWsId}/${recSnapId}/archive`, sha256: recSha, byteSize: 256, key: { kind: "fixture" }, manifestDigest: "d".repeat(64) });
+    await db.insert(heartbeatRuns).values({
+      id: recRunId, companyId, agentId, nativeIssueId: recoveredHold!.id, issueId: recoveredHold!.id,
+      scopeKind: "issue", runtimeMode: "legacy", status: "failed", errorCode: "setup_failed", executionStage: "preparing",
+      createdAt: new Date(now - 60_000), finishedAt: new Date(now - 50_000), contextSnapshot: { issueId: recoveredHold!.id },
+      runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" }, remoteWorkspace: { schema: "paperclip.remote-workspace-run.v1", workspaceId: recWsId, leaseId: recLeaseId, providerLeaseId: "sbx-rec", remoteCwd: recCwd, epoch: 2, state: "saved", snapshotId: recSnapId } },
+      resultJson: { stopReason: "adapter_failed", executionRecovery: { kind: "bootstrap", providerWorkStarted: false }, workspaceRestoreFailure: "restore_failed", workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [recLeaseId] } },
+    });
+    await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId: recWsId, heartbeatRunId: recRunId, issueId: recoveredHold!.id, phase: "remote_workspace_restore", status: "succeeded", metadata: { epoch: 2, snapshotId: recSnapId, exportCleanup: { leaseId: recLeaseId, providerLeaseId: "sbx-rec", remoteCwd: recCwd } } });
+    const [recOp] = await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId: recWsId, heartbeatRunId: recRunId, issueId: recoveredHold!.id, phase: "workspace_recovery", status: "succeeded", metadata: { epoch: 2, sha256: recSha, leaseId: recLeaseId, storage: "remote_workspace", generation: 2, snapshotId: recSnapId, providerLeaseId: "sbx-rec", recoveryActionId: recActionId } }).returning();
+    await db.insert(issueRecoveryActions).values({
+      id: recActionId, companyId, sourceIssueId: recoveredHold!.id, kind: "active_run_watchdog", status: "resolved", outcome: "blocked",
+      cause: "legacy_execution_requires_reconciliation", fingerprint: `rec-${recRunId}`, nextAction: "Saved work recovered.",
+      evidence: {
+        runId: recRunId, automaticRecovery: { replay: "blocked" }, workspaceRestoreFailure: "restore_failed",
+        freshContinuationCheck: { kind: "explicit_required" },
+        workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [recLeaseId] },
+        workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId: recRunId, stage: "saving_receipts", status: "recovered", attempt: 1, requestIds: [] },
+        systemRecovery: { schema: "paperclip.system-recovery.v1", policyVersion: 1, capturePolicyVersion: REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION, phase: "reconcile_effects", state: "complete", sourceRunId: recRunId, preservationOperationIds: [recOp!.id] },
+      },
+    });
+
+    // 3. Released copyback hold on reassigned owner -> restore_holds releases it so canRetry stays true
+    const [releasedHold] = await db.insert(issues).values({ companyId, title: "Released copyback hold", status: "in_progress", assigneeAgentId: otherAgentId }).returning();
+    const relRunId = randomUUID(), relActionId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: relRunId, companyId, agentId, nativeIssueId: releasedHold!.id, issueId: releasedHold!.id,
+      scopeKind: "issue", runtimeMode: "native", status: "failed", errorCode: "adapter_failed",
+      createdAt: new Date(now - 60_000), finishedAt: new Date(now - 50_000), contextSnapshot: { issueId: releasedHold!.id },
+    });
+    const [relOp] = await db.insert(workspaceOperations).values({ companyId, issueId: releasedHold!.id, heartbeatRunId: relRunId, phase: "workspace_recovery", status: "succeeded", metadata: { recoveryActionId: relActionId } }).returning();
+    await db.insert(workspaceOperations).values({ companyId, issueId: releasedHold!.id, heartbeatRunId: relRunId, phase: "workspace_finalize", status: "succeeded", metadata: { owningService: "workspace_recovery", preservationOperationIds: [relOp!.id] } }).returning();
+    await db.insert(issueRecoveryActions).values({
+      id: relActionId, companyId, sourceIssueId: releasedHold!.id, kind: "active_run_watchdog", status: "resolved", outcome: "blocked",
+      cause: "legacy_execution_requires_reconciliation", fingerprint: `rel-${relRunId}`, nextAction: "Released.",
+      evidence: {
+        runId: relRunId, automaticRecovery: { replay: "blocked" },
+        workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [] },
+        workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId: relRunId, stage: "saving_receipts", status: "recovered", attempt: 1, requestIds: [] },
+        systemRecovery: { schema: "paperclip.system-recovery.v1", policyVersion: 1, sourceRunId: relRunId, state: "complete", preservationOperationIds: [relOp!.id] },
+      },
+    });
+
+    // 4. Seven additional active export holds to prove O(1) batch query count scaling
+    const extraExportIssues: Array<typeof blockedHold> = [];
+    for (let i = 0; i < 7; i++) {
+      const [issue] = await db.insert(issues).values({ companyId, title: `Export hold ${i}`, status: "in_progress", assigneeAgentId: agentId }).returning();
+      extraExportIssues.push(issue!);
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId, companyId, agentId, nativeIssueId: issue!.id, issueId: issue!.id,
+        scopeKind: "issue", runtimeMode: "native", status: "failed", errorCode: "adapter_failed",
+        createdAt: new Date(now - 60_000), finishedAt: new Date(now - 50_000), contextSnapshot: { issueId: issue!.id },
+        runnerProfileJson: { nativeWorkspaceSync: { state: "prepared" } },
+      });
+      await db.insert(issueRecoveryActions).values({
+        companyId, sourceIssueId: issue!.id, kind: "active_run_watchdog", status: "active", ownerType: "board",
+        cause: "native_workspace_sync_out_unrecoverable", fingerprint: `extra-exp-${i}`, nextAction: "Inspect export.",
+        evidence: { runId },
+      });
+    }
+
+    // Seed repeated preparation-cancelled legacy turns on blockedHold (no PID/PGID/restore marker/lease)
+    // to prove the ownership query filters them out in SQL with indexed lateral lease probes.
+    await db.$client`
+      insert into heartbeat_runs (company_id, agent_id, issue_id, scope_kind, runtime_mode, status, execution_stage, created_at, finished_at, context_snapshot, runner_profile_json)
+      select ${companyId}, ${agentId}, ${blockedHold!.id}, 'issue', 'legacy', 'cancelled', 'preparing',
+        now() - ((100 + g) * interval '1 minute'), now() - ((100 + g) * interval '1 minute') + interval '2 seconds',
+        jsonb_build_object('issueId', ${blockedHold!.id}::text),
+        jsonb_build_object('adapterDispatch', jsonb_build_object('adapterType', 'claude_local'))
+      from generate_series(1, 50) g
+    `;
+    // Seed background noise so generic planner selects B-tree/partial indexes over Seq Scans.
+    await db.$client`
+      with noise_runs as (
+        insert into heartbeat_runs (company_id, agent_id, scope_kind, runtime_mode, status, created_at, finished_at, context_snapshot)
+        select ${companyId}, ${agentId}, 'issue', 'legacy', 'failed',
+          now() - (g * interval '1 minute'), now() - (g * interval '1 minute') + interval '5 seconds',
+          jsonb_build_object('issueId', gen_random_uuid()::text)
+        from generate_series(1, 600) g
+        returning id
+      ),
+      ops as (
+        insert into workspace_operations (company_id, heartbeat_run_id, phase, status, metadata)
+        select ${companyId}, id, 'workspace_recovery', 'succeeded', '{}'::jsonb from noise_runs
+      ),
+      leases as (
+        insert into environment_leases (company_id, heartbeat_run_id, provider, provider_lease_id, status, released_at, cleanup_status)
+        select ${companyId}, id, 'daytona', 'sbx-noise-' || id::text, 'released', now(), 'success' from noise_runs
+      )
+      insert into heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, payload)
+      select ${companyId}, id, ${agentId}, 1, 'adapter.invoke', jsonb_build_object('adapterType', 'paperclip_runner') from noise_runs
+    `;
+    await db.$client`
+      insert into agent_wakeup_requests (company_id, agent_id, source, reason, status, requested_by_actor_type, requested_at, payload)
+      select ${companyId}, ${agentId}, 'on_demand', 'issue_commented', 'completed', 'user',
+        now() - (g * interval '1 minute'), jsonb_build_object('issueId', gen_random_uuid()::text)
+      from generate_series(1, 800) g
+    `;
+    // Seed historical non-restore-hold recovery actions on both the target issues and
+    // background issues so loadRestoreHolds selects the partial restore-hold index
+    // without an Incremental Sort or scanning non-hold rows.
+    const targetIssueIdsForNoise = [blockedHold!.id, recoveredHold!.id, releasedHold!.id, ...extraExportIssues.map((i) => i!.id)];
+    await db.$client`
+      insert into issue_recovery_actions (company_id, source_issue_id, kind, status, owner_type, cause, fingerprint, next_action, evidence, created_at, updated_at)
+      select ${companyId}, issue_id, 'active_run_watchdog', 'resolved', 'system', 'native_restart_recovery_blocked',
+        'noise-target-' || issue_id::text || '-' || g, 'Done.', '{}'::jsonb,
+        now() - ((200 + g) * interval '1 minute'), now() - ((200 + g) * interval '1 minute')
+      from unnest(${targetIssueIdsForNoise}::uuid[]) as issue_id cross join generate_series(1, 30) g
+    `;
+    await db.$client`
+      with noise_issues as (
+        insert into issues (company_id, title, status, assignee_agent_id)
+        select ${companyId}, 'Noise recovery ' || g, 'done', ${agentId}
+        from generate_series(1, 100) g
+        returning id
+      )
+      insert into issue_recovery_actions (company_id, source_issue_id, kind, status, owner_type, cause, fingerprint, next_action, evidence, created_at, updated_at)
+      select ${companyId}, n.id, 'active_run_watchdog', 'resolved', 'system', 'native_restart_recovery_blocked',
+        'noise-bg-' || n.id::text || '-' || g, 'Done.', '{}'::jsonb,
+        now() - ((500 + g) * interval '1 minute'), now() - ((500 + g) * interval '1 minute')
+      from noise_issues n cross join generate_series(1, 10) g
+    `;
+    await db.$client`analyze issue_recovery_actions, heartbeat_runs, workspace_operations, environment_leases, heartbeat_run_events, agent_wakeup_requests, execution_workspaces, execution_workspace_snapshots, issues`;
+
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      const targetIssues = [blockedHold!, recoveredHold!, releasedHold!, ...extraExportIssues.map((i) => i!)];
+      const observedPhases: string[] = [];
+      let restoreHoldQueries: Awaited<ReturnType<typeof captureClientQueries>>["queries"] = [];
+      const presentations = await taskInterruptionPresentations(planDb, companyId, targetIssues, {
+        observePhase: async (phase, read) => {
+          observedPhases.push(phase);
+          if (phase !== "restore_holds") return read();
+          const captured = await captureClientQueries(planDb, read);
+          restoreHoldQueries = captured.queries;
+          return captured.result;
+        },
+      });
+
+      expect(observedPhases).toContain("restore_holds");
+      expect(presentations.get(blockedHold!.id)).toMatchObject({
+        canRetry: false,
+        retryWait: { reason: "workspace_repair_required" },
+      });
+      expect(presentations.get(recoveredHold!.id)).toMatchObject({ canRetry: true });
+      expect(presentations.get(releasedHold!.id)).toMatchObject({ canRetry: true });
+      for (const extra of extraExportIssues) {
+        expect(presentations.get(extra!.id)).toMatchObject({ canRetry: false });
+      }
+      // 10 candidate issues must stay O(1) (<= 14 queries) instead of the previous ~60-90 serial N+1 queries.
+      expect(restoreHoldQueries.length).toBeGreaterThan(0);
+      expect(restoreHoldQueries.length).toBeLessThanOrEqual(14);
+
+      const holdQ = restoreHoldQueries.find((q) => q.query.includes('from "issue_recovery_actions"'));
+      expect(holdQ).toBeDefined();
+      const holdNodes = await explainGenericPlan(planDb, holdQ!);
+      const holdIndexNode = holdNodes.find((n) => n.index === "issue_recovery_actions_company_source_restore_hold_idx");
+      expect(holdIndexNode, `holdNodes: ${JSON.stringify(holdNodes)}`).toBeDefined();
+      expect(holdNodes.some((n) => n.type === "Seq Scan" && n.relation === "issue_recovery_actions")).toBe(false);
+      expect(
+        holdNodes.filter((n) => n.type === "Sort" || n.type === "Incremental Sort"),
+        `holdNodes: ${JSON.stringify(holdNodes)}`,
+      ).toEqual([]);
+      expect(holdIndexNode!.removed, `holdNodes: ${JSON.stringify(holdNodes)}`).toBeLessThanOrEqual(2);
+      expect(holdNodes.some((n) => n.index === "heartbeat_runs_pkey"), `holdNodes: ${JSON.stringify(holdNodes)}`).toBe(true);
+      expect(holdNodes.some((n) => n.index === "heartbeat_runs_company_status_process_started_idx")).toBe(false);
+      expect(holdNodes.some((n) => n.index === "workspace_operations_company_run_started_idx"), `holdNodes: ${JSON.stringify(holdNodes)}`).toBe(true);
+      expect(holdNodes.some((n) => n.type === "Seq Scan" && n.relation === "workspace_operations")).toBe(false);
+
+      const ownershipQ = restoreHoldQueries.find((q) => q.query.includes("union all"));
+      expect(ownershipQ).toBeDefined();
+      const ownershipNodes = await explainGenericPlan(planDb, ownershipQ!);
+      expect(ownershipNodes.some((n) => n.index === "environment_leases_heartbeat_run_idx"), `ownershipNodes: ${JSON.stringify(ownershipNodes)}`).toBe(true);
+      expect(ownershipNodes.some((n) => n.type === "Seq Scan" && n.relation === "heartbeat_run_events")).toBe(false);
+      expect(ownershipNodes.some((n) => n.type === "Seq Scan" && n.relation === "environment_leases")).toBe(false);
+
+      const wakeupsQ = restoreHoldQueries.find((q) => q.query.includes('from "agent_wakeup_requests"'));
+      expect(wakeupsQ).toBeDefined();
+      const wakeupsNodes = await explainGenericPlan(planDb, wakeupsQ!);
+      expect(wakeupsNodes.some((n) => n.index === "agent_wakeup_requests_company_active_issue_idx"), `wakeupsNodes: ${JSON.stringify(wakeupsNodes)}`).toBe(true);
+      expect(wakeupsNodes.some((n) => n.type === "Seq Scan" && n.relation === "agent_wakeup_requests")).toBe(false);
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }

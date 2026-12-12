@@ -254,3 +254,49 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     await f.restore();
   }
 });
+
+test("chat list row kebab menu sits left of the pin and opens the agent configuration page", async ({
+  page,
+  request,
+}) => {
+  const f = await setup(request, { agentCount: 2 });
+  try {
+    await page.goto(f.route);
+    const contacts = page.getByRole("complementary", { name: "Chat contacts", exact: true });
+    const nav = contacts.getByRole("navigation", { name: "Agent conversations" });
+    const betaLink = nav.getByRole("link", { name: "Open chat with Beta", exact: true });
+    const betaMenuButton = nav.getByRole("button", { name: "More actions for Beta", exact: true });
+    const betaPinButton = nav.getByRole("button", { name: "Pin Beta", exact: true });
+
+    await betaLink.hover();
+    await expect(betaMenuButton).toBeVisible();
+    await expect(betaPinButton).toBeVisible();
+    const unpinnedMenuBox = await betaMenuButton.boundingBox();
+    const unpinnedPinBox = await betaPinButton.boundingBox();
+    expect(unpinnedMenuBox).not.toBeNull();
+    expect(unpinnedPinBox).not.toBeNull();
+    expect(unpinnedMenuBox!.x + unpinnedMenuBox!.width).toBeLessThanOrEqual(unpinnedPinBox!.x + 1);
+
+    await betaPinButton.click();
+    const betaUnpinButton = nav.getByRole("button", { name: "Unpin Beta", exact: true });
+    const betaReorderButton = nav.getByRole("button", { name: "Reorder pinned Beta", exact: true });
+    await betaLink.hover();
+    await expect(betaUnpinButton).toBeVisible();
+    await expect(betaReorderButton).toBeVisible();
+    const pinnedMenuBox = await betaMenuButton.boundingBox();
+    const pinnedPinBox = await betaUnpinButton.boundingBox();
+    expect(pinnedMenuBox).not.toBeNull();
+    expect(pinnedPinBox).not.toBeNull();
+    expect(pinnedMenuBox!.x + pinnedMenuBox!.width).toBeLessThanOrEqual(pinnedPinBox!.x + 1);
+
+    await betaMenuButton.click();
+    const menuItems = page.getByRole("menuitem");
+    await expect(menuItems).toHaveCount(1);
+    await expect(menuItems.first()).toHaveText("Configure Beta");
+    await menuItems.first().click();
+    await expect(page).toHaveURL(/\/agents\/[^/]+\/runtime$/);
+    await expect(page.getByRole("heading", { name: "Harness / Runtime", exact: true })).toBeVisible();
+  } finally {
+    await f.restore();
+  }
+});

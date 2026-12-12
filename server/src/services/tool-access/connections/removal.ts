@@ -21,6 +21,7 @@ import { chatEndpoints } from "@paperclipai/db";
 import { isBrowserUseConnection } from "../../browser-use-client.js";
 import { browserUseService } from "../../browser-use.js";
 import { emitConnectionUpdated } from "../../connector-telemetry.js";
+import { emitChatChannelDisconnectedAfterCommit } from "../../chat-channels/telemetry.js";
 import { and, eq, inArray, isNull, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrants, connectionTokenIssuances, companySecretBindings, companySecrets, userSecretDefinitions, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolOauthStates, toolGatewaySessions, toolMcpGateways, toolMcpGatewayTokens, toolProfileBindings, toolProfileEntries, toolInvocations, toolProfiles, toolRuntimeSlots } from "@paperclipai/db";
@@ -204,9 +205,22 @@ async function removeConnection(
     return chatCredentialMutationLease(db)(endpoint, async lease => {
       await db.transaction(async tx => {
         await lease.assertOwned(tx);
+        const [currentEndpoint] = await tx
+          .select({ status: chatEndpoints.status })
+          .from(chatEndpoints)
+          .where(eq(chatEndpoints.id, endpoint.id))
+          .for("update");
         await tx.update(chatEndpoints).set({ status: "archived", updatedAt: new Date() }).where(eq(chatEndpoints.id, endpoint.id));
         await tx.update(toolConnections).set({ status: "archived", enabled: false, updatedAt: new Date() }).where(eq(toolConnections.id, connection.id));
         await stageSlackCloudEnrollmentIntent(tx as unknown as Db, endpoint.id, connectionActorUserId(actor));
+        if (currentEndpoint && currentEndpoint.status !== "archived") {
+          emitChatChannelDisconnectedAfterCommit({
+            endpoint,
+            reason: "removed",
+            previousStatus: currentEndpoint.status,
+            actorUserId: connectionActorUserId(actor),
+          });
+        }
         await lease.assertOwned(tx);
       });
       await removeSlackRegistration(db, endpoint.id, lease);

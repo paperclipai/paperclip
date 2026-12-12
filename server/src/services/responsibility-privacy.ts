@@ -2,7 +2,7 @@ import { sql } from "drizzle-orm";
 import { activityLog, issues } from "@paperclipai/db";
 import type { AuthorizationActor } from "./authorization.js";
 
-const conversationKinds = ["responsibility_dashboard", "responsibility_bar", "responsibility_status_update", "automation_conversation"];
+const conversationKinds = ["responsibility_dashboard", "responsibility_bar", "responsibility_status_update", "automation_conversation", "onboarding_chat"];
 export function isPersonalDashboardConversation(kind: string | null) {
   return kind !== null && conversationKinds.includes(kind);
 }

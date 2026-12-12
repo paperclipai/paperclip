@@ -2814,7 +2814,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     app.use(express.json());
     app.use(createHttpLogger(testLogger));
     app.use((req, _res, next) => {
-      req.actor = { type: "board", source: "session", userId: String(req.headers["x-test-user"] ?? owner), companyIds: [companyId], memberships: [{ companyId, status: "active", membershipRole: "member" }] };
+      req.actor = { type: "board", source: "session", userId: String(req.headers["x-test-user"] ?? owner), companyIds: [companyId], memberships: [{ companyId, status: "active", membershipRole: req.headers["x-test-viewer"] ? "viewer" : "member" }] };
       next();
     });
     app.use("/api", aiConnectionRoutes(db, { deploymentMode: "authenticated", deploymentExposure: "public", trustedLocalStdioRuntimeHost: "" }));
@@ -2874,8 +2874,24 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
         method: "subscription",
         name: "Hosted Google Antigravity",
         accountLabel: "hosted.user@example.test",
+        usePaidCredits: true,
       });
       expect(isAiConnectionCompatible({ provider: "google", method: "subscription" }, "antigravity_runtime")).toBe(true);
+
+      // 6b. Paid AI credits setting defaults on, can be toggled by owner, and rejects other users/viewers.
+      const otherUser = `other-${randomUUID().slice(0, 8)}`;
+      await db.insert(companyMemberships).values({ companyId, principalId: otherUser, principalType: "user", status: "active", membershipRole: "member" });
+      const settingsUrl = `/api/companies/${companyId}/ai-connections/${saved.body.connectionId}/settings`;
+      expect((await request(app).patch(settingsUrl).set("x-test-user", otherUser).send({ usePaidCredits: false })).status).toBe(403);
+      expect((await request(app).patch(settingsUrl).set("x-test-viewer", "1").send({ usePaidCredits: false })).status).toBe(403);
+      const disabled = await request(app).patch(settingsUrl).send({ usePaidCredits: false });
+      expect(disabled.status).toBe(200);
+      expect(disabled.body).toEqual({ ok: true, usePaidCredits: false });
+      expect((await service.list(companyId, owner)).find(c => c.id === saved.body.connectionId)?.usePaidCredits).toBe(false);
+      const reenabled = await request(app).patch(settingsUrl).send({ usePaidCredits: true });
+      expect(reenabled.status).toBe(200);
+      expect(reenabled.body).toEqual({ ok: true, usePaidCredits: true });
+      expect((await service.list(companyId, owner)).find(c => c.id === saved.body.connectionId)?.usePaidCredits).toBe(true);
 
       // 7. Expired attempt cannot accept a redirect URL.
       const expiredId = randomUUID();
@@ -2906,7 +2922,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       browserLoginMock.startLocalBrowserLogin.mockImplementation(() => ({ authorizationUrl: "https://auth.openai.com/codex/device", code: "ABCD-EFGHJ", abort: () => {} }));
     }
   });
-  it.each(["anthropic", "openai"] as const)("lets authenticated users connect only their own isolated %s login", async provider => {
+  it.each(["anthropic", "openai", "xai"] as const)("lets authenticated users connect only their own isolated %s login", async provider => {
     const owner = `self-hosted-${provider}`;
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
     const reader = vi.spyOn(localCredentials, "readVerifiedLocalAiCredentialDetails").mockResolvedValue({ credential: "isolated-fixture-token", accountLabel: undefined });
@@ -2926,6 +2942,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect(started.status).toBe(201);
       expect(started.headers["cache-control"]).toBe("no-store");
       expect(started.body.command).toBeUndefined();
+      expect(browserLoginMock.startLocalBrowserLogin).toHaveBeenLastCalledWith(provider, path.join(home, "instances/ai-connection-fixture/ai-local-logins", started.body.sessionId));
       expect((await request(app).post(`${base}/attempts`).send(intent)).body).toEqual(started.body);
       await db.update(adapterAuthSessions).set({ publicSessionId: randomUUID() }).where(eq(adapterAuthSessions.id, started.body.sessionId));
       const input = { ...intent, localSessionId: started.body.sessionId };

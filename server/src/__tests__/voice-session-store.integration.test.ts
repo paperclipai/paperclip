@@ -492,7 +492,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     } finally { await coordinator.stop(); vi.useRealTimers(); }
   });
 
-  it.each(["hangup", "revocation", "feature disable", "endpoint pause", "connection disable", "task reassignment"] as const)("wakes live recovery from a real start and settles after %s", async reason => {
+  it.each(["hangup", "revocation", "endpoint pause", "connection disable", "task reassignment"] as const)("wakes live recovery from a real start and settles after %s", async reason => {
     await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
     const f = await nativeServiceFixture();
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
@@ -516,7 +516,6 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       expect(f.transport.inspectSession).not.toHaveBeenCalled();
       if (reason === "hangup") f.transport.inspectSession.mockResolvedValue({ status: "ended", endedAt: new Date().toISOString() });
       if (reason === "revocation") await db.update(companyMemberships).set({ status: "removed" }).where(eq(companyMemberships.principalId, f.callerId));
-      if (reason === "feature disable") await instanceSettingsService(db).updateExperimental({ enableChatConnectors: false });
       if (reason === "endpoint pause") {
         const chat = chatChannelService(db, { heartbeat: { wakeup: vi.fn() } });
         try { await chat.configure(f.endpointId, { action: "pause" }, f.callerId); }
@@ -1519,11 +1518,11 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await f.push(); expect(f.transport.sendCallMessage).toHaveBeenCalledTimes(2);
   });
 
-  it("does not push when experimental connectors are disabled", async () => {
+  it("continues pushing voice replies when experimental chat connectors are disabled", async () => {
     const f = await pushFixture();
     await instanceSettingsService(db).updateExperimental({enableChatConnectors: false});
     await f.push();
-    expect(f.transport.sendCallMessage).not.toHaveBeenCalled();
+    expect(f.transport.sendCallMessage).toHaveBeenCalledOnce();
     await instanceSettingsService(db).updateExperimental({enableChatConnectors: true});
   });
 
@@ -2265,7 +2264,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await assigned()).toEqual([]);
     await db.update(toolConnections).set({ enabled: true }).where(eq(toolConnections.id, f.connectionId));
     await instanceSettingsService(db).updateExperimental({ enableChatConnectors: false });
-    expect(await assigned()).toEqual([]);
+    expect(await assigned()).toHaveLength(1);
     await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
     expect(await assigned()).toHaveLength(1);
     await db.delete(toolProfileBindings).where(eq(toolProfileBindings.targetId, f.agentId));

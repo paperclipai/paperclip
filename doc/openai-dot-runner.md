@@ -45,6 +45,13 @@ Runner setting in addition to Dot.
 6. Assign a task to the agent. Normal scheduling, checkout, company access,
    budgets and approval rules still determine admission.
 
+The setup prompt asks Dot to handle routine text replies to your direct Paperclip
+chat messages in the same chat. This includes checking task status, assignees,
+or comment counts when you ask and Dot already has access. If Dot needs to confirm
+that instruction, it can ask during setup. For an existing connection, give the
+same instruction directly in your Dot conversation. Approval requirements for
+tools and governed actions still apply.
+
 Only the operator's one-use pairing code is displayed. OAuth tokens and callback
 signing secrets stay on the server and never enter the Runner descriptor,
 task prompt or saved adapter config. Pairing codes expire after 15 minutes.
@@ -132,8 +139,11 @@ is required. Events also notify work queued behind another active assignment.
 
 Dot calls `paperclip_finish` or `paperclip_block` through the tool bridge, then
 ends the external turn with `paperclip_dot_finish` using exactly the accepted
-structured report. Paperclip's ordinary result and status finalizers decide
-the task disposition. Dot can also discover its assigned tasks and request
+structured report. Every accepted assignment, including a chat reply, follows
+this completion exchange. `paperclip_dot_read` includes the steps in
+`completionInstructions` so they remain available when the saved instructions
+reach their display limit. Paperclip's ordinary result and status finalizers
+decide the task disposition. Dot can also discover its assigned tasks and request
 normal admission with `paperclip_dot_tasks` and `paperclip_dot_request_work`.
 
 The completion tool returns its canonical accepted report. The final turn can

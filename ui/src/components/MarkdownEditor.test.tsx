@@ -202,6 +202,8 @@ vi.mock("@mdxeditor/editor", async () => {
     CodeMirrorEditor: () => null,
     MDXEditor,
     codeBlockPlugin: () => ({}),
+    addExportVisitor$: Symbol("addExportVisitor$"),
+    addImportVisitor$: Symbol("addImportVisitor$"),
     codeMirrorPlugin: () => ({}),
     createRootEditorSubscription$: Symbol("createRootEditorSubscription$"),
     headingsPlugin: () => ({}),
@@ -526,9 +528,14 @@ describe("MarkdownEditor", () => {
     const stores = LinkExtension.build(editor, { validateUrl: validator, attributes: undefined }, undefined as never);
     const unregister = [registerLink(editor, stores)];
     for (const definition of mdxEditorMockState.pluginDefinitions) {
-      const plugin = definition as { init?: (realm: { pub: (signal: unknown, subscriptions: Array<(editor: LexicalEditor) => () => void>) => void }) => void };
-      plugin.init?.({ pub: (_signal, subscriptions) => {
-        for (const subscription of subscriptions) unregister.push(subscription(editor));
+      const plugin = definition as { init?: (realm: { pub: (signal: unknown, value: unknown) => void }) => void };
+      plugin.init?.({ pub: (_signal, value) => {
+        if (!Array.isArray(value)) return;
+        for (const subscription of value) {
+          if (typeof subscription === "function") {
+            unregister.push((subscription as (editor: LexicalEditor) => () => void)(editor));
+          }
+        }
       } });
     }
     unregister.push(registerRichText(editor));

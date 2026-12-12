@@ -119,6 +119,10 @@ import {
   type GitHubAttachmentCommentRequest,
 } from "./chat-github-attachments.js";
 import {
+  TelegramPollingLoop,
+  type TelegramPolledUpdate,
+} from "./chat-channels/telegram/polling.js";
+import {
   createPaperclipChatSdkState,
   type ChatSdkStatePersistence,
 } from "./chat-sdk-state.js";
@@ -200,6 +204,7 @@ export interface ResolvedMicrosoftTeamsChatConfig extends ProviderConfigBase {
 export interface ResolvedTelegramChatConfig extends ProviderConfigBase {
   provider: "telegram";
   maxDownloadBytes?: number;
+  transport?: "webhook" | "long_polling";
   credentials: {
     apiUrl?: string;
     botToken: string;
@@ -245,6 +250,12 @@ type ChatSdkAttachmentLocator =
       kind: "slack_private_url";
       teamId?: string;
       url: string;
+    }
+  | {
+      channel?: string;
+      fileId: string;
+      kind: "slack_forwarded_file";
+      teamId?: string;
     }
   | {
       connectorOrigin: string;
@@ -474,6 +485,9 @@ export interface ChatSdkRuntimeCallbacks {
   onPhotonCheckpoint?(sequence: number): Promise<void>;
   onPhotonFailure?(error: unknown): Promise<void>;
   onMessage(event: ChatSdkMessageCallbackEvent): Promise<void> | void;
+  onTelegramPolledUpdate?(update: TelegramPolledUpdate): Promise<boolean>;
+  onTelegramAssertOwned?(): Promise<boolean>;
+  onTelegramFatalError?(status: number, description: string): Promise<void> | void;
   onTelegramGenerationStopped?(
     event: ChatSdkCallbackEvent<TelegramGenerationStoppedProof>,
   ): Promise<void> | void;
@@ -1587,6 +1601,23 @@ function createAttachmentRecoveryDescriptor(
   }
 
   if (provider === "slack") {
+    if (fetchMetadata.kind === "slack_forwarded_file") {
+      const fileId = boundedAttachmentText(fetchMetadata.fileId, 128);
+      if (!fileId || !/^[A-Za-z0-9]+$/.test(fileId)) return null;
+      const channel = boundedAttachmentText(fetchMetadata.channel, 128);
+      const teamId = boundedAttachmentText(fetchMetadata.teamId, 512);
+      return {
+        version: 1,
+        provider,
+        attachment: metadata,
+        locator: {
+          kind: "slack_forwarded_file",
+          fileId,
+          ...(channel && /^[A-Za-z0-9]+$/.test(channel) ? { channel } : {}),
+          ...(teamId ? { teamId } : {}),
+        },
+      };
+    }
     const url = sanitizedRecoveryUrl(fetchMetadata.url ?? attachment.url);
     if (!url) return null;
     const teamId = boundedAttachmentText(fetchMetadata.teamId, 512);
@@ -1694,6 +1725,21 @@ function validatedAttachmentRecoveryDescriptor(
     return locator && attachment
       ? { version: 1, provider, attachment, locator }
       : null;
+  }
+  if (provider === "slack" && kind === "slack_forwarded_file") {
+    return createAttachmentRecoveryDescriptor(provider, {
+      ...metadata,
+      fetchMetadata: {
+        kind: "slack_forwarded_file",
+        fileId: value.locator.fileId as string,
+        ...(typeof value.locator.channel === "string"
+          ? { channel: value.locator.channel }
+          : {}),
+        ...(typeof value.locator.teamId === "string"
+          ? { teamId: value.locator.teamId }
+          : {}),
+      },
+    });
   }
   if (provider === "slack" && kind === "slack_private_url") {
     return createAttachmentRecoveryDescriptor(provider, {
@@ -2056,6 +2102,7 @@ export class ChatSdkEndpointRuntime {
   private initialization: Promise<void> | null = null;
   private retired = false;
   private photonReceiver?: PhotonReceiver;
+  private telegramPollingLoop?: TelegramPollingLoop;
   private readonly runtimeOptions: CreateChatSdkEndpointRuntimeOptions;
   private shutdownTask: Promise<void> | null = null;
   private shutdownCompleted = false;
@@ -2309,6 +2356,41 @@ export class ChatSdkEndpointRuntime {
     }
     if (this.provider === "discord" && this.discordGatewayEnabled) {
       this.startDiscordGateway();
+    }
+    if (
+      this.provider === "telegram" &&
+      this.runtimeOptions.providerConfig.provider === "telegram" &&
+      this.runtimeOptions.providerConfig.transport === "long_polling" &&
+      this.discordGatewayEnabled &&
+      this.runtimeOptions.callbacks.onTelegramPolledUpdate &&
+      !this.telegramPollingLoop
+    ) {
+      const config = this.runtimeOptions.providerConfig;
+      const assertOwned = this.runtimeOptions.callbacks.onTelegramAssertOwned;
+      const onFatalError = this.runtimeOptions.callbacks.onTelegramFatalError;
+      const pollingLoop = new TelegramPollingLoop({
+        apiBaseUrl: config.credentials.apiUrl,
+        botToken: config.credentials.botToken,
+        companyId: this.companyId,
+        endpointId: this.endpointId,
+        persistence: this.runtimeOptions.persistence,
+        assertOwned: async () => {
+          if (this.retired) return false;
+          return assertOwned ? await assertOwned() : true;
+        },
+        onUpdate: this.runtimeOptions.callbacks.onTelegramPolledUpdate,
+        onFatalError: async (status, description) => {
+          try {
+            await onFatalError?.(status, description);
+          } finally {
+            if (this.telegramPollingLoop === pollingLoop) {
+              this.telegramPollingLoop = undefined;
+            }
+          }
+        },
+      });
+      this.telegramPollingLoop = pollingLoop;
+      pollingLoop.start();
     }
   }
 
@@ -3089,6 +3171,21 @@ export class ChatSdkEndpointRuntime {
         ? rehydrateGitHubPublicAttachment(validated.locator, source)
         : null;
     }
+    if (validated.locator.kind === "slack_forwarded_file") {
+      return {
+        ...validated.attachment,
+        fetchMetadata: {
+          kind: "slack_forwarded_file",
+          fileId: validated.locator.fileId,
+          ...(validated.locator.channel
+            ? { channel: validated.locator.channel }
+            : {}),
+          ...(validated.locator.teamId
+            ? { teamId: validated.locator.teamId }
+            : {}),
+        },
+      };
+    }
     if (!this.adapter.rehydrateAttachment) return null;
     let fetchMetadata: Record<string, string>;
     switch (validated.locator.kind) {
@@ -3153,6 +3250,7 @@ export class ChatSdkEndpointRuntime {
       await this.discordGatewayTask?.catch(() => undefined);
       this.discordGatewayAbort = null;
       await this.photonReceiver?.close();
+      await this.telegramPollingLoop?.stop();
       await this.chat.shutdown();
       this.shutdownCompleted = true;
     })();

@@ -70,9 +70,10 @@ describe("ACPX runtime sandbox", () => {
     const config = join(providerHome, agent === "claude" ? "settings.json" : "config.toml");
     const contents = agent === "claude" ? '{"permissions":{"ask":["Bash"]}}' : 'approval_policy = "never"';
     await writeFile(config, contents);
-    const environment = { HOME: home, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured", PATH: "/usr/bin:/bin" };
+    const environment = { HOME: home, XDG_CACHE_HOME: join(home, "custom-cache"), PAPERCLIP_RUNNER_HOME_MODE: "preconfigured", PATH: "/usr/bin:/bin" };
     for (let attempt = 0; attempt < 2; attempt++) {
       const sandbox = await prepareAcpxRuntimeSandbox({ binding: fixture.binding, agent, environment });
+      expect(sandbox.launchEnvironment.XDG_CACHE_HOME).toBe(environment.XDG_CACHE_HOME);
       expect(sandbox.homeDirectory).toBe(await realpath(home));
       expect(sandbox.agentHomeDirectory).toBe(await realpath(providerHome));
       expect(sandbox.launchEnvironment.PAPERCLIP_ACPX_ISOLATED_CONTEXT).toBeUndefined();
@@ -180,6 +181,35 @@ describe("ACPX runtime sandbox", () => {
     expect(JSON.parse(await readFile(settings, "utf8"))).toEqual({ auth: { type: "gemini-api-key" } });
     expect((await stat(settings)).mode & 0o777).toBe(0o600);
     expect(JSON.stringify(sandbox.persistedEnvironment)).not.toContain("bound-key");
+  });
+
+  it("writes useG1Credits=true by default and useG1Credits=false when disabled for Antigravity Google sign-in", async () => {
+    const fixture = await sandboxFixture("antigravity");
+    const defaultSandbox = await prepareAcpxRuntimeSandbox({
+      binding: fixture.binding,
+      agent: "antigravity",
+      environment: {
+        PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: JSON.stringify({ refresh_token: "fixture-token" }),
+      },
+    });
+    await defaultSandbox.initializeOwnedConfiguration?.();
+    const defaultCliSettings = join(defaultSandbox.agentHomeDirectory, "antigravity-cli/settings.json");
+    expect(JSON.parse(await readFile(defaultCliSettings, "utf8"))).toEqual({ useG1Credits: true });
+    expect((await stat(defaultCliSettings)).mode & 0o777).toBe(0o600);
+
+    const disabledSandbox = await prepareAcpxRuntimeSandbox({
+      binding: fixture.binding,
+      agent: "antigravity",
+      environment: {
+        PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: JSON.stringify({
+          refresh_token: "fixture-token",
+          paperclip: { usePaidCredits: false },
+        }),
+      },
+    });
+    await disabledSandbox.initializeOwnedConfiguration?.();
+    const disabledCliSettings = join(disabledSandbox.agentHomeDirectory, "antigravity-cli/settings.json");
+    expect(JSON.parse(await readFile(disabledCliSettings, "utf8"))).toEqual({ useG1Credits: false });
   });
 
   it.each(["claude-sonnet-5", "sonnet", "custom-deployment-id"])(

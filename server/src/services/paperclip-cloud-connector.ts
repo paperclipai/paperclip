@@ -1,6 +1,6 @@
 import { assertMcpClientMirrorEnvelope } from "./public-mcp/client-mirror-wire.js";
 import { providerRetryAt } from "./provider-retry-after.js";
-import { SLACK_MANAGER_SCOPES, ASANA_CONNECTOR_SCOPES, LINKEDIN_CONNECTOR_SCOPES, appDefinitionForDeployment, isAsanaConnectorProfileId, isLinkedInConnectorProfileId, type AsanaConnectorProfileId, type LinkedInConnectorProfileId } from "@paperclipai/shared";
+import { SLACK_MANAGER_SCOPES, ASANA_CONNECTOR_SCOPES, BUFFER_CONNECTOR_SCOPES, LINKEDIN_CONNECTOR_SCOPES, appDefinitionForDeployment, isAsanaConnectorProfileId, isBufferConnectorProfileId, isLinkedInConnectorProfileId, type AsanaConnectorProfileId, type BufferConnectorProfileId, type LinkedInConnectorProfileId } from "@paperclipai/shared";
 import {
   createDecipheriv,
   createHash,
@@ -29,6 +29,22 @@ import {
   loadPaperclipCloudConnectorIdentity,
   paperclipCloudConnectorEnrollmentStatus,
 } from "./paperclip-cloud-connector-enrollment.js";
+import {
+  parseMcpOAuthRelayConfig,
+  parseMcpOAuthRelaySessionResponse,
+  parseSealedMcpOAuthRelayCallback,
+  type PaperclipCloudMcpOAuthRelayClient,
+  type PaperclipCloudMcpOAuthRelayConfig,
+  type PaperclipCloudMcpOAuthRelaySession,
+  type SealedMcpOAuthRelayCallback,
+} from "./paperclip-cloud-mcp-oauth-relay.js";
+
+export type {
+  PaperclipCloudMcpOAuthRelayClient,
+  PaperclipCloudMcpOAuthRelayConfig,
+  PaperclipCloudMcpOAuthRelaySession,
+  SealedMcpOAuthRelayCallback,
+};
 
 export const GMAIL_MCP_URL = "https://gmailmcp.googleapis.com/mcp/v1";
 export const GMAIL_CONNECTOR_SCOPES = [
@@ -38,9 +54,10 @@ export const GMAIL_CONNECTOR_SCOPES = [
 export { GOOGLE_WORKSPACE_CONNECTOR_PROFILES };
 
 export type PaperclipCloudConnectorEnvironment = "development" | "test" | "staging" | "production";
-export type PaperclipCloudConnectorOperation = "status" | "session" | "claim" | "refresh" | "revoke" | "webhook-bind" | "event-lease" | "event-ack" | "github-app" | "slack-events" | "slack-forms" | "mcp-client-mirror" | "mcp-revocation-index";
-export type PaperclipCloudConnectorProfileId = GoogleWorkspaceConnectorProfileId | GitHubConnectorProfileId | AsanaConnectorProfileId | LinkedInConnectorProfileId | "slack.manager" | "github.bot" | "tailscale.tailnet";
-export type PaperclipCloudConnectorProvider = "google" | "github" | "asana" | "linkedin" | "slack" | "tailscale";
+export type PaperclipCloudConnectorOperation = "status" | "session" | "oauth-relay-session" | "claim" | "refresh" | "revoke" | "webhook-bind" | "event-lease" | "event-ack" | "github-app" | "slack-events" | "slack-forms" | "mcp-client-mirror" | "mcp-revocation-index" | "mcp-dot-subscription-authority";
+export type PaperclipCloudConnectorProfileId = GoogleWorkspaceConnectorProfileId | GitHubConnectorProfileId | AsanaConnectorProfileId | BufferConnectorProfileId | LinkedInConnectorProfileId | "slack.manager" | "github.bot" | "tailscale.tailnet";
+export type PaperclipCloudConnectorProvider = "google" | "github" | "asana" | "buffer" | "linkedin" | "slack" | "tailscale";
+type SealedEnvelopeProvider = PaperclipCloudConnectorProvider | "mcp";
 
 export type PaperclipCloudConnectorConfig = {
   baseUrl: string;
@@ -89,13 +106,13 @@ export type SealedConnectorEvents = {
   }>;
 };
 
-type SealedEnvelopeProfileId = PaperclipCloudConnectorProfileId | "slack.events.v1" | "slack.form-open.v1" | "slack.callbacks.v1";
+type SealedEnvelopeProfileId = PaperclipCloudConnectorProfileId | "slack.events.v1" | "slack.form-open.v1" | "slack.callbacks.v1" | "mcp.oauth_relay";
 
 type SealedEnvelope = {
   v: 1;
   alg: "X25519-HKDF-SHA256-A256GCM";
   purpose: "initial" | "access" | "events";
-  provider: PaperclipCloudConnectorProvider;
+  provider: SealedEnvelopeProvider;
   profile: SealedEnvelopeProfileId;
   epk: string;
   iv: string;
@@ -122,6 +139,9 @@ type ConnectorResponse = {
   formReceipts?: unknown;
   githubApps?: { version: number };
   slackEvents?: { version: number };
+  mcpOAuthRelay?: unknown;
+  state?: unknown;
+  callbackUrl?: unknown;
   slackForm?: unknown;
   enrollment?: unknown;
   retirement?: unknown;
@@ -130,12 +150,14 @@ type ConnectorResponse = {
 
 const ENDPOINTS: Record<PaperclipCloudConnectorOperation, string> = {
   "mcp-client-mirror": "/v1/connector/mcp-client-mirror",
+  "mcp-dot-subscription-authority": "/v1/connector/mcp-dot-subscription-authority",
   "mcp-revocation-index": "/v1/connector/mcp-revocation-index",
   "slack-events": "/v1/connector/slack-events",
   "slack-forms": "/v1/connector/slack-forms",
   "github-app": "/v1/connector/github-apps",
   status: "/v1/connector/instance-status",
   session: "/v1/connector/sessions",
+  "oauth-relay-session": "/v1/connector/oauth-relay/sessions",
   claim: "/v1/connector/claims",
   refresh: "/v1/connector/refresh",
   revoke: "/v1/connector/revoke",
@@ -157,6 +179,7 @@ const BROKER_REJECTION_REASONS = new Set([
   "RETURN_ORIGIN_NOT_ENROLLED", "INVALID_RETURN_URI", "INVALID_REQUEST",
   "UNKNOWN_INSTANCE", "INSTANCE_APPROVAL_REQUIRED", "INSTANCE_SUSPENDED",
   "ENVIRONMENT_MISMATCH", "PROFILE_NOT_AVAILABLE", "PROFILE_NOT_ELIGIBLE",
+  "CLAIM_NOT_AVAILABLE",
   "REQUEST_EXPIRED", "REQUEST_REPLAYED", "SIGNATURE_REJECTED",
   "AUDIENCE_MISMATCH", "OPERATION_MISMATCH", "PAYLOAD_MISMATCH",
   "MALFORMED_REQUEST", "UNSUPPORTED_ALGORITHM", "RATE_LIMITED",
@@ -242,6 +265,7 @@ const UNREADABLE_RESPONSE = "UNREADABLE_RESPONSE";
 // The generation stops a request that started before an invalidation from
 // saving its older answer over the newer state.
 const lastKnownCapabilities = new Map<string, PaperclipCloudConnectorProfileId[]>();
+const lastKnownMcpOAuthRelay = new Map<string, PaperclipCloudMcpOAuthRelayConfig | null>();
 const lastKnownInstanceStatus = new Map<string, "active" | "suspended" | "removed">();
 let savedAnswerGeneration = 0;
 
@@ -335,7 +359,7 @@ export function createPaperclipCloudConnector(input: {
 
   async function call(
     operation: PaperclipCloudConnectorOperation,
-    claims: { subject: string; companyId: string; profile?: PaperclipCloudConnectorProfileId; scopes?: string[]; returnUri?: string; returnState?: string; claimId?: string; redemptionId?: string; eventWakeVersion?: 0 | 1 },
+    claims: { subject: string; companyId: string; profile?: PaperclipCloudConnectorProfileId | "mcp.oauth_relay"; scopes?: string[]; returnUri?: string; returnState?: string; claimId?: string; redemptionId?: string; eventWakeVersion?: 0 | 1 },
     secret?: { field: "refreshToken" | "token" | "binding" | "acknowledgement" | "enrollment" | "operation"; value: string },
     timeoutMs = 15_000,
   ): Promise<ConnectorResponse> {
@@ -357,7 +381,11 @@ export function createPaperclipCloudConnector(input: {
     if (claims.returnState !== undefined) payload.rst = claims.returnState;
     if (claims.claimId !== undefined) payload.cl = claims.claimId;
     if (claims.redemptionId !== undefined) payload.rid = claims.redemptionId;
-    if (claims.profile !== undefined) {
+    if (claims.profile === "mcp.oauth_relay") {
+      payload.prv = "mcp";
+      payload.prf = "mcp.oauth_relay";
+      payload.scp = [];
+    } else if (claims.profile !== undefined) {
       const definition = connectorProfileDefinition(claims.profile);
       payload.prv = definition.provider;
       payload.prf = claims.profile;
@@ -379,6 +407,7 @@ export function createPaperclipCloudConnector(input: {
     try {
       response = await request(endpoint, {
         method: "POST",
+        ...(operation === "mcp-dot-subscription-authority" ? { redirect: "error" as const } : {}),
         headers: { "content-type": "application/json", accept: "application/json" },
         body: encodedBody,
         signal: AbortSignal.timeout(timeoutMs),
@@ -398,6 +427,25 @@ export function createPaperclipCloudConnector(input: {
       );
     }
     try {
+      if (operation === "mcp-dot-subscription-authority") {
+        const reader = response.body?.getReader();
+        if (!reader) throw new Error();
+        try {
+          const chunks: Uint8Array[] = [];
+          let size = 0;
+          while (true) {
+            const part = await reader.read();
+            if (part.done) break;
+            size += part.value.byteLength;
+            if (size > 16_384) throw new Error();
+            chunks.push(part.value);
+          }
+          return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))) as ConnectorResponse;
+        } finally {
+          await reader.cancel().catch(() => {});
+          reader.releaseLock();
+        }
+      }
       return await response.json() as ConnectorResponse;
     } catch {
       // A body that is not JSON (for example a gateway page during an outage)
@@ -451,8 +499,34 @@ export function createPaperclipCloudConnector(input: {
     return credentials;
   }
 
-  async function readCapabilities(): Promise<{ profiles: PaperclipCloudConnectorProfileId[]; confirmed: boolean }> {
+  const brokerOrigin = new URL(config.baseUrl).origin;
+  let relayConfigCache: {
+    generation: number;
+    expiresAt: number;
+    value: PaperclipCloudMcpOAuthRelayConfig | null;
+  } | null = null;
+
+  function cacheRelayConfig(
+    relay: PaperclipCloudMcpOAuthRelayConfig | null,
+    confirmed: boolean,
+    cacheGeneration: number,
+  ) {
+    if (cacheGeneration === capabilityCacheGeneration) {
+      relayConfigCache = {
+        generation: cacheGeneration,
+        expiresAt: now() + (confirmed ? 60_000 : UNCONFIRMED_CAPABILITIES_TTL_MS),
+        value: relay,
+      };
+    }
+  }
+
+  async function readStatusCapabilities(): Promise<{
+    profiles: PaperclipCloudConnectorProfileId[];
+    mcpOAuthRelay: PaperclipCloudMcpOAuthRelayConfig | null;
+    confirmed: boolean;
+  }> {
     const generation = savedAnswerGeneration;
+    const cacheGeneration = capabilityCacheGeneration;
     let response: ConnectorResponse;
     try {
       response = await call("status", {
@@ -464,22 +538,108 @@ export function createPaperclipCloudConnector(input: {
       // instance has. Falling back to "none" hid managed sign-in and offered
       // a pasted key instead, so keep the last confirmed list.
       if (isTransientPaperclipCloudConnectorError(error)) {
-        return { profiles: lastKnownCapabilities.get(configKey) ?? [], confirmed: false };
+        const relay = lastKnownMcpOAuthRelay.get(configKey) ?? null;
+        cacheRelayConfig(relay, false, cacheGeneration);
+        return {
+          profiles: lastKnownCapabilities.get(configKey) ?? [],
+          mcpOAuthRelay: relay,
+          confirmed: false,
+        };
       }
       // A rejection (for example a removed registration) is an answer: a
       // later outage must not bring the old sign-ins back.
-      return { profiles: remember(lastKnownCapabilities, [], generation), confirmed: false };
+      const relay = remember(lastKnownMcpOAuthRelay, null, generation);
+      cacheRelayConfig(relay, false, cacheGeneration);
+      return {
+        profiles: remember(lastKnownCapabilities, [], generation),
+        mcpOAuthRelay: relay,
+        confirmed: false,
+      };
     }
     if (response.active !== true || response.status !== "active" || !Array.isArray(response.profiles)) {
-      return { profiles: remember(lastKnownCapabilities, [], generation), confirmed: true };
+      const relay = remember(lastKnownMcpOAuthRelay, null, generation);
+      cacheRelayConfig(relay, true, cacheGeneration);
+      return {
+        profiles: remember(lastKnownCapabilities, [], generation),
+        mcpOAuthRelay: relay,
+        confirmed: true,
+      };
     }
+    const relay = remember(
+      lastKnownMcpOAuthRelay,
+      parseMcpOAuthRelayConfig(response.mcpOAuthRelay, brokerOrigin),
+      generation,
+    );
+    cacheRelayConfig(relay, true, cacheGeneration);
     return {
       profiles: remember(lastKnownCapabilities, [...new Set(response.profiles.flatMap((value) =>
         typeof value === "string" && isPaperclipCloudConnectorProfileId(value) ? [value] : []
       ))], generation),
+      mcpOAuthRelay: relay,
       confirmed: true,
     };
   }
+
+  async function readCapabilities(): Promise<{ profiles: PaperclipCloudConnectorProfileId[]; confirmed: boolean }> {
+    const { profiles, confirmed } = await readStatusCapabilities();
+    return { profiles, confirmed };
+  }
+
+  const mcpOAuthRelay: PaperclipCloudMcpOAuthRelayClient = {
+    async getConfig(): Promise<PaperclipCloudMcpOAuthRelayConfig | null> {
+      const currentMs = now();
+      if (
+        relayConfigCache
+        && relayConfigCache.generation === capabilityCacheGeneration
+        && relayConfigCache.expiresAt > currentMs
+      ) {
+        return relayConfigCache.value;
+      }
+      return (await readStatusCapabilities()).mcpOAuthRelay;
+    },
+    async startSession(values): Promise<PaperclipCloudMcpOAuthRelaySession> {
+      const response = await call("oauth-relay-session", {
+        subject: values.subject,
+        companyId: values.companyId,
+        profile: "mcp.oauth_relay",
+        returnUri: values.returnUri,
+        returnState: values.returnState,
+      });
+      const session = parseMcpOAuthRelaySessionResponse(response, brokerOrigin);
+      if (!session) {
+        throw new PaperclipCloudConnectorError("Paperclip Cloud connector returned an invalid OAuth relay session", "CONNECTOR_BAD_RESPONSE");
+      }
+      return session;
+    },
+    async claim(values): Promise<SealedMcpOAuthRelayCallback> {
+      const response = await call("claim", {
+        subject: values.subject,
+        companyId: values.companyId,
+        profile: "mcp.oauth_relay",
+        claimId: values.claimId,
+        redemptionId: values.redemptionId,
+      });
+      const envelope = parseEnvelope(response.sealed, "initial", "mcp", "mcp.oauth_relay");
+      const opened = decryptEnvelope(
+        envelope,
+        sealKey,
+        config.instanceId,
+        config.environment,
+        "mcp",
+        "mcp.oauth_relay",
+        [],
+      );
+      const parsed = parseSealedMcpOAuthRelayCallback(opened, {
+        instanceId: config.instanceId,
+        environment: config.environment,
+        subject: values.subject,
+        companyId: values.companyId,
+        brokerOrigin,
+      });
+      if (!parsed) throw badEnvelope();
+      return parsed;
+    },
+  };
 
   async function instanceStatus(): Promise<{ status: "active" | "suspended" | "removed"; confirmed: boolean }> {
     const generation = savedAnswerGeneration;
@@ -492,6 +652,7 @@ export function createPaperclipCloudConnector(input: {
       // fence out the answers of checks that started after it.
       if (status !== "active" && generation === savedAnswerGeneration) {
         remember(lastKnownCapabilities, [], generation);
+        remember(lastKnownMcpOAuthRelay, null, generation);
         savedAnswerGeneration += 1;
         capabilityCacheGeneration += 1;
         if (capabilityCache?.key === configKey) capabilityCache = null;
@@ -527,6 +688,13 @@ export function createPaperclipCloudConnector(input: {
     async syncMcpRevocationIndex(values: { subject: string; companyId: string; serialized: string }): Promise<unknown> {
       const response = await call("mcp-revocation-index", values, { field: "binding", value: values.serialized });
       return (response as ConnectorResponse & { mcpRevocationIndex?: unknown }).mcpRevocationIndex;
+    },
+    async dotSubscriptionAuthority(values: { subject: string; companyId: string; serialized: string }): Promise<unknown> {
+      if (Buffer.byteLength(values.serialized, "utf8") > 28_000) {
+        throw new PaperclipCloudConnectorError("Invalid Dot subscription binding", "CONNECTOR_CONFIG_INVALID");
+      }
+      const response = await call("mcp-dot-subscription-authority", values, { field: "binding", value: values.serialized });
+      return (response as ConnectorResponse & { dotSubscriptionAuthority?: unknown }).dotSubscriptionAuthority;
     },
     eventWakeVersion: () => eventWakeVersion,
     async slackEventsAvailable() {
@@ -608,6 +776,7 @@ export function createPaperclipCloudConnector(input: {
     async getCapabilities(): Promise<PaperclipCloudConnectorProfileId[]> {
       return (await readCapabilities()).profiles;
     },
+    mcpOAuthRelay,
     async getSlackManagerAppId(): Promise<string | null> {
       const response = await call("status", { subject: "instance-capabilities", companyId: "instance-capabilities" });
       const manager = response.slackManager;
@@ -820,10 +989,17 @@ function parseCloudHandoff(value: unknown): { kind: "paperclip_cloud"; session: 
   return { kind: "paperclip_cloud", session };
 }
 
-export type PaperclipCloudConnector = Omit<ReturnType<typeof createPaperclipCloudConnector>, "instanceIdentity" | "slackFormOperation" | "readCapabilities"> & {
+export type PaperclipCloudConnector = Omit<
+  ReturnType<typeof createPaperclipCloudConnector>,
+  | "instanceIdentity"
+  | "slackFormOperation"
+  | "readCapabilities"
+  | "mcpOAuthRelay"
+> & {
   readCapabilities?: ReturnType<typeof createPaperclipCloudConnector>["readCapabilities"];
   instanceIdentity?: () => Readonly<{ instanceId: string; environment: PaperclipCloudConnectorEnvironment }>;
   slackFormOperation?: ReturnType<typeof createPaperclipCloudConnector>["slackFormOperation"];
+  mcpOAuthRelay?: PaperclipCloudMcpOAuthRelayClient;
 };
 export type PaperclipCloudGoogleWorkspaceConnector = PaperclipCloudConnector;
 
@@ -859,7 +1035,12 @@ export function paperclipCloudConnectorConsentAllowed(profile: string): boolean 
   return !isGoogleWorkspaceConnectorProfileId(profile) || googleWorkspaceProfileWithinSubmittedScopes(profile);
 }
 
-let capabilityCache: { key: string; expiresAt: number; profiles: PaperclipCloudConnectorProfileId[] } | null = null;
+let capabilityCache: {
+  key: string;
+  expiresAt: number;
+  profiles: PaperclipCloudConnectorProfileId[];
+  mcpOAuthRelay: PaperclipCloudMcpOAuthRelayConfig | null;
+} | null = null;
 let capabilityCacheGeneration = 0;
 const UNCONFIRMED_CAPABILITIES_TTL_MS = 5_000;
 
@@ -868,12 +1049,16 @@ export function invalidatePaperclipCloudConnectorCapabilities(): void {
   capabilityCache = null;
   savedAnswerGeneration += 1;
   lastKnownCapabilities.clear();
+  lastKnownMcpOAuthRelay.clear();
   lastKnownInstanceStatus.clear();
 }
 
-export async function paperclipCloudConnectorCapabilitiesFromEnv(
+async function paperclipCloudConnectorStateFromEnv(
   env: NodeJS.ProcessEnv = process.env,
-): Promise<PaperclipCloudConnectorProfileId[]> {
+): Promise<{
+  profiles: PaperclipCloudConnectorProfileId[];
+  mcpOAuthRelay: PaperclipCloudMcpOAuthRelayConfig | null;
+}> {
   let config: PaperclipCloudConnectorConfig | null;
   try {
     config = paperclipCloudConnectorConfigFromEnv(env);
@@ -882,22 +1067,45 @@ export async function paperclipCloudConnectorCapabilitiesFromEnv(
     // local connector settings are incomplete. Treat every connector-config
     // error as "no managed profiles" here; enrollment/status surfaces still
     // report the actionable configuration problem.
-    if (error instanceof PaperclipCloudConnectorError) return [];
+    if (error instanceof PaperclipCloudConnectorError) return { profiles: [], mcpOAuthRelay: null };
     throw error;
   }
-  if (!config) return [];
+  if (!config) return { profiles: [], mcpOAuthRelay: null };
   const key = connectorConfigKey(config);
-  if (capabilityCache?.key === key && capabilityCache.expiresAt > Date.now()) return capabilityCache.profiles;
+  if (capabilityCache?.key === key && capabilityCache.expiresAt > Date.now()) {
+    return {
+      profiles: capabilityCache.profiles,
+      mcpOAuthRelay: capabilityCache.mcpOAuthRelay,
+    };
+  }
   const generation = capabilityCacheGeneration;
   const connector = createPaperclipCloudConnector({ config });
   const { profiles, confirmed } = await connector.readCapabilities();
+  const mcpOAuthRelay = lastKnownMcpOAuthRelay.get(key) ?? null;
   // An unanswered check keeps its fallback only briefly, so the next gallery
   // read soon asks Cloud again without sending one request per read to a
   // broker that is already failing.
   if (generation === capabilityCacheGeneration) {
-    capabilityCache = { key, expiresAt: Date.now() + (confirmed ? 60_000 : UNCONFIRMED_CAPABILITIES_TTL_MS), profiles };
+    capabilityCache = {
+      key,
+      expiresAt: Date.now() + (confirmed ? 60_000 : UNCONFIRMED_CAPABILITIES_TTL_MS),
+      profiles,
+      mcpOAuthRelay,
+    };
   }
-  return profiles;
+  return { profiles, mcpOAuthRelay };
+}
+
+export async function paperclipCloudConnectorCapabilitiesFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<PaperclipCloudConnectorProfileId[]> {
+  return (await paperclipCloudConnectorStateFromEnv(env)).profiles;
+}
+
+export async function paperclipCloudMcpOAuthRelayFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<PaperclipCloudMcpOAuthRelayConfig | null> {
+  return (await paperclipCloudConnectorStateFromEnv(env)).mcpOAuthRelay;
 }
 
 function signRequest(payload: Record<string, unknown>, key: KeyObject): string {
@@ -931,7 +1139,7 @@ function privateKey(value: string, curve: "ed25519" | "x25519"): KeyObject {
 function parseEnvelope(
   value: unknown,
   purpose: SealedEnvelope["purpose"],
-  provider: PaperclipCloudConnectorProvider,
+  provider: SealedEnvelopeProvider,
   profile: SealedEnvelopeProfileId,
 ): SealedEnvelope {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw badEnvelope();
@@ -1001,7 +1209,7 @@ function decryptEnvelope(
   recipientPrivateKey: KeyObject,
   instanceId: string,
   environment: string,
-  provider: PaperclipCloudConnectorProvider,
+  provider: SealedEnvelopeProvider,
   profile: SealedEnvelopeProfileId,
   scopes: readonly string[],
 ): unknown {
@@ -1070,6 +1278,9 @@ function connectorProfileDefinition(profile: PaperclipCloudConnectorProfileId): 
   if (isAsanaConnectorProfileId(profile)) {
     return { provider: "asana", scopes: ASANA_CONNECTOR_SCOPES };
   }
+  if (isBufferConnectorProfileId(profile)) {
+    return { provider: "buffer", scopes: BUFFER_CONNECTOR_SCOPES };
+  }
   if (isLinkedInConnectorProfileId(profile)) {
     return { provider: "linkedin", scopes: LINKEDIN_CONNECTOR_SCOPES };
   }
@@ -1088,6 +1299,9 @@ function isExpectedProviderAuthorizationUrl(
   if (isAsanaConnectorProfileId(profile)) {
     return url.origin === "https://app.asana.com" && url.pathname === "/-/oauth_authorize";
   }
+  if (isBufferConnectorProfileId(profile)) {
+    return url.origin === "https://auth.buffer.com" && url.pathname === "/auth";
+  }
   if (isLinkedInConnectorProfileId(profile)) {
     return url.origin === "https://www.linkedin.com" && url.pathname === "/oauth/v2/authorization";
   }
@@ -1098,7 +1312,7 @@ function isExpectedProviderAuthorizationUrl(
 }
 
 function isPaperclipCloudConnectorProfileId(value: string): value is PaperclipCloudConnectorProfileId {
-  return value === "tailscale.tailnet" || value === "slack.manager" || isGoogleWorkspaceConnectorProfileId(value) || isGitHubConnectorProfileId(value) || isAsanaConnectorProfileId(value) || isLinkedInConnectorProfileId(value);
+  return value === "tailscale.tailnet" || value === "slack.manager" || isGoogleWorkspaceConnectorProfileId(value) || isGitHubConnectorProfileId(value) || isAsanaConnectorProfileId(value) || isBufferConnectorProfileId(value) || isLinkedInConnectorProfileId(value);
 }
 
 async function sha256Base64Url(value: string): Promise<string> {

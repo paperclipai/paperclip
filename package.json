@@ -61,7 +61,7 @@
     "smoke:notion-generic-live": "node scripts/smoke/notion-generic-live.mjs",
     "smoke:posthog-live": "node scripts/smoke/posthog-live.mjs",
     "smoke:terminal-bench-loop-skill": "node scripts/smoke/terminal-bench-loop-skill-smoke.mjs",
-    "test:release-registry": "node scripts/ci-profile/node-test.mjs scripts/macos-runner-runtime.test.mjs scripts/macos-runner-runtime-cache.test.mjs scripts/macos-runner-runtime-workflow.test.mjs scripts/ci-profile/reporters.test.mjs scripts/ci/retry-reporter.test.mjs scripts/ci/stalled-file-reporter.test.mjs scripts/__tests__/runner-vitest-package-lanes.test.mjs scripts/__tests__/canary-startup-playwright.test.mjs scripts/__tests__/cursor-public-install-sandbox.test.mjs scripts/__tests__/grok-public-install-sandbox.test.mjs scripts/__tests__/public-install-closure.test.mjs scripts/__tests__/public-install-registry.test.mjs scripts/__tests__/prefetch-child.test.mjs scripts/__tests__/stage-bundled-packages.test.mjs scripts/__tests__/pack-staged-packages.test.mjs scripts/__tests__/retain-runner-qualification-packages.test.mjs scripts/__tests__/runner-release-crate-cache.test.mjs scripts/__tests__/runner-debug-crate-cache.test.mjs scripts/__tests__/agent-build-cache.test.mjs scripts/__tests__/agent-preflight.test.mjs scripts/__tests__/vitest-worker-isolation.test.mjs scripts/verify-release-registry-state.test.mjs scripts/release-package-map.test.mjs scripts/check-release-package-bootstrap.test.mjs scripts/check-no-git-push.test.mjs scripts/release-lib.test.mjs scripts/draft-stable-notes.test.mjs scripts/release-registry-versions.test.mjs scripts/link-plugin-dev-sdk.test.js scripts/acpx-patch-packaging.test.mjs scripts/service-onboard-smoke.test.mjs scripts/docker-onboard-smoke.test.mjs scripts/preview-artifacts.test.mjs scripts/cloud-migrator-artifacts.test.mjs scripts/typecheck-test-programs.test.mjs scripts/__tests__/local-verify.test.mjs scripts/__tests__/local-verify-partitions.test.mjs scripts/__tests__/local-verify-reuse.test.mjs scripts/test-sandbox-providers.test.mjs scripts/__tests__/ci-typecheck-lane.test.mjs scripts/scale-ramp/scale-ramp.test.ts scripts/scale-ramp/scale-ramp-spend.test.ts",
+    "test:release-registry": "node scripts/ci-profile/node-test.mjs scripts/macos-runner-runtime.test.mjs scripts/macos-runner-runtime-cache.test.mjs scripts/macos-runner-runtime-workflow.test.mjs scripts/ci-profile/reporters.test.mjs scripts/ci/retry-reporter.test.mjs scripts/ci/stalled-file-reporter.test.mjs scripts/__tests__/runner-vitest-package-lanes.test.mjs scripts/__tests__/canary-startup-playwright.test.mjs scripts/__tests__/cursor-public-install-sandbox.test.mjs scripts/__tests__/grok-public-install-sandbox.test.mjs scripts/__tests__/public-install-closure.test.mjs scripts/__tests__/public-install-registry.test.mjs scripts/__tests__/prefetch-child.test.mjs scripts/__tests__/stage-bundled-packages.test.mjs scripts/__tests__/pack-staged-packages.test.mjs scripts/__tests__/retain-runner-qualification-packages.test.mjs scripts/__tests__/runner-release-crate-cache.test.mjs scripts/__tests__/pnpm-overrides-sync.test.mjs scripts/__tests__/runner-debug-crate-cache.test.mjs scripts/__tests__/agent-build-cache.test.mjs scripts/__tests__/agent-preflight.test.mjs scripts/__tests__/vitest-worker-isolation.test.mjs scripts/verify-release-registry-state.test.mjs scripts/release-package-map.test.mjs scripts/check-release-package-bootstrap.test.mjs scripts/check-no-git-push.test.mjs scripts/release-lib.test.mjs scripts/draft-stable-notes.test.mjs scripts/release-registry-versions.test.mjs scripts/link-plugin-dev-sdk.test.js scripts/acpx-patch-packaging.test.mjs scripts/service-onboard-smoke.test.mjs scripts/docker-onboard-smoke.test.mjs scripts/preview-artifacts.test.mjs scripts/cloud-migrator-artifacts.test.mjs scripts/typecheck-test-programs.test.mjs scripts/__tests__/local-verify.test.mjs scripts/__tests__/local-verify-partitions.test.mjs scripts/__tests__/local-verify-reuse.test.mjs scripts/test-sandbox-providers.test.mjs scripts/__tests__/ci-typecheck-lane.test.mjs scripts/scale-ramp/scale-ramp.test.ts scripts/scale-ramp/scale-ramp-spend.test.ts",
     "storybook-visual:baseline": "node scripts/storybook-visual-baseline.mjs",
     "test:storybook-visual": "node scripts/storybook-visual-baseline.mjs download && node scripts/storybook-visual-baseline.mjs verify && pnpm build-storybook && npx playwright test --config tests/storybook-visual/playwright.config.ts",
     "test:storybook-visual:update": "node scripts/storybook-visual-baseline.mjs download && pnpm build-storybook && npx playwright test --config tests/storybook-visual/playwright.config.ts --update-snapshots && node scripts/storybook-visual-baseline.mjs pack",
@@ -134,7 +134,27 @@
       "react-dom": "^19.2.8",
       "@codemirror/state": "^6.7.2",
       "@codemirror/view": "^6.43.11",
-      "@lezer/common": "^1.5.2"
+      "@lezer/common": "^1.5.2",
+      "body-parser@>=2.0.0 <2.4.0": "^2.4.0",
+      "follow-redirects@<1.16.2": "^1.16.2",
+      "undici@>=6.0.0 <6.29.1": "^6.29.1",
+      "undici@>=7.0.0 <7.30.1": "^7.30.1",
+      "undici@>=8.0.0 <8.12.2": "^8.12.2",
+      "js-yaml@>=4.0.0 <4.3.2": "^4.3.2",
+      "zod@>=4.0.0 <4.6.6": "^4.6.6",
+      "react-router@>=7.0.0 <7.18.5": "^7.18.5",
+      "react-router-dom@>=7.0.0 <7.18.5": "^7.18.5",
+      "proxy-addr@<2.0.8": "^2.0.8",
+      "path-to-regexp@>=8.0.0 <8.4.0": "^8.4.0",
+      "fast-uri@>=3.0.0 <3.1.7": "^3.1.7",
+      "cross-spawn@>=7.0.0 <7.1.1": "^7.1.1",
+      "source-map-js@<1.2.2": "^1.2.2",
+      "hono@<4.13.16": "^4.13.16",
+      "@hono/node-server@>=2.0.0 <2.1.6": "^2.1.6",
+      "fast-copy@>=4.0.0 <4.1.0": "^4.1.0",
+      "ip-address@>=10.0.0 <10.7.4": "^10.7.4",
+      "qs@>=6.0.0 <6.16.1": "6.17.1",
+      "ws@>=8.0.0 <9.0.0": "8.23.1"
     }
   }
 }

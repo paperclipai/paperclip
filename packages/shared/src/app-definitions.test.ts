@@ -8,13 +8,17 @@ import {
   APP_STORE_DEFINITIONS,
   APP_STORE_HIDDEN_SLUGS,
   CONNECTABLE_APP_DEFINITIONS,
+  DEFAULT_OWNERSHIP_AVAILABILITY,
   appSupportsCatalogSetup,
+  connectionMethodUsesManagedConnector,
   getAvailableConnectionMethod,
   getAvailableConnectionMethods,
   getAppDefinitionForUrl,
   getConnectableAppDefinition,
   getAppStoreDefinition,
+  getManagedConnectorFallbackMethod,
   getRecommendedConnectionMethod,
+  isRetiredReconnectableConnectionMethod,
   recommendedDefaultsForApp,
   resolveConnectionMethodServerUrl,
 } from "./app-definitions.js";
@@ -255,6 +259,24 @@ describe("AppDefinition catalog", () => {
     expect(getAvailableConnectionMethod(anthropic, "api-key")).toBeNull();
   });
 
+  it("offers the hosted 21st MCP with the documented custom API-key header", () => {
+    const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "21st-dev")!;
+    expect(app).toBeDefined();
+    expect(app.categories).toEqual(["developer"]);
+    expect(app.branding.logoUrl).toBe("/brands/apps/21st-dev.svg");
+    expect(app.methods).toHaveLength(1);
+    const connectionMethod = app.methods[0];
+    expect(connectionMethod.transport).toBe("mcp_remote");
+    expect(connectionMethod.auth).toBe("api_key");
+    expect(connectionMethod.defaults?.serverUrl).toBe("https://21st.dev/api/mcp");
+    expect(connectionMethod.keyPlacement).toEqual({ location: "header", name: "x-api-key", prefix: "" });
+    expect(connectionMethod.consoleLinks?.keys).toBe("https://21st.dev/mcp");
+    expect(connectionMethod.credentialFields?.[0]).toMatchObject({ key: "authorization", type: "password", secret: true, required: true });
+    expect(connectionMethod.credentialFields?.[0].helperMd).toContain("get_usage.aiGenerationEnabled");
+    expect(connectionMethod.guidanceMd).toContain("retired Magic");
+    expect(connectionMethod.warnings?.join(" ")).toContain("credits");
+  });
+
   it("validates all Wave 1 definitions", () =>
     expect(() => appDefinitionsSchema.parse(APP_DEFINITIONS)).not.toThrow());
   it("lists model providers as regular tagged catalog entries", () => {
@@ -296,7 +318,7 @@ describe("AppDefinition catalog", () => {
         "google-workspace-search",
       ]),
     );
-    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(66);
+    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(68);
     expect(BLOCKED_MCP_PROVIDERS.map((entry) => entry.slug)).toEqual([
       "g2",
       "vercel",
@@ -330,6 +352,21 @@ describe("AppDefinition catalog", () => {
     expect(bot.methods[0]).toMatchObject({ provider: "github", purpose: "channel", transport: "chat_sdk" });
     expect(bot.branding).toEqual(github.branding);
     expect(bot.urlPatterns).toEqual([]);
+  });
+  it("separates Slack tools from Slackbot without changing the chat provider identity", () => {
+    const slack = getConnectableAppDefinition("slack")!;
+    const slackbot = getConnectableAppDefinition("slackbot")!;
+    expect(slack.methods.map((method) => method.key)).toEqual(["mcp-oauth"]);
+    expect(slack.methods.every((method) => method.purpose === "tool")).toBe(true);
+    expect(slack.urlPatterns).toEqual([
+      "https://mcp.slack.com/*",
+      "https://app.slack.com/client/*",
+    ]);
+    expect(slackbot.name).toBe("Slackbot");
+    expect(slackbot.methods).toHaveLength(1);
+    expect(slackbot.methods[0]).toMatchObject({ provider: "slack", purpose: "channel", transport: "chat_sdk" });
+    expect(slackbot.branding).toEqual(slack.branding);
+    expect(slackbot.urlPatterns).toEqual([]);
   });
   it("offers GitHub Copilot authentication as its own connector, separate from GitHub tools", () => {
     const github = getAppStoreDefinition("github")!;
@@ -375,35 +412,30 @@ describe("AppDefinition catalog", () => {
   });
   it("registers the five native chat providers with only required setup credentials", () => {
     const expected = {
-      slack: {
+      slackbot: {
         credentials: ["botToken", "signingSecret"],
         publicFields: [],
         resources: ["workspace", "channel"],
-        tool: true,
       },
       "github-code-review-bot": {
         credentials: ["appId", "privateKey"],
         publicFields: ["appId"],
         resources: ["organization", "repository"],
-        tool: false,
       },
       discord: {
         credentials: ["botToken", "applicationId", "guildId"],
         publicFields: ["applicationId", "guildId"],
         resources: ["channel"],
-        tool: false,
       },
       "microsoft-teams": {
         credentials: ["clientId", "tenantId", "clientSecret"],
         publicFields: ["clientId", "tenantId"],
         resources: ["team", "channel", "chat"],
-        tool: false,
       },
       telegram: {
         credentials: ["botToken"],
         publicFields: [],
         resources: ["chat", "group", "topic"],
-        tool: false,
       },
     } as const;
     for (const [slug, contract] of Object.entries(expected)) {
@@ -418,7 +450,7 @@ describe("AppDefinition catalog", () => {
         key: "chat-agent",
         label: "Chat with an agent",
         purpose: "channel",
-        provider: slug === "github-code-review-bot" ? "github" : slug,
+        provider: slug === "github-code-review-bot" ? "github" : slug === "slackbot" ? "slack" : slug,
         transport: "chat_sdk",
         auth: "api_key",
         ownershipModes: ["customer"],
@@ -445,17 +477,7 @@ describe("AppDefinition catalog", () => {
         app?.methods.filter(
           (candidate) => (candidate.purpose ?? "tool") === "tool",
         ) ?? [];
-      expect(toolMethods.length > 0, `${slug}: tool surface`).toBe(
-        contract.tool,
-      );
-      if (contract.tool)
-        expect(
-          toolMethods.some(
-            (candidate) =>
-              candidate.label === "Use this connection as an agent tool",
-          ),
-          slug,
-        ).toBe(true);
+      expect(toolMethods, `${slug}: dedicated chat connector has no tool surface`).toEqual([]);
     }
   });
   it("documents the minimum provider-owned chat app setup without broader permissions", () => {
@@ -500,18 +522,18 @@ describe("AppDefinition catalog", () => {
     expect(channel("telegram")?.guidanceMd).toContain(
       "public Paperclip webhook endpoint",
     );
-    expect(channel("slack")?.guidanceMd).toContain("reactions");
-    expect(channel("slack")?.guidanceMd).toContain("direct messages");
+    expect(channel("slackbot")?.guidanceMd).toContain("reactions");
+    expect(channel("slackbot")?.guidanceMd).toContain("direct messages");
   });
-  it("keeps a complete, unique, dated evidence ledger for all 70 researched MCP providers", () => {
+  it("keeps a complete, unique, dated evidence ledger for all 72 researched MCP providers", () => {
     // Ledger-wide date reflects the last full re-verification (2026-08-26);
     // later provider additions carry their own research evidence, but
     // bumping the shared date would overstate freshness for the other providers.
     expect(SELF_SERVE_MCP_RESEARCH.verifiedAt).toBe("2026-08-26");
-    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(70);
+    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(72);
     expect(
       new Set(SELF_SERVE_MCP_RESEARCH.entries.map((entry) => entry.slug)),
-    ).toHaveProperty("size", 70);
+    ).toHaveProperty("size", 72);
     for (const entry of SELF_SERVE_MCP_RESEARCH.entries) {
       expect(new URL(entry.docsUrl).protocol).toBe("https:");
       expect(new URL(entry.serverUrl).protocol).toBe("https:");
@@ -843,6 +865,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "enterpret" ||
           app.slug === "spreadjam" ||
           app.slug === "okara" ||
+          app.slug === "kitful" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -953,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(94);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(98);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1419,6 +1442,39 @@ describe("AppDefinition catalog", () => {
       expect.stringContaining("anyone with the link"),
     ]);
   });
+  it("connects Kitful's hosted server with browser sign-in and reviewed credit and publish actions", () => {
+    const kitful = APP_DEFINITIONS.find((app) => app.slug === "kitful")!;
+    expect(kitful).toMatchObject({
+      name: "Kitful",
+      categories: ["content"],
+      urlPatterns: ["https://kitful.ai/mcp"],
+      docsUrl: "https://kitful.ai/docs/integrations/mcp",
+      branding: { logoUrl: "/brands/apps/kitful.svg" },
+      redirectConstraints: "https-or-loopback-http",
+    });
+    expect(APP_STORE_DEFINITIONS.some((app) => app.slug === "kitful")).toBe(true);
+    expect(getAppDefinitionForUrl("https://kitful.ai/mcp")?.slug).toBe("kitful");
+    expect(kitful.methods).toHaveLength(1);
+    expect(kitful.methods[0]).toMatchObject({
+      key: "mcp-oauth",
+      label: "Sign in with Kitful",
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr"],
+      riskTier: "S4",
+      defaults: { serverUrl: "https://kitful.ai/mcp", scopesHint: ["mcp:read", "mcp:write"] },
+      capabilityProfile: { key: "write", description: expect.stringContaining("Ask first") },
+    });
+    expect(kitful.reviewedTools?.read).toHaveLength(10);
+    expect(kitful.reviewedTools?.write).toEqual(["add_site", "save_article", "upload_image"]);
+    expect(kitful.reviewedTools?.destructive).toEqual(["write_article", "publish_article"]);
+    expect(kitful.reviewedTools?.unlisted).toBe("write");
+    expect(kitful.reviewedTools?.quarantineNewEntries).toBe(true);
+    expect(recommendedDefaultsForApp(kitful, "mcp-oauth")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    });
+  });
   it("connects Gauge's hosted server with browser sign-in or an organization API key", () => {
     const gauge = APP_DEFINITIONS.find((app) => app.slug === "gauge")!;
     expect(gauge).toMatchObject({
@@ -1807,5 +1863,128 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],
     });
+  });
+
+  it("registers Buffer with API-key-only method, light/dark branding, reviewed tools, agent instructions, and Allowed read/write defaults", () => {
+    const buffer = getConnectableAppDefinition("buffer");
+    expect(buffer).toBeDefined();
+    expect(buffer!.name).toBe("Buffer");
+    expect(buffer!.branding).toEqual({
+      logoUrl: "/brands/apps/buffer.svg",
+      darkLogoUrl: "/brands/apps/buffer-dark.svg",
+    });
+    expect(buffer!.docsUrl).toBe("https://developers.buffer.com/guides/integrations/mcp.html");
+    expect(buffer!.redirectConstraints).toBe("https-or-loopback-http");
+    expect(APP_STORE_DEFINITIONS.some((app) => app.slug === "buffer")).toBe(true);
+    expect(buffer!.agentInstructions).toMatchObject({
+      id: "buffer-default-v1",
+      version: 1,
+    });
+    expect(buffer!.agentInstructions!.text).toContain("get_account");
+    expect(buffer!.agentInstructions!.text).toContain("saveToDraft");
+    expect(buffer!.reviewedTools).toMatchObject({
+      sourceUrl: "https://developers.buffer.com/guides/integrations/mcp.html",
+      unlisted: "write",
+      quarantineNewEntries: true,
+    });
+    expect(buffer!.reviewedTools?.read).toEqual(
+      expect.arrayContaining([
+        "get_account",
+        "list_channels",
+        "get_channel",
+        "list_posts",
+        "get_post",
+        "get_aggregated_post_metrics",
+        "list_ideas",
+        "list_idea_groups",
+        "list_post_templates",
+        "get_post_template",
+        "list_tags",
+        "get_tag",
+        "list_assets",
+      ]),
+    );
+    expect(buffer!.reviewedTools?.write).toEqual(
+      expect.arrayContaining([
+        "create_post",
+        "edit_post",
+        "create_idea",
+        "create_post_template",
+        "update_post_template",
+        "create_tag",
+        "update_tag",
+        "upload_asset",
+      ]),
+    );
+    expect(buffer!.reviewedTools?.destructive).toEqual(
+      expect.arrayContaining(["delete_post", "delete_post_template", "delete_tag"]),
+    );
+    expect(getAppDefinitionForUrl("https://mcp.buffer.com/mcp")?.slug).toBe("buffer");
+    expect(getAppDefinitionForUrl("https://publish.buffer.com/settings/api")?.slug).toBe("buffer");
+    expect(buffer!.methods.map((method) => method.key)).toEqual([
+      "mcp-api-key",
+    ]);
+    expect(getRecommendedConnectionMethod(buffer!.methods)?.key).toBe("mcp-api-key");
+
+    const apiKey = buffer!.methods.find((method) => method.key === "mcp-api-key");
+    expect(apiKey).toMatchObject({
+      transport: "mcp_remote",
+      auth: "api_key",
+      ownershipModes: ["customer"],
+      capabilityProfile: {
+        key: "write",
+        label: "Read, draft, and schedule",
+      },
+      defaults: { serverUrl: "https://mcp.buffer.com/mcp" },
+      keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+      riskTier: "S4",
+    });
+    expect(apiKey!.credentialFields).toEqual([
+      expect.objectContaining({
+        key: "authorization",
+        placeholder: "Paste your Buffer API key",
+        secret: true,
+      }),
+    ]);
+    expect(recommendedDefaultsForApp(buffer!, "mcp-api-key")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: [],
+    });
+    expect(isRetiredReconnectableConnectionMethod("buffer", "mcp-oauth")).toBe(true);
+    expect(isRetiredReconnectableConnectionMethod("buffer", "managed")).toBe(false);
+    expect(isRetiredReconnectableConnectionMethod("buffer", "mcp-api-key")).toBe(false);
+  });
+
+  it("classifies managed connector methods and resolves availability-filtered fallbacks", () => {
+    const buffer = getConnectableAppDefinition("buffer")!;
+    const github = getConnectableAppDefinition("github")!;
+    const asana = getConnectableAppDefinition("asana")!;
+
+    expect(connectionMethodUsesManagedConnector(github.methods.find((m) => m.key === "managed"))).toBe(true);
+    expect(connectionMethodUsesManagedConnector(asana.methods.find((m) => m.key === "mcp-own-oauth"))).toBe(false);
+    expect(connectionMethodUsesManagedConnector(buffer.methods.find((m) => m.key === "mcp-api-key"))).toBe(false);
+
+    expect(getManagedConnectorFallbackMethod(asana)?.key).toBe("mcp-own-oauth");
+    expect(getManagedConnectorFallbackMethod(buffer)?.key).toBe("mcp-api-key");
+    expect(getManagedConnectorFallbackMethod(github)?.key).toBe("mcp-key");
+
+    expect(
+      getManagedConnectorFallbackMethod({
+        ...buffer,
+        ownershipAvailability: {
+          ...DEFAULT_OWNERSHIP_AVAILABILITY,
+          customer: false,
+        },
+      }),
+    ).toBeNull();
+    expect(
+      getManagedConnectorFallbackMethod({
+        ...github,
+        ownershipAvailability: {
+          ...DEFAULT_OWNERSHIP_AVAILABILITY,
+          customer: false,
+        },
+      }),
+    ).toBeNull();
   });
 });

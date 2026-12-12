@@ -39,10 +39,10 @@ describe("chat connector UI contract", () => {
       );
     }
   });
-  it("keeps the exact dual-purpose choice and immutable searchable agent selection", () => {
+  it("opens chat setup directly without a dual-purpose menu and keeps immutable searchable agent selection", () => {
     const setup = source("./ChatEndpointSetup.tsx");
-    expect(setup).toContain("Chat with an agent");
-    expect(setup).toContain("Use this connection as an agent tool");
+    expect(setup).not.toContain("Choose how to connect");
+    expect(setup).not.toContain("Use this connection as an agent tool");
     expect(setup).toContain("<AgentSelect");
     expect(setup).not.toContain("Change agent");
   });

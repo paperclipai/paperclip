@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { refineTestPlan, selectionDurations } from "./test-selection-plan.mjs";
 import { activeNightlySuitesForEnv } from "./nightly-only-suites.mjs";
 import { productInputs } from "../../.github/scripts/ci-inputs.mjs";
-import { mergeDiff } from "../../.github/scripts/ci-diff.mjs";
+import { mergeDiff, queueDiff } from "../../.github/scripts/ci-diff.mjs";
 import { selectProjects } from "./select-projects.mjs";
 import { selectionEligibility } from "./selection-eligibility.mjs";
 
@@ -89,7 +89,18 @@ async function main() {
     const head = git("rev-parse", "HEAD");
     assert.equal(head, process.env.GITHUB_SHA, "Selection must describe the tested merge commit");
     assert.ok(plan.diff, "Missing trusted merge diff");
-    const local = mergeDiff(head, plan.diff.prHead);
+    let local;
+    if (plan.diff.source === "git-queue-range") {
+      assert.match(plan.diff.base ?? "", /^[a-f0-9]{40}$/, "Invalid queue base SHA");
+      try {
+        git("--no-replace-objects", "cat-file", "-e", `${plan.diff.base}^{tree}`);
+      } catch {
+        git("fetch", "--quiet", "--no-tags", "--filter=blob:none", "--depth=1", "origin", plan.diff.base);
+      }
+      local = queueDiff(plan.diff.base, head);
+    } else {
+      local = mergeDiff(head, plan.diff.prHead);
+    }
     assert.deepEqual(local.diff, plan.diff, "Selection must use the trusted merge parents");
     assert.deepEqual(local.changed, [...new Set(plan.changed)].sort(), "Local diff disagrees with the trusted routing diff");
     assert.equal(git("status", "--porcelain", "--untracked-files=normal"), "", "Source inputs changed during dependency setup");

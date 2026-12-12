@@ -1,9 +1,20 @@
-/** postgres.js transient connection codes, including wrapped Drizzle errors. */
+/**
+ * Transient connection codes, including wrapped Drizzle errors: postgres.js's
+ * own codes, plus the Node socket codes it passes through when the TCP connect
+ * or DNS lookup fails. A host with several addresses fails with an
+ * AggregateError that carries the first attempt's code (for example ETIMEDOUT).
+ */
 const transientDbConnectionCodes = new Set([
   "CONNECT_TIMEOUT",
   "CONNECTION_CLOSED",
   "CONNECTION_ENDED",
   "CONNECTION_DESTROYED",
+  "ETIMEDOUT",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "EAI_AGAIN",
 ]);
 
 function hasDbConnectionErrorCode(error: unknown, matches: (code: string) => boolean): boolean {

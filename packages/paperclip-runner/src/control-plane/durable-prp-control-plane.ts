@@ -33,6 +33,11 @@ import { withStagedPrivateWrite } from "./staged-private-write.js";
 import { verifyPrivateRegularFile } from "./private-state-file.js";
 
 import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
+import {
+  canonicalNativeRuntimeContextDigest,
+  parseNativeRuntimeContext,
+  type NativeRuntimeContextSnapshot,
+} from "../contracts/runtime-context.js";
 import { ACPX_CREDENTIAL_BINDING_ENV, ACPX_CREDENTIAL_NAMES, CLAUDE_ROUTING_ENV_KEYS, createAcpxSidecarHostEnvironment } from "../drivers/acpx/environment.js";
 import { piCredentialNames } from "../drivers/acpx/pi-provider-config.js";
 import { githubCredentialEnvironment } from "../github-credential-environment.js";
@@ -70,6 +75,8 @@ const maxCommands = 500;
 const retirementCommandTypes = new Set([
   "turn.stop", "runner.drain", "runner.suspend", "runner.shutdown", "session.close", "session.destroy", "run.cancel",
 ]);
+const terminalToolResultOperations = new Set(["paperclip_finish", "paperclip_block"]);
+const terminalToolResultReserve = 16;
 const retirementCommandReserve = 64;
 const maxJournalCommands = maxCommands + retirementCommandReserve;
 const maxCommandsAtAttach = 32;
@@ -220,6 +227,7 @@ interface StoredCoreState {
   tickets: Record<string, BootstrapTicketRecord>;
   leases: Record<string, ConnectionLeaseRecord>;
   commands: DurableRecoveryCoreCommand[];
+  compactedThroughControllerSeq?: number;
   committedEvents: DurableRecoveryCommittedEvent[];
   ackedSourceSeq: number;
   connectionCount: number;
@@ -656,6 +664,7 @@ function isUnclaimedBootstrapState(state: StoredCoreState, expected: DurableReco
       || canonicalJson(history.originIdentity) !== canonicalJson(expected)
       || history.credentialsIssued !== 0 || history.adopted !== false
       || state.warmTransition || state.completedWarmTransition || state.stagedRunAttachment
+      || state.compactedThroughControllerSeq !== undefined
       || state.connectionCount !== 0 || state.ackedSourceSeq !== 0 || state.committedEvents.length !== 0
       || state.freshBootstraps !== 0 || Object.keys(state.tickets).length !== 0
       || Object.keys(state.leases).length !== 0 || state.lastLeaseId !== null || state.lastLeaseExpiresAt !== null
@@ -689,6 +698,7 @@ function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Parti
       || canonicalJson(history.originIdentity) !== canonicalJson(state.identity)
       || history.adopted !== false
       || state.warmTransition || state.completedWarmTransition || state.stagedRunAttachment
+      || state.compactedThroughControllerSeq !== undefined
       || state.connectionCount !== 0 || state.ackedSourceSeq !== 0 || state.committedEvents.length !== 0
       || Object.values(state.tickets).some(ticket => ticket.usedAt !== null || ticket.warmTransitionId !== undefined)
       || Object.keys(state.leases).length !== 0 || state.lastLeaseId !== null || state.lastLeaseExpiresAt !== null
@@ -745,7 +755,7 @@ export type RunnerProcessConnection =
   | { mode: "connect"; connectUrl: string; caBundlePath?: string }
   | {
       mode: "listen";
-      listenAddress: "0.0.0.0";
+      listenAddress: "0.0.0.0" | "127.0.0.1";
       listenPort: number;
       listenPath: string;
     };
@@ -1045,6 +1055,128 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function semanticToolCommandId(runId: string, callId: string): string {
+  return `command_tool_${createHash("sha256").update(`${runId}\0${callId}`).digest("hex").slice(0, 32)}`;
+}
+
+function semanticInputCommandId(
+  event: DurableRecoveryCommittedEvent,
+  runId: string,
+): string | null {
+  if (
+    event.eventType !== "semantic_tool.input" &&
+    event.eventType !== "mcp_app.tool_input"
+  ) {
+    return null;
+  }
+  const envelope = event.envelope;
+  const body =
+    isRecord(envelope.payload) && isRecord(envelope.payload.payload)
+      ? envelope.payload.payload
+      : {};
+  const semantic = isRecord(body.semantic_tool) ? body.semantic_tool : {};
+  if (typeof semantic.callId !== "string") return null;
+  return semanticToolCommandId(runId, semantic.callId);
+}
+
+function commandEvictionPlan(
+  state: StoredCoreState,
+  targetLength: number,
+): {
+  commandIndices: number[];
+  eventIndices: number[];
+  highestEvictedSeq: number;
+} | null {
+  const needed = state.commands.length - targetLength;
+  if (needed <= 0) {
+    return { commandIndices: [], eventIndices: [], highestEvictedSeq: 0 };
+  }
+  const firstPending = state.commands.findIndex(
+    (command) => command.status === "pending",
+  );
+  const scanLimit = firstPending < 0 ? state.commands.length : firstPending;
+  if (scanLimit < needed) return null;
+
+  const latestRunPrepare = state.commands.findLast(
+    (command) => command.type === "run.prepare",
+  );
+  const latestRunAttach = state.commands.findLast(
+    (command) => command.type === "run.attach",
+  );
+  const latestCompletedTurnStart = state.commands.findLast(
+    (command) => command.type === "turn.start" && command.status === "completed",
+  );
+  const protectedCommandIds = new Set<string>();
+  if (latestRunPrepare) protectedCommandIds.add(latestRunPrepare.commandId);
+  if (latestRunAttach) protectedCommandIds.add(latestRunAttach.commandId);
+  if (latestCompletedTurnStart) {
+    protectedCommandIds.add(latestCompletedTurnStart.commandId);
+  }
+  if (state.stagedRunAttachment?.commandId) {
+    protectedCommandIds.add(state.stagedRunAttachment.commandId);
+  }
+  if (state.warmTransition?.command.commandId) {
+    protectedCommandIds.add(state.warmTransition.command.commandId);
+  }
+
+  let pairedInputIndicesByCommandId: Map<string, number[]> | null = null;
+  const getPairedInputIndices = (commandId: string): number[] => {
+    if (pairedInputIndicesByCommandId === null) {
+      pairedInputIndicesByCommandId = new Map();
+      for (let eventIndex = 0; eventIndex < state.committedEvents.length; eventIndex += 1) {
+        const derivedId = semanticInputCommandId(
+          state.committedEvents[eventIndex]!,
+          state.identity.runId,
+        );
+        if (derivedId === null) continue;
+        const list = pairedInputIndicesByCommandId.get(derivedId);
+        if (list) list.push(eventIndex);
+        else pairedInputIndicesByCommandId.set(derivedId, [eventIndex]);
+      }
+    }
+    return pairedInputIndicesByCommandId.get(commandId) ?? [];
+  };
+
+  const commandIndices: number[] = [];
+  const eventIndexSet = new Set<number>();
+  let highestEvictedSeq = 0;
+
+  for (let index = 0; index < scanLimit && commandIndices.length < needed; index += 1) {
+    const command = state.commands[index]!;
+    if (
+      command.status === "pending" ||
+      isIndeterminateCommandResult(command) ||
+      retirementCommandTypes.has(command.type) ||
+      protectedCommandIds.has(command.commandId)
+    ) {
+      continue;
+    }
+    if (command.type === "semantic_tool.result") {
+      if (command.status !== "completed" || command.payload.operationId === "paperclip_finish") continue;
+      const pairedEvents = getPairedInputIndices(command.commandId);
+      if (
+        pairedEvents.some((eventIndex) =>
+          unsettledSemanticInput(state.committedEvents[eventIndex]!, state),
+        )
+      ) {
+        continue;
+      }
+      for (const eventIndex of pairedEvents) eventIndexSet.add(eventIndex);
+    }
+    commandIndices.push(index);
+    if (command.controllerSeq > highestEvictedSeq) {
+      highestEvictedSeq = command.controllerSeq;
+    }
+  }
+
+  if (commandIndices.length < needed) return null;
+  return {
+    commandIndices,
+    eventIndices: [...eventIndexSet].sort((left, right) => right - left),
+    highestEvictedSeq,
+  };
+}
+
 function unsettledSemanticInput(
   event: DurableRecoveryCommittedEvent,
   state: Pick<StoredCoreState, "identity" | "commands">,
@@ -1074,7 +1206,7 @@ function unsettledSemanticInput(
       canonicalJson(correlation) !== canonicalJson(expectedCorrelation)
     )
       return true;
-    const commandId = `command_tool_${createHash("sha256").update(`${state.identity.runId}\0${semantic.callId}`).digest("hex").slice(0, 32)}`;
+    const commandId = semanticToolCommandId(state.identity.runId, semantic.callId);
     const command = state.commands.find(
       (candidate) => candidate.commandId === commandId,
     );
@@ -1179,10 +1311,197 @@ export function inspectStagedRunAttachment(state: unknown, expectedTarget?: Dura
   } catch { return null; }
 }
 
+export type ReconcilableSuspendReceipt =
+  | { ok: true; kind: "settled" }
+  | {
+      ok: true;
+      kind: "fence";
+      fenceSource: "pendingTerminalDelivery" | "pendingProviderCleanup";
+      fenceCommandId: string;
+      fenceControllerSeq: number;
+      cursorSeq: number;
+      trailingCommands: DurableRecoveryCoreCommand[];
+    }
+  | { ok: false; reason: string };
+
+/**
+ * Validate whether a Runner durable state and its controller journal hold
+ * either a fully settled suspension or an exact reconcilable `runner.suspend`
+ * fence (`pendingTerminalDelivery` or `pendingProviderCleanup`), including
+ * interrupted cleanup `turn.stop` attempts saved after `lifecycle = "ready"`
+ * and unexecuted trailing pre-turn recovery maintenance probes.
+ */
+export function inspectReconcilableSuspendReceiptState(input: {
+  runnerState: unknown;
+  controlPlaneState: unknown;
+  expectedIdentity?: DurableRecoveryIdentity;
+  allowPendingProviderCleanup?: boolean;
+  allowReadyCleanupWindow?: boolean;
+  allowTrailingRecoveryProbes?: boolean;
+}): ReconcilableSuspendReceipt {
+  const {
+    runnerState,
+    controlPlaneState,
+    expectedIdentity,
+    allowPendingProviderCleanup = false,
+    allowReadyCleanupWindow = false,
+    allowTrailingRecoveryProbes = false,
+  } = input;
+  if (!isRecord(runnerState) || !isRecord(controlPlaneState)) {
+    return { ok: false, reason: "invalid_state_record" };
+  }
+  if (expectedIdentity !== undefined) {
+    const runnerIdentity = {
+      runnerInstanceId: runnerState.runnerInstanceId,
+      environmentLeaseId: runnerState.environmentLeaseId,
+      runId: runnerState.runId,
+      normalizedSessionId: runnerState.normalizedSessionId,
+      turnId: runnerState.turnId,
+      itemId: runnerState.itemId,
+    };
+    if (
+      runnerState.schema !== "paperclip.runner.durable.state.v1" ||
+      !exactIdentity(runnerIdentity) ||
+      canonicalJson(runnerIdentity) !== canonicalJson(expectedIdentity)
+    ) {
+      return { ok: false, reason: "identity_mismatch" };
+    }
+  }
+  if (
+    !Array.isArray(runnerState.outbox) ||
+    runnerState.outbox.length !== 0 ||
+    runnerState.warmTransition != null ||
+    controlPlaneState.warmTransition != null
+  ) {
+    return { ok: false, reason: "runner_unsettled" };
+  }
+  const hasTerminal = runnerState.pendingTerminalDelivery != null;
+  const hasCleanup = runnerState.pendingProviderCleanup != null;
+  if (!hasTerminal && !hasCleanup) {
+    return runnerState.lifecycle === "suspended"
+      ? { ok: true, kind: "settled" }
+      : { ok: false, reason: "lifecycle_not_suspended" };
+  }
+  if (hasTerminal && hasCleanup) {
+    return { ok: false, reason: "conflicting_suspend_fences" };
+  }
+  if (hasCleanup && !allowPendingProviderCleanup) {
+    return { ok: false, reason: "provider_cleanup_not_allowed" };
+  }
+  const readyCleanup = hasCleanup && allowReadyCleanupWindow && runnerState.lifecycle === "ready";
+  if (runnerState.lifecycle !== "suspended" && !readyCleanup) {
+    return { ok: false, reason: "lifecycle_unsettled" };
+  }
+  const pending = hasTerminal ? runnerState.pendingTerminalDelivery : runnerState.pendingProviderCleanup;
+  if (
+    !isRecord(pending) ||
+    pending.commandType !== "runner.suspend" ||
+    pending.lifecycle !== "suspended" ||
+    typeof pending.commandId !== "string" ||
+    !pending.commandId ||
+    !Number.isSafeInteger(pending.controllerSeq) ||
+    Number(pending.controllerSeq) <= 0
+  ) {
+    return { ok: false, reason: "fence_invalid" };
+  }
+  const fenceSeq = Number(pending.controllerSeq);
+  const cursorSeqRaw = runnerState.lastControllerCommandSeq;
+  if (!Number.isSafeInteger(cursorSeqRaw)) {
+    return { ok: false, reason: "cursor_invalid" };
+  }
+  const cursorSeq = Number(cursorSeqRaw);
+  if (readyCleanup ? cursorSeq < fenceSeq : cursorSeq !== fenceSeq) {
+    return { ok: false, reason: "cursor_mismatch" };
+  }
+  if (!Array.isArray(controlPlaneState.commands)) {
+    return { ok: false, reason: "commands_missing" };
+  }
+  const commands = controlPlaneState.commands.filter(isRecord);
+  if (commands.length !== controlPlaneState.commands.length) {
+    return { ok: false, reason: "commands_invalid" };
+  }
+  const suspendMatches = commands.filter(command => command.commandId === pending.commandId);
+  if (
+    suspendMatches.length !== 1 ||
+    suspendMatches[0]!.type !== "runner.suspend" ||
+    suspendMatches[0]!.controllerSeq !== fenceSeq ||
+    (hasCleanup && suspendMatches[0]!.status === "pending")
+  ) {
+    return { ok: false, reason: "fence_mismatch" };
+  }
+  const processed = isRecord(runnerState.processedCommands) ? runnerState.processedCommands : {};
+  for (const [commandId, entry] of Object.entries(processed)) {
+    if (!isRecord(entry) || !Number.isSafeInteger(entry.controllerSeq)) continue;
+    const seq = Number(entry.controllerSeq);
+    if (seq <= fenceSeq) continue;
+    if (
+      !readyCleanup ||
+      seq > cursorSeq ||
+      entry.commandType !== "turn.stop" ||
+      !commands.some(
+        command =>
+          command.commandId === commandId &&
+          command.type === "turn.stop" &&
+          command.controllerSeq === seq,
+      )
+    ) {
+      return { ok: false, reason: "interrupted_command_unsafe" };
+    }
+  }
+  const trailingCommands: DurableRecoveryCoreCommand[] = [];
+  for (const command of commands) {
+    if (!Number.isSafeInteger(command.controllerSeq) || typeof command.commandId !== "string" || !command.commandId) {
+      return { ok: false, reason: "command_entry_invalid" };
+    }
+    const seq = Number(command.controllerSeq);
+    if (seq <= fenceSeq) continue;
+    if (seq <= cursorSeq) {
+      if (!readyCleanup || command.type !== "turn.stop") {
+        return { ok: false, reason: "interrupted_command_unsafe" };
+      }
+      const receipt = processed[command.commandId];
+      if (
+        !isRecord(receipt) ||
+        receipt.commandType !== "turn.stop" ||
+        receipt.controllerSeq !== seq ||
+        (receipt.status !== "pending" &&
+          receipt.status !== "indeterminate" &&
+          receipt.status !== "failed" &&
+          !(receipt.status === "completed" && (!isRecord(receipt.result) || receipt.result.providerExitConfirmed !== true)))
+      ) {
+        return { ok: false, reason: "interrupted_stop_unverified" };
+      }
+      continue;
+    }
+    if (!allowTrailingRecoveryProbes) {
+      return { ok: false, reason: "trailing_commands_disallowed" };
+    }
+    if (
+      command.status !== "pending" ||
+      command.result != null ||
+      (command.type !== "session.open" && command.type !== "runner.drain" && command.type !== "turn.stop") ||
+      Object.prototype.hasOwnProperty.call(processed, command.commandId)
+    ) {
+      return { ok: false, reason: "trailing_command_unsafe" };
+    }
+    trailingCommands.push(command as unknown as DurableRecoveryCoreCommand);
+  }
+  return {
+    ok: true,
+    kind: "fence",
+    fenceSource: hasTerminal ? "pendingTerminalDelivery" : "pendingProviderCleanup",
+    fenceCommandId: pending.commandId,
+    fenceControllerSeq: fenceSeq,
+    cursorSeq,
+    trailingCommands,
+  };
+}
+
 /** Recover admitted instructions without opening the retired controller's assets.
  * Inspection is evidence only; the caller still authorizes the runner and lease. */
 export function inspectRetainedRunInstructions(state: unknown, expected: {
   runId: string; normalizedSessionId: string; runtimeContextDigest: string;
+  runtimeContextMcp?: NativeRuntimeContextSnapshot["mcp"];
 }): string | null {
   try {
     if (!isRecord(state) || !exactIdentity(state.identity) || !isStoredCoreState(state, state.identity)) return null;
@@ -1194,8 +1513,14 @@ export function inspectRetainedRunInstructions(state: unknown, expected: {
       : matches(state.identity) ? state.runAttachTemplate : null;
     if (!isRecord(template) || !isRecord(template.provider)) return null;
     const { instructions, runtimeContext } = template.provider;
-    return isRecord(runtimeContext) && runtimeContext.aggregateDigest === expected.runtimeContextDigest
-      && typeof instructions === "string" && instructions.trim().length > 0 ? instructions : null;
+    if (typeof instructions !== "string" || instructions.trim().length === 0 || !isRecord(runtimeContext)) return null;
+    const matchesDigest = runtimeContext.aggregateDigest === expected.runtimeContextDigest
+      || (expected.runtimeContextMcp !== undefined
+        && canonicalNativeRuntimeContextDigest({
+          ...parseNativeRuntimeContext(runtimeContext),
+          mcp: expected.runtimeContextMcp,
+        }) === expected.runtimeContextDigest);
+    return matchesDigest ? instructions : null;
   } catch { return null; }
 }
 
@@ -1206,6 +1531,7 @@ function isStoredCoreState(
   if (!isRecord(value)) return false;
   const commands = value.commands;
   const events = value.committedEvents;
+  const compactedThrough = value.compactedThroughControllerSeq;
   if (
     (value.schema !== coreStateSchema && value.schema !== legacyCoreStateSchema &&
       value.schema !== transitionCoreStateSchema && value.schema !== stagedCoreStateSchema) ||
@@ -1215,6 +1541,8 @@ function isStoredCoreState(
     !isRecord(value.leases) ||
     !Array.isArray(commands) ||
     commands.length > maxJournalCommands ||
+    (compactedThrough !== undefined &&
+      (!Number.isSafeInteger(compactedThrough) || (compactedThrough as number) <= 0)) ||
     !Array.isArray(events) ||
     events.length > maxCommittedEventWindow ||
     !Number.isSafeInteger(value.ackedSourceSeq) ||
@@ -1299,7 +1627,15 @@ function isStoredCoreState(
         typeof command.commandId === "string" &&
         stableIdPattern.test(command.commandId) &&
         command.commandId.length <= 160 &&
-        command.controllerSeq === index + 1 &&
+        Number.isSafeInteger(command.controllerSeq) &&
+        (command.controllerSeq as number) > 0 &&
+        (compactedThrough === undefined
+          ? command.controllerSeq === index + 1
+          : (index === 0 ||
+              (command.controllerSeq as number) >
+                ((commands[index - 1] as Record<string, unknown>).controllerSeq as number)) &&
+            (command.status !== "pending" ||
+              (command.controllerSeq as number) > (compactedThrough as number))) &&
         typeof command.type === "string" &&
         commandTypes.has(command.type) &&
         typeof command.issuedAt === "string" &&
@@ -2529,12 +2865,13 @@ export class DurablePrpControlPlane {
     const identity = this.#identity;
     for (const saved of [...this.#store.state.committedEvents]) {
       if (this.#retainsSourceInputs() || this.#identity !== identity || this.#semanticCallbacksRetired) return;
+      if (!this.#store.state.committedEvents.some((event) => event.sourceEventId === saved.sourceEventId)) continue;
       if (!unsettledSemanticInput(saved, this.#store.state)) continue;
       const event = saved.envelope.payload as PrpEvent;
       const semantic = (event.payload as Record<string, unknown>).semantic_tool as Record<string, unknown>;
       if (!semantic || event.runId !== identity.runId || event.normalizedSessionId !== identity.normalizedSessionId) continue;
       if (typeof semantic.callId !== "string" || typeof semantic.operationId !== "string") continue;
-      const commandId = `command_tool_${createHash("sha256").update(`${identity.runId}\0${semantic.callId}`).digest("hex").slice(0, 32)}`;
+      const commandId = semanticToolCommandId(identity.runId, semantic.callId);
       if (this.#pendingSemanticCalls.has(commandId) || this.#getCommand(commandId)) continue;
       this.#pendingSemanticCalls.add(commandId);
       try {
@@ -2803,6 +3140,7 @@ export class DurablePrpControlPlane {
           ? null
           : structuredClone(runAttachTemplate),
     });
+    delete this.#store.state.compactedThroughControllerSeq;
     this.#identity = structuredClone(identity);
     this.#store.save();
   }
@@ -2833,7 +3171,11 @@ export class DurablePrpControlPlane {
     if (kept.length === suffix.length) return [];
     const withdrawn = suffix.filter((command) => this.#isTerminalLifecycleCommand(command));
     for (const command of withdrawn) delete this.#store.state.commandDeliveryCounts[command.commandId];
-    kept.forEach((command, index) => { command.controllerSeq = firstPending + index + 1; });
+    const baseSeq = Math.max(
+      this.#store.state.compactedThroughControllerSeq ?? 0,
+      firstPending > 0 ? commands[firstPending - 1]!.controllerSeq : 0,
+    );
+    kept.forEach((command, index) => { command.controllerSeq = baseSeq + index + 1; });
     commands.splice(firstPending, suffix.length, ...kept);
     this.#store.save();
     return withdrawn.map((command) => command.type);
@@ -3055,6 +3397,52 @@ export class DurablePrpControlPlane {
     this.#store.commit(candidate);
   }
 
+  /**
+   * Drop any unexecuted pre-turn recovery probes queued past a settled
+   * `runner.suspend` cleanup fence (or an interrupted cleanup `turn.stop`),
+   * then reuse or queue the exact `turn.stop` required by `runnerd` before
+   * accepting further commands.
+   */
+  prepareTurnStopForProviderCleanup(runnerState: Record<string, unknown>): string {
+    this.#store.assertWritable();
+    if (this.#connections.size > 0) {
+      throw new Error("native_runner_provider_cleanup_active_connection");
+    }
+    const inspection = inspectReconcilableSuspendReceiptState({
+      runnerState,
+      controlPlaneState: this.#store.state,
+      expectedIdentity: this.#identity,
+      allowPendingProviderCleanup: true,
+      allowReadyCleanupWindow: true,
+      allowTrailingRecoveryProbes: true,
+    });
+    if (!inspection.ok) {
+      throw new Error(`native_runner_provider_cleanup_${inspection.reason}`);
+    }
+    if (inspection.kind !== "fence" || inspection.fenceSource !== "pendingProviderCleanup") {
+      throw new Error("native_runner_provider_cleanup_fence_invalid");
+    }
+    const trailing = inspection.trailingCommands;
+    const existingStop =
+      trailing[0]?.type === "turn.stop" && trailing[0].controllerSeq === inspection.cursorSeq + 1
+        ? trailing[0]
+        : null;
+    const toDrop = trailing.slice(existingStop ? 1 : 0);
+    if (toDrop.length > 0) {
+      const dropIds = new Set(toDrop.map(command => command.commandId));
+      const candidate = structuredClone(this.#store.state);
+      candidate.commands = candidate.commands.filter(command => !dropIds.has(command.commandId));
+      for (const commandId of dropIds) {
+        delete candidate.commandDeliveryCounts[commandId];
+      }
+      this.#store.commit(candidate);
+    }
+    if (existingStop) {
+      return existingStop.commandId;
+    }
+    return this.queueCommand("turn.stop", {}).commandId;
+  }
+
   queueCommand(
     type: string,
     payload: Record<string, unknown> = {},
@@ -3143,7 +3531,11 @@ export class DurablePrpControlPlane {
         return existing;
       }
     }
-    const controllerSeq = this.#store.state.commands.length + 1;
+    const controllerSeq =
+      Math.max(
+        this.#store.state.compactedThroughControllerSeq ?? 0,
+        this.#store.state.commands.at(-1)?.controllerSeq ?? 0,
+      ) + 1;
     const sequenceId = `command_prp_${controllerSeq.toString().padStart(8, "0")}`;
     let generatedId = sequenceId;
     for (let reuse = 1; this.#store.state.commands.some((candidate) => candidate.commandId === generatedId); reuse += 1) {
@@ -3165,11 +3557,48 @@ export class DurablePrpControlPlane {
       status: "pending",
       result: null,
     };
-    const journalLength = this.#store.state.commands.length;
-    if (journalLength >= maxJournalCommands || (journalLength >= maxCommands && !retirementCommandTypes.has(type)))
-      throw new CommandJournalLimitError("command_journal_full");
     if (Buffer.byteLength(JSON.stringify(command)) > maxCommandBytes)
       throw new CommandJournalLimitError("command_payload_too_large");
+    const journalLength = this.#store.state.commands.length;
+    const isTerminalToolResult =
+      type === "semantic_tool.result"
+      && typeof payload.operationId === "string"
+      && terminalToolResultOperations.has(payload.operationId);
+    const terminalToolResultsInReserve =
+      isTerminalToolResult && journalLength >= maxCommands
+        ? this.#store.state.commands
+            .slice(maxCommands)
+            .filter(
+              (entry) =>
+                entry.type === "semantic_tool.result"
+                && typeof entry.payload.operationId === "string"
+                && terminalToolResultOperations.has(entry.payload.operationId),
+            ).length
+        : 0;
+    const commandLimit =
+      retirementCommandTypes.has(type)
+      || (isTerminalToolResult && terminalToolResultsInReserve < terminalToolResultReserve)
+        ? maxJournalCommands
+        : maxCommands;
+    if (journalLength >= commandLimit) {
+      const plan = commandEvictionPlan(this.#store.state, commandLimit - 1);
+      if (plan === null) {
+        throw new CommandJournalLimitError("command_journal_full");
+      }
+      for (let index = plan.commandIndices.length - 1; index >= 0; index -= 1) {
+        const [evicted] = this.#store.state.commands.splice(plan.commandIndices[index]!, 1);
+        if (evicted) delete this.#store.state.commandDeliveryCounts[evicted.commandId];
+      }
+      for (const eventIndex of plan.eventIndices) {
+        this.#store.state.committedEvents.splice(eventIndex, 1);
+      }
+      if (plan.highestEvictedSeq > 0) {
+        this.#store.state.compactedThroughControllerSeq = Math.max(
+          this.#store.state.compactedThroughControllerSeq ?? 0,
+          plan.highestEvictedSeq,
+        );
+      }
+    }
     this.#store.state.commands.push(command);
     if (staged && !retireStaged && type === "run.attach") {
       const { runAttachTemplate: _template, ...descriptor } = staged;
@@ -4804,8 +5233,7 @@ export class DurablePrpControlPlane {
           correlation: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId,
             turnId: identity.turnId, itemId: typeof event.itemId === "string" ? event.itemId : identity.itemId } }
       : null;
-    const liveCommandId = liveCall ? `command_tool_${createHash("sha256")
-      .update(`${identity.runId}\0${liveCall.callId}`).digest("hex").slice(0, 32)}` : null;
+    const liveCommandId = liveCall ? semanticToolCommandId(identity.runId, liveCall.callId) : null;
     const ownsLiveDispatch = existing === undefined && liveCommandId !== null
       && !this.#getCommand(liveCommandId) && !this.#pendingSemanticCalls.has(liveCommandId);
     // Reserve the original callback before exposing its checkpoint wait to

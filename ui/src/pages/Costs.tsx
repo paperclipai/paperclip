@@ -1004,7 +1004,7 @@ export function Costs({
                   <MetricTile
                     label="Pending approvals"
                     value={String(budgetData?.pendingApprovalCount ?? 0)}
-                    subtitle="Budget override approvals awaiting board action"
+                    subtitle="Budget overrides awaiting review"
                     icon={ArrowUpRight}
                   />
                   <MetricTile

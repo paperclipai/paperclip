@@ -261,7 +261,7 @@ describe("plugin install and upgrade authz", () => {
     ["enable", "post", "/api/plugins/11111111-1111-4111-8111-111111111111/enable", {}],
     ["disable", "post", "/api/plugins/11111111-1111-4111-8111-111111111111/disable", {}],
     ["config", "post", "/api/plugins/11111111-1111-4111-8111-111111111111/config", { configJson: {} }],
-  ] as const)("rejects plugin %s for non-admin board users", async (_name, method, path, body) => {
+  ] as const)("rejects plugin %s for non-admin users", async (_name, method, path, body) => {
     const { app } = await createApp({
       type: "board",
       userId: "user-1",

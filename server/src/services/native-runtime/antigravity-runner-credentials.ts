@@ -58,6 +58,17 @@ export function antigravityAccountDigest(email: string): string {
   return createHash("sha256").update(`paperclip.antigravity-account.v1:${email.trim().toLowerCase()}`, "utf8").digest("hex");
 }
 
+/** Read the connection's paid-credit setting from the prepared Antigravity home (defaults to true). */
+export async function readAntigravityUsePaidCredits(home: string): Promise<boolean> {
+  try {
+    const raw = await readLocalAiCredentialFile(join(home, "antigravity-acp", "settings.json"));
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    return parsed?.usePaidCredits !== false;
+  } catch {
+    return true;
+  }
+}
+
 /** Only explicit run credentials may enter Antigravity's isolated runtime. */
 export async function prepareAntigravityRunnerCredentials(input: {
   environment: NodeJS.ProcessEnv;
@@ -96,16 +107,26 @@ export async function prepareAntigravityRunnerCredentials(input: {
   } catch {
     throw new Error("The selected Google Antigravity account is unavailable. Reconnect the Google account, then retry.");
   }
+  const usePaidCredits = await readAntigravityUsePaidCredits(home);
   if (input.remote) {
-    environment[AUTH_SECRET] = credential;
+    if (usePaidCredits === false) {
+      const facts = readGeneratedAntigravitySwarmCredentialFacts({ usePaidCredits: false });
+      if (!facts) throw new Error("Antigravity credential facts do not match the sidecar contract");
+      environment[AUTH_SECRET] = JSON.stringify({ ...JSON.parse(credential) as Record<string, unknown>, [GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD]: facts });
+    } else {
+      environment[AUTH_SECRET] = credential;
+    }
     return { environment, home, credential };
   }
-  // Run facts bound to this credential for the swarm route (channel, account
-  // digest). The Runner's credential sanitizer drops them before any write, so
+  // Run facts bound to this credential (channel, account digest, paid credits).
+  // The Runner's credential sanitizer drops them before any write, so
   // the staged token and its writeback comparison are unchanged.
   // Facts follow the declared sidecar schema (antigravitySwarmCredentialFacts); the reader proves the shape.
-  const facts = readGeneratedAntigravitySwarmCredentialFacts({ swarmChannel: antigravitySwarmChannel(),
-    ...(input.accountEmail ? { accountSha256: antigravityAccountDigest(input.accountEmail) } : {}) });
+  const facts = readGeneratedAntigravitySwarmCredentialFacts({
+    swarmChannel: antigravitySwarmChannel(),
+    ...(input.accountEmail ? { accountSha256: antigravityAccountDigest(input.accountEmail) } : {}),
+    ...(usePaidCredits === false ? { usePaidCredits: false } : {}),
+  });
   if (!facts) throw new Error("Antigravity swarm credential facts do not match the sidecar contract");
   environment[AUTH_SECRET] = JSON.stringify({ ...JSON.parse(credential) as Record<string, unknown>, [GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD]: facts });
   return { environment, home, credential };
