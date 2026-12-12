@@ -1,5 +1,5 @@
 import { execFile as execFileCallback } from "node:child_process";
-import { lstat, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
@@ -82,6 +82,21 @@ export function parsePorcelainZ(status: string) {
   return changed;
 }
 
+/** The seed is a clone of a whole repository. When the source is a folder inside
+ * it, the attempt works in the same folder of the clone. Each level must be a
+ * real directory, so a committed symlink cannot move the attempt outside. */
+async function ensureSeedSubdirectory(root: string, subpath: string) {
+  let current = root;
+  for (const segment of subpath.split("/").filter(Boolean)) {
+    current = path.join(current, segment);
+    await mkdir(current).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error;
+    });
+    if (!(await lstat(current)).isDirectory()) throw new Error("Fresh workspace subdirectory is not a directory");
+  }
+  return current;
+}
+
 /** Seed from committed objects, never from a possibly changing old directory.
  * --no-local also prevents shared objects/hardlinks and copied Git authority.
  * The caller authorizes the source before calling this function. */
@@ -106,7 +121,7 @@ export async function materializeFreshWorkspaceSeed(input: {
     const receipt = JSON.parse(await readFile(receiptPath, "utf8"));
     if (receipt.runId !== input.runId || receipt.companyId !== input.companyId || receipt.issueId !== input.issueId)
       throw new Error("Fresh workspace seed receipt changed");
-    return destination;
+    return ensureSeedSubdirectory(destination, typeof receipt.subpath === "string" ? receipt.subpath : "");
   }
   const staging = await mkdtemp(path.join(root, ".seed-"));
   try {
@@ -120,12 +135,19 @@ export async function materializeFreshWorkspaceSeed(input: {
         throw error;
       });
     let commit: string | null = null;
+    let subpath = "";
     if (probe) {
       const ref = input.baseRef || "HEAD";
       const resolved = await execFile("git", ["-C", input.sourceCwd, "rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], gitOptions);
       commit = resolved.stdout.trim();
       if (!/^[a-f0-9]{40,64}$/.test(commit)) throw new Error("Invalid fresh workspace seed commit");
-      await execFile("git", ["clone", "--no-local", "--no-checkout", "--", input.sourceCwd, staging], gitOptions);
+      // `git clone` accepts only a repository root, not a folder inside one.
+      const prefix = await execFile("git", ["-C", input.sourceCwd, "rev-parse", "--show-prefix"], gitOptions);
+      subpath = prefix.stdout.replace(/\/?\n$/, "");
+      const repositoryRoot = subpath
+        ? (await execFile("git", ["-C", input.sourceCwd, "rev-parse", "--show-toplevel"], gitOptions)).stdout.replace(/\n$/, "")
+        : input.sourceCwd;
+      await execFile("git", ["clone", "--no-local", "--no-checkout", "--", repositoryRoot, staging], gitOptions);
       await execFile("git", ["-C", staging, "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "origin", commit], gitOptions);
       await execFile("git", ["-C", staging, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", commit], gitOptions);
       // The old local directory is not a publication target for this attempt.
@@ -134,10 +156,11 @@ export async function materializeFreshWorkspaceSeed(input: {
     }
     await writeFile(receiptPath, JSON.stringify({
       schema: "paperclip.fresh-workspace-seed.v1", companyId: input.companyId,
-      issueId: input.issueId, runId: input.runId, commit,
+      issueId: input.issueId, runId: input.runId, commit, subpath,
     }), { mode: 0o600 });
+    await ensureSeedSubdirectory(staging, subpath);
     await rename(staging, destination);
-    return destination;
+    return path.join(destination, subpath);
   } finally {
     await rm(staging, { recursive: true, force: true });
   }
