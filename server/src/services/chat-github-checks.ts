@@ -47,6 +47,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       ...config.configuration.repositories[event.repositoryId],
     };
     if (policy.ratingThreshold === null && !admitted) return;
+    const checkName = resolveGitHubReviewCheckName(policy.checkName);
     await db.transaction(async tx => {
       await notifyGitHubReviewChecks(tx, { companyId: endpoint.companyId, endpointId: endpoint.id,
         repositoryId: event.repositoryId, number: event.pullNumber });
@@ -62,6 +63,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             event,
             admitted,
             reason,
+            checkName,
             runtimeGeneration:
               (endpoint.setup as { runtimeGeneration?: number })
                 .runtimeGeneration ?? 0,
@@ -125,7 +127,13 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             ...source.configuration.repositories[event.repositoryId],
           };
           const conclusion = policy.ratingThreshold === null ? "neutral" : "action_required";
-          const checkName = resolveGitHubReviewCheckName(policy.checkName);
+          // Keep the check name pinned from admission/first publication so a
+          // mid-review config rename never strands an in_progress check run.
+          const checkName = resolveGitHubReviewCheckName(
+            (typeof fresh.result?.checkName === "string" ? fresh.result.checkName : undefined) ??
+              (typeof fresh.payload.checkName === "string" ? fresh.payload.checkName : undefined) ??
+              policy.checkName,
+          );
           const title =
             state === "manual_required"
               ? "Authorized manual review required"
@@ -261,6 +269,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 status: status === "completed" ? "processed" : "received",
                 result: {
                   state,
+                  checkName,
                   attempts: 0,
                   retryable: true,
                   unchangedPolls,

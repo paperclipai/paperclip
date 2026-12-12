@@ -1529,12 +1529,17 @@ export function githubChatReviewService(
                   `${source.endpoint.id}:${source.number}:${review.headSha}` &&
                 String(item.app?.id) === source.endpoint.botExternalId,
             );
+            const existingCheckId =
+              check?.id ??
+              (review.checkId && /^[1-9][0-9]*$/.test(review.checkId)
+                ? Number(review.checkId)
+                : null);
             await currentHead(review.headSha);
             const postedCheck = await api.request<{
               id: number;
               html_url: string;
-            }>(check ? `/check-runs/${check.id}` : "/check-runs", {
-              method: check ? "PATCH" : "POST",
+            }>(existingCheckId ? `/check-runs/${existingCheckId}` : "/check-runs", {
+              method: existingCheckId ? "PATCH" : "POST",
               body: {
                 name: checkName,
                 head_sha: review.headSha,

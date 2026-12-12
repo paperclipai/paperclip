@@ -332,6 +332,12 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
       const responses = githubResponseCommentService(db, f.providerFetch);
       for (let pass = 0; pass < 3; pass++) await responses.processPending();
       expect([...f.responseComments.values()][0]?.body).toContain("stopped before completing");
+      const removals = await db.select().from(chatActions).where(and(
+        eq(chatActions.endpointId, f.endpoint.id),
+        eq(chatActions.kind, "receipt_reaction"),
+        sql`${chatActions.payload}->>'operation' = 'remove'`,
+      ));
+      expect(removals).toHaveLength(1);
     });
     it.each([[502, true], [422, false]] as const)(
       "keeps retrying a GitHub request after 8 attempts only for a temporary error: %s", async (status, retryable) => {

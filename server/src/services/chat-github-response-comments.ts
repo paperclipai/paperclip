@@ -20,6 +20,7 @@ import { projectSafeChatPublicationText } from "./chat-publication-projection.js
 import type { GitHubAutomaticPolicyContext } from "./chat-github-review-policy.js";
 import { githubResponseAuthorityFields } from "./chat-channels/github/response-authority-read.js";
 import { githubRunReplyState } from "./chat-run-publications.js";
+import { stageGitHubDeliveryReceiptRemoval } from "./chat-receipt-reactions.js";
 import { logActivity } from "./activity-log.js";
 import { boundRunIssueId } from "./run-task-binding.js";
 import { chatRunSourceMessageId } from "./chat-channels/run-origin.js";
@@ -109,10 +110,16 @@ export async function writeGitHubResponseComment(
   // that request against the comment as it stands, so nothing retries it later.
   const settleStatus = async (current: { id: string; url: string }, code: string) => {
     if (shared) await retireLegacyResponsePlaceholder(source, response.result, current, api, assertCurrent);
-    await lease.commit(async tx => { await tx.update(chatActions).set({ status: "processed", result: {
-      ...current, final: true, code, versionAt: versionAt.toISOString(),
-    }, updatedAt: new Date() }).where(and(eq(chatActions.id, response.id),
-      sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`)); });
+    await lease.commit(async tx => {
+      await tx.update(chatActions).set({ status: "processed", result: {
+        ...current, final: true, code, versionAt: versionAt.toISOString(),
+      }, updatedAt: new Date() }).where(and(eq(chatActions.id, response.id),
+        sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
+      await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+        companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+        conversationId: source.conversation.id, deliveryId: source.delivery.id,
+      });
+    });
     return current;
   };
   if (target.result?.id && Date.parse(String(target.result.versionAt)) > versionAt.getTime()) {
@@ -193,6 +200,12 @@ export async function writeGitHubResponseComment(
       ...receipt, final: input.final || alreadyFinal, versionAt: versionAt.toISOString(),
       ...(input.pausedVersion ? { pausedVersion: input.pausedVersion } : {}),
     }, updatedAt: new Date() }).where(eq(chatActions.id, response.id));
+    if (input.final || alreadyFinal) {
+      await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+        companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+        conversationId: source.conversation.id, deliveryId: source.delivery.id,
+      });
+    }
     await logActivity(tx as unknown as Db, { companyId: source.endpoint.companyId,
       actorType: "system", actorId: "github-response", action: "chat_github.response_updated",
       entityType: "chat_endpoint", entityId: source.endpoint.id,
@@ -277,6 +290,10 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
               result: { ...existing.result, final: true, code: "passive_response_wait" }, updatedAt: new Date(),
             }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId),
               sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
+            await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+              companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+              conversationId: source.conversation.id, deliveryId: source.delivery.id,
+            });
           });
           return;
         }
@@ -359,6 +376,10 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
               result: { ...existing.result, final: true, code: "status_superseded", versionAt: versionAt.toISOString() },
               updatedAt: new Date(),
             }).where(and(eq(chatActions.id, existing.id), sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
+            await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+              companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+              conversationId: source.conversation.id, deliveryId: source.delivery.id,
+            });
           });
           return existing.result?.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
         }
@@ -368,7 +389,13 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       const api: Api = { request: (path, options) => github(`${prefix}${path}`, options) };
       if (onlyExisting && !(await findResponseComment(source, api))) {
         const existing = await stageResponse(db, source);
-        await lease.commit(async tx => { await tx.update(chatActions).set({ status: "cancelled", result: { final: true, code: "run_already_answered" }, updatedAt: new Date() }).where(eq(chatActions.id, existing.id)); });
+        await lease.commit(async tx => {
+          await tx.update(chatActions).set({ status: "cancelled", result: { final: true, code: "run_already_answered" }, updatedAt: new Date() }).where(eq(chatActions.id, existing.id));
+          await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+            companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+            conversationId: source.conversation.id, deliveryId: source.delivery.id,
+          });
+        });
         return;
       }
       return writeGitHubResponseComment(db, source, api, lease,
