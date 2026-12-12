@@ -218,7 +218,6 @@ test.describe("Onboarding wizard", () => {
       adapterType: "claude_local",
       runner: "auto",
       credentialMode: "subscription",
-      credentialModeChoice: null,
       createdCompanyId: company.id,
       createdCompanyPrefix: company.issuePrefix,
       createdAgentId: null,
@@ -236,7 +235,7 @@ test.describe("Onboarding wizard", () => {
     const assertResumedLogin = async () => {
       await expect(page.getByRole("heading", { name: "Connect a model", exact: true })).toBeVisible({ timeout: 15_000 });
       await expect(page.getByTestId("onboarding-wizard").getByText("Ada", { exact: true })).toBeVisible();
-      await expect(page.getByRole("radio", { name: "Claude Subscription", exact: true })).toBeChecked();
+      await expect(page.getByRole("radio", { name: "Claude", exact: true })).toBeChecked();
       await expect(cardInstruction).toBeVisible({ timeout: 15_000 });
       await expect(signInButton).toBeVisible({ timeout: 15_000 });
       await expect(signInButton).toBeEnabled();
@@ -365,8 +364,8 @@ test.describe("Onboarding wizard", () => {
     await expect(page.getByText("How should Echo 2 work?", { exact: true })).toBeVisible();
     await page.locator("label").filter({ has: page.locator('input[name="new-agent-adapter"][value="copilot_runtime"]') }).click();
     await page.getByRole("button", { name: "Configure agent", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Configure your agent", exact: true })).toBeVisible();
-    expect(new URL(page.url()).searchParams.get("setupAgentId")).toBe(duplicate!.id);
+    await expect(page).toHaveURL(/\/agents\/[^/]+\/runtime$/);
+    await expect(page.getByRole("button", { name: "Finish setup", exact: true })).toBeVisible();
     const saved = await (await page.request.get(`/api/agents/${duplicate!.id}?companyId=${company.id}`)).json();
     expect(saved).toMatchObject({ id: duplicate!.id, name: "Echo 2", pauseReason: "setup", adapterConfig: { provider: "acpx", acpxAgent: "copilot" } });
     expect(saved.runtimeConfig.aiConnection).toBeUndefined();

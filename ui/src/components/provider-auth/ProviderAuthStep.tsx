@@ -41,6 +41,7 @@ import {
 import { useQueryView } from "../QueryView";
 import { Button } from "../ui/button";
 import {
+  cancelAdapterLoginSession,
   cancelPendingAdapterLogin,
   matchesAdapterLoginTarget,
 } from "../useAdapterLoginCancellation";
@@ -161,6 +162,7 @@ export interface ProviderAuthStepProps {
   onConnected: (connection: ProviderConnection) => void | Promise<void>;
   onBack?: () => void;
   onDraftChanged?: () => void;
+  onSessionCancelled?: (sessionId: string) => void;
   /** Telemetry & state sync callbacks. */
   onMethodChange?: (from: CredentialMode, to: CredentialMode) => void;
   onActiveMethodSync?: (method: CredentialMode) => void;
@@ -214,6 +216,7 @@ export function ProviderAuthStep({
   onConnected,
   onBack,
   onDraftChanged,
+  onSessionCancelled,
   onMethodChange,
   onActiveMethodSync,
   onPhaseChange,
@@ -282,6 +285,7 @@ export function ProviderAuthStep({
   const lastConnectionRef = useRef<ProviderConnection | null>(null);
   const lastLocalAuthUrlRef = useRef<string | null>(null);
   const lastLocalErrorRef = useRef<string | null>(null);
+  const activeSessionIdRef = useRef<string | null>(null);
   const prevAdapterTypeRef = useRef(adapterType);
   const preservingApiKeyOnSwitchRef = useRef(false);
   const cachedApiKeyStore = useRef<{
@@ -434,6 +438,7 @@ export function ProviderAuthStep({
     lastConnectionRef.current = null;
     lastLocalAuthUrlRef.current = null;
     lastLocalErrorRef.current = null;
+    activeSessionIdRef.current = null;
     signingInForNewSub.current = false;
     handedOff.current = false;
     hostAuthAutoConnected.current = false;
@@ -530,15 +535,36 @@ export function ProviderAuthStep({
       localLogin.cancel();
       localLoginPrimary.resetSubmitting();
       if (canLogin && environmentId && method === "subscription" && adapterType !== "antigravity_runtime") {
+        const submittedCode = adapterCaps.login?.panelMode === "submitted_browser_code";
+        const queryKeysToCancel = submittedCode
+          ? [
+              ["claude-setup-token-active-session", companyId],
+              ["claude-setup-token-status", companyId],
+              ["claude-setup-token-prompt", companyId],
+            ]
+          : [
+              ["adapter-login-active-session", companyId, adapterType],
+              ["adapter-login-status", companyId, adapterType],
+            ];
+        for (const queryKey of queryKeysToCancel) {
+          void queryClient.cancelQueries({ queryKey });
+        }
         void queryClient.cancelQueries({
           queryKey: queryKeys.agents.activeLoginSession(companyId, adapterType),
         });
-        void cancelPendingAdapterLogin(
-          companyId,
-          adapterType,
-          adapterCaps.login?.panelMode === "submitted_browser_code",
-          { environmentId, aiConnection: subscriptionIntent },
-        );
+        const activeSessionId = activeSessionIdRef.current;
+        activeSessionIdRef.current = null;
+        if (activeSessionId) {
+          onSessionCancelled?.(activeSessionId);
+          void cancelAdapterLoginSession(companyId, adapterType, submittedCode, activeSessionId);
+        } else {
+          void cancelPendingAdapterLogin(
+            companyId,
+            adapterType,
+            submittedCode,
+            { environmentId, aiConnection: subscriptionIntent },
+          );
+        }
       }
       setBusy(false);
       setAuthorizationUrl(null);
@@ -562,6 +588,7 @@ export function ProviderAuthStep({
       needsLogin,
       onOAuthEvent,
       onOpenedClaudeSessionIdChange,
+      onSessionCancelled,
       queryClient,
       subscriptionIntent,
     ],
@@ -936,7 +963,12 @@ export function ProviderAuthStep({
         onClick: () => {},
       };
     }
-    if (busy || externalBusy || (needsLogin && loginPhase === "connecting")) {
+    if (
+      busy ||
+      externalBusy ||
+      (needsLogin && loginPhase === "connecting") ||
+      localLoginPrimary.action?.kind === "connecting"
+    ) {
       return {
         label: "Connecting…",
         icon: "spinner" as FooterPrimaryIcon,
@@ -946,7 +978,7 @@ export function ProviderAuthStep({
     }
     if (localReady && combinedError) {
       return {
-        label: "Retry",
+        label: "Connect",
         icon: "arrow" as FooterPrimaryIcon,
         disabled: disabled,
         onClick: () => {
@@ -979,7 +1011,7 @@ export function ProviderAuthStep({
       }
       if (combinedError && lastConnectionRef.current) {
         return {
-          label: "Retry",
+          label: "Connect",
           icon: "arrow" as FooterPrimaryIcon,
           disabled: disabled,
           onClick: () => {
@@ -990,7 +1022,7 @@ export function ProviderAuthStep({
       }
       if (combinedError && !needsLogin && !canUseLocalLogin) {
         return {
-          label: "Retry",
+          label: "Connect",
           icon: "arrow" as FooterPrimaryIcon,
           disabled: disabled,
           onClick: () => void connect(),
@@ -1271,6 +1303,9 @@ export function ProviderAuthStep({
                 );
               }}
               onLoginFailed={onLoginFailed}
+              onSessionChange={(sessionId) => {
+                activeSessionIdRef.current = sessionId;
+              }}
               onConnected={(sessionId) => {
                 onOAuthEvent?.("connected", loginPhase);
                 setAuthorizationUrl(null);

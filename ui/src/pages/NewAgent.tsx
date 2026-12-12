@@ -138,7 +138,7 @@ export function NewAgent() {
 
   return (
     <AgentBasicsDialog
-      key={`${selectedCompanyId}:${setupAgentId ?? "new"}:${initialStep}:${initialAdapter}`}
+      key={`${selectedCompanyId}:${setupAgentId ?? "new"}`}
       open
       setupAgentId={existingAgent?.id ?? setupAgentId}
       initialName={initialName}

@@ -37,6 +37,7 @@ import type {
 import { AGENT_ROLE_LABELS, preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, resolveCloudTrialModel } from "@paperclipai/shared";
 import { ModelDropdown } from "./AgentConfigForm";
 import { CONNECT_SOURCE_NAMES } from "./AdapterLoginChrome";
+import { matchesAdapterLoginTarget } from "./useAdapterLoginCancellation";
 import {
   beatDelay,
   capsuleHeroMotion,
@@ -607,6 +608,7 @@ function OnboardingWizardInner({
       setConnectPhase("idle");
     }
     setRestoredSetup(null);
+    dismissedLoginResumesRef.current.clear();
     setGatewayConnection(undefined);
     connectedProviderRef.current = null;
     setAgentAppearance(randomAgentAppearance());
@@ -1052,6 +1054,69 @@ function OnboardingWizardInner({
     adapterType,
   );
   const localLoginHealth = useQuery({ queryKey: queryKeys.health, queryFn: healthApi.get });
+  const dismissedLoginResumesRef = useRef<Set<string>>(new Set());
+  const managedResumeProvider = aiProviderForAdapter(adapterType);
+  const resumeLoginTarget = useMemo(() => {
+    if (
+      !candidateHostId ||
+      (managedResumeProvider !== "anthropic" &&
+        managedResumeProvider !== "openai" &&
+        managedResumeProvider !== "xai" &&
+        managedResumeProvider !== "google")
+    ) {
+      return null;
+    }
+    return {
+      environmentId: candidateHostId,
+      aiConnection: {
+        provider: managedResumeProvider,
+        method: "subscription" as const,
+        name: `My ${CONNECT_SOURCE_NAMES[adapterType] ?? getAdapterDisplay(adapterType).label} subscription`,
+        ownership: "personal" as const,
+        agentIds: [] as string[],
+        allAgents: true,
+      },
+    };
+  }, [adapterType, candidateHostId, managedResumeProvider]);
+  const activeOnboardingLoginSessionQuery = useQuery({
+    queryKey: [
+      "onboarding-active-login-session",
+      createdCompanyId ?? "none",
+      adapterType,
+      candidateHostId ?? "none",
+    ],
+    queryFn: async ({ signal }) => {
+      try {
+        const session =
+          adapterCaps.login?.panelMode === "submitted_browser_code"
+            ? await agentsApi.getActiveClaudeSetupTokenLoginSession(createdCompanyId!, { signal })
+            : await agentsApi.getActiveAdapterAuthLoginSession(createdCompanyId!, adapterType, { signal });
+        if (!session || !resumeLoginTarget) return null;
+        return matchesAdapterLoginTarget(session, resumeLoginTarget) ? session : null;
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) return null;
+        throw err;
+      }
+    },
+    gcTime: 0,
+    staleTime: 0,
+    enabled:
+      effectiveOnboardingOpen &&
+      step === 4 &&
+      !sourcePicked &&
+      Boolean(createdCompanyId) &&
+      candidateSupportsPty &&
+      Boolean(resumeLoginTarget) &&
+      adapterType !== "antigravity_runtime" &&
+      isOnboardingAdapterType(adapterType),
+  });
+  useEffect(() => {
+    const session = activeOnboardingLoginSessionQuery.data;
+    if (!session || sourcePicked || step !== 4) return;
+    if (dismissedLoginResumesRef.current.has(session.sessionId)) return;
+    setCredentialMode("subscription");
+    setSourcePicked(true);
+  }, [activeOnboardingLoginSessionQuery.data, sourcePicked, step]);
   useEffect(() => {
     hiringAgentRef.current = null;
     if (step === 4) {
@@ -2882,6 +2947,18 @@ function OnboardingWizardInner({
                           </div>
                         ) : undefined
                       }
+                      onDraftChanged={() => {
+                        setAdapterEnvResult(null);
+                        adapterEnvResultAppliedStoredLoginRef.current = false;
+                        setAdapterEnvError(null);
+                        setError(null);
+                      }}
+                      onSessionCancelled={(sessionId) => {
+                        dismissedLoginResumesRef.current.add(sessionId);
+                        queryClient.removeQueries({
+                          queryKey: ["onboarding-active-login-session", createdCompanyId ?? "none"],
+                        });
+                      }}
                       onConnected={async (connection) => {
                         if (Date.now() - lastStep4EnterAtRef.current > 250) {
                           captureOnboardingStepSubmitted({
@@ -2894,6 +2971,11 @@ function OnboardingWizardInner({
                         await handleGiveHeartbeat(connection);
                       }}
                       onBack={() => {
+                        connectAttemptRef.current++;
+                        hiringAgentRef.current = null;
+                        activeClaudeQualification.current = null;
+                        setLoading(false);
+                        setAdapterEnvLoading(false);
                         setSourcePicked(false);
                         setCredentialMode("subscription");
                         setConnectPhase("idle");
@@ -2902,6 +2984,7 @@ function OnboardingWizardInner({
                         setModel("");
                         setError(null);
                         setAdapterEnvResult(null);
+                        adapterEnvResultAppliedStoredLoginRef.current = false;
                         setAdapterEnvError(null);
                       }}
                     />

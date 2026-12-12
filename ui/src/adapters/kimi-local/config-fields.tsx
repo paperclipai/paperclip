@@ -79,12 +79,16 @@ export function KimiLocalConfigFields({
         : undefined;
     if (isCreate && set) {
       set({
+        ...(trimmedModel ? { model: "" } : {}),
         adapterSchemaValues: {
           ...(values?.adapterSchemaValues ?? {}),
           kimiApi: nextKimiApi,
         },
       });
       return;
+    }
+    if (trimmedModel) {
+      mark("adapterConfig", "model", undefined);
     }
     mark("adapterConfig", "kimiApi", nextKimiApi);
     mark("adapterConfig", "env", currentEnv);

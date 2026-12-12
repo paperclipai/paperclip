@@ -20,6 +20,8 @@ const mocks = vi.hoisted(() => ({
   setDefault: vi.fn(),
   loginResult: vi.fn(),
   authSignal: vi.fn(),
+  cancelClaudeSetupTokenLogin: vi.fn(),
+  cancelAdapterAuthLogin: vi.fn(),
   loginPanel: vi.fn(),
   savedKeys: {
     options: [] as Array<{ id: string; label: string; binding: unknown; aiConnection?: unknown }>,
@@ -48,6 +50,8 @@ vi.mock("@/api/agents", () => ({
     getAdapterAuthSignal: mocks.authSignal,
     getActiveAdapterAuthLoginSession: vi.fn().mockRejectedValue({ status: 404 }),
     getActiveClaudeSetupTokenLoginSession: vi.fn().mockRejectedValue({ status: 404 }),
+    cancelClaudeSetupTokenLogin: mocks.cancelClaudeSetupTokenLogin,
+    cancelAdapterAuthLogin: mocks.cancelAdapterAuthLogin,
   },
 }));
 vi.mock("../AgentConfigForm", () => ({
@@ -107,6 +111,8 @@ beforeEach(() => {
   mocks.savedKeys.loading = false;
   mocks.savedKeys.error = false;
   mocks.authSignal.mockResolvedValue({ status: "absent" });
+  mocks.cancelClaudeSetupTokenLogin.mockResolvedValue({});
+  mocks.cancelAdapterAuthLogin.mockResolvedValue({});
   mocks.healthGet.mockResolvedValue({
     status: "ok",
     localAiLoginSupported: false,
@@ -620,5 +626,105 @@ describe("ProviderAuthStep live-refresh subscription race (0d5ce488045)", () => 
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(onConnected).not.toHaveBeenCalled();
     expect(buttonByText("Use saved subscription")).toBeDefined();
+  });
+});
+
+describe("ProviderAuthStep cancellation, retry CTA, and draft invalidation", () => {
+  it("cancels the active remote login session directly on Back and notifies onSessionCancelled", async () => {
+    const client = makeClient();
+    const onBack = vi.fn();
+    const onSessionCancelled = vi.fn();
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProviderAuthStep
+            companyId="company-1"
+            adapterType="codex_local"
+            environmentId="sandbox-1"
+            canLogin
+            onBack={onBack}
+            onSessionCancelled={onSessionCancelled}
+            onConnected={() => {}}
+          />
+        </QueryClientProvider>,
+      );
+    });
+    const panelProps = mocks.loginPanel.mock.calls.at(-1)![0] as {
+      onSessionChange?: (sessionId: string | null) => void;
+    };
+    flushSync(() => panelProps.onSessionChange?.("session-abc"));
+    flushSync(() => buttonByText("Back")!.click());
+
+    expect(onBack).toHaveBeenCalledOnce();
+    expect(onSessionCancelled).toHaveBeenCalledWith("session-abc");
+    expect(mocks.cancelAdapterAuthLogin).toHaveBeenCalledWith("company-1", "codex_local", "session-abc");
+  });
+
+  it("shows an enabled Connect button when local subscription is ready but external verification fails", async () => {
+    mocks.healthGet.mockResolvedValue({ localAiLoginSupported: true });
+    mocks.checkLocalLogin.mockResolvedValue({ status: "ready" });
+    const onConnected = vi.fn();
+    const client = makeClient();
+    const render = (externalError: string | null) => {
+      flushSync(() => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <ProviderAuthStep
+              companyId="company-1"
+              adapterType="claude_local"
+              environmentId="env-local"
+              canLogin={false}
+              localEnvironment
+              externalError={externalError}
+              onBack={() => {}}
+              onConnected={onConnected}
+            />
+          </QueryClientProvider>,
+        );
+      });
+    };
+
+    render(null);
+    await vi.waitFor(() => expect(onConnected).toHaveBeenCalledTimes(1));
+    render("The claude CLI was not found on this host.");
+
+    const connectBtn = buttonByText("Connect");
+    expect(connectBtn).toBeDefined();
+    expect(connectBtn!.disabled).toBe(false);
+    flushSync(() => connectBtn!.click());
+
+    await vi.waitFor(() => expect(onConnected).toHaveBeenCalledTimes(2));
+    expect(mocks.connectLocal).toHaveBeenCalledTimes(1);
+  });
+
+  it("fires onDraftChanged when switching credential mode or editing the API key", () => {
+    const client = makeClient();
+    const onDraftChanged = vi.fn();
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProviderAuthStep
+            companyId="company-1"
+            adapterType="claude_local"
+            environmentId="env-local"
+            canLogin={false}
+            onDraftChanged={onDraftChanged}
+            onConnected={() => {}}
+          />
+        </QueryClientProvider>,
+      );
+    });
+
+    flushSync(() => buttonByText("Use API key instead")!.click());
+    expect(onDraftChanged).toHaveBeenCalledTimes(1);
+
+    const input = host.querySelector('input[type="password"], input[aria-label="API key"]') as HTMLInputElement;
+    expect(input).not.toBeNull();
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    flushSync(() => {
+      setter.call(input, "sk-ant-api03-newkey1234567890");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(onDraftChanged).toHaveBeenCalledTimes(2);
   });
 });

@@ -382,7 +382,7 @@ export function AgentDetail() {
   const onConfigSaved = useCallback(() => setConfigSaveVersion(value => value + 1), []);
   const [pendingLeave, setPendingLeave] = useState<HTMLAnchorElement | null>(null);
   const leaveBypassRef = useRef(false);
-  const saveConfigActionRef = useRef<(() => void) | null>(null);
+  const saveConfigActionRef = useRef<(() => Promise<boolean> | boolean | void) | null>(null);
   const cancelConfigActionRef = useRef<(() => void) | null>(null);
   const { isMobile } = useSidebar();
   const routeAgentRef = agentId ?? "";
@@ -393,7 +393,7 @@ export function AgentDetail() {
   }, [companies, companyPrefix]);
   const lookupCompanyId = routeCompanyId ?? selectedCompanyId ?? undefined;
   const canFetchAgent = routeAgentRef.length > 0 && (isUuidLike(routeAgentRef) || Boolean(lookupCompanyId));
-  const setSaveConfigAction = useCallback((fn: (() => void) | null) => { saveConfigActionRef.current = fn; }, []);
+  const setSaveConfigAction = useCallback((fn: (() => Promise<boolean> | boolean | void) | null) => { saveConfigActionRef.current = fn; }, []);
   const setCancelConfigAction = useCallback((fn: (() => void) | null) => { cancelConfigActionRef.current = fn; }, []);
   const prepareAgentNavigation = useCallback(() => {
     if (activeView === "advanced" && configSaving) return false;
@@ -636,7 +636,8 @@ export function AgentDetail() {
     mutationFn: async () => {
       if (!agent || !resolvedCompanyId) throw new Error("Select an organization to finish setup.");
       if (configDirty && saveConfigActionRef.current) {
-        await Promise.resolve(saveConfigActionRef.current());
+        const saved = await Promise.resolve(saveConfigActionRef.current());
+        if (saved === false) return null;
       }
       const fresh = await agentsApi.get(agent.id, resolvedCompanyId);
       return agentsApi.hire(resolvedCompanyId, {
@@ -653,6 +654,7 @@ export function AgentDetail() {
       });
     },
     onSuccess: (response) => {
+      if (!response) return;
       setActionError(null);
       queryClient.setQueryData(queryKeys.agents.detail(response.agent.id), response.agent);
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(routeAgentRef) });
