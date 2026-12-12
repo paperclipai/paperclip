@@ -481,6 +481,41 @@ it("asks for billing action for an exhausted provider quota without inventing a 
   } } } })).not.toMatchObject({ userAction: "provider_billing" });
 });
 
+it("projects uncarded authentication and permission failures as user-owned without automatic retry", () => {
+  const providerFailure = {
+    schema: "paperclip.provider-failure.v1",
+    provider: "anthropic",
+    phase: "turn",
+    category: "authentication",
+    message: "Not logged in · Please run /login",
+    retryability: "requires_action",
+  };
+  const failed = { ...run, errorCode: "adapter_failed", livenessState: "failed", resultJson: { providerFailure } };
+  const input = { run: failed, agent, paused: false, approval: false };
+  expect(projectTaskInterruption(issue, input)).toMatchObject({
+    state: "waiting_for_user",
+    responsibility: "user",
+    userAction: "reconnect",
+    canRetry: true,
+    nextRetryAt: null,
+    providerFailure,
+  });
+  expect(projectTaskInterruption(issue, { ...input, paused: true })).toMatchObject({ userAction: "resume" });
+  expect(projectTaskInterruption(issue, { ...input, approval: true })).toMatchObject({ userAction: "approval" });
+  // When an inline connection card owns recovery (livenessState === "blocked"), manual Retry stays off.
+  expect(projectTaskInterruption(issue, { ...input, run: { ...failed, livenessState: "blocked" } }))
+    .toMatchObject({ state: "waiting_for_user", responsibility: "user", userAction: "reconnect", canRetry: false });
+  // Non-AI-signin refusals (403 permission denials and sandbox credentials) keep Retry without prescribing AI account reconnect.
+  expect(projectTaskInterruption(issue, {
+    ...input,
+    run: { ...failed, resultJson: { providerFailure: { ...providerFailure, category: "permission", message: "403 Forbidden" } } },
+  })).toMatchObject({ state: "failed", userAction: null, canRetry: true, nextRetryAt: null });
+  expect(projectTaskInterruption(issue, {
+    ...input,
+    run: { ...failed, resultJson: { providerFailure: { ...providerFailure, provider: "sandbox", message: "Sandbox credentials rejected" } } },
+  })).toMatchObject({ state: "failed", userAction: null, canRetry: true, nextRetryAt: null });
+});
+
 describe("task project-access interruption", () => {
   it("explains a project denial without offering a futile retry", () => {
     expect(projectTaskInterruption(issue, { run, agent, paused: false, approval: false })).toMatchObject({
