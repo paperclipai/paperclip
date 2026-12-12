@@ -1514,26 +1514,46 @@ export function githubChatReviewService(
             const checkName = resolveGitHubReviewCheckName(
               review.policySnapshot.checkName,
             );
+            const externalId = `${source.endpoint.id}:${source.number}:${review.headSha}`;
+            const matchesCheck = (item: {
+              id: number;
+              name?: string;
+              external_id?: string;
+              app?: { id?: number };
+            }) =>
+              item.external_id === externalId &&
+              String(item.app?.id) === source.endpoint.botExternalId;
             const checks = await api.request<{
               check_runs: Array<{
                 id: number;
+                name?: string;
                 external_id?: string;
                 app?: { id?: number };
               }>;
             }>(
               `/commits/${review.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
             );
-            const check = checks.check_runs.find(
-              (item) =>
-                item.external_id ===
-                  `${source.endpoint.id}:${source.number}:${review.headSha}` &&
-                String(item.app?.id) === source.endpoint.botExternalId,
-            );
+            let check = checks.check_runs.find(matchesCheck);
+            // If checkName was changed after an in_progress check was already
+            // posted (and before review.checkId was saved), locate that exact
+            // check run by external_id so it is completed rather than orphaned.
+            if (!check && !review.checkId) {
+              const allChecks = await api.request<{
+                check_runs: Array<{
+                  id: number;
+                  name?: string;
+                  external_id?: string;
+                  app?: { id?: number };
+                }>;
+              }>(`/commits/${review.headSha}/check-runs?per_page=100`);
+              check = allChecks.check_runs.find(matchesCheck);
+            }
             const existingCheckId =
               check?.id ??
               (review.checkId && /^[1-9][0-9]*$/.test(review.checkId)
                 ? Number(review.checkId)
                 : null);
+            const effectiveCheckName = check?.name ?? checkName;
             await currentHead(review.headSha);
             const postedCheck = await api.request<{
               id: number;
@@ -1541,9 +1561,9 @@ export function githubChatReviewService(
             }>(existingCheckId ? `/check-runs/${existingCheckId}` : "/check-runs", {
               method: existingCheckId ? "PATCH" : "POST",
               body: {
-                name: checkName,
+                name: effectiveCheckName,
                 head_sha: review.headSha,
-                external_id: `${source.endpoint.id}:${source.number}:${review.headSha}`,
+                external_id: externalId,
                 ...(board ? { details_url: `${board}/issues/${source.issue.id}` } : {}),
                 status: "completed",
                 conclusion,

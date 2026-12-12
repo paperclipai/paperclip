@@ -726,5 +726,41 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       expect(checkBodies).toEqual([expect.objectContaining({ name: "Nuclear Review", status: "completed" })]);
       expect(checkQueries.some(url => url.includes("check_name=Nuclear%20Review"))).toBe(true);
     });
+
+    it("completes an existing in_progress check by external_id even if checkName was renamed mid-review", async () => {
+      const f = await publicationRetryFixture();
+      await db.update(chatGitHubReviews).set({
+        policySnapshot: sql`jsonb_set(${chatGitHubReviews.policySnapshot}, '{checkName}', '"Renamed Review"'::jsonb)`,
+      }).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
+      const externalId = `${f.endpoint.id}:418:${f.assessment.reviewedCommit}`;
+      const patched: Array<{ path: string; body: Record<string, unknown> }> = [];
+      f.setSupplementalProviderFetch(async (input, init) => {
+        const url = String(input);
+        if (url.includes("/check-runs?check_name=")) return Response.json({ check_runs: [] });
+        if (url.includes("/check-runs?per_page=100")) {
+          return Response.json({
+            check_runs: [{
+              id: 777,
+              name: "Original Review",
+              status: "in_progress",
+              external_id: externalId,
+              app: { id: Number(f.endpoint.botExternalId) },
+            }],
+          });
+        }
+        if (url.endsWith("/check-runs/777") && init?.method === "PATCH") {
+          patched.push({ path: url, body: JSON.parse(String(init.body)) });
+          return Response.json({ id: 777, html_url: "https://github.com/checks/777" });
+        }
+        return f.provider(input, init);
+      });
+      const result = await f.service.execute(f.session, "submit_review", f.assessment, "renamed-check-completion");
+      expect(result).toMatchObject({ status: "processed", score: 3, conclusion: "neutral" });
+      expect(patched).toEqual([
+        expect.objectContaining({
+          body: expect.objectContaining({ name: "Original Review", status: "completed", conclusion: "neutral" }),
+        }),
+      ]);
+    });
   });
 });

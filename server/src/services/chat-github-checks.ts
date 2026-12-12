@@ -185,6 +185,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             });
             return;
           }
+          let postedCheckId = typeof fresh.result?.checkId === "string" ? fresh.result.checkId : undefined;
           if (fresh.result?.state !== state) {
             const origin = runtimePublicOrigin();
             const detailsPath = review
@@ -235,6 +236,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 },
               },
             );
+            postedCheckId = String(posted.id);
             if (review)
               await lease.commit(async (tx) => {
                 await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
@@ -257,6 +259,19 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                     ),
                   );
               });
+          } else if (review && !review.checkId && postedCheckId) {
+            await lease.commit(async (tx) => {
+              await tx
+                .update(chatGitHubReviews)
+                .set({ checkId: postedCheckId, updatedAt: new Date() })
+                .where(
+                  and(
+                    eq(chatGitHubReviews.id, review.id),
+                    isNull(chatGitHubReviews.checkId),
+                    isNull(chatGitHubReviews.assessment),
+                  ),
+                );
+            });
           }
           const savedPolls = Number(fresh.result?.unchangedPolls);
           const unchangedPolls = fresh.status === "received" && fresh.result?.state === state
@@ -270,6 +285,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 result: {
                   state,
                   checkName,
+                  ...(postedCheckId ? { checkId: postedCheckId } : {}),
                   attempts: 0,
                   retryable: true,
                   unchangedPolls,
