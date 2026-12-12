@@ -2983,4 +2983,78 @@ mod tests {
             assert!(validate_listener_authority(invalid).is_err(), "{invalid}");
         }
     }
+
+    #[test]
+    fn loopback_listener_accepts_reconnecting_controller_via_saved_listener_address() {
+        let mut bound: Option<(RunnerTransportEndpoint, u16)> = None;
+        for _ in 0..10 {
+            let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = reservation.local_addr().unwrap().port();
+            drop(reservation);
+            if let Ok(endpoint) = RunnerTransportEndpoint::new(
+                &format!("listen://127.0.0.1:{port}/api/runner/v1/connect/run_1"),
+                "run_1",
+            ) {
+                bound = Some((endpoint, port));
+                break;
+            }
+        }
+        let (endpoint, port) = bound.expect("acquire loopback listener port");
+        let directory = std::env::temp_dir().join(format!(
+            "paperclip-loopback-restart-{}-{}",
+            std::process::id(),
+            port
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        let store = super::super::DurableStateStore::new(&directory).unwrap();
+        let mut runner_config = config(port);
+        runner_config.state_dir = directory.clone();
+        runner_config.connect_url =
+            format!("listen://127.0.0.1:{port}/api/runner/v1/connect/run_1");
+        runner_config.run_id = "run_1".to_owned();
+        let (created, recovered) = store.load_or_create(&runner_config).unwrap();
+        assert!(!recovered);
+        assert_eq!(
+            created.listener_address.as_deref(),
+            Some(format!("127.0.0.1:{port}").as_str())
+        );
+
+        let initial_url = format!("ws://127.0.0.1:{port}/api/runner/v1/connect/run_1");
+        let first_client = std::thread::spawn(move || {
+            let (mut socket, _) = tungstenite::connect(initial_url).unwrap();
+            let _ = socket.close(None);
+        });
+        let first_accepted = loop {
+            if let Some(socket) = endpoint
+                .open(1024 * 1024, None, Instant::now() + Duration::from_secs(5))
+                .unwrap()
+            {
+                break socket;
+            }
+        };
+        drop(first_accepted);
+        first_client.join().unwrap();
+
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+        let saved_address = saved["listenerAddress"].as_str().unwrap().to_owned();
+        assert_eq!(saved_address, format!("127.0.0.1:{port}"));
+
+        let reconnect_url = format!("ws://{saved_address}/api/runner/v1/connect/run_1");
+        let second_client = std::thread::spawn(move || {
+            let (mut socket, _) = tungstenite::connect(reconnect_url).unwrap();
+            let _ = socket.close(None);
+        });
+        let second_accepted = loop {
+            if let Some(socket) = endpoint
+                .open(1024 * 1024, None, Instant::now() + Duration::from_secs(5))
+                .unwrap()
+            {
+                break socket;
+            }
+        };
+        drop(second_accepted);
+        second_client.join().unwrap();
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 }

@@ -4944,5 +4944,82 @@ mod tests {
         let _ = fs::remove_dir_all(&dial_dir);
     }
 
+    #[test]
+    fn previous_release_runner_state_without_listener_address_resumes_cleanly() {
+        let legacy_json = |cfg: &DurableRunnerConfig| {
+            serde_json::to_vec_pretty(&json!({
+                "schema": STATE_SCHEMA,
+                "runnerInstanceId": cfg.runner_instance_id,
+                "environmentLeaseId": cfg.environment_lease_id,
+                "runId": cfg.run_id,
+                "normalizedSessionId": cfg.normalized_session_id,
+                "turnId": cfg.turn_id,
+                "itemId": cfg.item_id,
+                "lifecycle": "suspended",
+                "nextSourceSeq": 4,
+                "ackedSourceSeq": 3,
+                "lastControllerCommandSeq": 2,
+                "compactedThroughControllerSeq": 2,
+                "reconnectCount": 2,
+                "maxOutboxBytes": cfg.max_outbox_bytes,
+                "p0ReserveBytes": cfg.p0_reserve_bytes,
+                "peakOutboxBytes": 128,
+                "outbox": [],
+                "processedCommands": {},
+                "processedCommandFingerprints": {},
+                "pendingTerminalDelivery": null,
+                "executorEventReceipts": {},
+                "v2ReplayEvents": {},
+                "lastConnectionProtocolVersion": 3,
+                "generation": 1,
+                "diagnostics": [],
+                "backpressure": false,
+                "recoverableFailure": null
+            }))
+            .unwrap()
+        };
+
+        let listen_dir = temporary_directory("legacy-resume-listen");
+        let listen_store = DurableStateStore::new(&listen_dir).unwrap();
+        let mut listen_config = config(listen_dir.clone());
+        listen_config.connect_url =
+            "listen://127.0.0.1:43215/api/runner/v1/connect/run_1".to_owned();
+        fs::write(listen_store.path(), legacy_json(&listen_config)).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(listen_store.path(), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (resumed_listen, recovered) = listen_store.load_or_create(&listen_config).unwrap();
+        assert!(recovered);
+        assert_eq!(resumed_listen.next_source_seq, 4);
+        assert_eq!(resumed_listen.acked_source_seq, 3);
+        assert_eq!(resumed_listen.reconnect_count, 2);
+        assert_eq!(
+            resumed_listen.listener_address.as_deref(),
+            Some("127.0.0.1:43215")
+        );
+        let saved_listen: Value =
+            serde_json::from_slice(&fs::read(listen_store.path()).unwrap()).unwrap();
+        assert_eq!(saved_listen["listenerAddress"], json!("127.0.0.1:43215"));
+
+        let dial_dir = temporary_directory("legacy-resume-dial");
+        let dial_store = DurableStateStore::new(&dial_dir).unwrap();
+        let dial_config = config(dial_dir.clone());
+        fs::write(dial_store.path(), legacy_json(&dial_config)).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(dial_store.path(), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (resumed_dial, recovered) = dial_store.load_or_create(&dial_config).unwrap();
+        assert!(recovered);
+        assert_eq!(resumed_dial.next_source_seq, 4);
+        assert_eq!(resumed_dial.acked_source_seq, 3);
+        assert_eq!(resumed_dial.listener_address, None);
+        let saved_dial: Value =
+            serde_json::from_slice(&fs::read(dial_store.path()).unwrap()).unwrap();
+        assert!(saved_dial.get("listenerAddress").is_none());
+
+        let _ = fs::remove_dir_all(&listen_dir);
+        let _ = fs::remove_dir_all(&dial_dir);
+    }
+
     include!("tests/redaction_display_bounds.rs");
 }
