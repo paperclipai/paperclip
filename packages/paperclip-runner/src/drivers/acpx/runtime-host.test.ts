@@ -30,6 +30,7 @@ import type {
   VerifiedAcpxInstallation,
 } from "./installation-integrity.js";
 import { resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
+import { acpxRuntimePermissionPolicy } from "./permission-policy.js";
 import type { AcpxExpectedSessionIdentity } from "./sidecar-protocol.js";
 import { acpxProviderSessionIdentity } from "./recovery-identity.js";
 import {
@@ -317,13 +318,19 @@ describe("ACPX runtime host", () => {
     expect(openRuntime).not.toHaveBeenCalled();
   });
 
-  it.each(["approve-reads", "approve-paperclip", "deny-all"] as const)("rejects unqualified preconfigured permission mode %s before admission", async permissionMode => {
+  it.each(["approve-reads", "approve-paperclip", "deny-all"] as const)("admits preconfigured Claude with permission mode %s", async permissionMode => {
     const fixture = await hostFixture();
-    const openRuntime = vi.fn();
-    await expect(AcpxRuntimeHost.open({ ...fixture.options, agent: "claude", model: "claude-sonnet-5", permissionMode,
-      environment: { HOME: fixture.root, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" },
-    }, fixture.dependencies({ openRuntime }))).rejects.toThrow("requires ACPX approve-all");
-    expect(openRuntime).not.toHaveBeenCalled();
+    const home = join(fixture.root, "user-home");
+    await mkdir(home);
+    const openRuntime = vi.fn(async (_launch: AcpxRuntimePortOpenOptions) =>
+      runtimePort({ getStatus: async () => ({ models: { currentModelId: "claude-sonnet-5" } }) }));
+    const host = await AcpxRuntimeHost.open({ ...fixture.options, agent: "claude", model: "claude-sonnet-5", permissionMode,
+      environment: { HOME: home, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" },
+    }, fixture.dependencies({ openRuntime }));
+    try {
+      expect(openRuntime).toHaveBeenCalledOnce();
+      expect(openRuntime.mock.calls[0]![0]).toMatchObject({ permissionMode, permissionPolicy: acpxRuntimePermissionPolicy(permissionMode) });
+    } finally { await host.close({ reason: "preconfigured permission mode admitted" }); }
   });
 
   it.each(["claude"] as const)("keeps a stable private bridge namespace without editing %s user MCP configuration", async agent => {

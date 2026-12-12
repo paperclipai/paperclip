@@ -4,6 +4,7 @@ import { capabilityCanonicalOperationsForSurface } from "../../catalog/canonical
 import {
   acpxRuntimePermissionPolicy,
   claudePaperclipPermissionRules,
+  claudePreconfiguredBridgeAllowedTools,
   decideAcpxPermission,
 } from "./permission-policy.js";
 
@@ -15,6 +16,15 @@ describe("ACPX permission policy", () => {
       expect(claudePaperclipPermissionRules([{ name: action.operationId }], mode)).toEqual([`mcp__paperclip__${action.operationId}`]);
     }
     expect(claudePaperclipPermissionRules([{ name: "get_approval" }], "deny-all")).toEqual([]);
+  });
+  it("scopes preconfigured Claude bridge rules to the session server and the selected mode", () => {
+    const tools = ["get_task_context", "write_document", "call_api", "paperclip_finish"];
+    const control = ["paperclip_block", "paperclip_finish", "read_current_wake_comments", "request_human_input"];
+    const rules = (names: string[]) => names.sort().map(name => `mcp__paperclip_runner_abc__${name}`);
+    expect(claudePreconfiguredBridgeAllowedTools("paperclip_runner_abc", tools, "approve-all")).toEqual(["mcp__paperclip_runner_abc__*"]);
+    expect(claudePreconfiguredBridgeAllowedTools("paperclip_runner_abc", tools, "approve-reads")).toEqual(rules([...control, "get_task_context"]));
+    expect(claudePreconfiguredBridgeAllowedTools("paperclip_runner_abc", tools, "approve-paperclip")).toEqual(rules([...control, "get_task_context", "write_document"]));
+    expect(claudePreconfiguredBridgeAllowedTools("paperclip_runner_abc", tools, "deny-all")).toEqual(rules([...control]));
   });
   it("uses only catalogued reads assigned to this run, regardless of tool hints", () => {
     const tools = [

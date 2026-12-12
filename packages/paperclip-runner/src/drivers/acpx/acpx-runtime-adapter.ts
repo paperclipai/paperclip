@@ -49,7 +49,7 @@ import {
 } from "./installation-integrity.js";
 import { createAcpxPromptReceiptCollector } from "./prompt-receipts.js";
 import { createAcpxEffectiveModelGate, type AcpxEffectiveModelGate, type AcpxModelStatus } from "./model-verification.js";
-import { AcpxApprovalRequiredError, decideAcpxPermission } from "./permission-policy.js";
+import { AcpxApprovalRequiredError, claudePreconfiguredBridgeAllowedTools, decideAcpxPermission } from "./permission-policy.js";
 import { ACPX_CAPABILITY_PROFILES } from "./capability-profiles.js";
 import { createCursorInstructionAdmission } from "./cursor-instructions.js";
 import { createAcpxModeBinding } from "./provider-mode.js";
@@ -542,7 +542,7 @@ export async function openQualifiedAcpxRuntime(
       ],
     })),
     onPermissionRequest: async (request, context) => {
-      if (preconfigured) return { outcome: "reject_once" };
+      if (preconfigured && options.permissionMode === "approve-all") return { outcome: "reject_once" };
       if (copilotPolicy?.violation) return { outcome: "cancel" };
       const rawSessionId = objectRecord(request.raw).sessionId;
       if (!extensionBoundary.sessionIds.has(request.sessionId)
@@ -695,7 +695,7 @@ export async function openQualifiedAcpxRuntime(
           ...(preconfigured && options.profile.agent === "claude" ? {
             allowedTools: options.mcpServers
               .filter(server => server.runnerOwned && server.name.startsWith("paperclip_runner_"))
-              .map(server => `mcp__${server.name}__*`),
+              .flatMap(server => claudePreconfiguredBridgeAllowedTools(server.name, options.paperclipTools ?? [], options.permissionMode)),
           } : {}),
           ...(options.systemInstructions
             ? { systemPrompt: { append: options.systemInstructions } }

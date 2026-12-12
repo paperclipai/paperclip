@@ -1214,13 +1214,17 @@ Claude acknowledges that effort. Local permission
 rules and hooks apply. Native Codex tools can read and modify the execution home
 (read-only for planning); credentials in that home are not isolated from tools.
 Native Codex separately denies Runner-owned protocol state; ACPX Claude retains
-its existing provider trust boundary. Execution is unattended: native Codex uses `never`, and
-ACPX rejects requests for approval. When Claude starts in its home directory,
+its existing provider trust boundary. Native Codex uses `never`. When Claude starts in its home directory,
 its native user settings retain user trust even if the SDK also reports that
 same file as project settings. Other project settings keep the native trust filter.
-The initial ACPX mode requires the Runner
-setting `acpxPermissionMode: "approve-all"` (its default); other Runner modes are
-unqualified here and fail before launch. Local permission rules still apply.
+Local `allow` and `deny` rules decide first in every ACPX Claude mode. The Runner
+setting `acpxPermissionMode` decides what happens to a Claude `ask`. With
+`"approve-all"` (the default), the run is unattended and Runner rejects the ask.
+With `"approve-reads"` or `"approve-paperclip"`, the ask goes to the board as a
+runtime permission request; accept lets the tool run, decline rejects it. With
+`"deny-all"`, Runner rejects the ask. In the stricter modes, Runner allows only
+the task control tools and the Paperclip tools that the mode allows on its
+private task bridge, the same as in isolated mode; other Paperclip tools also ask.
 Preconfigured ACPX read-only/planning tasks also fail before provider launch
 until a read-only launch is qualified; use isolated mode or native Codex for planning.
 If local settings block a task, change them

@@ -481,9 +481,6 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     if (input.homeMode === "preconfigured" && selected.kind === "acpx" && input.executionMode === "plan") {
       throw new NativeExecutionInputError("preconfigured ACPX read-only execution is not supported; use isolated mode or native Codex");
     }
-    if (input.homeMode === "preconfigured" && selected.kind === "acpx" && selected.permissionMode !== "approve-all") {
-      throw new NativeExecutionInputError("preconfigured home currently requires ACPX approve-all; local permission rules still apply");
-    }
     if (input.homeMode === "preconfigured" && selected.kind === "acpx" && selected.agent === "codex") {
       throw new NativeExecutionInputError("preconfigured ACPX Codex cannot protect Runner state; use native Codex or isolated mode");
     }

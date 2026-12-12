@@ -505,6 +505,80 @@ describe("Codex ACPX runtime adapter", () => {
     expect(runtime.setMode).not.toHaveBeenCalled();
     await port.close({ reason: "verified" });
   });
+  it("keeps rejecting preconfigured Claude asks under approve-all with an active approval handler", async () => {
+    const pending = pendingExtensionTurn("turn-1");
+    const runtime = fakeRuntime(); vi.mocked(runtime.startTurn).mockReturnValue(pending.turn);
+    let created!: AcpRuntimeOptions;
+    const options = openOptions(fakeCommand());
+    options.profile = { ...options.profile, agent: "claude" };
+    options.permissionMode = "approve-all";
+    options.launchEnvironment = { HOME: "/users/executor", PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" };
+    const port = await openQualifiedAcpxRuntime(options, {
+      createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
+    });
+    const handler = vi.fn(async () => ({ outcome: "allow_once" as const }));
+    const turn = port.startTurn({ text: "Run", requestId: "turn-1", onPermissionRequest: handler });
+    await expect(created.onPermissionRequest!({ sessionId: "backend-1", raw: { sessionId: "backend-1" }, inferredKind: "execute" } as never,
+      { signal: new AbortController().signal })).resolves.toEqual({ outcome: "reject_once" });
+    expect(handler).not.toHaveBeenCalled();
+    pending.settle(); await turn.result; await port.close({ reason: "approve-all verified" });
+  });
+  it.each(["approve-reads", "approve-paperclip"] as const)("delegates preconfigured Claude asks to the approval handler in %s", async (permissionMode) => {
+    const pending = pendingExtensionTurn("turn-1");
+    const runtime = fakeRuntime(); vi.mocked(runtime.startTurn).mockReturnValue(pending.turn);
+    let created!: AcpRuntimeOptions;
+    const options = openOptions(fakeCommand());
+    options.profile = { ...options.profile, agent: "claude" };
+    options.permissionMode = permissionMode;
+    options.launchEnvironment = { HOME: "/users/executor", PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" };
+    options.mcpServers = [
+      { name: "paperclip_runner_fixture", url: "http://127.0.0.1:3211/mcp", bearerToken: "runner-fixture", runnerOwned: true },
+      { name: "paperclip", url: "http://127.0.0.1:3212/mcp", bearerToken: "external-fixture", runnerOwned: false },
+    ];
+    options.paperclipTools = ["get_task_context", "write_document", "call_api", "paperclip_finish"];
+    const port = await openQualifiedAcpxRuntime(options, {
+      createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
+    });
+    const allowed = ["get_task_context", "paperclip_block", "paperclip_finish", "read_current_wake_comments", "request_human_input",
+      ...(permissionMode === "approve-paperclip" ? ["write_document"] : [])].sort();
+    expect(vi.mocked(runtime.ensureSession).mock.calls[0]?.[0].sessionOptions?.allowedTools)
+      .toEqual(allowed.map(name => `mcp__paperclip_runner_fixture__${name}`));
+    expect(created.nonInteractivePermissions).toBe("deny");
+    expect(created.permissionPolicy).toMatchObject({ defaultAction: "deny", autoApprove: undefined, escalate: undefined });
+    const decisions = [{ outcome: "allow_once" as const }, { outcome: "reject_once" as const }];
+    const handler = vi.fn(async () => decisions.shift()!);
+    const turn = port.startTurn({ text: "Run", requestId: "turn-1", onPermissionRequest: handler });
+    const signal = new AbortController().signal;
+    const request = { sessionId: "backend-1", raw: { sessionId: "backend-1" }, inferredKind: "execute" as const };
+    await expect(created.onPermissionRequest!(request as never, { signal })).resolves.toEqual({ outcome: "allow_once" });
+    await expect(created.onPermissionRequest!(request as never, { signal })).resolves.toEqual({ outcome: "reject_once" });
+    expect(handler).toHaveBeenCalledTimes(2);
+    await expect(created.onPermissionRequest!({ ...request, sessionId: "forged" } as never, { signal })).resolves.toEqual({ outcome: "reject_once" });
+    expect(handler).toHaveBeenCalledTimes(2);
+    pending.settle(); await turn.result; await port.close({ reason: "delegation verified" });
+  });
+  it("rejects preconfigured Claude asks under deny-all without delegating", async () => {
+    const pending = pendingExtensionTurn("turn-1");
+    const runtime = fakeRuntime(); vi.mocked(runtime.startTurn).mockReturnValue(pending.turn);
+    let created!: AcpRuntimeOptions;
+    const options = openOptions(fakeCommand());
+    options.profile = { ...options.profile, agent: "claude" };
+    options.permissionMode = "deny-all";
+    options.launchEnvironment = { HOME: "/users/executor", PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" };
+    options.mcpServers = [{ name: "paperclip_runner_fixture", url: "http://127.0.0.1:3211/mcp", bearerToken: "runner-fixture", runnerOwned: true }];
+    options.paperclipTools = ["get_task_context", "paperclip_finish"];
+    const port = await openQualifiedAcpxRuntime(options, {
+      createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
+    });
+    expect(vi.mocked(runtime.ensureSession).mock.calls[0]?.[0].sessionOptions?.allowedTools).toEqual(
+      ["paperclip_block", "paperclip_finish", "read_current_wake_comments", "request_human_input"].map(name => `mcp__paperclip_runner_fixture__${name}`));
+    const handler = vi.fn(async () => ({ outcome: "allow_once" as const }));
+    const turn = port.startTurn({ text: "Run", requestId: "turn-1", onPermissionRequest: handler });
+    await expect(created.onPermissionRequest!({ sessionId: "backend-1", raw: { sessionId: "backend-1" }, inferredKind: "execute" } as never,
+      { signal: new AbortController().signal })).resolves.toEqual({ outcome: "reject_once" });
+    expect(handler).not.toHaveBeenCalled();
+    pending.settle(); await turn.result; await port.close({ reason: "deny-all verified" });
+  });
 
   it("rejects forged permission session identifiers before delegating or applying full-auto policy", async () => {
     const pending = pendingExtensionTurn("turn-1");

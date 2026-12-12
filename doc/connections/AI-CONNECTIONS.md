@@ -529,9 +529,9 @@ retains its original home contract. Fresh native Runner launch uses the effectiv
 SSH authentication choice. Native Codex Test uses that remote user's login in
 preconfigured mode, without reading or staging controller credentials. Remote
 home discovery uses the SSH shell, including on machines without `getent`.
-Native preconfigured homes support Codex and ACPX Claude with `approve-all`.
-Other native providers, and Claude with stricter permissions, retain their
-supported isolated home mode on SSH. Explicitly unsupported preconfigured
+This SSH compatibility choice selects a preconfigured home for native Codex
+and for ACPX Claude with `approve-all`. Other native providers, and Claude with
+stricter permissions, retain their supported isolated home mode on SSH. Explicitly unsupported preconfigured
 provider configurations outside this SSH compatibility choice still fail.
 
 Codex CLI host-auth runs also receive the current Paperclip MCP configuration
